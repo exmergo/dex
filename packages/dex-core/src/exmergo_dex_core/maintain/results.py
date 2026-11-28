@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
 
+from ..explore.summary import ExcludedObjects
 from ..results import Result
 from .drift import AxisResult, DriftFinding
 from .reconcile import Proposal
@@ -125,6 +126,11 @@ class DriftResult(Result):
     #: run that focus, which leaves the key out of the payload rather than
     #: reporting a check that was never attempted.
     declaration_drift: dict[str, Any] | None = None
+    #: The Elementary package's relations the warehouse axes left out (#1613),
+    #: in the block ``explore`` returns. ``None`` on a command that reads no
+    #: warehouse axis (``maintain semantic``), which leaves the key out; every
+    #: other drift command carries it, ``count: 0`` when nothing was left out.
+    excluded: ExcludedObjects | None = None
 
     def data(self) -> dict[str, Any]:
         payload = {
@@ -146,6 +152,8 @@ class DriftResult(Result):
         }
         if self.declaration_drift is not None:
             payload["declaration_drift"] = self.declaration_drift
+        if self.excluded is not None:
+            payload["excluded"] = self.excluded.model_dump(mode="json")
         return payload
 
 

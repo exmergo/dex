@@ -59,6 +59,13 @@ connector, a free result may include an offer for additional measured checks.
 An offered check has not run; decide whether to approve it before drawing a
 conclusion from its absence.
 
+If the project installs the Elementary dbt package, the check leaves the
+package's own tables out: each run adds rows to its history and an upgrade adds
+columns, which is the package working rather than drift in your project. The
+result's excluded objects and a note name them, your own tables in the same
+schema are still checked, and `--include-elementary` checks the package's tables
+too. `dex maintain incidents` is where to ask whether the package is running.
+
 ## 4. Review and verify a repair
 
 ```bash

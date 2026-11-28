@@ -1,0 +1,312 @@
+"""The Elementary package's relations are left out of ``maintain check`` (#1613).
+
+Each guarantee is a pair, as #1303 asks: ``--include-elementary`` is the arm
+built to break it (the package's run-history tables grow, an upgrade adds a
+column, a temp table comes and goes, and each reads as drift), and the default
+is the arm built to hold it. The fixture project's run of the same pair, with
+the real package at two releases, is in
+``tests/transform/test_elementary_fixture.py``.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from exmergo_dex_core.explore import elementary
+from exmergo_dex_core.maintain import package_relations
+
+PACKAGE = "warehouse.analytics_elementary"
+
+#: The package's tables the fixture builds: enough for the signature, one of
+#: them an anchor.
+TABLES = (
+    "dbt_invocations",
+    "dbt_run_results",
+    "elementary_test_results",
+    "data_monitoring_metrics",
+)
+
+#: A temp table the package leaves behind on a warehouse that keeps them.
+TEMP = "data_monitoring_metrics__tmp_20261118200743655348"
+
+#: A project relation in the package's schema, not named like any of its models.
+PROJECT_IN_SCHEMA = "orders_daily"
+
+
+def _package_ids() -> set[str]:
+    return {f"{PACKAGE}.{name}" for name in (*TABLES, TEMP)}
+
+
+@pytest.fixture
+def elementary_repo(maintain_repo):
+    """The maintain world plus the package's schema, mapped with the package's
+    tables profiled so the baseline pins their columns and keys, then
+    snapshotted; then a run of the package (and of the project) moves both."""
+
+    statements = ["CREATE SCHEMA analytics_elementary"]
+    for name in (*TABLES, TEMP):
+        statements += [
+            f"CREATE TABLE analytics_elementary.{name} "
+            "(id INTEGER, invocation_id VARCHAR, note VARCHAR)",
+            f"INSERT INTO analytics_elementary.{name} "  # noqa: S608 - fixture names
+            "SELECT i, 'inv_' || i, NULL FROM range(1, 21) t(i)",
+        ]
+    statements += [
+        f"CREATE TABLE analytics_elementary.{PROJECT_IN_SCHEMA} "
+        "(day_id INTEGER, orders INTEGER)",
+        f"INSERT INTO analytics_elementary.{PROJECT_IN_SCHEMA} "  # noqa: S608
+        "SELECT i, i * 3 FROM range(1, 31) t(i)",
+    ]
+    maintain_repo.sql(*statements)
+    rc, payload = maintain_repo.dex("explore", "map", "--include-elementary")
+    assert rc == 0, payload
+    snap = maintain_repo.snapshot()
+    assert snap["status"] == "ok"
+    pinned = json.loads(
+        (maintain_repo.root / ".dex" / "snapshot.json").read_text("utf-8")
+    )
+    ids = {d["identifier"] for d in pinned["warehouse"]["datasets"]}
+    assert _package_ids() <= ids, sorted(ids)
+
+    # A run of the package: its history grows (repeating a key the profile
+    # proved unique), the upgrade adds a column, and the temp table goes.
+    maintain_repo.sql(
+        *(
+            f"INSERT INTO analytics_elementary.{name} "  # noqa: S608
+            "SELECT i, 'inv_' || i, NULL FROM range(1, 21) t(i)"
+            for name in TABLES
+        ),
+        "ALTER TABLE analytics_elementary.dbt_run_results ADD COLUMN created_at "
+        "TIMESTAMP",
+        f"DROP TABLE analytics_elementary.{TEMP}",
+        # And the project's own relation in that schema changes too.
+        f"ALTER TABLE analytics_elementary.{PROJECT_IN_SCHEMA} ADD COLUMN region "
+        "VARCHAR",
+    )
+    return maintain_repo
+
+
+def _on_package(payload: dict) -> list[tuple[str, str]]:
+    return sorted(
+        (f["code"], f["identifier"])
+        for f in payload["data"]["findings"]
+        if f.get("identifier") in _package_ids()
+    )
+
+
+def test_check_reports_the_package_s_relations_when_asked(elementary_repo):
+    """The arm built to break it: with ``--include-elementary``, each move the
+    package's run made is drift, as ``maintain check`` read it before #1613."""
+
+    rc, payload = elementary_repo.dex("maintain", "check", "--include-elementary")
+    assert rc == 0 and payload["status"] == "ok", payload
+    seen = _on_package(payload)
+    codes = {code for code, _ in seen}
+    assert {"row_count_changed", "column_added", "table_dropped"} <= codes, seen
+    assert ("key_lost_uniqueness", f"{PACKAGE}.dbt_run_results") in seen, seen
+    assert payload["data"]["excluded"]["count"] == 0
+    assert payload["data"]["excluded"]["reason"] is None
+    assert not any("Elementary" in n for n in payload["data"].get("notes", []))
+
+
+def test_check_leaves_the_package_s_relations_out_and_counts_them(elementary_repo):
+    """The arm built to hold it: no finding names a package relation, the temp
+    table that went is not a dropped table, and ``data.excluded`` counts every
+    relation left out, in the block ``explore`` returns."""
+
+    rc, payload = elementary_repo.dex("maintain", "check")
+    assert rc == 0 and payload["status"] == "ok", payload
+    assert _on_package(payload) == []
+    for axis in payload["data"]["axes"].values():
+        assert all(f.get("identifier") not in _package_ids() for f in axis["findings"])
+    excluded = payload["data"]["excluded"]
+    assert excluded == {
+        "count": len(_package_ids()),
+        "reason": "elementary",
+        "by_namespace": [{"namespace": PACKAGE, "count": len(_package_ids())}],
+        "objects": sorted(_package_ids()),
+        "elided": 0,
+        "elided_namespaces": 0,
+    }
+    [note] = [n for n in payload["data"]["notes"] if "Elementary" in n]
+    assert f"left {len(_package_ids())} table(s)" in note
+    assert "--include-elementary" in note and "`maintain check`" in note
+    # The drift report reconcile reads holds no package finding either.
+    stored = json.loads(
+        (elementary_repo.root / ".dex" / "drift.json").read_text("utf-8")
+    )
+    for axis in stored["axes"].values():
+        assert all(f.get("identifier") not in _package_ids() for f in axis["findings"])
+
+
+def test_a_project_relation_in_the_package_s_schema_is_still_checked(
+    elementary_repo,
+):
+    """The schema ends ``_elementary`` and holds the package's signature, but
+    ``orders_daily`` is named like none of its models, so it is the project's."""
+
+    rc, payload = elementary_repo.dex("maintain", "check")
+    assert rc == 0, payload
+    own = f"{PACKAGE}.{PROJECT_IN_SCHEMA}"
+    assert ("column_added", own, "region") in {
+        (f["code"], f["identifier"], f.get("column"))
+        for f in payload["data"]["findings"]
+    }
+    assert own not in payload["data"]["excluded"]["objects"]
+
+
+@pytest.mark.parametrize(
+    ("axis", "code"),
+    [("schema", "column_added"), ("volume", "row_count_changed"), ("grain", None)],
+)
+def test_each_warehouse_axis_leaves_them_out_and_takes_the_flag(
+    elementary_repo, axis, code
+):
+    rc, held = elementary_repo.dex("maintain", axis)
+    assert rc == 0, held
+    assert _on_package(held) == []
+    assert held["data"]["excluded"]["count"] == len(_package_ids())
+    assert any(f"`maintain {axis}`" in n for n in held["data"]["notes"])
+
+    rc, broken = elementary_repo.dex("maintain", axis, "--include-elementary")
+    assert rc == 0, broken
+    assert broken["data"]["excluded"]["count"] == 0
+    seen = {c for c, _ in _on_package(broken)}
+    assert seen, broken["data"]["findings"]
+    if code is not None:
+        assert code in seen
+
+
+def test_the_semantic_axis_carries_no_excluded_block(elementary_repo):
+    """It reads the project's definitions, never the package's tables."""
+
+    rc, payload = elementary_repo.dex("maintain", "semantic")
+    assert rc == 0, payload
+    assert "excluded" not in payload["data"]
+
+
+def test_a_package_relation_named_in_objects_is_checked(elementary_repo):
+    """Naming one asks for it, as ``explore profile`` reads one named."""
+
+    rc, payload = elementary_repo.dex("maintain", "check", "dbt_run_results")
+    assert rc == 0, payload
+    seen = {c for c, _ in _on_package(payload)}
+    assert "column_added" in seen, payload["data"]["findings"]
+    assert payload["data"]["excluded"]["count"] == 0
+
+
+def test_the_project_s_own_drift_still_reads_beside_the_exclusion(elementary_repo):
+    elementary_repo.sql("ALTER TABLE customers ADD COLUMN phone VARCHAR")
+    rc, payload = elementary_repo.dex("maintain", "check")
+    assert rc == 0, payload
+    assert ("column_added", "warehouse.main.customers") in {
+        (f["code"], f["identifier"]) for f in payload["data"]["findings"]
+    }
+
+
+# --- the shared recogniser --------------------------------------------------------
+
+
+def _signature(namespace: str) -> list[str]:
+    return [f"{namespace}.{name}" for name in TABLES]
+
+
+def _node(package: str, schema: str, name: str, database: str = "dev") -> dict:
+    return {
+        "resource_type": "model",
+        "package_name": package,
+        "database": database,
+        "schema": schema,
+        "name": name,
+        "alias": name,
+    }
+
+
+def test_package_relations_without_a_manifest_is_the_signature():
+    ids = [*_signature("dev.prod_elementary"), "dev.prod_elementary.orders"]
+    found = elementary.package_relations(ids)
+    assert set(found.identifiers) == set(_signature("dev.prod_elementary"))
+
+
+def test_a_manifest_gives_a_relation_the_project_builds_back_to_it():
+    """The project builds a model called ``dbt_models`` into the package's
+    schema; the manifest says so, so it is the project's."""
+
+    ids = [*_signature("dev.main_elementary"), "dev.main_elementary.dbt_models"]
+    manifest = {
+        "nodes": {
+            "model.proj.dbt_models": _node("proj", "main_elementary", "dbt_models"),
+            "model.elementary.dbt_run_results": _node(
+                "elementary", "main_elementary", "dbt_run_results"
+            ),
+        }
+    }
+    found = elementary.package_relations(ids, manifest=manifest)
+    assert "dev.main_elementary.dbt_models" not in found.identifiers
+    assert set(found.identifiers) == set(_signature("dev.main_elementary"))
+    assert found.namespaces == {"dev.main_elementary": len(TABLES)}
+
+
+def test_a_manifest_never_widens_the_signature():
+    """The manifest gives the package a model in ``main``, but ``main`` does not
+    hold the signature, so nothing there is recognised."""
+
+    ids = [*_signature("dev.main_elementary"), "dev.main.custom_report"]
+    manifest = {
+        "nodes": {
+            "model.elementary.custom_report": _node(
+                "elementary", "main", "custom_report"
+            )
+        }
+    }
+    found = elementary.package_relations(ids, manifest=manifest)
+    assert "dev.main.custom_report" not in found.identifiers
+
+
+def test_a_manifest_for_another_namespace_changes_nothing():
+    """The manifest is parsed for dev; the baseline was mapped over production.
+    A project model of the same name in dev's schema says nothing about prod's."""
+
+    ids = _signature("prod.analytics_elementary")
+    manifest = {
+        "nodes": {
+            "model.proj.dbt_invocations": _node(
+                "proj", "dev_elementary", "dbt_invocations"
+            )
+        }
+    }
+    found = elementary.package_relations(ids, manifest=manifest)
+    assert set(found.identifiers) == set(ids)
+
+
+def test_the_database_is_compared_where_both_name_one():
+    ids = _signature("prod.main_elementary")
+    manifest = {
+        "nodes": {
+            "model.proj.dbt_invocations": _node(
+                "proj", "main_elementary", "dbt_invocations", database="dev"
+            )
+        }
+    }
+    found = elementary.package_relations(ids, manifest=manifest)
+    assert set(found.identifiers) == set(ids)
+
+
+def test_leave_out_reads_nothing_with_the_flag_or_a_scope(tmp_path):
+    """Neither path recognises anything, so neither opens a manifest."""
+
+    class Engine:
+        def project_dir(self):  # pragma: no cover - never reached
+            raise AssertionError("the manifest was read")
+
+    class Snap:
+        class warehouse:  # noqa: N801 - a stand-in for the baseline's shape
+            datasets: tuple = ()
+
+    ids = _signature("dev.main_elementary")
+    assert not package_relations.leave_out(Engine(), ids, Snap(), include=True)
+    assert not package_relations.leave_out(
+        Engine(), ids, Snap(), scope={"dev.main.orders"}
+    )
