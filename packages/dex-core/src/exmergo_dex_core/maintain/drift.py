@@ -1171,6 +1171,7 @@ def grain_plan(
     scope: set[str] | None = None,
     definitions: ProjectDefinitions | None = None,
     semantic: SemanticLayer | None = None,
+    excluded: frozenset[str] = frozenset(),
 ) -> GrainPlan:
     """Survey the grain scans from free metadata, measured and declared.
 
@@ -1191,6 +1192,13 @@ def grain_plan(
     re-verifies those for a layer that is not the transformation project), and
     every join whose declared arity makes one side a key. A layer that captured
     neither (dbt's, whose keys arrive through ``definitions``) adds nothing.
+
+    ``excluded`` is the lowered identifiers a drift command left out (the
+    Elementary package's relations, #1613). The measured passes never see them,
+    since the caller takes them out of ``snap``; a declaration or a semantic
+    join that resolves to one is planned for none of them either, so nothing is
+    priced or scanned there. They still resolve against the full listing, so a
+    declaration naming one is not reported as matching no warehouse object.
     """
 
     described: dict[str, tuple[set[str], int | None]] = {}
@@ -1211,6 +1219,8 @@ def grain_plan(
     _fold_semantic_keys(
         declared_by_identifier, notes, semantic, sorted(current), scope, origins
     )
+    for identifier in [i for i in declared_by_identifier if i.lower() in excluded]:
+        del declared_by_identifier[identifier]
     # A count of None is unknown (no free row count on this connector), not
     # zero: the check is planned, and the scan that runs it supplies the count.
     key_checks: list[tuple[Dataset, list[str], int | None]] = []
@@ -1346,6 +1356,13 @@ def grain_plan(
         {_join_key(baseline): (baseline, live) for baseline, live in fanout_pairs},
         notes,
     )
+    if excluded:
+        declared_join_checks = [
+            check
+            for check in declared_join_checks
+            if check.relationship.from_dataset.lower() not in excluded
+            and check.relationship.to_dataset.lower() not in excluded
+        ]
     joins = [
         rel
         for rel in snap.warehouse.relationships
@@ -1378,9 +1395,13 @@ def grain_plan(
             meta, col_metas = adapter.table_metadata(dataset.identifier)
             null_checks.append((dataset, col_metas, meta.row_count))
 
-    cardinality_checks = _join_cardinality_checks(
-        semantic, sorted(current), scope, describe, notes
-    )
+    cardinality_checks = [
+        check
+        for check in _join_cardinality_checks(
+            semantic, sorted(current), scope, describe, notes
+        )
+        if check.identifier.lower() not in excluded
+    ]
     if (
         cardinality_checks
         and getattr(adapter, "distinct_combination_counts", None) is None

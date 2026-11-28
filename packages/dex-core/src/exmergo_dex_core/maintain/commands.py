@@ -862,6 +862,7 @@ def grain_drift(
         scope,
         composed_definitions,
         semantic=_vendor_semantic_layer(engine),
+        excluded=left.lowered,
     )
     # One statement per table where the adapter can take it (#275), surveyed
     # once so the handshake prices exactly what the run below executes.
@@ -2395,7 +2396,12 @@ def check(
     project, _ = _read_project(engine)
     composed_definitions = _composed_definitions(engine, project)
     plan = drift_mod.grain_plan(
-        adapter, checked, scope, composed_definitions, semantic=current_semantic
+        adapter,
+        checked,
+        scope,
+        composed_definitions,
+        semantic=current_semantic,
+        excluded=left.lowered,
     )
     # Added before both returns, so a declared grain the survey could not reach
     # is reported whether the scans run or stop at the handshake.

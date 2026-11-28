@@ -310,3 +310,67 @@ def test_leave_out_reads_nothing_with_the_flag_or_a_scope(tmp_path):
     assert not package_relations.leave_out(
         Engine(), ids, Snap(), scope={"dev.main.orders"}
     )
+
+
+def test_a_declared_grain_on_a_left_out_relation_is_planned_for_nothing():
+    """A declaration that resolves to a package relation adds no check, so
+    nothing is priced or scanned there; it still resolves, so it is not
+    reported as matching no warehouse object. A project relation keeps its
+    declared check."""
+
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+    from exmergo_dex_core.maintain import drift
+    from exmergo_dex_core.maintain.snapshot import Snapshot
+    from exmergo_dex_core.project_definitions import (
+        DeclaredCompositeKey,
+        ProjectDefinitions,
+    )
+
+    package = f"{PACKAGE}.dbt_run_results"
+    own = "warehouse.main.orders"
+
+    class Adapter:
+        def list_objects(self):
+            return [
+                ObjectMeta(
+                    identifier=i,
+                    object_type="table",
+                    schema=i.split(".")[1],
+                    name=i.rpartition(".")[2],
+                    row_count=20,
+                    byte_size=None,
+                    column_count=2,
+                )
+                for i in (package, own)
+            ]
+
+        def table_metadata(self, identifier):
+            meta = next(m for m in self.list_objects() if m.identifier == identifier)
+            return meta, [
+                ColumnMeta(name="id", data_type="INTEGER", nullable=True, ordinal=0),
+                ColumnMeta(name="k", data_type="INTEGER", nullable=True, ordinal=1),
+            ]
+
+        def distinct_combination_counts(self, *args, **kwargs):  # pragma: no cover
+            raise AssertionError("planning scans nothing")
+
+    definitions = ProjectDefinitions(
+        present=True,
+        declared_composite_keys=[
+            DeclaredCompositeKey(
+                model=model, relation=relation, columns=["id", "k"], source="yaml"
+            )
+            for model, relation in (("dbt_run_results", package), ("orders", own))
+        ],
+    )
+    snap = Snapshot(created_at="2026-11-28T00:00:00+00:00")
+    plan = drift.grain_plan(
+        Adapter(), snap, None, definitions, excluded=frozenset({package.lower()})
+    )
+    planned = {dataset.identifier for dataset, _c, _r in plan.declared_composite_checks}
+    assert planned == {own}
+    assert not any("dbt_run_results" in note for note in plan.notes), plan.notes
+
+    plan = drift.grain_plan(Adapter(), snap, None, definitions)
+    planned = {dataset.identifier for dataset, _c, _r in plan.declared_composite_checks}
+    assert planned == {own, package}
