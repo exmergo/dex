@@ -1355,14 +1355,8 @@ def grain_plan(
         describe,
         {_join_key(baseline): (baseline, live) for baseline, live in fanout_pairs},
         notes,
+        excluded,
     )
-    if excluded:
-        declared_join_checks = [
-            check
-            for check in declared_join_checks
-            if check.relationship.from_dataset.lower() not in excluded
-            and check.relationship.to_dataset.lower() not in excluded
-        ]
     joins = [
         rel
         for rel in snap.warehouse.relationships
@@ -1395,13 +1389,9 @@ def grain_plan(
             meta, col_metas = adapter.table_metadata(dataset.identifier)
             null_checks.append((dataset, col_metas, meta.row_count))
 
-    cardinality_checks = [
-        check
-        for check in _join_cardinality_checks(
-            semantic, sorted(current), scope, describe, notes
-        )
-        if check.identifier.lower() not in excluded
-    ]
+    cardinality_checks = _join_cardinality_checks(
+        semantic, sorted(current), scope, describe, notes, excluded
+    )
     if (
         cardinality_checks
         and getattr(adapter, "distinct_combination_counts", None) is None
@@ -1569,6 +1559,7 @@ def _join_cardinality_checks(
     scope: set[str] | None,
     describe,
     notes: list[str],
+    excluded: frozenset[str] = frozenset(),
 ) -> list[JoinCardinalityCheck]:
     """The key each declared join's arity implies, as checks to run.
 
@@ -1610,6 +1601,8 @@ def _join_cardinality_checks(
             identifier = matches[0]
             if scope is not None and identifier not in scope:
                 continue
+            if identifier.lower() in excluded:
+                continue  # left out by the caller (#1613): not even described
             live_columns, row_count = describe(identifier)
             missing = [c for c in columns if c not in live_columns]
             if missing:
@@ -1752,6 +1745,7 @@ def _declared_join_checks(
     describe,
     paired: dict[tuple, tuple[Relationship, Relationship]],
     notes: list[str],
+    excluded: frozenset[str] = frozenset(),
 ) -> list[DeclaredJoinCheck]:
     """The declared joins to hold to an absolute bound (#1095): those the
     baseline holds no measurement of, and those whose measurement already
@@ -1779,6 +1773,8 @@ def _declared_join_checks(
         key = _join_key(rel)
         if scope is not None and not {rel.from_dataset, rel.to_dataset} & scope:
             continue
+        if {rel.from_dataset.lower(), rel.to_dataset.lower()} & excluded:
+            continue  # left out by the caller (#1613): not even described
         if key in paired:
             before_rel, fanout_live = paired[key]
             before = before_rel.orphan_fraction
