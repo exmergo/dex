@@ -87,14 +87,22 @@ class LeftOut:
     def findings(self, findings: Iterable[DriftFinding]) -> list[DriftFinding]:
         """``findings`` less any on a left-out relation: its own identifier, or
         either end of the join it reports (``from_dataset``, ``to_dataset``),
-        the rule :meth:`snapshot` applies to the baseline's joins."""
+        the rule :meth:`snapshot` applies to the baseline's joins. An end that
+        matched several relations is recorded as its candidates
+        (``from_candidates``, ``to_candidates``), and any of them left out
+        drops the finding, as the planner skips such a join."""
 
         def kept(finding: DriftFinding) -> bool:
+            data = finding.data or {}
             ends = [finding.identifier]
             for key in ("from_dataset", "to_dataset"):
-                end = (finding.data or {}).get(key)
+                end = data.get(key)
                 if isinstance(end, str):
                     ends.append(end)
+            for key in ("from_candidates", "to_candidates"):
+                candidates = data.get(key)
+                if isinstance(candidates, list):
+                    ends.extend(c for c in candidates if isinstance(c, str))
             return all(self.keeps(end) for end in ends)
 
         return [f for f in findings if kept(f)]

@@ -1168,6 +1168,11 @@ class JoinCardinalityCheck(NamedTuple):
     #: can drop it, as it drops the baseline's joins.
     from_dataset: str | None = None
     to_dataset: str | None = None
+    #: The relations an end matches where it matches more than one, recorded
+    #: instead of guessing one, so a stored finding is still dropped when any
+    #: of them is left out, as the planner skips the join then.
+    from_candidates: tuple[str, ...] = ()
+    to_candidates: tuple[str, ...] = ()
 
 
 def grain_plan(
@@ -1596,6 +1601,9 @@ def _join_cardinality_checks(
         from_dataset, to_dataset = (
             matches[0] if len(matches) == 1 else None for matches in ends
         )
+        from_candidates, to_candidates = (
+            tuple(sorted(matches)) if len(matches) > 1 else () for matches in ends
+        )
         sides: list[tuple[str, list[str]]] = []
         if rel.cardinality in ("many_to_one", "one_to_one"):
             sides.append((rel.to_model, [to for _frm, to in rel.column_pairs]))
@@ -1645,6 +1653,8 @@ def _join_cardinality_checks(
                     declared_by=semantic.vendor,
                     from_dataset=from_dataset,
                     to_dataset=to_dataset,
+                    from_candidates=from_candidates,
+                    to_candidates=to_candidates,
                 )
             )
     if unchecked:
@@ -2696,8 +2706,10 @@ def grain_drift(
                         for key, value in (
                             ("from_dataset", check.from_dataset),
                             ("to_dataset", check.to_dataset),
+                            ("from_candidates", list(check.from_candidates)),
+                            ("to_candidates", list(check.to_candidates)),
                         )
-                        if value is not None
+                        if value
                     },
                     **floor_data,
                 },

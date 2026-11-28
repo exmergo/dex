@@ -700,3 +700,95 @@ def test_a_planned_cardinality_check_names_both_ends_of_its_join():
     )
     [check] = plan.join_cardinality_checks
     assert (check.from_dataset, check.to_dataset) == (package, own)
+
+
+def test_an_ambiguous_end_is_recorded_as_its_candidates_and_never_guessed():
+    """A join end that matches several relations, one of them the package's:
+    with the package included, the cardinality check on the other side records
+    that end's candidates (not one guessed relation), so a later run that
+    leaves the package out drops the stored finding. Left out, the planner
+    skips the join."""
+
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+    from exmergo_dex_core.maintain import drift
+    from exmergo_dex_core.maintain.snapshot import (
+        RelationshipDef,
+        SemanticLayerSnapshot,
+        SemanticModelDef,
+        Snapshot,
+    )
+
+    package = f"{PACKAGE}.dbt_run_results"
+    twin = "warehouse.main.dbt_run_results"
+    own = "warehouse.main.orders"
+
+    def meta(identifier: str) -> ObjectMeta:
+        return ObjectMeta(
+            identifier=identifier,
+            object_type="table",
+            schema=identifier.split(".")[1],
+            name=identifier.rpartition(".")[2],
+            row_count=20,
+            byte_size=None,
+            column_count=2,
+        )
+
+    class Adapter:
+        def list_objects(self):
+            return [meta(package), meta(twin), meta(own)]
+
+        def table_metadata(self, identifier):
+            return meta(identifier), [
+                ColumnMeta(name="id", data_type="INTEGER", nullable=True, ordinal=0),
+                ColumnMeta(name="k", data_type="INTEGER", nullable=True, ordinal=1),
+            ]
+
+        def distinct_combination_counts(self, *args, **kwargs):  # pragma: no cover
+            raise AssertionError("planning scans nothing")
+
+    semantic = SemanticLayerSnapshot(
+        vendor="cube",
+        relationships_and_keys_captured=True,
+        relationship_cardinality_captured=True,
+        semantic_models=[
+            SemanticModelDef(name="orders", relation=own, content_sha256="a"),
+            SemanticModelDef(
+                name="runs", relation="dbt_run_results", content_sha256="b"
+            ),
+        ],
+        relationships=[
+            RelationshipDef(
+                name="runs_orders",
+                model="runs",
+                to_model="orders",
+                column_pairs=[("id", "k")],
+                cardinality="many_to_one",
+                content_sha256="c",
+            )
+        ],
+    )
+    snap = Snapshot(created_at="2026-11-28T00:00:00+00:00")
+    [check] = drift.grain_plan(
+        Adapter(), snap, None, None, semantic
+    ).join_cardinality_checks
+    assert check.identifier == own
+    assert check.from_dataset is None
+    assert check.from_candidates == tuple(sorted((package, twin)))
+
+    plan = drift.grain_plan(
+        Adapter(), snap, None, None, semantic, excluded=frozenset({package.lower()})
+    )
+    assert plan.join_cardinality_checks == []
+
+    left = package_relations.LeftOut(
+        elementary.ElementaryTables(identifiers=(package,)),
+        frozenset({package.lower()}),
+    )
+    stored = drift.DriftFinding(
+        axis="grain",
+        code="join_cardinality_exceeded",
+        identifier=own,
+        detail="x",
+        data={"to_dataset": own, "from_candidates": list(check.from_candidates)},
+    )
+    assert left.findings([stored]) == []
