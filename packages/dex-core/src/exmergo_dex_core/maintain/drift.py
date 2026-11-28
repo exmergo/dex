@@ -1163,6 +1163,11 @@ class JoinCardinalityCheck(NamedTuple):
     #: The semantic vendor whose join this is, so the finding says whose
     #: claim the data contradicts (#1293).
     declared_by: str | None = None
+    #: The relations at the join's two ends, where each resolves to one, so a
+    #: stored finding names both and a later run that leaves one out (#1613)
+    #: can drop it, as it drops the baseline's joins.
+    from_dataset: str | None = None
+    to_dataset: str | None = None
 
 
 def grain_plan(
@@ -1580,13 +1585,17 @@ def _join_cardinality_checks(
             continue
         # A join either end of which the caller left out (#1613) is skipped
         # whole, as the baseline's joins are, before either side is described.
-        if excluded and any(
-            identifier.lower() in excluded
+        ends = [
+            _matched_identifier(models[name], known) if name in models else []
             for name in (rel.model, rel.to_model)
-            if name in models
-            for identifier in _matched_identifier(models[name], known)
+        ]
+        if excluded and any(
+            identifier.lower() in excluded for matches in ends for identifier in matches
         ):
             continue
+        from_dataset, to_dataset = (
+            matches[0] if len(matches) == 1 else None for matches in ends
+        )
         sides: list[tuple[str, list[str]]] = []
         if rel.cardinality in ("many_to_one", "one_to_one"):
             sides.append((rel.to_model, [to for _frm, to in rel.column_pairs]))
@@ -1634,6 +1643,8 @@ def _join_cardinality_checks(
                     columns=columns,
                     row_count=row_count,
                     declared_by=semantic.vendor,
+                    from_dataset=from_dataset,
+                    to_dataset=to_dataset,
                 )
             )
     if unchecked:
@@ -2680,6 +2691,14 @@ def grain_drift(
                     "columns": list(check.columns),
                     "distinct_count": count,
                     "row_count": row_count,
+                    **{
+                        key: value
+                        for key, value in (
+                            ("from_dataset", check.from_dataset),
+                            ("to_dataset", check.to_dataset),
+                        )
+                        if value is not None
+                    },
                     **floor_data,
                 },
             )

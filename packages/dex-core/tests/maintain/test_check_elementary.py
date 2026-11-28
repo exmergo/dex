@@ -574,3 +574,129 @@ def test_a_join_with_either_end_left_out_is_skipped_and_its_findings_dropped():
     )
     plain = drift.DriftFinding(axis="grain", code="no_rows", identifier=own, detail="y")
     assert left.findings([onto, plain]) == [plain]
+
+
+def test_a_stored_cardinality_finding_onto_a_left_out_relation_is_dropped(
+    elementary_repo,
+):
+    """The include-then-schema sequence for a semantic join's arity: an
+    ``--include-elementary`` grain run stored a ``join_cardinality_exceeded``
+    on the project side of a join whose other end is the package's (the
+    finding names both ends since #1613). A default ``maintain schema`` keeps
+    the grain axis but drops that finding, and keeps the project's own."""
+
+    root = elementary_repo.root
+    snapshot = json.loads((root / ".dex" / "snapshot.json").read_text("utf-8"))
+    own = "warehouse.main.orders"
+    package = f"{PACKAGE}.dbt_run_results"
+    cardinality = {
+        "axis": "grain",
+        "code": "join_cardinality_exceeded",
+        "identifier": own,
+        "column": "k",
+        "severity": "high",
+        "detail": "x",
+        "data": {
+            "relationship": "runs_orders",
+            "model": "runs",
+            "to_model": "orders",
+            "side_model": "orders",
+            "from_dataset": package,
+            "to_dataset": own,
+        },
+    }
+    project = {
+        "axis": "grain",
+        "code": "key_lost_uniqueness",
+        "identifier": own,
+        "column": "order_id",
+        "severity": "high",
+        "detail": "y",
+    }
+    (root / ".dex" / "drift.json").write_text(
+        json.dumps(
+            {
+                "snapshot_created_at": snapshot["created_at"],
+                "axes": {
+                    "grain": {
+                        "run_at": snapshot["created_at"],
+                        "findings": [cardinality, project],
+                    }
+                },
+            }
+        ),
+        "utf-8",
+    )
+    rc, payload = elementary_repo.dex("maintain", "schema")
+    assert rc == 0, payload
+    stored = json.loads((root / ".dex" / "drift.json").read_text("utf-8"))
+    assert [f["code"] for f in stored["axes"]["grain"]["findings"]] == [
+        "key_lost_uniqueness"
+    ]
+
+
+def test_a_planned_cardinality_check_names_both_ends_of_its_join():
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+    from exmergo_dex_core.maintain import drift
+    from exmergo_dex_core.maintain.snapshot import (
+        RelationshipDef,
+        SemanticLayerSnapshot,
+        SemanticModelDef,
+        Snapshot,
+    )
+
+    package = f"{PACKAGE}.dbt_run_results"
+    own = "warehouse.main.orders"
+
+    def meta(identifier: str) -> ObjectMeta:
+        return ObjectMeta(
+            identifier=identifier,
+            object_type="table",
+            schema=identifier.split(".")[1],
+            name=identifier.rpartition(".")[2],
+            row_count=20,
+            byte_size=None,
+            column_count=2,
+        )
+
+    class Adapter:
+        def list_objects(self):
+            return [meta(package), meta(own)]
+
+        def table_metadata(self, identifier):
+            return meta(identifier), [
+                ColumnMeta(name="id", data_type="INTEGER", nullable=True, ordinal=0),
+                ColumnMeta(name="k", data_type="INTEGER", nullable=True, ordinal=1),
+            ]
+
+        def distinct_combination_counts(self, *args, **kwargs):  # pragma: no cover
+            raise AssertionError("planning scans nothing")
+
+    semantic = SemanticLayerSnapshot(
+        vendor="cube",
+        relationships_and_keys_captured=True,
+        relationship_cardinality_captured=True,
+        semantic_models=[
+            SemanticModelDef(name="orders", relation=own, content_sha256="a"),
+            SemanticModelDef(name="runs", relation=package, content_sha256="b"),
+        ],
+        relationships=[
+            RelationshipDef(
+                name="runs_orders",
+                model="runs",
+                to_model="orders",
+                column_pairs=[("id", "k")],
+                cardinality="many_to_one",
+                content_sha256="c",
+            )
+        ],
+    )
+    plan = drift.grain_plan(
+        Adapter(),
+        Snapshot(created_at="2026-11-28T00:00:00+00:00"),
+        None,
+        None,
+        semantic,
+    )
+    [check] = plan.join_cardinality_checks
+    assert (check.from_dataset, check.to_dataset) == (package, own)
