@@ -1519,8 +1519,11 @@ def render(
     ``not_rendered`` with the reason ``column_not_output`` (#1453, #1454).
     ``joins`` is what the plan read of the model's joins
     (:func:`.join_reading.read_model_joins`), which ``dex_join_coverage`` reads
-    (#1456); ``None`` reads none. A generated test already in the YAML is never
-    removed: the switch decides what renders, not what stays. A listed
+    (#1456); ``None`` reads none. A generated test already in the YAML is not
+    removed by the switch: it decides what renders, not what stays. The one
+    removal is a superseded ``dex_freshness`` or ``dex_continuity`` that is
+    exactly Dex's render and whose replacement is listed, reported ``retired``
+    (#1551; :func:`_retire_stale_column_tests`). A listed
     ``dex_join_coverage`` whose join the model's SQL no longer writes is
     reported ``stale``, with a note, for a reviewer to remove. ``history``
     reads a declared ``history`` block's snapshot for ``dex_temporal_contract``
@@ -1610,13 +1613,18 @@ def render(
         if column.freshness is not None and column.freshness.max_lag is None
     )
     for test in (gt.FRESHNESS, gt.CONTINUITY):
-        for row in _stale_column_tests(
-            content,
+        # Read from the rendered text, not the file as it was: a version that
+        # overrides an inherited column carries the shared entry's tests into
+        # its own entry (#1551), and the test it carried is stale there.
+        stale = _stale_column_tests(
+            text,
             declaration.model,
             planned,
             test,
             cleared=lagless if test == gt.FRESHNESS else frozenset(),
-        ):
+        )
+        text, rows = _retire_stale_column_tests(text, declaration.model, planned, stale)
+        for row in rows:
             if generated is not None:
                 generated.append(row)
             if notes is not None:
@@ -1901,7 +1909,77 @@ def render_referenced_keys(
     return out
 
 
+#: Why a stale generated column test is kept rather than retired (#1551).
+#: ``customized``: it carries something Dex does not render (a severity, a
+#: ``where``, another tag or meta key, a name), so it is someone's to remove.
+#: ``no_replacement``: nothing generated will check the column's current claim
+#: once it goes (the kind is off, the column is not output, a lag was dropped
+#: for a deadline). ``shared_yaml``: the list or the test is shared through a
+#: YAML alias, so removing it would reach another entry. ``unspliceable``: the
+#: list is written in a shape Dex does not splice one item out of.
+KEPT_CUSTOMIZED = "customized"
+KEPT_NO_REPLACEMENT = "no_replacement"
+KEPT_SHARED_YAML = "shared_yaml"
+KEPT_UNSPLICEABLE = "unspliceable"
+
+#: What a reviewer is told about a stale test kept for a reason (#1551).
+_KEPT_NOTES: Mapping[str, str] = {
+    KEPT_CUSTOMIZED: (
+        "dex left it in place because it carries configuration dex did not "
+        "write (or no claim), so it may be someone's; remove it from the YAML "
+        "if it is no longer wanted"
+    ),
+    KEPT_NO_REPLACEMENT: (
+        "dex left it in place because no generated test checks the column's "
+        "current claim once it goes (the kind is off, the column is not output, "
+        "or the claim gives no test); remove it from the YAML if the old check "
+        "is no longer wanted"
+    ),
+    KEPT_SHARED_YAML: (
+        "dex left it in place because its test list is shared through a YAML "
+        "alias, so removing it would reach another entry; give the column its "
+        "own list and remove it there"
+    ),
+    KEPT_UNSPLICEABLE: (
+        "dex left it in place because its test list is not written in a shape "
+        "dex removes one item from; remove it from the YAML by hand"
+    ),
+}
+
+
 def _stale_note(row: Mapping[str, Any]) -> str:
+    if row.get("status") == "retired":
+        what = "lag" if row["test"] == gt.FRESHNESS else "grain or `by` columns"
+        return (
+            f"'{row['model']}.{row['column']}': this plan removes the {row['test']} "
+            f"test with claim {row['claim']}, which held the column to its old "
+            f"{what}, and keeps the test that checks the claim declared now "
+            f"(claim {row.get('replaced_by')}); the removed test was exactly as "
+            "dex rendered it"
+            + (
+                f"; only {row['model']} loses it: the shared "
+                f"'{mv.split_label(row['model'])[0]}' entry the other versions "
+                "inherit keeps its own"
+                if mv.split_label(row["model"])[1] is not None
+                else ""
+            )
+        )
+    kept = row.get("kept")
+    if kept in _KEPT_NOTES and row["test"] in (gt.FRESHNESS, gt.CONTINUITY):
+        what = (
+            "freshness it no longer declares (its max_lag changed, or was dropped "
+            "for a deadline); it "
+            "still holds the column to the old lag"
+            if row["test"] == gt.FRESHNESS
+            else "continuity it no longer declares (its grain or its `by` columns "
+            "changed); it still "
+            "searches the old buckets"
+        )
+        return (
+            f"'{row['model']}.{row['column']}' lists a {row['test']} test (claim "
+            f"{row['claim']}) for a {what}. {_KEPT_NOTES[kept][0].upper()}"
+            f"{_KEPT_NOTES[kept][1:]}"
+        )
     if row["test"] == gt.FRESHNESS:
         return (
             f"'{row['model']}.{row['column']}' lists a {gt.FRESHNESS} test (claim "
@@ -2130,6 +2208,125 @@ def _stale_column_tests(
                 }
             )
     return out
+
+
+def _retire_stale_column_tests(
+    text: str,
+    model: str,
+    planned: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """``text`` with each stale ``rows`` test Dex can provably replace taken
+    out, and the rows as they then stand (#1551).
+
+    A stale ``dex_freshness`` or ``dex_continuity`` still runs as written, so a
+    loosened lag keeps failing the build on the old one. It is retired, in the
+    same ``schema_yml`` edit that renders its replacement, only where both hold:
+
+    - it is exactly the test Dex renders, claim and all: a claim and nothing
+      else Dex would not write, so it is Dex's and nobody configured it;
+    - the column lists the test the declaration gives now, so the current
+      claim stays checked.
+
+    A retired row reads ``status: retired`` and names the claim that replaces
+    it under ``replaced_by``. Anything else stays listed, ``status: stale``,
+    with ``kept`` saying why (:data:`KEPT_CUSTOMIZED` and the rest), for a
+    reviewer to settle. A hand-written test is never stale to begin with: it
+    carries no cadence tag."""
+
+    if not rows:
+        return text, rows
+    base, version = mv.split_label(model)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        row = dict(row)
+        replacement = next(
+            (
+                g
+                for g in planned
+                if g["test"] == row["test"]
+                and g["enabled"]
+                and g["column"] is not None
+                and str(g["column"]).lower() == str(row["column"]).lower()
+                and _listed_test(text, g) is not None
+            ),
+            None,
+        )
+        if version is None:
+            locate = _column_locator(model, row["column"])
+        else:
+            locate = _version_column_locator(base, version, row["column"])
+        kept, text = _retire_one(text, locate, row, replacement)
+        if kept is None:
+            row["status"] = "retired"
+            row["replaced_by"] = replacement["claim"] if replacement else None
+        else:
+            row["kept"] = kept
+        out.append(row)
+    return text, out
+
+
+def _retire_one(
+    text: str,
+    locate: Any,
+    row: Mapping[str, Any],
+    replacement: Mapping[str, Any] | None,
+) -> tuple[str | None, str]:
+    """``(None, text)`` with the stale test ``row`` names spliced out of the
+    located column's list, or ``(why it was kept, text)`` unchanged."""
+
+    root = _compose(text)
+    column = locate(root)
+    found = _child(column, "data_tests") or _child(column, "tests")
+    if found is None:
+        return KEPT_UNSPLICEABLE, text
+    key, listed = found
+    if row["claim"] is None:
+        # No claim: nothing says the test is Dex's render of a fact.
+        return KEPT_CUSTOMIZED, text
+    items = [
+        item
+        for item in _sequence(listed)
+        if claim_of(_node_value(item)) == row["claim"]
+        and _listed_name(_node_value(item)) == row["test"]
+    ]
+    if len(items) != 1:
+        # Two tests under one claim: which one is Dex's is not settled, so
+        # neither goes.
+        return KEPT_CUSTOMIZED, text
+    [item] = items
+    if not _is_exact_render(_node_value(item), row["test"], row["cadence"]):
+        return KEPT_CUSTOMIZED, text
+    if replacement is None:
+        return KEPT_NO_REPLACEMENT, text
+    if _carries_anchor(root, listed) or _paths(root, listed) > 1:
+        return KEPT_SHARED_YAML, text
+    from .rewrite import _list_item_removal
+
+    try:
+        removal = _list_item_removal(text, key, listed, item, row["model"])
+    except RewriteError:
+        return KEPT_UNSPLICEABLE, text
+    return None, splice(text, [removal])
+
+
+def _is_exact_render(test: Any, name: str, cadence: str) -> bool:
+    """Whether a listed test is byte for byte what Dex renders for its own claim
+    and arguments: the kind's cadence tag, the sampling flag and the claim, with
+    no key a person added (#1551)."""
+
+    claim = claim_of(test)
+    if claim is None or not isinstance(test, Mapping) or len(test) != 1:
+        return False
+    body = test.get(name)
+    if not isinstance(body, Mapping) or set(body) - {"arguments", "config"}:
+        return False
+    arguments = body.get("arguments")
+    if arguments is not None and not isinstance(arguments, Mapping):
+        return False
+    return test == generated_spec(
+        name, cadence=cadence, claim=claim, arguments=arguments or None
+    )
 
 
 def _render(

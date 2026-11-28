@@ -713,8 +713,11 @@ warehouse's clock by more than `max_lag`, or when the column holds no value,
 counting the rows within the limit and never computing the newest value or the
 lag, as `maintain verify`'s
 `freshness_exceeded` judges it; the basis is in the claim and not the test's
-arguments, and a listed one a changed or dropped `max_lag` no longer gives is reported
-`stale` (`freshness_changed`). A `freshness` may state a daily `deadline` instead
+arguments. A listed one a changed `max_lag` no longer gives is `retired` (#1551):
+the plan's diff removes it beside its replacement, where it is exactly as Dex
+rendered it; one someone configured, one a dropped `max_lag` leaves with no
+replacement, or one shared through a YAML alias stays `stale`
+(`freshness_changed`) with `kept` naming why. A `freshness` may state a daily `deadline` instead
 of, or beside, a `max_lag` (#1486; a lag is never read as a deadline), which
 renders no `dex_freshness`. A column declaring `continuity` (the column with
 role `time`: `{grain: day, by: [region]}`, grains `second` to `year`, `week`
@@ -726,7 +729,8 @@ never a date or a key; an edge is never a gap, so the answer does not depend on
 today's date. It has no `maintain verify` twin, so the parity harness holds it to
 its own fixture pairs on every connector, a `by` column the model provably does
 not output renders none (`column_not_output`), and a listed one a changed grain
-or `by` no longer gives is reported `stale` (`continuity_changed`). Every
+or `by` no longer gives is `retired` the same way, or kept `stale`
+(`continuity_changed`). Every
 generated test the YAML holds once the plan lands (`added`, `already_listed`,
 `listed_while_off`) is priced per production run (#1462), since it runs where
 Dex does not: its row's `cost` is `estimated` (the connector's size-based price

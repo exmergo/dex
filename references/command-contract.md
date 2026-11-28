@@ -1679,9 +1679,13 @@ default, or a filter or operator after it is refused. A key naming a location
   date or timestamp errors the test and is `unchecked` (`not_temporal`) in
   `maintain verify`. A listed `dex_freshness` whose claim the column's declared
   freshness no longer gives (its `max_lag` changed, or was dropped for a
-  `deadline`, which renders no `dex_freshness`) is reported `stale`,
-  `reason: freshness_changed`, with a warning, and is never removed; a change
-  of `basis` alone keeps the listed test, which behaves the same. It renders
+  `deadline`, which renders no `dex_freshness`) is retired (#1551): the same
+  `schema_yml` edit that renders its replacement removes it, `status: retired`
+  with `replaced_by` naming the new claim, where it is exactly as Dex rendered
+  it (claim and nothing else) and the replacement is listed. Otherwise it is
+  `stale`, `reason: freshness_changed`, with a warning and `kept`
+  (`customized`, `no_replacement`, `shared_yaml`, `unspliceable`), and stays;
+  a change of `basis` alone keeps the listed test, which behaves the same. It renders
   `dex_continuity` (#1461) under each column declaring `continuity` (the column
   with role `time`, `{grain, by}`; `grain` one of `second`, `minute`, `hour`,
   `day`, `week`, `month`, `quarter`, `year`, default `day`, `week` the ISO week;
@@ -1698,8 +1702,10 @@ default, or a filter or operator after it is refused. A key naming a location
   provably does not output gives `column_not_output`; a `continuity` off a
   `role: time` column, or `by` naming the time column, is refused. A listed
   `dex_continuity` whose claim the declared grain or `by` no longer gives is
-  reported `stale`, `reason: continuity_changed`, with a warning, and is never
-  removed.
+  retired the same way, or kept `stale`, `reason: continuity_changed`, with
+  `kept`. Each is read from the entry as the plan leaves it, so a version that
+  overrides an inherited column retires the copy of the shared test it carried
+  into its own entry, and the other versions keep theirs.
   The plan writes each
   kind's generic test macro as a `macro_sql` diff where the project defines none; a `macro_sql` file may hold
   `{% test %}` blocks beside its macros, as dbt reads them from macro paths.
