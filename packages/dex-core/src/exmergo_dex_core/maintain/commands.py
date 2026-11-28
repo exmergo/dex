@@ -766,7 +766,9 @@ def schema_drift(
     drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
-    by_axis = _record_axes(store, snap, connector, {"schema": (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {"schema": (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
         checked,
@@ -895,7 +897,9 @@ def grain_drift(
     findings = left.findings(findings)
     drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
-    by_axis = _record_axes(store, snap, connector, {"grain": (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {"grain": (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
         checked,
@@ -2458,7 +2462,11 @@ def check(
         if project_available:
             by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
         axis_results = _record_axes(
-            store, snap, connector, {a: (f, scope_names) for a, f in by_axis.items()}
+            store,
+            snap,
+            connector,
+            {a: (f, scope_names) for a, f in by_axis.items()},
+            left=left,
         )
         result = _drift_result(axis_results, checked, store, warnings=warnings)
         result.declaration_drift = declaration_status
@@ -2494,7 +2502,11 @@ def check(
     if project_available:
         by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
     axis_results = _record_axes(
-        store, snap, connector, {a: (f, scope_names) for a, f in by_axis.items()}
+        store,
+        snap,
+        connector,
+        {a: (f, scope_names) for a, f in by_axis.items()},
+        left=left,
     )
     result = _drift_result(axis_results, checked, store, warnings=warnings)
     result.declaration_drift = declaration_status
@@ -3025,7 +3037,9 @@ def _detect_free_axis(
     drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
-    by_axis = _record_axes(store, snap, connector, {axis: (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {axis: (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
         checked,
@@ -3088,15 +3102,27 @@ def _resolve_scope(
     return drift_mod.resolve_scope(scope_names, identifiers)
 
 
+#: The axes that read the warehouse's relations, and so leave the Elementary
+#: package's out (#1613); the semantic axis reads the project's definitions.
+_WAREHOUSE_AXES = frozenset({"schema", "volume", "grain"})
+
+
 def _record_axes(
     store: MaintainStore,
     snap: snapshot_mod.Snapshot,
     connector: str | None,
     results: dict[str, tuple[list[drift_mod.DriftFinding], list[str]]],
+    *,
+    left: package_mod.LeftOut = package_mod.NOTHING,
 ) -> dict[str, drift_mod.AxisResult]:
     """Merge this run's axes into the stored drift report. Axes merge across runs so
     a focused detector refreshes only itself, but never across baselines:
-    findings measured against an older snapshot are dropped wholesale."""
+    findings measured against an older snapshot are dropped wholesale.
+
+    ``left`` is what this run left out of the warehouse axes (#1613). A warehouse
+    axis it did not run keeps its findings, less those on a left-out relation, so
+    an axis an earlier ``--include-elementary`` run recorded does not hand
+    ``reconcile`` the package's findings after a run that left them out."""
 
     report = _stored_drift(store)
     if report is None or report.snapshot_created_at != snap.created_at:
@@ -3110,6 +3136,11 @@ def _record_axes(
             run_at=run_at, scope=scope_names or None, findings=findings
         )
         report.axes[axis] = current[axis]
+    if left:
+        for axis in _WAREHOUSE_AXES - set(results):
+            kept = report.axes.get(axis)
+            if kept is not None:
+                kept.findings = left.findings(kept.findings)
     store.save_drift(report)
     return current
 

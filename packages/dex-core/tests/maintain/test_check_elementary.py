@@ -453,3 +453,35 @@ def test_a_semantic_join_onto_a_left_out_relation_is_never_described():
     assert package in described
     assert [c.relationship.to_dataset for c in plan.declared_join_checks] == [package]
     assert [c.identifier for c in plan.join_cardinality_checks] == [package]
+
+
+def test_a_run_that_leaves_them_out_drops_them_from_axes_it_did_not_run(
+    elementary_repo,
+):
+    """An earlier ``--include-elementary`` grain run recorded package findings.
+    A later ``maintain schema`` leaves the package out and runs only the schema
+    axis, so the stored grain axis is kept, but without the package's findings,
+    and ``reconcile`` reads none of them. Its project findings stay."""
+
+    rc, payload = elementary_repo.dex("maintain", "grain", "--include-elementary")
+    assert rc == 0 and _on_package(payload), payload
+    rc, _ = elementary_repo.dex("maintain", "schema")
+    assert rc == 0
+    stored = json.loads(
+        (elementary_repo.root / ".dex" / "drift.json").read_text("utf-8")
+    )
+    assert "grain" in stored["axes"]
+    for axis in stored["axes"].values():
+        assert all(f.get("identifier") not in _package_ids() for f in axis["findings"])
+
+    # Recorded without a left-out run in between, the include run's findings
+    # stay, as they did before #1613.
+    rc, _ = elementary_repo.dex("maintain", "grain", "--include-elementary")
+    rc, _ = elementary_repo.dex("maintain", "schema", "--include-elementary")
+    stored = json.loads(
+        (elementary_repo.root / ".dex" / "drift.json").read_text("utf-8")
+    )
+    assert any(
+        f.get("identifier") in _package_ids()
+        for f in stored["axes"]["grain"]["findings"]
+    )
