@@ -85,7 +85,19 @@ class LeftOut:
         return snap.model_copy(update={"warehouse": warehouse})
 
     def findings(self, findings: Iterable[DriftFinding]) -> list[DriftFinding]:
-        return [f for f in findings if self.keeps(f.identifier)]
+        """``findings`` less any on a left-out relation: its own identifier, or
+        either end of the join it reports (``from_dataset``, ``to_dataset``),
+        the rule :meth:`snapshot` applies to the baseline's joins."""
+
+        def kept(finding: DriftFinding) -> bool:
+            ends = [finding.identifier]
+            for key in ("from_dataset", "to_dataset"):
+                end = (finding.data or {}).get(key)
+                if isinstance(end, str):
+                    ends.append(end)
+            return all(self.keeps(end) for end in ends)
+
+        return [f for f in findings if kept(f)]
 
     def excluded(self) -> ExcludedObjects:
         return self.tables.excluded()

@@ -485,3 +485,92 @@ def test_a_run_that_leaves_them_out_drops_them_from_axes_it_did_not_run(
         f.get("identifier") in _package_ids()
         for f in stored["axes"]["grain"]["findings"]
     )
+
+
+def test_a_join_with_either_end_left_out_is_skipped_and_its_findings_dropped():
+    """A ``many_to_one`` join from a package relation onto a project one checks
+    the project side's key, but the join is the package's, so it is skipped
+    whole, and the project side is not described for it. A stored join finding
+    whose other end is left out is dropped, as the baseline's joins are."""
+
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+    from exmergo_dex_core.maintain import drift
+    from exmergo_dex_core.maintain.snapshot import (
+        RelationshipDef,
+        SemanticLayerSnapshot,
+        SemanticModelDef,
+        Snapshot,
+    )
+
+    package = f"{PACKAGE}.dbt_run_results"
+    own = "warehouse.main.orders"
+    described: list[str] = []
+
+    def meta(identifier: str) -> ObjectMeta:
+        return ObjectMeta(
+            identifier=identifier,
+            object_type="table",
+            schema=identifier.split(".")[1],
+            name=identifier.rpartition(".")[2],
+            row_count=20,
+            byte_size=None,
+            column_count=2,
+        )
+
+    class Adapter:
+        def list_objects(self):
+            return [meta(package), meta(own)]
+
+        def table_metadata(self, identifier):
+            described.append(identifier)
+            return meta(identifier), [
+                ColumnMeta(name="id", data_type="INTEGER", nullable=True, ordinal=0),
+                ColumnMeta(name="k", data_type="INTEGER", nullable=True, ordinal=1),
+            ]
+
+        def distinct_combination_counts(self, *args, **kwargs):  # pragma: no cover
+            raise AssertionError("planning scans nothing")
+
+    semantic = SemanticLayerSnapshot(
+        vendor="cube",
+        relationships_and_keys_captured=True,
+        relationship_cardinality_captured=True,
+        semantic_models=[
+            SemanticModelDef(name="orders", relation=own, content_sha256="a"),
+            SemanticModelDef(name="runs", relation=package, content_sha256="b"),
+        ],
+        relationships=[
+            RelationshipDef(
+                name="runs_orders",
+                model="runs",
+                to_model="orders",
+                column_pairs=[("id", "k")],
+                cardinality="many_to_one",
+                content_sha256="c",
+            )
+        ],
+    )
+    snap = Snapshot(created_at="2026-11-28T00:00:00+00:00")
+    plan = drift.grain_plan(
+        Adapter(), snap, None, None, semantic, excluded=frozenset({package.lower()})
+    )
+    assert plan.join_cardinality_checks == []
+    assert plan.declared_join_checks == []
+    assert described == [], described
+
+    plan = drift.grain_plan(Adapter(), snap, None, None, semantic)
+    assert [c.identifier for c in plan.join_cardinality_checks] == [own]
+
+    left = package_relations.LeftOut(
+        elementary.ElementaryTables(identifiers=(package,)),
+        frozenset({package.lower()}),
+    )
+    onto = drift.DriftFinding(
+        axis="grain",
+        code="join_orphans_increased",
+        identifier=own,
+        detail="x",
+        data={"from_dataset": own, "to_dataset": package},
+    )
+    plain = drift.DriftFinding(axis="grain", code="no_rows", identifier=own, detail="y")
+    assert left.findings([onto, plain]) == [plain]

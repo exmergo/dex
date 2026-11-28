@@ -1578,6 +1578,15 @@ def _join_cardinality_checks(
         if rel.cardinality is None:
             unchecked.append(rel.name)
             continue
+        # A join either end of which the caller left out (#1613) is skipped
+        # whole, as the baseline's joins are, before either side is described.
+        if excluded and any(
+            identifier.lower() in excluded
+            for name in (rel.model, rel.to_model)
+            if name in models
+            for identifier in _matched_identifier(models[name], known)
+        ):
+            continue
         sides: list[tuple[str, list[str]]] = []
         if rel.cardinality in ("many_to_one", "one_to_one"):
             sides.append((rel.to_model, [to for _frm, to in rel.column_pairs]))
