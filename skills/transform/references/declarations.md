@@ -843,8 +843,11 @@ the new test removes the old one, reported `retired`
 naming both claims. Dex retires only what is provably its own and replaced:
 
 - the old test is exactly what Dex renders, its claim and nothing a person
-  added (a `severity`, a `where`, another tag or meta key, a `name`);
-- the column lists the test the declaration gives now.
+  added (a `severity`, a `where`, another tag or meta key, a `name`), with
+  the arguments its claim was derived from (an edited `max_lag_seconds` under
+  the old claim is someone's check);
+- the column lists the test the declaration gives now, and it runs (not
+  `enabled: false`, nor an `enabled` dbt renders per target).
 
 Anything else stays listed and is reported `stale` with `kept` saying why:
 `customized` (configured by someone, or carrying no claim), `no_replacement`

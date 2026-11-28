@@ -176,6 +176,39 @@ def test_a_test_someone_configured_is_kept_and_named_for_review():
     assert any("configuration dex did not write" in note for note in notes)
 
 
+def test_an_edited_lag_under_the_old_claim_is_kept_as_someones_check():
+    # A person changed the old test's lag in place and left Dex's claim: the
+    # test no longer checks the fact its claim names, so it is theirs.
+    once, _, _ = _render(None, _freshness("2d"))
+    edited = once.replace("max_lag_seconds: 172800", "max_lag_seconds: 86400")
+    assert edited != once
+    twice, generated, _ = _render(edited, _freshness("5d"))
+
+    assert sorted(_lags(twice)) == [86400, 5 * 86400]
+    assert ("stale", "freshness_changed", declarations_mod.KEPT_CUSTOMIZED) in (
+        _statuses(generated)
+    )
+
+
+@pytest.mark.parametrize("enabled", ["false", "\"{{ target.name == 'prod' }}\""])
+def test_a_disabled_replacement_does_not_retire_the_running_test(enabled):
+    # Both tests listed, the new one switched off by hand: removing the old one
+    # would leave the column unchecked.
+    loosened, _, _ = _render(None, _freshness("5d"))
+    disabled = loosened.replace(
+        "                tags:\n",
+        f"                enabled: {enabled}\n                tags:\n",
+    )
+    both = _with_old_test(disabled, "2d")
+    text, generated, notes = _render(both, _freshness("5d"))
+
+    assert sorted(_lags(text)) == [2 * 86400, 5 * 86400]
+    assert ("stale", "freshness_changed", declarations_mod.KEPT_NO_REPLACEMENT) in (
+        _statuses(generated)
+    )
+    assert any("no generated test checks" in note for note in notes)
+
+
 def test_a_hand_written_freshness_test_is_never_touched():
     content = (
         "version: 2\n"

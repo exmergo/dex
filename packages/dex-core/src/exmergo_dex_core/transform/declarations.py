@@ -2248,7 +2248,7 @@ def _retire_stale_column_tests(
                 and g["enabled"]
                 and g["column"] is not None
                 and str(g["column"]).lower() == str(row["column"]).lower()
-                and _listed_test(text, g) is not None
+                and _runs(_listed_test(text, g))
             ),
             None,
         )
@@ -2295,7 +2295,9 @@ def _retire_one(
         # neither goes.
         return KEPT_CUSTOMIZED, text
     [item] = items
-    if not _is_exact_render(_node_value(item), row["test"], row["cadence"]):
+    if not _is_exact_render(
+        _node_value(item), row["test"], row["cadence"], row["model"], row["column"]
+    ):
         return KEPT_CUSTOMIZED, text
     if replacement is None:
         return KEPT_NO_REPLACEMENT, text
@@ -2310,10 +2312,31 @@ def _retire_one(
     return None, splice(text, [removal])
 
 
-def _is_exact_render(test: Any, name: str, cadence: str) -> bool:
+def _runs(test: Any) -> bool:
+    """Whether a listed test is there and runs: one whose ``enabled`` is
+    anything but a literal true (``false``, or a Jinja expression dbt renders
+    per target) is no replacement for a test that runs (#1551)."""
+
+    if not isinstance(test, Mapping) or len(test) != 1:
+        return False
+    body = next(iter(test.values()))
+    if not isinstance(body, Mapping):
+        return False
+    config = body.get("config")
+    for holder in (config if isinstance(config, Mapping) else {}, body):
+        if "enabled" in holder and holder["enabled"] is not True:
+            return False
+    return True
+
+
+def _is_exact_render(
+    test: Any, name: str, cadence: str, model: str, column: str
+) -> bool:
     """Whether a listed test is byte for byte what Dex renders for its own claim
     and arguments: the kind's cadence tag, the sampling flag and the claim, with
-    no key a person added (#1551)."""
+    no key a person added, and arguments that are the ones its claim was
+    derived from, so an edited ``max_lag_seconds`` under the old claim is
+    someone's check, not Dex's render (#1551)."""
 
     claim = claim_of(test)
     if claim is None or not isinstance(test, Mapping) or len(test) != 1:
@@ -2324,9 +2347,62 @@ def _is_exact_render(test: Any, name: str, cadence: str) -> bool:
     arguments = body.get("arguments")
     if arguments is not None and not isinstance(arguments, Mapping):
         return False
+    if claim not in _claims_for_arguments(name, model, column, arguments or {}):
+        return False
     return test == generated_spec(
         name, cadence=cadence, claim=claim, arguments=arguments or None
     )
+
+
+def _claims_for_arguments(
+    name: str, model: str, column: str, arguments: Mapping[str, Any]
+) -> set[str]:
+    """Every claim id Dex derives for a ``dex_freshness`` or ``dex_continuity``
+    rendered with ``arguments`` on ``column``: under the model's label and, for
+    a version, under the shared entry's name it may have carried the test from;
+    for freshness under either basis, which is in the claim and not the
+    arguments. Empty where the arguments are not a shape Dex renders."""
+
+    labels = {model, mv.split_label(model)[0]}
+    out: set[str] = set()
+    if name == gt.FRESHNESS:
+        seconds = arguments.get("max_lag_seconds")
+        if set(arguments) != {"max_lag_seconds"} or type(seconds) is not int:
+            return out
+        for label in labels:
+            for basis in ("business", "capture"):
+                out.add(
+                    claim_id(
+                        label,
+                        "freshness",
+                        [column],
+                        {"check": name, "max_lag_seconds": seconds, "basis": basis},
+                    )
+                )
+    elif name == gt.CONTINUITY:
+        grain = arguments.get("grain")
+        by = arguments.get("by", [])
+        if (
+            not isinstance(grain, str)
+            or set(arguments) - {"grain", "by"}
+            or not isinstance(by, list)
+            or not all(isinstance(key, str) for key in by)
+        ):
+            return out
+        for label in labels:
+            out.add(
+                claim_id(
+                    label,
+                    "continuity",
+                    [column, *sorted(by, key=str.lower)],
+                    {
+                        "check": name,
+                        "grain": grain,
+                        "by": sorted(key.lower() for key in by),
+                    },
+                )
+            )
+    return out
 
 
 def _render(
