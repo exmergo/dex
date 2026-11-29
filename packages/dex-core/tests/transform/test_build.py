@@ -2634,6 +2634,8 @@ def test_compile_estimate_forwards_statement_caps_to_dbt_compile(
         "DEX_CLICKHOUSE_MAX_EXECUTION_TIME": "60",
         "DEX_CLICKHOUSE_MAX_BYTES_TO_READ": str(60 * 200 * 1024 * 1024),
     }
+    # dbt compile writes a manifest beside its run results.
+    _write_manifest(dbt_project_dir, {})
     _compile_runner(
         monkeypatch,
         dbt_project_dir,
@@ -2852,6 +2854,29 @@ def test_compile_estimate_skips_and_notes_unpriceable_nodes(
     # The same, in structured form, so a caller need not read the note (#1099).
     assert complete is False
     assert excluded == ("mart_b",)
+
+
+def test_compile_estimate_without_compile_artifacts_is_not_complete(
+    dbt_project_dir: Path, monkeypatch
+):
+    """A compile that exits zero yet leaves no run_results.json to read priced
+    nothing: an empty zero, not a complete one (#1099)."""
+
+    import subprocess
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+
+    def fake(timeout: float, cwd, env=None):
+        return lambda argv: subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(build_mod, "_default_runner", fake)
+    estimate = build_mod.compile_estimate(
+        dbt_project_dir, _EstimatingAdapter(), target="dev", overhead=60.0
+    )
+    assert estimate.complete is False
+    assert estimate.total == 60.0
+    assert estimate.per_node == {build_mod.UPTIME_LINE: 60.0}
+    assert any("no run_results.json" in n for n in estimate.notes)
 
 
 def test_compile_estimate_raises_when_compile_fails(dbt_project_dir: Path, monkeypatch):

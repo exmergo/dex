@@ -2272,6 +2272,17 @@ def compile_estimate(
         return _unestimated()
 
     compiled = _compiled_nodes(artifacts)
+    if compiled is None:
+        lines = {UPTIME_LINE: overhead} if overhead > 0 else {}
+        return BuildEstimate(
+            max(overhead, 0.0),
+            lines,
+            [
+                "dbt compile left no run_results.json or manifest.json to price "
+                "the build from; build cost not priced upfront"
+            ],
+            complete=False,
+        )
     total = 0.0
     per_node: dict[str, float] = {}
     skipped: list[str] = []
@@ -2596,10 +2607,22 @@ def dynamic_bound_nodes(
     return bounded
 
 
-def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]]:
-    """The (label, compiled SQL) of each priced node dbt just compiled."""
+def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]] | None:
+    """The (label, compiled SQL) of each priced node dbt just compiled.
 
+    ``None`` where the compile left no ``run_results.json`` or
+    ``manifest.json`` to read, so a caller cannot take "nothing to price" for
+    "everything priced" (#1099).
+    """
+
+    if not _compile_artifacts_present(artifacts):
+        return None
     return [(label, code) for label, _node, code in _priced_manifest_nodes(artifacts)]
+
+
+def _compile_artifacts_present(artifacts: Path) -> bool:
+    paths = artifact_paths(artifacts)
+    return paths.run_results.is_file() and paths.manifest.is_file()
 
 
 def _priced_manifest_nodes(artifacts: Path) -> list[tuple[str, dict[str, Any], str]]:
