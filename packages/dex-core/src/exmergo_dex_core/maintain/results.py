@@ -77,6 +77,11 @@ class SnapshotResult(Result):
     #: ``True`` only when `--project-only` retained the previously measured
     #: warehouse side instead of opening a warehouse connection.
     warehouse_carried_forward: bool = False
+    #: What a cache-pinned snapshot checked about the profiles it pinned, and
+    #: which no longer described their relation (#1518): see
+    #: :class:`~.stale_profiles.ProfileCheck`. ``None`` where the baseline was
+    #: not pinned from the cache (metadata, or carried forward).
+    profile_check: dict[str, Any] | None = None
     transform_layer: LayerFingerprint | None = None
     semantic_layer: LayerFingerprint | None = None
 
@@ -91,6 +96,7 @@ class SnapshotResult(Result):
                 "column_detail_count": self.column_detail_count,
                 "cache_updated_at": self.cache_updated_at,
                 "carried_forward": self.warehouse_carried_forward,
+                "profile_check": self.profile_check,
             },
             "transform_layer": (
                 self.transform_layer.transform_data()
