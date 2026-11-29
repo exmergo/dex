@@ -2045,8 +2045,8 @@ default, or a filter or operator after it is refused. A key naming a location
   `build_nodes` where a compiled node's dry run failed (the warning naming the
   nodes and calling the total a partial floor stays), and `verification` where
   a `--verify` phase could not be priced upfront. `cost.estimate_quality` follows
-  the list: `approximate` for a partial total and `unknown` for a total of zero,
-  never `exact`. `data.unpriced` stays the Elementary record and is absent
+  the list: `exact` becomes `approximate` (an `unknown` stays `unknown`), a total
+  of zero becomes `unknown`, and neither is ever `exact`. `data.unpriced` stays the Elementary record and is absent
   without the package.
   A project without the package gets no Elementary code, so a build that also
   priced every node and phase reports `cost.unpriced: null`. One

@@ -610,10 +610,12 @@ Runs `dbt build` against a dev target, with a cost preflight first.
   compiled node could not be priced (on a cold dev target, the tests and models
   whose inputs the build has not created yet), and `verification` where a
   `--verify` phase could not be priced before the build. `cost.estimate_quality`
-  follows: while the list is not empty, `approximate` for a partial total and
-  `unknown` for a total of zero. With the list empty the connector's own verdict
-  stands, a zero included, so `exact` means nothing was left out. Relay the estimate as a floor whenever the
-  list is not empty; a warm rebuild prices what the cold one could not.
+  follows: while the list is not empty, `exact` becomes `approximate` (an
+  `unknown` stays `unknown`), and a total of zero becomes `unknown`. With the
+  list empty the connector's own verdict stands, a zero included, so `exact`
+  means nothing was left out. Whenever the list is not empty, tell the user the
+  estimate leaves that work out. It is a floor unless `data.upper_bounds` names
+  lines that overstate it; a warm rebuild prices what the cold one could not.
 - `cost.unpriced` says the estimate is a floor (#1309): where the Elementary
   package runs its hooks (`elementary_hooks`), its monitoring tests
   (`elementary_monitoring_tests`, each with the `days_back` window it reads) or
