@@ -583,7 +583,9 @@ def _check_pinned_profiles(
         except (ProjectError, RepoRootRequiredError):
             check.builds_reason = "no_project"
         else:
-            builds, check.builds_reason = stale_mod.last_builds(project_dir, connector)
+            builds, check.builds_reason, check.unattributed_builds = (
+                stale_mod.last_builds(project_dir, connector)
+            )
             if builds is not None:
                 check.builds_status = "checked"
                 check.built_relations = len(builds)

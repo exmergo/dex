@@ -147,7 +147,11 @@ def test_a_profile_older_than_the_relations_last_build_says_so(maintain_repo):
 
     payload = maintain_repo.snapshot()
     check = payload["data"]["baseline"]["profile_check"]
-    assert check["builds"] == {"status": "checked", "built_relations": 1}
+    assert check["builds"] == {
+        "status": "checked",
+        "built_relations": 1,
+        "unattributed": 0,
+    }
     (stale,) = check["stale"]
     assert stale == {
         "identifier": STG,
@@ -255,13 +259,14 @@ def test_a_bigquery_relation_name_matches_the_cached_identifier(tmp_path):
     (target / "manifest.json").write_text(
         json.dumps(
             {
+                "metadata": {"invocation_id": "a"},
                 "nodes": {
                     uid: {
                         "resource_type": "model",
                         "relation_name": "`acme-data`.`dev_ds`.`stg_orders`",
                     },
                     "test.shop.unique_x": {"resource_type": "test"},
-                }
+                },
             }
         ),
         encoding="utf-8",
@@ -280,7 +285,7 @@ def test_a_bigquery_relation_name_matches_the_cached_identifier(tmp_path):
         encoding="utf-8",
     )
 
-    builds, reason = last_builds(tmp_path, "bigquery")
+    builds, reason, _unattributed = last_builds(tmp_path, "bigquery")
     assert reason is None
     assert builds == {"acme-data.dev_ds.stg_orders": "2026-01-02T00:00:00Z"}
 
@@ -320,13 +325,20 @@ def test_only_redshift_serverless_counts_as_a_billed_catalog(monkeypatch):
     assert metadata_read_billed(engine, "duckdb") is False
 
 
-def _project_with_runs(tmp_path, nodes: dict, rows: list[dict]):
+def _project_with_runs(
+    tmp_path, nodes: dict, rows: list[dict], *, manifest_invocation: str = "a"
+):
     target = tmp_path / "target"
     target.mkdir(exist_ok=True)
     (tmp_path / "dbt_project.yml").write_text(
         'name: shop\nversion: "1.0.0"\nprofile: shop\n', encoding="utf-8"
     )
-    (target / "manifest.json").write_text(json.dumps({"nodes": nodes}), "utf-8")
+    (target / "manifest.json").write_text(
+        json.dumps(
+            {"metadata": {"invocation_id": manifest_invocation}, "nodes": nodes}
+        ),
+        "utf-8",
+    )
     (target / "run_results.json").write_text(
         json.dumps(
             {
@@ -360,7 +372,7 @@ def test_a_build_counts_against_the_relation_it_wrote_not_todays_manifest(tmp_pa
             {"unique_id": "test.shop.unique_orders_id", "status": "pass"},
         ],
     )
-    builds, _reason = last_builds(tmp_path, "duckdb")
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
     assert builds == {"wh.dev.orders": "2026-01-02T00:00:00Z"}
 
 
@@ -373,7 +385,7 @@ def test_a_row_with_no_relation_falls_back_to_the_manifest(tmp_path):
         {uid: {"resource_type": "model", "relation_name": '"wh"."main"."Orders"'}},
         [{"unique_id": uid, "status": "success"}],
     )
-    builds, _reason = last_builds(tmp_path, "duckdb")
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
     # DuckDB matches names case-insensitively, so the key is lowered.
     assert builds == {"wh.main.orders": "2026-01-02T00:00:00Z"}
 
@@ -456,5 +468,56 @@ def test_a_failed_attempt_after_a_rebuild_does_not_hide_the_rebuild(tmp_path):
     )
     record_node_runs(target)
 
-    builds, _reason = last_builds(tmp_path, "duckdb")
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
     assert builds == {"wh.main.orders": "2026-01-02T00:00:00Z"}
+
+
+def test_a_row_with_no_relation_is_not_read_through_another_runs_manifest(tmp_path):
+    """Today's manifest may be another target's: leave the build out, counted."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."prod"."orders"'}},
+        [{"unique_id": uid, "status": "success"}],
+        manifest_invocation="a-later-parse",
+    )
+    builds, reason, unattributed = last_builds(tmp_path, "duckdb")
+    assert (builds, reason, unattributed) == ({}, None, 1)
+
+
+def test_a_success_on_another_relation_does_not_hide_the_first(tmp_path):
+    """One node built for dev, then prod, then failed: both builds stand."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+    from exmergo_dex_core.transform.node_record import record_node_runs
+
+    uid = "model.shop.orders"
+    target = tmp_path / "target"
+
+    def run(invocation: str, stamp: str, status: str, relation: str | None):
+        row = {"unique_id": uid, "status": status}
+        if relation:
+            row["relation_name"] = relation
+        _project_with_runs(
+            tmp_path,
+            {uid: {"resource_type": "model", "relation_name": '"wh"."prod"."orders"'}},
+            [row],
+            manifest_invocation=invocation,
+        )
+        document = json.loads((target / "run_results.json").read_text("utf-8"))
+        document["metadata"] = {"invocation_id": invocation, "generated_at": stamp}
+        (target / "run_results.json").write_text(json.dumps(document), "utf-8")
+        record_node_runs(target)
+
+    run("a", "2026-01-01T00:00:00Z", "success", '"wh"."dev"."orders"')
+    run("b", "2026-01-02T00:00:00Z", "success", '"wh"."prod"."orders"')
+    run("c", "2026-01-03T00:00:00Z", "error", None)
+
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
+    assert builds == {
+        "wh.dev.orders": "2026-01-01T00:00:00Z",
+        "wh.prod.orders": "2026-01-02T00:00:00Z",
+    }

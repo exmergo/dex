@@ -94,14 +94,16 @@ def record_node_runs(directory: Path | str) -> None:
         # a failed rebuild replaces nothing, so the relation still holds what
         # the last success wrote, and a reader asking when it was last rebuilt
         # (`maintain snapshot`) must not lose that to the failure.
+        # Kept per relation: a node built for one target and then another
+        # rebuilt two relations, and the second does not replace the first.
+        successes = _successes(held)
         if entry["status"] == "success":
-            entry["last_success"] = {
-                key: entry[key]
-                for key in ("invocation_id", "generated_at", "relation_name")
-                if key in entry
+            successes[str(entry.get("relation_name") or "")] = {
+                "invocation_id": entry["invocation_id"],
+                "generated_at": entry["generated_at"],
             }
-        elif held is not None and isinstance(held.get("last_success"), dict):
-            entry["last_success"] = held["last_success"]
+        if successes:
+            entry["successes"] = successes
         nodes[uid] = entry
         changed = True
     if not changed:
@@ -123,22 +125,38 @@ def record_node_runs(directory: Path | str) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def recorded_successes(directory: Path) -> list[dict[str, Any]]:
-    """Each node's latest successful attempt in ``directory``'s record.
+def _successes(entry: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    held = (entry or {}).get("successes")
+    if not isinstance(held, dict):
+        return {}
+    return {
+        str(relation): dict(success)
+        for relation, success in held.items()
+        if isinstance(success, dict)
+    }
 
-    Items are ``{"unique_id", "generated_at", "relation_name"}`` (the relation
-    only where the run recorded one). A later failed attempt does not hide one.
+
+def recorded_successes(directory: Path) -> list[dict[str, Any]]:
+    """Each node's latest successful attempt per relation in ``directory``.
+
+    Items are ``{"unique_id", "invocation_id", "generated_at",
+    "relation_name"}``, the relation only where the run recorded one. A later
+    failed attempt, or a success on another relation, does not hide one.
     """
 
     out: list[dict[str, Any]] = []
     for uid, entry in _load(directory / RECORD).items():
-        success = entry.get("last_success")
-        if not isinstance(success, dict) or not success.get("generated_at"):
-            continue
-        item = {"unique_id": uid, "generated_at": str(success["generated_at"])}
-        if isinstance(success.get("relation_name"), str):
-            item["relation_name"] = success["relation_name"]
-        out.append(item)
+        for relation, success in _successes(entry).items():
+            if not success.get("generated_at"):
+                continue
+            item: dict[str, Any] = {
+                "unique_id": uid,
+                "invocation_id": success.get("invocation_id"),
+                "generated_at": str(success["generated_at"]),
+            }
+            if relation:
+                item["relation_name"] = relation
+            out.append(item)
     return out
 
 

@@ -2578,7 +2578,8 @@ next `maintain check` report the columns the plan shipped as `column_added`
 `maintain snapshot` compares each cached profile's columns (names, types,
 nullability) with the relation's table metadata, the free read the schema axis
 makes, and reads the dbt runs on disk and Dex's node record, each build counted against the
-relation each run recorded (the manifest's, for a row that recorded none). A
+relation each run recorded (the manifest's only for the invocation that wrote
+it; any other build is left out and counted under `builds.unattributed`). A
 profile whose columns moved is `schema_changed`: it is
 pinned from the metadata, which is what the schema and volume axes compare
 against, without the keys and distinct counts that described the relation

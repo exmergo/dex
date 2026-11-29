@@ -101,6 +101,9 @@ class ProfileCheck:
     builds_status: str = "unchecked"
     builds_reason: str | None = None
     built_relations: int = 0
+    #: Successful builds whose run recorded no relation and whose invocation did
+    #: not write the manifest read: left out rather than guessed at.
+    unattributed_builds: int = 0
     stale: list[StaleProfile] = field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
@@ -113,6 +116,7 @@ class ProfileCheck:
         builds: dict[str, Any] = {"status": self.builds_status}
         if self.builds_status == "checked":
             builds["built_relations"] = self.built_relations
+            builds["unattributed"] = self.unattributed_builds
         else:
             builds["reason"] = self.builds_reason
         listed = self.stale[:STALE_LIST_CAP]
@@ -233,7 +237,7 @@ def _key(connector: str | None, identifier: str) -> str:
 
 def last_builds(
     project_dir: Path, connector: str | None
-) -> tuple[dict[str, str] | None, str | None]:
+) -> tuple[dict[str, str] | None, str | None, int]:
     """Each built relation's last successful build time, or why none was read.
 
     Keys are relation identifiers folded as :func:`_key` folds them. A node is
@@ -242,16 +246,24 @@ def last_builds(
     that run recorded (``relation_name`` on its result row, kept in Dex's node
     record too), so a later ``dbt parse`` for another target cannot move an
     earlier build onto a relation it never wrote. The newest manifest names it
-    only for a row that recorded none.
+    only for a row of the invocation that wrote that manifest; any other row
+    that recorded no relation (an older dbt, or a node record written before
+    Dex kept the relation) is left out and counted, the third value returned,
+    since today's manifest may name another target's relation.
     """
 
     from ..transform.artifact_runtime import building_runs
-    from .verify import _manifest_nodes
+    from .verify import _manifest_document
 
     try:
-        nodes = _manifest_nodes(project_dir)
+        manifest = _manifest_document(project_dir)
     except (OSError, ValueError):
-        nodes = None
+        manifest = None
+    nodes = manifest.get("nodes", {}) if manifest is not None else None
+    raw_meta = manifest.get("metadata") if manifest is not None else None
+    manifest_invocation = (
+        raw_meta.get("invocation_id") if isinstance(raw_meta, dict) else None
+    )
     from ..dbt_project import strip_relation_quoting
 
     relations: dict[str, str] = {}
@@ -275,37 +287,44 @@ def last_builds(
     # Each directory's record also keeps every node's latest success, which a
     # later failed attempt replaced in both the run results and the record's
     # latest-attempt entry.
-    rows: list[tuple[str, dict]] = [
-        (run.generated_at, row)
+    rows: list[tuple[str, str | None, dict]] = [
+        (run.generated_at, run.invocation_id, row)
         for run in runs
         for row in run.document.get("results") or []
         if run.generated_at and isinstance(row, dict)
     ]
     for directory in dict.fromkeys(run.directory for run in runs):
         rows.extend(
-            (success["generated_at"], {**success, "status": "success"})
+            (
+                success["generated_at"],
+                success.get("invocation_id"),
+                {**success, "status": "success"},
+            )
             for success in recorded_successes(directory)
         )
-    for stamp, row in rows:
+    unattributed: set[tuple[str, str]] = set()
+    for stamp, invocation, row in rows:
         uid = str(row.get("unique_id") or "")
         if uid.split(".", 1)[0] not in _RELATION_TYPES:
             continue
         if str(row.get("status") or "").lower() != "success":
             continue
         recorded = row.get("relation_name")
-        relation = (
-            _key(connector, strip_relation_quoting(recorded))
-            if isinstance(recorded, str) and recorded
-            else relations.get(uid)
-        )
+        if isinstance(recorded, str) and recorded:
+            relation: str | None = _key(connector, strip_relation_quoting(recorded))
+        elif invocation and invocation == manifest_invocation:
+            relation = relations.get(uid)
+        else:
+            unattributed.add((uid, stamp))
+            continue
         if relation is None:
             continue
         held = built.get(relation)
         if held is None or _later(stamp, held):
             built[relation] = stamp
     if nodes is None and not built:
-        return None, "no_manifest"
-    return built, None
+        return None, "no_manifest", 0
+    return built, None, len(unattributed)
 
 
 def _later(left: str, right: str) -> bool:
