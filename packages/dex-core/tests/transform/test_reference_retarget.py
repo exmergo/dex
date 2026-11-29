@@ -227,7 +227,61 @@ def test_a_stale_render_beside_a_test_on_the_new_parent_is_left_and_named():
 
     assert _relationships(out) == _relationships(both)
     [note] = notes
-    assert "dim_customers.customer_id beside one that already checks" in note
+    assert "dim_customers.customer_id beside one that checks" in note
+
+
+def test_a_render_whose_arguments_were_already_moved_by_hand_gets_the_new_claim():
+    # Someone pointed the test at the new parent and kept the old claim: the
+    # test itself is no second test, so it takes the claim, with no note.
+    first = _render(None, "dim_customers.customer_id")
+    moved = first.replace("ref('dim_customers')", "ref('dim_accounts')").replace(
+        "field: customer_id", "field: account_id"
+    )
+    notes: list[str] = []
+
+    out = _render(moved, "dim_accounts.account_id", notes)
+
+    [test] = _relationships(out)
+    assert test["arguments"] == {"to": "ref('dim_accounts')", "field": "account_id"}
+    assert claim_of({"relationships": test}) == _claim("dim_accounts.account_id")
+    assert notes == []
+
+
+def test_a_second_stale_render_is_named_rather_than_moved_too():
+    first = _render(None, "dim_customers.customer_id")
+    second = (
+        "          - relationships:\n"
+        "              arguments:\n"
+        "                to: ref('dim_people')\n"
+        "                field: person_id\n"
+        "              config:\n"
+        "                meta:\n"
+        "                  dex:\n"
+        f"                    claim: {_claim('dim_people.person_id')}\n"
+    )
+    notes: list[str] = []
+
+    out = _render(first + second, "dim_accounts.account_id", notes)
+
+    tests = _relationships(out)
+    assert [t["arguments"]["to"] for t in tests] == [
+        "ref('dim_accounts')",
+        "ref('dim_people')",
+    ]
+    [note] = notes
+    assert "references dim_people.person_id beside one that checks" in note
+
+
+def test_a_package_qualified_test_does_not_pass_for_the_projects_parent():
+    content = HAND_WRITTEN.replace(
+        "ref('dim_customers')", "ref('other_pkg', 'dim_accounts')"
+    ).replace("field: customer_id", "field: account_id")
+    notes: list[str] = []
+
+    _render(content, "dim_accounts.account_id", notes)
+
+    [note] = notes
+    assert "checks other_pkg.dim_accounts.account_id" in note
 
 
 def test_a_render_whose_arguments_were_extended_is_left_and_named():

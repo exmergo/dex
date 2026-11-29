@@ -189,7 +189,9 @@ test keeps failing, and the last run in which a claim was checked and passed.
   A stale render beside a test that already checks the new parent also stays,
   since dbt would read two tests of one name, and the plan warns you to remove
   it.
-  Declaring the same parent again, in any case, changes no byte.
+  Declaring the same parent again changes no byte. A respelling that differs
+  only in case is the same fact: the test stays as it is, and only the
+  column's `references:` takes the new spelling.
 - **Tests Dex rendered before claims.** A test that is exactly what Dex
   rendered earlier (the flag, the same arguments, nothing else) gets its claim
   the next time the declaration renders, and that one key is the only change. A

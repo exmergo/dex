@@ -3452,7 +3452,9 @@ def _ref_label(to: Any) -> str | None:
     found = _REF_CALL.match(to)
     if found is None:
         return None
-    name = found.group(4) or found.group(2)
+    # A package-qualified ref('pkg', 'p') keeps its package, so it never
+    # reads as the project's own `p`, which a `references` renders bare.
+    name = f"{found.group(2)}.{found.group(4)}" if found.group(4) else found.group(2)
     version = found.group(6) if found.group(5) else found.group(7)
     return f"{name}.v{version}" if version else name
 
@@ -3549,10 +3551,13 @@ def _retarget_reference(
     # A test that already checks the declared parent: pointing a second one
     # there would give dbt two tests of one name (it names a test after its
     # arguments), so the stale render stays, named for a reviewer.
-    checked = any(
-        _same_reference(_reference_of(value), declared_ref)
-        for _i, _item, value in relationships
-    )
+    checking = {
+        index
+        for index, _item, value in relationships
+        if _same_reference(_reference_of(value), declared_ref)
+    }
+    rewritten: int | None = None
+    left: list[str] = []
     for index, item, value in relationships:
         claim = claim_of(value)
         if claim is None or claim == new_claim:
@@ -3569,19 +3574,24 @@ def _retarget_reference(
         }
         if claim not in stale:
             continue
-        if checked:
-            return text, (
-                f"'{label}.{column}' lists the relationships test dex rendered "
-                f"for references {_reference_of(value) or sorted(olds)[0]} beside "
-                f"one that already checks {declared_ref}; the old one was left as "
-                "written, so the build still tests the parent it names: remove it"
-            )
+        # Another test already checking the declared parent (the test itself
+        # may name it, its arguments edited by hand under the old claim).
+        if (checking - {index}) or rewritten is not None:
+            left.append(_reference_of(value) or sorted(olds)[0])
+            continue
         if _paths(root, item) > 1 or _carries_anchor(root, item):
             continue
         updated = _respell_reference(text, locate, index, declared, new_claim)
         if updated is not None:
-            return updated, None
-    return text, None
+            text, rewritten = updated, index
+    if not left:
+        return text, None
+    return text, (
+        f"'{label}.{column}' lists the relationships test dex rendered for "
+        f"references {', '.join(sorted(set(left)))} beside one that checks "
+        f"{declared_ref}; it was left as written, so the build still tests the "
+        "parent it names: remove it"
+    )
 
 
 def _tests_of(root: Any, locate: Any) -> Any:
