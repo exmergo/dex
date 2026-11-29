@@ -270,29 +270,39 @@ def last_builds(
         runs = building_runs(project_dir, include_records=True)
     except OSError:
         runs = []
-    for run in runs:
-        stamp = run.generated_at
-        if not stamp:
+    from ..transform.node_record import recorded_successes
+
+    # Each directory's record also keeps every node's latest success, which a
+    # later failed attempt replaced in both the run results and the record's
+    # latest-attempt entry.
+    rows: list[tuple[str, dict]] = [
+        (run.generated_at, row)
+        for run in runs
+        for row in run.document.get("results") or []
+        if run.generated_at and isinstance(row, dict)
+    ]
+    for directory in dict.fromkeys(run.directory for run in runs):
+        rows.extend(
+            (success["generated_at"], {**success, "status": "success"})
+            for success in recorded_successes(directory)
+        )
+    for stamp, row in rows:
+        uid = str(row.get("unique_id") or "")
+        if uid.split(".", 1)[0] not in _RELATION_TYPES:
             continue
-        for row in run.document.get("results") or []:
-            if not isinstance(row, dict):
-                continue
-            uid = str(row.get("unique_id") or "")
-            if uid.split(".", 1)[0] not in _RELATION_TYPES:
-                continue
-            if str(row.get("status") or "").lower() != "success":
-                continue
-            recorded = row.get("relation_name")
-            relation = (
-                _key(connector, strip_relation_quoting(recorded))
-                if isinstance(recorded, str) and recorded
-                else relations.get(uid)
-            )
-            if relation is None:
-                continue
-            held = built.get(relation)
-            if held is None or _later(stamp, held):
-                built[relation] = stamp
+        if str(row.get("status") or "").lower() != "success":
+            continue
+        recorded = row.get("relation_name")
+        relation = (
+            _key(connector, strip_relation_quoting(recorded))
+            if isinstance(recorded, str) and recorded
+            else relations.get(uid)
+        )
+        if relation is None:
+            continue
+        held = built.get(relation)
+        if held is None or _later(stamp, held):
+            built[relation] = stamp
     if nodes is None and not built:
         return None, "no_manifest"
     return built, None

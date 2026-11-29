@@ -90,6 +90,18 @@ def record_node_runs(directory: Path | str) -> None:
         relation = row.get("relation_name")
         if isinstance(relation, str) and relation:
             entry["relation_name"] = relation
+        # The latest *successful* attempt, kept apart from the latest attempt:
+        # a failed rebuild replaces nothing, so the relation still holds what
+        # the last success wrote, and a reader asking when it was last rebuilt
+        # (`maintain snapshot`) must not lose that to the failure.
+        if entry["status"] == "success":
+            entry["last_success"] = {
+                key: entry[key]
+                for key in ("invocation_id", "generated_at", "relation_name")
+                if key in entry
+            }
+        elif held is not None and isinstance(held.get("last_success"), dict):
+            entry["last_success"] = held["last_success"]
         nodes[uid] = entry
         changed = True
     if not changed:
@@ -109,6 +121,25 @@ def record_node_runs(directory: Path | str) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def recorded_successes(directory: Path) -> list[dict[str, Any]]:
+    """Each node's latest successful attempt in ``directory``'s record.
+
+    Items are ``{"unique_id", "generated_at", "relation_name"}`` (the relation
+    only where the run recorded one). A later failed attempt does not hide one.
+    """
+
+    out: list[dict[str, Any]] = []
+    for uid, entry in _load(directory / RECORD).items():
+        success = entry.get("last_success")
+        if not isinstance(success, dict) or not success.get("generated_at"):
+            continue
+        item = {"unique_id": uid, "generated_at": str(success["generated_at"])}
+        if isinstance(success.get("relation_name"), str):
+            item["relation_name"] = success["relation_name"]
+        out.append(item)
+    return out
 
 
 def recorded_runs(directory: Path) -> list[dict[str, Any]]:

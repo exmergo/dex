@@ -419,3 +419,42 @@ def test_the_node_record_keeps_the_relation_each_run_wrote(tmp_path):
     by_id = {r["unique_id"]: r for r in run["results"]}
     assert by_id["model.shop.orders"]["relation_name"] == '"wh"."dev"."orders"'
     assert "relation_name" not in by_id["test.shop.t"]
+
+
+def test_a_failed_attempt_after_a_rebuild_does_not_hide_the_rebuild(tmp_path):
+    """The relation still holds what the last success wrote."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+    from exmergo_dex_core.transform.node_record import record_node_runs
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."main"."orders"'}},
+        [
+            {
+                "unique_id": uid,
+                "status": "success",
+                "relation_name": '"wh"."main"."orders"',
+            }
+        ],
+    )
+    target = tmp_path / "target"
+    record_node_runs(target)
+    (target / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "build"},
+                "metadata": {
+                    "invocation_id": "b",
+                    "generated_at": "2026-01-03T00:00:00Z",
+                },
+                "results": [{"unique_id": uid, "status": "error"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    record_node_runs(target)
+
+    builds, _reason = last_builds(tmp_path, "duckdb")
+    assert builds == {"wh.main.orders": "2026-01-02T00:00:00Z"}
