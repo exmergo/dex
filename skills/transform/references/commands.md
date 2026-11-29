@@ -616,7 +616,7 @@ Runs `dbt build` against a dev target, with a cost preflight first.
   means nothing was left out. Whenever the list is not empty, tell the user the
   estimate leaves that work out. It is a floor unless `data.upper_bounds` names
   lines that overstate it; a warm rebuild prices what the cold one could not.
-- `cost.unpriced` says the estimate is a floor (#1309): where the Elementary
+- `cost.unpriced` says the estimate leaves work out (#1309): where the Elementary
   package runs its hooks (`elementary_hooks`), its monitoring tests
   (`elementary_monitoring_tests`, each with the `days_back` window it reads) or
   its test materialization's failed-row count and sample query
@@ -627,7 +627,8 @@ Runs `dbt build` against a dev target, with a cost preflight first.
   `release_reason_code` (`elementary_release_untested` or
   `elementary_release_unknown`, #1445) says each kind is counted wherever it
   may run, and a warning names the release and the newest tested. Tell the user the
-  estimate is a floor before they choose a budget: `budget.ceiling` admits the
+  estimate leaves that work out before they choose a budget (a floor, unless
+  `data.upper_bounds` names lines that overstate it): `budget.ceiling` admits the
   build against the estimate, and the profile's per-statement cap bounds each
   query, but nothing bounds the run's total, so the unpriced work can bill
   beyond the ceiling.
