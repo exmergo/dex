@@ -210,17 +210,25 @@ def _parse_time(text: str | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+#: Connectors whose relation names are case-sensitive: two names that differ
+#: only by case are two relations there, so a key must keep the case. Everywhere
+#: else one relation answers to every case (DuckDB matches case-insensitively,
+#: the rest fold), so the key is lowered to match a manifest's `main.Orders` to a
+#: cached `main.orders`.
+_CASE_SENSITIVE = frozenset({"bigquery", "clickhouse"})
+
+
 def _key(connector: str | None, identifier: str) -> str:
     from ..adapters import normalize_relation
 
+    normalized: str | None = None
     if connector:
         try:
             normalized = normalize_relation(connector, identifier)
         except ValueError:
             normalized = None
-        if normalized is not None:
-            return normalized.lower()
-    return identifier.lower()
+    key = normalized if normalized is not None else identifier
+    return key if connector in _CASE_SENSITIVE else key.lower()
 
 
 def last_builds(
@@ -229,9 +237,12 @@ def last_builds(
     """Each built relation's last successful build time, or why none was read.
 
     Keys are relation identifiers folded as :func:`_key` folds them. A node is
-    counted only where a building dbt run recorded ``success`` for it and the
-    newest manifest names its relation; a run that failed or skipped the node
-    replaced nothing.
+    counted only where a building dbt run recorded ``success`` for it; a run
+    that failed or skipped the node replaced nothing. The relation is the one
+    that run recorded (``relation_name`` on its result row, kept in Dex's node
+    record too), so a later ``dbt parse`` for another target cannot move an
+    earlier build onto a relation it never wrote. The newest manifest names it
+    only for a row that recorded none.
     """
 
     from ..transform.artifact_runtime import building_runs
@@ -241,12 +252,10 @@ def last_builds(
         nodes = _manifest_nodes(project_dir)
     except (OSError, ValueError):
         nodes = None
-    if nodes is None:
-        return None, "no_manifest"
     from ..dbt_project import strip_relation_quoting
 
     relations: dict[str, str] = {}
-    for uid, node in nodes.items():
+    for uid, node in (nodes or {}).items():
         if (
             isinstance(node, dict)
             and node.get("resource_type") in _RELATION_TYPES
@@ -268,12 +277,24 @@ def last_builds(
         for row in run.document.get("results") or []:
             if not isinstance(row, dict):
                 continue
-            relation = relations.get(str(row.get("unique_id") or ""))
-            if relation is None or str(row.get("status") or "").lower() != "success":
+            uid = str(row.get("unique_id") or "")
+            if uid.split(".", 1)[0] not in _RELATION_TYPES:
+                continue
+            if str(row.get("status") or "").lower() != "success":
+                continue
+            recorded = row.get("relation_name")
+            relation = (
+                _key(connector, strip_relation_quoting(recorded))
+                if isinstance(recorded, str) and recorded
+                else relations.get(uid)
+            )
+            if relation is None:
                 continue
             held = built.get(relation)
             if held is None or _later(stamp, held):
                 built[relation] = stamp
+    if nodes is None and not built:
+        return None, "no_manifest"
     return built, None
 
 

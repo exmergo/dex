@@ -2570,15 +2570,16 @@ warn when the baseline was pinned from a cache older than
 `profile_freshness_hours`, judged on the capture time recorded in the baseline
 rather than on which file was written last, so re-pinning cannot silence it.
 
-**A baseline never pins a profile its relation has moved past.** The cache keeps
+**A baseline does not pin a profile its relation has moved past, where it can tell.** The cache keeps
 a profile until something profiles that relation again, and a `transform build`
 that adds a column to a model does not, so pinning the cache as it was made the
 next `maintain check` report the columns the plan shipped as `column_added`
 ([#1518](https://github.com/exmergo/dex/issues/1518)). Before pinning,
 `maintain snapshot` compares each cached profile's columns (names, types,
 nullability) with the relation's table metadata, the free read the schema axis
-makes, and reads the dbt runs on disk and Dex's node record against the
-manifest's relations. A profile whose columns moved is `schema_changed`: it is
+makes, and reads the dbt runs on disk and Dex's node record, each build counted against the
+relation each run recorded (the manifest's, for a row that recorded none). A
+profile whose columns moved is `schema_changed`: it is
 pinned from the metadata, which is what the schema and volume axes compare
 against, without the keys and distinct counts that described the relation
 before, so the grain and cardinality axes have no baseline for it until
@@ -2591,8 +2592,9 @@ build. Both are listed under `data.baseline.profile_check.stale` (25 at most, th
 rest counted in `elided`) and named in a warning. A connection that cannot be
 opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
 never woke the workgroup before), or a project with no manifest, leaves that half
-`unchecked` with a `reason`, so a snapshot that could not look never reads as one
-that found nothing.
+`unchecked` with a `reason`, and a profile only that half would have caught is
+pinned as it was: a snapshot that could not look never reads as one that found
+nothing.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which

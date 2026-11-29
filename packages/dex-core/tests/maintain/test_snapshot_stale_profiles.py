@@ -318,3 +318,104 @@ def test_only_redshift_serverless_counts_as_a_billed_catalog(monkeypatch):
     assert metadata_read_billed(engine, "redshift") is True
     assert metadata_read_billed(engine, "bigquery") is False
     assert metadata_read_billed(engine, "duckdb") is False
+
+
+def _project_with_runs(tmp_path, nodes: dict, rows: list[dict]):
+    target = tmp_path / "target"
+    target.mkdir(exist_ok=True)
+    (tmp_path / "dbt_project.yml").write_text(
+        'name: shop\nversion: "1.0.0"\nprofile: shop\n', encoding="utf-8"
+    )
+    (target / "manifest.json").write_text(json.dumps({"nodes": nodes}), "utf-8")
+    (target / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "build"},
+                "metadata": {
+                    "invocation_id": "a",
+                    "generated_at": "2026-01-02T00:00:00Z",
+                },
+                "results": rows,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_a_build_counts_against_the_relation_it_wrote_not_todays_manifest(tmp_path):
+    """A later `dbt parse` for prod must not move a dev build onto prod."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."prod"."orders"'}},
+        [
+            {
+                "unique_id": uid,
+                "status": "success",
+                "relation_name": '"wh"."dev"."orders"',
+            },
+            {"unique_id": "test.shop.unique_orders_id", "status": "pass"},
+        ],
+    )
+    builds, _reason = last_builds(tmp_path, "duckdb")
+    assert builds == {"wh.dev.orders": "2026-01-02T00:00:00Z"}
+
+
+def test_a_row_with_no_relation_falls_back_to_the_manifest(tmp_path):
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."main"."Orders"'}},
+        [{"unique_id": uid, "status": "success"}],
+    )
+    builds, _reason = last_builds(tmp_path, "duckdb")
+    # DuckDB matches names case-insensitively, so the key is lowered.
+    assert builds == {"wh.main.orders": "2026-01-02T00:00:00Z"}
+
+
+def test_relations_differing_by_case_stay_apart_where_the_warehouse_keeps_case():
+    from exmergo_dex_core.maintain.stale_profiles import _key
+
+    assert _key("bigquery", "p.ds.Orders") != _key("bigquery", "p.ds.orders")
+    assert _key("clickhouse", "db.Orders") != _key("clickhouse", "db.orders")
+    assert _key("duckdb", "wh.main.Orders") == _key("duckdb", "wh.main.orders")
+    assert _key("snowflake", "DB.S.orders") == _key("snowflake", "db.s.ORDERS")
+    assert _key("postgres", "db.s.Orders") == _key("postgres", "db.s.orders")
+
+
+def test_the_node_record_keeps_the_relation_each_run_wrote(tmp_path):
+    from exmergo_dex_core.transform.node_record import (
+        record_node_runs,
+        recorded_runs,
+    )
+
+    (tmp_path / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "run"},
+                "metadata": {
+                    "invocation_id": "a",
+                    "generated_at": "2026-01-02T00:00:00Z",
+                },
+                "results": [
+                    {
+                        "unique_id": "model.shop.orders",
+                        "status": "success",
+                        "relation_name": '"wh"."dev"."orders"',
+                    },
+                    {"unique_id": "test.shop.t", "status": "pass"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    record_node_runs(tmp_path)
+    (run,) = recorded_runs(tmp_path)
+    by_id = {r["unique_id"]: r for r in run["results"]}
+    assert by_id["model.shop.orders"]["relation_name"] == '"wh"."dev"."orders"'
+    assert "relation_name" not in by_id["test.shop.t"]
