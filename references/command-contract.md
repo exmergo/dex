@@ -2041,7 +2041,15 @@ default, or a filter or operator after it is refused. A key naming a location
   tests and the materialization's extras of a disabled package, and the
   package's own tests among the extras), a default `days_back` is `unknown`,
   and one more warning names the release and the newest tested.
-  A project without the package gets none of it and `cost.unpriced: null`. One
+  The build's own pricing names its gaps in the same list (#1099):
+  `build_nodes` where a compiled node's dry run failed (the warning naming the
+  nodes and calling the total a partial floor stays), and `verification` where
+  a `--verify` phase could not be priced upfront. `cost.estimate_quality` follows
+  the list: `approximate` for a partial total and `unknown` for a total of zero,
+  never `exact`. `data.unpriced` stays the Elementary record and is absent
+  without the package.
+  A project without the package gets no Elementary code, so a build that also
+  priced every node and phase reports `cost.unpriced: null`. One
   that disables the package for the target gets no monitoring test or test
   extra, and its hooks are named only where they still run: dbt disables them
   with the package's models, and a release before 0.20.0 whose hooks stay
@@ -3249,9 +3257,17 @@ Every command prints one object of this shape (`exmergo_dex_core.envelope`):
 
 `cost.unpriced` names work the command runs that `estimate` leaves out, so any
 entry makes the estimate a floor. It is `null` wherever nothing is claimed, which
-is every command but a `transform build` on a billed connector that runs the
-Elementary package's hooks or tests (#1309); a free connector's build prices
-nothing and claims nothing.
+is every command but a `transform build` on a billed connector that left work out
+of its estimate. A build names three kinds:
+
+- the Elementary package's hooks or tests (#1309);
+- `build_nodes`: compiled nodes the connector could not price, usually tests and
+  models whose inputs a cold dev target does not hold yet (#1099);
+- `verification`: `--verify` statements that could not be priced before the
+  build (#1099). They are priced again after the build against the confirmed
+  reservation and offered if they do not fit.
+
+A free connector's build prices nothing and claims nothing.
 
 In values-free mode `data.result_mode` is `"values_free"` on every envelope, and
 an error envelope adds `data.code`, a stable code that quotes no value (see
@@ -3282,6 +3298,15 @@ Rules the envelope enforces, all of them Tier-2 eval targets:
   different states, and a caller that collapses them admits an unpriced command
   believing it was priced. `unit` spells out what the magnitude counts, derived
   from the paradigm so no command can report bytes and label them seconds.
+- **The quality answers for the whole command.** A dry run is exact for each
+  statement it prices, but a command that left work out holds a partial total.
+  So `estimate_quality` follows `cost.unpriced` (#1099). Where `unpriced` names
+  anything, `exact` becomes `approximate`, the floor that the estimate is, and a
+  total of zero becomes `unknown`, since a floor of zero bounds nothing. With
+  `unpriced` empty the connector's own verdict stands, so a fully priced BigQuery
+  build is still `exact`. The rule is derived on the cost itself, so the ask,
+  every refusal and the finished build agree, and so does the library's
+  `Result.cost`.
 - **A priced phase the caller did not request is an offer, not a refusal.** When
   a command's free half is a complete answer in its own right, the envelope is
   `ok` and the price of the optional half sits in `data.offer`, carrying the

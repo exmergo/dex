@@ -222,7 +222,7 @@ def _route_build(monkeypatch, root: Path, project: Path) -> None:
     monkeypatch.setattr(
         build_module,
         "compile_estimate",
-        lambda proj, adapter, *, target, select=None, **kw: (
+        lambda proj, adapter, *, target, select=None, **kw: build_module.BuildEstimate(
             float(5 * MB),
             {"stg_customers": float(5 * MB)},
             [],

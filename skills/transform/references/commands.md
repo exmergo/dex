@@ -606,6 +606,13 @@ Runs `dbt build` against a dev target, with a cost preflight first.
   before they choose a budget. Inside committed `budget.ceiling` and
   `budget.session_ceiling`, a build is confirmed with `--confirm` alone and needs
   no number from anyone.
+- `cost.unpriced` also names the build's own gaps: `build_nodes` where a
+  compiled node could not be priced (on a cold dev target, the tests and models
+  whose inputs the build has not created yet), and `verification` where a
+  `--verify` phase could not be priced before the build. `cost.estimate_quality`
+  follows: `approximate` for a partial total, `unknown` for a total of zero,
+  `exact` only with nothing left out. Relay the estimate as a floor whenever the
+  list is not empty; a warm rebuild prices what the cold one could not.
 - `cost.unpriced` says the estimate is a floor (#1309): where the Elementary
   package runs its hooks (`elementary_hooks`), its monitoring tests
   (`elementary_monitoring_tests`, each with the `days_back` window it reads) or
