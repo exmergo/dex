@@ -168,7 +168,10 @@ the project edits, migrations and dev builds described below.
    Output keys the parent lacks are never the population: drive the model from
    the parent instead. Check the rows the request is about with an aggregate
    over the built model, `dex explore query --target dev "<SELECT ...>"`, which
-   reads the dev namespace for that one command. Observed counts describe the
+   reads the dev namespace for that one command. A namespace dbt derives from
+   the dev one that the source scope lists is still read only with `--target
+   dev` (#1673: the dev rule wins over the allowlist), and its refusal says so
+   instead of calling it outside the source scope. Observed counts describe the
    data; they do not establish the intended population or NULL policy. NULL or
    zero aggregates on a model driven from its parent point at the join key (its
    type, its spelling, the relation it reads): investigate the join, and do not
