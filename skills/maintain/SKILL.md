@@ -492,7 +492,7 @@ retyped source column, or rows that landed after the run read them,
 `source_arrived_late`, from the source's `loaded_at_field` against the run's
 start), the project (a model the range changed, judged by `maintain verify`), a
 package (a version `package-lock.yml` moved), a seed (its file hash) and the
-schedule (a parent model built after its child, from Elementary's build times);
+schedule (a parent model or seed built after its child, from Elementary's build times);
 relay each `not_checked` reason, such as `unpinned`, `no_measured_before` or
 `no_capture_time`, as what the evidence could not show. A late source's repair
 is a rebuild once the rows have landed, and the incident read again; where the

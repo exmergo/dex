@@ -85,6 +85,9 @@ def merged_lineage(
         files=files,
         packages=tuple(dict.fromkeys(p for f in held for p in f.packages)),
         pairs=tuple(dict.fromkeys(p for f in held for p in f.pairs))[: ck.MAX_PAIRS],
+        live_pairs=tuple(dict.fromkeys(p for f in held for p in f.live_pairs))[
+            : ck.MAX_PAIRS
+        ],
         code=tuple(c for f in held for c in f.code),
         columns=tuple(dict.fromkeys(c for f in held for c in f.columns)),
     )
@@ -534,16 +537,22 @@ def plan_schedule(
     wanting: list[KindWork] = []
     for work in works:
         found = work.found
-        if found is None or not found.pairs:
+        if found is None or not (found.pairs or found.live_pairs):
             work.candidates.append(ck.no_pairs())
             continue
-        if work.span.after == "unknown":
+        work.candidates.extend(
+            ck.schedule_candidate(
+                (child, parent), found.models, (), work.span, live_parent=materialized
+            )
+            for child, parent, materialized in found.live_pairs
+        )
+        if work.span.after == diag.UNKNOWN:
             work.candidates.extend(
                 ck.schedule_candidate(pair, found.models, (), work.span)
                 for pair in found.pairs
             )
-            continue
-        wanting.append(work)
+        elif found.pairs:
+            wanting.append(work)
     if not wanting:
         return None
 
@@ -570,7 +579,7 @@ def plan_schedule(
     from . import run_times
     from .elementary_layouts import ElementaryLayoutError
 
-    models = sorted(
+    resources = sorted(
         {uid for work in wanting for pair in work.found.pairs for uid in pair}  # type: ignore[union-attr]
     )
     latest = max(
@@ -579,7 +588,7 @@ def plan_schedule(
     )
     try:
         adapter = adapter_for()
-        held = run_times.plan(engine, adapter, namespace, release, models, latest)
+        held = run_times.plan(engine, adapter, namespace, release, resources, latest)
         estimate, lines = run_times.price(engine, adapter, held)
     except ElementaryLayoutError as exc:
         unread(

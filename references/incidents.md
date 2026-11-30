@@ -503,11 +503,12 @@ and takes each open incident to a cause, or to none.
     content a passing commit already held never counts; ruled out on
     `same_hash` or `no_seed_in_lineage`. Hashes only, never a row.
   - *The schedule built a parent after its child* (`built_before_parent`):
-    for the tested model and each model it reads directly (a model a test
-    reads beside it, such as a `relationships` test's other side, is a pair
-    only where the tested model reads it), both models' last successful
-    builds, read from
-    Elementary's `dbt_run_results`. The build a run's test read is the one
+    Dex pairs the tested model with each model or seed it reads directly.
+    A `relationships` test's other side is a pair only where the tested model
+    reads it. A view or ephemeral parent stores no rows of its own, so the
+    manifest alone rules out its build order (`parent_reads_live`).
+    For other pairs, Dex reads the last successful model build or seed load
+    from Elementary's `dbt_run_results`. The build a run's test read is the one
     that run made itself, else the newest that completed before the run
     started. Confirmed where, at the last passing run, the parent's build
     completed before the child's started, and at the first failing run it
@@ -516,9 +517,9 @@ and takes each open incident to a cause, or to none.
     (`parent_first`) or the order was already reversed at the last pass
     (`order_unchanged`). `not_checked` where Elementary's tables were not
     read or `dbt_run_results` does not hold build times Dex can read
-    (`no_run_times`), or a model has no recorded build (`no_build_recorded`).
+    (`no_run_times`), or a model or seed has no recorded build (`no_build_recorded`).
     The read is one bounded statement (ids and execution times of successful
-    model rows, never `compiled_code`, `message` or `adapter_response`, which
+    model or seed rows, never `compiled_code`, `message` or `adapter_response`, which
     a profile withholds), through the query firewall and priced into the
     checks' one handshake. Where the grain checks fit what the ceiling has
     left and the two together do not, the grain checks run and the read alone

@@ -199,7 +199,8 @@ class Lineage:
     of them (models, seeds, snapshots, sources). ``files`` maps each project
     file those nodes are built or patched from to the nodes it defines.
     ``packages`` names every package the lineage reads, through a node or a
-    macro. ``pairs`` are the (child, parent) models a schedule can order.
+    macro. ``pairs`` link a tested model to each model or seed whose build
+    times can establish a change in order.
     """
 
     test: str
@@ -212,6 +213,8 @@ class Lineage:
     files: dict[str, tuple[str, ...]] = field(default_factory=dict)
     packages: tuple[str, ...] = ()
     pairs: tuple[tuple[str, str], ...] = ()
+    #: (child, parent, materialization) pairs ruled out from the manifest.
+    live_pairs: tuple[tuple[str, str, str], ...] = ()
     code: tuple[str, ...] = ()
     columns: tuple[str, ...] = ()
     #: The code of the models that read each source directly, so a retyped
@@ -367,22 +370,27 @@ def lineage(
             # dbt_utils, dbt_expectations: a package, not dbt's or an adapter's.
             packages.append(package)
 
-    # A schedule can only stale a model through a model it reads: each pair is
-    # the tested model and a model parent it depends on directly. A model a
-    # test reads beside it (a relationships test's other side) is a pair only
-    # where the tested model reads it.
+    # A relationships test's other side is a pair only if the tested model
+    # reads it directly.
     pairs: list[tuple[str, str]] = []
+    live_pairs: list[tuple[str, str, str]] = []
     if model is not None:
         held = nodes.get(model)
         if isinstance(held, Mapping):
             parents = (held.get("depends_on") or {}).get("nodes") or ()
-            pairs.extend(
-                (model, str(p))
-                for p in parents
-                if str(p).startswith("model.")
-                and (nodes.get(str(p)) or {}).get("config", {}).get("materialized")
-                != "ephemeral"
-            )
+            for dep in parents:
+                parent = str(dep)
+                if not parent.startswith(("model.", "seed.")):
+                    continue
+                config = (nodes.get(parent) or {}).get("config") or {}
+                materialized = config.get("materialized")
+                if parent.startswith("model.") and materialized in (
+                    "view",
+                    "ephemeral",
+                ):
+                    live_pairs.append((model, parent, materialized))
+                else:
+                    pairs.append((model, parent))
 
     return Lineage(
         test=test,
@@ -395,6 +403,7 @@ def lineage(
         files={path: tuple(dict.fromkeys(uids)) for path, uids in files.items()},
         packages=tuple(dict.fromkeys(p for p in packages if p)),
         pairs=tuple(dict.fromkeys(pairs))[:MAX_PAIRS],
+        live_pairs=tuple(dict.fromkeys(live_pairs))[:MAX_PAIRS],
         code=tuple(code),
         columns=tuple(columns),
         readers={uid: tuple(texts) for uid, texts in readers.items()},
@@ -1075,10 +1084,11 @@ def schedule_candidate(
     names: Mapping[str, str],
     builds: Sequence[Build],
     span: DiagnosisRange,
+    *,
+    live_parent: str | None = None,
 ) -> Candidate:
-    """The schedule candidate for one (child, parent) pair: the order of the
-    two models' last builds at the last passing run and at the first failing
-    one."""
+    """Decide one pair from its parent's materialization or its build order
+    at the last passing run and the first failing one."""
 
     child, parent = pair
     child_name = names.get(child, child.split(".")[-1])
@@ -1087,9 +1097,19 @@ def schedule_candidate(
         "owner": "schedule",
         "kind": "built_before_parent",
         "relation": child_name,
-        "check": SCHEDULE_CHECK,
     }
     pair_evidence: dict[str, Any] = {"child": child_name, "parent": parent_name}
+    if live_parent is not None:
+        return Candidate(
+            **base,
+            check="manifest: parent materialization",
+            status="ruled_out",
+            reason="parent_reads_live",
+            detail=f"{parent_name} uses the {live_parent} materialization and stores "
+            "no rows of its own, so its build order cannot explain stale data",
+            evidence={**pair_evidence, "materialized": live_parent},
+        )
+    base["check"] = SCHEDULE_CHECK
     if span.after == UNKNOWN:
         return Candidate(
             **base,
@@ -1197,7 +1217,7 @@ def no_pairs() -> Candidate:
         status="ruled_out",
         check=SCHEDULE_CHECK,
         reason="no_parent_model",
-        detail="the failing test reads no model built from another model, so no "
+        detail="the failing test reads no model built from a model or seed, so no "
         "build order can break it",
     )
 

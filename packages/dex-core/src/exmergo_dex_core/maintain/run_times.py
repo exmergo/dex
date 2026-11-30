@@ -1,7 +1,7 @@
-"""Model build times from Elementary's ``dbt_run_results`` (#1476).
+"""Model and seed build times from Elementary's ``dbt_run_results`` (#1476).
 
 The schedule is a cause owner: a test can start failing because a parent model
-was built after the child that reads it. The evidence is both models' build
+or seed was built after the child that reads it. The evidence is the build
 times at the runs that bound the break, which the Elementary package records,
 one row per node per invocation, in ``dbt_run_results``.
 
@@ -13,8 +13,8 @@ The read follows the incident reader's rules (:mod:`.elementary_incidents`):
 - **Through the firewall.** The one statement goes through the runner
   ``explore query`` uses (firewall, allowlist, profile on demand, ledger), and
   is priced by :func:`price` so the caller can fold it into one handshake.
-- **Ids and times only.** It selects each successful model row's
-  ``unique_id``, ``invocation_id`` and execution times, for the models named,
+- **Ids and times only.** It selects each successful model or seed row's
+  ``unique_id``, ``invocation_id`` and execution times, for the resources named,
   newest first and bounded. Never ``compiled_code``, ``message`` or
   ``adapter_response``.
 """
@@ -97,7 +97,9 @@ def plan(
     )
     wanted = sorted(dict.fromkeys(models))
     condition = exp.and_(
-        col("resource_type").eq(exp.Literal.string("model")),
+        col("resource_type").isin(
+            exp.Literal.string("model"), exp.Literal.string("seed")
+        ),
         col("status").eq(exp.Literal.string("success")),
         col("unique_id").isin(*(exp.Literal.string(m) for m in wanted)),
     )
