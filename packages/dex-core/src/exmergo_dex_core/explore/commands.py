@@ -559,6 +559,7 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
     if not connector:
         return None
     target = getattr(engine.config, connector, None)
+    project = engine.project or getattr(target, "project", None)
     dev = dev_namespace_outside_allowlist(connector, target, engine.scopes)
     derived_only = False
     if dev is None:
@@ -572,11 +573,16 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
         dev = dev_target_scope(connector, target)
         if dev is None:
             return None
+        if connector == "bigquery" and "." not in dev and project:
+            # A bare dev dataset lives in the configured project, as the
+            # adapter reads it: compare the qualified namespace, or a
+            # reached dev namespace fails this check and the exact dev
+            # relation is refused as outside the source scope.
+            dev = f"{project}.{dev}"
         committed = source_scope(connector, target, engine.scopes)
         if not committed or not scope_within(dev, committed):
             return None
         derived_only = True
-    project = engine.project or getattr(target, "project", None)
     wanted = dev.lower().split(".")
     if connector == "bigquery" and len(wanted) == 1 and project:
         wanted = [str(project).lower(), *wanted]
@@ -661,7 +667,19 @@ def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
     if scope_within(spelled, committed):
         return True
     leaf = spelled.rsplit(".", 1)[-1]
-    return connector == "bigquery" and scope_within(leaf, committed)
+    if connector != "bigquery":
+        return False
+    if (
+        project is not None
+        and "." in spelled
+        and spelled.partition(".")[0] != str(project).lower()
+    ):
+        # A bare allowlist entry names a dataset in the configured project
+        # only: the leaf must not match it against a namespace in another
+        # project, or the refusal claims the scope lists a namespace it
+        # never named.
+        return False
+    return scope_within(leaf, committed)
 
 
 def _dev_namespace_refusal(engine: DexEngine, names: list[str]) -> str | None:
