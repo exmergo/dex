@@ -658,8 +658,10 @@ def test_a_dbt_run_after_the_window_is_placed_after_it(tmp_path: Path):
     assert data["window"]["after_window"] == [
         {
             "invocation_id": "dbt-later",
+            # The run's start, a minute before its generated_at in the fixture:
+            # a run is dated at its start now, not at when it finished.
+            "at": "2026-11-30T23:59:00+00:00",
             "sequence": 4,
-            "at": "2026-12-01T00:00:00+00:00",
         }
     ]
 
