@@ -530,7 +530,11 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
     everything, so it is a source like any other there), where no dev namespace
     is configured, and on DuckDB, which reads its whole file. A derived namespace
     (``<dev schema>_<name>``, where a package or a folder sets ``+schema``,
-    #1155) counts only where the scope does not reach it either.
+    #1155) counts whether or not the scope reaches it: the dev rule wins over
+    the allowlist (#1673), so an allowlist entry naming a derived dev namespace
+    does not open it to plain reads -- it only changes how the refusal is
+    worded (see :func:`_dev_namespace_refusal`). The decision is recorded there
+    and in the procedure; the test for the wording is the regression test.
 
     Names are compared aligned at the end, case-insensitively, so a name written
     with fewer parts than the dev namespace (``dbt_dev.orders``) matches it, and
@@ -540,8 +544,7 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
     ever decides what is held back or how a refusal is worded: it widens no read.
     """
 
-    from ..adapters.base import scope_within
-    from ..connect import dev_namespace_outside_allowlist, source_scope
+    from ..connect import dev_namespace_outside_allowlist
 
     connector = engine.connector or engine.config.connector
     if not connector:
@@ -550,7 +553,6 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
     dev = dev_namespace_outside_allowlist(connector, target, engine.scopes)
     if dev is None:
         return None
-    committed = source_scope(connector, target, engine.scopes)
     project = engine.project or getattr(target, "project", None)
     wanted = dev.lower().split(".")
     if connector == "bigquery" and len(wanted) == 1 and project:
@@ -567,13 +569,10 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
             return False
         if ours[-1] == theirs[-1]:
             return True
-        if not ours[-1].startswith(theirs[-1] + "_"):
-            return False
-        # A derived namespace the scope reaches is a source like any other.
-        spelled = ".".join(namespace)
-        return not (
-            scope_within(spelled, committed) or scope_within(namespace[-1], committed)
-        )
+        # A derived namespace (#1673): the dev rule wins over the allowlist,
+        # so reach is not consulted here. Whether the scope reaches it is a
+        # wording question for `_dev_namespace_refusal`, not a gate question.
+        return ours[-1].startswith(theirs[-1] + "_")
 
     return dev, in_dev
 
@@ -587,9 +586,12 @@ def _without_dev_profiles(engine: DexEngine, cache: DexCache) -> DexCache:
     a relation the source scope does not reach, and the adapter would run it
     without ever having agreed to read that namespace. Only the dev namespace
     outside the scope this command reads (the allowlist, or the ``--scope``
-    narrowing it), and the namespaces dbt derives from it, are held back; one
-    that scope reaches is a source like any other. A copy, so the entries stay
-    in the cache for drafting.
+    narrowing it), and the namespaces dbt derives from it, are held back. A
+    derived namespace the scope reaches is held back too (#1673: the dev rule
+    wins over the allowlist, so it reads only with ``--target dev``); only the
+    dev namespace itself reads as a source when the scope reaches it, which
+    :func:`_dev_relation_test` already returns ``None`` for. A copy, so the
+    entries stay in the cache for drafting.
     """
 
     reach = _dev_relation_test(engine)
@@ -602,6 +604,36 @@ def _without_dev_profiles(engine: DexEngine, cache: DexCache) -> DexCache:
     return cache.model_copy(update={"datasets": kept})
 
 
+def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
+    """Whether the committed source scope names this namespace (#1673).
+
+    The allowlist and the name as written may spell the project differently --
+    a bare BigQuery dataset lives in the configured project, as the adapter
+    reads it, so a bare namespace qualifies against it before the comparison,
+    and a bare leaf is tried too, so a bare allowlist entry reaches a
+    project-qualified name. Prefix containment is the same rule
+    :func:`~..adapters.base.scope_within` applies: a coarser entry (a whole
+    project) reaches everything under it, a finer one (one table) reaches
+    nothing but itself. This only ever decides how a refusal is worded: it
+    widens no read.
+    """
+
+    from ..adapters.base import scope_within
+    from ..connect import source_scope
+
+    connector = engine.connector or engine.config.connector
+    target = getattr(engine.config, connector, None)
+    committed = source_scope(connector, target, engine.scopes)
+    if not committed:
+        return False
+    project = engine.project or getattr(target, "project", None)
+    spelled = namespace.lower()
+    if connector == "bigquery" and "." not in spelled and project:
+        spelled = f"{str(project).lower()}.{spelled}"
+    leaf = spelled.rsplit(".", 1)[-1]
+    return scope_within(spelled, committed) or scope_within(leaf, committed)
+
+
 def _dev_namespace_refusal(engine: DexEngine, names: list[str]) -> str | None:
     """The refusal for a statement naming a dev-built relation without
     ``--target dev`` (#1133), or ``None`` when it names none.
@@ -611,6 +643,13 @@ def _dev_namespace_refusal(engine: DexEngine, names: list[str]) -> str | None:
     `explore profile --target dev` has already done: the advice loops. The dev
     namespace is outside the source scope on purpose, so the answer is the one
     flag that reads it for one command.
+
+    A derived namespace the allowlist names is still refused (#1673: the dev
+    rule wins over the allowlist), but the refusal must not call it outside
+    the source scope -- the allowlist does name it. It says instead that the
+    namespace is one dbt derives from the dev one, which the source scope
+    lists, and that it still reads only with ``--target dev``. The two groups
+    are worded separately where one statement names both.
     """
 
     reach = _dev_relation_test(engine)
@@ -621,21 +660,36 @@ def _dev_namespace_refusal(engine: DexEngine, names: list[str]) -> str | None:
     if not named:
         return None
     leaf = dev.lower().rsplit(".", 1)[-1]
+
+    def namespace_of(name: str) -> str:
+        return name.rsplit(".", 1)[0]
+
     derived = sorted(
-        {
-            name.rsplit(".", 1)[0]
-            for name in named
-            if name.lower().split(".")[-2] != leaf
-        }
+        {namespace_of(name) for name in named if name.lower().split(".")[-2] != leaf}
     )
-    where = f"the dev namespace '{dev}'"
-    if derived:
-        where += f" or a namespace dbt derives from it ({', '.join(derived)})"
-    return (
-        f"'{', '.join(named)}' is in {where}, where `transform build` writes. It "
-        "is outside the source scope, so `explore query` reads it only for one "
-        "command: rerun with `--target dev`"
-    )
+    reached = sorted({ns for ns in derived if _scope_reaches_namespace(engine, ns)})
+    unreached = [ns for ns in derived if ns not in reached]
+    reached_names = [name for name in named if namespace_of(name) in reached]
+    other_names = [name for name in named if name not in reached_names]
+
+    clauses: list[str] = []
+    if reached_names:
+        clauses.append(
+            f"'{', '.join(reached_names)}' is in a namespace dbt derives from "
+            f"the dev namespace '{dev}' ({', '.join(reached)}), which the "
+            "source scope lists; a derived dev namespace still reads only "
+            "for one command"
+        )
+    if other_names:
+        where = f"the dev namespace '{dev}'"
+        if unreached:
+            where += f" or a namespace dbt derives from it ({', '.join(unreached)})"
+        clauses.append(
+            f"'{', '.join(other_names)}' is in {where}, where `transform build` "
+            "writes. It is outside the source scope, so `explore query` reads "
+            "it only for one command"
+        )
+    return " ".join(clauses) + ": rerun with `--target dev`"
 
 
 def _dev_build_relations(engine: DexEngine) -> list[str]:

@@ -239,7 +239,11 @@ dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-m
                                      gate, values-free mode and cost handshake unchanged; prod-looking
                                      targets refused. Without it, a relation in the dev namespace
                                      outside the source scope is refused naming the namespace and the
-                                     flag. A refusal for an uncached relation behind a connection that
+                                     flag. A namespace dbt derives from the dev one that the source
+                                     scope lists is still refused without the flag (#1673: the dev
+                                     rule wins over the allowlist), and its refusal names it as a
+                                     derived dev namespace instead of calling it outside the source
+                                     scope. A refusal for an uncached relation behind a connection that
                                      cannot open (a locked DuckDB file) says why
 dex explore cluster <object>      -> k-means over a bounded sample of numeric non-PII non-key columns
                                      (a key is a unique column, a column that joins out, or one named like one);

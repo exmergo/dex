@@ -5254,6 +5254,139 @@ def _cache_dev_profile(
     )
 
 
+@pytest.mark.parametrize(
+    ("allowlist", "name"),
+    [
+        (["dbt_dev_elementary"], "dbt_dev_elementary.my_table"),
+        (["dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
+        (["shop.dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
+        (["shop.dbt_dev_elementary"], "dbt_dev_elementary.my_table"),
+        (["shop"], "shop.dbt_dev_elementary.my_table"),
+    ],
+)
+def test_allowlisted_derived_dev_namespace_is_refused_without_calling_it_outside_scope(
+    allowlist, name
+):
+    """An allowlisted derived dev namespace is still refused, honestly (#1673)."""
+
+    # The dev rule wins over the allowlist: `<dev>_elementary` reads only with
+    # `--target dev` even when `bigquery.datasets` lists it. The refusal says
+    # so -- a derived dev namespace, read only with the flag -- without calling
+    # it outside the source scope, which the allowlist contradicts. Every
+    # spelling combination (allowlist bare or project-qualified, relation bare
+    # or project-qualified) must land on the same wording: before this fix the
+    # bare-allowlist spellings read without the flag at all, and the
+    # project-qualified allowlist with a bare relation was refused as outside
+    # the scope.
+    from exmergo_dex_core.explore.commands import _dev_namespace_refusal
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": allowlist,
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    message = _dev_namespace_refusal(engine, [name])
+    assert message is not None
+    assert "derives from the dev namespace" in message
+    assert "--target dev" in message
+    assert "outside the source scope" not in message
+
+
+@pytest.mark.parametrize(
+    ("allowlist", "name"),
+    [
+        (["other.dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
+        (["dbt_dev_other"], "dbt_dev_elementary.my_table"),
+        (["dbt_dev_elementary"], "dbt_dev.stg_orders"),
+    ],
+)
+def test_unallowlisted_dev_namespace_keeps_the_outside_scope_wording(allowlist, name):
+    """A derived namespace the allowlist does not name keeps the old wording."""
+
+    # #1673 changes only the allowlisted case: where the scope does not reach
+    # the namespace, "outside the source scope" is true and stays.
+    from exmergo_dex_core.explore.commands import _dev_namespace_refusal
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": allowlist,
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    message = _dev_namespace_refusal(engine, [name])
+    assert message is not None
+    assert "outside the source scope" in message
+    assert "--target dev" in message
+
+
+def test_query_refuses_an_allowlisted_derived_namespace_honestly(
+    monkeypatch, fake_sf_connection
+):
+    """`explore query` refuses an allowlisted derived namespace, honestly (#1673)."""
+
+    # End to end through `query()`: the allowlist names SHOP.DBT_DEV_INBOX, a
+    # namespace dbt derives from the dev one, and the query without the flag is
+    # still refused -- the dev rule wins -- with the wording that says so
+    # instead of "outside the source scope". Nothing runs. `--target dev` still
+    # reads it (covered by
+    # `test_query_on_the_dev_target_reads_a_namespace_dbt_derived`).
+    from fakes.snowflake import FakeSnowflakeTable
+
+    import exmergo_dex_core.connect as connect_mod
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.explore.commands import query
+    from exmergo_dex_core.guards.query_firewall import QueryRefusedError
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DBT_DEV_INBOX",
+            name="THREADS",
+            columns=[("ID", "FIXED", False)],
+            rows=6,
+        )
+    )
+    adapter = _sf_adapter(
+        fake_sf_connection,
+        databases=["SHOP.PUBLIC", "SHOP.DBT_DEV_INBOX"],
+    )
+    monkeypatch.setattr(connect_mod, "open_adapter", lambda **_kwargs: adapter)
+    engine = DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=["SHOP.PUBLIC", "SHOP.DBT_DEV_INBOX"],
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+    )
+    with pytest.raises(QueryRefusedError) as refused:
+        query(engine, "SELECT COUNT(*) FROM SHOP.DBT_DEV_INBOX.THREADS")
+    message = str(refused.value)
+    assert "derives from the dev namespace" in message
+    assert "--target dev" in message
+    assert "outside the source scope" not in message
+    assert fake_sf_connection.data_statements == []
+
+
 def test_query_without_target_names_the_dev_namespace_and_the_flag(
     monkeypatch, fake_sf_connection
 ):
