@@ -505,11 +505,16 @@ and takes each open incident to a cause, or to none.
   - *The schedule built a parent after its child* (`built_before_parent`):
     Dex pairs the tested model with each model or seed it reads directly.
     A `relationships` test's other side is a pair only where the tested model
-    reads it. A view or ephemeral model stores no rows of its own. Dex rules
-    out the pair with `parent_reads_live` for a live parent or `child_reads_live`
-    for a live tested model. These checks use the manifest available at
-    diagnosis. If a table became a view after the failure, Dex skips the build
-    comparison even though that table stored rows at the failing run.
+    reads it. Dex rules out a parent marked view or ephemeral in the current
+    manifest with `parent_reads_live`. For a tested model, its materialization
+    in the recorded builds matters. A view at the failing run rules out the
+    schedule (`child_reads_live`). A table at both runs is compared even if
+    the current manifest calls it a view. For a currently live model whose
+    materialization cannot be established at both runs, the result is
+    `not_checked` (`child_materialization_unknown`). An ephemeral model has no
+    build of its own, so an older table build cannot establish what ran.
+    A child that read live at the passing run has no stored build order to
+    compare with the failure (`child_materialization_changed`).
     For other pairs, Dex reads the last successful model build or seed load
     from Elementary's `dbt_run_results`. The build a run's test read is the one
     that run made itself, else the newest that completed before the run
@@ -521,7 +526,7 @@ and takes each open incident to a cause, or to none.
     (`order_unchanged`). `not_checked` where Elementary's tables were not
     read or `dbt_run_results` does not hold build times Dex can read
     (`no_run_times`), or a model or seed has no recorded build (`no_build_recorded`).
-    The read is one bounded statement (ids and execution times of successful
+    The read is one bounded statement (ids, execution times and materializations of successful
     model or seed rows, never `compiled_code`, `message` or `adapter_response`, which
     a profile withholds), through the query firewall and priced into the
     checks' one handshake. Where the grain checks fit what the ceiling has

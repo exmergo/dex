@@ -787,9 +787,25 @@ def test_live_parents_need_no_build_times(
     }
 
 
-@pytest.mark.parametrize("materialized", ["table", "view", "ephemeral"])
+@pytest.mark.parametrize(
+    ("materialized", "recorded", "passing", "reason"),
+    [
+        ("table", "table", "table", None),
+        ("view", "table", "table", None),
+        ("view", "view", "view", "child_reads_live"),
+        ("view", "view", None, "child_reads_live"),
+        ("table", "table", "view", "child_materialization_changed"),
+        ("view", None, None, "child_materialization_unknown"),
+        ("ephemeral", None, None, "child_materialization_unknown"),
+        ("ephemeral", "table", "table", "child_materialization_unknown"),
+    ],
+)
 def test_a_late_seed_is_a_cause_only_for_a_stored_child(
-    tmp_path: Path, materialized: str
+    tmp_path: Path,
+    materialized: str,
+    recorded: str | None,
+    passing: str | None,
+    reason: str | None,
 ):
     test = "test.shop.relationships_dim_status_status_code__status_codes.5e6f7a"
     manifest = _manifest()
@@ -812,6 +828,12 @@ def test_a_late_seed_is_a_cause_only_for_a_stored_child(
         ),
     )
     with duckdb.connect(str(warehouse)) as con:
+        con.execute(
+            f"UPDATE {SCHEMA}.dbt_run_results SET materialization = "  # noqa: S608
+            "CASE WHEN invocation_id IN ('inv-1', 'inv-2') THEN ? ELSE ? END "
+            "WHERE unique_id = ?",
+            [passing, recorded, DIM],
+        )
         con.execute("ALTER TABLE main.dim_status RENAME TO status_codes")
         if materialized == "table":
             con.execute(
@@ -823,18 +845,18 @@ def test_a_late_seed_is_a_cause_only_for_a_stored_child(
             )
         else:
             con.execute(
-                f"DELETE FROM {SCHEMA}.dbt_run_results WHERE unique_id = ?",  # noqa: S608
+                f"DELETE FROM {SCHEMA}.dbt_run_results WHERE unique_id = ? "  # noqa: S608
+                "AND invocation_id NOT IN ('inv-1', 'inv-2')",
                 [DIM],
             )
         con.execute("DELETE FROM main.status_codes WHERE status_code = 1")
     diagnosis = _one(_diagnose(root, warehouse))
-    if materialized != "table":
+    if reason:
         [candidate] = _kind(diagnosis, "built_before_parent")
         assert (candidate["status"], candidate["reason"]) == (
-            "ruled_out",
-            "child_reads_live",
+            "ruled_out" if reason == "child_reads_live" else "not_checked",
+            reason,
         )
-        assert candidate["evidence"]["materialized"] == materialized
         return
     cause = _the_cause(diagnosis, "built_before_parent")
     evidence = cause["evidence"]

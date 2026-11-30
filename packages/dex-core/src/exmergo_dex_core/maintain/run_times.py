@@ -13,8 +13,8 @@ The read follows the incident reader's rules (:mod:`.elementary_incidents`):
 - **Through the firewall.** The one statement goes through the runner
   ``explore query`` uses (firewall, allowlist, profile on demand, ledger), and
   is priced by :func:`price` so the caller can fold it into one handshake.
-- **Ids and times only.** It selects each successful model or seed row's
-  ``unique_id``, ``invocation_id`` and execution times, for the resources named,
+- **Build metadata only.** It selects each successful model or seed row's
+  ids, execution times and materialization, for the resources named,
   newest first and bounded. Never ``compiled_code``, ``message`` or
   ``adapter_response``.
 """
@@ -44,7 +44,13 @@ MAX_BUILD_ROWS = 2000
 #: still be read: the package inserts a run's rows when the run ends.
 _MARGIN_SECONDS = 2 * 24 * 3600
 
-_COLUMNS = ("unique_id", "invocation_id", "execute_started_at", "execute_completed_at")
+_COLUMNS = (
+    "unique_id",
+    "invocation_id",
+    "execute_started_at",
+    "execute_completed_at",
+    "materialization",
+)
 
 
 @dataclass(frozen=True)
@@ -200,7 +206,9 @@ def read(
         raise statement.error
     builds: list[Build] = []
     for row in statement.result.cells if statement.result is not None else ():
-        uid, invocation, started, completed = (list(row) + [None] * 4)[:4]
+        uid, invocation, started, completed, materialization = (
+            list(row) + [None] * len(_COLUMNS)
+        )[: len(_COLUMNS)]
         if not uid or not invocation:
             continue
         builds.append(
@@ -209,6 +217,7 @@ def read(
                 invocation=str(invocation),
                 started=_time(started),
                 completed=_time(completed),
+                materialization=str(materialization) if materialization else None,
             )
         )
     return tuple(builds)

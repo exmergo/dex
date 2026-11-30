@@ -193,7 +193,7 @@ def _norm(path: str) -> str:
 
 @dataclass(frozen=True)
 class LivePair:
-    """A schedule pair the current manifest rules out without a build read."""
+    """A pair with a view or ephemeral model in the current manifest."""
 
     child: str
     parent: str
@@ -235,6 +235,15 @@ class Lineage:
     #: Whether the walk stopped at its limit with nodes left unvisited: an
     #: absence (no seed, no package, no file) then proves nothing.
     truncated: bool = False
+
+    def timed_pairs(self) -> Iterable[tuple[tuple[str, str], str | None]]:
+        """Pairs to read, with the child's live materialization where known."""
+
+        for pair in self.pairs:
+            yield pair, None
+        for live in self.live_pairs:
+            if live.live_role == "child":
+                yield (live.child, live.parent), live.materialized
 
 
 def _patch(path: Any) -> str | None:
@@ -1049,6 +1058,7 @@ class Build:
     invocation: str
     started: datetime | None
     completed: datetime | None
+    materialization: str | None = None
 
 
 def last_build(
@@ -1093,20 +1103,19 @@ def _build(build: Build) -> dict[str, Any]:
     }
 
 
-def live_schedule_candidate(pair: LivePair, names: Mapping[str, str]) -> Candidate:
-    """Rule out a build-order change when one of the models stores no rows."""
+def live_parent_candidate(pair: LivePair, names: Mapping[str, str]) -> Candidate:
+    """Rule out a parent that stores no rows."""
 
     child = names.get(pair.child, pair.child.split(".")[-1])
     parent = names.get(pair.parent, pair.parent.split(".")[-1])
-    name = child if pair.live_role == "child" else parent
     return Candidate(
         owner="schedule",
         kind="built_before_parent",
         relation=child,
-        check=f"manifest: {pair.live_role} materialization",
+        check="manifest: parent materialization",
         status="ruled_out",
-        reason=f"{pair.live_role}_reads_live",
-        detail=f"{name} uses the {pair.materialized} materialization and stores "
+        reason="parent_reads_live",
+        detail=f"{parent} uses the {pair.materialized} materialization and stores "
         "no rows of its own, so its build order cannot explain stale data",
         evidence={"child": child, "parent": parent, "materialized": pair.materialized},
     )
@@ -1117,6 +1126,7 @@ def schedule_candidate(
     names: Mapping[str, str],
     builds: Sequence[Build],
     span: DiagnosisRange,
+    live_child: str | None = None,
 ) -> Candidate:
     """Compare the pair's build order at the last passing and first failing runs."""
 
@@ -1148,6 +1158,52 @@ def schedule_candidate(
         last_build(builds, child, good.run, good.at),
         last_build(builds, parent, good.run, good.at),
     )
+    bad_child, bad_parent = at_bad
+    good_child, good_parent = at_good
+    live = ("view", "ephemeral")
+    if (
+        bad_child
+        and bad_child.materialization in live
+        and (live_child != "ephemeral" or bad_child.invocation == bad.run)
+    ):
+        return Candidate(
+            **base,
+            status="ruled_out",
+            reason="child_reads_live",
+            detail=f"{child_name} used the {bad_child.materialization} materialization "
+            "at the failing run and stored no rows of its own",
+            evidence={
+                **pair_evidence,
+                "materialized": bad_child.materialization,
+                "invocation_id": bad_child.invocation,
+            },
+        )
+    # Ephemeral models have no build row. An older table build may still
+    # exist after the model was inlined, so it cannot establish what ran.
+    if live_child and not all(
+        build
+        and build.materialization
+        in (*live, "table", "incremental", "materialized_view")
+        and (live_child != "ephemeral" or build.invocation == bound.run)
+        for build, bound in ((good_child, good), (bad_child, bad))
+    ):
+        return Candidate(
+            **base,
+            status="not_checked",
+            reason="child_materialization_unknown",
+            detail=f"{child_name} is {live_child} in the current manifest, but its "
+            "materialization at both bounding runs could not be established",
+            evidence={**pair_evidence, "current_materialization": live_child},
+        )
+    if good_child and good_child.materialization in live:
+        return Candidate(
+            **base,
+            status="not_checked",
+            reason="child_materialization_changed",
+            detail=f"{child_name} read its parent live at the last passing run, "
+            "so its build order cannot establish a change",
+            evidence={**pair_evidence, "invocation_id": good_child.invocation},
+        )
     if None in at_bad or None in at_good:
         missing = [
             f"{name} at the {when} run"
@@ -1163,8 +1219,6 @@ def schedule_candidate(
             + "; ".join(missing),
             evidence=pair_evidence,
         )
-    bad_child, bad_parent = at_bad
-    good_child, good_parent = at_good
     assert bad_child and bad_parent and good_child and good_parent  # noqa: S101
     flipped_bad = _flipped(bad_child, bad_parent)
     flipped_good = _flipped(good_child, good_parent)

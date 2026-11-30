@@ -202,6 +202,7 @@ releases:
           - status
           - execute_started_at
           - execute_completed_at
+          - materialization
           - created_at
       data_monitoring_metrics:
         # models/edr/data_monitoring/data_monitoring/data_monitoring_metrics.sql:17
@@ -408,6 +409,7 @@ releases:
           - status
           - execute_started_at
           - execute_completed_at
+          - materialization
           - created_at
       data_monitoring_metrics:
         # models/edr/data_monitoring/data_monitoring/data_monitoring_metrics.sql:26

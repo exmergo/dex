@@ -535,21 +535,26 @@ def plan_schedule(
     """
 
     wanting: list[KindWork] = []
+    resources: set[str] = set()
     for work in works:
         found = work.found
         if found is None or not (found.pairs or found.live_pairs):
             work.candidates.append(ck.no_pairs())
             continue
         work.candidates.extend(
-            ck.live_schedule_candidate(pair, found.models) for pair in found.live_pairs
+            ck.live_parent_candidate(pair, found.models)
+            for pair in found.live_pairs
+            if pair.live_role == "parent"
         )
+        timed = tuple(found.timed_pairs())
         if work.span.after == diag.UNKNOWN:
             work.candidates.extend(
-                ck.schedule_candidate(pair, found.models, (), work.span)
-                for pair in found.pairs
+                ck.schedule_candidate(pair, found.models, (), work.span, live_child)
+                for pair, live_child in timed
             )
-        elif found.pairs:
+        elif timed:
             wanting.append(work)
+            resources.update(uid for pair, _ in timed for uid in pair)
     if not wanting:
         return None
 
@@ -576,16 +581,15 @@ def plan_schedule(
     from . import run_times
     from .elementary_layouts import ElementaryLayoutError
 
-    resources = sorted(
-        {uid for work in wanting for pair in work.found.pairs for uid in pair}  # type: ignore[union-attr]
-    )
     latest = max(
         (w.span.through.at for w in wanting if w.span.through.at is not None),
         default=None,
     )
     try:
         adapter = adapter_for()
-        held = run_times.plan(engine, adapter, namespace, release, resources, latest)
+        held = run_times.plan(
+            engine, adapter, namespace, release, sorted(resources), latest
+        )
         estimate, lines = run_times.price(engine, adapter, held)
     except ElementaryLayoutError as exc:
         unread(
@@ -627,8 +631,10 @@ def run_schedule(
     for work in planned.works:
         found = work.found
         assert found is not None  # noqa: S101
-        for pair in found.pairs:
-            candidate = ck.schedule_candidate(pair, found.models, builds, work.span)
+        for pair, live_child in found.timed_pairs():
+            candidate = ck.schedule_candidate(
+                pair, found.models, builds, work.span, live_child
+            )
             work.candidates.append(candidate)
             if candidate.status == "confirmed":
                 work.next_steps.append(_schedule_step(candidate))
