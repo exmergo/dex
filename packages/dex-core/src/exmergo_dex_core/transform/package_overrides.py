@@ -88,67 +88,36 @@ def package_custom_schema(
     return custom
 
 
+_TARGET_NAME_COMPARE = re.compile(
+    r"""^\{\{[-+]?\s*target\.name\s*(==|!=)\s*(['"])([^'"]*)\2\s*[-+]?\}\}$"""
+)
+
+
 def is_target_dependent(val: Any) -> bool:
-    """Whether ``val`` is an expression referencing dbt's target or dynamic Jinja."""
+    """Whether ``val`` is a Jinja expression (dynamic or target-dependent)."""
     if not isinstance(val, str):
         return False
-    return "target." in val or "target[" in val or "{{" in val or "{%" in val
+    return "{{" in val or "{%" in val
 
 
 def resolve_target_enabled(
     expr: str,
     *,
-    manifest: Mapping[str, Any] | None = None,
     target: str | None = None,
 ) -> bool | None:
-    """Resolve a target-dependent enablement expression against target evidence.
+    """Resolve a target-name enablement expression against ``target``.
 
-    Returns ``None`` when reliable target evidence is absent or unmatched.
+    Only literal ``target.name == '<name>'`` and ``target.name != '<name>'``
+    comparisons are evaluated; when ``target`` is absent or the expression has
+    any other shape, returns ``None`` (unknown).
     """
-    manifest_target: str | None = None
-    if isinstance(manifest, Mapping):
-        meta = manifest.get("metadata")
-        if isinstance(meta, Mapping):
-            t = meta.get("target_name")
-            if isinstance(t, str) and t.strip():
-                manifest_target = t.strip()
-
-    if target is not None and manifest_target is not None and target != manifest_target:
+    if target is None:
         return None
-
-    target_name = target if target is not None else manifest_target
-    if target_name is None:
+    match = _TARGET_NAME_COMPARE.match(expr.strip())
+    if match is None:
         return None
-
-    stripped = expr.strip()
-    m_ne = re.match(
-        r"^\{\{[-+]?\s*target\.name\s*!=\s*['\"]([^'\"]+)['\"]\s*[-+]?\}\}$",
-        stripped,
-    )
-    if m_ne:
-        return target_name != m_ne.group(1)
-    m_eq = re.match(
-        r"^\{\{[-+]?\s*target\.name\s*==\s*['\"]([^'\"]+)['\"]\s*[-+]?\}\}$",
-        stripped,
-    )
-    if m_eq:
-        return target_name == m_eq.group(1)
-
-    with contextlib.suppress(Exception):
-        import jinja2
-
-        env = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=True)
-        rendered = (
-            env.from_string(stripped)
-            .render(target={"name": target_name})
-            .strip()
-            .lower()
-        )
-        if rendered == "true":
-            return True
-        if rendered == "false":
-            return False
-    return None
+    operator, _, literal = match.groups()
+    return (target == literal) if operator == "==" else (target != literal)
 
 
 def package_enabled(
@@ -156,7 +125,6 @@ def package_enabled(
     package: str,
     parts: Iterable[str],
     *,
-    manifest: Mapping[str, Any] | None = None,
     target: str | None = None,
 ) -> bool | None:
     """Whether the project leaves a package model enabled.
@@ -164,7 +132,7 @@ def package_enabled(
     dbt reads ``enabled`` from the most specific level of
     ``models.<package>.<folder>...<model>``, and that is what is read here.
     Literal true and false keep their existing meaning. Target-dependent
-    expressions without reliable target-specific evidence return ``None``.
+    expressions without a matching target comparison return ``None``.
     """
 
     state: bool | None = True
@@ -180,9 +148,7 @@ def package_enabled(
                 if isinstance(raw, bool):
                     state = raw
                 elif is_target_dependent(raw):
-                    state = resolve_target_enabled(
-                        raw, manifest=manifest, target=target
-                    )
+                    state = resolve_target_enabled(raw, target=target)
     return state
 
 
@@ -218,7 +184,6 @@ def package_models(
     names: set[str],
     project_yml: str | None,
     *,
-    manifest: Mapping[str, Any] | None = None,
     target: str | None = None,
 ) -> list[PackageModel]:
     """The installed package models named in ``names``, with whether the
@@ -243,7 +208,6 @@ def package_models(
                             project_config,
                             package,
                             [*folders, path.stem],
-                            manifest=manifest,
                             target=target,
                         ),
                     )
@@ -280,7 +244,6 @@ def documented_overrides(
     models: Iterable[str],
     project_yml: str | None,
     *,
-    manifest: Mapping[str, Any] | None = None,
     target: str | None = None,
 ) -> dict[str, DocumentedOverride]:
     """The project models in ``models`` that override a package model the
@@ -310,7 +273,6 @@ def documented_overrides(
                         project_config,
                         package,
                         [*folders, path.stem],
-                        manifest=manifest,
                         target=target,
                     )
                     is False

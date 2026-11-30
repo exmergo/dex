@@ -885,6 +885,7 @@ def _declare(
             render_tests=render_tests,
             generated=generated,
             dialect=_dialect(engine),
+            prod_target=getattr(engine.config, "dbt_prod_target", None),
         )
         warnings.extend(rendered_warnings)
         edits = _with_generated_macros(view, edits, generated)

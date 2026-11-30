@@ -1954,7 +1954,7 @@ def test_warning_when_description_with_flag_text_replaced_and_test_added(
 def test_target_dependent_elementary_sampling_warning_without_manifest_uncertain(
     tmp_path: Path,
 ):
-    """Without a manifest, target-dependent enablement conveys uncertainty."""
+    """Without dbt_prod_target, target-dependent enablement conveys uncertainty."""
     from tests.transform.test_elementary import _write, project_yml
 
     from exmergo_dex_core.transform.elementary_install import enabled_expression
@@ -1984,71 +1984,113 @@ def test_target_dependent_elementary_sampling_warning_without_manifest_uncertain
     parsed = parse_declarations([{"model": "fct_orders", "grain": ["order_id"]}])
     _edits, warnings = apply_declarations(parsed, view, [])
     assert any(
-        (
-            "whether installed Elementary release 0.16.4 is enabled is unknown "
-            "without a matching manifest"
-        )
+        "whether installed Elementary release 0.16.4 is enabled in production "
+        "is unknown"
         in w
+        and "set dbt_prod_target in .dex/config.yml" in w
         and "whether it honours disable_test_samples is uncertain" in w
         for w in warnings
     )
 
 
-def test_target_dependent_elementary_sampling_warning_with_target_matched_evidence(
+def test_target_dependent_elementary_sampling_warning_uses_dbt_prod_target(
     tmp_path: Path,
 ):
-    """With target-matched evidence, installer expression resolves cleanly."""
+    """Production enablement for the sampling warning resolves from dbt_prod_target."""
     from tests.transform.test_elementary import _write, manifest, project_yml
 
     from exmergo_dex_core.transform.elementary_install import enabled_expression
 
-    project_text = (
-        project_yml(flag="false")
-        + f'models:\n  elementary:\n    +enabled: "{enabled_expression("dev")}"\n'
-    )
-    _write(tmp_path, "dbt_project.yml", project_text)
-    _write(
-        tmp_path,
-        "dbt_packages/elementary/dbt_project.yml",
-        'name: elementary\nversion: "0.16.4"\n',
-    )
-    project_files = _project()
+    def _setup(
+        root: Path, expr: str, *, with_config: str | None = None
+    ) -> DbtProjectView:
+        project_text = (
+            project_yml(flag="false")
+            + f'models:\n  elementary:\n    +enabled: "{expr}"\n'
+        )
+        _write(root, "dbt_project.yml", project_text)
+        _write(
+            root,
+            "dbt_packages/elementary/dbt_project.yml",
+            'name: elementary\nversion: "0.16.4"\n',
+        )
+        if with_config is not None:
+            _write(root, ".dex/config.yml", with_config)
+        project_files = _project()
+        return DbtProjectView(
+            root=str(root),
+            project_name="shop",
+            profile_name="shop",
+            files={
+                path: SourceFile(path=path, content=content, sha256="x")
+                for path, content in project_files.items()
+            },
+            manifest=None,
+        )
 
-    # Evidence matching dev: Elementary disabled on dev, so no warning
-    dev_m = manifest(elementary=True, models="disabled")
-    dev_m["metadata"]["target_name"] = "dev"
-    dev_view = DbtProjectView(
-        root=str(tmp_path),
-        project_name="shop",
-        profile_name="shop",
-        files={
-            path: SourceFile(path=path, content=content, sha256="x")
-            for path, content in project_files.items()
-        },
-        manifest=dev_m,
-    )
     parsed = parse_declarations([{"model": "fct_orders", "grain": ["order_id"]}])
-    _edits, dev_warnings = apply_declarations(parsed, dev_view, [])
-    assert not any("disable_test_samples" in w for w in dev_warnings)
 
-    # Evidence matching prod: Elementary enabled on prod, so 0.16.4 warns with certainty
-    prod_m = manifest(elementary=True)
-    prod_m["metadata"]["target_name"] = "prod"
-    prod_view = DbtProjectView(
-        root=str(tmp_path),
-        project_name="shop",
-        profile_name="shop",
-        files={
-            path: SourceFile(path=path, content=content, sha256="x")
-            for path, content in project_files.items()
-        },
-        manifest=prod_m,
+    # 1. Without manifest, dbt_prod_target: prod enables != 'dev' -> certainty warning
+    view_a = _setup(
+        tmp_path / "a",
+        enabled_expression("dev"),
+        with_config="dbt_prod_target: prod\n",
     )
-    _edits, prod_warnings = apply_declarations(parsed, prod_view, [])
+    _edits, warnings_a = apply_declarations(parsed, view_a, [])
     assert any(
         "installed Elementary release 0.16.4 ignores disable_test_samples" in w
-        for w in prod_warnings
+        for w in warnings_a
     )
+
+    # 2. Without manifest, dbt_prod_target: prod disables == 'staging' -> no warning
+    view_b = _setup(
+        tmp_path / "b",
+        "{{ target.name == 'staging' }}",
+        with_config="dbt_prod_target: prod\n",
+    )
+    _edits, warnings_b = apply_declarations(parsed, view_b, [])
+    assert not any("disable_test_samples" in w for w in warnings_b)
+
+    # 3. Guessing Jinja stays unknown even when dbt_prod_target is set
+    view_c = _setup(
+        tmp_path / "c",
+        "{{ target.type | default('duckdb') == 'duckdb' }}",
+        with_config="dbt_prod_target: prod\n",
+    )
+    _edits, warnings_c = apply_declarations(parsed, view_c, [])
+    assert any(
+        "whether installed Elementary release 0.16.4 is enabled in production "
+        "is unknown"
+        in w
+        and "dbt_prod_target" not in w
+        for w in warnings_c
+    )
+
+    # 4. With a real dbt-shaped dev manifest (no target_name field)
+    dev_m = manifest(elementary=True, models="disabled")
+    view_d = _setup(tmp_path / "d", enabled_expression("dev")).model_copy(
+        update={"manifest": dev_m}
+    )
+    _edits, warnings_d_unset = apply_declarations(parsed, view_d, [])
+    assert any(
+        "whether installed Elementary release 0.16.4 is enabled in production "
+        "is unknown"
+        in w
+        and "set dbt_prod_target in .dex/config.yml" in w
+        for w in warnings_d_unset
+    )
+
+    _edits, warnings_d_prod = apply_declarations(parsed, view_d, [], prod_target="prod")
+    assert any(
+        "installed Elementary release 0.16.4 ignores disable_test_samples" in w
+        for w in warnings_d_prod
+    )
+
+    view_e = _setup(tmp_path / "e", "{{ target.name == 'staging' }}").model_copy(
+        update={"manifest": dev_m}
+    )
+    _edits, warnings_e = apply_declarations(parsed, view_e, [], prod_target="prod")
+    assert not any("disable_test_samples" in w for w in warnings_e)
 
 
 def test_target_dependent_elementary_sampling_warning_with_root_shim(tmp_path: Path):
@@ -2092,11 +2134,10 @@ def test_target_dependent_elementary_sampling_warning_with_root_shim(tmp_path: P
     parsed = parse_declarations([{"model": "fct_orders", "grain": ["order_id"]}])
     _edits, warnings = apply_declarations(parsed, view, [])
     assert any(
-        (
-            "whether installed Elementary release 0.16.4 is enabled is unknown "
-            "without a matching manifest"
-        )
+        "whether installed Elementary release 0.16.4 is enabled in production "
+        "is unknown"
         in w
+        and "set dbt_prod_target in .dex/config.yml" in w
         for w in warnings
     )
 
@@ -2104,8 +2145,8 @@ def test_target_dependent_elementary_sampling_warning_with_root_shim(tmp_path: P
 def test_target_dependent_package_model_parent_check_advises_when_unresolved(
     tmp_path: Path,
 ):
-    """Target-dependent package model enablement reports advisory when manifest
-    is absent.
+    """Target-dependent package model enablement reports advisory when target
+    is unknown.
     """
     from exmergo_dex_core.transform.elementary_install import enabled_expression
 
@@ -2152,9 +2193,69 @@ def test_target_dependent_package_model_parent_check_advises_when_unresolved(
     assert any(
         (
             "whether 'parent_m' (model of package pkg, "
-            "`dbt_packages/pkg/models/parent_m.sql`) is enabled is unknown"
+            "`dbt_packages/pkg/models/parent_m.sql`) is enabled is unknown for "
+            "this target"
         )
         in w
         and "whether it produces 'id' was not checked here" in w
+        and "set dbt_target in .dex/config.yml" in w
         for w in warnings
     )
+
+
+def test_target_dependent_package_model_parent_check_uses_configured_dbt_target(
+    tmp_path: Path,
+):
+    """_check_reference reads configured dbt_target from .dex/config.yml."""
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex" / "config.yml").write_text("dbt_target: dev\n", encoding="utf-8")
+    pkg_dir = tmp_path / "dbt_packages" / "pkg"
+    (pkg_dir / "models").mkdir(parents=True)
+    (pkg_dir / "dbt_project.yml").write_text(
+        "name: pkg\nversion: '1.0.0'\nmodel-paths: ['models']\n", encoding="utf-8"
+    )
+    (pkg_dir / "models" / "parent_m.sql").write_text(
+        "select 1 as id, 2 as val\n", encoding="utf-8"
+    )
+
+    def _run_with(expr: str, ref_col: str) -> list[str]:
+        project_text = (
+            "name: shop\nversion: '1.0.0'\nprofile: shop\nmodel-paths: ['models']\n"
+            f'models:\n  pkg:\n    +enabled: "{expr}"\n'
+        )
+        (tmp_path / "dbt_project.yml").write_text(project_text, encoding="utf-8")
+        view = DbtProjectView(
+            root=str(tmp_path),
+            project_name="shop",
+            profile_name="shop",
+            files={
+                "dbt_project.yml": SourceFile(
+                    path="dbt_project.yml", content=project_text, sha256="x"
+                ),
+                "models/child.sql": SourceFile(
+                    path="models/child.sql",
+                    content="select id from {{ ref('parent_m') }}\n",
+                    sha256="y",
+                ),
+            },
+            manifest=None,
+        )
+        parsed = parse_declarations(
+            [
+                {
+                    "model": "child",
+                    "columns": {"id": {"references": f"parent_m.{ref_col}"}},
+                }
+            ]
+        )
+        _edits, warnings = apply_declarations(parsed, view, [])
+        return warnings
+
+    with pytest.raises(DeclarationError, match="is disabled in this project"):
+        _run_with("{{ target.name != 'dev' }}", "id")
+
+    warnings = _run_with("{{ target.name == 'dev' }}", "id")
+    assert not any("whether it produces" in w for w in warnings)
+
+    with pytest.raises(DeclarationError, match="does not produce a column 'missing'"):
+        _run_with("{{ target.name == 'dev' }}", "missing")

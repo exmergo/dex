@@ -132,9 +132,7 @@ def _dbt_parent_resolvable(
     from .package_targets import configured_dbt_target, find_package_target
 
     cfg = getattr(engine, "config", None)
-    target = (
-        getattr(cfg, "dbt_target", None) or configured_dbt_target(view.root) or "dev"
-    )
+    target = getattr(cfg, "dbt_target", None) or configured_dbt_target(view.root)
     packaged = find_package_target(
         view.root,
         parent_model,

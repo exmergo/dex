@@ -101,26 +101,30 @@ class PackageTarget:
         return f"'{self.name}' ({self.kind} of package {self.package}, `{self.path}`)"
 
 
-def configured_dbt_target(root: Path | str | None) -> str | None:
-    """The configured dbt_target from the project config, or None."""
+def _project_config(root: Path | str | None) -> Any:
+    """The loaded DexConfig for the enclosing dex project, or None."""
     if root is None:
         return None
     with contextlib.suppress(Exception):
         from ..command_args import resolve_dex_root
-        from ..config import CONFIG_FILE, DEX_DIR, load_config
+        from ..config import load_config
 
-        start = Path(root).resolve()
-        dex_root = resolve_dex_root(start)
-        if dex_root is None:
-            for directory in (start, *start.parents):
-                if (directory / DEX_DIR / CONFIG_FILE).is_file():
-                    dex_root = directory
-                    break
+        dex_root = resolve_dex_root(Path(root))
         if dex_root is not None:
-            cfg = load_config(dex_root)
-            if cfg is not None and cfg.dbt_target:
-                return cfg.dbt_target
+            return load_config(dex_root)
     return None
+
+
+def configured_dbt_target(root: Path | str | None) -> str | None:
+    """The configured dbt_target from the project config, or None."""
+    cfg = _project_config(root)
+    return cfg.dbt_target if cfg is not None and cfg.dbt_target else None
+
+
+def configured_dbt_prod_target(root: Path | str | None) -> str | None:
+    """The configured dbt_prod_target from the project config, or None."""
+    cfg = _project_config(root)
+    return cfg.dbt_prod_target if cfg is not None and cfg.dbt_prod_target else None
 
 
 def find_package_target(
@@ -205,7 +209,6 @@ def _in_package(
             models_config(project_yml),
             package,
             [*folders, name],
-            manifest=manifest,
             target=target,
         )
         schema = (
