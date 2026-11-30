@@ -767,26 +767,6 @@ def _cap_shortfall(remaining: int, floor: int, unit: str, reserve: float = 0.0) 
     return f"{shortfall}; raise --budget or narrow the work"
 
 
-def skipped_handshake_warning(paradigm: Paradigm, confirmed: bool) -> list[str]:
-    """The warning a command carries when the confirm handshake would have
-    fired but the paradigm cannot bill, so nothing needed confirming
-    (issue #197).
-
-    Empty when the caller already confirmed: passing ``--confirm`` on a free
-    connector does no harm and asking why it was unnecessary would only be
-    noise, so this is reserved for the case that would otherwise have been a
-    silent, meaningless ask. Empty on a billed paradigm too, since there the
-    handshake still gates real spend and nothing was skipped.
-    """
-
-    if paradigm is not Paradigm.FREE_LOCAL or confirmed:
-        return []
-    return [
-        "no confirm handshake: this connector cannot bill, so there was "
-        "nothing to confirm and the command ran without asking"
-    ]
-
-
 class CostGate:
     """Stateful spend meter for one billed command (class DI: built once in
     ``connect.open_adapter`` and carried by the adapter as ``cost_gate``).
