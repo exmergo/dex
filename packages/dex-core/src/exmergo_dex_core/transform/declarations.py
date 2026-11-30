@@ -584,7 +584,7 @@ def _elementary_sampling_warning(
     if materialization is None:
         if elementary.PACKAGE not in installed_packages:
             return None
-        if elem_enabled is False:
+        if elem_enabled is False and not elem_target_dependent:
             return None
         elem_mat = f"macro.{elementary.PACKAGE}.materialization_test_default"
         synthetic_manifest = {
@@ -622,7 +622,16 @@ def _elementary_sampling_warning(
                 installed_packages=installed_packages,
             )
             if runtime.installed:
-                materialization = runtime.materialization
+                if (
+                    elem_target_dependent
+                    and elem_enabled is False
+                    and runtime.materialization == "elementary"
+                ):
+                    materialization = (
+                        "dbt" if runtime.release_status == "supported" else "unknown"
+                    )
+                else:
+                    materialization = runtime.materialization
 
     # ``unknown``: the package's materialization is picked while the package is
     # disabled, on a release Dex was not run against (#1445), so nothing says it
@@ -1178,7 +1187,7 @@ def _check_reference(
             return [
                 f"{said}: whether {packaged.described()} is enabled is unknown "
                 f"for this target, so whether it produces '{parent_column}' was "
-                f"not checked here; {settle}transform build verify to read the "
+                f"not checked here; {settle}`transform build --verify` to read the "
                 "built relation"
             ]
         if packaged.columns is None:

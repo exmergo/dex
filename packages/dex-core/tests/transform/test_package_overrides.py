@@ -281,6 +281,8 @@ def test_package_enabled_installer_expression_with_target_matched_evidence():
         "{{ ''.__class__.__mro__ }}",
         "{{ var('on', true) }}",
         "{% if target.name == 'prod' %}true{% else %}false{% endif %}",
+        "{{ target.name == '\\x64ev' }}",
+        "{{ target.name != '\\x64ev' }}",
     ],
 )
 def test_package_enabled_non_target_name_or_dynamic_jinja_stays_unknown(expr: str):

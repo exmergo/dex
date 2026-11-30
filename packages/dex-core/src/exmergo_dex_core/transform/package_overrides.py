@@ -89,7 +89,7 @@ def package_custom_schema(
 
 
 _TARGET_NAME_COMPARE = re.compile(
-    r"""^\{\{[-+]?\s*target\.name\s*(==|!=)\s*(['"])([^'"]*)\2\s*[-+]?\}\}$"""
+    r"""^\{\{[-+]?\s*target\.name\s*(==|!=)\s*(['"])([^'"\\]*)\2\s*[-+]?\}\}$"""
 )
 
 

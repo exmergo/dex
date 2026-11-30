@@ -2092,6 +2092,23 @@ def test_target_dependent_elementary_sampling_warning_uses_dbt_prod_target(
     _edits, warnings_e = apply_declarations(parsed, view_e, [], prod_target="prod")
     assert not any("disable_test_samples" in w for w in warnings_e)
 
+    # 5. Without manifest, target-dependent False stays quiet on supported releases
+    # and keeps the untested-release warning on untested releases
+    for idx, (rel, warns) in enumerate([("0.26.1", False), ("0.26.2", True)]):
+        rdir = tmp_path / f"f_{idx}"
+        view_f = _setup(
+            rdir,
+            "{{ target.name == 'staging' }}",
+            with_config="dbt_prod_target: prod\n",
+        )
+        _write(
+            rdir,
+            "dbt_packages/elementary/dbt_project.yml",
+            f'name: elementary\nversion: "{rel}"\n',
+        )
+        _edits, warnings_f = apply_declarations(parsed, view_f, [])
+        assert any("elementary_release_untested" in w for w in warnings_f) is warns
+
 
 def test_target_dependent_elementary_sampling_warning_with_root_shim(tmp_path: Path):
     """A root materialization delegating to Elementary warns when enablement
@@ -2199,6 +2216,7 @@ def test_target_dependent_package_model_parent_check_advises_when_unresolved(
         in w
         and "whether it produces 'id' was not checked here" in w
         and "set dbt_target in .dex/config.yml" in w
+        and "`transform build --verify`" in w
         for w in warnings
     )
 
