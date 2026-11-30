@@ -738,17 +738,20 @@ def test_a_dimension_built_before_its_fact_reports_no_cause(tmp_path: Path):
 
 
 @pytest.mark.parametrize("materialized", ["view", "ephemeral"])
-def test_a_live_parent_is_ruled_out_even_when_built_last(
-    tmp_path: Path, materialized: str
-):
+def test_a_live_parent_is_ruled_out(tmp_path: Path, materialized: str):
     manifest = _manifest()
+    manifest["metadata"]["invocation_id"] = "inv-3"
     manifest["nodes"][DIM]["config"]["materialized"] = materialized
-    root, warehouse = _build(
-        tmp_path, Shop(manifest=manifest, builds=_split(parent_last=True))
-    )
+    builds = _in_order if materialized == "ephemeral" else _split(parent_last=True)
+    root, warehouse = _build(tmp_path, Shop(manifest=manifest, builds=builds))
     with duckdb.connect(str(warehouse)) as con:
         con.execute("ALTER TABLE main.dim_status RENAME TO status_codes")
         if materialized == "view":
+            con.execute(
+                f"UPDATE {SCHEMA}.dbt_run_results SET materialization = 'view' "  # noqa: S608
+                "WHERE unique_id = ?",
+                [DIM],
+            )
             con.execute(
                 "CREATE VIEW main.dim_status AS SELECT * FROM main.status_codes"
             )
@@ -768,23 +771,107 @@ def test_a_live_parent_is_ruled_out_even_when_built_last(
     assert parents["stg_orders"]["reason"] == "parent_first"
 
 
-def test_live_parents_need_no_build_times(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("uid", "current", "status", "reason"),
+    [
+        (DIM, "view", "confirmed", None),
+        (FCT, "view", "confirmed", None),
+        (DIM, "ephemeral", "not_checked", "parent_materialization_unknown"),
+        (FCT, "ephemeral", "ruled_out", "child_reads_live"),
+    ],
+)
+def test_test_only_manifest_does_not_rebuild_the_models(
+    tmp_path: Path, uid: str, current: str, status: str, reason: str | None
 ):
-    from exmergo_dex_core.maintain import run_times
-
+    # inv-3 runs the test against tables built earlier by inv-3-f and inv-3-d.
     manifest = _manifest()
-    for uid in (STG, DIM):
-        manifest["nodes"][uid]["config"]["materialized"] = "view"
-    root, warehouse = _build(tmp_path, Shop(manifest=manifest))
-    monkeypatch.setattr(
-        run_times, "plan", lambda *args: pytest.fail("planned a build-times read")
+    manifest["metadata"]["invocation_id"] = "inv-3"
+    manifest["nodes"][uid]["config"]["materialized"] = current
+    root, warehouse = _build(
+        tmp_path, Shop(manifest=manifest, builds=_split(parent_last=True))
     )
+    with duckdb.connect(str(warehouse)) as con:
+        con.execute(
+            f"UPDATE {SCHEMA}.dbt_run_results SET materialization = 'table'"  # noqa: S608
+        )
+        assert con.execute(
+            "SELECT table_type FROM information_schema.tables "
+            "WHERE table_schema = 'main' AND table_name = ?",
+            [uid.rsplit(".", 1)[-1]],
+        ).fetchone() == ("BASE TABLE",)
     candidates = _kind(_one(_diagnose(root, warehouse)), "built_before_parent")
-    assert {c["evidence"]["parent"]: c["reason"] for c in candidates} == {
-        "stg_orders": "parent_reads_live",
-        "dim_status": "parent_reads_live",
-    }
+    pair = next(c for c in candidates if c["evidence"].get("parent") == "dim_status")
+    assert pair["status"] == status
+    if reason:
+        assert pair["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    ("parent", "child", "passing", "failing", "status", "reason"),
+    [
+        ("view", "table", "table", "table", "confirmed", None),
+        ("view", "table", None, "view", "ruled_out", "parent_reads_live"),
+        ("view", "table", None, None, "not_checked", "parent_materialization_unknown"),
+        (
+            "ephemeral",
+            "table",
+            "table",
+            "table",
+            "not_checked",
+            "parent_materialization_unknown",
+        ),
+        (
+            "table",
+            "table",
+            "view",
+            "table",
+            "not_checked",
+            "parent_materialization_changed",
+        ),
+        (
+            "view",
+            "view",
+            "table",
+            "table",
+            "not_checked",
+            "child_materialization_unknown",
+        ),
+    ],
+)
+def test_parent_materialization_at_the_incident(
+    tmp_path: Path,
+    parent: str,
+    child: str,
+    passing: str | None,
+    failing: str | None,
+    status: str,
+    reason: str | None,
+):
+    manifest = _manifest()
+    manifest["metadata"]["invocation_id"] = "later-parse"
+    manifest["nodes"][DIM]["config"]["materialized"] = parent
+    manifest["nodes"][FCT]["config"]["materialized"] = child
+    root, warehouse = _build(
+        tmp_path, Shop(manifest=manifest, builds=_split(parent_last=True))
+    )
+    with duckdb.connect(str(warehouse)) as con:
+        con.execute(
+            f"UPDATE {SCHEMA}.dbt_run_results SET materialization = "  # noqa: S608
+            "CASE WHEN invocation_id IN ('inv-1', 'inv-2') THEN ? ELSE ? END "
+            "WHERE unique_id = ?",
+            [passing, failing, DIM],
+        )
+        if parent == "ephemeral":
+            con.execute(
+                f"DELETE FROM {SCHEMA}.dbt_run_results WHERE unique_id = ? "  # noqa: S608
+                "AND invocation_id NOT IN ('inv-1', 'inv-2')",
+                [DIM],
+            )
+    candidates = _kind(_one(_diagnose(root, warehouse)), "built_before_parent")
+    held = next(c for c in candidates if c["evidence"].get("parent") == "dim_status")
+    assert held["status"] == status
+    if reason:
+        assert held["reason"] == reason
 
 
 @pytest.mark.parametrize(

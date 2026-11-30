@@ -197,8 +197,8 @@ class LivePair:
 
     child: str
     parent: str
-    materialized: str
-    live_role: Literal["child", "parent"]
+    parent_materialization: str | None
+    child_materialization: str | None
 
 
 @dataclass(frozen=True)
@@ -236,14 +236,13 @@ class Lineage:
     #: absence (no seed, no package, no file) then proves nothing.
     truncated: bool = False
 
-    def timed_pairs(self) -> Iterable[tuple[tuple[str, str], str | None]]:
-        """Pairs to read, with the child's live materialization where known."""
+    def timed_pairs(self) -> Iterable[tuple[tuple[str, str], LivePair | None]]:
+        """Pairs requiring the bounded build-history read."""
 
         for pair in self.pairs:
             yield pair, None
         for live in self.live_pairs:
-            if live.live_role == "child":
-                yield (live.child, live.parent), live.materialized
+            yield (live.child, live.parent), live
 
 
 def _patch(path: Any) -> str | None:
@@ -403,15 +402,19 @@ def lineage(
                     continue
                 config = (nodes.get(parent) or {}).get("config") or {}
                 materialized = config.get("materialized")
-                if parent.startswith("model.") and materialized in (
-                    "view",
-                    "ephemeral",
-                ):
-                    live_pairs.append(LivePair(model, parent, materialized, "parent"))
-                elif child_materialized in ("view", "ephemeral"):
-                    live_pairs.append(
-                        LivePair(model, parent, child_materialized, "child")
-                    )
+                parent_live = (
+                    materialized
+                    if materialized in ("view", "ephemeral")
+                    and parent.startswith("model.")
+                    else None
+                )
+                child_live = (
+                    child_materialized
+                    if child_materialized in ("view", "ephemeral")
+                    else None
+                )
+                if parent_live or child_live:
+                    live_pairs.append(LivePair(model, parent, parent_live, child_live))
                 else:
                     pairs.append((model, parent))
 
@@ -1103,22 +1106,14 @@ def _build(build: Build) -> dict[str, Any]:
     }
 
 
-def live_parent_candidate(pair: LivePair, names: Mapping[str, str]) -> Candidate:
-    """Rule out a parent that stores no rows."""
-
-    child = names.get(pair.child, pair.child.split(".")[-1])
-    parent = names.get(pair.parent, pair.parent.split(".")[-1])
-    return Candidate(
-        owner="schedule",
-        kind="built_before_parent",
-        relation=child,
-        check="manifest: parent materialization",
-        status="ruled_out",
-        reason="parent_reads_live",
-        detail=f"{parent} uses the {pair.materialized} materialization and stores "
-        "no rows of its own, so its build order cannot explain stale data",
-        evidence={"child": child, "parent": parent, "materialized": pair.materialized},
-    )
+def _materialization(
+    build: Build | None, run: str, current_live: str | None
+) -> str | None:
+    # An ephemeral model has no build of its own. An older table build can
+    # remain after the model was inlined, so it cannot establish what ran.
+    if build is None or (current_live == "ephemeral" and build.invocation != run):
+        return None
+    return build.materialization
 
 
 def schedule_candidate(
@@ -1126,7 +1121,8 @@ def schedule_candidate(
     names: Mapping[str, str],
     builds: Sequence[Build],
     span: DiagnosisRange,
-    live_child: str | None = None,
+    current: LivePair | None = None,
+    manifest_run: str | None = None,
 ) -> Candidate:
     """Compare the pair's build order at the last passing and first failing runs."""
 
@@ -1161,49 +1157,71 @@ def schedule_candidate(
     bad_child, bad_parent = at_bad
     good_child, good_parent = at_good
     live = ("view", "ephemeral")
-    if (
-        bad_child
-        and bad_child.materialization in live
-        and (live_child != "ephemeral" or bad_child.invocation == bad.run)
+    known = (*live, "table", "incremental", "materialized_view")
+    unavailable = None
+    for role, name, current_live, passing, failing in (
+        (
+            "parent",
+            parent_name,
+            current.parent_materialization if current else None,
+            good_parent,
+            bad_parent,
+        ),
+        (
+            "child",
+            child_name,
+            current.child_materialization if current else None,
+            good_child,
+            bad_child,
+        ),
     ):
-        return Candidate(
-            **base,
-            status="ruled_out",
-            reason="child_reads_live",
-            detail=f"{child_name} used the {bad_child.materialization} materialization "
-            "at the failing run and stored no rows of its own",
-            evidence={
-                **pair_evidence,
-                "materialized": bad_child.materialization,
-                "invocation_id": bad_child.invocation,
-            },
-        )
-    # Ephemeral models have no build row. An older table build may still
-    # exist after the model was inlined, so it cannot establish what ran.
-    if live_child and not all(
-        build
-        and build.materialization
-        in (*live, "table", "incremental", "materialized_view")
-        and (live_child != "ephemeral" or build.invocation == bound.run)
-        for build, bound in ((good_child, good), (bad_child, bad))
-    ):
-        return Candidate(
-            **base,
-            status="not_checked",
-            reason="child_materialization_unknown",
-            detail=f"{child_name} is {live_child} in the current manifest, but its "
-            "materialization at both bounding runs could not be established",
-            evidence={**pair_evidence, "current_materialization": live_child},
-        )
-    if good_child and good_child.materialization in live:
-        return Candidate(
-            **base,
-            status="not_checked",
-            reason="child_materialization_changed",
-            detail=f"{child_name} read its parent live at the last passing run, "
-            "so its build order cannot establish a change",
-            evidence={**pair_evidence, "invocation_id": good_child.invocation},
-        )
+        at_failure = _materialization(failing, bad.run, current_live)
+        at_pass = _materialization(passing, good.run, current_live)
+        invocation = failing.invocation if failing else None
+        # dbt inlines an ephemeral relation into its consumer. A test-only
+        # manifest cannot show what a previously built child read.
+        if (
+            current_live == "ephemeral"
+            and manifest_run == bad.run
+            and invocation != bad.run
+            and (role == "child" or (bad_child and bad_child.invocation == bad.run))
+        ):
+            at_failure, invocation = "ephemeral", bad.run
+        if at_failure in live:
+            return Candidate(
+                **base,
+                status="ruled_out",
+                reason=f"{role}_reads_live",
+                detail=f"{name} used the {at_failure} materialization at the failing "
+                "run and stored no rows of its own",
+                evidence={
+                    **pair_evidence,
+                    "materialized": at_failure,
+                    "invocation_id": invocation,
+                },
+            )
+        if unavailable is not None:
+            continue
+        if current_live and (at_failure not in known or at_pass not in known):
+            unavailable = Candidate(
+                **base,
+                status="not_checked",
+                reason=f"{role}_materialization_unknown",
+                detail=f"{name} is {current_live} in the current manifest, but its "
+                "materialization at both bounding runs could not be established",
+                evidence={**pair_evidence, "current_materialization": current_live},
+            )
+        elif passing and at_pass in live:
+            unavailable = Candidate(
+                **base,
+                status="not_checked",
+                reason=f"{role}_materialization_changed",
+                detail=f"{name} read live at the last passing run, so its build "
+                "order cannot establish a change",
+                evidence={**pair_evidence, "invocation_id": passing.invocation},
+            )
+    if unavailable is not None:
+        return unavailable
     if None in at_bad or None in at_good:
         missing = [
             f"{name} at the {when} run"

@@ -54,6 +54,10 @@ class KindWork:
     #: can corroborate a late source.
     others: tuple[Incident, ...] = ()
 
+    #: The loaded manifest can establish an ephemeral model was inlined only
+    #: where the consumer was compiled in its invocation.
+    manifest_run: str | None = None
+
 
 def merged_lineage(
     manifest: Mapping[str, Any], incident: Incident, columns: Sequence[str]
@@ -541,16 +545,13 @@ def plan_schedule(
         if found is None or not (found.pairs or found.live_pairs):
             work.candidates.append(ck.no_pairs())
             continue
-        work.candidates.extend(
-            ck.live_parent_candidate(pair, found.models)
-            for pair in found.live_pairs
-            if pair.live_role == "parent"
-        )
         timed = tuple(found.timed_pairs())
         if work.span.after == diag.UNKNOWN:
             work.candidates.extend(
-                ck.schedule_candidate(pair, found.models, (), work.span, live_child)
-                for pair, live_child in timed
+                ck.schedule_candidate(
+                    pair, found.models, (), work.span, live_pair, work.manifest_run
+                )
+                for pair, live_pair in timed
             )
         elif timed:
             wanting.append(work)
@@ -631,9 +632,9 @@ def run_schedule(
     for work in planned.works:
         found = work.found
         assert found is not None  # noqa: S101
-        for pair, live_child in found.timed_pairs():
+        for pair, live_pair in found.timed_pairs():
             candidate = ck.schedule_candidate(
-                pair, found.models, builds, work.span, live_child
+                pair, found.models, builds, work.span, live_pair, work.manifest_run
             )
             work.candidates.append(candidate)
             if candidate.status == "confirmed":

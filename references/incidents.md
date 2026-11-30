@@ -505,16 +505,22 @@ and takes each open incident to a cause, or to none.
   - *The schedule built a parent after its child* (`built_before_parent`):
     Dex pairs the tested model with each model or seed it reads directly.
     A `relationships` test's other side is a pair only where the tested model
-    reads it. Dex rules out a parent marked view or ephemeral in the current
-    manifest with `parent_reads_live`. For a tested model, its materialization
-    in the recorded builds matters. A view at the failing run rules out the
-    schedule (`child_reads_live`). A table at both runs is compared even if
-    the current manifest calls it a view. For a currently live model whose
-    materialization cannot be established at both runs, the result is
-    `not_checked` (`child_materialization_unknown`). An ephemeral model has no
-    build of its own, so an older table build cannot establish what ran.
-    A child that read live at the passing run has no stored build order to
-    compare with the failure (`child_materialization_changed`).
+    reads it. A view or ephemeral model stores no rows of its own. When the
+    failing run only tested an existing table, the test's manifest can call
+    it a view even though it has not been rebuilt. Dex therefore uses the
+    builds recorded by Elementary to establish which materialization was
+    deployed. For an ephemeral parent, a matching manifest and a child built
+    in that invocation establish it was inlined. An ephemeral tested model
+    is inlined into the test itself. A live parent or child at the failing
+    run rules out the schedule with
+    `parent_reads_live` or `child_reads_live`. A table at both runs keeps its
+    build-order comparison even if the current manifest now calls it a view.
+    If a currently live model lacks sufficient historical materialization,
+    the result is `not_checked` (`parent_materialization_unknown` or
+    `child_materialization_unknown`). An older table build can remain after
+    a model became ephemeral. A model that read live at the passing run has
+    no stored build order to compare (`parent_materialization_changed` or
+    `child_materialization_changed`).
     For other pairs, Dex reads the last successful model build or seed load
     from Elementary's `dbt_run_results`. The build a run's test read is the one
     that run made itself, else the newest that completed before the run
