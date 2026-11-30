@@ -527,9 +527,11 @@ def declarations(
         notes.append(
             f"{stale_count} test(s) carry a claim id that names no fact the "
             "declaration states, listed in `stale_claims`. One still counts "
-            "where its kind and column match a declared fact (a model or column "
-            "renamed keeps its tests' claims). To refresh one, remove the test, "
-            "then declare the fact again so Dex renders it with a current claim"
+            "where its kind and column match a declared fact. Where the "
+            "declared fact changed, remove the test and declare the fact again "
+            "so Dex renders it with a current claim. A test of a renamed model "
+            "or column keeps its claim on purpose, so its history stays with "
+            "it: leave it as it is"
         )
         if not full and stale_count > FACT_CAP:
             stale = stale[:FACT_CAP]

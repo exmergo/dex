@@ -627,8 +627,10 @@ one coverage number.
   names no fact the declaration states (a stale render, or a test of a model or
   column renamed since, which keeps its claim) is listed apart under
   `data.declarations.stale_claims`, and still counts where its kind and column
-  match. Remove the test and declare the fact again to render it with a
-  current claim (#1498).
+  match. Where the declared fact changed, remove the test and declare the fact
+  again to render it with a current claim (#1498). A test of a renamed model or
+  column keeps its claim on purpose, so its history stays with it: leave it as
+  it is.
 
 ## `maintain reconcile [<class>]`
 
