@@ -39,6 +39,7 @@ from typing import Any
 from .. import model_scope
 from .. import model_versions as mv
 from . import declarations as declarations_mod
+from . import pii_tags
 from .declarations import Declaration, DeclarationError
 from .rewrite import RewriteError
 
@@ -204,12 +205,18 @@ def propose(
     cap: int,
     render_tests: bool | list[str] = False,
     dialect: str | None = None,
+    monitors: Any = None,
+    monitor_domains: Any = None,
 ) -> Outcome:
     """Each model's proposal, or the reason it has none, up to ``cap`` proposals.
 
     ``draft`` returns one model's ``drafted``/``declared``/``missing`` entry for
     the project as it stands. ``supplied`` is the payload's own declarations,
     which win field by field over anything drafted and are considered first.
+    ``monitors`` is the vendor monitors' gate (#1482), or ``None``: a model
+    declared before ``monitors.vendor`` was set still owes its monitors.
+    ``monitor_domains`` reads the cache's domains of its dimension columns
+    (#1484).
     """
 
     files = {path: source.content for path, source in view.files.items()}
@@ -221,6 +228,9 @@ def propose(
     # The project as each accepted proposal leaves it, so two models declared in
     # one shared file are rendered one after the other, the way the plan will.
     rendered = dict(files)
+    # The Elementary PII tag a model's personal-data columns owe (#1487), on
+    # the same gate as the monitors, or ``None`` where none is written.
+    tag_name = _pii_tag(monitors, files)
 
     for index, model in enumerate(order):
         given = by_model.get(model.lower())
@@ -247,6 +257,10 @@ def propose(
             not fields
             and not supplied_fields
             and not _owes_generated_tests(model, rendered, view, render_tests, dialect)
+            and not _owes_monitors(
+                model, rendered, view, monitors, dialect, monitor_domains
+            )
+            and not _owes_pii_tags(model, rendered, tag_name)
         ):
             # Whether anything would have been proposed had nothing been declared
             # yet: that separates a model already complete from one dex has no
@@ -270,6 +284,7 @@ def propose(
                     declaration, rendered, view, cache=None, pii_overrides=None
                 )
             generated: list[dict[str, Any]] = []
+            monitor_rows: list[dict[str, Any]] = []
             text = declarations_mod.render(
                 rendered.get(path),
                 declaration,
@@ -283,6 +298,9 @@ def propose(
                     rendered, view.model_paths, model, dialect
                 ),
                 history=declarations_mod.history_reader(view, rendered),
+                monitors=monitors,
+                monitor_rows=monitor_rows,
+                monitor_domains=monitor_domains,
             )
             # The tests a references implies on its parent (#1457), which the
             # plan renders into the parent's entry: owed by this model as a
@@ -306,7 +324,20 @@ def propose(
                 }
             )
             continue
-        if text == rendered.get(path) and not referenced:
+        tagged: list[dict[str, Any]] = []
+        if tag_name is not None:
+            text, tag_row = pii_tags.tag_entry(text, model, tag_name)
+            tagged = [
+                c for c in (tag_row or {}).get("columns", []) if c["status"] == "added"
+            ]
+            switch_owed = (
+                tag_row is not None
+                and pii_tags.switch_status(rendered.get("dbt_project.yml"))
+                == pii_tags.SWITCH_ABSENT
+            )
+        else:
+            switch_owed = False
+        if text == rendered.get(path) and not referenced and not switch_owed:
             outcome.skipped.append(_why_nothing(model, entry, complete=True))
             continue
         rendered[path] = text
@@ -326,6 +357,35 @@ def propose(
                 "generated_tests": {
                     "value": added,
                     "evidence": "declared facts; declarations.render_tests",
+                },
+            }
+        watched = [
+            {k: row[k] for k in ("test", "column", "arguments", "field")}
+            for row in monitor_rows
+            if row["status"] == "added"
+        ]
+        if watched:
+            # The vendor monitors the declared time column implies, which
+            # `monitors.vendor` turns on (#1482).
+            fields = {
+                **fields,
+                "monitors": {
+                    "value": watched,
+                    "evidence": "declared facts; monitors.vendor",
+                },
+            }
+        if tagged or switch_owed:
+            # The Elementary tag each personal-data column owes, which
+            # `monitors.vendor` turns on (#1487): not a measured fact either.
+            fields = {
+                **fields,
+                "pii_tags": {
+                    "value": {
+                        "tag": tag_name,
+                        "columns": [c["column"] for c in tagged],
+                        "switch": switch_owed,
+                    },
+                    "evidence": "PII marks; monitors.vendor",
                 },
             }
         outcome.proposals.append(
@@ -478,6 +538,105 @@ def _owes_generated_tests(
     except (RewriteError, DeclarationError):
         return False
     return any(row["status"] == "added" for row in referenced)
+
+
+def _pii_tag(monitors: Any, files: Mapping[str, str]) -> str | None:
+    """The tag a personal-data column owes, or ``None`` where the gate
+    writes none (#1487)."""
+
+    from .monitors import ELEMENTARY, NOT_INSTALLED
+
+    if (
+        monitors is None
+        or monitors.vendor != ELEMENTARY
+        or monitors.package == NOT_INSTALLED
+    ):
+        return None
+    return pii_tags.project_tag(files.get("dbt_project.yml"))[0]
+
+
+def _owes_pii_tags(model: str, files: Mapping[str, str], tag_name: str | None) -> bool:
+    """Whether a model with no fact left to propose still owes its personal-data
+    columns the Elementary tag (#1487)."""
+
+    if tag_name is None:
+        return False
+    path = declarations_mod.schema_path(files, mv.split_label(model)[0])
+    return path is not None and pii_tags.owes(
+        files.get(path), model, files.get("dbt_project.yml")
+    )
+
+
+def _owes_monitors(
+    model: str,
+    files: Mapping[str, str],
+    view: Any,
+    monitors: Any,
+    dialect: str | None = None,
+    domains: Any = None,
+) -> bool:
+    """Whether the model's declaration gives a vendor monitor its YAML does not
+    list yet, with the gate open (#1482): a model declared before
+    ``monitors.vendor`` was set, which has no fact left to propose."""
+
+    if monitors is None or not monitors.open:
+        return False
+    sql_path = declarations_mod.model_sql_path(files, view.model_paths, model)
+    path = declarations_mod.schema_path(files, model)
+    if path is None or sql_path is None:
+        return False
+    rows: list[dict[str, Any]] = []
+    try:
+        declarations_mod.render(
+            files.get(path),
+            Declaration(model=model),
+            outputs=declarations_mod.model_outputs(files, view.model_paths, model),
+            dialect=dialect,
+            monitors=monitors,
+            monitor_rows=rows,
+            monitor_domains=domains,
+        )
+    except (RewriteError, DeclarationError):
+        return False
+    return any(row["status"] == "added" for row in rows)
+
+
+def unwritten_monitor_notes(
+    models: Iterable[str],
+    view: Any,
+    monitors: Any,
+    dialect: str | None = None,
+    domains: Any = None,
+) -> list[str]:
+    """Why a monitor the declarations give was not written, for models with
+    nothing left to propose (#1484): a dimension column the cache holds no
+    count for is not owed, so the model is skipped, and only this note says
+    which profile would settle it. Reads the repository and the cache only."""
+
+    from .monitors import domain_note
+
+    if monitors is None or not monitors.open or domains is None:
+        return []
+    files = {path: source.content for path, source in view.files.items()}
+    rows: list[dict[str, Any]] = []
+    for model in models:
+        path = declarations_mod.schema_path(files, model)
+        if path is None:
+            continue
+        try:
+            declarations_mod.render(
+                files.get(path),
+                Declaration(model=model),
+                outputs=declarations_mod.model_outputs(files, view.model_paths, model),
+                dialect=dialect,
+                monitors=monitors,
+                monitor_rows=rows,
+                monitor_domains=domains,
+            )
+        except (RewriteError, DeclarationError):
+            continue
+    note = domain_note(rows)
+    return [note] if note is not None else []
 
 
 def _merge(
