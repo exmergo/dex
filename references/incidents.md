@@ -505,8 +505,11 @@ and takes each open incident to a cause, or to none.
   - *The schedule built a parent after its child* (`built_before_parent`):
     Dex pairs the tested model with each model or seed it reads directly.
     A `relationships` test's other side is a pair only where the tested model
-    reads it. A view or ephemeral parent stores no rows of its own, so the
-    manifest alone rules out its build order (`parent_reads_live`).
+    reads it. A view or ephemeral model stores no rows of its own. Dex rules
+    out the pair with `parent_reads_live` for a live parent or `child_reads_live`
+    for a live tested model. These checks use the manifest available at
+    diagnosis. If a table became a view after the failure, Dex skips the build
+    comparison even though that table stored rows at the failing run.
     For other pairs, Dex reads the last successful model build or seed load
     from Elementary's `dbt_run_results`. The build a run's test read is the one
     that run made itself, else the newest that completed before the run

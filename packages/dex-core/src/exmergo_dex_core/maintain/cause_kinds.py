@@ -192,6 +192,16 @@ def _norm(path: str) -> str:
 
 
 @dataclass(frozen=True)
+class LivePair:
+    """A schedule pair the current manifest rules out without a build read."""
+
+    child: str
+    parent: str
+    materialized: str
+    live_role: Literal["child", "parent"]
+
+
+@dataclass(frozen=True)
 class Lineage:
     """What one failing test reads, from the manifest.
 
@@ -213,8 +223,7 @@ class Lineage:
     files: dict[str, tuple[str, ...]] = field(default_factory=dict)
     packages: tuple[str, ...] = ()
     pairs: tuple[tuple[str, str], ...] = ()
-    #: (child, parent, materialization) pairs ruled out from the manifest.
-    live_pairs: tuple[tuple[str, str, str], ...] = ()
+    live_pairs: tuple[LivePair, ...] = ()
     code: tuple[str, ...] = ()
     columns: tuple[str, ...] = ()
     #: The code of the models that read each source directly, so a retyped
@@ -373,10 +382,11 @@ def lineage(
     # A relationships test's other side is a pair only if the tested model
     # reads it directly.
     pairs: list[tuple[str, str]] = []
-    live_pairs: list[tuple[str, str, str]] = []
+    live_pairs: list[LivePair] = []
     if model is not None:
         held = nodes.get(model)
         if isinstance(held, Mapping):
+            child_materialized = (held.get("config") or {}).get("materialized")
             parents = (held.get("depends_on") or {}).get("nodes") or ()
             for dep in parents:
                 parent = str(dep)
@@ -388,7 +398,11 @@ def lineage(
                     "view",
                     "ephemeral",
                 ):
-                    live_pairs.append((model, parent, materialized))
+                    live_pairs.append(LivePair(model, parent, materialized, "parent"))
+                elif child_materialized in ("view", "ephemeral"):
+                    live_pairs.append(
+                        LivePair(model, parent, child_materialized, "child")
+                    )
                 else:
                     pairs.append((model, parent))
 
@@ -1079,16 +1093,32 @@ def _build(build: Build) -> dict[str, Any]:
     }
 
 
+def live_schedule_candidate(pair: LivePair, names: Mapping[str, str]) -> Candidate:
+    """Rule out a build-order change when one of the models stores no rows."""
+
+    child = names.get(pair.child, pair.child.split(".")[-1])
+    parent = names.get(pair.parent, pair.parent.split(".")[-1])
+    name = child if pair.live_role == "child" else parent
+    return Candidate(
+        owner="schedule",
+        kind="built_before_parent",
+        relation=child,
+        check=f"manifest: {pair.live_role} materialization",
+        status="ruled_out",
+        reason=f"{pair.live_role}_reads_live",
+        detail=f"{name} uses the {pair.materialized} materialization and stores "
+        "no rows of its own, so its build order cannot explain stale data",
+        evidence={"child": child, "parent": parent, "materialized": pair.materialized},
+    )
+
+
 def schedule_candidate(
     pair: tuple[str, str],
     names: Mapping[str, str],
     builds: Sequence[Build],
     span: DiagnosisRange,
-    *,
-    live_parent: str | None = None,
 ) -> Candidate:
-    """Decide one pair from its parent's materialization or its build order
-    at the last passing run and the first failing one."""
+    """Compare the pair's build order at the last passing and first failing runs."""
 
     child, parent = pair
     child_name = names.get(child, child.split(".")[-1])
@@ -1097,19 +1127,9 @@ def schedule_candidate(
         "owner": "schedule",
         "kind": "built_before_parent",
         "relation": child_name,
+        "check": SCHEDULE_CHECK,
     }
     pair_evidence: dict[str, Any] = {"child": child_name, "parent": parent_name}
-    if live_parent is not None:
-        return Candidate(
-            **base,
-            check="manifest: parent materialization",
-            status="ruled_out",
-            reason="parent_reads_live",
-            detail=f"{parent_name} uses the {live_parent} materialization and stores "
-            "no rows of its own, so its build order cannot explain stale data",
-            evidence={**pair_evidence, "materialized": live_parent},
-        )
-    base["check"] = SCHEDULE_CHECK
     if span.after == UNKNOWN:
         return Candidate(
             **base,

@@ -541,10 +541,7 @@ def plan_schedule(
             work.candidates.append(ck.no_pairs())
             continue
         work.candidates.extend(
-            ck.schedule_candidate(
-                (child, parent), found.models, (), work.span, live_parent=materialized
-            )
-            for child, parent, materialized in found.live_pairs
+            ck.live_schedule_candidate(pair, found.models) for pair in found.live_pairs
         )
         if work.span.after == diag.UNKNOWN:
             work.candidates.extend(

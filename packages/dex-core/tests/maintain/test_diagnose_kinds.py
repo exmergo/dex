@@ -787,9 +787,13 @@ def test_live_parents_need_no_build_times(
     }
 
 
-def test_a_seed_loaded_after_its_model_is_the_schedule_cause(tmp_path: Path):
+@pytest.mark.parametrize("materialized", ["table", "view", "ephemeral"])
+def test_a_late_seed_is_a_cause_only_for_a_stored_child(
+    tmp_path: Path, materialized: str
+):
     test = "test.shop.relationships_dim_status_status_code__status_codes.5e6f7a"
     manifest = _manifest()
+    manifest["nodes"][DIM]["config"]["materialized"] = materialized
     manifest["nodes"][test] = _test(
         test,
         "relationships",
@@ -808,11 +812,31 @@ def test_a_seed_loaded_after_its_model_is_the_schedule_cause(tmp_path: Path):
         ),
     )
     with duckdb.connect(str(warehouse)) as con:
-        con.execute(
-            "CREATE TABLE main.status_codes AS "
-            "SELECT * FROM main.dim_status WHERE status_code <> 1"
+        con.execute("ALTER TABLE main.dim_status RENAME TO status_codes")
+        if materialized == "table":
+            con.execute(
+                "CREATE TABLE main.dim_status AS SELECT * FROM main.status_codes"
+            )
+        elif materialized == "view":
+            con.execute(
+                "CREATE VIEW main.dim_status AS SELECT * FROM main.status_codes"
+            )
+        else:
+            con.execute(
+                f"DELETE FROM {SCHEMA}.dbt_run_results WHERE unique_id = ?",  # noqa: S608
+                [DIM],
+            )
+        con.execute("DELETE FROM main.status_codes WHERE status_code = 1")
+    diagnosis = _one(_diagnose(root, warehouse))
+    if materialized != "table":
+        [candidate] = _kind(diagnosis, "built_before_parent")
+        assert (candidate["status"], candidate["reason"]) == (
+            "ruled_out",
+            "child_reads_live",
         )
-    cause = _the_cause(_one(_diagnose(root, warehouse)), "built_before_parent")
+        assert candidate["evidence"]["materialized"] == materialized
+        return
+    cause = _the_cause(diagnosis, "built_before_parent")
     evidence = cause["evidence"]
     assert (evidence["child"], evidence["parent"]) == ("dim_status", "status_codes")
     assert evidence["last_passing_run"]["parent"]["invocation_id"] == "inv-2"
