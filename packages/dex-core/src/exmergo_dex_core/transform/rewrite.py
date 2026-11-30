@@ -114,7 +114,9 @@ def _outermost_select(parsed: exp.Expression) -> exp.Select | None:
     return node if isinstance(node, exp.Select) else None
 
 
-def _parse_model(content: str, path: str) -> tuple[str, exp.Expression, exp.Select]:
+def _parse_model(
+    content: str, path: str, *, dialect: str | None = None
+) -> tuple[str, exp.Expression, exp.Select]:
     """The jinja-blanked SQL, its parse tree, and its outermost SELECT.
 
     Blanking preserves every offset and newline, so an offset the parse tree
@@ -125,7 +127,7 @@ def _parse_model(content: str, path: str) -> tuple[str, exp.Expression, exp.Sele
 
     blanked = blank_jinja(content)
     try:
-        parsed = sqlglot.parse_one(blanked, read="duckdb")
+        parsed = sqlglot.parse_one(blanked, read=dialect or "duckdb")
     except Exception as exc:
         raise RewriteError(
             f"{path}: dex could not parse this model's SQL ({exc}), so it cannot "
@@ -208,7 +210,11 @@ def _projecting_select(
 
 
 def output_columns(
-    content: str, path: str, *, through_ctes: bool = False
+    content: str,
+    path: str,
+    *,
+    through_ctes: bool = False,
+    dialect: str | None = None,
 ) -> set[str] | None:
     """The lowercased output column names, or ``None`` where a star hides them.
 
@@ -218,7 +224,7 @@ def output_columns(
     (see :func:`_projecting_select`) rather than the star itself.
     """
 
-    _blanked, parsed, outer = _parse_model(content, path)
+    _blanked, parsed, outer = _parse_model(content, path, dialect=dialect)
     select, _cte = _projecting_select(parsed, outer, through_ctes)
     if _projects_star(select):
         return None
@@ -231,7 +237,14 @@ def output_columns(
     return names
 
 
-def rename_column_in_sql(content: str, path: str, old: str, new: str) -> SqlRewrite:
+def rename_column_in_sql(
+    content: str,
+    path: str,
+    old: str,
+    new: str,
+    *,
+    dialect: str | None = None,
+) -> SqlRewrite:
     """Rename every use of column ``old`` in one model's SQL.
 
     Identifiers are taken from the parse tree rather than from the token stream,
@@ -243,7 +256,7 @@ def rename_column_in_sql(content: str, path: str, old: str, new: str) -> SqlRewr
     them.
     """
 
-    _blanked, parsed, select = _parse_model(content, path)
+    _blanked, parsed, select = _parse_model(content, path, dialect=dialect)
     star = _projects_star(select)
 
     edits: list[tuple[int, int, str]] = []
@@ -270,11 +283,19 @@ def rename_column_in_sql(content: str, path: str, old: str, new: str) -> SqlRewr
         return SqlRewrite(content=content, changed=0, star=star)
 
     rewritten = splice(content, edits)
-    _verify_rename(content, rewritten, path, old, new)
+    _verify_rename(content, rewritten, path, old, new, dialect=dialect)
     return SqlRewrite(content=rewritten, changed=len(edits), star=star)
 
 
-def _verify_rename(before: str, after: str, path: str, old: str, new: str) -> None:
+def _verify_rename(
+    before: str,
+    after: str,
+    path: str,
+    old: str,
+    new: str,
+    *,
+    dialect: str | None = None,
+) -> None:
     """Re-read the rewritten model and check it says what dex meant it to say.
 
     A splice at a wrong offset yields SQL that still parses, so this is the only
@@ -283,8 +304,8 @@ def _verify_rename(before: str, after: str, path: str, old: str, new: str) -> No
     so a rewrite that also disturbed a neighbouring column is caught.
     """
 
-    was = output_columns(before, path)
-    now = output_columns(after, path)
+    was = output_columns(before, path, dialect=dialect)
+    now = output_columns(after, path, dialect=dialect)
     if was is None or now is None:
         return
     expected = {new.lower() if name == old.lower() else name for name in was}
@@ -304,6 +325,7 @@ def project_column_in_sql(
     alias: str,
     *,
     through_ctes: bool = False,
+    dialect: str | None = None,
 ) -> SqlRewrite:
     """Add one projection to a model's outermost SELECT.
 
@@ -322,7 +344,7 @@ def project_column_in_sql(
     duplicate, not a fix.
     """
 
-    blanked, parsed, outer = _parse_model(content, path)
+    blanked, parsed, outer = _parse_model(content, path, dialect=dialect)
     select, cte = _projecting_select(parsed, outer, through_ctes)
     if _projects_star(select):
         return SqlRewrite(content=content, changed=0, star=True)
@@ -331,14 +353,14 @@ def project_column_in_sql(
         return SqlRewrite(content=content, changed=0)
     if through_ctes and expression == alias and _reads(select.expressions, alias):
         return SqlRewrite(content=content, changed=0)
-    _refuse_ungrouped(select, path, expression, alias)
+    _refuse_ungrouped(select, path, expression, alias, dialect=dialect)
 
-    insert_at = _projection_end(blanked, path, cte)
+    insert_at = _projection_end(blanked, path, cte, dialect=dialect)
     projection = expression if expression == alias else f"{expression} as {alias}"
     indent = _indent_before(content, insert_at)
     rewritten = splice(content, [(insert_at, insert_at, f",\n{indent}{projection}")])
 
-    now = output_columns(rewritten, path, through_ctes=through_ctes)
+    now = output_columns(rewritten, path, through_ctes=through_ctes, dialect=dialect)
     if now is None or alias.lower() not in now:
         raise RewriteError(
             f"{path}: adding '{alias}' did not produce a column called that, so "
@@ -349,7 +371,12 @@ def project_column_in_sql(
 
 
 def _refuse_ungrouped(
-    select: exp.Select, path: str, expression: str, alias: str
+    select: exp.Select,
+    path: str,
+    expression: str,
+    alias: str,
+    *,
+    dialect: str | None = None,
 ) -> None:
     """Refuse to add a non-aggregate column to an aggregating SELECT.
 
@@ -366,7 +393,7 @@ def _refuse_ungrouped(
     if not select.args.get("group"):
         return
     try:
-        added = sqlglot.parse_one(expression, read="duckdb")
+        added = sqlglot.parse_one(expression, read=dialect or "duckdb")
     except Exception:
         added = None
     if added is not None and list(added.find_all(exp.AggFunc)):
@@ -380,7 +407,7 @@ def _refuse_ungrouped(
 
 
 def _projection_spans(
-    blanked: str, path: str, cte: str | None = None
+    blanked: str, path: str, cte: str | None = None, *, dialect: str | None = None
 ) -> list[tuple[int, int]]:
     """The span of each projection in the outermost SELECT, in source order.
 
@@ -400,7 +427,7 @@ def _projection_spans(
     """
 
     try:
-        tokens = sqlglot.tokenize(blanked)
+        tokens = sqlglot.tokenize(blanked, read=dialect)
     except Exception as exc:
         raise RewriteError(f"{path}: dex could not read this model's SQL") from exc
     if cte is not None:
@@ -478,11 +505,13 @@ def _cte_body(tokens: list[Any], cte: str, path: str) -> list[Any]:
     )
 
 
-def _projection_end(blanked: str, path: str, cte: str | None = None) -> int:
+def _projection_end(
+    blanked: str, path: str, cte: str | None = None, *, dialect: str | None = None
+) -> int:
     """The offset just past the last projection of the outermost SELECT, or of
     ``cte``'s SELECT when one is named."""
 
-    spans = _projection_spans(blanked, path, cte)
+    spans = _projection_spans(blanked, path, cte, dialect=dialect)
     if not spans:
         raise RewriteError(
             f"{path}: this model projects no columns, so dex has nothing to add to"
@@ -491,7 +520,12 @@ def _projection_end(blanked: str, path: str, cte: str | None = None) -> int:
 
 
 def unproject_column_in_sql(
-    content: str, path: str, column: str, *, through_ctes: bool = False
+    content: str,
+    path: str,
+    column: str,
+    *,
+    through_ctes: bool = False,
+    dialect: str | None = None,
 ) -> SqlRewrite:
     """Remove one projection from a model's outermost SELECT.
 
@@ -513,7 +547,7 @@ def unproject_column_in_sql(
     a decision about the model, and deleting it would be making it.
     """
 
-    blanked, parsed, outer = _parse_model(content, path)
+    blanked, parsed, outer = _parse_model(content, path, dialect=dialect)
     select, cte = _projecting_select(parsed, outer, through_ctes)
     if _projects_star(select):
         if through_ctes:
@@ -523,7 +557,7 @@ def unproject_column_in_sql(
             _refuse_hand_written_reads(select, parsed, [], column, blanked, path)
         return SqlRewrite(content=content, changed=0, star=True)
 
-    spans = _projection_spans(blanked, path, cte)
+    spans = _projection_spans(blanked, path, cte, dialect=dialect)
     if len(spans) != len(select.expressions):
         raise RewriteError(
             f"{path}: dex read {len(spans)} column(s) in this model where its "
@@ -570,7 +604,7 @@ def unproject_column_in_sql(
             edits.append((comma, comma + 1, ""))
     rewritten = splice(content, edits)
 
-    now = output_columns(rewritten, path, through_ctes=through_ctes)
+    now = output_columns(rewritten, path, through_ctes=through_ctes, dialect=dialect)
     if now is None or column.lower() in now:
         raise RewriteError(
             f"{path}: removing '{column}' left it still projected, so nothing "

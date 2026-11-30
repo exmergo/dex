@@ -120,7 +120,11 @@ def _dbt_parent_resolvable(
     files = {path: source.content for path, source in view.files.items()}
     parent_sql = _model_sql_path(files, view.model_paths, parent_model)
     if parent_sql is not None:
-        produced = _select_columns_if_available(files[parent_sql])
+        from ..adapters import get_dialect
+
+        connector = engine.connector or engine.config.connector
+        dialect = get_dialect(connector) if connector else None
+        produced = _select_columns_if_available(files[parent_sql], dialect=dialect)
         if produced is None:
             return True
         return all(c.lower() in produced for c in parent_columns)
@@ -197,7 +201,9 @@ def _is_seed_or_snapshot(files: Mapping[str, str], view: Any, name: str) -> bool
     return False
 
 
-def _select_columns_if_available(sql: str) -> set[str] | None:
+def _select_columns_if_available(
+    sql: str, *, dialect: str | None = None
+) -> set[str] | None:
     """Outer SELECT column names, or ``None`` when sqlglot/parsing is unavailable."""
 
     try:
@@ -205,6 +211,6 @@ def _select_columns_if_available(sql: str) -> set[str] | None:
     except ImportError:
         return None
     try:
-        return select_columns(sql)
+        return select_columns(sql, dialect=dialect)
     except ImportError:
         return None

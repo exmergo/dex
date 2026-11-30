@@ -504,7 +504,7 @@ def assert_query_shape(sql: str, *, dialect: str = "duckdb") -> exp.Expression:
         assert_select_only(sql, dialect=dialect)
     except NotSelectOnlyError as exc:
         raise QueryRefusedError(str(exc)) from exc
-    except sqlglot.errors.ParseError as exc:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError) as exc:
         raise QueryRefusedError(f"could not parse query: {exc}") from exc
 
     root = sqlglot.parse_one(sql, dialect=dialect)

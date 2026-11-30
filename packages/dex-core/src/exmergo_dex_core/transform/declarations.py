@@ -272,7 +272,11 @@ _INERT_JINJA = re.compile(
 
 
 def model_outputs(
-    files: Mapping[str, str], model_paths: Iterable[str], model: str
+    files: Mapping[str, str],
+    model_paths: Iterable[str],
+    model: str,
+    *,
+    dialect: str | None = None,
 ) -> frozenset[str] | None:
     """The lowercased columns ``model``'s SQL provably outputs, or ``None``
     when that is not known (no file, a star, a set operation, Jinja that could
@@ -294,16 +298,16 @@ def model_outputs(
     if not content:
         return None
     rest = _INERT_JINJA.sub("", content)
-    if "{{" in rest or "{%" in rest or _renames_cte_columns(content):
+    if "{{" in rest or "{%" in rest or _renames_cte_columns(content, dialect=dialect):
         return None
     try:
-        names = output_columns(content, path or "", through_ctes=True)
+        names = output_columns(content, path or "", through_ctes=True, dialect=dialect)
     except Exception:
         return None
     return frozenset(names) if names is not None else None
 
 
-def _renames_cte_columns(content: str) -> bool:
+def _renames_cte_columns(content: str, *, dialect: str | None = None) -> bool:
     """Whether a CTE names its columns (``with c(status) as (...)``), which a
     projection read through ``select * from c`` would not see. Read from the
     SQL :func:`output_columns` parses (Jinja blanked to placeholders), and
@@ -315,7 +319,7 @@ def _renames_cte_columns(content: str) -> bool:
     from ..references import blank_jinja
 
     try:
-        parsed = sqlglot.parse_one(blank_jinja(content), read="duckdb")
+        parsed = sqlglot.parse_one(blank_jinja(content), read=dialect or "duckdb")
     except Exception:
         return True
     if parsed is None:
@@ -659,7 +663,14 @@ def apply_declarations(
     warnings: list[str] = []
     for declaration in declarations:
         warnings.extend(
-            _check(declaration, files, view, cache=cache, pii_overrides=pii_overrides)
+            _check(
+                declaration,
+                files,
+                view,
+                cache=cache,
+                pii_overrides=pii_overrides,
+                dialect=dialect,
+            )
         )
 
     flagged_tests: list[bool] = []
@@ -681,7 +692,9 @@ def apply_declarations(
                 render_tests=render_tests,
                 generated=generated,
                 dialect=dialect,
-                outputs=model_outputs(files, view.model_paths, declaration.model),
+                outputs=model_outputs(
+                    files, view.model_paths, declaration.model, dialect=dialect
+                ),
                 joins=read_model_joins(
                     files, view.model_paths, declaration.model, dialect
                 ),
@@ -809,10 +822,11 @@ def _check(
     *,
     cache: Any,
     pii_overrides: Any,
+    dialect: str | None = None,
 ) -> list[str]:
     model = declaration.model
     warnings: list[str] = []
-    target = _version_target(declaration, files, view)
+    target = _version_target(declaration, files, view, dialect=dialect)
     if target is not None:
         sql_path, produced, unread = target
         warnings.extend(
@@ -828,7 +842,7 @@ def _check(
                 f"'{model}' is not a model in this project or in this plan; declare "
                 "a model the project has, or add its SQL to the same payload"
             )
-        produced = select_columns(files[sql_path])
+        produced = select_columns(files[sql_path], dialect=dialect)
         if produced is None:
             warnings.append(
                 f"{sql_path}: the SELECT list could not be read statically (a "
@@ -869,7 +883,9 @@ def _check(
     for name, column in declaration.columns.items():
         if column.references is not None:
             warnings.extend(
-                _check_reference(model, name, column.references, files, view)
+                _check_reference(
+                    model, name, column.references, files, view, dialect=dialect
+                )
             )
         elif column.role is Role.FOREIGN_KEY:
             warnings.append(
@@ -905,7 +921,9 @@ def _check(
         parent = declaration.population.parent
         if parent is not None:
             warnings.extend(
-                _check_parent(model, declaration, parent, produced, files, view)
+                _check_parent(
+                    model, declaration, parent, produced, files, view, dialect=dialect
+                )
             )
 
     if declaration.history is not None:
@@ -928,7 +946,11 @@ _MERGED_KEYS = ("grain", "population", "assumptions", "history")
 
 
 def _version_target(
-    declaration: Declaration, files: Mapping[str, str], view: DbtProjectView
+    declaration: Declaration,
+    files: Mapping[str, str],
+    view: DbtProjectView,
+    *,
+    dialect: str | None = None,
 ) -> tuple[str, set[str] | None, list[str]] | None:
     """Where a declaration on a versioned model lands, and what it may name (#895).
 
@@ -982,7 +1004,7 @@ def _version_target(
             )
         if item.file is None or not item.file.endswith(".sql"):
             return (versioned.yaml_path, None, [item.file] if item.file else [])
-        produced = select_columns(files[item.file])
+        produced = select_columns(files[item.file], dialect=dialect)
         return (item.file, produced, [] if produced is not None else [item.file])
 
     clash = sorted(
@@ -1005,7 +1027,7 @@ def _version_target(
     unread: list[str] = []
     for item in versioned.versions:
         produced = (
-            select_columns(files[item.file])
+            select_columns(files[item.file], dialect=dialect)
             if item.file is not None and item.file.endswith(".sql")
             else None
         )
@@ -1055,6 +1077,7 @@ def _check_reference(
     view: DbtProjectView,
     *,
     claim: str | None = None,
+    dialect: str | None = None,
 ) -> list[str]:
     """Refuse a reference whose parent or parent column neither the project nor
     an installed package has, and return the warnings for what could not be
@@ -1077,7 +1100,7 @@ def _check_reference(
         raise DeclarationError(f"{said}; write the target as <model>.<column>")
     parent_sql = model_sql_path(files, view.model_paths, parent)
     if parent_sql is not None:
-        produced = select_columns(files[parent_sql])
+        produced = select_columns(files[parent_sql], dialect=dialect)
         if produced is not None and parent_column.lower() not in produced:
             raise DeclarationError(
                 f"{said}, and {parent_sql} does not produce a column '{parent_column}'"
@@ -1147,6 +1170,8 @@ def _check_parent(
     produced: set[str] | None,
     files: Mapping[str, str],
     view: DbtProjectView,
+    *,
+    dialect: str | None = None,
 ) -> list[str]:
     """Validate ``population.parent`` (#857): every output key column is one the
     model produces, and every parent column is one the parent produces.
@@ -1183,6 +1208,7 @@ def _check_parent(
                 f"'{model}' declares population.parent {parent.model} keyed "
                 f"{output_column} -> {parent_column}"
             ),
+            dialect=dialect,
         )
     grain = [g.lower() for g in declaration.grain or []]
     keys = [k.lower() for k in parent.key]
@@ -1870,7 +1896,7 @@ def render_referenced_keys(
             stated,
             render_tests,
             dialect,
-            model_outputs(current, view.model_paths, spelled),
+            model_outputs(current, view.model_paths, spelled, dialect=dialect),
             parent_references=references,
         )
         if blocked is not None:
@@ -1973,7 +1999,7 @@ def stale_join_tests(
             stated,
             True,
             dialect,
-            model_outputs(files, view.model_paths, model),
+            model_outputs(files, view.model_paths, model, dialect=dialect),
             joins,
         )
         rows.extend(_stale_join_tests(content, model, planned))

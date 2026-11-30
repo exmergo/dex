@@ -421,6 +421,10 @@ def plan(
         # snapshot ("Encountered unknown tag 'snapshot'") must not stand in for
         # the one that names the fix. Warnings are dropped here on purpose;
         # `plans.plan` produces them again and is what the caller sees.
+        from ..adapters import get_dialect
+
+        connector = engine.connector or engine.config.connector
+        dialect = get_dialect(connector) if connector else None
         overrides = pii_override_paths(engine.config.pii_overrides)
         cache = readable_cache(engine.store) if _has_seed(edits) else None
         for edit in edits:
@@ -431,13 +435,14 @@ def plan(
                 cache=cache if edit.kind is EditKind.SEED_CSV else None,
                 pii_overrides=overrides,
                 defer_compilation=True,
+                dialect=dialect,
             )
         # Refuse an orphaning delete with a precise, dbt-independent message
         # before the subprocess runs (which would otherwise report the same
         # danglers as a lower-level parse error). This is the always-available
         # hard gate; the parse below is the authoritative backstop.
         if has_delete:
-            plans_mod.validate_deletions(view, edits)
+            plans_mod.validate_deletions(view, edits, dialect=dialect)
         # A project YAML entry on an override of a model its package documents is
         # a duplicate dbt's parse refuses; say so with both files named (#1161).
         from . import declarations as declarations_mod
@@ -446,10 +451,6 @@ def plan(
         # Native model versions (#859): what dbt would build wrong or drop
         # silently is refused here, before the parse, since dbt only warns
         # about a version with no file. What survives is confirmed against the
-        from ..adapters import get_dialect
-
-        connector = engine.connector or engine.config.connector
-        dialect = get_dialect(connector) if connector else None
         version_report, version_notes = versions_mod.analyze(
             view, edits, dialect=dialect
         )
@@ -1174,17 +1175,18 @@ def _draft(
 
     try:
         documented = declarations_mod.package_documented_overrides(view, files, models)
+        inputs = _drafting_inputs(engine, view)
         return drafting.draft(
             models,
             files,
             view.model_paths,
             **{
-                **_drafting_inputs(engine, view),
+                **inputs,
                 # Package models are enabled or disabled by the project file as
                 # the plan leaves it.
                 "packaged": _package_lookup(view, files.get("dbt_project.yml")),
             },
-            index=lambda: _post_change_index(view, edits),
+            index=lambda: _post_change_index(view, edits, dialect=inputs["dialect"]),
             key_facts=lambda: _post_change_key_facts(view, edits),
             prior={path: source.content for path, source in view.files.items()},
             package_documented={
@@ -1298,7 +1300,9 @@ def _dev_namespace(engine: DexEngine) -> str | None:
     )
 
 
-def _post_change_index(view: Any, edits: list[PlanEdit]) -> Any:
+def _post_change_index(
+    view: Any, edits: list[PlanEdit], *, dialect: str | None = None
+) -> Any:
     """The reference index of the project as it reads once ``edits`` land.
 
     Installed packages are scanned too, so a declared parent that is a package
@@ -1309,7 +1313,7 @@ def _post_change_index(view: Any, edits: list[PlanEdit]) -> Any:
     from ..references import ReferenceIndex
     from .propagate import _project_after_edits
 
-    return ReferenceIndex(_project_after_edits(view, edits))
+    return ReferenceIndex(_project_after_edits(view, edits), dialect=dialect)
 
 
 def _post_change_key_facts(view: Any, edits: list[PlanEdit]) -> Any:
@@ -1733,6 +1737,7 @@ def _report_change_scope(
         return
     try:
         view = load_project(engine.project_dir())
+        dialect = get_dialect(engine.connector or engine.config.connector)
         rewrites = [
             (edit.path, view.files[edit.path].content, edit.new_content)
             for edit in edits
@@ -1747,7 +1752,7 @@ def _report_change_scope(
             change_scope.analyze(
                 rewrites,
                 result.decisions or [],
-                get_dialect(engine.connector or engine.config.connector),
+                dialect,
                 view.vars,
                 parents=parents,
                 against=against,
@@ -1776,7 +1781,7 @@ def _report_change_scope(
     if report is None:
         return
     with contextlib.suppress(Exception):
-        downstream = change_scope.downstream(report, view, edits)
+        downstream = change_scope.downstream(report, view, edits, dialect=dialect)
         if downstream:
             report["downstream"] = downstream
     result.change_scope = report
@@ -8526,6 +8531,8 @@ def _make_plan(
             and needs_compilation(e.new_content)
             for e in edits
         )
+    connector = engine.connector or engine.config.connector
+    dialect = get_dialect(connector) if connector else None
     if compile_required:
         from ..dbt_project import load as load_project
         from .compile import compile_models
@@ -8544,6 +8551,7 @@ def _make_plan(
                 cache=cache,
                 pii_overrides=overrides,
                 defer_compilation=True,
+                dialect=dialect,
             )
         # dbt compile refuses a project whose declared packages are not
         # installed, in words naming raw `dbt deps`; the parse gate's check,
@@ -8568,9 +8576,9 @@ def _make_plan(
             # decision belongs in the committed config rather than in a flag,
             # so it holds for every caller rather than for whoever remembered.
             conventions=engine.config.conventions,
-            # Reserved-word column names are the connector's, so the plan
-            # warns on a test only that warehouse would fail to compile.
-            dialect=get_dialect(engine.connector or engine.config.connector),
+            # Reserved-word column names and static SQL reads follow the
+            # connector's dialect.
+            dialect=dialect,
             # Agent-authored edits, which is the caller `editing_surface` exists
             # for: there is no placement to compare a path against here, only the
             # surface the format admits to owning. A format declining the write

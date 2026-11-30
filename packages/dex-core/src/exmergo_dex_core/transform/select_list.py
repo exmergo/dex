@@ -96,7 +96,7 @@ def resolve_select_list(
     from .validate import strip_jinja
 
     text, relations = _tokenize_relations(sql)
-    stripped = strip_jinja(text)
+    stripped = strip_jinja(text, dialect=dialect)
     if not stripped:
         return SelectList(reason="the model holds no SQL dex can read")
     try:

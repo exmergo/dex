@@ -690,7 +690,7 @@ def read(
         return reading
     try:
         tree = sqlglot.parse_one(rendered, dialect=dialect)
-    except sqlglot.errors.ParseError as exc:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError) as exc:
         reading.incomplete.append(
             f"the SQL did not parse ({type(exc).__name__}), so nothing was drafted "
             "from it"

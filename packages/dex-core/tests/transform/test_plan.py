@@ -2501,3 +2501,266 @@ def test_plan_id_distinguishes_whitespace_in_project_dir():
     pid1 = _plan_id("intent", edits, project_dir="analytics")
     pid2 = _plan_id("intent", edits, project_dir=" analytics")
     assert pid1 != pid2
+
+
+# --- #1653: connector dialect for backslash-escaped string literals -------------
+
+_BACKSLASH_ESCAPE_CONNECTORS = (
+    "bigquery",
+    "snowflake",
+    "databricks",
+    "redshift",
+    "clickhouse",
+)
+_STRICT_QUOTE_CONNECTORS = ("duckdb", "postgres", "trino")
+
+
+def _set_connector(repo_root: Path, connector: str) -> None:
+    import yaml
+
+    cfg_path = repo_root / ".dex" / "config.yml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    data = (
+        yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if cfg_path.exists()
+        else {}
+    )
+    if not isinstance(data, dict):
+        data = {}
+    data["connector"] = connector
+    cfg_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("connector", _BACKSLASH_ESCAPE_CONNECTORS)
+def test_plan_accepts_backslash_escaped_literal_for_connector_dialect(
+    dbt_project_dir: Path, tmp_path: Path, capsys, connector: str
+):
+    """#1653: Model SQL with a backslash-escaped quote plans on every connector
+    whose dialect accepts it, through column checks, declarations, ReferenceIndex,
+    change scope, and row attribution."""
+    from exmergo_dex_core.dbt_project import load as load_project
+    from exmergo_dex_core.references import ReferenceIndex
+    from exmergo_dex_core.transform.declarations import model_outputs
+    from exmergo_dex_core.transform.select_list import resolve_select_list
+
+    _set_connector(tmp_path, connector)
+
+    (dbt_project_dir / "models" / "staging").mkdir(parents=True, exist_ok=True)
+    (dbt_project_dir / "models" / "marts").mkdir(parents=True, exist_ok=True)
+    (dbt_project_dir / "models" / "staging" / "stg_orders.sql").write_text(
+        "select 1 as id, 'ok' as status\n",
+        encoding="utf-8",
+    )
+    (dbt_project_dir / "models" / "marts" / "orders.sql").write_text(
+        "select id, status\nfrom\n  {{ ref('stg_orders') }}\n",
+        encoding="utf-8",
+    )
+    (dbt_project_dir / "models" / "marts" / "orders_summary.sql").write_text(
+        "select id, status\nfrom {{ ref('orders') }}\n",
+        encoding="utf-8",
+    )
+    (dbt_project_dir / "models" / "marts" / "schema.yml").write_text(
+        "version: 2\n"
+        "models:\n"
+        "  - name: orders\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "      - name: status\n",
+        encoding="utf-8",
+    )
+
+    authored_sql = (
+        "select id, status\n"
+        "from\n"
+        "  {{ ref('stg_orders') }}\n"
+        "where status not in ('cancelled', 'it\\'s')\n"
+    )
+    payload_file = tmp_path / "edits.json"
+    payload_file.write_text(
+        json.dumps(
+            {
+                "edits": [
+                    {
+                        "path": "models/marts/orders.sql",
+                        "kind": "model_sql",
+                        "content": authored_sql,
+                    }
+                ],
+                "declarations": [
+                    {
+                        "model": "orders",
+                        "description": "Filtered orders.",
+                        "grain": ["id"],
+                        "columns": {
+                            "id": {"role": "key"},
+                            "status": {"role": "dimension"},
+                        },
+                        "population": {
+                            "filters": [
+                                {
+                                    "column": "status",
+                                    "excludes": ["cancelled", "it's"],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "plan",
+            "filter cancelled and contracted status",
+            "--no-parse",
+            "--edits-file",
+            str(payload_file),
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert envelope["status"] == "ok", envelope
+
+    warnings = envelope.get("warnings") or []
+    assert not any(
+        "could not be resolved statically" in w
+        or "could not be read statically" in w
+        or "the SQL did not parse" in w
+        or "could not analyse" in w
+        or "could not read what this plan changes" in w
+        for w in warnings
+    ), warnings
+
+    # Change scope read the predicate and kept outputs intact.
+    change_scope = envelope["data"]["change_scope"]
+    model_scope = next(m for m in change_scope["models"] if m["model"] == "orders")
+    assert model_scope["population"] == "changed", model_scope
+    assert model_scope["outputs"] == "kept", model_scope
+    assert any(
+        c["kind"] == "predicate_added" and c.get("columns") == ["status"]
+        for c in model_scope["changes"]
+    ), model_scope
+    assert "orders_summary" in change_scope["downstream"]["models"]["orders"]["models"]
+
+    # Row attribution classified the predicate rather than reporting unattributable,
+    # and can build a valid counterfactual variant query in the connector dialect.
+    import sqlglot
+
+    from exmergo_dex_core.transform import row_attribution
+
+    attribution = envelope["data"]["row_attribution"]
+    orders_attr = next(m for m in attribution if m["path"] == "models/marts/orders.sql")
+    assert any(c["kind"] == "predicate_added" for c in orders_attr["changes"]), (
+        orders_attr
+    )
+    assert not any(c["kind"] == "unattributable" for c in orders_attr["changes"]), (
+        orders_attr
+    )
+    changes, unresolved = row_attribution.classify(
+        "select id, status from stg_orders",
+        "select id, status from stg_orders where status not in ('cancelled', 'it\\'s')",
+        connector,
+    )
+    assert len(changes) == 1 and not unresolved
+    variant_sql = row_attribution._variant(
+        sqlglot.parse_one("select id, status from stg_orders", dialect=connector),
+        changes[0],
+        connector,
+    )
+    assert sqlglot.parse_one(variant_sql, dialect=connector) is not None
+
+    # Static readers that tokenize/parse model SQL honor the connector dialect.
+    resolved = resolve_select_list(authored_sql, dialect=connector)
+    assert resolved.columns == {"id", "status"}, resolved
+
+    (dbt_project_dir / "models" / "marts" / "orders.sql").write_text(
+        authored_sql, encoding="utf-8"
+    )
+    view = load_project(dbt_project_dir)
+    files = {p: s.content for p, s in view.files.items()}
+    assert model_outputs(files, view.model_paths, "orders", dialect=connector) == (
+        frozenset({"id", "status"})
+    )
+    index = ReferenceIndex(view, scan_packages=False, dialect=connector)
+    assert "models/marts/orders.sql" not in index.column_unread
+    assert not any("models/marts/orders.sql" in limit for limit in index.limits)
+
+
+@pytest.mark.parametrize("connector", _STRICT_QUOTE_CONNECTORS)
+def test_plan_refuses_backslash_escaped_literal_on_strict_dialect(
+    dbt_project_dir: Path, tmp_path: Path, capsys, connector: str
+):
+    """#1653: A dialect that does not accept backslash-escaped quotes still
+    refuses at plan time with a message naming the offending literal, and
+    static readers degrade without leaking TokenError."""
+    from exmergo_dex_core.guards.query_firewall import (
+        QueryRefusedError,
+        assert_query_shape,
+    )
+    from exmergo_dex_core.transform import change_scope, drafting, row_attribution
+
+    _set_connector(tmp_path, connector)
+
+    authored_sql = (
+        "select id, status\n"
+        "from\n"
+        "  {{ ref('stg_orders') }}\n"
+        "where status not in ('cancelled', 'it\\'s')\n"
+    )
+    payload = _write_payload(
+        tmp_path,
+        [
+            {
+                "path": "models/marts/orders.sql",
+                "kind": "model_sql",
+                "content": authored_sql,
+            }
+        ],
+    )
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "plan",
+            "filter orders",
+            "--no-parse",
+            "--edits-file",
+            str(payload),
+        ],
+        capsys,
+    )
+    assert rc != 0, envelope
+    assert envelope["status"] == "error", envelope
+    message = envelope["errors"][0]
+    assert r"it\'s" in message, message
+
+    # Non-gating static readers degrade cleanly instead of raising TokenError.
+    prior_sql = "select id, status\nfrom {{ ref('stg_orders') }}\n"
+    scope = change_scope.scope_for(
+        "models/orders.sql", prior_sql, authored_sql, connector, []
+    )
+    assert scope.population == "unchecked" and scope.outputs == "unchecked"
+
+    changes, unresolved = row_attribution.classify(
+        "select id, status from stg_orders",
+        "select id, status from stg_orders where status not in ('cancelled', 'it\\'s')",
+        connector,
+    )
+    assert changes == []
+    assert unresolved and unresolved[0].kind == "unattributable"
+
+    reading = drafting.read(authored_sql, None, dialect=connector, vars=None)
+    assert reading.incomplete
+
+    with pytest.raises(QueryRefusedError):
+        assert_query_shape(
+            "select id, status from stg_orders "
+            "where status not in ('cancelled', 'it\\'s')",
+            dialect=connector,
+        )

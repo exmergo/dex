@@ -221,7 +221,7 @@ def lookup_relations(expectation: Expectation, dialect: str) -> list[str]:
     for _name, clause in _wheres(expectation):
         try:
             tree = sqlglot.parse_one(clause, dialect=dialect)
-        except sqlglot.errors.ParseError:
+        except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
             # resolve() refuses it by name; there is nothing to profile.
             tree = None
         for node in tree.find_all(exp.In) if tree is not None else ():
@@ -390,7 +390,7 @@ def _predicate(
         return "1 = 1"
     try:
         tree = sqlglot.parse_one(clause, dialect=dialect)
-    except sqlglot.errors.ParseError as exc:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError) as exc:
         raise ExpectationError(f"{name}.where does not parse: {exc}") from exc
     if tree is None:
         raise ExpectationError(f"{name}.where is empty")

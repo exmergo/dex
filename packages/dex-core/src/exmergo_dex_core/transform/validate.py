@@ -317,7 +317,7 @@ def _strip_leading_config_headers(sql: str) -> str:
 _SNAPSHOT_STRATEGY_FIELDS = {"timestamp": "updated_at", "check": "check_cols"}
 
 
-def strip_jinja(sql: str) -> str:
+def strip_jinja(sql: str, *, dialect: str | None = None) -> str:
     """Reduce a dbt model to plain SQL for the SELECT-only check.
 
     Inline expressions (``{{ ref(...) }}``) become an identifier placeholder;
@@ -344,7 +344,7 @@ def strip_jinja(sql: str) -> str:
         query_start_line = next(
             (
                 token.line
-                for token in sqlglot.tokenize(text)
+                for token in sqlglot.tokenize(text, read=dialect)
                 if token.token_type in (TokenType.SELECT, TokenType.WITH)
             ),
             None,
@@ -472,7 +472,9 @@ def _assert_macro_file(path: str, content: str) -> None:
         )
 
 
-def _assert_query_only(path: str, content: str, noun: str) -> list[str]:
+def _assert_query_only(
+    path: str, content: str, noun: str, *, dialect: str | None = None
+) -> list[str]:
     """Refuse SQL that is not a single read-only SELECT, once jinja is stripped.
 
     The check every authored query gets, whatever dbt will do with it: a model
@@ -486,21 +488,25 @@ def _assert_query_only(path: str, content: str, noun: str) -> list[str]:
     driven query and worth saying out loud rather than passing silently.
     """
 
-    stripped = strip_jinja(content)
+    stripped = strip_jinja(content, dialect=dialect)
     if not stripped:
         return [f"{path}: {noun} is entirely jinja; SELECT-only check skipped"]
     try:
         # dbt runs this under the user's own profile, and a dbt-duckdb model
         # reading a parquet file is ordinary work, so a function that reads
         # outside the named relations is said out loud rather than refused.
-        assert_select_only(stripped, deny_external_reads=False)
+        assert_select_only(
+            stripped, dialect=dialect or "duckdb", deny_external_reads=False
+        )
     except Exception as exc:
         raise EditValidationError(f"{path}: {exc}") from exc
-    return _external_read_warnings(path, stripped, noun)
+    return _external_read_warnings(path, stripped, noun, dialect=dialect)
 
 
-def _external_read_warnings(path: str, sql: str, noun: str) -> list[str]:
-    called = _external_read(sql)
+def _external_read_warnings(
+    path: str, sql: str, noun: str, *, dialect: str | None = None
+) -> list[str]:
+    called = _external_read(sql, dialect=dialect)
     if called is not None:
         return [
             f"{path}: {noun} calls {called}, which reads a file, a URL, another "
@@ -510,15 +516,15 @@ def _external_read_warnings(path: str, sql: str, noun: str) -> list[str]:
     return []
 
 
-def _external_read(sql: str) -> str | None:
+def _external_read(sql: str, *, dialect: str | None = None) -> str | None:
     try:
-        root = sqlglot.parse_one(sql)
+        root = sqlglot.parse_one(sql, read=dialect)
     except Exception:
         return None
     return external_read_function(root) if root is not None else None
 
 
-def validate_snapshot(path: str, content: str) -> None:
+def validate_snapshot(path: str, content: str, *, dialect: str | None = None) -> None:
     """Refuse a snapshot file dbt could not build, naming the fix.
 
     Structural, in the same spirit as the macro check: exactly one
@@ -607,14 +613,16 @@ def validate_snapshot(path: str, content: str) -> None:
     # all), so what is left is the query and nothing else.
     body = re.sub(r"^\s*-?\s*\}\}", "", inner[config_end:])
     body = _SNAPSHOT_CLOSE.sub("", body)
-    stripped = strip_jinja(body)
+    stripped = strip_jinja(body, dialect=dialect)
     if not stripped:
         raise EditValidationError(
             f"{path}: the snapshot block has no query; it needs a SELECT over "
             "the source it captures"
         )
     try:
-        assert_select_only(stripped, deny_external_reads=False)
+        assert_select_only(
+            stripped, dialect=dialect or "duckdb", deny_external_reads=False
+        )
     except Exception as exc:
         raise EditValidationError(f"{path}: {exc}") from exc
 
@@ -929,6 +937,7 @@ def validate_edit(
     compiled: CompiledModel | None = None,
     defer_compilation: bool = False,
     created: bool = False,
+    dialect: str | None = None,
 ) -> list[str]:
     """Validate one edit for its kind. Returns warnings; raises on a hard failure.
 
@@ -964,7 +973,9 @@ def validate_edit(
                 block_re=_TEST_BLOCK,
             )
         else:
-            unreadable = _assert_query_only(edit.path, edit.new_content, "test")
+            unreadable = _assert_query_only(
+                edit.path, edit.new_content, "test", dialect=dialect
+            )
             warnings.extend(unreadable)
             # Only when the query was readable. A test that is entirely jinja
             # builds itself inside a macro dex does not follow, so "names no
@@ -980,9 +991,11 @@ def validate_edit(
         # a model. dex does not: the SELECT-only guard is a safety guarantee,
         # not a dbt requirement, and a DELETE sitting in analyses/ is one
         # copy-paste away from being run by hand.
-        warnings.extend(_assert_query_only(edit.path, edit.new_content, "analysis"))
+        warnings.extend(
+            _assert_query_only(edit.path, edit.new_content, "analysis", dialect=dialect)
+        )
     elif edit.kind is EditKind.SNAPSHOT_SQL:
-        validate_snapshot(edit.path, edit.new_content)
+        validate_snapshot(edit.path, edit.new_content, dialect=dialect)
     elif edit.kind is EditKind.SEED_CSV:
         # Ahead of the YAML branch below, which would otherwise report a CSV as
         # invalid YAML, and ahead of anything that builds a diff: the refusal
@@ -1003,7 +1016,12 @@ def validate_edit(
             if compiled is not None:
                 compiled.check(edit)
                 warnings.extend(
-                    _external_read_warnings(edit.path, compiled.sql, "compiled model")
+                    _external_read_warnings(
+                        edit.path,
+                        compiled.sql,
+                        "compiled model",
+                        dialect=compiled.dialect or dialect,
+                    )
                 )
             elif not defer_compilation:
                 raise EditValidationError(
@@ -1013,10 +1031,19 @@ def validate_edit(
         elif compiled is not None:
             compiled.check(edit)
             warnings.extend(
-                _external_read_warnings(edit.path, compiled.sql, "compiled model")
+                _external_read_warnings(
+                    edit.path,
+                    compiled.sql,
+                    "compiled model",
+                    dialect=compiled.dialect or dialect,
+                )
             )
         else:
-            warnings.extend(_assert_query_only(edit.path, edit.new_content, "model"))
+            warnings.extend(
+                _assert_query_only(
+                    edit.path, edit.new_content, "model", dialect=dialect
+                )
+            )
     else:
         try:
             parsed = yaml.safe_load(edit.new_content)

@@ -281,7 +281,12 @@ def propose(
                 # A drafted fact the declaration check would refuse is a draft
                 # that does not fit this model, not a reason to refuse the batch.
                 declarations_mod._check(
-                    declaration, rendered, view, cache=None, pii_overrides=None
+                    declaration,
+                    rendered,
+                    view,
+                    cache=None,
+                    pii_overrides=None,
+                    dialect=dialect,
                 )
             generated: list[dict[str, Any]] = []
             monitor_rows: list[dict[str, Any]] = []
@@ -292,7 +297,7 @@ def propose(
                 generated=generated,
                 dialect=dialect,
                 outputs=declarations_mod.model_outputs(
-                    rendered, view.model_paths, model
+                    rendered, view.model_paths, model, dialect=dialect
                 ),
                 joins=declarations_mod.read_model_joins(
                     rendered, view.model_paths, model, dialect
@@ -512,7 +517,9 @@ def _owes_generated_tests(
             render_tests=render_tests,
             generated=generated,
             dialect=dialect,
-            outputs=declarations_mod.model_outputs(files, view.model_paths, model),
+            outputs=declarations_mod.model_outputs(
+                files, view.model_paths, model, dialect=dialect
+            ),
             joins=declarations_mod.read_model_joins(
                 files, view.model_paths, model, dialect
             ),
@@ -589,7 +596,9 @@ def _owes_monitors(
         declarations_mod.render(
             files.get(path),
             Declaration(model=model),
-            outputs=declarations_mod.model_outputs(files, view.model_paths, model),
+            outputs=declarations_mod.model_outputs(
+                files, view.model_paths, model, dialect=dialect
+            ),
             dialect=dialect,
             monitors=monitors,
             monitor_rows=rows,
@@ -626,7 +635,9 @@ def unwritten_monitor_notes(
             declarations_mod.render(
                 files.get(path),
                 Declaration(model=model),
-                outputs=declarations_mod.model_outputs(files, view.model_paths, model),
+                outputs=declarations_mod.model_outputs(
+                    files, view.model_paths, model, dialect=dialect
+                ),
                 dialect=dialect,
                 monitors=monitors,
                 monitor_rows=rows,
