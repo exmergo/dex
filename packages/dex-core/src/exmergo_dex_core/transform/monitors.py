@@ -736,9 +736,10 @@ class DomainReading:
     model's name matches several cached relations, which no profile run
     settles). ``pii`` is whether the cached profile flags the column, at any
     confidence, after ``pii_overrides``. ``command`` is the ``explore profile``
-    that would supply a count, where one can. ``data_type`` is the cached
-    profile's type, where the profile names one: a count is not required to
-    know the type, so a profile without one still carries it.
+    that would supply a count where one is missing, or refresh the cached
+    profile where one exists. ``data_type`` is the cached profile's type,
+    where the profile names one: a count is not required to know the type, so
+    a profile without one still carries it.
     """
 
     status: str
@@ -904,6 +905,9 @@ class Domains:
             identifier=dataset.identifier,
             profiled_at=dataset.profiled_at,
             data_type=profile.data_type,
+            # A measured profile can still go stale: the command that would
+            # refresh it, for a row the cached type withholds (#1683 review).
+            command=self._profile_again(dataset.identifier),
         )
 
     def _profile_again(self, identifier: str) -> str:
@@ -1756,13 +1760,31 @@ def _domain_fields(monitor: Monitor) -> dict[str, Any]:
 
 def _column_domain_fields(monitor: Monitor) -> dict[str, Any]:
     """What the cache said about a column monitor's column (#1670): the
-    profile that would settle whether it is numeric, where the cache could
-    not. A written monitor on an unprofiled column names it, as a dimension
-    row does (#1484); a withheld one needs no profile, since the cache
-    already settled it."""
+    profile that decided it, where the cache typed it, and the profile that
+    would settle its type, where the cache has not. A withheld `not_numeric`
+    row names the cached type, the profile that typed it and the profile
+    that would refresh it, so a stale cache is visible (#1683 review); a
+    written monitor on a column whose type is unsettled names the profile
+    that would settle it, as a dimension row does (#1484); a written monitor
+    whose type the cache already settled names the profile it has, never a
+    refresh, since a column monitor reads no count."""
 
     reading = monitor.domain
-    if reading is None or monitor.withheld is not None:
+    if reading is None:
+        return {}
+    if monitor.withheld == NOT_NUMERIC:
+        out: dict[str, Any] = {}
+        if reading.data_type is not None:
+            out["data_type"] = reading.data_type
+        if reading.identifier is not None:
+            out["profile"] = {
+                "identifier": reading.identifier,
+                "profiled_at": reading.profiled_at,
+            }
+        if reading.command is not None:
+            out["command"] = reading.command
+        return out
+    if monitor.withheld is not None:
         return {}
     if reading.status not in _DOMAIN_UNREAD:
         return {}
@@ -1772,10 +1794,11 @@ def _column_domain_fields(monitor: Monitor) -> dict[str, Any]:
             "identifier": reading.identifier,
             "profiled_at": reading.profiled_at,
         }
-    if reading.command is not None:
-        out["command"] = reading.command
-    if reading.detail is not None:
-        out["detail"] = reading.detail
+    if reading.data_type is None:
+        if reading.command is not None:
+            out["command"] = reading.command
+        if reading.detail is not None:
+            out["detail"] = reading.detail
     return out
 
 

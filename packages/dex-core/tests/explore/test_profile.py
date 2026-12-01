@@ -228,6 +228,19 @@ def test_composite_types_are_not_min_max_safe(data_type):
     assert is_min_max_safe(data_type, None) is False
 
 
+@pytest.mark.parametrize(
+    "data_type",
+    ["DATE[]", "TIMESTAMP[]", "ARRAY<DATE>", "ARRAY<TIMESTAMP>", "ARRAY<BOOL>"],
+)
+def test_temporal_or_boolean_lists_are_not_min_max_safe(data_type):
+    """The composite guard in `is_min_max_safe` only matters here: a numeric
+    element is already rejected by `is_numeric_type`, and a string element
+    carries no temporal or boolean hint, so only a temporal or boolean
+    element would read as min/max safe through the hint match without it."""
+
+    assert is_min_max_safe(data_type, None) is False
+
+
 # --- envelope: the Airbnb-shaped session --------------------------------------
 
 

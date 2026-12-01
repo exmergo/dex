@@ -1783,9 +1783,12 @@ default, or a filter or operator after it is refused. A key naming a location
   YAML, the cached profile or an unprofiled name (`pii_flagged`) give none. A
   column whose cached profile types it as non-numeric gives none either
   (`not_numeric`, #1670): the package's numeric monitors compute no metric
-  on it. A column the cache has not profiled is still written, and its row
+  on it, and its row names the cached type, the profile that typed it and
+  the `explore profile` that would refresh it (`data_type`, `profile`,
+  `command`). A column the cache has not profiled is still written: its row
   carries the `explore profile` that would settle its type (`command`,
-  `detail`). A
+  `detail`) only where the type is unsettled, and the `profile` it has
+  (`profile`) where a profile exists but carries no count. A
   hand-written `column_anomalies` under the same column with the same
   `timestamp_column` is `hand_written`, whatever its list; a Dex-written one
   is stale with `changed: column` and a `cause` where the column no longer

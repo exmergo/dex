@@ -2625,6 +2625,57 @@ def test_a_unit_column_typed_non_numeric_without_a_count_is_withheld(data_type):
     assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
 
 
+@pytest.mark.parametrize("data_type", ["varchar", "TEXT", "BOOLEAN", "TIMESTAMP"])
+def test_a_withheld_not_numeric_row_names_the_type_profile_and_refresh_command(
+    data_type,
+):
+    """A `not_numeric` row says what decided it (#1683 review): the cached
+    type, the profile that typed it, and the profile that would refresh it,
+    since a stale cache can withhold a monitor on a column the plan has
+    since retyped."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 4, data_type=data_type)),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["data_type"] == data_type
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
+
+
+def test_a_withheld_not_numeric_row_without_a_count_names_the_same_fields():
+    """The type settles the column even where the profile carries no count,
+    and the row still names the profile that typed it."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type="varchar")),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["data_type"] == "varchar"
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
+
+
 def test_a_unit_column_typed_numeric_without_a_count_is_still_written():
     """Only the type withholds, never the missing count: a numeric type
     with no distinct count keeps today's behaviour."""
@@ -2640,6 +2691,52 @@ def test_a_unit_column_typed_numeric_without_a_count_is_still_written():
     [body] = _column_tests(out, "share")
     assert body["arguments"]["column_anomalies"] == ["min", "max"]
     assert _column_rows(rows)["share"]["status"] == mon.ADDED
+
+
+def test_a_written_numeric_column_without_a_count_names_its_profile_not_a_refresh():
+    """The type is already settled, and a column monitor reads no count, so
+    a written monitor on a numeric column without a count names the profile
+    it has, not the profile that would settle its type (#1683 review)."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type="DOUBLE")),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    row = _column_rows(rows)["share"]
+    assert row["status"] == mon.ADDED
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert "command" not in row
+    assert "detail" not in row
+
+
+def test_a_written_numeric_column_with_a_count_carries_no_profile_fields():
+    """A written monitor whose profile measured a count needs no profile
+    fields: the cache settled everything the row could say."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 400, data_type="DOUBLE")),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    row = _column_rows(rows)["share"]
+    assert row["status"] == mon.ADDED
+    assert "profile" not in row
+    assert "command" not in row
+    assert "detail" not in row
 
 
 @pytest.mark.parametrize("data_type", ["BIGINT", "DOUBLE", "NUMERIC", "FLOAT"])
@@ -2703,6 +2800,30 @@ def test_a_measure_is_watched_with_the_monitors_its_additivity_gives(
         if d["monitor"] == COLUMN
     ]
     assert decision["field"] == f"columns.amount.additivity: {additivity}"
+
+
+def test_a_measure_on_a_non_numeric_column_is_withheld_as_not_numeric():
+    """The gate withholds measure monitors too, not only unit ones: `sum`,
+    `average` and `zero_count` are numeric-only, so a `varchar` measure is
+    `not_numeric`, with the type, profile and refresh command named."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"amount": {"role": "measure", "additivity": "additive"}}),
+        rows=rows,
+        domains=_domains(_profile("amount", 4, data_type="varchar")),
+    )
+
+    assert _column_tests(out, "amount") == []
+    row = _column_rows(rows)["amount"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["data_type"] == "varchar"
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
 
 
 def test_one_model_with_a_measure_of_each_additivity_gets_each_its_own_list():
