@@ -2269,6 +2269,52 @@ def test_a_shared_versioned_entry_withholds_a_monitor_one_version_cannot_use():
     assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
 
 
+@pytest.mark.parametrize(
+    "datasets",
+    [
+        # v1 has no cached profile; v2 is measured varchar.
+        (("fct_orders_v2", _profile("share", 4, data_type="varchar")),),
+        # v1 is measured varchar; v2 has no cached profile.
+        (("fct_orders", _profile("share", 4, data_type="varchar")),),
+        # v1 is profiled but uncounted and numeric; v2 is measured varchar.
+        (
+            ("fct_orders", _profile("share", None, data_type="DOUBLE")),
+            ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+        ),
+        # Same, the other way round.
+        (
+            ("fct_orders", _profile("share", 4, data_type="varchar")),
+            ("fct_orders_v2", _profile("share", None, data_type="DOUBLE")),
+        ),
+    ],
+)
+def test_a_shared_versioned_entry_withholds_a_monitor_when_a_version_is_unread(
+    datasets,
+):
+    """A known non-numeric type on any version withholds the shared monitor
+    even where another version is unread: the unread reading keeps its
+    status and profile command, but carries the known type, so the gate
+    sees it. Either version order withholds."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    domains = mon.Domains(cache=_versioned_cache(*datasets), files=files)
+
+    reading = domains.read("fct_orders", "share")
+    assert reading.data_type == "varchar"
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=domains,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+
+
 def test_a_reprofile_of_a_dev_relation_names_target_dev():
     rows: list = []
 

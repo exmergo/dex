@@ -192,6 +192,9 @@ def test_snowflake_fixed_type_reads_as_numeric():
         "STRUCT<x INT64>",
         "MAP<STRING, INT64>",
         "ARRAY<STRING>",
+        "DECIMAL(10,2)[]",
+        "NUMERIC(10,2)[]",
+        "INTEGER[3]",
     ],
 )
 def test_composite_types_do_not_read_as_numeric(data_type):
@@ -214,7 +217,10 @@ def test_scalar_numeric_spellings_still_read_as_numeric(data_type):
     assert is_numeric_type(data_type) is True
 
 
-@pytest.mark.parametrize("data_type", ["ARRAY<INT64>", "STRUCT<x INT64>"])
+@pytest.mark.parametrize(
+    "data_type",
+    ["ARRAY<INT64>", "STRUCT<x INT64>", "DECIMAL(10,2)[]", "INTEGER[3]"],
+)
 def test_composite_types_are_not_min_max_safe(data_type):
     """The profile-side min/max gate shares the flaw: a min/max over an
     array or struct value is not a scalar extreme, so it is not surfaced."""

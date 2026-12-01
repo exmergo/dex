@@ -368,8 +368,14 @@ def _is_composite_type(data_type: str) -> bool:
     ``T[]``), a struct (``STRUCT<...>``, ``RECORD``), a map (``MAP<...>``), or
     any other spelling in ``semantic_types.UNPLACEABLE``. The element spelling
     can carry a numeric hint (``ARRAY<INT64>``), so this is checked before any
-    hint match, never after it."""
+    hint match, never after it. The list check runs on the raw spelling
+    through ``list_element``: ``spelled`` strips parameters, so a
+    parameterized array (``DECIMAL(10,2)[]``) or a fixed-size one
+    (``INTEGER[3]``) would otherwise lose its suffix and read as scalar.
+    """
 
+    if list_element(data_type) is not None:
+        return True
     name = spelled(data_type)
     return name.endswith("[]") or name.startswith(UNPLACEABLE)
 

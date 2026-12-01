@@ -804,15 +804,29 @@ class Domains:
             for reading in readings:
                 if reading.pii:
                     return reading
+            # A non-numeric type known on any version withholds the shared
+            # monitor, even where another version is unread: the type is
+            # aggregated across versions separately from the reading the
+            # count selects, so it is collected before the unread reading
+            # is returned, and the unread reading keeps its status and
+            # profile command.
+            non_numeric = next(
+                (
+                    reading.data_type
+                    for reading in readings
+                    if reading.data_type is not None
+                    and not is_numeric_type(reading.data_type)
+                ),
+                None,
+            )
             for reading in readings:
                 if reading.status != MEASURED:
-                    return reading
+                    if non_numeric is None:
+                        return reading
+                    return replace(reading, data_type=non_numeric)
             largest = max(readings, key=lambda r: r.distinct_count or 0)
-            for reading in readings:
-                if reading.data_type is not None and not is_numeric_type(
-                    reading.data_type
-                ):
-                    return replace(largest, data_type=reading.data_type)
+            if non_numeric is not None:
+                return replace(largest, data_type=non_numeric)
             return largest
         from .drafting import _alias_of_model
 
