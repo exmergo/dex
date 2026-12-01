@@ -731,15 +731,21 @@ def dev_namespace_outside_allowlist(
     dev = dev_target_scope(connector, target)
     if dev is None or connector not in _SCOPE_FIELDS:
         return None
-    if connector == "bigquery" and "." not in dev:
+    project = getattr(target, "project", None)
+    if connector == "bigquery" and "." not in dev and project:
         # A bare dev dataset lives in the configured project, as the adapter
         # reads it, so it is the qualified namespace the allowlist must be
         # compared against: `scope_within("dbt_dev", ["shop.dbt_dev"])` finds
         # no match and would call a reached dev namespace outside the scope.
-        project = getattr(target, "project", None)
-        if project:
-            dev = f"{project}.{dev}"
+        dev = f"{project}.{dev}"
     committed = source_scope(connector, target, scopes)
+    if connector == "bigquery" and project:
+        # A bare allowlist entry names a dataset in the configured project,
+        # as the adapter reads it, so compare it qualified: without this a
+        # bare entry never reaches the qualified dev namespace and the exact
+        # dev dataset is refused as outside the scope. Entries that already
+        # contain a dot, including foreign-project entries, stay unchanged.
+        committed = [e if "." in e else f"{project}.{e}" for e in committed]
     if not committed or scope_within(dev, committed):
         return None
     return dev

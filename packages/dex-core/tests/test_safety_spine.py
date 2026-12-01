@@ -5437,6 +5437,57 @@ def test_reached_dev_namespace_reads_as_a_source_when_the_allowlist_qualifies_it
     assert "outside the source scope" in message
 
 
+def test_reached_dev_namespace_reads_as_a_source_when_the_allowlist_is_bare():
+    """A reached dev namespace reads as a source when the allowlist names the
+    dev dataset bare (CodeRabbit on #1681).
+
+    With `project="shop"`, `datasets=["dbt_dev"]` and
+    `dev_dataset="dbt_dev"`, the bare allowlist entry names a dataset in the
+    configured project, as the adapter reads it, so the scope reaches the dev
+    namespace itself: the exact dev relation reads as a source and its cached
+    profile survives, while a namespace dbt derives from it still reads only
+    with `--target dev`.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["dbt_dev"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _dev_namespace_refusal(engine, ["shop.dbt_dev.orders"]) is None
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="shop.dbt_dev.orders", columns=[]),
+                Dataset(identifier="shop.dbt_dev_elementary.events", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["shop.dbt_dev.orders"]
+    message = _dev_namespace_refusal(engine, ["shop.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "--target dev" in message
+    assert "outside the source scope" in message
+
+
 def test_query_refuses_a_derived_namespace_when_the_scope_reaches_dev_itself(
     monkeypatch, fake_sf_connection
 ):

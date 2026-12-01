@@ -580,6 +580,12 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
             # relation is refused as outside the source scope.
             dev = f"{project}.{dev}"
         committed = source_scope(connector, target, engine.scopes)
+        if connector == "bigquery" and project:
+            # A bare allowlist entry names a dataset in the configured
+            # project, as the adapter reads it: without this the qualified
+            # dev namespace fails this check and the derived-only test never
+            # returns, so derived namespaces stop being held back.
+            committed = [e if "." in e else f"{project}.{e}" for e in committed]
         if not committed or not scope_within(dev, committed):
             return None
         derived_only = True
