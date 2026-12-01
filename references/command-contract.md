@@ -1781,6 +1781,11 @@ default, or a filter or operator after it is refused. A key naming a location
   additivity on a column that is not a measure, any other unit, a column not
   output (`column_not_output`), and a column flagged as personal data by the
   YAML, the cached profile or an unprofiled name (`pii_flagged`) give none. A
+  column whose cached profile types it as non-numeric gives none either
+  (`not_numeric`, #1670): the package's numeric monitors compute no metric
+  on it. A column the cache has not profiled is still written, and its row
+  carries the `explore profile` that would settle its type (`command`,
+  `detail`). A
   hand-written `column_anomalies` under the same column with the same
   `timestamp_column` is `hand_written`, whatever its list; a Dex-written one
   is stale with `changed: column` and a `cause` where the column no longer

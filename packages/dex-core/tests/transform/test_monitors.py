@@ -1381,12 +1381,19 @@ def test_a_stale_monitor_is_kept_when_its_new_filter_is_unwritable():
 DIMENSION = "elementary.dimension_anomalies"
 
 
-def _profile(name: str, distinct: int | None, *, exact: bool = True, pii=None):
+def _profile(
+    name: str,
+    distinct: int | None,
+    *,
+    exact: bool = True,
+    pii=None,
+    data_type="varchar",
+):
     from exmergo_dex_core.cache import ColumnProfile
 
     return ColumnProfile(
         name=name,
-        data_type="varchar",
+        data_type=data_type,
         distinct_count=distinct,
         distinct_count_exact=exact,
         pii=pii,
@@ -2507,6 +2514,55 @@ def test_any_other_unit_gives_no_column_monitor(unit):
     assert "share" not in _column_rows(rows)
 
 
+@pytest.mark.parametrize("data_type", ["varchar", "TEXT", "BOOLEAN", "TIMESTAMP"])
+def test_a_unit_column_whose_cached_type_is_not_numeric_is_withheld(data_type):
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 4, data_type=data_type)),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+
+
+@pytest.mark.parametrize("data_type", ["BIGINT", "DOUBLE", "NUMERIC", "FLOAT"])
+def test_a_unit_column_whose_cached_type_is_numeric_is_written(data_type):
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 400, data_type=data_type)),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    assert _column_rows(rows)["share"]["status"] == mon.ADDED
+
+
+def test_a_unit_column_with_no_cached_profile_is_written_and_names_the_profile():
+    from exmergo_dex_core.cache import DexCache
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(cache=DexCache()),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    row = _column_rows(rows)["share"]
+    assert row["status"] == mon.ADDED
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
+    assert row["detail"] == "the cache has not profiled the model"
+
+
 @pytest.mark.parametrize(
     ("additivity", "expected"),
     [
@@ -2877,6 +2933,32 @@ def test_a_column_that_no_longer_gives_a_monitor_is_stale_and_kept():
         "not_declared",
     )
     [note] = [n for n in notes if "no longer gives one" in n]
+    assert "dex leaves it in place" in note
+
+
+def test_a_column_monitor_on_a_column_now_typed_non_numeric_is_stale_and_kept():
+    before = _render(_cols({"share": {"unit": "fraction"}}))
+    rows: list = []
+    notes: list = []
+
+    after = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        content=before,
+        rows=rows,
+        notes=notes,
+        domains=_domains(_profile("share", 4)),
+    )
+
+    assert _monitors(after, "share") == [["min", "max"]]
+    [stale] = [r for r in rows if r["status"] == mon.STALE]
+    assert (stale["test"], stale["column"], stale["changed"], stale["cause"]) == (
+        COLUMN,
+        "share",
+        "column",
+        mon.NOT_NUMERIC,
+    )
+    [note] = [n for n in notes if "no longer gives one" in n]
+    assert "cached type is not numeric" in note
     assert "dex leaves it in place" in note
 
 
