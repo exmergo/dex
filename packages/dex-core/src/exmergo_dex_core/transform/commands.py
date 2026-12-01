@@ -26,7 +26,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -836,6 +836,39 @@ def _keep_one_entry(
     return kept, notes
 
 
+def _refuse_repo_rooted_paths(
+    engine: DexEngine, view: Any, edits: list[PlanEdit]
+) -> None:
+    """Refuse an edit path written from the repository root (#1668).
+
+    Edit paths are relative to the dbt project directory. Where the project sits
+    below the repository root, a path that starts with the project directory and
+    names an existing project file once that prefix is removed is the same file
+    addressed from the wrong place. Left to run, the declaration check reads the
+    model's unedited SQL and refuses with a column error, which sends an agent to
+    rewrite the SQL rather than the path. Runs before that check for that reason.
+    """
+
+    root = Path(engine.require_repo_root("locating the dbt project")).resolve()
+    try:
+        prefix = engine.project_dir().relative_to(root).as_posix()
+    except ValueError:
+        return
+    if prefix == ".":
+        return
+    for edit in edits:
+        # Normalized the way `contained_key` reads a key, so a backslash or a
+        # leading `./` cannot hide the prefix.
+        path = PurePosixPath(edit.path.replace("\\", "/")).as_posix()
+        stripped = path.removeprefix(f"{prefix}/")
+        if stripped != path and path not in view.files and stripped in view.files:
+            raise PlanError(
+                f"edit path '{edit.path}' is written from the repository root; "
+                f"edit paths are relative to the dbt project directory {prefix}/, "
+                f"so write it as '{stripped}'"
+            )
+
+
 def _declare(
     engine: DexEngine, edits: list[PlanEdit], declarations: list[Any] | None
 ) -> tuple[
@@ -878,6 +911,7 @@ def _declare(
             )
         return edits, [], {}, None, None, None, None
     view = load_project(engine.project_dir())
+    _refuse_repo_rooted_paths(engine, view, edits)
 
     warnings: list[str] = []
     generated: list[dict[str, Any]] = []
