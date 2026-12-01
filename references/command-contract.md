@@ -545,7 +545,10 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      data.evidence.invocation.full_refresh. Every dbt invocation
                                      writes data.artifact_directory, a path relative to the
                                      dbt project directory (data.artifact_directory_relative_to
-                                     is dbt_project), which transform.artifacts
+                                     is dbt_project), or only the final directory name when the
+                                     target path is outside the project
+                                     (data.artifact_directory_relative_to is directory_name),
+                                     which transform.artifacts
                                      sets: isolated (default) <target-path>/dex/<dbt-version>,
                                      or shared, refused when another runtime left it incompatible
                                      data.outcome says what the run established, which success cannot:

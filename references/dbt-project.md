@@ -191,8 +191,10 @@ the repo, never a relation from the warehouse.
 By default, Dex writes artifacts under `<target-path>/dex/<dbt-version>/`, and
 `data.artifact_directory` reports the directory used, as a path relative
 to the dbt project directory, not the repository root or the working
-directory (`data.artifact_directory_relative_to` is `dbt_project`). This
-keeps artifacts from different dbt runtimes apart. `transform.artifacts: shared` selects the project's
+directory (`data.artifact_directory_relative_to` is `dbt_project`). When the
+target path is outside the dbt project, `data.artifact_directory` is only the
+final directory name and `data.artifact_directory_relative_to` is
+`directory_name`. This keeps artifacts from different dbt runtimes apart. `transform.artifacts: shared` selects the project's
 normal target path, with compatibility checks before anything writes. The
 [command contract](command-contract.md) describes the artifact policy and the
 `transform build --full-refresh` option for rebuilding selected incremental
