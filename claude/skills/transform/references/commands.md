@@ -802,10 +802,11 @@ covers the build, the compile that prices it, and the seed check.
   (for example a `DBT_TARGET_PATH` that is not under it), only the
   final directory name is published and
   `data.artifact_directory_relative_to` is `directory_name`, because
-  the full path is withheld. Join the label with the dbt project directory, not
-  with the repository root: a project at `analytics/` writes
-  `target/dex/dbt-1.12.5`, which is `analytics/target/dex/dbt-1.12.5`
-  from the repository root. Readers such
+  the full path is withheld, so that label is a display name and cannot be
+  joined to anything. When the base is `dbt_project`, join the label with the
+  dbt project directory, not with the repository root: a project at
+  `analytics/` writes `target/dex/dbt-1.12.5`, which is
+  `analytics/target/dex/dbt-1.12.5` from the repository root. Readers such
   as `maintain verify`, local `explore semantic`, `transform ground` and
   `--use-project` take the newer of Dex's directory and the project's own, so
   they read a Dex build right after it, and your own `dbt parse` after that.
