@@ -29,6 +29,21 @@ def test_sanitize_prefers_path_relative_to_project(tmp_path: Path):
     assert sanitize_artifact_directory(target, project_root=project) == "target"
 
 
+def test_sanitize_is_relative_to_the_dbt_project_not_the_repo(tmp_path: Path):
+    """The published label is relative to the dbt project, even when that
+    project sits under a subdirectory of the repository (#1674)."""
+
+    repo = tmp_path
+    project = repo / "analytics"
+    target = project / "target" / "dex" / "dbt-1.12.5"
+    target.mkdir(parents=True)
+    label = sanitize_artifact_directory(target, project_root=project)
+    assert label == "target/dex/dbt-1.12.5"
+    assert (project / label).resolve() == target.resolve()
+    assert not (repo / label).exists()
+    assert "analytics" not in Path(label).parts
+
+
 def test_sanitize_refuses_credential_like_segments(tmp_path: Path):
     project = tmp_path / "proj"
     project.mkdir()

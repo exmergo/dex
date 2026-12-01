@@ -6570,6 +6570,7 @@ def _build_project(
             "artifact_directory": sanitize_artifact_directory(
                 artifacts_dir, project_root=project
             ),
+            "artifact_directory_relative_to": "dbt_project",
         }
     # A --connector flag governs this build, so the drift check must compare the
     # profile against that connector's config block, not the committed default.

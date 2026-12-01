@@ -794,7 +794,14 @@ covers the build, the compile that prices it, and the seed check.
   with Jinja and falls back to `target` for it; set `DBT_TARGET_PATH` to the
   rendered path so readers, and the `shared` policy, use the directory dbt
   does.
-- `data.artifact_directory` names the directory the build wrote. Readers such
+- `data.artifact_directory` names the directory the build wrote, as a
+  path relative to the dbt project directory (the directory that holds
+  `dbt_project.yml`), not to the repository root or the process working
+  directory. `data.artifact_directory_relative_to` is `dbt_project` and
+  names that base. Join the label with the dbt project directory, not
+  with the repository root: a project at `analytics/` writes
+  `target/dex/dbt-1.12.5`, which is `analytics/target/dex/dbt-1.12.5`
+  from the repository root. Readers such
   as `maintain verify`, local `explore semantic`, `transform ground` and
   `--use-project` take the newer of Dex's directory and the project's own, so
   they read a Dex build right after it, and your own `dbt parse` after that.

@@ -250,9 +250,11 @@ unchecked rather than complete.
 
 By default, Dex writes dbt artifacts under `target/dex/<dbt-version>/` rather
 than mixing them with another runtime's artifacts. The build result's
-`data.artifact_directory` names the directory used. Follow that path when
-investigating a failure instead of assuming the project's previous manifest
-describes this run. See the
+`data.artifact_directory` names the directory used, relative to the dbt
+project directory, not the repository root or the working directory
+(`data.artifact_directory_relative_to` is `dbt_project`). Follow that
+path, joined to the dbt project, when investigating a failure instead of
+assuming the project's previous manifest describes this run. See the
 [build command contract](/dex/reference/command-contract).
 
 </Accordion>

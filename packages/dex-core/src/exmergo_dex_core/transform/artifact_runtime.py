@@ -92,8 +92,10 @@ _UNSAFE_PATH = re.compile(r"(^|[/\\])(\.env|credentials|secrets)([/\\]|$)", re.I
 def sanitize_artifact_directory(path: Path | str, *, project_root: Path | str) -> str:
     """Return a path label safe for public evidence.
 
-    Prefer a path relative to ``project_root``. Fall back to the final path
-    component. Refuse credential-like segments.
+    ``project_root`` is the dbt project directory (the directory that holds
+    ``dbt_project.yml``), not the repository root or the process working
+    directory. Prefer a path relative to that directory. Fall back to the
+    final path component. Refuse credential-like segments.
     """
 
     root = Path(project_root).resolve()
