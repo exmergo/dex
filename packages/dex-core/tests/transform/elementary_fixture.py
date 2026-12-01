@@ -40,6 +40,7 @@ without it they collect as skipped with the variable named in the reason.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -645,3 +646,201 @@ def footprint(
         if was != now:
             changed[relation] = (was, now)
     return changed
+
+
+# --- the monitors Dex writes (#1663) ----------------------------------------------
+
+#: The model the monitors are declared on, over the variant's mart, with a
+#: column of each kind a mapping row reads: time, dimension, measure, fraction.
+MONITORED_SQL = (
+    "select id, amount, amount / 100.0 as share, ordered_at, band\n"
+    "from {{ ref('fct') }}\n"
+)
+
+#: One declaration that reaches every mapping row in ``transform/monitors.py``:
+#: the time column gives ``volume_anomalies`` and ``freshness_anomalies``, its
+#: deadline a ``data_freshness_sla``, ``band`` a ``dimension_anomalies``, the
+#: additive measure and the fraction a ``column_anomalies`` each, and the
+#: population the ``where_expression`` every one of them carries.
+MONITORED_DECLARATION = {
+    "model": "orders_monitored",
+    "population": {"filters": [{"column": "band", "includes": ["large", "small"]}]},
+    "columns": {
+        "ordered_at": {
+            "role": "time",
+            "freshness": {"deadline": "23:59", "timezone": "UTC", "basis": "capture"},
+        },
+        "band": {"role": "dimension"},
+        "amount": {"role": "measure", "additivity": "additive"},
+        "share": {"unit": "fraction"},
+    },
+}
+
+#: The ``where_expression`` the population gives, written alike on DuckDB and
+#: Postgres.
+MONITORED_WHERE = "band in ('large', 'small')"
+
+#: Each anomaly row: its test, the column the test sits under (``None`` for a
+#: test on the model), and the metrics the package records for it.
+MONITOR_ROWS = {
+    "volume_anomalies": ("volume_anomalies", None, {"row_count"}),
+    "freshness_anomalies": ("freshness_anomalies", None, {"freshness"}),
+    "dimension_anomalies": ("dimension_anomalies", None, {"dimension"}),
+    "column_anomalies-additivity": (
+        "column_anomalies",
+        "amount",
+        {"sum", "average", "zero_count"},
+    ),
+    "column_anomalies-unit": ("column_anomalies", "share", {"min", "max"}),
+}
+
+
+@dataclass(frozen=True)
+class MonitoredBuild:
+    """What one build of the monitored model left: the release the gate read
+    from the installed package, the ``data.monitors`` rows, the status of each
+    monitor test dbt ran by ``(test, column_name)``, and each metric the
+    package recorded for the model as ``(column, metric, where_expression)``."""
+
+    release: str | None
+    rows: list[dict]
+    tests: dict[tuple[str, str | None], str]
+    metrics: set[tuple[str | None, str, str | None]]
+
+
+def build_monitored(
+    tmp_path: Path,
+    installed: Path,
+    postgres: PostgresTarget | None = None,
+    dsn: str | None = None,
+) -> MonitoredBuild:
+    """Write :data:`MONITORED_DECLARATION`'s monitors as a plan does, on variant
+    a at the release ``installed`` holds, and build the project.
+
+    The gate is read from the project as a plan reads it, so the release that
+    decides what is withheld is the installed package's own. The dimension's
+    domain comes from a cache standing in for ``explore profile``. On Postgres,
+    ``dsn`` is the dev role's, which reads the package's metrics.
+    """
+
+    from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache
+    from exmergo_dex_core.transform import monitors as mon
+
+    project = elementary_project(tmp_path, "a", installed, postgres)
+    model = MONITORED_DECLARATION["model"]
+    (project / "models" / f"{model}.sql").write_text(MONITORED_SQL, encoding="utf-8")
+    gate = mon.gate(project, [], mon.ELEMENTARY, "prod")
+    assert gate is not None and gate.open, gate
+    band = ColumnProfile(
+        name="band", data_type="varchar", distinct_count=2, distinct_count_exact=True
+    )
+    cache = DexCache(
+        datasets=[
+            Dataset(
+                identifier=f"dev.main.{model}",
+                columns=[band],
+                profiled_at="2026-12-01T00:00:00Z",
+            )
+        ]
+    )
+    rows: list[dict] = []
+    [declaration] = parse_declarations([MONITORED_DECLARATION])
+    content = render(
+        None,
+        declaration,
+        dialect="duckdb" if postgres is None else "postgres",
+        monitors=gate,
+        monitor_rows=rows,
+        monitor_domains=mon.Domains(cache=cache, dev_namespace="dev.main"),
+    )
+    (project / "models" / f"{model}.yml").write_text(content, encoding="utf-8")
+
+    project_args = ("--project-dir", str(project), "--profiles-dir", str(project))
+    log = dbt("build", *project_args, cwd=project, check=False)
+    run_results = project / "target" / "run_results.json"
+    assert run_results.exists(), f"dbt build wrote no run results:\n{log}"
+    results = json.loads(run_results.read_text(encoding="utf-8"))["results"]
+    status = {r["unique_id"]: r["status"] for r in results}
+    manifest = json.loads((project / "target" / "manifest.json").read_text("utf-8"))
+    tests: dict[tuple[str, str | None], str] = {}
+    for unique_id, node in manifest["nodes"].items():
+        metadata = node.get("test_metadata") or {}
+        if metadata.get("namespace") == mon.ELEMENTARY and str(
+            node.get("attached_node")
+        ).endswith(f".{model}"):
+            key = (metadata["name"], metadata["kwargs"].get("column_name"))
+            tests[key] = status.get(unique_id, "not run")
+
+    schema = ELEMENTARY_SCHEMA if postgres is None else postgres.elementary_schema
+    columns = "full_table_name, column_name, metric_name, metric_properties"
+    sql = f"select {columns} from {schema}.data_monitoring_metrics"  # noqa: S608
+    if postgres is None:
+        duckdb = pytest.importorskip("duckdb")
+        con = duckdb.connect(str(tmp_path / "dev.duckdb"), read_only=True)
+        try:
+            recorded = con.execute(sql).fetchall()
+        finally:
+            con.close()
+    else:
+        psycopg = pytest.importorskip("psycopg")
+        with psycopg.connect(dsn) as pg:
+            recorded = pg.execute(sql).fetchall()
+    metrics = {
+        (column, metric, json.loads(properties).get("where_expression"))
+        for table, column, metric, properties in recorded
+        if table.lower().endswith(f".{model}")
+    }
+    return MonitoredBuild(gate.release, rows, tests, metrics)
+
+
+def _row(build: MonitoredBuild, test: str, column: str | None) -> dict:
+    [row] = [
+        r
+        for r in build.rows
+        if r["test"] == f"elementary.{test}" and column in (None, r["column"])
+    ]
+    return row
+
+
+def check_monitor_row(build: MonitoredBuild, row: str) -> None:
+    """The anomaly row ``row`` of :data:`MONITOR_ROWS` was written, built and
+    passed, and the package recorded its metrics (exactly them, for a column)."""
+
+    test, column, metrics = MONITOR_ROWS[row]
+    assert _row(build, test, column)["status"] == "added"
+    assert build.tests[(test, column)] == "pass"
+    recorded = {metric for c, metric, _ in build.metrics if c == column}
+    assert recorded == metrics if column is not None else metrics <= recorded
+
+
+def check_sla_row(build: MonitoredBuild) -> None:
+    """``data_freshness_sla`` is written and passes from the release that ships
+    it; below that release it is withheld as ``release_unsupported`` and never
+    written."""
+
+    from exmergo_dex_core.transform import monitors as mon
+    from exmergo_dex_core.transform.elementary import release_key
+
+    row = _row(build, mon.SLA, None)
+    if release_key(build.release) >= release_key(mon.SLA_SINCE):  # type: ignore[operator]
+        assert row["status"] == "added"
+        assert build.tests[(mon.SLA, None)] == "pass"
+    else:
+        assert (row["status"], row.get("reason")) == (
+            mon.NOT_RENDERED,
+            mon.RELEASE_UNSUPPORTED,
+        )
+        assert (mon.SLA, None) not in build.tests
+
+
+def check_where_row(build: MonitoredBuild) -> None:
+    """Every monitor written carries the population's ``where_expression``, one
+    test was built for each, and every metric the package recorded for the
+    model was measured under it."""
+
+    added = [r for r in build.rows if r["status"] == "added"]
+    assert added
+    assert {r["arguments"].get("where_expression") for r in added} == {MONITORED_WHERE}
+    assert len(build.tests) == len(added)
+    assert build.metrics
+    assert {where for _, _, where in build.metrics} == {MONITORED_WHERE}

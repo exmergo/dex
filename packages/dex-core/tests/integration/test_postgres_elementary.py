@@ -26,13 +26,19 @@ from transform.elementary_fixture import (
     CURRENT_VERSION,
     LEGACY_VERSIONS,
     MATERIALIZATION_LINE,
+    MONITOR_ROWS,
     POSTGRES_STG_ORDERS_SQL,
     POSTGRES_VERSIONS,
     SAMPLE_FLAG_VERSION,
     TEMP_TABLE_LINE,
     VARIANTS,
+    MonitoredBuild,
     PostgresTarget,
     add_failing_tests,
+    build_monitored,
+    check_monitor_row,
+    check_sla_row,
+    check_where_row,
     dbt,
     elementary_project,
     footprint,
@@ -527,3 +533,77 @@ def test_the_reader_reads_what_0_16_4_recorded_and_refuses_a_dropped_column(
         "refused",
         "elementary_column_missing",
     )
+
+
+# --- the monitors Dex writes, against the real package (#1663) --------------------
+
+
+@pytest.fixture(scope="session")
+def monitored_builds() -> dict[str, MonitoredBuild]:
+    """Each release's monitored build, made by the first test that asks for it.
+    The dev schemas are emptied around every test, so what a build left is read
+    once and kept here."""
+
+    return {}
+
+
+def _monitored(
+    builds: dict[str, MonitoredBuild],
+    version: str,
+    tmp_path: Path,
+    installs: Callable[[str], Path],
+    target: PostgresTarget,
+    dsn: str,
+) -> MonitoredBuild:
+    if version not in builds:
+        builds[version] = build_monitored(tmp_path, installs(version), target, dsn)
+    return builds[version]
+
+
+@pytest.mark.parametrize("row", sorted(MONITOR_ROWS))
+@pytest.mark.parametrize("version", POSTGRES_VERSIONS)
+def test_each_anomaly_row_dex_writes_builds_at_each_postgres_slot(
+    tmp_path: Path,
+    elementary_installs: Callable[[str], Path],
+    target: PostgresTarget,
+    dev_dsn: str,
+    monitored_builds: dict[str, MonitoredBuild],
+    version: str,
+    row: str,
+):
+    build = _monitored(
+        monitored_builds, version, tmp_path, elementary_installs, target, dev_dsn
+    )
+    check_monitor_row(build, row)
+
+
+@pytest.mark.parametrize("version", POSTGRES_VERSIONS)
+def test_the_deadline_row_is_withheld_at_each_postgres_slot(
+    tmp_path: Path,
+    elementary_installs: Callable[[str], Path],
+    target: PostgresTarget,
+    dev_dsn: str,
+    monitored_builds: dict[str, MonitoredBuild],
+    version: str,
+):
+    """Every Postgres slot predates 0.23.1, which first ships the test."""
+
+    build = _monitored(
+        monitored_builds, version, tmp_path, elementary_installs, target, dev_dsn
+    )
+    check_sla_row(build)
+
+
+@pytest.mark.parametrize("version", POSTGRES_VERSIONS)
+def test_every_monitor_dex_writes_measures_under_the_population_filter_on_postgres(
+    tmp_path: Path,
+    elementary_installs: Callable[[str], Path],
+    target: PostgresTarget,
+    dev_dsn: str,
+    monitored_builds: dict[str, MonitoredBuild],
+    version: str,
+):
+    build = _monitored(
+        monitored_builds, version, tmp_path, elementary_installs, target, dev_dsn
+    )
+    check_where_row(build)
