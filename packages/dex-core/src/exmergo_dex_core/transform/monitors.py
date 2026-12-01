@@ -347,7 +347,7 @@ _COMPARE = re.compile(
     r"""^\{\{-?\s*target\.name\s*(==|!=)\s*(['"])([^'"]*)\2\s*-?\}\}$"""
 )
 _MEMBERSHIP = re.compile(
-    r"""^\{\{-?\s*target\.name\s+(not\s+in|in)\s*[\[\(]([^\]\)]*)[\]\)]\s*-?\}\}$"""
+    r"""^\{\{-?\s*target\.name\s+(not\s+in|in)\s*([\[\(])([^\]\)]*)[\]\)]\s*-?\}\}$"""
 )
 _LITERAL_ITEM = re.compile(r"""^\s*(['"])([^'"]*)\1\s*$""")
 
@@ -400,6 +400,12 @@ def production_enabled(
         return (ENABLED if text.lower() == "true" else DISABLED), LITERAL, None
     compare = _COMPARE.match(text)
     membership = _MEMBERSHIP.match(text)
+    if membership is not None:
+        opener, body = membership.group(2, 3)
+        # Jinja reads `('x')`, one item with no comma, as the string 'x', so
+        # `in` there is a substring test, not membership: left unread (#1686).
+        if opener == "(" and body.strip() and "," not in body:
+            membership = None
     if compare is None and membership is None:
         return UNKNOWN, EXPRESSION_UNREAD, text
     if prod_target is None:
@@ -410,7 +416,7 @@ def production_enabled(
         return (ENABLED if holds else DISABLED), TARGET_EXPRESSION, text
     if membership is None:  # pragma: no cover - one of the two matched above
         return UNKNOWN, EXPRESSION_UNREAD, text
-    operator, body = membership.groups()
+    operator, _, body = membership.groups()
     items = [item for item in body.split(",") if item.strip()]
     literals = [_LITERAL_ITEM.match(item) for item in items]
     if not all(literals):
