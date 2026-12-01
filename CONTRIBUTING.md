@@ -100,10 +100,11 @@ between them, ran every collected test exactly once
 (`scripts/check_test_groups.py`).
 
 Transform groups cover builds, dependencies, artifact edits, retirement,
-refactors, contracts (including semantic authoring) and planning. Real dbt
+refactors, contracts, semantic derivation, monitors, PII and planning. Real dbt
 mutation cases run separately for coverage, equivalence and downstream routing;
 their command doubles stay with planning.
-Explore/maintain and packaging also have their own groups. Each job uploads
+Explore, maintain (split into incidents, coverage, diagnosis and the rest), the
+native semantic vendors and packaging also have their own groups. Each job uploads
 JUnit test timings alongside the coverage report; use those to rebalance files
 when a group approaches five minutes including setup.
 
@@ -495,8 +496,11 @@ warehouse type) hold no warehouse credential: Cube renders and Dex executes.
 Executing containers (`--execute`, marker `cube_execute`) run the same
 questions themselves for `--api`, over an in-memory DuckDB built from
 `scripts/cube/shop.sql` (the rows Dex's own DuckDB fixture holds) and over the
-Postgres dogfood database as `dex_ro`. No setup and no secret: the `cube` job
-runs it on every push to `main`.
+Postgres dogfood database as `dex_ro`. ClickHouse and Trino are render-only:
+Dex executes over the seeded containers of their own suites, and the Trino
+renderer serves a copy of the model with each table under the `memory`
+catalog, since Dex names every Trino relation with its catalog. No setup and
+no secret: the `cube` job runs it on every push to `main`.
 
 ```
 scripts/setup_postgres_dev.sh            # for the Postgres cases
@@ -504,8 +508,16 @@ scripts/setup_cube_dev.sh --db duckdb
 scripts/setup_cube_dev.sh --db postgres
 scripts/setup_cube_dev.sh --execute --db duckdb
 DEX_CUBE_PG_PORT=<published port> scripts/setup_cube_dev.sh --execute --db postgres
+scripts/setup_clickhouse_dev.sh          # for the ClickHouse cases
+scripts/setup_cube_dev.sh --db clickhouse
+scripts/setup_trino_dev.sh               # for the Trino cases
+rm -rf /tmp/cube-trino-model && cp -r scripts/cube/model /tmp/cube-trino-model
+perl -pi -e 's/sql_table: app\./sql_table: memory.app./' /tmp/cube-trino-model/cubes/*.yml
+scripts/setup_cube_dev.sh --db trino --model /tmp/cube-trino-model
 source ~/.cache/dex-dogfood/cube.env
 DEX_TEST_PG_DSN=postgresql://dex_ro:dex_ro@localhost:<port>/dex_dogfood \
+DEX_TEST_CH_DSN=clickhouse://dex_ro:dex_ro@localhost:8124/app \
+DEX_TEST_TRINO_URL=http://dex_ro@localhost:8085 \
     uv run pytest tests/integration -q -m cube
 ```
 
@@ -555,12 +567,13 @@ DEX_TEST_ELEMENTARY=1 uv run pytest tests/transform/test_elementary_fixture.py
 ```
 
 Without the variable they collect as skipped with it named in the skip reason.
-They install the package at 0.26.1 and, for the mutation-run case, at 0.23.0,
+They install the package at 0.26.1 and, for the mutation-run cases and the
+upgrade from one release to the other that `maintain check` reads, at 0.23.0,
 the first release with DuckDB macros. Earlier releases carry none (0.16.4 was
 run and fails `dbt build` on DuckDB), and most installs pin 0.15 or 0.16, so
 those build on Postgres instead. DuckDB still parses 0.16.4, so the resolver's
 cases install it there for `dbt parse` alone. `tests/integration/test_postgres_elementary.py`
-builds the same variants at 0.16.4 and 0.15.2 against the seeded container
+builds the same variants at 0.20.0, 0.16.4 and 0.15.2 against the seeded container
 `scripts/setup_postgres_dev.sh` starts, and needs both opt-ins:
 
 ```
@@ -572,7 +585,86 @@ DEX_TEST_ELEMENTARY=1 \
 
 The seed gives the `dbt_dev` role a second schema, `dbt_dev_elementary`, for the
 package's models, so re-run the setup script on a container seeded before it
-existed. No CI job sets `DEX_TEST_ELEMENTARY`, so neither file runs there.
+existed.
+
+The reader of the package's tables supports fewer releases than the fixture
+runs: those with a recorded layout in
+`packages/dex-core/src/exmergo_dex_core/maintain/elementary_layouts.yml`
+(0.16.4 and 0.26.1 today). Adding one means copying each table's columns from
+the package's model files at that release's tag, citing the file and lines, and
+adding a fixture case whose tables are read back to the run that wrote them:
+`tests/transform/test_elementary_fixture.py` on DuckDB, or
+`tests/integration/test_postgres_elementary.py` for a release with no DuckDB
+macros (0.16.4). The loader refuses a release the fixture does not run. A column
+the reader uses at another release that this one does not declare goes under
+the table's `unobserved` (0.16.4's `test_result_rows` has no `row_index`): the
+loader refuses a release that neither reads nor names unobserved a column
+another release reads, and the check reports it as unobserved rather than as
+passing. Set `pass_at_zero_failures` where the release writes `pass` for any
+test with zero failures, as 0.16.4 does. Read the macros that write each column
+the adapter reads, not only the model files: a release can keep a column's name
+and type and change what it holds.
+
+In CI both files run in the integration workflow
+(`.github/workflows/integration.yml`): on a push to `main` that matches the
+workflow's `paths` filter (any change under `packages/dex-core/`, for one), on the
+weekly schedule and on a manual dispatch, never on a pull request, since
+installing the package needs the network. The Postgres file runs in its own step
+of the `postgres` job and the DuckDB file in the `elementary_duckdb` job, each
+with `DEX_TEST_ELEMENTARY=1` on that step. Because a skip counts as a pass, each
+step then runs `scripts/check_no_skips.py` over the JUnit report pytest wrote,
+which fails the step on any skipped case (an expected failure, `xfail`,
+included) or an empty run, so a dropped variable fails rather than reading as
+green.
+
+### The release matrix
+
+The fixture installs the package at one release per slot, and the engine's
+supported range (`TESTED_RELEASES` in
+`packages/dex-core/src/exmergo_dex_core/transform/elementary.py`, #1445) runs
+from the oldest of them to the newest. The table below is `MATRIX` in
+`tests/transform/elementary_fixture.py`: a test holds this table to it, and
+another holds `TESTED_RELEASES` to the releases it names.
+
+| Slot | Release | Warehouse | Why |
+| --- | --- | --- | --- |
+| the floor | `0.15.2` | Postgres | the oldest release Dex supports |
+| the most pinned series | `0.16.4` | Postgres | the series most public installs pin (#1312) |
+| the sample-flag boundary | `0.20.0` | Postgres | the first release the engine treats as honouring `disable_test_samples` (#1381), and the first whose run hooks return early when the package is disabled |
+| the oldest DuckDB release | `0.23.0` | DuckDB | the first with DuckDB macros |
+| the newest release | `0.26.1` | DuckDB | what a new install gets |
+
+Every slot is always in the matrix. The newest release also builds on Postgres
+in the two cases whose answer depends on the release: the per-test sampling
+switch and the sampling warning.
+
+Adding a new Elementary release:
+
+1. The weekly `elementary-release` job in
+   `.github/workflows/upstream-deps-canaries.yml` reads the package's versions
+   from the dbt package hub, the way `dbt deps` does, and fails naming the
+   release when the hub has one newer than the newest slot. Dependabot lists no
+   ecosystem for dbt packages, so this job is the watch. It needs no secret,
+   and it opens no pull request itself: one opened by the workflow's own token
+   runs no workflow, and the fixture never runs on a pull request anyway, so it
+   would carry no evidence.
+2. A pull request moves the newest slot to it: `CURRENT_VERSION` in
+   `elementary_fixture.py`, `TESTED_RELEASES` and the table above, in the same
+   change, so the supported range moves with them. CI runs the fixture files
+   only after a merge, so run both (above) and paste the result into the pull
+   request. The release leaving the slot leaves `TESTED_RELEASES`, though it
+   stays inside the supported range. If
+   `packages/dex-core/src/exmergo_dex_core/maintain/elementary_layouts.yml`
+   records a layout for it, the loader will refuse that layout, since it reads
+   only releases the fixture runs. So either move the layout to the new
+   release in the same change, or keep the old release as a slot of its own.
+3. If the fixture fails at the new release, the pull request does not merge.
+   The release stays outside the range, and Dex keeps reporting it
+   `elementary_release_untested` until the failure is fixed.
+
+Apart from the newest slot moving up, a release leaves the matrix only when the
+floor moves. That changes the supported range, so its pull request carries a
+changelog fragment saying so.
 
 ## Agent evals (`evals/`)
 

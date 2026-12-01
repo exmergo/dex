@@ -410,6 +410,27 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "dex-telemetry.md",
+        "reference/dex-telemetry",
+        PageMeta(
+            "Dex Telemetry",
+            "What Dex Telemetry is: every dbt run recorded, declared rules "
+            "checked as tests and monitors, failures folded into incidents, and "
+            "each incident taken to a cause.",
+        ),
+    ),
+    ReferencePage(
+        "incidents.md",
+        "reference/incidents",
+        PageMeta(
+            "Test failures as incidents",
+            "How dex folds test outcomes from every source into incidents by one "
+            "rule, on a coverage timeline that never reads an unobserved interval "
+            "as good.",
+            "Incidents",
+        ),
+    ),
+    ReferencePage(
         "evaluation.md",
         "reference/evaluation",
         PageMeta(

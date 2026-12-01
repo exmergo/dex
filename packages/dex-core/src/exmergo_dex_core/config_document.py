@@ -32,7 +32,12 @@ import yaml
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
-from .config import CONFIG_FILE, SEMANTIC_ENVIRONMENT_BY_VENDOR, DexConfig
+from .config import (
+    CONFIG_FILE,
+    DEV_ALIASES,
+    SEMANTIC_ENVIRONMENT_BY_VENDOR,
+    DexConfig,
+)
 from .diffs import file_diff
 from .envelope import redact, secret_like
 from .errors import ConfigurationError, RequestError
@@ -429,10 +434,18 @@ class ConfigDocument:
             ]
         if target is None:
             return rows
+        target_key = target.key
+        parts = target_key.split(".")
+        if (
+            len(parts) == 2
+            and parts[0] in DEV_ALIASES
+            and parts[1] in DEV_ALIASES[parts[0]]
+        ):
+            target_key = f"{parts[0]}.dev"
         selected = [
             row
             for row in rows
-            if row.key == target.key or row.key.startswith(target.key + ".")
+            if row.key == target_key or row.key.startswith(target_key + ".")
         ]
         if selected:
             return selected
@@ -513,7 +526,9 @@ class ConfigDocument:
 
     # --- edits ----------------------------------------------------------------
 
-    def with_value(self, key: str, value: Any) -> ConfigDocument:
+    def with_value(
+        self, key: str, value: Any, *, comment: str | None = None
+    ) -> ConfigDocument:
         """A new document with ``key`` set to ``value``, every other byte kept.
 
         A value already in the file is replaced in place, so its trailing comment
@@ -521,15 +536,128 @@ class ConfigDocument:
         there, and missing parent blocks are created. The result is loaded and
         compared with what was intended before it is returned, and anything that
         does not match is refused rather than written.
+
+        A list written in block style that ``value`` extends keeps every line it
+        has, comments inside it included, and gains the new items after its last
+        one. ``comment`` (#1473) is written as ``#`` lines saying why the value
+        is there: directly above the first item appended to a list (a list
+        written on one line in flow style becomes a block list to hold it), and
+        otherwise directly above the key's own line. A comment already written
+        there is not written twice.
         """
 
         self._require_editable()
         parts = key.split(".")
         warnings: list[str] = []
-        edits = self._set_edits(parts, value, warnings)
+        appended = self._append_edits(parts, value, comment)
+        edits = (
+            appended
+            if appended is not None
+            else self._set_edits(parts, value, warnings)
+        )
         expected = copy.deepcopy(self._mapping())
         _assign(expected, parts, value)
-        return self._verified(_splice(self.text, edits), expected, key, warnings)
+        if len(parts) == 2 and parts[1] == "dev" and parts[0] in DEV_ALIASES:
+            for alias in DEV_ALIASES[parts[0]]:
+                if isinstance(expected.get(parts[0]), dict):
+                    expected[parts[0]].pop(alias, None)
+        document = self._verified(_splice(self.text, edits), expected, key, warnings)
+        if comment and appended is None:
+            document = document._comment_above_key(parts, comment, expected, key)
+        return document
+
+    def _comment_lines(self, comment: str, pad: int) -> list[str]:
+        import textwrap
+
+        width = max(40, 80 - pad - 2)
+        return [
+            " " * pad + "# " + line
+            for line in textwrap.wrap(" ".join(comment.split()), width=width)
+        ]
+
+    def _written_above(self, at: int, lines: list[str]) -> bool:
+        """Whether ``lines`` already sit directly above offset ``at``."""
+
+        above = self.text[:at].splitlines()
+        return len(above) >= len(lines) and [
+            line.rstrip() for line in above[-len(lines) :]
+        ] == [line.rstrip() for line in lines]
+
+    def _append_edits(
+        self, parts: list[str], value: Any, comment: str | None
+    ) -> list[tuple[int, int, str]] | None:
+        """Edits that append ``value``'s new items to the list ``parts`` writes,
+        keeping every line already there, or None where ``value`` is not that
+        list extended (the ordinary replacement then applies)."""
+
+        if not isinstance(value, list):
+            return None
+        current = self.written(".".join(parts))
+        if not (
+            isinstance(current, list)
+            and len(value) > len(current)
+            and all(
+                type(old) is type(new) and old == new
+                for old, new in zip(current, value, strict=False)
+            )
+        ):
+            return None
+        chain = self._locate(parts)
+        if chain is None:
+            return None
+        mapping, index = chain[-1]
+        key_node, node = mapping.value[index]
+        if not isinstance(node, yaml.SequenceNode):
+            return None
+        added = value[len(current) :]
+        if not all(_flow_ok(item) and not isinstance(item, list) for item in added):
+            return None
+        if node.flow_style is not True and node.value:
+            first = self._line_start(node.value[0].start_mark.index)
+            pad = indent_of(self.text, first)
+            at = before_trailing_blanks(self.text, self._collection_end(node))
+            lines = self._comment_lines(comment, pad) if comment else []
+            if lines and self._written_above(at, lines):
+                lines = []
+            lines += [" " * pad + "- " + _inline(item) for item in added]
+            text = self._newline.join(lines) + self._newline
+            if at == len(self.text) and self.text and not self.text.endswith("\n"):
+                text = self._newline + text.rstrip("\r\n")
+            return [(at, at, text)]
+        if not comment:
+            return None
+        if node.start_mark.line != node.end_mark.line:
+            raise ConfigEditError(
+                f"{key_node.value} is a flow list across several lines in "
+                f"{CONFIG_RELPATH}, so a comment has no line of its own to go on; "
+                "edit it by hand"
+            )
+        pad = key_node.start_mark.column + self._unit
+        lines = [" " * pad + "- " + _inline(item) for item in current]
+        lines += self._comment_lines(comment, pad)
+        lines += [" " * pad + "- " + _inline(item) for item in added]
+        return [
+            (
+                self._colon_after(key_node),
+                node.end_mark.index,
+                self._newline + self._newline.join(lines),
+            )
+        ]
+
+    def _comment_above_key(
+        self, parts: list[str], comment: str, expected: dict[str, Any], key: str
+    ) -> ConfigDocument:
+        chain = self._locate(parts)
+        if chain is None:  # pragma: no cover - the value was just written
+            return self
+        mapping, index = chain[-1]
+        key_node = mapping.value[index][0]
+        at = self._line_start(key_node.start_mark.index)
+        lines = self._comment_lines(comment, key_node.start_mark.column)
+        if self._written_above(at, lines):
+            return self
+        text = self._newline.join(lines) + self._newline
+        return self._verified(_splice(self.text, [(at, at, text)]), expected, key, [])
 
     def without(self, key: str, *, duplicate_only: bool = False) -> ConfigDocument:
         """A new document with ``key`` removed, or this one when it is absent.
@@ -562,6 +690,12 @@ class ConfigDocument:
 
         chain = self._locate(parts)
         if chain is None:
+            if len(parts) == 2 and parts[1] == "dev" and parts[0] in DEV_ALIASES:
+                aliases = DEV_ALIASES[parts[0]]
+                doc = self
+                for a in aliases:
+                    doc = doc.without(f"{parts[0]}.{a}")
+                return doc
             return self
         # Climb while the block would be left empty: removing its only key removes
         # the block. The loaded mapping is pruned by the same rule below, so the
@@ -678,11 +812,43 @@ class ConfigDocument:
         self._credential_keys(self._mapping(), "", found)
         self._project_pin(self._mapping(), found)
         self._render_test_kinds(self._mapping(), found)
+        self._check_dev_aliases(self._mapping(), found)
         try:
             DexConfig.model_validate(self._mapping())
         except ValidationError as exc:
-            found.extend(self._invalid(error) for error in exc.errors())
+            for error in exc.errors():
+                problem = self._invalid(error)
+                if "cannot both be set" in problem.message:
+                    continue
+                if not any(
+                    p.key == problem.key and p.kind == problem.kind for p in found
+                ):
+                    found.append(problem)
         return sorted(found, key=lambda p: (p.line is None, p.line or 0, p.key, p.kind))
+
+    def _check_dev_aliases(
+        self, mapping: dict[str, Any], found: list[ConfigProblem]
+    ) -> None:
+        for connector, aliases in DEV_ALIASES.items():
+            block = mapping.get(connector)
+            if not isinstance(block, dict) or "dev" not in block:
+                continue
+            written = [a for a in aliases if a in block]
+            if not written:
+                continue
+            dev_line = self._lines.get(f"{connector}.dev")
+            alias_line = self._lines.get(f"{connector}.{written[0]}")
+            alias_names = ", ".join(f"{connector}.{a}" for a in written)
+            found.append(
+                ConfigProblem(
+                    "invalid",
+                    f"{connector}.dev",
+                    f"cannot be set when {alias_names} is also set on line "
+                    f"{alias_line}; they are two spellings of one setting, "
+                    "keep whichever you prefer and remove the other",
+                    line=dev_line,
+                )
+            )
 
     def _unknown_keys(
         self,
@@ -815,7 +981,11 @@ class ConfigDocument:
         prefix: str,
         rows: list[ConfigSetting],
     ) -> None:
+        connector_name = prefix.rstrip(".")
+        aliases = DEV_ALIASES.get(connector_name, ())
         for name, info in model.model_fields.items():
+            if name in aliases:
+                continue
             key = f"{prefix}{name}"
             value = dumped.get(name)
             in_file = isinstance(raw, dict) and name in raw
@@ -833,21 +1003,42 @@ class ConfigDocument:
             if _is_free_form(info.annotation) and isinstance(value, dict) and value:
                 self._flatten(key, value, rows)
                 continue
-            if in_file:
+            if name == "dev" and connector_name in DEV_ALIASES:
+                written_aliases = [
+                    a for a in aliases if isinstance(raw, dict) and a in raw
+                ]
+                if in_file:
+                    source = "file"
+                    as_written = written if written != value else ABSENT
+                    line = self._lines.get(key)
+                elif written_aliases:
+                    source = "file"
+                    as_written = ", ".join(written_aliases)
+                    line = self._lines.get(f"{prefix}{written_aliases[0]}")
+                else:
+                    default = to_jsonable_python(
+                        info.get_default(call_default_factory=True)
+                    )
+                    source = "derived" if value != default else "default"
+                    as_written = ABSENT
+                    line = None
+            elif in_file:
                 source = "file"
                 as_written = written if written != value else ABSENT
+                line = self._lines.get(key)
             else:
                 default = to_jsonable_python(
                     info.get_default(call_default_factory=True)
                 )
                 source = "derived" if value != default else "default"
                 as_written = ABSENT
+                line = None
             rows.append(
                 ConfigSetting(
                     key=key,
                     value=value,
                     source=source,
-                    line=self._lines.get(key),
+                    line=line,
                     as_written=as_written,
                     withheld=_withheld(key, value),
                 )
@@ -1009,6 +1200,35 @@ class ConfigDocument:
                     f"{CONFIG_RELPATH}; remove one by hand first"
                 )
             if not pairs:
+                if index == len(parts) - 1 and part == "dev" and len(parts) == 2:
+                    connector = parts[0]
+                    if connector in DEV_ALIASES:
+                        alias_keys = set(DEV_ALIASES[connector])
+                        alias_pairs = [
+                            (k, v)
+                            for k, v in node.value
+                            if isinstance(k, yaml.ScalarNode) and k.value in alias_keys
+                        ]
+                        if alias_pairs:
+                            first_k, first_v = alias_pairs[0]
+                            edits: list[tuple[int, int, str]] = [
+                                (
+                                    first_k.start_mark.index,
+                                    first_k.end_mark.index,
+                                    "dev",
+                                )
+                            ]
+                            edits.extend(
+                                self._replace(first_k, first_v, value, warnings)
+                            )
+                            for extra_k, _ in alias_pairs[1:]:
+                                idx = next(
+                                    i
+                                    for i, (k, _) in enumerate(node.value)
+                                    if k is extra_k
+                                )
+                                edits.extend(self._removal(node, idx))
+                            return edits
                 return self._insert(node, rest, value)
             key_node, value_node = pairs[0]
             if index == len(parts) - 1:
