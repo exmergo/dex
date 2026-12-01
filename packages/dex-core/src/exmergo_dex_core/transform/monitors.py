@@ -88,7 +88,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -737,7 +737,8 @@ class DomainReading:
     settles). ``pii`` is whether the cached profile flags the column, at any
     confidence, after ``pii_overrides``. ``command`` is the ``explore profile``
     that would supply a count, where one can. ``data_type`` is the cached
-    profile's type, where the column was measured.
+    profile's type, where the profile names one: a count is not required to
+    know the type, so a profile without one still carries it.
     """
 
     status: str
@@ -781,10 +782,14 @@ class Domains:
         A versioned model's bare name is its shared entry, whose tests every
         version inherits, so each version's relation is read and the column
         qualifies only where it does on all of them: flagged on any is flagged,
-        unread on any is unread, and the count is the largest.
+        unread on any is unread, and the count is the largest. A non-numeric
+        type on any version withholds the shared monitor, while the count
+        stays the largest: the type is aggregated across versions separately
+        from the reading the count selects.
         """
 
         from .. import model_versions as mv
+        from ..explore.profile import is_numeric_type
 
         base, version = mv.split_label(model)
         versions = _version_relations(self.files, base)
@@ -802,7 +807,13 @@ class Domains:
             for reading in readings:
                 if reading.status != MEASURED:
                     return reading
-            return max(readings, key=lambda r: r.distinct_count or 0)
+            largest = max(readings, key=lambda r: r.distinct_count or 0)
+            for reading in readings:
+                if reading.data_type is not None and not is_numeric_type(
+                    reading.data_type
+                ):
+                    return replace(largest, data_type=reading.data_type)
+            return largest
         from .drafting import _alias_of_model
 
         relation = _alias_of_model(self.files, self.model_paths, base) or base
@@ -862,6 +873,7 @@ class Domains:
                     else f"the cached profile of {dataset.identifier} holds no "
                     f"distinct count for '{column}'"
                 ),
+                data_type=profile.data_type if profile is not None else None,
             )
         distinct, exact = profile.distinct_count, profile.distinct_count_exact
         domain = profile.value_domain
@@ -1202,7 +1214,6 @@ def _column_monitors(
             withheld = PII_FLAGGED
         elif (
             reading is not None
-            and reading.status == MEASURED
             and reading.data_type is not None
             and not is_numeric_type(reading.data_type)
         ):

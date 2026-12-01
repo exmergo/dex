@@ -184,6 +184,44 @@ def test_snowflake_fixed_type_reads_as_numeric():
     assert is_numeric_type("FIXED") is True
 
 
+@pytest.mark.parametrize(
+    "data_type",
+    [
+        "ARRAY<INT64>",
+        "INTEGER[]",
+        "STRUCT<x INT64>",
+        "MAP<STRING, INT64>",
+        "ARRAY<STRING>",
+    ],
+)
+def test_composite_types_do_not_read_as_numeric(data_type):
+    """A list, struct, or map spelling is not a scalar numeric type, even
+    when an element spelling carries a numeric hint: the hint match must
+    not see through the container."""
+
+    from exmergo_dex_core.explore.profile import is_numeric_type
+
+    assert is_numeric_type(data_type) is False
+
+
+@pytest.mark.parametrize("data_type", ["DECIMAL(10,2)", "DOUBLE PRECISION", "INT64"])
+def test_scalar_numeric_spellings_still_read_as_numeric(data_type):
+    """Parameters and multi-word spellings are still numeric: only the
+    container is rejected, never the scalar underneath it."""
+
+    from exmergo_dex_core.explore.profile import is_numeric_type
+
+    assert is_numeric_type(data_type) is True
+
+
+@pytest.mark.parametrize("data_type", ["ARRAY<INT64>", "STRUCT<x INT64>"])
+def test_composite_types_are_not_min_max_safe(data_type):
+    """The profile-side min/max gate shares the flaw: a min/max over an
+    array or struct value is not a scalar extreme, so it is not surfaced."""
+
+    assert is_min_max_safe(data_type, None) is False
+
+
 # --- envelope: the Airbnb-shaped session --------------------------------------
 
 

@@ -2238,6 +2238,37 @@ def test_a_shared_versioned_entry_screens_every_version():
     assert clean.read("fct_orders", "status").distinct_count == 12
 
 
+def test_a_shared_versioned_entry_withholds_a_monitor_one_version_cannot_use():
+    """A non-numeric type on any version withholds the shared column
+    monitor, while the count stays the largest: the shared entry's test is
+    inherited by every version, so it must be one each version can run."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    mixed = mon.Domains(
+        cache=_versioned_cache(
+            ("fct_orders", _profile("share", 4, data_type="varchar")),
+            ("fct_orders_v2", _profile("share", 400, data_type="DOUBLE")),
+        ),
+        files=files,
+    )
+
+    reading = mixed.read("fct_orders", "share")
+    assert reading.distinct_count == 400
+    assert reading.data_type == "varchar"
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=mixed,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+
+
 def test_a_reprofile_of_a_dev_relation_names_target_dev():
     rows: list = []
 
@@ -2527,6 +2558,42 @@ def test_a_unit_column_whose_cached_type_is_not_numeric_is_withheld(data_type):
     assert _column_tests(out, "share") == []
     row = _column_rows(rows)["share"]
     assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+
+
+@pytest.mark.parametrize("data_type", ["varchar", "TEXT", "BOOLEAN", "TIMESTAMP"])
+def test_a_unit_column_typed_non_numeric_without_a_count_is_withheld(data_type):
+    """A cached type settles the column even where the profile carries no
+    distinct count: the type is known, so the ineffective min/max is
+    withheld rather than written for want of a count."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type=data_type)),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+
+
+def test_a_unit_column_typed_numeric_without_a_count_is_still_written():
+    """Only the type withholds, never the missing count: a numeric type
+    with no distinct count keeps today's behaviour."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type="DOUBLE")),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    assert _column_rows(rows)["share"]["status"] == mon.ADDED
 
 
 @pytest.mark.parametrize("data_type", ["BIGINT", "DOUBLE", "NUMERIC", "FLOAT"])
