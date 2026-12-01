@@ -42,6 +42,7 @@ from ..dbt_tests import unit_test_overrides as _unit_test_overrides
 from ..edits import ApplyResult as PlanApplyResult
 from ..edits import EditOp, SemanticEditTarget
 from ..errors import DexError, RequestError, UndeclaredPopulationChangeError
+from ..manifest_paths import posix
 from ..results import to_envelope
 from ..storage import Store, readable_cache
 from . import plans as plans_mod
@@ -346,9 +347,15 @@ def plan(
 
     toggle_stated = _parse_toggle(engine, edits, toggle)
 
-    declared, declaration_notes, drafts, pii_metadata, generated_tests = _declare(
-        engine, edits, declarations
-    )
+    (
+        declared,
+        declaration_notes,
+        drafts,
+        pii_metadata,
+        generated_tests,
+        monitors_report,
+        pii_tags_report,
+    ) = _declare(engine, edits, declarations)
     edits = declared
 
     if not edits:
@@ -520,6 +527,8 @@ def plan(
     result.pii_metadata = pii_metadata
     result.generated_tests = generated_tests
     result.warnings.extend(_withheld_test_warnings(generated_tests))
+    result.monitors = monitors_report
+    result.pii_tags = pii_tags_report
     _price_generated_tests(engine, result, edits)
     result.semantic_proposal = semantic_proposal
     if derived is not None:
@@ -830,7 +839,15 @@ def _keep_one_entry(
 
 def _declare(
     engine: DexEngine, edits: list[PlanEdit], declarations: list[Any] | None
-) -> tuple[list[PlanEdit], list[str], dict[str, Any], Any, dict[str, Any] | None]:
+) -> tuple[
+    list[PlanEdit],
+    list[str],
+    dict[str, Any],
+    Any,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+]:
     """Render the payload's declarations into ``edits``, draft what the cache
     already knows about each model, and warn where intent is missing.
 
@@ -843,7 +860,11 @@ def _declare(
     or declares, its ``drafted``, ``declared`` and ``missing`` parts (see
     :mod:`.drafting`). The fifth is ``data.generated_tests`` (#1449): the
     switch's setting and each generated test the declarations give, rendered or
-    not, or ``None`` where they give none.
+    not, or ``None`` where they give none. The sixth is ``data.monitors``
+    (#1482): the vendor monitors the declarations give, or ``None`` where
+    ``monitors.vendor`` is unset or nothing was declared. The seventh is
+    ``data.pii_tags`` (#1487): the Elementary PII tags written on the models
+    the plan writes, or ``None`` where none was owed.
     """
 
     from ..dbt_project import load as load_project
@@ -856,27 +877,34 @@ def _declare(
                 "declarations are rendered into a dbt project's model YAML, and no "
                 "dbt project is the editable project here"
             )
-        return edits, [], {}, None, None
+        return edits, [], {}, None, None, None, None
     view = load_project(engine.project_dir())
 
     warnings: list[str] = []
     generated: list[dict[str, Any]] = []
     render_tests = engine.config.declarations.render_tests
+    monitor_rows: list[dict[str, Any]] = []
+    monitor_gate = _monitor_gate(engine, edits) if parsed else None
     if parsed:
         cache = None
-        if any(d.population and d.population.filters for d in parsed):
+        cache_note: str | None = None
+        filtered = any(d.population and d.population.filters for d in parsed)
+        if filtered or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
-            # An unreadable cache narrows the filter check to column names; it
-            # never stops the plan, and the narrowing is said out loud.
+            # An unreadable cache narrows the filter check to column names, and
+            # leaves every dimension monitor unwritten (#1484); it never stops
+            # the plan, and the narrowing is said out loud.
             try:
                 cache = readable_cache(engine.store)
             except CacheUnreadableError:
                 cache = None
-                warnings.append(
-                    "the exploration cache could not be read, so population filters "
-                    "were checked against their column names only"
-                )
+                cache_note = "the exploration cache could not be read"
+                if filtered:
+                    warnings.append(
+                        "the exploration cache could not be read, so population "
+                        "filters were checked against their column names only"
+                    )
         edits, rendered_warnings = declarations_mod.apply_declarations(
             parsed,
             view,
@@ -886,6 +914,13 @@ def _declare(
             render_tests=render_tests,
             generated=generated,
             dialect=_dialect(engine),
+            monitors=monitor_gate,
+            monitor_rows=monitor_rows,
+            monitor_domains=(
+                _monitor_domains(engine, view, edits, cache, cache_note)
+                if monitor_gate is not None
+                else None
+            ),
         )
         warnings.extend(rendered_warnings)
         edits = _with_generated_macros(view, edits, generated)
@@ -905,12 +940,104 @@ def _declare(
     warnings.extend(draft_warnings)
     edits, pii_metadata = _stamp_pii(engine, view, edits, warnings)
     edits = declarations_mod.keep_no_failures_on_personal_columns(view, edits)
+    edits, tag_notes, pii_tags_report = _tag_pii(
+        engine, view, edits, [d.model for d in parsed]
+    )
+    warnings.extend(tag_notes)
     return (
         edits,
         warnings,
         drafts,
         pii_metadata,
         _generated_report(render_tests, generated),
+        (
+            _monitors().report(monitor_gate, monitor_rows)
+            if monitor_gate is not None
+            else None
+        ),
+        pii_tags_report,
+    )
+
+
+def _tag_pii(
+    engine: DexEngine, view: Any, edits: list[PlanEdit], declared: list[str]
+) -> tuple[list[PlanEdit], list[str], dict[str, Any] | None]:
+    """Tag the personal-data columns of the models the plan writes for
+    Elementary's PII sampling rule (#1487), after the PII stamps so a mark the
+    same plan writes is tagged too. Gated as the vendor monitors are: nothing
+    where ``monitors.vendor`` is unset or the package is not installed."""
+
+    from . import pii_tags
+
+    if engine.config.monitors.vendor is None:
+        return edits, [], None
+    return pii_tags.tag(view, edits, _monitor_gate(engine, edits), declared)
+
+
+def _monitors() -> Any:
+    from . import monitors
+
+    return monitors
+
+
+def _monitor_gate(engine: DexEngine, edits: list[PlanEdit]) -> Any:
+    """The vendor monitors' gate (#1482) for the project as ``edits`` leave
+    it, or ``None`` where ``monitors.vendor`` is unset."""
+
+    return _monitors().gate(
+        engine.project_dir(),
+        edits,
+        engine.config.monitors.vendor,
+        engine.config.dbt_prod_target,
+    )
+
+
+def _monitor_domains(
+    engine: DexEngine,
+    view: Any,
+    edits: list[PlanEdit],
+    cache: Any = None,
+    note: str | None = None,
+) -> Any:
+    """What the exploration cache says about the domains of the columns a
+    plan declares ``role: dimension`` (#1484): read, never measured. ``cache``
+    is one the caller already read; ``pii_overrides`` are applied to it, so a
+    column a human cleared is not held back as personal data."""
+
+    from ..cache import mask_overridden
+    from . import declarations as declarations_mod
+
+    if cache is None and note is None:
+        from ..storage import CacheUnreadableError
+
+        try:
+            cache = readable_cache(engine.store)
+        except CacheUnreadableError:
+            note = "the exploration cache could not be read"
+    if cache is None and note is None:
+        note = "there is no exploration cache yet"
+    if cache is not None:
+        cache = mask_overridden(
+            cache.model_copy(deep=True),
+            pii_override_paths(engine.config.pii_overrides),
+        )
+    files = declarations_mod.post_change_files(view, edits)
+    prior = {path: source.content for path, source in view.files.items()}
+    created = frozenset(
+        Path(edit.path).stem.lower()
+        for edit in edits
+        if edit.kind is EditKind.MODEL_SQL
+        and edit.op is EditOp.UPSERT
+        and edit.path not in prior
+    )
+    return _monitors().Domains(
+        cache=cache,
+        files=files,
+        model_paths=list(view.model_paths),
+        dev_namespace=_dev_namespace(engine),
+        manifest=getattr(view, "manifest", None),
+        created=created,
+        note=note,
     )
 
 
@@ -1266,8 +1393,8 @@ def _offer_refactor_comparison(
     ``--for-plan`` build can report whether each rewrite was compared.
     """
 
+    from .global_edits import COMPARE_GLOBAL_KINDS
     from .refactor_compare import (
-        _GLOBAL_KINDS,
         BlockedInput,
         _blocked_key,
         _blocked_parents,
@@ -1331,7 +1458,7 @@ def _offer_refactor_comparison(
         {b.model for b in blocked_all if b.model.split(".v")[0] in touched}
         | (
             set(blocked_names)
-            if blocked_all and any(edit.kind in _GLOBAL_KINDS for edit in edits)
+            if blocked_all and any(edit.kind in COMPARE_GLOBAL_KINDS for edit in edits)
             else set()
         )
     )
@@ -2279,6 +2406,10 @@ def declare(
             return None, [f"could not draft '{model}' ({type(exc).__name__}: {exc})"]
         return drafts.get(model), warnings
 
+    monitor_gate = _monitor_gate(engine, [])
+    monitor_domains = (
+        _monitor_domains(engine, view, []) if monitor_gate is not None else None
+    )
     outcome = declare_mod.propose(
         view,
         selection.models,
@@ -2287,6 +2418,8 @@ def declare(
         cap=cap,
         render_tests=engine.config.declarations.render_tests,
         dialect=_dialect(engine),
+        monitors=monitor_gate,
+        monitor_domains=monitor_domains,
     )
     skipped = selection.skipped + outcome.skipped
     notes: list[str] = []
@@ -2309,8 +2442,39 @@ def declare(
             "nothing to propose, so no plan was stored; every selected model is "
             "listed under `skipped` with the reason"
         )
+        # A model whose only owed change is a monitor reads `complete` when the
+        # gate is closed, so the reason no monitor was written is said here
+        # (#1482); a stored plan carries it in its own warnings.
+        closed = monitor_gate.warning() if monitor_gate is not None else None
+        if closed is not None:
+            notes.append(closed)
+        # A dimension the cache holds no count for is owed nothing, so its
+        # model is skipped; the profile that would settle it is said (#1484).
+        notes.extend(
+            declare_mod.unwritten_monitor_notes(
+                selection.models, view, monitor_gate, _dialect(engine), monitor_domains
+            )
+        )
         return DeclareResult(notes=notes, **common)
 
+    # A selected model left unproposed whose only owed monitor is a dimension
+    # waiting on a profile is named here; the proposed ones report theirs in
+    # the plan's own data.monitors (#1484).
+    proposed = {p.model.lower() for p in outcome.proposals}
+    elided = {m.lower() for m in outcome.elided}
+    notes.extend(
+        declare_mod.unwritten_monitor_notes(
+            [
+                m
+                for m in selection.models
+                if m.lower() not in proposed and m.lower() not in elided
+            ],
+            view,
+            monitor_gate,
+            _dialect(engine),
+            monitor_domains,
+        )
+    )
     payload = [
         p.declaration.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
         | {"model": p.model}
@@ -2340,6 +2504,10 @@ def declare(
         declarations=planned.declarations,
         semantic_proposal=planned.semantic_proposal,
         generated_tests=planned.generated_tests,
+        # Which monitors were written and why the rest were not (#1484): a
+        # dimension left out for its domain says so only here.
+        monitors=planned.monitors,
+        pii_tags=planned.pii_tags,
         notes=notes + planned.notes,
         **common,
     )
@@ -2422,7 +2590,7 @@ def _failed_package_node(
         )
     unique_id, node = failed[0]
     if node.get("package_name") == root:
-        path = node.get("original_file_path") or name
+        path = posix(node.get("original_file_path")) or name
         raise RepairRefusedError(
             f"the project owns {name} ({path}), so it is repaired with an ordinary "
             "`dex transform plan` on that file, not an override"
@@ -3595,7 +3763,10 @@ def _quiet_elementary(shadow) -> tuple[list[dict[str, str]], list[str]]:
        package's needs the cache its stripped ``on_run_start`` builds and fails
        every test without it (measured on the fixture's variant e at 0.26.1),
        so it cannot be left to run. Where a root-project materialization still
-       hands the tests to the package's, the run is refused.
+       hands the tests to the package's, the run is refused. On a release Dex
+       was not run against (#1445) the flag is set with the models disabled
+       too, since only the tested releases show their materialization handing
+       each test to dbt's there.
     3. Each monitoring test is kept out of every run, the baseline included:
        with the package disabled it checks nothing, and with it enabled it
        reads and writes the package's history. Each is returned with its
@@ -3608,7 +3779,6 @@ def _quiet_elementary(shadow) -> tuple[list[dict[str, str]], list[str]]:
 
     from . import elementary as elementary_mod
     from .build import DbtRunError
-    from .mutation import MutationError
     from .package_overrides import _installed
 
     root = getattr(shadow, "shadow", None)
@@ -3618,6 +3788,11 @@ def _quiet_elementary(shadow) -> tuple[list[dict[str, str]], list[str]]:
         return [], []
     warnings: list[str] = []
     manifest = shadow.parse()
+    # The copy is made inert the same way on any release (#1445); a release
+    # dex was not run against is named rather than read as a known one.
+    release_warning = elementary_mod.read(root, manifest).release_warning()
+    if release_warning is not None:
+        warnings.append(release_warning)
     dependents = elementary_mod.package_model_dependents(manifest)
     disabled = False
     if dependents:
@@ -3642,28 +3817,16 @@ def _quiet_elementary(shadow) -> tuple[list[dict[str, str]], list[str]]:
                 "copy, so they stay enabled; the tests run under dbt's own test "
                 "materialization and its monitoring tests are left out instead"
             )
-    if not disabled:
-        undo = shadow.set_project_flag(elementary_mod.OVERRIDE_FLAG, True)
-        try:
-            manifest = shadow.parse()
-        except DbtRunError as exc:
-            # dbt 1.12.5 refuses `flags:` in dbt_project.yml beside a legacy
-            # `config:` block in profiles.yml, among others.
-            undo()
-            raise MutationError(
-                "the Elementary package stays enabled in this project's copy, so "
-                "dex sets dbt's require_explicit_package_overrides_for_builtin_"
-                "materializations there to run the tests under dbt's own test "
-                f"materialization, and dbt would not parse the copy with it: {exc}"
-            ) from exc
-        if elementary_mod.read(root, manifest).materialization == "elementary":
-            raise MutationError(
-                "the Elementary package stays enabled in this project's copy, and "
-                "a test materialization in the project still hands every test to "
-                "Elementary's, which needs the run hooks a mutation run cannot "
-                "fire. Measuring would write to the dev target or fail every "
-                "test, so dex does not run it"
-            )
+    # With the package disabled, its materialization hands each test to dbt's
+    # on every release dex read; on another (#1445) nothing says it does, so
+    # dbt's own is pinned as it is where the package stays enabled.
+    if not disabled or elementary_mod.read(root, manifest).materialization == "unknown":
+        why = (
+            "the Elementary package stays enabled in this project's copy"
+            if not disabled
+            else "the installed Elementary release is not one dex was run against"
+        )
+        manifest = _pin_dbt_test_materialization(shadow, root, why)
     code = "elementary_disabled" if disabled else "elementary_history"
     left_out = [
         {
@@ -3675,6 +3838,37 @@ def _quiet_elementary(shadow) -> tuple[list[dict[str, str]], list[str]]:
         for name, reads in elementary_mod.monitoring_tests(manifest).items()
     ]
     return left_out, warnings
+
+
+def _pin_dbt_test_materialization(shadow, root: Path, why: str) -> dict:
+    """Set dbt's override flag in the copy so its own ``test`` materialization
+    runs, and return the manifest; refuse where dbt will not parse the copy
+    with it, or where the project still hands the tests to Elementary's."""
+
+    from . import elementary as elementary_mod
+    from .build import DbtRunError
+    from .mutation import MutationError
+
+    undo = shadow.set_project_flag(elementary_mod.OVERRIDE_FLAG, True)
+    try:
+        manifest = shadow.parse()
+    except DbtRunError as exc:
+        # dbt 1.12.5 refuses `flags:` in dbt_project.yml beside a legacy
+        # `config:` block in profiles.yml, among others.
+        undo()
+        raise MutationError(
+            f"{why}, so dex sets dbt's require_explicit_package_overrides_for_"
+            "builtin_materializations there to run the tests under dbt's own test "
+            f"materialization, and dbt would not parse the copy with it: {exc}"
+        ) from exc
+    if elementary_mod.read(root, manifest).materialization != "dbt":
+        raise MutationError(
+            f"{why}, and a test materialization in the project still hands "
+            "every test to Elementary's, which needs the run hooks a mutation "
+            "run cannot fire. Measuring would write to the dev target or fail "
+            "every test, so dex does not run it"
+        )
+    return manifest
 
 
 def _left_out_of(
@@ -4825,7 +5019,7 @@ class _DownstreamTests:
         root = shadow.shadow
         try:
             for uid in closure.eligible:
-                path = (nodes.get(uid) or {}).get("original_file_path") or ""
+                path = posix((nodes.get(uid) or {}).get("original_file_path"))
                 text = (root / path).read_text(encoding="utf-8")
                 shadow.write(path, text + "\n" + mutation_mod.EPHEMERAL_HEADER + "\n")
                 originals[path] = text
@@ -8103,6 +8297,9 @@ def _attach_completion(
     try:
         states = inputs.get("comparisons")
         diagnosed = _attach_prerequisites(result, inputs)
+        release_warning = _elementary_release_warning(inputs)
+        if release_warning is not None:
+            result.warnings.append(release_warning)
         result.completion = summarize_completion(
             result.evidence,
             result.verification,
@@ -8144,7 +8341,8 @@ def _attach_completion(
             result.warnings.append(
                 f"{unchecked} passing Elementary test(s) are not counted toward "
                 "any model's assurance (compiled to the package's no-results "
-                "query, or judged against history dex did not measure); they are "
+                "query, judged against history dex did not measure, or run by an "
+                "Elementary release dex was not run against); they are "
                 "under data.completion.assurance.unchecked_tests with a "
                 "reason_code, any past the list's cap counted in "
                 "data.completion.elided"
@@ -8165,6 +8363,28 @@ def _unchecked_tests(inputs: dict[str, Any]) -> dict[str, str] | None:
     effort: an unreadable manifest leaves every test counted as it was.
     """
 
+    runtime = _elementary_runtime(inputs)
+    if runtime is None:
+        return None
+    from . import elementary as elementary_mod
+
+    with contextlib.suppress(Exception):
+        return dict(elementary_mod.unchecked_tests(inputs["manifest"], runtime)) or None
+    return None
+
+
+def _elementary_release_warning(inputs: dict[str, Any]) -> str | None:
+    """The warning for an Elementary release dex was not run against (#1445),
+    ``None`` where the release is supported or the package is not installed."""
+
+    runtime = _elementary_runtime(inputs)
+    return runtime.release_warning() if runtime is not None else None
+
+
+def _elementary_runtime(inputs: dict[str, Any]) -> Any:
+    """What the installed Elementary package does for the build's target, read
+    from the build's own manifest; ``None`` where it cannot be read."""
+
     manifest = inputs.get("manifest")
     project = inputs.get("project")
     if not isinstance(manifest, dict) or project is None:
@@ -8172,8 +8392,7 @@ def _unchecked_tests(inputs: dict[str, Any]) -> dict[str, str] | None:
     from . import elementary as elementary_mod
 
     with contextlib.suppress(Exception):
-        runtime = elementary_mod.read(project, manifest)
-        return dict(elementary_mod.unchecked_tests(manifest, runtime)) or None
+        return elementary_mod.read(project, manifest)
     return None
 
 
@@ -8211,7 +8430,7 @@ def _incremental_replay_inputs(
             continue
         if (node.get("config") or {}).get("materialized") != "incremental":
             continue
-        path = str(node.get("original_file_path") or "")
+        path = posix(node.get("original_file_path"))
         if not path or not any(
             path == candidate or candidate.endswith("/" + path) for candidate in edited
         ):
@@ -8530,9 +8749,15 @@ def _semantic_plan(
     # Declarations render after the semantic-only checks above, because what they
     # produce is a model's properties (`schema_yml`), not a semantic definition,
     # and before the parse below, so dbt reads the layer and the models together.
-    edits, declaration_notes, drafts, pii_metadata, generated_tests = _declare(
-        engine, edits, declarations
-    )
+    (
+        edits,
+        declaration_notes,
+        drafts,
+        pii_metadata,
+        generated_tests,
+        monitors_report,
+        pii_tags_report,
+    ) = _declare(engine, edits, declarations)
     # A derivation is parsed by dbt whatever `--no-parse` says: the flag is the
     # caller's call about their own YAML, not about YAML dex wrote for them.
     derived = _derive_semantic(engine, view, edits)
@@ -8597,6 +8822,8 @@ def _semantic_plan(
     result.declarations = drafts or None
     result.pii_metadata = pii_metadata
     result.generated_tests = generated_tests
+    result.monitors = monitors_report
+    result.pii_tags = pii_tags_report
     _price_generated_tests(engine, result, edits)
     result.semantic_proposal = derived.proposal
     _store_companion(engine, intent, derived, result)

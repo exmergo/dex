@@ -45,7 +45,7 @@ exist.
 | `additivity` | `additive`; `semi_additive` (does not add across time: a balance, a running or season-to-date total); `non_additive` (a ratio, a share, a distinct count) |
 | `unit` | `currency:<ISO code>`, `fraction` (0 to 1), `percent` (0 to 100), `count`, or a plain unit such as `days` |
 | `null_rule` | `never`, or a sentence saying what NULL means in this column |
-| `freshness` | on the column with role `time` only: `{"max_lag": "<n><unit>", "basis": "business" \| "capture"}`, how far the column's newest value may trail the warehouse's clock ([below](#freshness-how-old-the-newest-row-may-be)). `max_lag` is a whole number and one of `s`, `m`, `h`, `d`, `w` (`30m`, `6h`, `2d`), written back in its largest unit (`360m` is `6h`); `basis` is `business` where the column is the event's own time and `capture` where it is when the row was loaded |
+| `freshness` | on the column with role `time` only: `{"max_lag": "<n><unit>", "deadline": "HH:MM", "timezone": "<IANA zone>", "days": [...], "basis": "business" \| "capture"}`, how far the column's newest value may trail the warehouse's clock, by when each day it must hold that day's data, or both ([below](#freshness-how-old-the-newest-row-may-be)). `max_lag` is a whole number and one of `s`, `m`, `h`, `d`, `w` (`30m`, `6h`, `2d`), written back in its largest unit (`360m` is `6h`); `deadline` is a 24-hour time of day (`07:00`), `timezone` is required with it, and `days` (`mon` to `sun`, or the full names) limits it to those weekdays; a block states a `max_lag`, a `deadline`, or both; `basis` is `business` where the column is the event's own time and `capture` where it is when the row was loaded |
 | `continuity` | on the column with role `time` only: `{"grain": "<grain>", "by": ["<column>", ...]}`, that the column has no gap ([below](#continuity-no-gap-in-the-time-column)). `grain` is `second`, `minute`, `hour`, `day` (the default), `week` (ISO, starting Monday), `month`, `quarter` or `year`; `by` names the key columns gaps are searched per value of, and is empty by default (the whole model) |
 | `references` | `<model>.<column>`, a model, seed or snapshot the project has, or one an installed package has (a package's staging model, say) where the project defines none of that name |
 | `population.parent` | `{"model": <model, seed or snapshot, the project's or an installed package's>, "key": {<output column>: <parent column>, ...}}`: the entity the model holds one row per. Use it when every parent should be in the model (a parent with no children included), so verification counts the parents missing from it, and the plan warns when the SQL is driven from a relation unrelated to it (`check: population_parent`). A population that only has a `rule` is `prose` under `population_contract`: nothing can run it |
@@ -880,6 +880,326 @@ macro reaches the project as the others' do: `macros/dex_continuity.sql` (the
 [shipped macro](macros.md#dex_continuity)) as a `macro_sql` diff where neither
 the project nor the plan defines the test.
 
+### Elementary monitors from a declaration
+
+A declaration also says what an observability vendor's monitors need. With
+`monitors.vendor` set in `.dex/config.yml`, a plan that renders a declaration
+writes the vendor's own tests into the same YAML entry, in the same plan and
+the same diff, and dbt parses them before the plan is stored. `elementary` is
+the one vendor. Unset (the default), a plan writes no monitor and the envelope
+carries no `data.monitors`. `dex config set monitors.vendor elementary` shows
+the diff and writes it on `--confirm`. Turning monitors on is the project's
+decision, not the agent's.
+
+| Declared | Written |
+|---|---|
+| one column with role `time` | `elementary.volume_anomalies` and `elementary.freshness_anomalies`, each with that column as `timestamp_column` |
+| several columns with role `time` | `elementary.freshness_anomalies` on each; no `volume_anomalies` (`ambiguous_time_column`), since it takes one timestamp column |
+| no column with role `time` | neither (`no_time_column`): `freshness_anomalies` cannot run without one, and `volume_anomalies` without one is a different monitor (one total per run, trained only on run history) |
+| a column with role `dimension` whose cached domain is at most 20 distinct values, on a model with one `time` column | `elementary.dimension_anomalies` with `dimensions: [<column>]` and that `timestamp_column`, one test per such column |
+| a `dimension` column over 20 values, with no cached count, or flagged as personal data | no `dimension_anomalies` (`domain_too_large`, `not_profiled` or `profile_ambiguous`, `pii_flagged`) |
+| a `dimension` column on a model with no `time` column, or several | no `dimension_anomalies` (`no_time_column`, `ambiguous_time_column`), for the same reason as `volume_anomalies` |
+| a column with `unit: fraction` or `unit: percent`, on a model with one `time` column | `elementary.column_anomalies` under that column, `column_anomalies: [min, max]` and that `timestamp_column` |
+| a column with role `measure` and `additivity: additive` | `elementary.column_anomalies` with `[zero_count, average, sum]` |
+| a `measure` with `additivity: semi_additive` | `elementary.column_anomalies` with `[min, max, average]`, never `sum` |
+| a `measure` with `additivity: non_additive` | `elementary.column_anomalies` with `[average]`, never `sum` |
+| a `time` column whose `freshness` declares a `deadline` | `elementary.data_freshness_sla` on the model with that `timestamp_column`, `sla_time` (the deadline), `timezone`, and, where `days` limits it, `day_of_week` as Elementary's full day names (`[Monday, Friday]`), one per such column |
+| a `freshness` with a `max_lag` and no `deadline` | no `data_freshness_sla`: a lag is not a deadline |
+| a `deadline` with Elementary older than 0.23.1 installed | no `data_freshness_sla` (`release_unsupported`): the test ships from 0.23.1 |
+| a `deadline` on a model whose `population.filters` hold a value with a quote, on BigQuery, Snowflake, Databricks or Redshift | no `data_freshness_sla` (`sla_filter_quote`), with a warning: the package repeats the `where_expression` inside its own result message, re-escaping each quote, which closes the `\'` these connectors take, so the test cannot compile; the other monitors are written, and `maintain verify` still checks the deadline |
+| a column both rows reach (a `fraction` that is an `additive` measure) | one `column_anomalies` whose list is the union, `[min, max, zero_count, average, sum]` |
+| any other unit (`count`, `currency:<code>`, ...), no unit, a `measure` with no `additivity`, or an `additivity` on a column that is not a `measure` | no `column_anomalies`: Dex does not guess |
+
+```yaml
+models:
+  - name: fct_orders
+    data_tests:
+      - elementary.volume_anomalies:
+          arguments:
+            timestamp_column: ordered_at
+          config:
+            tags: [dex_monitor]
+            meta:
+              disable_test_samples: true
+              dex:
+                monitor: {vendor: elementary, from: "columns.ordered_at.role: time"}
+```
+
+- **The population is the filter (#1483).** A declared `population.filters`
+  is written as the `where_expression` of every monitor the model gets, so the
+  monitors measure the rows the model promises, and a row outside them bends
+  no training history:
+
+  | Declared | `where_expression` |
+  |---|---|
+  | `includes: [placed, shipped]` | `status in ('placed', 'shipped')` (a NULL row is outside it, as it is outside the declaration) |
+  | `excludes: [cancelled]` | `(status not in ('cancelled') or status is null)`, since `not in` drops the NULL rows an `excludes` keeps |
+  | the same on a column declaring `null_rule: never` | `status not in ('cancelled')` |
+  | several filters | each as above, joined with `and` |
+  | none | no `where_expression` |
+
+  Each part holding an `or` is parenthesised: with a `timestamp_column`,
+  Elementary's table monitors read the expression as `where <timestamp> >=
+  <bucket start> and <where_expression>`, appended with no parentheses of its
+  own (`table_monitoring_query.sql`). Values are the declaration's authored
+  text, typed as declared and never cast: text as a string literal, escaped as
+  the `dex_population_filter_literal` macro escapes it (a quote doubled where a
+  backslash is ordinary, on DuckDB, Postgres and Trino; written `\'` with a
+  backslash doubled where it starts an escape, on BigQuery, Snowflake,
+  Databricks and Redshift; both doubled on ClickHouse), numbers and booleans
+  as written. `maintain verify` and the `dex_population_filter` test read the
+  column's type when they run and cast it to text where they must; a
+  `where_expression` is text fixed at plan time, so write the values in the
+  column's type (`includes: ['1', '2']` for a text column of codes). A list in
+  another type can fail in the warehouse or, where the warehouse converts
+  implicitly, change which rows the monitor counts: DuckDB matches a text
+  `'01'` against `1`. The column is written as declared, as dbt names it, and
+  quoted the way the adapter quotes it (backticks on BigQuery, Databricks and
+  ClickHouse, double quotes elsewhere) only where it must be: the entry marks
+  it `quote: true`, it is a reserved word, or it is not a plain identifier.
+  BigQuery reads its own reserved words (`range`, `partition`, `interval`,
+  `rows`, ...), from its lexical reference. Snowflake folds an unquoted name
+  to upper case, so there only its own reserved words count, and a column
+  spelled as one is written only with `quote: true`, since the case it was
+  created in is unknowable. A filter Dex cannot write withholds every monitor
+  of the model rather than writing it unfiltered: `filter_column_not_output`
+  (the model does not output the column) or `filter_unwritable` (a list mixes
+  text with numbers or booleans, a value or the column holds a Jinja
+  delimiter dbt would render, a value holds a line break, which BigQuery's
+  single-quoted strings cannot hold, a number is not finite, a Snowflake
+  reserved word lacks `quote: true`, or the column or a value needs a
+  connector's rule and none is configured). The monitor's marker gains `filter:
+  population.filters`, and its `data.decisions` entry names the
+  `where_expression` in `chosen`.
+- **A small-domain dimension is watched per value.** A column declared
+  `role: dimension` becomes the one `dimensions` entry of an
+  `elementary.dimension_anomalies`, which tracks the model's row count per
+  value of the column, where the column's domain is small: at most 20
+  distinct values by the exploration cache's `distinct_count` for the model's
+  built relation. The bound is inclusive and fixed. Each such test is
+  written with `max_distinct: 20` in its marker, and its `data.decisions`
+  entry names the bound, so a reviewer sees why the column was in. A larger
+  domain is that many series, most too thin to train, and a wider scan on
+  every run, so it is `domain_too_large`, with the count. The domain is read,
+  never measured: a column the cache holds no count for is `not_profiled`,
+  and the row and one plan warning name the `explore profile` that would
+  supply one (on a model the plan creates, `transform build --target dev`
+  first). A model name the cache holds several relations for is
+  `profile_ambiguous`. Declare again once it is profiled. A version reads
+  the relation dbt builds it as (its `alias`, else `<model>_v<N>`), and a
+  versioned model's shared entry, whose tests every version inherits, is
+  read on every version: flagged on any is flagged, unread on any is
+  unread, and the count is the largest.
+
+  ```yaml
+      - elementary.dimension_anomalies:
+          arguments:
+            dimensions: [status]
+            timestamp_column: ordered_at
+          config:
+            tags: [dex_monitor]
+            meta:
+              disable_test_samples: true
+              dex:
+                monitor:
+                  vendor: elementary
+                  from: "columns.status.role: dimension"
+                  max_distinct: 20
+  ```
+
+  One test per column, never one listing several: the package joins a
+  `dimensions` list into one combined value
+  (`dimension_monitoring_query.sql`), so `[status, channel, region]` at 20
+  values each is up to 8,000 series. A column flagged as personal data is
+  never a dimension here, at any domain size, since the test groups by its
+  values: one the cached profile flags at any confidence (a `pii_overrides`
+  entry clears that), or one the model's YAML marks (`contains_pii` or any key
+  a reader accepts). Its count is never reported. The time column follows the
+  `volume_anomalies` rule: one `time` column is the `timestamp_column`, and
+  with none or several no dimension monitor is written. The population's
+  `where_expression` is carried as on every monitor.
+- **A unit or a measure's additivity is watched on its column.** A column
+  declared `unit: fraction` or `unit: percent` gets an
+  `elementary.column_anomalies` listed under the column itself (the package
+  reads it as `column_name`), with the monitors `min` and `max`. The hard
+  bound, 0 to 1 or 0 to 100, is the generated `dex_unit_range` test's; these
+  two watch the column's minimum and maximum shift inside it, a share that
+  sat near 0.3 jumping to 0.9. A column declared `role: measure` gets one
+  with the monitors its `additivity` makes meaningful: `sum`, `average` and
+  `zero_count` for `additive`, since a per-bucket total means something;
+  `min`, `max` and `average` for `semi_additive`, a balance, whose per-bucket
+  sum means nothing; `average` alone for `non_additive`, a ratio or a
+  distinct count. A measure with no `additivity` gets none. The list is
+  always written, since without one the package runs its defaults, some of
+  which mean nothing for some columns. A column both rows reach gets one test
+  whose list is the union, in the package's own monitor order, never two.
+
+  ```yaml
+      columns:
+        - name: discount_share
+          data_tests:
+            - elementary.column_anomalies:
+                arguments:
+                  column_anomalies: [min, max, zero_count, average, sum]
+                  timestamp_column: ordered_at
+                config:
+                  tags: [dex_monitor]
+                  meta:
+                    disable_test_samples: true
+                    dex:
+                      monitor:
+                        vendor: elementary
+                        from: "columns.discount_share.unit: fraction"
+                        sources:
+                          "columns.discount_share.unit: fraction": [min, max]
+                          "columns.discount_share.additivity: additive": [sum, average, zero_count]
+  ```
+
+  `sources` names each declaration field and the monitors it gave, and the
+  `data.decisions` entry names every field (`field` the first, `fields` all of
+  them where there are several). The time column follows the
+  `volume_anomalies` rule: with a `timestamp_column` the package buckets the
+  monitors by time, which a per-bucket `sum` needs, so with no `time` column
+  or several none is written. A column the model does not output, or one
+  flagged as personal data (the YAML mark, the cached profile at any
+  confidence after `pii_overrides`, on any relation the model's name matches
+  where the cache holds several, or an unprofiled name the detector flags
+  outright), gets none (`column_not_output`, `pii_flagged`): the monitors
+  store the column's minimum, maximum and sum.
+- **Dex chooses no statistic.** Only `timestamp_column`, `dimensions`, a
+  column monitor's list, a deadline's `sla_time`, `timezone` and
+  `day_of_week`, and the population's `where_expression` are written.
+  Sensitivity, `days_back`, seasonality and every other training setting stay
+  the package's defaults, unless you add them to the test yourself.
+- **Only where the package is installed.** Installed under the packages
+  install path, or declared by the same plan's `packages_yml` edit. A plan that
+  declares a package not yet installed is still refused before dbt parses it,
+  so plan the install on its own, apply it, run `transform deps`, then declare.
+  Otherwise every monitor is `not_rendered` with `package_not_installed`.
+- **Only where it will run.** A monitor runs where production runs, so the
+  repository's `dbt_project.yml` (as the plan leaves it) is read for
+  `models: elementary: +enabled` at the package root, else `+enabled` at the
+  root of `models:`, which dbt applies to a package's models too:
+
+  | `+enabled` | Production |
+  |---|---|
+  | absent | `enabled` (`not_set`, dbt's default) |
+  | `true` or `false` | as written (`literal`) |
+  | a test of `target.name` (`==`, `!=`, `in`, `not in` against literals, the form `dex init` writes) | evaluated with `dbt_prod_target` (`target_expression`); with no `dbt_prod_target` committed, `unknown` (`prod_target_unset`) |
+  | any other Jinja | `unknown` (`expression_unread`), never guessed |
+
+  Disabled or unknown, no monitor is written: each is `not_rendered` with
+  `production_disabled` or `production_unknown`, and one warning names the fix.
+  No production target is ever named to dbt, and no connection is opened.
+- **A hand-written monitor is never touched.** A listed test of the same name
+  (with or without the `elementary.` namespace) is `hand_written` and left
+  exactly as written: any `volume_anomalies` on the model, since a second one
+  would count its rows twice, and a `freshness_anomalies` on the same
+  `timestamp_column`, whatever `where_expression` it carries, and a
+  `dimension_anomalies` whose `dimensions` is the same one column (compared
+  without case), whatever else it sets, and a `column_anomalies` under the
+  same column with the same `timestamp_column`, whatever monitor list and
+  `where_expression` it carries, and a `data_freshness_sla` on the same
+  `timestamp_column`, whatever deadline it states. One on another column, a
+  `dimension_anomalies` grouping by several columns at once, or a
+  `column_anomalies` with another `timestamp_column` (or none), is another
+  monitor, so Dex adds its own beside it.
+- **A monitor is never removed.** One Dex wrote whose time column the
+  declaration no longer names, or whose `where_expression` the population no
+  longer gives, is `stale` (`declaration_changed`), with a note, for a
+  reviewer to remove; Dex writes the current one beside it. Where the current
+  one is not written (a closed gate), the note says why and asks to keep the
+  stale one until it can be. A `dimension_anomalies` Dex wrote on a column
+  that no longer qualifies (declared another role, its cached domain now over
+  20, now flagged as personal data, or no longer output) is `stale` with
+  `changed: dimensions` and its `cause`. One whose column the cache no longer
+  counts stays `already_listed`: an empty cache is no evidence the domain
+  changed. A `column_anomalies` Dex wrote is `stale` with `changed: column`
+  and its `cause` where the column no longer gives one (`not_declared`: its
+  unit and additivity give no monitor; `pii_flagged`; `column_not_output`),
+  and with `changed: column_anomalies` and the current `monitors` where the
+  unit or the additivity changed the list, beside its `replacement`. A
+  `data_freshness_sla` Dex wrote is `stale` with `changed: deadline` where the
+  declared `deadline`, `timezone` or `days` moved or was removed.
+  Unsetting `monitors.vendor` removes nothing.
+- **A deadline on a business time warns.** Elementary's `data_freshness_sla`
+  passes only once the column holds a value from today in the deadline's zone,
+  so on a `basis: business` column a load of the previous day's events fails
+  it every day. The plan writes it and warns; declare a load deadline on the
+  time rows were loaded (`basis: capture`).
+- **Monitors are not generated tests.** `declarations.render_tests` does not
+  govern them, they carry no cadence tag, and `data.generated_tests` neither
+  lists nor prices them. The tag `dex_monitor` lets an orchestrator select or
+  exclude them. On a build, the package's anomaly tests judge the run against
+  history Dex does not measure, so `data.completion.assurance.unchecked_tests`
+  lists them (`history_unmeasured`, or `package_disabled` on a dev target that
+  disables the package) and they never make a model `asserted`.
+
+`data.monitors` is present whenever `monitors.vendor` is set and the plan
+renders a declaration:
+
+| Field | Meaning |
+|---|---|
+| `vendor` | `elementary` |
+| `package` | `status` (`installed`, `added_by_plan`, `not_installed`) and the installed `release` |
+| `production` | `status` (`enabled`, `disabled`, `unknown`), `reason` (see the table above), `prod_target`, and the `expression` read where it was Jinja |
+| `counts` | rows per status |
+| `monitors[]` | `model`, `test`, `column` (the timestamp column, on a `dimension_anomalies` the dimension column, on a `column_anomalies` the column it is listed under), `arguments`, `field` (the declaration field it comes from, such as `columns.ordered_at.role: time`), `status` (`added`, `already_listed`, `hand_written`, `stale`, `not_rendered`), where not written, `reason`, and on a stale row what `changed` (`timestamp_column`, `dimensions` or `column` with its `cause`, `column_anomalies` with the current `monitors`, `deadline` on a `data_freshness_sla` whose deadline moved, or `where_expression` where only the population moved, with the current monitor's `replacement` `status` and `reason`). A `data_freshness_sla` row also carries the column's `basis`. A `column_anomalies` row also carries `sources`, each declaration `field` with the `monitors` it gave. A `dimension_anomalies` row also carries `bound` (20), `distinct_count` and `distinct_count_exact` where the cache counted the column (never for a column flagged as personal data), `profile` (the cached relation's `identifier` and `profiled_at`), and, where the cache could not say, the `command` that would and a `detail` |
+
+`transform declare` writes the monitors an earlier declaration owes: a model
+declared before `monitors.vendor` was set, a dimension column profiled
+since it was declared, or a column whose unit, additivity or deadline was
+declared before, is proposed with a `monitors` field listing them.
+
+### Elementary's PII tag on personal-data columns
+
+The Elementary package keeps a sample of a failing test's rows in
+`test_result_rows`. It does not read Dex's `contains_pii` mark; it reads tags.
+With `monitors.vendor: elementary` and the package installed (or added by the
+plan), every plan tags the models it writes (their SQL, their declaration, or
+their YAML entry) so the project's own tests keep no sample of personal data:
+
+- **The column.** Each column the model's YAML marks as PII (`contains_pii`,
+  `pii`, `is_pii` or `pii_category`, at any confidence) gets the tag in
+  `config.meta.tags`, appended to any tags already there. A `false` under a
+  flag wins over a `pii_category` beside it. A tag already in `tags`,
+  `config.tags`, `meta.tags` or `config.meta.tags`, in any case, is
+  `already_tagged`. A column whose metadata sits under a top-level `meta` is
+  `not_written` (`top_level_meta`), since a `config.meta` beside it is a dbt
+  parse error.
+- **The model.** A model with such a column gets the tag in `config.tags`.
+  Elementary then keeps no sample for any test on the model, a test on one of
+  its unmarked columns included. Without the model tag, the column tag alone
+  still keeps none for a test whose query names that column or selects `*`.
+- **The switch.** The plan adds `disable_samples_on_pii_tags: true` under
+  `vars:` in `dbt_project.yml`, as a `project_yml` edit. A value the project
+  sets is kept and warned. A plan that rewrites an existing model's SQL gets
+  the tags without the switch (`withheld`): a `dbt_project.yml` edit would stop
+  that rewrite's refactor comparison and downstream impact check. Apply it,
+  then `transform declare <model>` adds the switch in a plan of its own.
+- **The tag.** `pii`, Elementary's default, or the first entry of the
+  project's own `pii_tags`. Elementary reads both vars while it runs the
+  project's test, so a block keyed by the root project's name wins over the
+  global one and a block keyed `elementary` is not read. Write `pii_tags` as a
+  list: some releases, 0.23.0 among them, match a model's tags against a single
+  string's characters, and a plan warns where it is one.
+
+A warning states the trade on every plan that tags a model. The release
+matters: before 0.19.2 the package has no such rule, and 0.19.2 to 0.19.4 read
+a model's tags but no column's `config.meta.tags`.
+
+| Field of `data.pii_tags` | Meaning |
+|---|---|
+| `tag`, `tag_source` | the tag written; `default` or `pii_tags` |
+| `switch` | `var`, `path`, `status` (`added`, `already_on`, `set_off_by_project`, `unread`, `withheld`, `not_written`) |
+| `release`, `rule` | the installed release and what it does with the tags: `none`, `model_tags_only`, `model_and_column_tags`, `unknown` |
+| `sampling` | the sentence the warning states |
+| `counts` | columns per status |
+| `models[]` | `model`, `path`, `model_tag`, and `columns[]` (`column`, `version`, `status`: `added`, `already_tagged`, `not_written`, with a `reason`) |
+
+`transform declare` proposes a model whose marks predate the tag with a
+`pii_tags` field naming the columns.
+
 ### A versioned model
 
 A model with native dbt versions has one YAML entry with a `versions:` list.
@@ -1280,6 +1600,7 @@ warehouse):
 | `history`, entities differing from its `population` | `temporal_population_missing`, `temporal_population_unexpected` | high |
 | `history.time.provenance` its column and the snapshot's strategy cannot satisfy | `temporal_provenance_contradicted` | medium |
 | `freshness` on a time column whose newest value trails the warehouse's clock by more than `max_lag`, or that holds no value | `freshness_exceeded`, with `lag_seconds` (`null` and a `reason` of `no_rows` or `all_null` where there is no newest value), `max_lag_seconds` and `basis` | high on a `capture` basis, medium on `business` |
+| `freshness.deadline` passed today (in its `timezone`, on a day `days` includes) with no value from today in the column | `deadline_missed`, with the `deadline`, `timezone`, `days`, `basis`, the `target_date` judged and a `reason` of `not_today`, `no_rows` or `all_null`; counts, never a value | high on a `capture` basis, medium on `business` |
 
 A `population.filters` entry stating both `includes` and `excludes` is judged as
 two rules, one per list, each with its own `population_contradicted`.
@@ -1306,11 +1627,20 @@ contract in `history`; see "Temporal contracts: `history`" below.
 
 ### Freshness: how old the newest row may be
 
-A model's time column may say how fresh its data should be (#1460):
+A model's time column may say how fresh its data should be (#1460), as a lag, a
+daily deadline, or both:
 
 ```json
 "columns": {"loaded_at": {"role": "time",
                           "freshness": {"max_lag": "6h", "basis": "capture"}}}
+```
+
+```json
+"columns": {"loaded_at": {"role": "time",
+                          "freshness": {"deadline": "07:00",
+                                        "timezone": "America/Chicago",
+                                        "days": ["mon", "tue", "wed", "thu", "fri"],
+                                        "basis": "capture"}}}
 ```
 
 - **On the time column only.** A `freshness` on a column whose role, in the
@@ -1331,14 +1661,47 @@ A model's time column may say how fresh its data should be (#1460):
   session sets another, so keep the dbt and Dex sessions on UTC there.
 - **No rows is not fresh.** An empty model, or a column NULL on every row, is
   `freshness_exceeded` with `reason: no_rows` or `all_null`.
+- **A lag is not a deadline.** `max_lag` says how far behind the clock the
+  newest value may be at any moment; `deadline` says that by a time of day the
+  column must hold a value from that day. "No more than six hours behind" is not
+  "updated by 07:00", so neither is ever read as the other, and a block may
+  state both.
+- **A deadline is read in its `timezone`.** `deadline` is 24-hour `HH:MM`,
+  written back zero-padded (`7:00` is `07:00`); quote it in YAML, which reads an
+  unquoted `10:00` as the number 600 (refused, naming the fix). `timezone` is
+  required with it, an IANA name (`America/Chicago`, `Europe/London`), checked
+  when the declaration is written. `days` limits the check to those weekdays,
+  read in the same zone, stored as `mon` to `sun`, Monday first; without it
+  every day is checked. `timezone` or `days` without a `deadline` is refused.
+- **What a deadline checks.** On a day it applies, once the deadline has passed
+  on the warehouse's clock, the column's newest value must fall on or after
+  that day's local midnight (the column read as UTC, as above). Before the
+  deadline, and on a day `days` leaves out, there is nothing to judge
+  (`not_applicable`, `before_deadline` or `not_scheduled`). The day is read
+  from the clock of the machine running the check, in the declared zone, as
+  Elementary's `data_freshness_sla` reads it when it compiles. It is
+  `deadline_missed` when the deadline has passed with no value from today, no
+  rows or no value (`reason: not_today`, `no_rows`, `all_null`).
+- **Put a load deadline on a capture time.** The check needs a value from
+  *today*. A business time holds the events' own times, so a nightly load of
+  the previous day's events never meets a same-day deadline on it, whenever it
+  lands. A deadline on a `business` column is still written, with a warning,
+  and is `medium` when missed; on a `capture` column it is `high`.
+- **No schema version.** `config.meta.dex` keys are not versioned: `deadline`,
+  `timezone` and `days` are added to `freshness` beside `max_lag`, which is
+  now optional. An older engine's schema for `freshness` requires `max_lag`
+  and knows no other key, so upgrade every engine that reads the project
+  before declaring a deadline.
 - **Why a declaration field and not dbt's `freshness`.** dbt's `freshness`
   block covers sources only: `dbt source freshness` reads a source's
   `loaded_at_field`, and nothing in dbt checks a model's own data. A model is
   where a stale load shows up for the people reading it, and a declaration is
   what `maintain verify` already holds to the built relation.
 
-Each declared freshness gets a record under `data.freshness` (`maintain verify`,
-and `data.verification.freshness` on `transform build --verify`): the column,
+Each check a declared freshness states gets a record under `data.freshness`
+(`maintain verify`, and `data.verification.freshness` on `transform build
+--verify`), with `check: max_lag` or `check: deadline`, so a column declaring
+both has two. A lag's record carries the column,
 `max_lag`, `max_lag_seconds`, `basis`, the `rows` and `lag_seconds` measured, and
 a `status` of `satisfied`, `contradicted` (with `finding: freshness_exceeded`) or
 `unchecked` with a `reason_code` (`not_temporal` for a column that is no date or
@@ -1347,12 +1710,23 @@ the warehouse returns no lag for them, `probe_refused`, `scan_offered`). The lag
 is the clock minus the newest value, so on a column that looks like personal
 data the verdict stands and the lag is withheld (`lag_withheld: true`), and the
 newest value is never computed: the check counts the rows within `max_lag`, as a
-unit's range is, unless a person cleared the column in `pii_overrides`. The check is one
-statement per model, a `MAX` and a `COUNT` per declared column, priced with the
-other declared facts on a metered connector. With `declarations.render_tests` on
-it also renders [`dex_freshness`](#dex_freshness-a-time-columns-freshness).
-`maintain semantic` reports a changed `freshness` as high-severity declaration
-drift, since a looser lag silences an alert with the SQL untouched.
+unit's range is, unless a person cleared the column in `pii_overrides`. A
+deadline's record carries the column, `deadline`, `timezone`, `days`, `basis`,
+the `target_date` judged and the `rows`, with a `status` of `satisfied`,
+`contradicted` (with `finding: deadline_missed`), `not_applicable`
+(`before_deadline`, `not_scheduled`) or `unchecked` with the reasons above. It
+counts the rows on or after the day's local midnight and never computes a
+value, on a column that looks like personal data too. The check is one
+statement per model, a `MAX` and a `COUNT` per declared lag and two `COUNT`s per
+declared deadline, priced with the other declared facts on a metered
+connector. With `declarations.render_tests` on a lag also renders
+[`dex_freshness`](#dex_freshness-a-time-columns-freshness) (a deadline alone
+renders none, and a `dex_freshness` left listed on a column whose lag was
+dropped is reported `stale`); with `monitors.vendor: elementary` a deadline
+renders Elementary's `data_freshness_sla`
+([below](#elementary-monitors-from-a-declaration)). `maintain semantic` reports a
+changed `freshness` as high-severity declaration drift, since a looser lag or a
+later deadline silences an alert with the SQL untouched.
 
 ### Continuity: no gap in the time column
 
@@ -1860,3 +2234,11 @@ The plan, apply and build envelopes carry `data.decisions`: every assumption
 declared on the models the command touched, as `{model, decision, chosen,
 evidence}`, plus `column` and `detail` where the assumption states them. It is read back from the project's YAML, so the three commands report
 the same list. An empty list means the touched models declare no assumption.
+
+Each Elementary monitor Dex wrote from a declaration is an entry too, read from
+the test's own `config.meta.dex.monitor`: `decision` (`Monitor
+elementary.freshness_anomalies`), `chosen` (`timestamp_column: ordered_at`),
+`evidence: contract`, a `detail`, the `monitor` and the declaration `field` it
+came from. It carries no `column`, because it records where a monitor came
+from, not an assumption, so it settles no population change in
+`data.change_scope`. A monitor written by hand is no entry.

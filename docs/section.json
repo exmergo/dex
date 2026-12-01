@@ -104,7 +104,9 @@
           {
             "group": "Project quality",
             "pages": [
-              "reference/evaluation"
+              "reference/dex-telemetry",
+              "reference/evaluation",
+              "reference/incidents"
             ]
           }
         ]
