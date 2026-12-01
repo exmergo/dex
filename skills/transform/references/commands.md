@@ -798,7 +798,11 @@ covers the build, the compile that prices it, and the seed check.
   path relative to the dbt project directory (the directory that holds
   `dbt_project.yml`), not to the repository root or the process working
   directory. `data.artifact_directory_relative_to` is `dbt_project` and
-  names that base. Join the label with the dbt project directory, not
+  names that base. When the artifacts sit outside the dbt project
+  (for example a `DBT_TARGET_PATH` that is not under it), only the
+  final directory name is published and
+  `data.artifact_directory_relative_to` is `directory_name`, because
+  the full path is withheld. Join the label with the dbt project directory, not
   with the repository root: a project at `analytics/` writes
   `target/dex/dbt-1.12.5`, which is `analytics/target/dex/dbt-1.12.5`
   from the repository root. Readers such

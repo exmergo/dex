@@ -2255,7 +2255,11 @@ default, or a filter or operator after it is refused. A key naming a location
   written, relative to the dbt project directory (the directory that
   holds `dbt_project.yml`), not to the repository root or the process
   working directory. `data.artifact_directory_relative_to` is
-  `dbt_project` and names that base. A path such as
+  `dbt_project` and names that base. When the artifacts sit outside
+  the dbt project (for example a `DBT_TARGET_PATH` that is not under
+  it), only the final directory name is published and
+  `data.artifact_directory_relative_to` is `directory_name`, because
+  the full path is withheld. A path such as
   `target/dex/dbt-1.12.5` is therefore
   `<dbt-project>/target/dex/dbt-1.12.5`, even when the project sits
   in a subdirectory of the repository and the command was run from

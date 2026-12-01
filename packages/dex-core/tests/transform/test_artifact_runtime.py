@@ -14,6 +14,7 @@ from tests.transform.test_build_evidence import (
 
 from exmergo_dex_core.transform.artifact_runtime import (
     ArtifactCollisionError,
+    artifact_directory_label,
     find_snapshot_path_collisions,
     resolve_artifact_dir,
     runtime_artifact_dir,
@@ -42,6 +43,26 @@ def test_sanitize_is_relative_to_the_dbt_project_not_the_repo(tmp_path: Path):
     assert (project / label).resolve() == target.resolve()
     assert not (repo / label).exists()
     assert "analytics" not in Path(label).parts
+    assert artifact_directory_label(target, project_root=project) == (
+        "target/dex/dbt-1.12.5",
+        "dbt_project",
+    )
+
+
+def test_external_artifact_directory_uses_the_directory_name(tmp_path: Path):
+    """A path outside the dbt project publishes only its final component
+    (#1674). The base is not `dbt_project`, so a script does not look under
+    the project for a name that is not there."""
+
+    project = tmp_path / "analytics"
+    project.mkdir()
+    external = tmp_path / "elsewhere" / "dbt-1.12.5"
+    external.mkdir(parents=True)
+    label, relative_to = artifact_directory_label(external, project_root=project)
+    assert label == "dbt-1.12.5"
+    assert relative_to == "directory_name"
+    assert sanitize_artifact_directory(external, project_root=project) == label
+    assert not (project / label).exists()
 
 
 def test_sanitize_refuses_credential_like_segments(tmp_path: Path):
