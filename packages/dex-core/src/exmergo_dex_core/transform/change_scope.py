@@ -484,7 +484,7 @@ def scope_for(
         population_reason = "; ".join(r for r in (population_reason, note) if r)
         if population == "kept":
             population = "unchecked"
-    outputs, outputs_reason = _outputs(prior_tree, authored_tree, changes)
+    outputs, outputs_reason = _outputs(prior_tree, authored_tree, dialect, changes)
     unread = outputs_reason is not None
     redriven = _redriven(prior_sql, authored_sql, dialect, vars, parents)
     if redriven:
@@ -692,7 +692,10 @@ def _projections(select: exp.Expression) -> tuple[dict[str, exp.Expression], boo
 
 
 def _outputs(
-    prior: exp.Expression, authored: exp.Expression, out: list[ScopeChange]
+    prior: exp.Expression,
+    authored: exp.Expression,
+    dialect: str,
+    out: list[ScopeChange],
 ) -> tuple[str, str | None]:
     """Append the removed, added and re-expressed output columns, and return the
     output state with the reason removals could not be read, if any. A star in
@@ -726,7 +729,7 @@ def _outputs(
                     scope=sql_shape.MAIN_SCOPE,
                     column=name,
                     detail=f"the output column `{name}` is no longer produced",
-                    prior=sql_shape.text(before[name]),
+                    prior=sql_shape.text(before[name], dialect),
                 )
             )
         for name in sorted(after.keys() - before.keys()):
@@ -738,7 +741,7 @@ def _outputs(
                     scope=sql_shape.MAIN_SCOPE,
                     column=name,
                     detail=f"the output column `{name}` is new",
-                    authored=sql_shape.text(after[name]),
+                    authored=sql_shape.text(after[name], dialect),
                 )
             )
 
@@ -771,7 +774,7 @@ def _outputs(
                 before_seen, after_seen, before_scopes, after_scopes
             )
             for change in _expression_changes(
-                scope, name, left[name], right[name], read, same_rows
+                scope, name, left[name], right[name], dialect, read, same_rows
             ):
                 changed = True
                 out.append(change)
@@ -1285,6 +1288,7 @@ def _expression_changes(
     name: str,
     prior: exp.Expression,
     authored: exp.Expression,
+    dialect: str,
     read: tuple[exp.Expression, exp.Expression] | None = None,
     same_rows: bool = False,
 ) -> list[ScopeChange]:
@@ -1308,7 +1312,7 @@ def _expression_changes(
     ) == sql_shape.unqualified_key(_identity(read[1]))
     if same_text and (read is None or same_trace):
         return []
-    shown = (sql_shape.text(prior), sql_shape.text(authored))
+    shown = (sql_shape.text(prior, dialect), sql_shape.text(authored, dialect))
     where = "" if scope == sql_shape.MAIN_SCOPE else f" in `{scope}`"
 
     def change(kind: str, detail: str) -> ScopeChange:
