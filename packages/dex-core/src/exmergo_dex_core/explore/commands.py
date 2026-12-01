@@ -543,7 +543,7 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
     Names are compared aligned at the end, case-insensitively, so a name written
     with fewer parts than the dev namespace (``dbt_dev.orders``) matches it, and
     one written with more must agree on every part the dev namespace spells. A
-    bare BigQuery dev dataset lives in the configured project, as the adapter
+    bare BigQuery dev dataset lives in the effective project, as the adapter
     reads it; a dataset of that name in another project is not it. This only
     ever decides what is held back or how a refusal is worded: it widens no read.
     """
@@ -560,7 +560,7 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
         return None
     target = getattr(engine.config, connector, None)
     project = engine.project or getattr(target, "project", None)
-    dev = dev_namespace_outside_allowlist(connector, target, engine.scopes)
+    dev = dev_namespace_outside_allowlist(connector, target, engine.scopes, project)
     derived_only = False
     if dev is None:
         # The scope reaches the dev namespace itself (a whole-database entry,
@@ -574,18 +574,22 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
         if dev is None:
             return None
         if connector == "bigquery" and "." not in dev and project:
-            # A bare dev dataset lives in the configured project, as the
+            # A bare dev dataset lives in the effective project, as the
             # adapter reads it: compare the qualified namespace, or a
             # reached dev namespace fails this check and the exact dev
             # relation is refused as outside the source scope.
             dev = f"{project}.{dev}"
         committed = source_scope(connector, target, engine.scopes)
         if connector == "bigquery" and project:
-            # A bare allowlist entry names a dataset in the configured
+            # A bare allowlist entry names a dataset in the effective
             # project, as the adapter reads it: without this the qualified
             # dev namespace fails this check and the derived-only test never
-            # returns, so derived namespaces stop being held back.
-            committed = [e if "." in e else f"{project}.{e}" for e in committed]
+            # returns, so derived namespaces stop being held back. Entries
+            # are stripped first, as the adapter strips them.
+            committed = [
+                entry if "." in entry else f"{project}.{entry}"
+                for entry in (str(e).strip() for e in committed)
+            ]
         if not committed or not scope_within(dev, committed):
             return None
         derived_only = True
@@ -645,7 +649,7 @@ def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
     """Whether the committed source scope names this namespace (#1673).
 
     The allowlist and the name as written may spell the project differently --
-    a bare BigQuery dataset lives in the configured project, as the adapter
+    a bare BigQuery dataset lives in the effective project, as the adapter
     reads it, so a bare namespace qualifies against it before the comparison,
     and a bare leaf is tried too, so a bare allowlist entry reaches a
     project-qualified name. That leaf fallback is BigQuery only: elsewhere a
@@ -680,7 +684,7 @@ def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
         and "." in spelled
         and spelled.partition(".")[0] != str(project).lower()
     ):
-        # A bare allowlist entry names a dataset in the configured project
+        # A bare allowlist entry names a dataset in the effective project
         # only: the leaf must not match it against a namespace in another
         # project, or the refusal claims the scope lists a namespace it
         # never named.

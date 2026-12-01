@@ -5488,6 +5488,105 @@ def test_reached_dev_namespace_reads_as_a_source_when_the_allowlist_is_bare():
     assert "outside the source scope" in message
 
 
+def test_derived_dev_namespace_is_held_back_under_a_project_override():
+    """A derived dev namespace is held back when `--project` overrides the
+    configured project (CodeRabbit on #1681).
+
+    With `engine.project="other"`, configured `project="shop"`,
+    `datasets=["public"]` and `dev_dataset="dbt_dev"`, the adapter reads dev
+    datasets in `other`, so the dev namespace is `other.dbt_dev`: a namespace
+    dbt derives from it is refused and its cached profile dropped, even
+    though the configured project would have named `shop.dbt_dev`.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["public"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        project="other",
+        store=MemoryStore(),
+    )
+    message = _dev_namespace_refusal(engine, ["other.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "--target dev" in message
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="other.dbt_dev.orders", columns=[]),
+                Dataset(identifier="other.dbt_dev_elementary.events", columns=[]),
+                Dataset(identifier="public.customers", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["public.customers"]
+
+
+def test_padded_bare_allowlist_entry_still_reaches_the_dev_namespace():
+    """A whitespace-padded bare allowlist entry still reaches the dev
+    namespace (CodeRabbit on #1681).
+
+    With `project="shop"`, `datasets=[" dbt_dev "]` and
+    `dev_dataset="dbt_dev"`, the adapter strips the entry before
+    qualification, so the scope reaches the dev namespace itself: the exact
+    dev relation reads as a source and its cached profile survives, while a
+    namespace dbt derives from it still reads only with `--target dev`.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": [" dbt_dev "],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _dev_namespace_refusal(engine, ["shop.dbt_dev.orders"]) is None
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="shop.dbt_dev.orders", columns=[]),
+                Dataset(identifier="shop.dbt_dev_elementary.events", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["shop.dbt_dev.orders"]
+    message = _dev_namespace_refusal(engine, ["shop.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "--target dev" in message
+
+
 def test_query_refuses_a_derived_namespace_when_the_scope_reaches_dev_itself(
     monkeypatch, fake_sf_connection
 ):

@@ -1293,8 +1293,12 @@ def _dev_namespace(engine: DexEngine) -> str | None:
     connector = engine.connector or engine.config.connector
     if not connector:
         return None
+    target = getattr(engine.config, connector, None)
     return dev_namespace_outside_allowlist(
-        connector, getattr(engine.config, connector, None), engine.scopes
+        connector,
+        target,
+        engine.scopes,
+        engine.project or getattr(target, "project", None),
     )
 
 
