@@ -739,7 +739,11 @@ class DomainReading:
     that would supply a count where one is missing, or refresh the cached
     profile where one exists. ``data_type`` is the cached profile's type,
     where the profile names one: a count is not required to know the type, so
-    a profile without one still carries it.
+    a profile without one still carries it. ``typed_by`` is the version's
+    reading that supplied ``data_type``, where it is not this reading: the
+    profile that typed the column, so a row naming the type names that
+    profile and its refresh command, while the count and status stay this
+    reading's.
     """
 
     status: str
@@ -751,6 +755,7 @@ class DomainReading:
     command: str | None = None
     detail: str | None = None
     data_type: str | None = None
+    typed_by: DomainReading | None = None
 
 
 @dataclass
@@ -786,7 +791,8 @@ class Domains:
         unread on any is unread, and the count is the largest. A non-numeric
         type on any version withholds the shared monitor, while the count
         stays the largest: the type is aggregated across versions separately
-        from the reading the count selects.
+        from the reading the count selects, and the reading that typed the
+        column is kept as ``typed_by``.
         """
 
         from .. import model_versions as mv
@@ -810,10 +816,12 @@ class Domains:
             # aggregated across versions separately from the reading the
             # count selects, so it is collected before the unread reading
             # is returned, and the unread reading keeps its status and
-            # profile command.
+            # profile command. The reading that typed the column is kept
+            # as ``typed_by``, so a row naming the type names that
+            # profile and its refresh command, not the unread one's.
             non_numeric = next(
                 (
-                    reading.data_type
+                    reading
                     for reading in readings
                     if reading.data_type is not None
                     and not is_numeric_type(reading.data_type)
@@ -824,10 +832,18 @@ class Domains:
                 if reading.status != MEASURED:
                     if non_numeric is None:
                         return reading
-                    return replace(reading, data_type=non_numeric)
+                    return replace(
+                        reading,
+                        data_type=non_numeric.data_type,
+                        typed_by=non_numeric,
+                    )
             largest = max(readings, key=lambda r: r.distinct_count or 0)
             if non_numeric is not None:
-                return replace(largest, data_type=non_numeric)
+                return replace(
+                    largest,
+                    data_type=non_numeric.data_type,
+                    typed_by=non_numeric,
+                )
             return largest
         from .drafting import _alias_of_model
 
@@ -1776,13 +1792,18 @@ def _column_domain_fields(monitor: Monitor) -> dict[str, Any]:
         out: dict[str, Any] = {}
         if reading.data_type is not None:
             out["data_type"] = reading.data_type
-        if reading.identifier is not None:
+        # The type came from the reading that typed the column, so the row
+        # names that profile and its refresh command: refreshing the
+        # profile that supplied the largest count would not update the
+        # evidence that withheld the monitor.
+        typed = reading.typed_by if reading.typed_by is not None else reading
+        if typed.identifier is not None:
             out["profile"] = {
-                "identifier": reading.identifier,
-                "profiled_at": reading.profiled_at,
+                "identifier": typed.identifier,
+                "profiled_at": typed.profiled_at,
             }
-        if reading.command is not None:
-            out["command"] = reading.command
+        if typed.command is not None:
+            out["command"] = typed.command
         return out
     if monitor.withheld is not None:
         return {}

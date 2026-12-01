@@ -2267,34 +2267,145 @@ def test_a_shared_versioned_entry_withholds_a_monitor_one_version_cannot_use():
     assert _column_tests(out, "share") == []
     row = _column_rows(rows)["share"]
     assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    # The type came from v1, so the row names v1's profile and refresh
+    # command, not v2's, which supplied the largest count.
+    assert row["profile"] == {"identifier": "dev.main.fct_orders", "profiled_at": None}
+    assert row["command"] == "explore profile dev.main.fct_orders"
+
+
+def test_a_not_numeric_row_names_the_version_that_typed_the_column():
+    """A `not_numeric` row names the profile that typed the column, not the
+    profile that supplied the largest count: v1 is DOUBLE with count 400
+    and v2 is varchar with count 4, so refreshing v1 would not update the
+    varchar evidence. The count stays the largest for dimension consumers."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    domains = mon.Domains(
+        cache=_versioned_cache(
+            ("fct_orders", _profile("share", 400, data_type="DOUBLE")),
+            ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+        ),
+        files=files,
+    )
+
+    reading = domains.read("fct_orders", "share")
+    assert (reading.distinct_count, reading.data_type) == (400, "varchar")
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=domains,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders_v2",
+        "profiled_at": None,
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders_v2"
+
+    # A dimension consumer still sees the largest count.
+    dim_rows: list = []
+
+    _render(_dims("share"), rows=dim_rows, domains=domains)
+
+    dim = _dimension_rows(dim_rows)["share"]
+    assert (dim["status"], dim["reason"]) == (
+        mon.NOT_RENDERED,
+        mon.DOMAIN_TOO_LARGE,
+    )
+    assert dim["distinct_count"] == 400
+
+
+def test_a_not_numeric_row_names_the_typing_version_where_another_is_unread():
+    """Where v1 is unread and v2 is measured varchar, the `not_numeric` row
+    names v2's profile and refresh command, while the reading keeps its
+    unread status: the type came from v2, so profiling v1 would not update
+    it. A dimension consumer still sees the unread status and the profile
+    command that would supply a count."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    domains = mon.Domains(
+        cache=_versioned_cache(
+            ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+        ),
+        files=files,
+    )
+
+    reading = domains.read("fct_orders", "share")
+    assert reading.status == mon.NOT_PROFILED
+    assert reading.data_type == "varchar"
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=domains,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders_v2",
+        "profiled_at": None,
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders_v2"
+
+    dim_rows: list = []
+
+    _render(_dims("share"), rows=dim_rows, domains=domains)
+
+    dim = _dimension_rows(dim_rows)["share"]
+    assert (dim["status"], dim["reason"]) == (mon.NOT_RENDERED, mon.NOT_PROFILED)
+    assert dim["command"] == "explore profile fct_orders"
 
 
 @pytest.mark.parametrize(
-    "datasets",
+    ("datasets", "typed"),
     [
         # v1 has no cached profile; v2 is measured varchar.
-        (("fct_orders_v2", _profile("share", 4, data_type="varchar")),),
+        (
+            (("fct_orders_v2", _profile("share", 4, data_type="varchar")),),
+            "dev.main.fct_orders_v2",
+        ),
         # v1 is measured varchar; v2 has no cached profile.
-        (("fct_orders", _profile("share", 4, data_type="varchar")),),
+        (
+            (("fct_orders", _profile("share", 4, data_type="varchar")),),
+            "dev.main.fct_orders",
+        ),
         # v1 is profiled but uncounted and numeric; v2 is measured varchar.
         (
-            ("fct_orders", _profile("share", None, data_type="DOUBLE")),
-            ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+            (
+                ("fct_orders", _profile("share", None, data_type="DOUBLE")),
+                ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+            ),
+            "dev.main.fct_orders_v2",
         ),
         # Same, the other way round.
         (
-            ("fct_orders", _profile("share", 4, data_type="varchar")),
-            ("fct_orders_v2", _profile("share", None, data_type="DOUBLE")),
+            (
+                ("fct_orders", _profile("share", 4, data_type="varchar")),
+                ("fct_orders_v2", _profile("share", None, data_type="DOUBLE")),
+            ),
+            "dev.main.fct_orders",
         ),
     ],
 )
 def test_a_shared_versioned_entry_withholds_a_monitor_when_a_version_is_unread(
     datasets,
+    typed,
 ):
     """A known non-numeric type on any version withholds the shared monitor
     even where another version is unread: the unread reading keeps its
     status and profile command, but carries the known type, so the gate
-    sees it. Either version order withholds."""
+    sees it. Either version order withholds, and the row names the profile
+    that typed the column, not the unread one."""
 
     files = {"models/marts/fct_orders.yml": _VERSIONED}
     domains = mon.Domains(cache=_versioned_cache(*datasets), files=files)
@@ -2313,6 +2424,8 @@ def test_a_shared_versioned_entry_withholds_a_monitor_when_a_version_is_unread(
     assert _column_tests(out, "share") == []
     row = _column_rows(rows)["share"]
     assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["profile"] == {"identifier": typed, "profiled_at": None}
+    assert row["command"] == f"explore profile {typed}"
 
 
 def test_a_reprofile_of_a_dev_relation_names_target_dev():
