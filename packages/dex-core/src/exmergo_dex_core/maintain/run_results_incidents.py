@@ -62,7 +62,7 @@ from typing import Any, Literal
 
 from ..transform.artifact_runtime import BuildingRun, building_runs, run_is_logged
 from ..transform.claims import manifest_claims
-from .coverage_runs import DBT_STATUSES, current_tests, parse_time
+from .coverage_runs import DBT_STATUSES, current_tests, parse_time, ran_tests
 from .incidents import SourceHistory
 from .observations import (
     DBT_OUTCOMES,
@@ -298,18 +298,6 @@ def observe_run_results(
     )
 
 
-def _ran_tests(document: Mapping[str, Any]) -> bool:
-    """Whether a run holds a result for any test or unit test."""
-
-    results = document.get("results")
-    return any(
-        isinstance(row, Mapping)
-        and isinstance(row.get("unique_id"), str)
-        and row["unique_id"].strip().startswith(("test.", "unit_test."))
-        for row in (results if isinstance(results, list) else ())
-    )
-
-
 def _where(run: BuildingRun) -> str:
     where = (
         "Dex's artifact directory"
@@ -350,7 +338,7 @@ def read_run_results(
                 "artifact directory, so dbt's run results hold no test outcome",
             ),
         )
-    tested = [run for run in found if _ran_tests(run.document)]
+    tested = [run for run in found if ran_tests(run.document)]
     if not tested:
         return RunResultsRead(
             status="missing",

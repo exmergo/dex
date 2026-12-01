@@ -299,3 +299,33 @@ def test_target_path_from_environment(
 
     assert found.statuses == {NOT_NULL: "pass"}
     assert os.fspath(elsewhere) not in json.dumps(found.run)
+
+
+def test_a_later_seed_does_not_hide_the_last_test_results(project: Path) -> None:
+    _write_results(
+        project / "target",
+        {NOT_NULL: "fail", UNIQUE: "pass"},
+        invocation=INV_A,
+        generated_at="2026-11-15T10:00:00.000000Z",
+    )
+    _write_results(
+        _dex_dir(project),
+        {"seed.shop.raw_orders": "success"},
+        invocation=INV_B,
+        which="seed",
+    )
+    _write_log(project, INV_A, INV_B)
+    found = coverage_runs.last_run(project, _manifest(), now=NOW)
+
+    assert found.statuses == {NOT_NULL: "fail", UNIQUE: "pass"}
+    assert found.run is not None and found.run["invocation_id"] == INV_A
+    assert any("1 later run(s) (seed) ran no test" in note for note in found.notes)
+
+
+def test_a_dbt_retry_is_read_as_a_building_run(project: Path) -> None:
+    _write_results(project / "target", {NOT_NULL: "pass"}, which="retry")
+    _write_log(project, INV_A)
+    found = coverage_runs.last_run(project, _manifest(), now=NOW)
+
+    assert found.statuses == {NOT_NULL: "pass"}
+    assert found.run is not None and found.run["command"] == "retry"
