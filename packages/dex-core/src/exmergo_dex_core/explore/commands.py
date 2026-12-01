@@ -651,7 +651,9 @@ def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
     The allowlist and the name as written may spell the project differently --
     a bare BigQuery dataset lives in the effective project, as the adapter
     reads it, so a bare namespace qualifies against it before the comparison,
-    and a bare leaf is tried too, so a bare allowlist entry reaches a
+    and a bare allowlist entry qualifies the same way (a bare entry spelling
+    the project names one dataset in it, not every namespace under it), and
+    a bare leaf is tried too, so a bare allowlist entry reaches a
     project-qualified name. That leaf fallback is BigQuery only: elsewhere a
     bare entry names the container above the leaf (a Snowflake database is
     not the schema that shares its name -- the adapter resolves it to the
@@ -671,6 +673,20 @@ def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
     if not committed:
         return False
     project = engine.project or getattr(target, "project", None)
+    if connector == "bigquery" and project:
+        # A bare allowlist entry names a dataset in the effective project,
+        # as the adapter reads it: without this a bare entry spelling the
+        # project (`datasets=["shop"]`, the dataset `shop.shop`)
+        # prefix-matches every namespace in that project, and the refusal
+        # claims the source scope lists a namespace it never named. Entries
+        # that already contain a dot, including foreign-project entries,
+        # stay unchanged. Entries are stripped first, as the adapter strips
+        # them. The bare-leaf fallback below still matches a bare entry
+        # against its own project-qualified dataset.
+        committed = [
+            entry if "." in entry else f"{project}.{entry}"
+            for entry in (str(e).strip() for e in committed)
+        ]
     spelled = namespace.lower()
     if connector == "bigquery" and "." not in spelled and project:
         spelled = f"{str(project).lower()}.{spelled}"

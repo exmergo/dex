@@ -5261,7 +5261,6 @@ def _cache_dev_profile(
         (["dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
         (["shop.dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
         (["shop.dbt_dev_elementary"], "dbt_dev_elementary.my_table"),
-        (["shop"], "shop.dbt_dev_elementary.my_table"),
     ],
 )
 def test_allowlisted_derived_dev_namespace_is_refused_without_calling_it_outside_scope(
@@ -5277,7 +5276,11 @@ def test_allowlisted_derived_dev_namespace_is_refused_without_calling_it_outside
     # or project-qualified) must land on the same wording: before this fix the
     # bare-allowlist spellings read without the flag at all, and the
     # project-qualified allowlist with a bare relation was refused as outside
-    # the scope.
+    # the scope. A bare entry spelling the project (`datasets=["shop"]`) is
+    # not one of those spellings: it names the dataset `shop.shop`, not the
+    # project, so it does not list the derived namespace -- that case keeps
+    # the outside-scope wording (see
+    # test_scope_reaches_namespace_does_not_match_a_bare_entry_spelling_the_project).
     from exmergo_dex_core.explore.commands import _dev_namespace_refusal
 
     engine = DexEngine(
@@ -5730,6 +5733,46 @@ def test_scope_reaches_namespace_does_not_match_a_bare_entry_to_another_project(
     assert _scope_reaches_namespace(engine, "other.dbt_dev_elementary") is False
     assert _scope_reaches_namespace(engine, "shop.dbt_dev_elementary") is True
     message = _dev_namespace_refusal(engine, ["other.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "outside the source scope" in message
+    assert "which the source scope lists" not in message
+    assert "--target dev" in message
+
+
+def test_scope_reaches_namespace_does_not_match_a_bare_entry_spelling_the_project():
+    """A bare BigQuery allowlist entry spelling the project does not list a
+    derived namespace in it (CodeRabbit on #1681).
+
+    `datasets=["shop"]` with `project="shop"` names the dataset `shop.shop`
+    only. Prefix matching the raw entry would call `shop.dbt_dev_elementary`
+    listed, so the refusal claims the source scope lists a namespace it never
+    named. The dataset the entry does name still matches.
+    """
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _scope_reaches_namespace,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["shop"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _scope_reaches_namespace(engine, "shop.dbt_dev_elementary") is False
+    assert _scope_reaches_namespace(engine, "shop.shop") is True
+    message = _dev_namespace_refusal(engine, ["shop.dbt_dev_elementary.events"])
     assert message is not None
     assert "outside the source scope" in message
     assert "which the source scope lists" not in message
