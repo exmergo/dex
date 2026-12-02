@@ -725,7 +725,7 @@ def test_pass_at_zero_failures_must_be_a_boolean():
 
 
 @pytest.mark.parametrize("release", ["0.16.4", "0.26.1"])
-def test_dbt_run_results_is_read_for_ids_and_build_times_only(release: str):
+def test_dbt_run_results_is_read_for_build_metadata_only(release: str):
     table = layout_for(release).tables["dbt_run_results"]
 
     assert set(table.reads) == {
@@ -735,6 +735,7 @@ def test_dbt_run_results_is_read_for_ids_and_build_times_only(release: str):
         "status",
         "execute_started_at",
         "execute_completed_at",
+        "materialization",
         "created_at",
     }
     # The columns that can quote a value are recorded, never read.

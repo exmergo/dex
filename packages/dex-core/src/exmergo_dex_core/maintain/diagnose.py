@@ -176,6 +176,7 @@ def diagnose(
                 ),
                 diag.bisect(item.incident.onset),  # type: ignore[arg-type]
                 others=tuple(incidents),
+                manifest_run=(manifest.get("metadata") or {}).get("invocation_id"),
             )
             for item in work
         ]

@@ -503,11 +503,26 @@ and takes each open incident to a cause, or to none.
     content a passing commit already held never counts; ruled out on
     `same_hash` or `no_seed_in_lineage`. Hashes only, never a row.
   - *The schedule built a parent after its child* (`built_before_parent`):
-    for the tested model and each model it reads directly (a model a test
-    reads beside it, such as a `relationships` test's other side, is a pair
-    only where the tested model reads it), both models' last successful
-    builds, read from
-    Elementary's `dbt_run_results`. The build a run's test read is the one
+    Dex pairs the tested model with each model or seed it reads directly.
+    A `relationships` test's other side is a pair only where the tested model
+    reads it. A view or ephemeral model stores no rows of its own. When the
+    failing run only tested an existing table, the test's manifest can call
+    it a view even though it has not been rebuilt. Dex therefore uses the
+    builds recorded by Elementary to establish which materialization was
+    deployed. For an ephemeral parent, a matching manifest and a child built
+    in that invocation establish it was inlined. An ephemeral tested model
+    is inlined into the test itself. A live parent or child at the failing
+    run rules out the schedule with
+    `parent_reads_live` or `child_reads_live`. A table at both runs keeps its
+    build-order comparison even if the current manifest now calls it a view.
+    If a currently live model lacks sufficient historical materialization,
+    the result is `not_checked` (`parent_materialization_unknown` or
+    `child_materialization_unknown`). An older table build can remain after
+    a model became ephemeral. A model that read live at the passing run has
+    no stored build order to compare (`parent_materialization_changed` or
+    `child_materialization_changed`).
+    For other pairs, Dex reads the last successful model build or seed load
+    from Elementary's `dbt_run_results`. The build a run's test read is the one
     that run made itself, else the newest that completed before the run
     started. Confirmed where, at the last passing run, the parent's build
     completed before the child's started, and at the first failing run it
@@ -516,9 +531,9 @@ and takes each open incident to a cause, or to none.
     (`parent_first`) or the order was already reversed at the last pass
     (`order_unchanged`). `not_checked` where Elementary's tables were not
     read or `dbt_run_results` does not hold build times Dex can read
-    (`no_run_times`), or a model has no recorded build (`no_build_recorded`).
-    The read is one bounded statement (ids and execution times of successful
-    model rows, never `compiled_code`, `message` or `adapter_response`, which
+    (`no_run_times`), or a model or seed has no recorded build (`no_build_recorded`).
+    The read is one bounded statement (ids, execution times and materializations of successful
+    model or seed rows, never `compiled_code`, `message` or `adapter_response`, which
     a profile withholds), through the query firewall and priced into the
     checks' one handshake. Where the grain checks fit what the ceiling has
     left and the two together do not, the grain checks run and the read alone

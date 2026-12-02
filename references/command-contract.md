@@ -1006,8 +1006,8 @@ dex maintain diagnose [<models>] [--invocations N]
                                      is built from, then maintain verify on the changed models),
                                      package_upgraded (package-lock.yml's pins at the two commits),
                                      seed_edited (the seed file's git hash at the two commits),
-                                     built_before_parent (a parent model built after its child at the
-                                     failing run and before it at the last pass, from Elementary's
+                                     built_before_parent (a parent model or seed built after its child
+                                     at the failing run and before it at the last pass, from Elementary's
                                      dbt_run_results, priced with the checks) and source_arrived_late
                                      (#1623: for a failing completeness or freshness test, rows of
                                      the failing run's window, by the test's event time, whose

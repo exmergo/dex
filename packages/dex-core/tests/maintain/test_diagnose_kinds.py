@@ -243,6 +243,7 @@ class Shop:
     fct_columns: Sequence[str] = ("order_id", "status_code", "amount", "label")
     snapshot: bool = False
     builds: Callable[[list[Run]], list[tuple]] | None = None
+    manifest: dict[str, Any] = field(default_factory=_manifest)
 
 
 def _runs() -> list[Run]:
@@ -309,7 +310,7 @@ def _build(tmp_path: Path, shop: Shop) -> tuple[Path, Path]:
 
     target = root / "target"
     target.mkdir()
-    (target / "manifest.json").write_text(json.dumps(_manifest()))
+    (target / "manifest.json").write_text(json.dumps(shop.manifest))
     package = root / "dbt_packages" / "elementary"
     package.mkdir(parents=True)
     (package / "dbt_project.yml").write_text(
@@ -334,13 +335,23 @@ def _build(tmp_path: Path, shop: Shop) -> tuple[Path, Path]:
             [sha, run.id],
         )
     _create(con, "dbt_run_results")
-    for row in (shop.builds or _in_order)(runs):
+    for uid, invocation, started, completed, created in (shop.builds or _in_order)(
+        runs
+    ):
         con.execute(
             f"INSERT INTO {SCHEMA}.dbt_run_results "  # noqa: S608
             "(model_execution_id, unique_id, invocation_id, resource_type, status, "
             "execute_started_at, execute_completed_at, created_at) "
-            "VALUES (?, ?, ?, 'model', 'success', ?, ?, ?)",
-            [f"{row[1]}.{row[0]}", row[0], row[1], row[2], row[3], row[4]],
+            "VALUES (?, ?, ?, ?, 'success', ?, ?, ?)",
+            [
+                f"{invocation}.{uid}",
+                uid,
+                invocation,
+                uid.split(".")[0],
+                started,
+                completed,
+                created,
+            ],
         )
     con.execute("CREATE SCHEMA raw")
     con.execute(
@@ -382,7 +393,7 @@ def _iso(at: datetime) -> str:
     return at.replace(tzinfo=UTC).isoformat()
 
 
-def _in_order(runs: list[Run]) -> list[tuple]:
+def _in_order(runs: list[Run], *, parent: str = DIM, child: str = FCT) -> list[tuple]:
     """Every run builds the dimension, then the fact, in one invocation."""
 
     rows: list[tuple] = []
@@ -401,7 +412,7 @@ def _in_order(runs: list[Run]) -> list[tuple]:
         fct_start = run.started + timedelta(minutes=2)
         rows.append(
             (
-                DIM,
+                parent,
                 run.id,
                 _iso(dim_start),
                 _iso(dim_start + timedelta(seconds=20)),
@@ -410,7 +421,7 @@ def _in_order(runs: list[Run]) -> list[tuple]:
         )
         rows.append(
             (
-                FCT,
+                child,
                 run.id,
                 _iso(fct_start),
                 _iso(fct_start + timedelta(seconds=20)),
@@ -420,21 +431,23 @@ def _in_order(runs: list[Run]) -> list[tuple]:
     return rows
 
 
-def _split(*, parent_last: bool) -> Callable[[list[Run]], list[tuple]]:
+def _split(
+    *, parent_last: bool, parent: str = DIM, child: str = FCT
+) -> Callable[[list[Run]], list[tuple]]:
     """The first two runs build both in order. The last two only test: the
     fact and the dimension are built by separate jobs before each, the
     dimension after the fact where ``parent_last``, before it otherwise."""
 
     def rows(runs: list[Run]) -> list[tuple]:
-        held = list(_in_order(runs[:2]))
+        held = _in_order(runs[:2], parent=parent, child=child)
         for run in runs[2:]:
             fact_at = run.started - timedelta(minutes=10)
             stg_at = fact_at - timedelta(minutes=1)
             dim_at = run.started - timedelta(minutes=5 if parent_last else 15)
             for uid, at, job in (
                 (STG, stg_at, "f"),
-                (FCT, fact_at, "f"),
-                (DIM, dim_at, "d"),
+                (child, fact_at, "f"),
+                (parent, dim_at, "d"),
             ):
                 held.append(
                     (
@@ -722,6 +735,221 @@ def test_a_dimension_built_before_its_fact_reports_no_cause(tmp_path: Path):
         "dim_status": ("ruled_out", "parent_first"),
         "stg_orders": ("ruled_out", "parent_first"),
     }
+
+
+@pytest.mark.parametrize("materialized", ["view", "ephemeral"])
+def test_a_live_parent_is_ruled_out(tmp_path: Path, materialized: str):
+    manifest = _manifest()
+    manifest["metadata"]["invocation_id"] = "inv-3"
+    manifest["nodes"][DIM]["config"]["materialized"] = materialized
+    builds = _in_order if materialized == "ephemeral" else _split(parent_last=True)
+    root, warehouse = _build(tmp_path, Shop(manifest=manifest, builds=builds))
+    with duckdb.connect(str(warehouse)) as con:
+        con.execute("ALTER TABLE main.dim_status RENAME TO status_codes")
+        if materialized == "view":
+            con.execute(
+                f"UPDATE {SCHEMA}.dbt_run_results SET materialization = 'view' "  # noqa: S608
+                "WHERE unique_id = ?",
+                [DIM],
+            )
+            con.execute(
+                "CREATE VIEW main.dim_status AS SELECT * FROM main.status_codes"
+            )
+        else:
+            con.execute(
+                f"DELETE FROM {SCHEMA}.dbt_run_results WHERE unique_id = ?",  # noqa: S608
+                [DIM],
+            )
+
+    diagnosis = _one(_diagnose(root, warehouse))
+    parents = {
+        c["evidence"]["parent"]: c for c in _kind(diagnosis, "built_before_parent")
+    }
+    held = parents["dim_status"]
+    assert (held["status"], held["reason"]) == ("ruled_out", "parent_reads_live")
+    assert materialized in held["detail"]
+    assert parents["stg_orders"]["reason"] == "parent_first"
+
+
+@pytest.mark.parametrize(
+    ("uid", "current", "status", "reason"),
+    [
+        (DIM, "view", "confirmed", None),
+        (FCT, "view", "confirmed", None),
+        (DIM, "ephemeral", "not_checked", "parent_materialization_unknown"),
+        (FCT, "ephemeral", "ruled_out", "child_reads_live"),
+    ],
+)
+def test_test_only_manifest_does_not_rebuild_the_models(
+    tmp_path: Path, uid: str, current: str, status: str, reason: str | None
+):
+    # inv-3 runs the test against tables built earlier by inv-3-f and inv-3-d.
+    manifest = _manifest()
+    manifest["metadata"]["invocation_id"] = "inv-3"
+    manifest["nodes"][uid]["config"]["materialized"] = current
+    root, warehouse = _build(
+        tmp_path, Shop(manifest=manifest, builds=_split(parent_last=True))
+    )
+    with duckdb.connect(str(warehouse)) as con:
+        con.execute(
+            f"UPDATE {SCHEMA}.dbt_run_results SET materialization = 'table'"  # noqa: S608
+        )
+        assert con.execute(
+            "SELECT table_type FROM information_schema.tables "
+            "WHERE table_schema = 'main' AND table_name = ?",
+            [uid.rsplit(".", 1)[-1]],
+        ).fetchone() == ("BASE TABLE",)
+    candidates = _kind(_one(_diagnose(root, warehouse)), "built_before_parent")
+    pair = next(c for c in candidates if c["evidence"].get("parent") == "dim_status")
+    assert pair["status"] == status
+    if reason:
+        assert pair["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    ("parent", "child", "passing", "failing", "status", "reason"),
+    [
+        ("view", "table", "table", "table", "confirmed", None),
+        ("view", "table", None, "view", "ruled_out", "parent_reads_live"),
+        ("view", "table", None, None, "not_checked", "parent_materialization_unknown"),
+        (
+            "ephemeral",
+            "table",
+            "table",
+            "table",
+            "not_checked",
+            "parent_materialization_unknown",
+        ),
+        (
+            "table",
+            "table",
+            "view",
+            "table",
+            "not_checked",
+            "parent_materialization_changed",
+        ),
+        (
+            "view",
+            "view",
+            "table",
+            "table",
+            "not_checked",
+            "child_materialization_unknown",
+        ),
+    ],
+)
+def test_parent_materialization_at_the_incident(
+    tmp_path: Path,
+    parent: str,
+    child: str,
+    passing: str | None,
+    failing: str | None,
+    status: str,
+    reason: str | None,
+):
+    manifest = _manifest()
+    manifest["metadata"]["invocation_id"] = "later-parse"
+    manifest["nodes"][DIM]["config"]["materialized"] = parent
+    manifest["nodes"][FCT]["config"]["materialized"] = child
+    root, warehouse = _build(
+        tmp_path, Shop(manifest=manifest, builds=_split(parent_last=True))
+    )
+    with duckdb.connect(str(warehouse)) as con:
+        con.execute(
+            f"UPDATE {SCHEMA}.dbt_run_results SET materialization = "  # noqa: S608
+            "CASE WHEN invocation_id IN ('inv-1', 'inv-2') THEN ? ELSE ? END "
+            "WHERE unique_id = ?",
+            [passing, failing, DIM],
+        )
+        if parent == "ephemeral":
+            con.execute(
+                f"DELETE FROM {SCHEMA}.dbt_run_results WHERE unique_id = ? "  # noqa: S608
+                "AND invocation_id NOT IN ('inv-1', 'inv-2')",
+                [DIM],
+            )
+    candidates = _kind(_one(_diagnose(root, warehouse)), "built_before_parent")
+    held = next(c for c in candidates if c["evidence"].get("parent") == "dim_status")
+    assert held["status"] == status
+    if reason:
+        assert held["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    ("materialized", "recorded", "passing", "reason"),
+    [
+        ("table", "table", "table", None),
+        ("view", "table", "table", None),
+        ("view", "view", "view", "child_reads_live"),
+        ("view", "view", None, "child_reads_live"),
+        ("table", "table", "view", "child_materialization_changed"),
+        ("view", None, None, "child_materialization_unknown"),
+        ("ephemeral", None, None, "child_materialization_unknown"),
+        ("ephemeral", "table", "table", "child_materialization_unknown"),
+    ],
+)
+def test_a_late_seed_is_a_cause_only_for_a_stored_child(
+    tmp_path: Path,
+    materialized: str,
+    recorded: str | None,
+    passing: str | None,
+    reason: str | None,
+):
+    test = "test.shop.relationships_dim_status_status_code__status_codes.5e6f7a"
+    manifest = _manifest()
+    manifest["nodes"][DIM]["config"]["materialized"] = materialized
+    manifest["nodes"][test] = _test(
+        test,
+        "relationships",
+        DIM,
+        [SEED, DIM],
+        {"column_name": "status_code", "to": "ref('status_codes')"},
+        column="status_code",
+    )
+
+    root, warehouse = _build(
+        tmp_path,
+        Shop(
+            failing=test,
+            manifest=manifest,
+            builds=_split(parent_last=True, parent=SEED, child=DIM),
+        ),
+    )
+    with duckdb.connect(str(warehouse)) as con:
+        con.execute(
+            f"UPDATE {SCHEMA}.dbt_run_results SET materialization = "  # noqa: S608
+            "CASE WHEN invocation_id IN ('inv-1', 'inv-2') THEN ? ELSE ? END "
+            "WHERE unique_id = ?",
+            [passing, recorded, DIM],
+        )
+        con.execute("ALTER TABLE main.dim_status RENAME TO status_codes")
+        if materialized == "table":
+            con.execute(
+                "CREATE TABLE main.dim_status AS SELECT * FROM main.status_codes"
+            )
+        elif materialized == "view":
+            con.execute(
+                "CREATE VIEW main.dim_status AS SELECT * FROM main.status_codes"
+            )
+        else:
+            con.execute(
+                f"DELETE FROM {SCHEMA}.dbt_run_results WHERE unique_id = ? "  # noqa: S608
+                "AND invocation_id NOT IN ('inv-1', 'inv-2')",
+                [DIM],
+            )
+        con.execute("DELETE FROM main.status_codes WHERE status_code = 1")
+    diagnosis = _one(_diagnose(root, warehouse))
+    if reason:
+        [candidate] = _kind(diagnosis, "built_before_parent")
+        assert (candidate["status"], candidate["reason"]) == (
+            "ruled_out" if reason == "child_reads_live" else "not_checked",
+            reason,
+        )
+        return
+    cause = _the_cause(diagnosis, "built_before_parent")
+    evidence = cause["evidence"]
+    assert (evidence["child"], evidence["parent"]) == ("dim_status", "status_codes")
+    assert evidence["last_passing_run"]["parent"]["invocation_id"] == "inv-2"
+    assert evidence["failing_run"]["parent"]["invocation_id"] == "inv-3-d"
 
 
 def test_with_no_dbt_run_results_the_schedule_is_not_checked(tmp_path: Path):

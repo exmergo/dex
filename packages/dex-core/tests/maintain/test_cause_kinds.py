@@ -211,6 +211,32 @@ def test_a_test_on_one_model_pairs_it_with_each_parent_model():
     )
 
 
+def test_live_parents_do_not_displace_builds_from_the_incident():
+    from exmergo_dex_core.maintain.diagnose_kinds import merged_lineage
+    from exmergo_dex_core.maintain.incidents import Incident
+
+    manifest = _manifest()
+    nodes = manifest["nodes"]
+    live = [f"model.shop.inline_{n}" for n in range(ck.MAX_PAIRS + 1)]
+    for uid in live:
+        nodes[uid] = {"resource_type": "model", "config": {"materialized": "ephemeral"}}
+    nodes["model.shop.fct"]["depends_on"]["nodes"] = [*live, "model.shop.stg"]
+    nodes["test.shop.renamed"] = {
+        "resource_type": "test",
+        "attached_node": "model.shop.dim",
+        "depends_on": {"nodes": ["model.shop.dim"]},
+    }
+    incident = Incident.model_construct(tests=("test.shop.t", "test.shop.renamed"))
+    found = merged_lineage(manifest, incident, ())
+
+    assert found is not None
+    assert len(found.live_pairs) == ck.MAX_PAIRS
+    assert found.pairs == (
+        ("model.shop.fct", "model.shop.stg"),
+        ("model.shop.dim", "seed.shop.codes"),
+    )
+
+
 def test_a_test_the_manifest_does_not_hold_has_no_lineage():
     assert ck.lineage(_manifest(), "test.shop.gone") is None
 
