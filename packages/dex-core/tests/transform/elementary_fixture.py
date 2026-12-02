@@ -661,10 +661,12 @@ MONITORED_SQL = (
 #: the time column gives ``volume_anomalies`` and ``freshness_anomalies``, its
 #: deadline a ``data_freshness_sla``, ``band`` a ``dimension_anomalies``, the
 #: additive measure and the fraction a ``column_anomalies`` each, and the
-#: population the ``where_expression`` every one of them carries.
+#: population the ``where_expression`` every one of them carries. The population
+#: keeps ``large`` and drops ``small``, so a metric measured without the filter
+#: counts rows a filtered one does not.
 MONITORED_DECLARATION = {
     "model": "orders_monitored",
-    "population": {"filters": [{"column": "band", "includes": ["large", "small"]}]},
+    "population": {"filters": [{"column": "band", "includes": ["large"]}]},
     "columns": {
         "ordered_at": {
             "role": "time",
@@ -678,7 +680,7 @@ MONITORED_DECLARATION = {
 
 #: The ``where_expression`` the population gives, written alike on DuckDB and
 #: Postgres.
-MONITORED_WHERE = "band in ('large', 'small')"
+MONITORED_WHERE = "band in ('large')"
 
 #: Each anomaly row: its test, the column the test sits under (``None`` for a
 #: test on the model), and the metrics the package records for it.
@@ -699,13 +701,16 @@ MONITOR_ROWS = {
 class MonitoredBuild:
     """What one build of the monitored model left: the release the gate read
     from the installed package, the ``data.monitors`` rows, the status of each
-    monitor test dbt ran by ``(test, column_name)``, and each metric the
-    package recorded for the model as ``(column, metric, where_expression)``."""
+    monitor test dbt ran by ``(test, column_name)``, each metric the package
+    recorded for the model as ``(column, metric, where_expression)``, and each
+    ``row_count`` bucket it recorded as ``(recorded, population rows, all rows)``,
+    the last two counted in the model over the bucket's time range."""
 
     release: str | None
     rows: list[dict]
     tests: dict[tuple[str, str | None], str]
     metrics: set[tuple[str | None, str, str | None]]
+    row_counts: list[tuple[float, int, int]]
 
 
 def build_monitored(
@@ -774,23 +779,37 @@ def build_monitored(
     schema = ELEMENTARY_SCHEMA if postgres is None else postgres.elementary_schema
     columns = "full_table_name, column_name, metric_name, metric_properties"
     sql = f"select {columns} from {schema}.data_monitoring_metrics"  # noqa: S608
+    relation = f"{'main' if postgres is None else postgres.schema}.{model}"
+    # Each recorded `row_count` beside the population's rows and every row in
+    # its bucket, counted in the model the monitors read.
+    bucket = "o.ordered_at >= m.bucket_start and o.ordered_at < m.bucket_end"
+    rows_in = f"(select count(*) from {relation} o where {bucket}"  # noqa: S608
+    counted = (
+        f"select m.metric_value, {rows_in} and o.band = 'large'), {rows_in})"  # noqa: S608
+        f" from {schema}.data_monitoring_metrics m where m.metric_name = 'row_count'"
+        f" and lower(m.full_table_name) like '%.{model}'"
+    )
     if postgres is None:
         duckdb = pytest.importorskip("duckdb")
         con = duckdb.connect(str(tmp_path / "dev.duckdb"), read_only=True)
         try:
             recorded = con.execute(sql).fetchall()
+            row_counts = con.execute(counted).fetchall()
         finally:
             con.close()
     else:
         psycopg = pytest.importorskip("psycopg")
         with psycopg.connect(dsn) as pg:
             recorded = pg.execute(sql).fetchall()
+            row_counts = pg.execute(counted).fetchall()
     metrics = {
         (column, metric, json.loads(properties).get("where_expression"))
         for table, column, metric, properties in recorded
         if table.lower().endswith(f".{model}")
     }
-    return MonitoredBuild(gate.release, rows, tests, metrics)
+    return MonitoredBuild(
+        gate.release, rows, tests, metrics, [tuple(r) for r in row_counts]
+    )
 
 
 def _row(build: MonitoredBuild, test: str, column: str | None) -> dict:
@@ -835,8 +854,9 @@ def check_sla_row(build: MonitoredBuild) -> None:
 
 def check_where_row(build: MonitoredBuild) -> None:
     """Every monitor written carries the population's ``where_expression``, one
-    test was built for each, and every metric the package recorded for the
-    model was measured under it."""
+    test was built for each, every metric the package recorded for the model
+    names it, and each ``row_count`` the package recorded counts the population's
+    rows in its bucket, not every row there."""
 
     added = [r for r in build.rows if r["status"] == "added"]
     assert added
@@ -844,3 +864,6 @@ def check_where_row(build: MonitoredBuild) -> None:
     assert len(build.tests) == len(added)
     assert build.metrics
     assert {where for _, _, where in build.metrics} == {MONITORED_WHERE}
+    assert build.row_counts
+    assert all(recorded == kept for recorded, kept, _ in build.row_counts)
+    assert any(kept < every for _, kept, every in build.row_counts)
