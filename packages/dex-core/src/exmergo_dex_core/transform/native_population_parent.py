@@ -120,10 +120,17 @@ def _dbt_parent_resolvable(
     files = {path: source.content for path, source in view.files.items()}
     parent_sql = _model_sql_path(files, view.model_paths, parent_model)
     if parent_sql is not None:
-        from ..adapters import get_dialect
+        # The existence-only probe also supports engines without a connector
+        # or config. A configured connector still takes precedence over the
+        # parser's default whenever column parsing is available.
+        connector = getattr(engine, "connector", None) or getattr(
+            getattr(engine, "config", None), "connector", None
+        )
+        dialect = None
+        if connector:
+            from ..adapters import get_dialect
 
-        connector = engine.connector or engine.config.connector
-        dialect = get_dialect(connector) if connector else None
+            dialect = get_dialect(connector)
         produced = _select_columns_if_available(files[parent_sql], dialect=dialect)
         if produced is None:
             return True
