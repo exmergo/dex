@@ -45,7 +45,11 @@ One vendor today, the Elementary dbt package, and five mapping rows:
   own order (:data:`COLUMN_MONITOR_ORDER`), never two. With no list the
   package would run its defaults, some of which mean nothing for some
   columns, so the list is always written. A column Dex flags as personal
-  data gets none: the monitors store its values.
+  data gets none: the monitors store its values. A column whose cached
+  profile types it as non-numeric gets none either (#1670): the package's
+  numeric monitors compute no metric on it, so one written there would
+  always pass. A column the cache has not profiled keeps today's behaviour
+  and its row names the ``explore profile`` that would settle its type.
 
 * a time column declaring a daily deadline, ``freshness: {deadline,
   timezone, days}`` (#1486), becomes an ``elementary.data_freshness_sla`` on
@@ -84,7 +88,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -187,6 +191,10 @@ DOMAIN_TOO_LARGE = "domain_too_large"
 NOT_PROFILED = "not_profiled"
 PROFILE_AMBIGUOUS = "profile_ambiguous"
 PII_FLAGGED = "pii_flagged"
+#: Why a column monitor was not written (#1670): the cached profile's
+#: ``data_type`` is not numeric, so the package's numeric monitors would
+#: compute no metric on the column and always pass.
+NOT_NUMERIC = "not_numeric"
 
 #: The declaration field a ``where_expression`` is written from.
 FILTER_FIELD = "population.filters"
@@ -728,7 +736,14 @@ class DomainReading:
     model's name matches several cached relations, which no profile run
     settles). ``pii`` is whether the cached profile flags the column, at any
     confidence, after ``pii_overrides``. ``command`` is the ``explore profile``
-    that would supply a count, where one can.
+    that would supply a count where one is missing, or refresh the cached
+    profile where one exists. ``data_type`` is the cached profile's type,
+    where the profile names one: a count is not required to know the type, so
+    a profile without one still carries it. ``typed_by`` is the version's
+    reading that supplied ``data_type``, where it is not this reading: the
+    profile that typed the column, so a row naming the type names that
+    profile and its refresh command, while the count and status stay this
+    reading's.
     """
 
     status: str
@@ -739,6 +754,8 @@ class DomainReading:
     profiled_at: str | None = None
     command: str | None = None
     detail: str | None = None
+    data_type: str | None = None
+    typed_by: DomainReading | None = None
 
 
 @dataclass
@@ -771,10 +788,15 @@ class Domains:
         A versioned model's bare name is its shared entry, whose tests every
         version inherits, so each version's relation is read and the column
         qualifies only where it does on all of them: flagged on any is flagged,
-        unread on any is unread, and the count is the largest.
+        unread on any is unread, and the count is the largest. A non-numeric
+        type on any version withholds the shared monitor, while the count
+        stays the largest: the type is aggregated across versions separately
+        from the reading the count selects, and the reading that typed the
+        column is kept as ``typed_by``.
         """
 
         from .. import model_versions as mv
+        from ..explore.profile import is_numeric_type
 
         base, version = mv.split_label(model)
         versions = _version_relations(self.files, base)
@@ -789,10 +811,40 @@ class Domains:
             for reading in readings:
                 if reading.pii:
                     return reading
+            # A non-numeric type known on any version withholds the shared
+            # monitor, even where another version is unread: the type is
+            # aggregated across versions separately from the reading the
+            # count selects, so it is collected before the unread reading
+            # is returned, and the unread reading keeps its status and
+            # profile command. The reading that typed the column is kept
+            # as ``typed_by``, so a row naming the type names that
+            # profile and its refresh command, not the unread one's.
+            non_numeric = next(
+                (
+                    reading
+                    for reading in readings
+                    if reading.data_type is not None
+                    and not is_numeric_type(reading.data_type)
+                ),
+                None,
+            )
             for reading in readings:
                 if reading.status != MEASURED:
-                    return reading
-            return max(readings, key=lambda r: r.distinct_count or 0)
+                    if non_numeric is None:
+                        return reading
+                    return replace(
+                        reading,
+                        data_type=non_numeric.data_type,
+                        typed_by=non_numeric,
+                    )
+            largest = max(readings, key=lambda r: r.distinct_count or 0)
+            if non_numeric is not None:
+                return replace(
+                    largest,
+                    data_type=non_numeric.data_type,
+                    typed_by=non_numeric,
+                )
+            return largest
         from .drafting import _alias_of_model
 
         relation = _alias_of_model(self.files, self.model_paths, base) or base
@@ -852,6 +904,7 @@ class Domains:
                     else f"the cached profile of {dataset.identifier} holds no "
                     f"distinct count for '{column}'"
                 ),
+                data_type=profile.data_type if profile is not None else None,
             )
         distinct, exact = profile.distinct_count, profile.distinct_count_exact
         domain = profile.value_domain
@@ -867,6 +920,10 @@ class Domains:
             pii=profile.pii is not None,
             identifier=dataset.identifier,
             profiled_at=dataset.profiled_at,
+            data_type=profile.data_type,
+            # A measured profile can still go stale: the command that would
+            # refresh it, for a row the cached type withholds (#1683 review).
+            command=self._profile_again(dataset.identifier),
         )
 
     def _profile_again(self, identifier: str) -> str:
@@ -1160,8 +1217,13 @@ def _column_monitors(
     monitors (#1485, #1591; :func:`column_sources`), each withheld where it
     does not qualify. The checks run in this order, so the reason given is
     the first that holds: the column is output, there is one time column and
-    the model outputs it, the column is not personal data, and the population
-    filter can be written."""
+    the model outputs it, the column is not personal data, its cached type
+    is numeric where the cache types it (#1670), and the population filter
+    can be written. A column the cache has not profiled keeps today's
+    behaviour: the monitor is written, and its row names the profile that
+    would settle its type."""
+
+    from ..explore.profile import is_numeric_type
 
     model = declaration.model
     timestamp = times[0] if len(times) == 1 else None
@@ -1170,6 +1232,7 @@ def _column_monitors(
         sources = column_sources(name, column)
         if not sources:
             continue
+        reading = domains.read(model, name) if domains is not None else None
         withheld: str | None = None
         if outputs is not None and name.lower() not in outputs:
             withheld = COLUMN_NOT_OUTPUT
@@ -1180,11 +1243,15 @@ def _column_monitors(
         elif outputs is not None and timestamp.lower() not in outputs:
             withheld = COLUMN_NOT_OUTPUT
         elif name.lower() in marked or (
-            domains.read(model, name).pii
-            if domains is not None
-            else _named_as_pii(name)
+            reading.pii if reading is not None else _named_as_pii(name)
         ):
             withheld = PII_FLAGGED
+        elif (
+            reading is not None
+            and reading.data_type is not None
+            and not is_numeric_type(reading.data_type)
+        ):
+            withheld = NOT_NUMERIC
         else:
             withheld = unwritable
         out.append(
@@ -1198,6 +1265,7 @@ def _column_monitors(
                 column=name,
                 monitors=union(sources),
                 sources=tuple(sources),
+                domain=reading,
             )
         )
     return out
@@ -1228,6 +1296,9 @@ def planned(
     Each column whose unit or additivity gives monitors gives one
     ``column_anomalies`` on it (#1485, #1591; :func:`_column_monitors`), on the
     same time column rule, listed under the column rather than the model.
+    Read against ``domains`` where there is one (#1670): a non-numeric
+    cached type withholds it as ``not_numeric``, and a column the cache has
+    not profiled keeps today's behaviour.
 
     Each time column declaring a ``freshness.deadline`` gives a
     ``data_freshness_sla`` on it (#1486; :func:`_sla_monitors`), withheld
@@ -1703,6 +1774,55 @@ def _domain_fields(monitor: Monitor) -> dict[str, Any]:
     return out
 
 
+def _column_domain_fields(monitor: Monitor) -> dict[str, Any]:
+    """What the cache said about a column monitor's column (#1670): the
+    profile that decided it, where the cache typed it, and the profile that
+    would settle its type, where the cache has not. A withheld `not_numeric`
+    row names the cached type, the profile that typed it and the profile
+    that would refresh it, so a stale cache is visible (#1683 review); a
+    written monitor on a column whose type is unsettled names the profile
+    that would settle it, as a dimension row does (#1484); a written monitor
+    whose type the cache already settled names the profile it has, never a
+    refresh, since a column monitor reads no count."""
+
+    reading = monitor.domain
+    if reading is None:
+        return {}
+    if monitor.withheld == NOT_NUMERIC:
+        out: dict[str, Any] = {}
+        if reading.data_type is not None:
+            out["data_type"] = reading.data_type
+        # The type came from the reading that typed the column, so the row
+        # names that profile and its refresh command: refreshing the
+        # profile that supplied the largest count would not update the
+        # evidence that withheld the monitor.
+        typed = reading.typed_by if reading.typed_by is not None else reading
+        if typed.identifier is not None:
+            out["profile"] = {
+                "identifier": typed.identifier,
+                "profiled_at": typed.profiled_at,
+            }
+        if typed.command is not None:
+            out["command"] = typed.command
+        return out
+    if monitor.withheld is not None:
+        return {}
+    if reading.status not in _DOMAIN_UNREAD:
+        return {}
+    out: dict[str, Any] = {}
+    if reading.identifier is not None:
+        out["profile"] = {
+            "identifier": reading.identifier,
+            "profiled_at": reading.profiled_at,
+        }
+    if reading.data_type is None:
+        if reading.command is not None:
+            out["command"] = reading.command
+        if reading.detail is not None:
+            out["detail"] = reading.detail
+    return out
+
+
 def decide(
     content: str | None,
     declaration: Declaration,
@@ -1745,6 +1865,7 @@ def decide(
                 {"field": source, "monitors": list(given)}
                 for source, given in monitor.sources
             ]
+            row.update(_column_domain_fields(monitor))
 
         here = (
             column_tests(content, declaration.model, monitor.column)
@@ -1932,7 +2053,7 @@ def _stale_dimension(
 
 #: Why a column no longer gives its column monitor at all, so one Dex wrote
 #: on it earlier is stale on the column itself.
-_COLUMN_GONE = (PII_FLAGGED, COLUMN_NOT_OUTPUT)
+_COLUMN_GONE = (PII_FLAGGED, COLUMN_NOT_OUTPUT, NOT_NUMERIC)
 
 
 def _stale_column(
@@ -1945,8 +2066,9 @@ def _stale_column(
     """The ``stale`` row for a ``column_anomalies`` Dex wrote on ``column``
     that the declaration no longer gives (#1485, #1591). ``changed`` is
     ``column`` where the column no longer gives one (its unit and additivity
-    give no monitor, it is now flagged as personal data, or the model no
-    longer outputs it), ``column_anomalies`` where the monitor list moved
+    give no monitor, it is now flagged as personal data, its cached type is
+    not numeric, or the model no longer outputs it), ``column_anomalies``
+    where the monitor list moved
     (the unit or the additivity changed), ``timestamp_column`` where the
     model's time column moved, and ``where_expression`` where only the
     population moved."""
@@ -2084,6 +2206,7 @@ _COLUMN_CAUSE = {
     ),
     PII_FLAGGED: "the column is now flagged as personal data",
     COLUMN_NOT_OUTPUT: "the model no longer outputs the column",
+    NOT_NUMERIC: "the column's cached type is not numeric",
 }
 
 
