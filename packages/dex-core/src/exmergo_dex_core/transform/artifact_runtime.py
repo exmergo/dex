@@ -533,9 +533,7 @@ def readable_artifact_dir(project_root: Path | str) -> Path:
 #: dbt commands that attempt to build nodes. A ``compile``, ``parse`` or ``ls``
 #: writes ``run_results.json`` too (Dex prices a build with a compile), and its
 #: ``success`` says a node compiled, not that its relation was rebuilt.
-BUILDING_COMMANDS = frozenset(
-    {"build", "retry", "run", "seed", "snapshot", "test"}
-)
+BUILDING_COMMANDS = frozenset({"build", "retry", "run", "seed", "snapshot", "test"})
 _BUILDING_COMMANDS = BUILDING_COMMANDS
 
 
