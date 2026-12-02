@@ -16,9 +16,11 @@ from exmergo_dex_core.transform.declarations import (
 )
 from exmergo_dex_core.transform.package_overrides import (
     documented_overrides,
+    is_target_dependent,
+    package_enabled,
     package_models,
 )
-from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+from exmergo_dex_core.transform.plans import EditKind, EditOp, PlanEdit, PlanError
 
 DISABLED = "models:\n  tiny_pkg:\n    pkg_task:\n      +enabled: false\n"
 ENTRY = "version: 2\nmodels:\n  - name: pkg_task\n    description: From the vendor.\n"
@@ -228,3 +230,133 @@ def test_a_python_override_under_a_model_path_the_plan_adds_is_found(tmp_path):
         refuse_package_documented_entries(
             view, [project, _entry_edit("models/mine.yml")]
         )
+
+
+def test_package_enabled_target_dependent_expression_without_evidence_is_unknown():
+    """A target-dependent enablement expression without target evidence is unknown."""
+    from exmergo_dex_core.transform.elementary_install import enabled_expression
+
+    cfg = {"tiny_pkg": {"+enabled": enabled_expression("dev")}}
+    assert package_enabled(cfg, "tiny_pkg", ["pkg_task"]) is None
+    # Literal true and false keep their existing meaning
+    assert (
+        package_enabled({"tiny_pkg": {"+enabled": True}}, "tiny_pkg", ["pkg_task"])
+        is True
+    )
+    assert (
+        package_enabled({"tiny_pkg": {"+enabled": False}}, "tiny_pkg", ["pkg_task"])
+        is False
+    )
+
+
+def test_package_enabled_installer_expression_with_target_matched_evidence():
+    """Only literal target.name comparisons resolve when target is given."""
+    from exmergo_dex_core.transform.elementary_install import enabled_expression
+
+    ne_cfg = {"tiny_pkg": {"+enabled": enabled_expression("dev")}}
+    assert package_enabled(ne_cfg, "tiny_pkg", ["pkg_task"]) is None
+    assert package_enabled(ne_cfg, "tiny_pkg", ["pkg_task"], target="dev") is False
+    assert package_enabled(ne_cfg, "tiny_pkg", ["pkg_task"], target="prod") is True
+
+    eq_cfg = {"tiny_pkg": {"+enabled": "{{ target.name == 'prod' }}"}}
+    assert package_enabled(eq_cfg, "tiny_pkg", ["pkg_task"]) is None
+    assert package_enabled(eq_cfg, "tiny_pkg", ["pkg_task"], target="prod") is True
+    assert package_enabled(eq_cfg, "tiny_pkg", ["pkg_task"], target="dev") is False
+
+    # Double quotes and Jinja whitespace-trim markers also resolve
+    trim_cfg = {"tiny_pkg": {"+enabled": '{{- target.name == "prod" -}}'}}
+    assert package_enabled(trim_cfg, "tiny_pkg", ["pkg_task"], target="prod") is True
+    assert package_enabled(trim_cfg, "tiny_pkg", ["pkg_task"], target="dev") is False
+
+    # Mismatched quotes do not match and stay unknown
+    bad_quotes = {"tiny_pkg": {"+enabled": "{{ target.name == 'prod\" }}"}}
+    assert package_enabled(bad_quotes, "tiny_pkg", ["pkg_task"], target="prod") is None
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "{{ target.type | default('duckdb') == 'duckdb' }}",
+        "{{ target.get('type', 'duckdb') == 'duckdb' }}",
+        "{{ ''.__class__.__mro__ }}",
+        "{{ var('on', true) }}",
+        "{% if target.name == 'prod' %}true{% else %}false{% endif %}",
+        "{{ target.name == '\\x64ev' }}",
+        "{{ target.name != '\\x64ev' }}",
+    ],
+)
+def test_package_enabled_non_target_name_or_dynamic_jinja_stays_unknown(expr: str):
+    """Any Jinja other than a literal target.name comparison returns unknown."""
+    cfg = {"tiny_pkg": {"+enabled": expr}}
+    assert package_enabled(cfg, "tiny_pkg", ["pkg_task"], target="dev") is None
+    assert package_enabled(cfg, "tiny_pkg", ["pkg_task"], target="prod") is None
+
+
+def test_is_target_dependent_detects_jinja_only():
+    assert is_target_dependent("{{ target.name != 'dev' }}") is True
+    assert is_target_dependent("{% if true %}false{% endif %}") is True
+    assert is_target_dependent(True) is False
+    assert is_target_dependent(False) is False
+    assert is_target_dependent(None) is False
+    assert is_target_dependent("plain_text") is False
+
+
+def test_documented_overrides_unknown_package_availability_is_not_an_override(tmp_path):
+    """Unknown package availability is not treated as a documented override."""
+    from exmergo_dex_core.transform.elementary_install import enabled_expression
+
+    expr = enabled_expression("dev")
+    target_dep = f'models:\n  tiny_pkg:\n    +enabled: "{expr}"\n'
+    root = _project(tmp_path / "p", project_models=target_dep)
+    assert documented_overrides(root, {"pkg_task"}, _yml(root)) == {}
+    [found] = documented_overrides(
+        root, {"pkg_task"}, _yml(root), target="dev"
+    ).values()
+    assert found.model == "pkg_task"
+
+
+def test_delete_guard_refuses_when_package_availability_is_unknown(tmp_path):
+    """Unknown availability cannot establish that a surviving reference is satisfied."""
+    from exmergo_dex_core.transform.elementary_install import enabled_expression
+    from exmergo_dex_core.transform.plans import validate_deletions
+
+    expr = enabled_expression("dev")
+    target_dep = f'models:\n  tiny_pkg:\n    +enabled: "{expr}"\n'
+    root = _project(tmp_path / "p", project_models=target_dep)
+    (root / ".dex").mkdir()
+    (root / ".dex" / "config.yml").write_text("dbt_target: prod\n", encoding="utf-8")
+    (root / "models" / "downstream.sql").write_text(
+        "select * from {{ ref('pkg_task') }}\n"
+    )
+
+    delete_edit = PlanEdit(
+        path="models/pkg_task.sql",
+        kind=EditKind.MODEL_SQL,
+        op=EditOp.DELETE,
+    )
+
+    # 1. Without manifest: target-dependent availability stays unknown for deletions
+    view = load_project(root)
+    with pytest.raises(PlanError) as exc_info:
+        validate_deletions(view, [delete_edit])
+    assert "still references pkg_task" in str(exc_info.value)
+
+    # 2. Even with a real dbt manifest (no target_name field) and dbt_target: prod
+    dbt_view = view.model_copy(
+        update={"manifest": {"metadata": {"adapter_type": "duckdb"}}}
+    )
+    with pytest.raises(PlanError) as exc_manifest:
+        validate_deletions(dbt_view, [delete_edit])
+    assert "still references pkg_task" in str(exc_manifest.value)
+
+    # 3. Literal +enabled: true still satisfies the surviving ref, literal false refuses
+    (root / "dbt_project.yml").write_text(
+        _yml(root).replace(f'"{expr}"', "true"), encoding="utf-8"
+    )
+    assert validate_deletions(load_project(root), [delete_edit]) == []
+
+    (root / "dbt_project.yml").write_text(
+        _yml(root).replace("true", "false"), encoding="utf-8"
+    )
+    with pytest.raises(PlanError):
+        validate_deletions(load_project(root), [delete_edit])

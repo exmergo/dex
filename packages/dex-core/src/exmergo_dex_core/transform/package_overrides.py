@@ -19,6 +19,7 @@ YAML. Nothing here opens a connection or runs dbt.
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +34,7 @@ class PackageModel:
 
     package: str
     name: str
-    enabled: bool
+    enabled: bool | None
 
 
 @dataclass(frozen=True)
@@ -87,17 +88,54 @@ def package_custom_schema(
     return custom
 
 
+_TARGET_NAME_COMPARE = re.compile(
+    r"""^\{\{[-+]?\s*target\.name\s*(==|!=)\s*(['"])([^'"\\]*)\2\s*[-+]?\}\}$"""
+)
+
+
+def is_target_dependent(val: Any) -> bool:
+    """Whether ``val`` is a Jinja expression (dynamic or target-dependent)."""
+    if not isinstance(val, str):
+        return False
+    return "{{" in val or "{%" in val
+
+
+def resolve_target_enabled(
+    expr: str,
+    *,
+    target: str | None = None,
+) -> bool | None:
+    """Resolve a target-name enablement expression against ``target``.
+
+    Only literal ``target.name == '<name>'`` and ``target.name != '<name>'``
+    comparisons are evaluated; when ``target`` is absent or the expression has
+    any other shape, returns ``None`` (unknown).
+    """
+    if target is None:
+        return None
+    match = _TARGET_NAME_COMPARE.match(expr.strip())
+    if match is None:
+        return None
+    operator, _, literal = match.groups()
+    return (target == literal) if operator == "==" else (target != literal)
+
+
 def package_enabled(
-    project_config: Mapping[str, Any], package: str, parts: Iterable[str]
-) -> bool:
+    project_config: Mapping[str, Any],
+    package: str,
+    parts: Iterable[str],
+    *,
+    target: str | None = None,
+) -> bool | None:
     """Whether the project leaves a package model enabled.
 
     dbt reads ``enabled`` from the most specific level of
     ``models.<package>.<folder>...<model>``, and that is what is read here.
-    Package SQL that disables itself with ``config(enabled=false)`` is not read.
+    Literal true and false keep their existing meaning. Target-dependent
+    expressions without a matching target comparison return ``None``.
     """
 
-    state = True
+    state: bool | None = True
     level: Any = project_config.get(package)
     for part in [None, *parts]:
         if part is not None:
@@ -105,8 +143,12 @@ def package_enabled(
         if not isinstance(level, dict):
             break
         for key in ("+enabled", "enabled"):
-            if isinstance(level.get(key), bool):
-                state = level[key]
+            if key in level:
+                raw = level[key]
+                if isinstance(raw, bool):
+                    state = raw
+                elif is_target_dependent(raw):
+                    state = resolve_target_enabled(raw, target=target)
     return state
 
 
@@ -138,7 +180,11 @@ def _installed(root: Path) -> list[tuple[str, Path, list[Path]]]:
 
 
 def package_models(
-    root: Path | str, names: set[str], project_yml: str | None
+    root: Path | str,
+    names: set[str],
+    project_yml: str | None,
+    *,
+    target: str | None = None,
 ) -> list[PackageModel]:
     """The installed package models named in ``names``, with whether the
     project's ``dbt_project.yml`` (``project_yml``, the text after a plan)
@@ -159,7 +205,10 @@ def package_models(
                         package=package,
                         name=path.stem,
                         enabled=package_enabled(
-                            project_config, package, [*folders, path.stem]
+                            project_config,
+                            package,
+                            [*folders, path.stem],
+                            target=target,
                         ),
                     )
                 )
@@ -191,7 +240,11 @@ def _documented(directory: Path, roots: list[Path], names: set[str]) -> dict[str
 
 
 def documented_overrides(
-    root: Path | str, models: Iterable[str], project_yml: str | None
+    root: Path | str,
+    models: Iterable[str],
+    project_yml: str | None,
+    *,
+    target: str | None = None,
 ) -> dict[str, DocumentedOverride]:
     """The project models in ``models`` that override a package model the
     package documents, by model name.
@@ -215,7 +268,15 @@ def documented_overrides(
                 if path.suffix not in (".sql", ".py") or path.stem not in names:
                     continue
                 folders = list(path.relative_to(base).parent.parts)
-                if not package_enabled(project_config, package, [*folders, path.stem]):
+                if (
+                    package_enabled(
+                        project_config,
+                        package,
+                        [*folders, path.stem],
+                        target=target,
+                    )
+                    is False
+                ):
                     disabled.add(path.stem)
         if not disabled:
             continue

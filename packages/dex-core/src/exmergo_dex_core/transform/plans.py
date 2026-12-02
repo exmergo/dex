@@ -909,7 +909,7 @@ def _package_models_restored(
             text = (root / "dbt_project.yml").read_text(encoding="utf-8")
     restored: dict[str, str] = {}
     for model in package_models(root, names, text):
-        if model.enabled:
+        if model.enabled is True:
             restored.setdefault(model.name, model.package)
     return restored
 
