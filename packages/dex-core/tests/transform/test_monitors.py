@@ -140,6 +140,34 @@ def _project(enabled: str | None) -> str:
             "prod",
             (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
         ),
+        # Jinja reads a parenthesised item with no comma as a string, so `in`
+        # is a substring test there (#1686): unread, whatever the target.
+        (
+            "\"{{ target.name not in ('nonprod') }}\"",
+            "prod",
+            (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
+        ),
+        (
+            "\"{{ target.name in ('prod') }}\"",
+            "pro",
+            (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
+        ),
+        (
+            "\"{{ target.name in ('prod') }}\"",
+            None,
+            (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
+        ),
+        # A trailing comma makes it a tuple, and a list is a list: both are read.
+        (
+            "\"{{ target.name not in ('nonprod',) }}\"",
+            "prod",
+            (mon.ENABLED, mon.TARGET_EXPRESSION),
+        ),
+        (
+            "\"{{ target.name in ['nonprod'] }}\"",
+            "prod",
+            (mon.DISABLED, mon.TARGET_EXPRESSION),
+        ),
     ],
 )
 def test_production_is_read_from_the_repository_with_the_prod_target(
