@@ -414,6 +414,13 @@ hold the longer run history.
 - **Read alone, dbt's run results never close an incident.** The next build
   overwrites the file, so a fixed failure drops out of it rather than reading as
   two passes.
+- **A test a failed parent left unobserved is named** (#1659). When a model
+  fails to build, dbt skips its tests: each reads unobserved, so no incident
+  opens, and the model's own error is in none, since a subject is a test. Each
+  selected test whose latest build skipped it because a parent failed gets a
+  note naming the failed node and the run, read as `maintain verify`'s build
+  status reads it (`node_skipped`, walked back through skipped parents to the
+  one that failed), so an empty list is not read as a healthy project.
 
 ### `dex maintain diagnose`
 
@@ -590,6 +597,12 @@ and takes each open incident to a cause, or to none.
   its limit (`lineage_truncated`) or the range's commits were listed in part
   (`range_truncated`), with the rule-out it would have been under
   `would_rule_out`.
+- **A test a failed parent skipped** (`parent_build_failed`, #1659). Where
+  the latest build skipped an open incident's test because a parent failed,
+  the diagnosis carries a `not_checked` candidate (`skipped_by_failed_parent`)
+  from `maintain verify`'s build status (`node_skipped`): the failed node under
+  `evidence.caused_by` and the run it was read from under `evidence.run`. The
+  run did not reach the test, so it cannot say whether the test still fails.
 - **No cause is an answer.** `verdict` is `cause`, `several` (each named, none
   preferred) or `no_cause`. With no confirmed candidate the answer is
   `ruled_out` and `unseen`; the most likely candidate is never named as the
