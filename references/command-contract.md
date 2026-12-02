@@ -349,6 +349,19 @@ dex init [<name>]                -> complete project setup: new dbt-backed Dex p
                                      (source_allowlist, elementary_schema) with
                                      blocking: false: a non-blocking input leaves init
                                      ok, and only blocking inputs make it an error.
+                                     data.prod_target proposes dbt_prod_target from the
+                                     profile's output names alone, never an output's
+                                     fields (#1658): an output beside the dev target
+                                     whose name transform build refuses as production
+                                     (prod, production, prd, live, release, main, any
+                                     case). One is `proposed` (target and the `dex config
+                                     set dbt_prod_target ... --comment` that sets it,
+                                     never written by init); several are `unresolved`
+                                     (reason_code `several_candidates`, each listed
+                                     under candidates, none chosen). Either adds the
+                                     missing input dbt_prod_target with blocking: false.
+                                     null where dbt_prod_target is already set or no
+                                     output looks like production.
 dex transform init "<name>"       -> legacy bootstrap of a dbt project skeleton; requires an explicit
                                      --connector (never defaults); refuses if a project exists;
                                      --layered-schemas routes staging/intermediate/marts to their
