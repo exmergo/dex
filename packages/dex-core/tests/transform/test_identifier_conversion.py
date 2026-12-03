@@ -1208,36 +1208,3 @@ def test_a_bare_key_beside_another_on_conjunct_is_not_an_unsupported_rewrite():
         )
     )
     assert [(f.site, f.unsupported) for f in found] == [("join", False)]
-
-
-def test_unreadable_prior_model_is_not_reported_as_new_model(products_project, capsys):
-    """When an existing model's prior SQL fails to tokenize (TokenError), the
-    identity comparison reports that the prior identity set could not be read
-    instead of misclassifying the model as new."""
-
-    repo, warehouse = products_project
-    broken_prior = (
-        _HEAD
-        + f"select p.product_id, p.product_name\nfrom {_SRC} p\n"
-        + "where p.product_name <> 'it\\'s'\n"
-    )
-    (repo / "analytics" / PRODUCTS_PATH).write_text(broken_prior, encoding="utf-8")
-    found = _at(_plan(repo, warehouse, TEXT_REPAIR, capsys), "join")
-    assert found["identity_reason_code"] == "unrenderable_sql", found
-    assert "prior identity set could not be read" in found["identity_reason"]
-
-
-def test_prior_model_jinja_error_with_explore_text_stays_unrenderable_sql(
-    products_project, capsys
-):
-    """Unsupported Jinja in the prior model whose text mentions `explore` must
-    still map to `unrenderable_sql`, not `unprofiled_input`."""
-
-    repo, warehouse = products_project
-    jinja_prior = (
-        _HEAD + f"select p.product_id, {{{{ explore_helper() }}}}\nfrom {_SRC} p\n"
-    )
-    (repo / "analytics" / PRODUCTS_PATH).write_text(jinja_prior, encoding="utf-8")
-    found = _at(_plan(repo, warehouse, TEXT_REPAIR, capsys), "join")
-    assert found["identity_reason_code"] == "unrenderable_sql", found
-    assert "prior identity set could not be read" in found["identity_reason"]

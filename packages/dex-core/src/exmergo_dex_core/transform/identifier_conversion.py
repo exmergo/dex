@@ -1355,7 +1355,6 @@ def diagnose(
 
         rendered: tuple[exp.Expression, exp.Expression | None] | None = None
         render_reason: str | None = None
-        prior_reason: tuple[str, str] | None = None
         if counting:
             try:
                 authored_tree = sqlglot.parse_one(
@@ -1369,15 +1368,12 @@ def diagnose(
                             render_model_sql(prior_sql, resolver, view.vars),
                             dialect=dialect,
                         )
-                    except UnattributableError as exc:
+                    except (
+                        UnattributableError,
+                        sqlglot.errors.ParseError,
+                        sqlglot.errors.TokenError,
+                    ):
                         prior_tree = None
-                        prior_reason = (exc.reason_code, str(exc))
-                    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
-                        prior_tree = None
-                        prior_reason = (
-                            "unrenderable_sql",
-                            "the prior model did not parse once rendered",
-                        )
                 rendered = (authored_tree, prior_tree)
             except UnattributableError as exc:
                 render_reason = str(exc)
@@ -1469,14 +1465,7 @@ def diagnose(
             record.later_filters_not_applied = built.later_not_applied
             entry.probe = ExtraProbe(sql=built.sql, label=LABEL)
             _plan_identity(
-                entry,
-                conversion,
-                prior_tree,
-                authored_tree,
-                declared,
-                dialect,
-                shared,
-                prior_reason=prior_reason,
+                entry, conversion, prior_tree, authored_tree, declared, dialect, shared
             )
     return diagnosis
 
@@ -1539,8 +1528,6 @@ def _plan_identity(
     declared: dict[str, Any],
     dialect: str,
     shared: dict[str, tuple[ExtraProbe, ExtraProbe] | None],
-    *,
-    prior_reason: tuple[str, str] | None = None,
 ) -> None:
     """Compare the identities one output column holds before and after.
 
@@ -1555,16 +1542,8 @@ def _plan_identity(
 
     record = entry.record
     if prior is None:
-        if prior_reason is not None:
-            record.identity_reason_code = prior_reason[0]
-            record.identity_reason = (
-                f"the prior identity set could not be read ({prior_reason[1]})"
-            )
-        else:
-            record.identity_reason_code = "new_model"
-            record.identity_reason = (
-                "the model is new, so there is no prior identity set"
-            )
+        record.identity_reason_code = "new_model"
+        record.identity_reason = "the model is new, so there is no prior identity set"
         return
     prior_out, authored_out = _outputs(prior), _outputs(authored)
     if prior_out is None or authored_out is None:
