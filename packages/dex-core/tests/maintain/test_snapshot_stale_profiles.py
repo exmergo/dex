@@ -1,0 +1,523 @@
+"""maintain snapshot never pins a cached profile its relation has moved past (#1518).
+
+A build that adds a column to a model rewrites the relation and leaves the
+cache's profile of it alone. Pinned as it was, that profile made the next
+`maintain check` report the columns the plan shipped as `column_added`.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from exmergo_dex_core.storage import FilesystemStore
+
+STG = "warehouse.main.stg_orders"
+
+
+def _schema_findings(repo) -> list[dict]:
+    rc, payload = repo.dex("maintain", "check")
+    assert rc == 0 and payload["status"] == "ok", payload
+    return [f for f in payload["data"]["findings"] if f["axis"] == "schema"]
+
+
+def _write_build(repo, generated_at: str, *, status: str = "success") -> None:
+    """A manifest naming stg_orders' relation and a build run that rebuilt it."""
+
+    target = repo.root / "target"
+    target.mkdir(exist_ok=True)
+    uid = "model.maintain_test.stg_orders"
+    (target / "manifest.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"invocation_id": "inv-1"},
+                "nodes": {
+                    uid: {
+                        "resource_type": "model",
+                        "name": "stg_orders",
+                        "relation_name": '"warehouse"."main"."stg_orders"',
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (target / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "build"},
+                "metadata": {"invocation_id": "inv-1", "generated_at": generated_at},
+                "results": [{"unique_id": uid, "status": status}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_a_column_a_build_added_is_not_drift_on_the_next_check(maintain_repo):
+    """The reported case: build adds columns, snapshot without `explore map`."""
+
+    maintain_repo.sql(
+        "ALTER TABLE stg_orders ADD COLUMN prior_week_count BIGINT",
+        "ALTER TABLE stg_orders ADD COLUMN wow_pct_change DOUBLE",
+    )
+
+    payload = maintain_repo.snapshot()
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["schema"] == {"status": "checked", "compared": 3, "unreadable": 0}
+    assert check["stale_count"] == 1
+    (stale,) = check["stale"]
+    assert stale["identifier"] == STG
+    assert stale["reason"] == "schema_changed"
+    assert stale["pinned"] == "metadata"
+    assert stale["columns_added"] == ["prior_week_count", "wow_pct_change"]
+    assert stale["columns_dropped"] == []
+    warned = [w for w in payload["warnings"] if "no longer match" in w]
+    assert len(warned) == 1 and STG in warned[0]
+    assert f"explore profile {STG} --refresh" in warned[0]
+
+    # The pinned dataset is the relation as it is now, with no profile-derived
+    # signal describing the relation it replaced.
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    pinned = next(d for d in snap.warehouse.datasets if d.identifier == STG)
+    assert {c.name for c in pinned.columns} >= {"prior_week_count", "wow_pct_change"}
+    assert pinned.candidate_keys == [] and pinned.grain is None
+    assert pinned.profiled_at is None
+    # The others keep their profiles.
+    orders = next(
+        d for d in snap.warehouse.datasets if d.identifier.endswith(".orders")
+    )
+    assert ["order_id"] in orders.candidate_keys
+
+    assert _schema_findings(maintain_repo) == []
+
+
+def test_without_the_check_the_same_steps_report_the_shipped_columns(
+    maintain_repo, monkeypatch
+):
+    """The control: pin the stale profile and the false drift comes back."""
+
+    from exmergo_dex_core.maintain import stale_profiles
+
+    monkeypatch.setattr(
+        stale_profiles, "check_pinned", lambda datasets, **_kwargs: datasets
+    )
+    maintain_repo.sql("ALTER TABLE stg_orders ADD COLUMN prior_week_count BIGINT")
+    maintain_repo.snapshot()
+    monkeypatch.undo()
+
+    codes = {(f["code"], f.get("column")) for f in _schema_findings(maintain_repo)}
+    assert ("column_added", "prior_week_count") in codes
+
+
+def test_a_dropped_column_takes_the_joins_measured_on_it_out_of_the_baseline(
+    maintain_repo,
+):
+    before = FilesystemStore(maintain_repo.root)
+    maintain_repo.snapshot()
+    joins = [
+        r
+        for r in before.load_snapshot().warehouse.relationships
+        if r.from_dataset == STG and "customer_id" in r.from_columns
+    ]
+    assert joins, "the fixture's map should hold a join on stg_orders.customer_id"
+
+    maintain_repo.sql("ALTER TABLE stg_orders DROP COLUMN customer_id")
+    payload = maintain_repo.snapshot()
+    (stale,) = payload["data"]["baseline"]["profile_check"]["stale"]
+    assert stale["columns_dropped"] == ["customer_id"]
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert not [
+        r
+        for r in snap.warehouse.relationships
+        if r.from_dataset == STG and "customer_id" in r.from_columns
+    ]
+    assert not [
+        f for f in _schema_findings(maintain_repo) if f["code"] == "column_dropped"
+    ]
+
+
+def test_a_profile_older_than_the_relations_last_build_says_so(maintain_repo):
+    """Same columns, rebuilt after it was profiled: pinned, refreshed, reported."""
+
+    _write_build(maintain_repo, "2099-01-01T00:00:00.000000Z")
+    maintain_repo.sql("INSERT INTO stg_orders SELECT * FROM stg_orders LIMIT 5")
+
+    payload = maintain_repo.snapshot()
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["builds"] == {
+        "status": "checked",
+        "built_relations": 1,
+        "unattributed": 0,
+    }
+    (stale,) = check["stale"]
+    assert stale == {
+        "identifier": STG,
+        "reason": "rebuilt_after_profile",
+        "profiled_at": stale["profiled_at"],
+        "rebuilt_at": "2099-01-01T00:00:00.000000Z",
+        "pinned": "profile",
+        "counts_refreshed": True,
+    }
+    assert stale["profiled_at"]
+    (warned,) = [w for w in payload["warnings"] if "predate the relation's last" in w]
+    assert "row counts refreshed from the warehouse's metadata" in warned
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    pinned = next(d for d in snap.warehouse.datasets if d.identifier == STG)
+    # The profile stays (its columns still match), with the counts of now.
+    assert ["order_id"] in pinned.candidate_keys
+    assert pinned.row_count == 205
+
+
+@pytest.mark.parametrize(
+    ("generated_at", "status"),
+    [("2000-01-01T00:00:00Z", "success"), ("2099-01-01T00:00:00Z", "error")],
+    ids=["built-before-profile", "failed-build"],
+)
+def test_a_build_that_replaced_nothing_since_the_profile_is_not_staleness(
+    maintain_repo, generated_at, status
+):
+    _write_build(maintain_repo, generated_at, status=status)
+
+    payload = maintain_repo.snapshot()
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["builds"]["status"] == "checked"
+    assert check["stale_count"] == 0 and check["stale"] == []
+    assert not [w for w in payload["warnings"] if "predate" in w]
+
+
+def test_no_manifest_leaves_the_build_half_unchecked(maintain_repo):
+    payload = maintain_repo.snapshot()
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["builds"] == {"status": "unchecked", "reason": "no_manifest"}
+    assert check["schema"]["status"] == "checked"
+
+
+def test_a_snapshot_that_cannot_connect_pins_the_cache_and_says_it_did_not_look(
+    maintain_repo, monkeypatch
+):
+    from exmergo_dex_core.engine import DexEngine
+
+    maintain_repo.sql("ALTER TABLE stg_orders ADD COLUMN late BIGINT")
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("could not open the warehouse")
+
+    monkeypatch.setattr(DexEngine, "_adapter", unavailable)
+    payload = maintain_repo.snapshot()
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["schema"] == {
+        "status": "unchecked",
+        "reason": "connection_unavailable",
+    }
+    assert check["stale"] == []
+    assert any("without comparing their columns" in w for w in payload["warnings"])
+
+
+def test_only_a_cache_pinned_baseline_reports_a_profile_check(maintain_repo):
+    payload = maintain_repo.snapshot()
+    assert payload["data"]["baseline"]["profile_check"]["stale_count"] == 0
+
+    rc, payload = maintain_repo.dex("maintain", "snapshot", "--project-only")
+    assert rc == 0, payload
+    assert payload["data"]["baseline"]["profile_check"] is None
+
+
+def test_a_rebuilt_profile_with_no_connection_does_not_claim_fresh_counts(
+    maintain_repo, monkeypatch
+):
+    from exmergo_dex_core.engine import DexEngine
+
+    _write_build(maintain_repo, "2099-01-01T00:00:00Z")
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("could not open the warehouse")
+
+    monkeypatch.setattr(DexEngine, "_adapter", unavailable)
+    payload = maintain_repo.snapshot()
+    (stale,) = payload["data"]["baseline"]["profile_check"]["stale"]
+    assert stale["reason"] == "rebuilt_after_profile"
+    assert stale["counts_refreshed"] is False
+    (warned,) = [w for w in payload["warnings"] if "predate" in w]
+    assert "row counts they were profiled with" in warned
+
+
+def test_a_bigquery_relation_name_matches_the_cached_identifier(tmp_path):
+    """dbt writes BigQuery relations backtick-quoted; the cache does not."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+
+    target = tmp_path / "target"
+    target.mkdir()
+    (tmp_path / "dbt_project.yml").write_text(
+        'name: shop\nversion: "1.0.0"\nprofile: shop\n', encoding="utf-8"
+    )
+    uid = "model.shop.stg_orders"
+    (target / "manifest.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"invocation_id": "a"},
+                "nodes": {
+                    uid: {
+                        "resource_type": "model",
+                        "relation_name": "`acme-data`.`dev_ds`.`stg_orders`",
+                    },
+                    "test.shop.unique_x": {"resource_type": "test"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (target / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "run"},
+                "metadata": {
+                    "invocation_id": "a",
+                    "generated_at": "2026-01-02T00:00:00Z",
+                },
+                "results": [{"unique_id": uid, "status": "success"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    builds, reason, _unattributed = last_builds(tmp_path, "bigquery")
+    assert reason is None
+    assert builds == {"acme-data.dev_ds.stg_orders": "2026-01-02T00:00:00Z"}
+
+
+def test_a_catalog_that_bills_is_not_read_to_check_a_pinned_cache(
+    maintain_repo, monkeypatch
+):
+    """Redshift Serverless wakes for a catalog read; pinning a cache never did."""
+
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.maintain import stale_profiles
+
+    monkeypatch.setattr(stale_profiles, "metadata_read_billed", lambda *_a: True)
+    monkeypatch.setattr(
+        DexEngine,
+        "_adapter",
+        lambda *_a, **_k: pytest.fail("a billed catalog must not be opened"),
+    )
+    payload = maintain_repo.snapshot()
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["schema"] == {"status": "unchecked", "reason": "metadata_read_billed"}
+    assert any("can bill" in w for w in payload["warnings"])
+
+
+def test_only_redshift_serverless_counts_as_a_billed_catalog(monkeypatch):
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.maintain.stale_profiles import metadata_read_billed
+
+    engine = SimpleNamespace(
+        config=SimpleNamespace(redshift=SimpleNamespace(workgroup="wg")),
+        connection=None,
+        repo_root=".",
+    )
+    assert metadata_read_billed(engine, "redshift") is True
+    assert metadata_read_billed(engine, "bigquery") is False
+    assert metadata_read_billed(engine, "duckdb") is False
+
+
+def _project_with_runs(
+    tmp_path, nodes: dict, rows: list[dict], *, manifest_invocation: str = "a"
+):
+    target = tmp_path / "target"
+    target.mkdir(exist_ok=True)
+    (tmp_path / "dbt_project.yml").write_text(
+        'name: shop\nversion: "1.0.0"\nprofile: shop\n', encoding="utf-8"
+    )
+    (target / "manifest.json").write_text(
+        json.dumps(
+            {"metadata": {"invocation_id": manifest_invocation}, "nodes": nodes}
+        ),
+        "utf-8",
+    )
+    (target / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "build"},
+                "metadata": {
+                    "invocation_id": "a",
+                    "generated_at": "2026-01-02T00:00:00Z",
+                },
+                "results": rows,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_a_build_counts_against_the_relation_it_wrote_not_todays_manifest(tmp_path):
+    """A later `dbt parse` for prod must not move a dev build onto prod."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."prod"."orders"'}},
+        [
+            {
+                "unique_id": uid,
+                "status": "success",
+                "relation_name": '"wh"."dev"."orders"',
+            },
+            {"unique_id": "test.shop.unique_orders_id", "status": "pass"},
+        ],
+    )
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
+    assert builds == {"wh.dev.orders": "2026-01-02T00:00:00Z"}
+
+
+def test_a_row_with_no_relation_falls_back_to_the_manifest(tmp_path):
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."main"."Orders"'}},
+        [{"unique_id": uid, "status": "success"}],
+    )
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
+    # DuckDB matches names case-insensitively, so the key is lowered.
+    assert builds == {"wh.main.orders": "2026-01-02T00:00:00Z"}
+
+
+def test_relations_differing_by_case_stay_apart_where_the_warehouse_keeps_case():
+    from exmergo_dex_core.maintain.stale_profiles import _key
+
+    assert _key("bigquery", "p.ds.Orders") != _key("bigquery", "p.ds.orders")
+    assert _key("clickhouse", "db.Orders") != _key("clickhouse", "db.orders")
+    assert _key("duckdb", "wh.main.Orders") == _key("duckdb", "wh.main.orders")
+    assert _key("snowflake", "DB.S.orders") == _key("snowflake", "db.s.ORDERS")
+    assert _key("postgres", "db.s.Orders") == _key("postgres", "db.s.orders")
+
+
+def test_the_node_record_keeps_the_relation_each_run_wrote(tmp_path):
+    from exmergo_dex_core.transform.node_record import (
+        record_node_runs,
+        recorded_runs,
+    )
+
+    (tmp_path / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "run"},
+                "metadata": {
+                    "invocation_id": "a",
+                    "generated_at": "2026-01-02T00:00:00Z",
+                },
+                "results": [
+                    {
+                        "unique_id": "model.shop.orders",
+                        "status": "success",
+                        "relation_name": '"wh"."dev"."orders"',
+                    },
+                    {"unique_id": "test.shop.t", "status": "pass"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    record_node_runs(tmp_path)
+    (run,) = recorded_runs(tmp_path)
+    by_id = {r["unique_id"]: r for r in run["results"]}
+    assert by_id["model.shop.orders"]["relation_name"] == '"wh"."dev"."orders"'
+    assert "relation_name" not in by_id["test.shop.t"]
+
+
+def test_a_failed_attempt_after_a_rebuild_does_not_hide_the_rebuild(tmp_path):
+    """The relation still holds what the last success wrote."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+    from exmergo_dex_core.transform.node_record import record_node_runs
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."main"."orders"'}},
+        [
+            {
+                "unique_id": uid,
+                "status": "success",
+                "relation_name": '"wh"."main"."orders"',
+            }
+        ],
+    )
+    target = tmp_path / "target"
+    record_node_runs(target)
+    (target / "run_results.json").write_text(
+        json.dumps(
+            {
+                "args": {"which": "build"},
+                "metadata": {
+                    "invocation_id": "b",
+                    "generated_at": "2026-01-03T00:00:00Z",
+                },
+                "results": [{"unique_id": uid, "status": "error"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    record_node_runs(target)
+
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
+    assert builds == {"wh.main.orders": "2026-01-02T00:00:00Z"}
+
+
+def test_a_row_with_no_relation_is_not_read_through_another_runs_manifest(tmp_path):
+    """Today's manifest may be another target's: leave the build out, counted."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+
+    uid = "model.shop.orders"
+    _project_with_runs(
+        tmp_path,
+        {uid: {"resource_type": "model", "relation_name": '"wh"."prod"."orders"'}},
+        [{"unique_id": uid, "status": "success"}],
+        manifest_invocation="a-later-parse",
+    )
+    builds, reason, unattributed = last_builds(tmp_path, "duckdb")
+    assert (builds, reason, unattributed) == ({}, None, 1)
+
+
+def test_a_success_on_another_relation_does_not_hide_the_first(tmp_path):
+    """One node built for dev, then prod, then failed: both builds stand."""
+
+    from exmergo_dex_core.maintain.stale_profiles import last_builds
+    from exmergo_dex_core.transform.node_record import record_node_runs
+
+    uid = "model.shop.orders"
+    target = tmp_path / "target"
+
+    def run(invocation: str, stamp: str, status: str, relation: str | None):
+        row = {"unique_id": uid, "status": status}
+        if relation:
+            row["relation_name"] = relation
+        _project_with_runs(
+            tmp_path,
+            {uid: {"resource_type": "model", "relation_name": '"wh"."prod"."orders"'}},
+            [row],
+            manifest_invocation=invocation,
+        )
+        document = json.loads((target / "run_results.json").read_text("utf-8"))
+        document["metadata"] = {"invocation_id": invocation, "generated_at": stamp}
+        (target / "run_results.json").write_text(json.dumps(document), "utf-8")
+        record_node_runs(target)
+
+    run("a", "2026-01-01T00:00:00Z", "success", '"wh"."dev"."orders"')
+    run("b", "2026-01-02T00:00:00Z", "success", '"wh"."prod"."orders"')
+    run("c", "2026-01-03T00:00:00Z", "error", None)
+
+    builds, _reason, _unattributed = last_builds(tmp_path, "duckdb")
+    assert builds == {
+        "wh.dev.orders": "2026-01-01T00:00:00Z",
+        "wh.prod.orders": "2026-01-02T00:00:00Z",
+    }

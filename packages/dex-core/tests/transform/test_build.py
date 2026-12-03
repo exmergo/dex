@@ -886,6 +886,8 @@ def _install_fake_pricing(
     objects: list | None = None,
     query_estimate: float = 0.0,
     counts: list[int] = (),
+    excluded: tuple[str, ...] = (),
+    estimate_quality=None,
 ):
     """Make ``cmd_build`` price a billed build without a real warehouse.
 
@@ -893,6 +895,10 @@ def _install_fake_pricing(
     ``compile_estimate`` so no dbt compile or dry-run runs, and neutralizes the
     dev-target check (which would otherwise open its own connection). Returns the
     fake adapter, whose ``.closed`` records that ``cmd_build`` closed it.
+
+    ``excluded`` names the nodes the stubbed compile could not price, and
+    ``estimate_quality`` is what the connector declares, so the build's own
+    completeness verdict (#1099) is exercised over BigQuery's ``exact``.
 
     ``objects``/``query_estimate``/``counts`` are what a ``--verify`` run needs
     on top: the catalog the sweep resolves its relations against, the dry-run
@@ -963,6 +969,11 @@ def _install_fake_pricing(
             self.closed = True
 
     adapter = FakeAdapter()
+    if estimate_quality is not None:
+        # Declared the way a real adapter declares it, on the adapter and on
+        # the gate it owns (`connect` wires the second from the first).
+        adapter.estimate_quality = estimate_quality
+        adapter.cost_gate.estimate_quality = estimate_quality
     if describe is not None:
         adapter.describe_estimate = describe
     if translate is not None:
@@ -976,10 +987,12 @@ def _install_fake_pricing(
     monkeypatch.setattr(
         build_module,
         "compile_estimate",
-        lambda project, adp, *, target, select=None, **kw: (
+        lambda project, adp, *, target, select=None, **kw: build_module.BuildEstimate(
             estimate,
             dict(per_node),
             list(notes),
+            complete=not excluded,
+            excluded=tuple(excluded),
         ),
     )
     monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
@@ -2390,7 +2403,11 @@ def test_build_hands_the_dev_target_preflight_a_store_for_a_billed_connector(
 
     monkeypatch.setattr(connect_mod, "open_adapter", opener)
     build_module = importlib.import_module("exmergo_dex_core.transform.build")
-    monkeypatch.setattr(build_module, "compile_estimate", lambda *a, **k: (1.0, {}, []))
+    monkeypatch.setattr(
+        build_module,
+        "compile_estimate",
+        lambda *a, **k: build_module.BuildEstimate(1.0, {}, []),
+    )
 
     _run(
         ["--repo-root", str(tmp_path), "transform", "build", "--target", "dev"], capsys
@@ -2617,13 +2634,15 @@ def test_compile_estimate_forwards_statement_caps_to_dbt_compile(
         "DEX_CLICKHOUSE_MAX_EXECUTION_TIME": "60",
         "DEX_CLICKHOUSE_MAX_BYTES_TO_READ": str(60 * 200 * 1024 * 1024),
     }
+    # dbt compile writes a manifest beside its run results.
+    _write_manifest(dbt_project_dir, {})
     _compile_runner(
         monkeypatch,
         dbt_project_dir,
         {"results": []},
         expected_env=env,
     )
-    total, per_node, notes = build_mod.compile_estimate(
+    total, per_node, notes, _complete, _excluded = build_mod.compile_estimate(
         dbt_project_dir, _EstimatingAdapter(), target="dev", env=env
     )
     assert (total, per_node) == (0.0, {})
@@ -2702,7 +2721,7 @@ def test_compile_estimate_sums_priced_nodes_and_skips_the_unbilled_ones(
         dbt_project_dir,
         {"results": [{"unique_id": uid} for uid in nodes]},
     )
-    total, per_node, notes = build_mod.compile_estimate(
+    total, per_node, notes, complete, excluded = build_mod.compile_estimate(
         dbt_project_dir, _EstimatingAdapter(), target="dev"
     )
     # model(view) + snapshot + test priced at 10 each; ephemeral, seed and
@@ -2710,6 +2729,9 @@ def test_compile_estimate_sums_priced_nodes_and_skips_the_unbilled_ones(
     assert total == 30.0
     assert set(per_node) == {"stg_a", "snap", "not_null_stg_a"}
     assert notes == []
+    # A node that bills nothing is not work left out: the estimate is whole.
+    assert complete is True
+    assert excluded == ()
 
 
 def test_compile_estimate_prices_each_version_of_a_model_separately(
@@ -2736,7 +2758,7 @@ def test_compile_estimate_prices_each_version_of_a_model_separately(
         dbt_project_dir,
         {"results": [{"unique_id": uid} for uid in nodes]},
     )
-    total, per_node, _notes = build_mod.compile_estimate(
+    total, per_node, _notes, _complete, _excluded = build_mod.compile_estimate(
         dbt_project_dir, _EstimatingAdapter(), target="dev"
     )
     assert per_node == {"dim_customers.v1": 10.0, "dim_customers.v2": 10.0}
@@ -2823,12 +2845,38 @@ def test_compile_estimate_skips_and_notes_unpriceable_nodes(
         dbt_project_dir,
         {"results": [{"unique_id": uid} for uid in nodes]},
     )
-    total, per_node, notes = build_mod.compile_estimate(
+    total, per_node, notes, complete, excluded = build_mod.compile_estimate(
         dbt_project_dir, _EstimatingAdapter(), target="dev"
     )
     assert total == 10.0
     assert set(per_node) == {"stg_a"}
     assert any("could not be priced" in n and "mart_b" in n for n in notes)
+    # The same, in structured form, so a caller need not read the note (#1099).
+    assert complete is False
+    assert excluded == ("mart_b",)
+
+
+def test_compile_estimate_without_compile_artifacts_is_not_complete(
+    dbt_project_dir: Path, monkeypatch
+):
+    """A compile that exits zero yet leaves no run_results.json to read priced
+    nothing: an empty zero, not a complete one (#1099)."""
+
+    import subprocess
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+
+    def fake(timeout: float, cwd, env=None):
+        return lambda argv: subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(build_mod, "_default_runner", fake)
+    estimate = build_mod.compile_estimate(
+        dbt_project_dir, _EstimatingAdapter(), target="dev", overhead=60.0
+    )
+    assert estimate.complete is False
+    assert estimate.total == 60.0
+    assert estimate.per_node == {build_mod.UPTIME_LINE: 60.0}
+    assert any("no run_results.json" in n for n in estimate.notes)
 
 
 def test_compile_estimate_raises_when_compile_fails(dbt_project_dir: Path, monkeypatch):
@@ -2844,12 +2892,12 @@ def test_compile_estimate_without_an_estimator_is_a_zero_with_a_note(
 ):
     build_mod = importlib.import_module("exmergo_dex_core.transform.build")
 
-    total, per_node, notes = build_mod.compile_estimate(
-        dbt_project_dir, object(), target="dev"
-    )
-    assert total == 0.0
-    assert per_node == {}
-    assert any("no estimator" in n for n in notes)
+    estimate = build_mod.compile_estimate(dbt_project_dir, object(), target="dev")
+    assert estimate.total == 0.0
+    assert estimate.per_node == {}
+    assert any("no estimator" in n for n in estimate.notes)
+    # Nothing was priced, so the zero covers none of the build (#1099).
+    assert estimate.complete is False
 
 
 def test_a_failed_billed_build_still_reports_what_it_burned(
@@ -4400,7 +4448,11 @@ def test_a_verified_build_whose_dev_dataset_was_never_created_says_so(
     build_module = importlib.import_module("exmergo_dex_core.transform.build")
     monkeypatch.setattr(connect, "open_adapter", opener)
     monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
-    monkeypatch.setattr(build_module, "compile_estimate", lambda *a, **k: (0.0, {}, []))
+    monkeypatch.setattr(
+        build_module,
+        "compile_estimate",
+        lambda *a, **k: build_module.BuildEstimate(0.0, {}, []),
+    )
     (tmp_path / ".dex").mkdir(exist_ok=True)
     (tmp_path / ".dex" / "config.yml").write_text(
         "connector: bigquery\n"
@@ -4516,7 +4568,11 @@ def test_layered_schemas_build_verification_reads_all_layers_on_warehouse(
     build_module = importlib.import_module("exmergo_dex_core.transform.build")
     monkeypatch.setattr(connect, "open_adapter", opener)
     monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
-    monkeypatch.setattr(build_module, "compile_estimate", lambda *a, **k: (0.0, {}, []))
+    monkeypatch.setattr(
+        build_module,
+        "compile_estimate",
+        lambda *a, **k: build_module.BuildEstimate(0.0, {}, []),
+    )
     (tmp_path / ".dex").mkdir(exist_ok=True)
     (tmp_path / ".dex" / "config.yml").write_text(
         "connector: bigquery\n"

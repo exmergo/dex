@@ -48,6 +48,13 @@ dex maintain snapshot
 A snapshot records the state future drift checks compare against. It is not a
 backup of your warehouse, and saving one does not establish correctness.
 
+The snapshot pins what `explore map` last profiled, after checking each profile
+against the warehouse for free. If a build has changed a table's columns since
+it was profiled, the snapshot records the table as it is now and says so, so the
+columns you just shipped are not reported as drift. Refresh those profiles with
+the `explore profile ... --refresh` command it names to keep their grain and
+cardinality checks.
+
 ## 3. Compare later changes
 
 ```bash
@@ -58,6 +65,13 @@ Read schema, volume, grain, and semantic findings in context. On a metered
 connector, a free result may include an offer for additional measured checks.
 An offered check has not run; decide whether to approve it before drawing a
 conclusion from its absence.
+
+If the project installs the Elementary dbt package, the check leaves the
+package's own tables out: each run adds rows to its history and an upgrade adds
+columns, which is the package working rather than drift in your project. The
+result's excluded objects and a note name them, your own tables in the same
+schema are still checked, and `--include-elementary` checks the package's tables
+too. `dex maintain incidents` is where to ask whether the package is running.
 
 ## 4. Review and verify a repair
 

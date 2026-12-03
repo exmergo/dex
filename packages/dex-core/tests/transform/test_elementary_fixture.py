@@ -1561,10 +1561,13 @@ def _models_built(run_results: dict) -> None:
 
 @dataclass
 class UpgradeRun:
-    """One arm: the snapshot it pinned and what ``maintain check`` then read."""
+    """One arm: the snapshot it pinned and what ``maintain check`` then read,
+    by default and with ``include_elementary`` (#1613)."""
 
     snapshot: dict
     reading: dict[str, dict[str, list[Seen]]]
+    reading_included: dict[str, dict[str, list[Seen]]]
+    excluded: dict
 
     def pinned(self, identifier: str) -> dict | None:
         for dataset in self.snapshot["warehouse"]["datasets"]:
@@ -1615,8 +1618,17 @@ def _upgrade_run(
 
     with _engine(project, path=str(warehouse)) as engine:
         result = engine.check()
+        included = engine.check(include_elementary=True)
     assert set(result.by_axis) == set(CHECK_AXES), sorted(result.by_axis)
-    return UpgradeRun(snapshot=snapshot, reading=_reading(result))
+    assert set(included.by_axis) == set(CHECK_AXES), sorted(included.by_axis)
+    assert result.excluded is not None and included.excluded is not None
+    assert included.excluded.count == 0
+    return UpgradeRun(
+        snapshot=snapshot,
+        reading=_reading(result),
+        reading_included=_reading(included),
+        excluded=result.excluded.model_dump(mode="json"),
+    )
 
 
 @pytest.fixture(scope="session")
@@ -1713,11 +1725,11 @@ def test_a_column_renamed_beside_the_upgrade_is_reported(
     assert others == _nothing_on(set(CHECK_AXES) - {"schema"}), run.reading
 
 
-# What ``maintain check`` reports today on the package's own relations, as the
-# fixture read it on 2026-11-24 (0.23.0 to 0.26.1, DuckDB). #1447's third step,
-# reporting the package's drift apart from the project's or leaving it out, is
-# not decided; its fix changes these and the case below with them. Every table
-# named here is in ELEMENTARY_SCHEMA.
+# What ``maintain check --include-elementary`` reports on the package's own
+# relations, as the fixture read it on 2026-11-24 (0.23.0 to 0.26.1, DuckDB),
+# when that was the default reading. #1590 ruled it left out by default; #1613
+# did that, and these stay what the flag brings back. Every table named here is
+# in ELEMENTARY_SCHEMA.
 
 #: Package tables with no rows on the fixture: ``no_rows`` on the grain axis.
 PACKAGE_EMPTY_TABLES = (
@@ -1877,23 +1889,51 @@ def _package_reading_today(baseline: str, change: str) -> dict[str, set[Seen]]:
 @requires_elementary
 @pytest.mark.parametrize("change", ["upgrade", "rerun"])
 @pytest.mark.parametrize("baseline", BASELINES)
-def test_maintain_check_reports_the_package_s_own_relations_as_drift_today(
+def test_maintain_check_leaves_the_package_s_own_relations_out(
     upgrade_runs: Callable[[str, str], UpgradeRun], baseline: str, change: str
 ):
-    """#1447's third step, as it stands: ``maintain check`` reports the
-    package's own relations beside the project's. Volume and grain do so on a
-    rebuild at the same release as much as on the upgrade, since every run
-    appends to the package's run history and the null survey reads every
-    pinned table; the upgrade itself adds one column on the schema axis. This
-    pins that reading, so the fix, whichever shape it takes, changes it on
-    purpose. A lost key is pinned by its table, not its column (see
-    ``PACKAGE_KEYS_LOST_ON``)."""
+    """#1613, as #1590 ruled: by default ``maintain check`` reports nothing on
+    the package's own relations, on any axis, on the upgrade or a rebuild, and
+    ``data.excluded`` counts every one it left out, each in the package's
+    schema. The arm that breaks it is the next case."""
+
+    run = upgrade_runs(baseline, change)
+
+    _sees_the_package_s_columns(run, baseline)
+    package = {axis: sides["package"] for axis, sides in run.reading.items()}
+    assert package == _nothing_on(CHECK_AXES), run.reading
+    excluded = run.excluded
+    assert excluded["reason"] == "elementary"
+    assert excluded["count"] >= len(run.package_datasets()), excluded
+    assert [n["namespace"] for n in excluded["by_namespace"]] == [
+        f"dev.{ELEMENTARY_SCHEMA}"
+    ], excluded
+    assert all(
+        identifier.split(".")[-2] == ELEMENTARY_SCHEMA
+        for identifier in excluded["objects"]
+    ), excluded
+
+
+@requires_elementary
+@pytest.mark.parametrize("change", ["upgrade", "rerun"])
+@pytest.mark.parametrize("baseline", BASELINES)
+def test_maintain_check_include_elementary_reports_the_package_s_own_relations(
+    upgrade_runs: Callable[[str, str], UpgradeRun], baseline: str, change: str
+):
+    """The same arms with ``--include-elementary``: the package-side reading
+    #1575 pinned, unchanged. Volume and grain report on a rebuild at the same
+    release as much as on the upgrade, since every run appends to the package's
+    run history and the null survey reads every pinned table; the upgrade
+    itself adds one column on the schema axis, so an upgrade's schema change
+    stays reachable. A lost key is pinned by its table, not its column (see
+    ``PACKAGE_KEYS_LOST_ON``). The project side reads as it does by default."""
 
     run = upgrade_runs(baseline, change)
 
     _sees_the_package_s_columns(run, baseline)
     package = {
-        axis: _as_pinned(sides["package"]) for axis, sides in run.reading.items()
+        axis: _as_pinned(sides["package"])
+        for axis, sides in run.reading_included.items()
     }
     expected = _package_reading_today(baseline, change)
     moved = {
@@ -1908,13 +1948,18 @@ def test_maintain_check_reports_the_package_s_own_relations_as_drift_today(
     # run that fails says which of them it read.
     by_column = sorted(
         (code, identifier, column)
-        for code, identifier, column in run.reading["grain"]["package"]
+        for code, identifier, column in run.reading_included["grain"]["package"]
         if code in PINNED_BY_RELATION
     )
     assert moved == {}, (
         f"the package-side reading moved ({baseline}, {change}): {moved}; "
         f"read by column: {by_column}"
     )
+    project = {axis: sides["project"] for axis, sides in run.reading.items()}
+    project_included = {
+        axis: sides["project"] for axis, sides in run.reading_included.items()
+    }
+    assert project_included == project, (project, project_included)
 
 
 # --- the monitors Dex writes, against the real package (#1663) --------------------

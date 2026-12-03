@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Collection
 from enum import Enum
 from typing import Any
 
@@ -68,11 +69,45 @@ class EstimateQuality(str, Enum):
     price the work and could not (no reachable connection, a compile that failed),
     so the ceiling and the server-side per-statement cap are the only things
     still binding. Where no estimate was attempted at all the field is ``None``.
+
+    The verdict answers for the whole command, not for each statement in it
+    (#1099). A BigQuery dry run is exact for the statement it prices, but a
+    build that could not price some of its nodes holds a partial total, so
+    :func:`estimate_quality_given` lowers ``EXACT`` to ``APPROXIMATE`` wherever
+    the cost names unpriced work, and to ``UNKNOWN`` where the partial total is
+    zero, since a floor of zero bounds nothing.
     """
 
     EXACT = "exact"
     APPROXIMATE = "approximate"
     UNKNOWN = "unknown"
+
+
+def estimate_quality_given(
+    quality: EstimateQuality | None,
+    estimate: float | None,
+    unpriced: Collection[str] | None,
+) -> EstimateQuality | None:
+    """What an estimate is worth once the work it leaves out is counted (#1099).
+
+    ``quality`` is what the pricing method achieves for the statements it
+    priced, and ``unpriced`` names the work the command runs that ``estimate``
+    leaves out. With nothing left out the quality stands. Otherwise the
+    estimate is a floor: ``EXACT`` becomes ``APPROXIMATE``, the value a partial
+    estimate already carries on ``transform plan``, and a floor of zero (or of
+    less) becomes ``UNKNOWN``, because it says nothing about the cost and leaves
+    only the ceiling and the per-statement cap binding. ``None`` stays ``None``:
+    a cost that priced nothing claims nothing, and an unpriced code does not
+    change that.
+    """
+
+    if quality is None or not unpriced:
+        return quality
+    if estimate is not None and estimate <= 0:
+        return EstimateQuality.UNKNOWN
+    if quality is EstimateQuality.EXACT:
+        return EstimateQuality.APPROXIMATE
+    return quality
 
 
 #: The unit each paradigm's magnitudes are counted in. Here rather than in the
@@ -117,9 +152,15 @@ class Cost(BaseModel):
 
     ``unpriced`` names, by code, work the command will run that ``estimate``
     leaves out, so any entry makes the estimate a floor rather than the whole
-    cost (#1309: the Elementary package's hooks, monitoring tests and per-test
-    extras, which a build priced from its compiled nodes cannot see). ``None``
+    cost: the Elementary package's hooks, monitoring tests and per-test extras,
+    which a build priced from its compiled nodes cannot see (#1309); compiled
+    nodes the connector could not price, as on a cold dev target, and
+    ``--verify`` statements that could not be priced upfront (#1099). ``None``
     claims nothing either way, which is every command but a build.
+
+    ``estimate_quality`` follows ``unpriced`` the way ``unit`` follows
+    ``paradigm`` (see :func:`estimate_quality_given`), so a cost that names
+    unpriced work never reports its partial total as ``exact``.
     """
 
     # `validate_assignment` so the derivation below also runs when a field is
@@ -142,6 +183,13 @@ class Cost(BaseModel):
         # plain assignment because with `validate_assignment` on, assigning here
         # would re-enter this validator.
         object.__setattr__(self, "unit", paradigm_unit(self.paradigm))
+        # The same for the quality (#1099): whatever order a caller sets the
+        # three fields in, a cost naming unpriced work cannot keep `exact`.
+        object.__setattr__(
+            self,
+            "estimate_quality",
+            estimate_quality_given(self.estimate_quality, self.estimate, self.unpriced),
+        )
         return self
 
 
