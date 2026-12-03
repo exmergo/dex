@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Any
 from .. import command_args
 from ..cache import Dataset
 from ..values_free import require_allowed
+from . import cause_kinds as ck
 from . import diagnose_kinds as dk
 from . import diagnosis as diag
 from . import incident_sources
@@ -204,6 +205,11 @@ def diagnose(
         for item, kind in zip(work, kinds, strict=True):
             item.candidates.extend(kind.candidates)
             item.next_steps.extend(kind.next_steps)
+            item.candidates.extend(
+                _parent_failed(finding)
+                for test in item.incident.tests
+                if (finding := got.left_by_failed_parent.get(test)) is not None
+            )
         layer = _Layer.read(engine)
         if layer.unread_files:
             warnings.append(
@@ -254,6 +260,28 @@ def diagnose(
     else:
         result.spend = read.spend
     return result
+
+
+def _parent_failed(finding: Any) -> diag.Candidate:
+    """A test the latest build skipped because a parent failed (#1659): the
+    failed node and its run, as ``maintain verify``'s ``node_skipped`` names
+    them. Not checked: the run did not reach the test, so it cannot say whether
+    the test still fails, and the parent's failure is no test's."""
+
+    return diag.Candidate(
+        owner="project",
+        kind="parent_build_failed",
+        status="not_checked",
+        check=ck.VERIFY_CHECK,
+        finding="node_skipped",
+        reason="skipped_by_failed_parent",
+        detail=f"{finding.detail}, so the run did not check the test and cannot "
+        "show whether it still fails",
+        evidence={
+            "caused_by": finding.data["caused_by"],
+            "run": finding.data["run"],
+        },
+    )
 
 
 def _billed(spend: dict[str, Any] | None) -> float:

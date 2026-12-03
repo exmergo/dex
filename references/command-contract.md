@@ -988,8 +988,11 @@ dex maintain incidents [<models>] [--invocations N]
                                      retention bound. A dbt run Elementary also recorded takes its
                                      place in the order, one started after the window follows it
                                      (data.window.after_window, outside the count), and any
-                                     other is left out of the fold (folded: false). Read-only;
-                                     refused in values-free mode
+                                     other is left out of the fold (folded: false). A selected test
+                                     its latest build skipped because a parent failed is named in a
+                                     note with the failed node and its run, as maintain verify's
+                                     node_skipped reads it (#1659), so an empty list is not read as
+                                     healthy. Read-only; refused in values-free mode
 dex maintain diagnose [<models>] [--invocations N]
                                   -> each open incident on the selected models' tests diagnosed to a
                                      cause (#1475), read as maintain incidents reads them, with the
@@ -1048,7 +1051,11 @@ dex maintain diagnose [<models>] [--invocations N]
                                      resolved member on the tested model reads it), absent
                                      (no semantic layer), unreadable (unparsed_files, named in
                                      unread_files; project_unreadable; no_project) or
-                                     not_read (no_tested_column, vendor_not_covered). The checks are
+                                     not_read (no_tested_column, vendor_not_covered). An incident
+                                     whose test the latest build skipped because a parent failed
+                                     carries a not_checked parent_build_failed candidate
+                                     (skipped_by_failed_parent) naming the failed node and its run
+                                     from maintain verify's node_skipped (#1659). The checks are
                                      priced as one handshake after the incident read's own.
                                      Read-only; refused in values-free mode
 ```

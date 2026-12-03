@@ -298,6 +298,56 @@ def test_the_same_project_with_the_test_passing_returns_no_incident(tmp_path: Pa
     assert data["sources"]["dbt_run_results"]["status"] == "read"
 
 
+def test_a_test_a_failed_model_skipped_is_noted_with_the_model_and_its_run(
+    tmp_path: Path,
+):
+    # The model errors, so dbt skips its test: no incident, and a note names
+    # the failed model and the run, as maintain verify's build status does.
+    root = _project(tmp_path / "project")
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root).incidents())
+
+    assert data["incidents"] == []
+    [note] = [n for n in data["notes"] if "failed to build" in n]
+    assert "'not_null_orders_id' was skipped because 'orders' failed to build" in note
+    assert "dbt-inv-1" in note
+    assert "its absence here is not a pass" in note
+
+
+def test_a_skipped_test_outside_the_selection_is_not_noted(tmp_path: Path):
+    root = _project(tmp_path / "project")
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root).incidents(["customers"]))
+
+    assert not [n for n in data["notes"] if "failed to build" in n]
+
+
+def test_a_skip_an_elementary_pass_came_after_is_not_noted(tmp_path: Path):
+    # A stale local build skipped the test; Elementary observed it pass in
+    # later runs, so the skip is not the latest word on it.
+    runs = _hourly(3, START + timedelta(days=31))
+    root, warehouse = _elementary_project(tmp_path, runs, _results(runs))
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root, warehouse).incidents())
+
+    assert data["incidents"] == []
+    assert not [n for n in data["notes"] if "failed to build" in n]
+
+
+def test_a_skip_elementary_also_skipped_later_is_still_noted(tmp_path: Path):
+    # The parent keeps failing, so Elementary's later runs skip the test too: a
+    # skip is no observation, and the note stays.
+    runs = _hourly(3, START + timedelta(days=31))
+    results = [Result(f"r-{run.id}", run.id, status="skipped") for run in runs]
+    root, warehouse = _elementary_project(tmp_path, runs, results)
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root, warehouse).incidents())
+
+    assert data["incidents"] == []
+    [note] = [n for n in data["notes"] if "failed to build" in n]
+    assert "'not_null_orders_id' was skipped because 'orders' failed to build" in note
+
+
 def test_no_message_from_a_result_reaches_the_envelope(tmp_path: Path):
     root = _project(tmp_path / "project")
     _run_results(root, {TEST: "fail"})
