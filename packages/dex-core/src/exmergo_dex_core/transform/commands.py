@@ -27,7 +27,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import yaml
 
@@ -6700,7 +6700,7 @@ def _build_project(
         if verify
         else None
     )
-    estimate, per_node, price_notes, upper_bounds, adapter = _price_build(
+    estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
         engine,
         checkout,
         target,
@@ -6716,6 +6716,9 @@ def _build_project(
         impact=impact,
     )
     unpriced = None
+    # Every code the estimate leaves out (#1099): the nodes and the --verify
+    # phases pricing could not reach, then the Elementary package's work.
+    unpriced_codes: list[str] = list(gaps)
     if estimate is not None:
         # The estimate prices compiled nodes, and the Elementary package runs
         # work no node shows (#1309); read off the pricing compile's artifacts,
@@ -6724,6 +6727,7 @@ def _build_project(
 
         unpriced = unpriced_elementary_work(checkout, artifacts_dir)
         price_notes = [*price_notes, *unpriced.warnings()]
+        unpriced_codes = [*unpriced_codes, *unpriced.codes]
         command_args.billed_handshake(
             "transform build",
             adapter,
@@ -6732,6 +6736,7 @@ def _build_project(
             notes=price_notes or None,
             upper_bounds=upper_bounds or None,
             unpriced=unpriced.as_dict() if unpriced.codes else None,
+            unpriced_codes=unpriced_codes or None,
         )
     try:
         summary, cost = run_build(
@@ -6747,7 +6752,9 @@ def _build_project(
             run_cwd=project,
             seed_history_directory=seed_history_dir,
             estimate=estimate,
-            estimate_quality=estimate_quality_of(adapter, estimate, paradigm=paradigm),
+            estimate_quality=estimate_quality_of(
+                adapter, estimate, paradigm=paradigm, unpriced=unpriced_codes
+            ),
             # The dev-target check already ran above; passing None keeps the
             # engine from opening its own connection a second time.
             dev_target_check=None,
@@ -6757,8 +6764,11 @@ def _build_project(
             full_refresh=full_refresh,
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        if unpriced_codes:
+            # The finished build answers as the ask did: the same codes, and
+            # the quality `Cost` derives from them.
+            cost.unpriced = unpriced_codes
         if unpriced is not None and unpriced.codes:
-            cost.unpriced = unpriced.codes
             summary["unpriced"] = unpriced.as_dict()
     except ConfirmationRequiredError as exc:
         # Reached only when pricing degraded to no estimate; the note explains
@@ -7705,6 +7715,17 @@ def _settle_raised_build_spend(
             engine._last_spend = spend
 
 
+class BuildPricing(NamedTuple):
+    """What :func:`_price_build` priced, and the work it left out (#1099)."""
+
+    estimate: float | None
+    per_node: dict[str, float]
+    notes: list[str]
+    upper_bounds: dict[str, str]
+    adapter: Any
+    unpriced: tuple[str, ...] = ()
+
+
 def _price_build(
     engine: DexEngine,
     project,
@@ -7719,7 +7740,12 @@ def _price_build(
 ):
     """Price a billed build upfront with a free ``dbt compile`` dry-run.
 
-    Returns ``(estimate, per_node, notes, upper_bounds, adapter)``.
+    Returns a :class:`BuildPricing`, ``(estimate, per_node, notes,
+    upper_bounds, adapter, unpriced)``. ``unpriced`` holds the ``cost.unpriced``
+    codes for the work ``estimate`` leaves out (#1099): ``build_nodes`` where a
+    node could not be priced, ``verification`` where a ``--verify`` phase could
+    not be. It is empty where everything the build runs was priced, and empty
+    when ``estimate`` is ``None``, since there is then no total to call a floor.
     ``upper_bounds`` maps the per-node lines the connector priced unpruned (an
     incremental watermark a dry run cannot prune on) to why; it is empty unless
     the connector says its estimator has that blind spot. ``estimate`` is ``None``
@@ -7736,7 +7762,13 @@ def _price_build(
     keeps its filter is still named.
     """
 
-    from .build import _build_env, compile_estimate, needs_deps
+    from .build import (
+        UNPRICED_BUILD_NODES,
+        UNPRICED_VERIFICATION,
+        _build_env,
+        compile_estimate,
+        needs_deps,
+    )
     from .build import deps as run_deps
 
     connector = engine.connector or engine.config.connector
@@ -7783,7 +7815,7 @@ def _price_build(
         # than folded into whichever node is priced first, and the model reads
         # the warehouse as this build found it, before dbt wakes it.
         uptime = getattr(adapter, "warehouse_uptime", None)
-        estimate, per_node, notes = compile_estimate(
+        priced = compile_estimate(
             project,
             adapter,
             target=target,
@@ -7794,6 +7826,8 @@ def _price_build(
             full_refresh=full_refresh,
             **guard_options,
         )
+        estimate, per_node, notes = priced.total, priced.per_node, priced.notes
+        unpriced: list[str] = [] if priced.complete else [UNPRICED_BUILD_NODES]
         if verify:
             # The compile above wrote the manifest this reads, so the sweep's
             # scan can be priced here and confirmed with the build rather than
@@ -7833,6 +7867,10 @@ def _price_build(
                 joins, join_notes = price_join_contract(
                     adapter, Path(project), scope=scope
                 )
+            # Each phase returns a note only when it could not price its
+            # statements, so a note is the phase's own "left out" (#1099).
+            if scan_notes or facts_notes or join_notes:
+                unpriced.append(UNPRICED_VERIFICATION)
             notes = [*notes, *scan_notes]
             if scan:
                 estimate += scan
@@ -7867,6 +7905,8 @@ def _price_build(
                         else None,
                     )
                 notes = [*notes, *impact_notes]
+                if impact_notes and UNPRICED_VERIFICATION not in unpriced:
+                    unpriced.append(UNPRICED_VERIFICATION)
                 if moved:
                     estimate += moved
                     per_node = {**per_node, "(downstream impact)": moved}
@@ -7885,7 +7925,9 @@ def _price_build(
                 ).items()
                 if label in per_node
             }
-        return estimate, per_node, notes, upper_bounds, adapter
+        return BuildPricing(
+            estimate, per_node, notes, upper_bounds, adapter, tuple(unpriced)
+        )
     except Exception as exc:
         if engine.config.guards.approved_functions:
             # An enabled execution check cannot degrade to an unchecked build.
@@ -7896,7 +7938,7 @@ def _price_build(
             f"could not price this build upfront ({env.failure_text(exc)}); "
             "the budget and the server-side per-statement cap still bind"
         )
-        return None, {}, [env.redact(note)], {}, adapter
+        return BuildPricing(None, {}, [env.redact(note)], {}, adapter)
 
 
 def _build_confirmation(target: str, cost, notes=()):

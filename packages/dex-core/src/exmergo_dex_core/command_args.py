@@ -26,6 +26,7 @@ from .guards.cost_guard import (
     UPTIME_LINE,
     ConfirmationRequiredError,
     CostGate,
+    CostGuardError,
     OverCeilingError,
     SessionCeilingDecisionRequiredError,
     suggested_session_ceiling,
@@ -252,6 +253,7 @@ def billed_handshake(
     axes: list[str] | None = None,
     upper_bounds: dict[str, str] | None = None,
     unpriced: dict[str, Any] | None = None,
+    unpriced_codes: list[str] | None = None,
 ) -> None:
     """The cost-before-spend handshake on billed connectors.
 
@@ -276,6 +278,12 @@ def billed_handshake(
     (#1309), its codes under ``work``. Every refusal here carries the codes in
     ``cost.unpriced``, since a budget sized on a floor is too small, and the
     cost ask carries the whole record as ``data.unpriced``.
+
+    ``unpriced_codes`` is every code the estimate leaves out, where the record
+    does not name them all (#1099: a build's unpriced nodes and ``--verify``
+    phases, beside the Elementary record). Given, it is what every refusal's
+    ``cost.unpriced`` carries, and ``cost.estimate_quality`` follows it, so the
+    ask never calls a partial total exact; ``data.unpriced`` stays the record.
     """
 
     gate = cost_gate(adapter)
@@ -291,7 +299,7 @@ def billed_handshake(
     try:
         gate.preflight_command(estimate)
     except SessionCeilingDecisionRequiredError as exc:
-        _mark_unpriced(exc, unpriced)
+        _mark_unpriced(exc, unpriced, unpriced_codes)
         # Before the plain confirmation clause below, which would otherwise
         # catch this subclass and answer it with the cost ask's payload: the two
         # asks are re-issued with different flags, so they cannot share a hint.
@@ -310,11 +318,12 @@ def billed_handshake(
         # the two apart is to reconstruct the split from the spend ledger
         # afterwards (issue #299). Re-raised rather than mutated so the
         # exception stays a plain immutable refusal, carrying the same cost.
-        _mark_unpriced(exc, unpriced)
+        _mark_unpriced(exc, unpriced, unpriced_codes)
         explained = [
             *([reserve["note"]] if reserve is not None else []),
             *upper_bound_notes(upper_bounds, per_table),
             *_unpriced_notes(unpriced),
+            *_unpriced_gap_notes(unpriced, unpriced_codes),
         ]
         if not explained:
             raise
@@ -327,7 +336,7 @@ def billed_handshake(
         # estimate-quality caveat) describes its own estimate; the bytes shape
         # is the default the bytes-scanned connectors settled on.
         data = _estimate_payload(command, adapter, estimate, per_table)
-        if _mark_unpriced(exc, unpriced):
+        if _mark_unpriced(exc, unpriced, unpriced_codes) and unpriced:
             # Keyed, so a host sizing a budget learns the estimate is a floor
             # without parsing the notes that name the work.
             data["unpriced"] = unpriced
@@ -381,6 +390,11 @@ def billed_handshake(
             cost=exc.cost, data=data, warnings=gate.warnings()
         )
         raise
+    except CostGuardError as exc:
+        # The rest (no ceiling, a lock not taken) carry the same cost, so they
+        # name the same floor.
+        _mark_unpriced(exc, unpriced, unpriced_codes)
+        raise
     if uptime is not None:
         uptime.admit()
 
@@ -397,13 +411,39 @@ def _unpriced_notes(unpriced: dict[str, Any] | None) -> list[str]:
     ]
 
 
-def _mark_unpriced(exc: Exception, unpriced: dict[str, Any] | None) -> bool:
-    """Name on a refusal's cost the work its estimate leaves out (#1309)."""
+def _unpriced_gap_notes(
+    unpriced: dict[str, Any] | None, codes: list[str] | None
+) -> list[str]:
+    """The refusal's sentence for the codes the record does not name (#1099)."""
+
+    named = set((unpriced or {}).get("work") or ())
+    rest = [code for code in codes or () if code not in named]
+    if not rest:
+        return []
+    return [
+        "the estimate is a floor: it leaves out "
+        + ", ".join(rest)
+        + ", work that could not be priced upfront, so the command would cost more"
+    ]
+
+
+def _mark_unpriced(
+    exc: Exception,
+    unpriced: dict[str, Any] | None,
+    codes: list[str] | None = None,
+) -> bool:
+    """Name on a refusal's cost the work its estimate leaves out (#1309, #1099).
+
+    ``codes``, where given, is the whole list; otherwise the record's ``work``.
+    The cost derives its quality from the list, so a partial total stops
+    reading ``exact`` on every refusal at once.
+    """
 
     cost = getattr(exc, "cost", None)
-    if not unpriced or not unpriced.get("work") or cost is None:
+    work = list(codes) if codes else list((unpriced or {}).get("work") or ())
+    if not work or cost is None:
         return False
-    cost.unpriced = list(unpriced["work"])
+    cost.unpriced = work
     return True
 
 
