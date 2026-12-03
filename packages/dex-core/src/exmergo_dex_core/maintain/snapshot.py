@@ -4,7 +4,10 @@ The snapshot is a frozen fingerprint of two worlds at a moment the user vouched
 for. The warehouse side pins the explore cache wholesale (datasets with column
 profiles, grain verdicts, and verified relationships), so the grain baseline is
 the exact-distinct verdicts explore already computed and snapshotting from a
-cache opens no connection and spends nothing. Without a cache, a metadata-only
+cache spends nothing. It does read the free table metadata of each pinned
+relation and the dbt runs on disk, so a profile a later build left behind is
+pinned from the metadata rather than as it was (#1518, :mod:`.stale_profiles`).
+Without a cache, a metadata-only
 baseline is captured directly (free on every connector); that covers the schema
 and volume axes but leaves no grain or cardinality baseline until `explore map`
 runs.
@@ -429,7 +432,11 @@ class Snapshot(BaseModel):
 
 
 def warehouse_from_cache(cache: DexCache) -> WarehouseBaseline:
-    """Pin the explore cache as the warehouse baseline, verbatim."""
+    """The explore cache as a warehouse baseline, verbatim.
+
+    `maintain snapshot` then checks each profile against the relation as it is
+    now (:mod:`.stale_profiles`) before pinning it.
+    """
 
     return WarehouseBaseline(
         datasets=[d.model_copy(deep=True) for d in cache.datasets],

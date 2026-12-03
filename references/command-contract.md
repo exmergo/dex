@@ -765,6 +765,11 @@ dex maintain snapshot [--project-only]
                                      --project-only re-fingerprints only project layers and carries the
                                      existing warehouse baseline and its timestamps forward without opening
                                      a warehouse connection, reporting data.baseline.carried_forward: true;
+                                     a cache-pinned snapshot first checks each cached profile against the
+                                     relation's free table metadata and its last successful dbt build:
+                                     a changed schema is pinned from metadata, a profile older than the
+                                     build is pinned with refreshed counts, both reported under
+                                     data.baseline.profile_check;
                                      each model's declaration (descriptions and config.meta.dex, per model
                                      and per column) is fingerprinted as one hash per field, counted in
                                      transform_layer.declared_model_count
@@ -2625,6 +2630,33 @@ name the objects, and `snapshot` reports `column_detail_count` beside
 warn when the baseline was pinned from a cache older than
 `profile_freshness_hours`, judged on the capture time recorded in the baseline
 rather than on which file was written last, so re-pinning cannot silence it.
+
+**A baseline does not pin a profile its relation has moved past, where it can tell.** The cache keeps
+a profile until something profiles that relation again, and a `transform build`
+that adds a column to a model does not, so pinning the cache as it was made the
+next `maintain check` report the columns the plan shipped as `column_added`
+([#1518](https://github.com/exmergo/dex/issues/1518)). Before pinning,
+`maintain snapshot` compares each cached profile's columns (names, types,
+nullability) with the relation's table metadata, the free read the schema axis
+makes, and reads the dbt runs on disk and Dex's node record, each build counted against the
+relation each run recorded (the manifest's only for the invocation that wrote
+it; any other build is left out and counted under `builds.unattributed`). A
+profile whose columns moved is `schema_changed`: it is
+pinned from the metadata, which is what the schema and volume axes compare
+against, without the keys and distinct counts that described the relation
+before, so the grain and cardinality axes have no baseline for it until
+`explore profile <relation> --refresh` and another snapshot; a join measured on
+a column the relation no longer has leaves the baseline too. A profile older
+than the relation's last successful build, with its columns unchanged, is
+`rebuilt_after_profile`: pinned with its row and byte counts refreshed, and
+reported, since its keys and distinct counts may describe the data before the
+build. Both are listed under `data.baseline.profile_check.stale` (25 at most, the
+rest counted in `elided`) and named in a warning. A connection that cannot be
+opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
+never woke the workgroup before), or a project with no manifest, leaves that half
+`unchecked` with a `reason`, and a profile only that half would have caught is
+pinned as it was: a snapshot that could not look never reads as one that found
+nothing.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which

@@ -57,6 +57,7 @@ from . import drift as drift_mod
 from . import foreign_keys as fk_mod
 from . import package_relations as package_mod
 from . import snapshot as snapshot_mod
+from . import stale_profiles as stale_mod
 from . import verify as verify_mod
 from .results import (
     CoverageResult,
@@ -542,11 +543,75 @@ def _stored_drift(store: MaintainStore) -> drift_mod.DriftReport | None:
         return None
 
 
+def _check_pinned_profiles(
+    engine: DexEngine,
+    warehouse: snapshot_mod.WarehouseBaseline,
+    connector: str | None,
+) -> stale_mod.ProfileCheck:
+    """Replace or refresh each cached profile that no longer describes its relation.
+
+    Both reads are free: table metadata (the call the schema axis makes) and the
+    dbt runs on disk. Either can be missing, and then that half is reported
+    ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
+    """
+
+    check = stale_mod.ProfileCheck()
+    adapter = None
+    if stale_mod.metadata_read_billed(engine, connector):
+        # Pinning a cache opened no connection before, and a Serverless
+        # workgroup wakes and bills for its catalog: never spent unasked.
+        check.schema_reason = "metadata_read_billed"
+    else:
+        try:
+            adapter = engine._adapter("maintain snapshot")
+        except Exception:  # no connection leaves the check unchecked
+            check.schema_reason = "connection_unavailable"
+        else:
+            check.schema_status = "checked"
+
+    builds: dict[str, str] | None = None
+    try:
+        project = engine.maintain_project()
+    except (ProjectError, RepoRootRequiredError, ValidationError):
+        project = None
+    if project is None:
+        check.builds_reason = "no_project"
+    elif project.name != "dbt":
+        check.builds_reason = "not_dbt"
+    else:
+        try:
+            project_dir = Path(engine.project_dir())
+        except (ProjectError, RepoRootRequiredError):
+            check.builds_reason = "no_project"
+        else:
+            builds, check.builds_reason, check.unattributed_builds = (
+                stale_mod.last_builds(project_dir, connector)
+            )
+            if builds is not None:
+                check.builds_status = "checked"
+                check.built_relations = len(builds)
+
+    warehouse.datasets = stale_mod.check_pinned(
+        warehouse.datasets,
+        adapter=adapter,
+        builds=builds,
+        connector=connector,
+        check=check,
+    )
+    if any(entry.reason == "schema_changed" for entry in check.stale):
+        warehouse.relationships = stale_mod.prune_relationships(
+            warehouse.relationships, warehouse.datasets
+        )
+    return check
+
+
 def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
     Prefers the exploration cache, which carries the grain and cardinality
-    signals metadata alone cannot see; falls back to a metadata-only capture
+    signals metadata alone cannot see, after checking each cached profile against
+    the relation's free metadata and its last build (#1518); falls back to a
+    metadata-only capture
     (free on every connector, so no handshake) and says so, because a
     metadata-only baseline silently disarms two of the four axes.
     """
@@ -554,6 +619,7 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
     store = _maintain_store(engine)
     config = engine.config
     warnings: list[str] = []
+    profile_check: stale_mod.ProfileCheck | None = None
 
     if project_only:
         previous = _require_baseline(store)
@@ -591,6 +657,11 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             connector = cache.provenance.connector or requested
             warehouse_from = "cache"
             cache_updated_at = cache.provenance.updated_at
+            # A profile the cache kept after a build changed its relation is not
+            # the relation the next check will read (#1518): ask, for free,
+            # whether each one still matches before pinning it.
+            profile_check = _check_pinned_profiles(engine, warehouse, connector)
+            warnings.extend(profile_check.warnings())
         else:
             # No cache to pin: capture directly. Metadata is free on every
             # connector, so this path needs no confirm handshake.
@@ -645,6 +716,7 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         - len(warehouse.without_column_detail()),
         cache_updated_at=cache_updated_at,
         warehouse_carried_forward=project_only,
+        profile_check=profile_check.data() if profile_check is not None else None,
         transform_layer=(
             LayerFingerprint(
                 file_count=len(transform_layer.files),
