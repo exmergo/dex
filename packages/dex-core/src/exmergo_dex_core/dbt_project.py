@@ -506,6 +506,25 @@ def target_identifiers(
     }
 
 
+def target_names(project_dir: Path | str) -> list[str]:
+    """The output names the project's profile declares, and nothing else.
+
+    Only the names leave this module, never an output's fields, so the list is
+    envelope-safe as :func:`target_identifiers` is. ``dex init`` reads it to
+    propose ``dbt_prod_target`` (#1658). An unreadable profile yields ``[]``.
+    """
+
+    project = Path(project_dir)
+    try:
+        view_profile = load(project).profile_name
+        profiles = _load_profiles(project)
+    except (DbtProjectError, yaml.YAMLError):
+        return []
+    profile = profiles.get(view_profile)
+    outputs = profile.get("outputs") if isinstance(profile, dict) else None
+    return [str(name) for name in outputs] if isinstance(outputs, dict) else []
+
+
 def target_role(project_dir: Path | str, target: str | None = None) -> str | None:
     """The role a profiles.yml target authenticates as, for a privilege preflight.
 
