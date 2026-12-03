@@ -140,6 +140,34 @@ def _project(enabled: str | None) -> str:
             "prod",
             (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
         ),
+        # Jinja reads a parenthesised item with no comma as a string, so `in`
+        # is a substring test there (#1686): unread, whatever the target.
+        (
+            "\"{{ target.name not in ('nonprod') }}\"",
+            "prod",
+            (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
+        ),
+        (
+            "\"{{ target.name in ('prod') }}\"",
+            "pro",
+            (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
+        ),
+        (
+            "\"{{ target.name in ('prod') }}\"",
+            None,
+            (mon.UNKNOWN, mon.EXPRESSION_UNREAD),
+        ),
+        # A trailing comma makes it a tuple, and a list is a list: both are read.
+        (
+            "\"{{ target.name not in ('nonprod',) }}\"",
+            "prod",
+            (mon.ENABLED, mon.TARGET_EXPRESSION),
+        ),
+        (
+            "\"{{ target.name in ['nonprod'] }}\"",
+            "prod",
+            (mon.DISABLED, mon.TARGET_EXPRESSION),
+        ),
     ],
 )
 def test_production_is_read_from_the_repository_with_the_prod_target(
@@ -1381,12 +1409,19 @@ def test_a_stale_monitor_is_kept_when_its_new_filter_is_unwritable():
 DIMENSION = "elementary.dimension_anomalies"
 
 
-def _profile(name: str, distinct: int | None, *, exact: bool = True, pii=None):
+def _profile(
+    name: str,
+    distinct: int | None,
+    *,
+    exact: bool = True,
+    pii=None,
+    data_type="varchar",
+):
     from exmergo_dex_core.cache import ColumnProfile
 
     return ColumnProfile(
         name=name,
-        data_type="varchar",
+        data_type=data_type,
         distinct_count=distinct,
         distinct_count_exact=exact,
         pii=pii,
@@ -2231,6 +2266,196 @@ def test_a_shared_versioned_entry_screens_every_version():
     assert clean.read("fct_orders", "status").distinct_count == 12
 
 
+def test_a_shared_versioned_entry_withholds_a_monitor_one_version_cannot_use():
+    """A non-numeric type on any version withholds the shared column
+    monitor, while the count stays the largest: the shared entry's test is
+    inherited by every version, so it must be one each version can run."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    mixed = mon.Domains(
+        cache=_versioned_cache(
+            ("fct_orders", _profile("share", 4, data_type="varchar")),
+            ("fct_orders_v2", _profile("share", 400, data_type="DOUBLE")),
+        ),
+        files=files,
+    )
+
+    reading = mixed.read("fct_orders", "share")
+    assert reading.distinct_count == 400
+    assert reading.data_type == "varchar"
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=mixed,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    # The type came from v1, so the row names v1's profile and refresh
+    # command, not v2's, which supplied the largest count.
+    assert row["profile"] == {"identifier": "dev.main.fct_orders", "profiled_at": None}
+    assert row["command"] == "explore profile dev.main.fct_orders"
+
+
+def test_a_not_numeric_row_names_the_version_that_typed_the_column():
+    """A `not_numeric` row names the profile that typed the column, not the
+    profile that supplied the largest count: v1 is DOUBLE with count 400
+    and v2 is varchar with count 4, so refreshing v1 would not update the
+    varchar evidence. The count stays the largest for dimension consumers."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    domains = mon.Domains(
+        cache=_versioned_cache(
+            ("fct_orders", _profile("share", 400, data_type="DOUBLE")),
+            ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+        ),
+        files=files,
+    )
+
+    reading = domains.read("fct_orders", "share")
+    assert (reading.distinct_count, reading.data_type) == (400, "varchar")
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=domains,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders_v2",
+        "profiled_at": None,
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders_v2"
+
+    # A dimension consumer still sees the largest count.
+    dim_rows: list = []
+
+    _render(_dims("share"), rows=dim_rows, domains=domains)
+
+    dim = _dimension_rows(dim_rows)["share"]
+    assert (dim["status"], dim["reason"]) == (
+        mon.NOT_RENDERED,
+        mon.DOMAIN_TOO_LARGE,
+    )
+    assert dim["distinct_count"] == 400
+
+
+def test_a_not_numeric_row_names_the_typing_version_where_another_is_unread():
+    """Where v1 is unread and v2 is measured varchar, the `not_numeric` row
+    names v2's profile and refresh command, while the reading keeps its
+    unread status: the type came from v2, so profiling v1 would not update
+    it. A dimension consumer still sees the unread status and the profile
+    command that would supply a count."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    domains = mon.Domains(
+        cache=_versioned_cache(
+            ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+        ),
+        files=files,
+    )
+
+    reading = domains.read("fct_orders", "share")
+    assert reading.status == mon.NOT_PROFILED
+    assert reading.data_type == "varchar"
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=domains,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders_v2",
+        "profiled_at": None,
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders_v2"
+
+    dim_rows: list = []
+
+    _render(_dims("share"), rows=dim_rows, domains=domains)
+
+    dim = _dimension_rows(dim_rows)["share"]
+    assert (dim["status"], dim["reason"]) == (mon.NOT_RENDERED, mon.NOT_PROFILED)
+    assert dim["command"] == "explore profile fct_orders"
+
+
+@pytest.mark.parametrize(
+    ("datasets", "typed"),
+    [
+        # v1 has no cached profile; v2 is measured varchar.
+        (
+            (("fct_orders_v2", _profile("share", 4, data_type="varchar")),),
+            "dev.main.fct_orders_v2",
+        ),
+        # v1 is measured varchar; v2 has no cached profile.
+        (
+            (("fct_orders", _profile("share", 4, data_type="varchar")),),
+            "dev.main.fct_orders",
+        ),
+        # v1 is profiled but uncounted and numeric; v2 is measured varchar.
+        (
+            (
+                ("fct_orders", _profile("share", None, data_type="DOUBLE")),
+                ("fct_orders_v2", _profile("share", 4, data_type="varchar")),
+            ),
+            "dev.main.fct_orders_v2",
+        ),
+        # Same, the other way round.
+        (
+            (
+                ("fct_orders", _profile("share", 4, data_type="varchar")),
+                ("fct_orders_v2", _profile("share", None, data_type="DOUBLE")),
+            ),
+            "dev.main.fct_orders",
+        ),
+    ],
+)
+def test_a_shared_versioned_entry_withholds_a_monitor_when_a_version_is_unread(
+    datasets,
+    typed,
+):
+    """A known non-numeric type on any version withholds the shared monitor
+    even where another version is unread: the unread reading keeps its
+    status and profile command, but carries the known type, so the gate
+    sees it. Either version order withholds, and the row names the profile
+    that typed the column, not the unread one."""
+
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    domains = mon.Domains(cache=_versioned_cache(*datasets), files=files)
+
+    reading = domains.read("fct_orders", "share")
+    assert reading.data_type == "varchar"
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=domains,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["profile"] == {"identifier": typed, "profiled_at": None}
+    assert row["command"] == f"explore profile {typed}"
+
+
 def test_a_reprofile_of_a_dev_relation_names_target_dev():
     rows: list = []
 
@@ -2507,6 +2732,188 @@ def test_any_other_unit_gives_no_column_monitor(unit):
     assert "share" not in _column_rows(rows)
 
 
+@pytest.mark.parametrize("data_type", ["varchar", "TEXT", "BOOLEAN", "TIMESTAMP"])
+def test_a_unit_column_whose_cached_type_is_not_numeric_is_withheld(data_type):
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 4, data_type=data_type)),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+
+
+@pytest.mark.parametrize("data_type", ["varchar", "TEXT", "BOOLEAN", "TIMESTAMP"])
+def test_a_unit_column_typed_non_numeric_without_a_count_is_withheld(data_type):
+    """A cached type settles the column even where the profile carries no
+    distinct count: the type is known, so the ineffective min/max is
+    withheld rather than written for want of a count."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type=data_type)),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+
+
+@pytest.mark.parametrize("data_type", ["varchar", "TEXT", "BOOLEAN", "TIMESTAMP"])
+def test_a_withheld_not_numeric_row_names_the_type_profile_and_refresh_command(
+    data_type,
+):
+    """A `not_numeric` row says what decided it (#1683 review): the cached
+    type, the profile that typed it, and the profile that would refresh it,
+    since a stale cache can withhold a monitor on a column the plan has
+    since retyped."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 4, data_type=data_type)),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["data_type"] == data_type
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
+
+
+def test_a_withheld_not_numeric_row_without_a_count_names_the_same_fields():
+    """The type settles the column even where the profile carries no count,
+    and the row still names the profile that typed it."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type="varchar")),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["data_type"] == "varchar"
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
+
+
+def test_a_unit_column_typed_numeric_without_a_count_is_still_written():
+    """Only the type withholds, never the missing count: a numeric type
+    with no distinct count keeps today's behaviour."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type="DOUBLE")),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    assert _column_rows(rows)["share"]["status"] == mon.ADDED
+
+
+def test_a_written_numeric_column_without_a_count_names_its_profile_not_a_refresh():
+    """The type is already settled, and a column monitor reads no count, so
+    a written monitor on a numeric column without a count names the profile
+    it has, not the profile that would settle its type (#1683 review)."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", None, data_type="DOUBLE")),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    row = _column_rows(rows)["share"]
+    assert row["status"] == mon.ADDED
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert "command" not in row
+    assert "detail" not in row
+
+
+def test_a_written_numeric_column_with_a_count_carries_no_profile_fields():
+    """A written monitor whose profile measured a count needs no profile
+    fields: the cache settled everything the row could say."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 400, data_type="DOUBLE")),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    row = _column_rows(rows)["share"]
+    assert row["status"] == mon.ADDED
+    assert "profile" not in row
+    assert "command" not in row
+    assert "detail" not in row
+
+
+@pytest.mark.parametrize("data_type", ["BIGINT", "DOUBLE", "NUMERIC", "FLOAT"])
+def test_a_unit_column_whose_cached_type_is_numeric_is_written(data_type):
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(_profile("share", 400, data_type=data_type)),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    assert _column_rows(rows)["share"]["status"] == mon.ADDED
+
+
+def test_a_unit_column_with_no_cached_profile_is_written_and_names_the_profile():
+    from exmergo_dex_core.cache import DexCache
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(cache=DexCache()),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+    row = _column_rows(rows)["share"]
+    assert row["status"] == mon.ADDED
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
+    assert row["detail"] == "the cache has not profiled the model"
+
+
 @pytest.mark.parametrize(
     ("additivity", "expected"),
     [
@@ -2534,6 +2941,30 @@ def test_a_measure_is_watched_with_the_monitors_its_additivity_gives(
         if d["monitor"] == COLUMN
     ]
     assert decision["field"] == f"columns.amount.additivity: {additivity}"
+
+
+def test_a_measure_on_a_non_numeric_column_is_withheld_as_not_numeric():
+    """The gate withholds measure monitors too, not only unit ones: `sum`,
+    `average` and `zero_count` are numeric-only, so a `varchar` measure is
+    `not_numeric`, with the type, profile and refresh command named."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"amount": {"role": "measure", "additivity": "additive"}}),
+        rows=rows,
+        domains=_domains(_profile("amount", 4, data_type="varchar")),
+    )
+
+    assert _column_tests(out, "amount") == []
+    row = _column_rows(rows)["amount"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.NOT_NUMERIC)
+    assert row["data_type"] == "varchar"
+    assert row["profile"] == {
+        "identifier": "dev.main.fct_orders",
+        "profiled_at": "2026-11-26T00:00:00Z",
+    }
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
 
 
 def test_one_model_with_a_measure_of_each_additivity_gets_each_its_own_list():
@@ -2877,6 +3308,32 @@ def test_a_column_that_no_longer_gives_a_monitor_is_stale_and_kept():
         "not_declared",
     )
     [note] = [n for n in notes if "no longer gives one" in n]
+    assert "dex leaves it in place" in note
+
+
+def test_a_column_monitor_on_a_column_now_typed_non_numeric_is_stale_and_kept():
+    before = _render(_cols({"share": {"unit": "fraction"}}))
+    rows: list = []
+    notes: list = []
+
+    after = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        content=before,
+        rows=rows,
+        notes=notes,
+        domains=_domains(_profile("share", 4)),
+    )
+
+    assert _monitors(after, "share") == [["min", "max"]]
+    [stale] = [r for r in rows if r["status"] == mon.STALE]
+    assert (stale["test"], stale["column"], stale["changed"], stale["cause"]) == (
+        COLUMN,
+        "share",
+        "column",
+        mon.NOT_NUMERIC,
+    )
+    [note] = [n for n in notes if "no longer gives one" in n]
+    assert "cached type is not numeric" in note
     assert "dex leaves it in place" in note
 
 
