@@ -54,6 +54,7 @@ from ..guards.cost_guard import UPTIME_LINE, preflight
 from ..value_mask import mask_values
 from .artifact_runtime import (
     DEFAULT_ARTIFACT_POLICY,
+    artifact_directory_label,
     artifact_paths,
     clear_run_results,
     dbt_runtime_key,
@@ -3067,11 +3068,15 @@ def _summarize(
     can be cross-referenced on); the name is what a reader scans.
 
     ``artifact_directory``, when passed, is the directory this build resolved.
-    The summary then carries that directory's publishable label. A caller that
-    omits it reads ``read_from`` when given (a shadow copy's own directory,
-    which no environment variable may redirect) and otherwise the newest
-    artifacts on disk (:func:`~.artifact_runtime.readable_artifact_dir`), and
-    gets no label.
+    The summary then carries that directory's publishable label and
+    ``artifact_directory_relative_to`` naming its base: ``dbt_project`` when
+    the label is relative to the dbt project directory (``label_root`` or
+    ``project``), or ``directory_name`` when only the final path component is
+    published because the path sits outside that directory.
+    A caller that omits it reads ``read_from`` when given (a shadow copy's
+    own directory, which no environment variable may redirect) and otherwise
+    the newest artifacts on disk
+    (:func:`~.artifact_runtime.readable_artifact_dir`), and gets no label.
 
     Results another invocation wrote are never reported as this one's (issue
     #1014). dbt's JSON log names the invocation on every line. When the
@@ -3174,9 +3179,11 @@ def _summarize(
     if elapsed_seconds is not None:
         summary["elapsed_seconds"] = elapsed_seconds
     if artifact_directory is not None:
-        summary["artifact_directory"] = sanitize_artifact_directory(
+        label, relative_to = artifact_directory_label(
             paths.directory, project_root=label_root or project
         )
+        summary["artifact_directory"] = label
+        summary["artifact_directory_relative_to"] = relative_to
     # An internal hand-off like `bytes_billed`, popped by the command layer
     # before shaping: the evidence read is held to the invocation this run
     # logged, so a foreign run_results never yields evidence either.

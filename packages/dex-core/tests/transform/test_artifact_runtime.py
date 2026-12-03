@@ -14,6 +14,7 @@ from tests.transform.test_build_evidence import (
 
 from exmergo_dex_core.transform.artifact_runtime import (
     ArtifactCollisionError,
+    artifact_directory_label,
     find_snapshot_path_collisions,
     resolve_artifact_dir,
     runtime_artifact_dir,
@@ -27,6 +28,41 @@ def test_sanitize_prefers_path_relative_to_project(tmp_path: Path):
     target = project / "target"
     target.mkdir(parents=True)
     assert sanitize_artifact_directory(target, project_root=project) == "target"
+
+
+def test_sanitize_is_relative_to_the_dbt_project_not_the_repo(tmp_path: Path):
+    """The published label is relative to the dbt project, even when that
+    project sits under a subdirectory of the repository (#1674)."""
+
+    repo = tmp_path
+    project = repo / "analytics"
+    target = project / "target" / "dex" / "dbt-1.12.5"
+    target.mkdir(parents=True)
+    label = sanitize_artifact_directory(target, project_root=project)
+    assert label == "target/dex/dbt-1.12.5"
+    assert (project / label).resolve() == target.resolve()
+    assert not (repo / label).exists()
+    assert "analytics" not in Path(label).parts
+    assert artifact_directory_label(target, project_root=project) == (
+        "target/dex/dbt-1.12.5",
+        "dbt_project",
+    )
+
+
+def test_external_artifact_directory_uses_the_directory_name(tmp_path: Path):
+    """A path outside the dbt project publishes only its final component
+    (#1674). The base is not `dbt_project`, so a script does not look under
+    the project for a name that is not there."""
+
+    project = tmp_path / "analytics"
+    project.mkdir()
+    external = tmp_path / "elsewhere" / "dbt-1.12.5"
+    external.mkdir(parents=True)
+    label, relative_to = artifact_directory_label(external, project_root=project)
+    assert label == "dbt-1.12.5"
+    assert relative_to == "directory_name"
+    assert sanitize_artifact_directory(external, project_root=project) == label
+    assert not (project / label).exists()
 
 
 def test_sanitize_refuses_credential_like_segments(tmp_path: Path):
