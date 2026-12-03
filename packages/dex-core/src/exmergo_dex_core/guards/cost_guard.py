@@ -42,14 +42,14 @@ import hashlib
 import math
 import statistics
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..envelope import Cost, EstimateQuality, Paradigm
+from ..envelope import Cost, EstimateQuality, Paradigm, estimate_quality_given
 from ..errors import DexError
 from ..results import ConfirmationRequest
 from ..session_cap import SessionCeilingCap
@@ -665,7 +665,11 @@ _UNSET: Any = object()
 
 
 def estimate_quality_of(
-    adapter: Any, estimate: float | None, *, paradigm: Paradigm
+    adapter: Any,
+    estimate: float | None,
+    *,
+    paradigm: Paradigm,
+    unpriced: Collection[str] = (),
 ) -> EstimateQuality | None:
     """How much this connector's estimate is worth, for this estimate.
 
@@ -680,6 +684,13 @@ def estimate_quality_of(
     ``query_estimate``: a third-party adapter that has not declared one reports
     ``unknown`` on a billed paradigm rather than being credited with exactness it
     never claimed.
+
+    ``unpriced`` is the third input (#1099): the codes of the work the command
+    runs that ``estimate`` leaves out. The connector's quality answers for the
+    statements it priced, not for a command that could not price all of its
+    work, so any code lowers it as :func:`~..envelope.estimate_quality_given`
+    says. A :class:`~..envelope.Cost` applies the same rule to its own
+    ``unpriced``, so a caller that stamps the codes on the cost gets it either way.
     """
 
     if paradigm is Paradigm.FREE_LOCAL:
@@ -687,9 +698,9 @@ def estimate_quality_of(
     if estimate is None:
         return EstimateQuality.UNKNOWN
     declared = getattr(adapter, "estimate_quality", None)
-    if isinstance(declared, EstimateQuality):
-        return declared
-    return EstimateQuality.UNKNOWN
+    if not isinstance(declared, EstimateQuality):
+        return EstimateQuality.UNKNOWN
+    return estimate_quality_given(declared, estimate, unpriced)
 
 
 def preflight(

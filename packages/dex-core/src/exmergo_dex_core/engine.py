@@ -1400,25 +1400,51 @@ class DexEngine:
 
         return maintain.snapshot(self, project_only=project_only)
 
-    def check(self, objects: list[str] | None = None) -> DriftResult:
+    def check(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.check(self, objects)
+        return maintain.check(self, objects, include_elementary=include_elementary)
 
-    def schema_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def schema_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(self, objects)
+        return maintain.schema_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def volume_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def volume_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(self, objects)
+        return maintain.volume_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def grain_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def grain_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.grain_drift(self, objects)
+        return maintain.grain_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
     def semantic_drift(self, objects: list[str] | None = None) -> DriftResult:
         from .maintain import commands as maintain

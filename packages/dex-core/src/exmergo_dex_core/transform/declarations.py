@@ -1519,8 +1519,11 @@ def render(
     ``not_rendered`` with the reason ``column_not_output`` (#1453, #1454).
     ``joins`` is what the plan read of the model's joins
     (:func:`.join_reading.read_model_joins`), which ``dex_join_coverage`` reads
-    (#1456); ``None`` reads none. A generated test already in the YAML is never
-    removed: the switch decides what renders, not what stays. A listed
+    (#1456); ``None`` reads none. A generated test already in the YAML is not
+    removed by the switch: it decides what renders, not what stays. The one
+    removal is a superseded ``dex_freshness`` or ``dex_continuity`` that is
+    exactly Dex's render and whose replacement is listed, reported ``retired``
+    (#1551; :func:`_retire_stale_column_tests`). A listed
     ``dex_join_coverage`` whose join the model's SQL no longer writes is
     reported ``stale``, with a note, for a reviewer to remove. ``history``
     reads a declared ``history`` block's snapshot for ``dex_temporal_contract``
@@ -1610,13 +1613,18 @@ def render(
         if column.freshness is not None and column.freshness.max_lag is None
     )
     for test in (gt.FRESHNESS, gt.CONTINUITY):
-        for row in _stale_column_tests(
-            content,
+        # Read from the rendered text, not the file as it was: a version that
+        # overrides an inherited column carries the shared entry's tests into
+        # its own entry (#1551), and the test it carried is stale there.
+        stale = _stale_column_tests(
+            text,
             declaration.model,
             planned,
             test,
             cleared=lagless if test == gt.FRESHNESS else frozenset(),
-        ):
+        )
+        text, rows = _retire_stale_column_tests(text, declaration.model, planned, stale)
+        for row in rows:
             if generated is not None:
                 generated.append(row)
             if notes is not None:
@@ -1901,7 +1909,77 @@ def render_referenced_keys(
     return out
 
 
+#: Why a stale generated column test is kept rather than retired (#1551).
+#: ``customized``: it carries something Dex does not render (a severity, a
+#: ``where``, another tag or meta key, a name), so it is someone's to remove.
+#: ``no_replacement``: nothing generated will check the column's current claim
+#: once it goes (the kind is off, the column is not output, a lag was dropped
+#: for a deadline). ``shared_yaml``: the list or the test is shared through a
+#: YAML alias, so removing it would reach another entry. ``unspliceable``: the
+#: list is written in a shape Dex does not splice one item out of.
+KEPT_CUSTOMIZED = "customized"
+KEPT_NO_REPLACEMENT = "no_replacement"
+KEPT_SHARED_YAML = "shared_yaml"
+KEPT_UNSPLICEABLE = "unspliceable"
+
+#: What a reviewer is told about a stale test kept for a reason (#1551).
+_KEPT_NOTES: Mapping[str, str] = {
+    KEPT_CUSTOMIZED: (
+        "dex left it in place because it carries configuration dex did not "
+        "write (or no claim), so it may be someone's; remove it from the YAML "
+        "if it is no longer wanted"
+    ),
+    KEPT_NO_REPLACEMENT: (
+        "dex left it in place because no generated test checks the column's "
+        "current claim once it goes (the kind is off, the column is not output, "
+        "or the claim gives no test); remove it from the YAML if the old check "
+        "is no longer wanted"
+    ),
+    KEPT_SHARED_YAML: (
+        "dex left it in place because its test list is shared through a YAML "
+        "alias, so removing it would reach another entry; give the column its "
+        "own list and remove it there"
+    ),
+    KEPT_UNSPLICEABLE: (
+        "dex left it in place because its test list is not written in a shape "
+        "dex removes one item from; remove it from the YAML by hand"
+    ),
+}
+
+
 def _stale_note(row: Mapping[str, Any]) -> str:
+    if row.get("status") == "retired":
+        what = "lag" if row["test"] == gt.FRESHNESS else "grain or `by` columns"
+        return (
+            f"'{row['model']}.{row['column']}': this plan removes the {row['test']} "
+            f"test with claim {row['claim']}, which held the column to its old "
+            f"{what}, and keeps the test that checks the claim declared now "
+            f"(claim {row.get('replaced_by')}); the removed test was exactly as "
+            "dex rendered it"
+            + (
+                f"; only {row['model']} loses it: the shared "
+                f"'{mv.split_label(row['model'])[0]}' entry the other versions "
+                "inherit keeps its own"
+                if mv.split_label(row["model"])[1] is not None
+                else ""
+            )
+        )
+    kept = row.get("kept")
+    if kept in _KEPT_NOTES and row["test"] in (gt.FRESHNESS, gt.CONTINUITY):
+        what = (
+            "freshness it no longer declares (its max_lag changed, or was dropped "
+            "for a deadline); it "
+            "still holds the column to the old lag"
+            if row["test"] == gt.FRESHNESS
+            else "continuity it no longer declares (its grain or its `by` columns "
+            "changed); it still "
+            "searches the old buckets"
+        )
+        return (
+            f"'{row['model']}.{row['column']}' lists a {row['test']} test (claim "
+            f"{row['claim']}) for a {what}. {_KEPT_NOTES[kept][0].upper()}"
+            f"{_KEPT_NOTES[kept][1:]}"
+        )
     if row["test"] == gt.FRESHNESS:
         return (
             f"'{row['model']}.{row['column']}' lists a {gt.FRESHNESS} test (claim "
@@ -2132,6 +2210,201 @@ def _stale_column_tests(
     return out
 
 
+def _retire_stale_column_tests(
+    text: str,
+    model: str,
+    planned: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """``text`` with each stale ``rows`` test Dex can provably replace taken
+    out, and the rows as they then stand (#1551).
+
+    A stale ``dex_freshness`` or ``dex_continuity`` still runs as written, so a
+    loosened lag keeps failing the build on the old one. It is retired, in the
+    same ``schema_yml`` edit that renders its replacement, only where both hold:
+
+    - it is exactly the test Dex renders, claim and all: a claim and nothing
+      else Dex would not write, so it is Dex's and nobody configured it;
+    - the column lists the test the declaration gives now, so the current
+      claim stays checked.
+
+    A retired row reads ``status: retired`` and names the claim that replaces
+    it under ``replaced_by``. Anything else stays listed, ``status: stale``,
+    with ``kept`` saying why (:data:`KEPT_CUSTOMIZED` and the rest), for a
+    reviewer to settle. A hand-written test is never stale to begin with: it
+    carries no cadence tag."""
+
+    if not rows:
+        return text, rows
+    base, version = mv.split_label(model)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        row = dict(row)
+        replacement = next(
+            (
+                g
+                for g in planned
+                if g["test"] == row["test"]
+                and g["enabled"]
+                and g["column"] is not None
+                and str(g["column"]).lower() == str(row["column"]).lower()
+                and _runs(_listed_test(text, g))
+            ),
+            None,
+        )
+        if version is None:
+            locate = _column_locator(model, row["column"])
+        else:
+            locate = _version_column_locator(base, version, row["column"])
+        kept, text = _retire_one(text, locate, row, replacement)
+        if kept is None:
+            row["status"] = "retired"
+            row["replaced_by"] = replacement["claim"] if replacement else None
+        else:
+            row["kept"] = kept
+        out.append(row)
+    return text, out
+
+
+def _retire_one(
+    text: str,
+    locate: Any,
+    row: Mapping[str, Any],
+    replacement: Mapping[str, Any] | None,
+) -> tuple[str | None, str]:
+    """``(None, text)`` with the stale test ``row`` names spliced out of the
+    located column's list, or ``(why it was kept, text)`` unchanged."""
+
+    root = _compose(text)
+    column = locate(root)
+    found = _child(column, "data_tests") or _child(column, "tests")
+    if found is None:
+        return KEPT_UNSPLICEABLE, text
+    key, listed = found
+    if row["claim"] is None:
+        # No claim: nothing says the test is Dex's render of a fact.
+        return KEPT_CUSTOMIZED, text
+    items = [
+        item
+        for item in _sequence(listed)
+        if claim_of(_node_value(item)) == row["claim"]
+        and _listed_name(_node_value(item)) == row["test"]
+    ]
+    if len(items) != 1:
+        # Two tests under one claim: which one is Dex's is not settled, so
+        # neither goes.
+        return KEPT_CUSTOMIZED, text
+    [item] = items
+    if not _is_exact_render(
+        _node_value(item), row["test"], row["cadence"], row["model"], row["column"]
+    ):
+        return KEPT_CUSTOMIZED, text
+    if replacement is None:
+        return KEPT_NO_REPLACEMENT, text
+    if _carries_anchor(root, listed) or _paths(root, listed) > 1:
+        return KEPT_SHARED_YAML, text
+    from .rewrite import _list_item_removal
+
+    try:
+        removal = _list_item_removal(text, key, listed, item, row["model"])
+    except RewriteError:
+        return KEPT_UNSPLICEABLE, text
+    return None, splice(text, [removal])
+
+
+def _runs(test: Any) -> bool:
+    """Whether a listed test is there and runs: one whose ``enabled`` is
+    anything but a literal true (``false``, or a Jinja expression dbt renders
+    per target) is no replacement for a test that runs (#1551)."""
+
+    if not isinstance(test, Mapping) or len(test) != 1:
+        return False
+    body = next(iter(test.values()))
+    if not isinstance(body, Mapping):
+        return False
+    config = body.get("config")
+    for holder in (config if isinstance(config, Mapping) else {}, body):
+        if "enabled" in holder and holder["enabled"] is not True:
+            return False
+    return True
+
+
+def _is_exact_render(
+    test: Any, name: str, cadence: str, model: str, column: str
+) -> bool:
+    """Whether a listed test is byte for byte what Dex renders for its own claim
+    and arguments: the kind's cadence tag, the sampling flag and the claim, with
+    no key a person added, and arguments that are the ones its claim was
+    derived from, so an edited ``max_lag_seconds`` under the old claim is
+    someone's check, not Dex's render (#1551)."""
+
+    claim = claim_of(test)
+    if claim is None or not isinstance(test, Mapping) or len(test) != 1:
+        return False
+    body = test.get(name)
+    if not isinstance(body, Mapping) or set(body) - {"arguments", "config"}:
+        return False
+    arguments = body.get("arguments")
+    if arguments is not None and not isinstance(arguments, Mapping):
+        return False
+    if claim not in _claims_for_arguments(name, model, column, arguments or {}):
+        return False
+    return test == generated_spec(
+        name, cadence=cadence, claim=claim, arguments=arguments or None
+    )
+
+
+def _claims_for_arguments(
+    name: str, model: str, column: str, arguments: Mapping[str, Any]
+) -> set[str]:
+    """Every claim id Dex derives for a ``dex_freshness`` or ``dex_continuity``
+    rendered with ``arguments`` on ``column``: under the model's label and, for
+    a version, under the shared entry's name it may have carried the test from;
+    for freshness under either basis, which is in the claim and not the
+    arguments. Empty where the arguments are not a shape Dex renders."""
+
+    labels = {model, mv.split_label(model)[0]}
+    out: set[str] = set()
+    if name == gt.FRESHNESS:
+        seconds = arguments.get("max_lag_seconds")
+        if set(arguments) != {"max_lag_seconds"} or type(seconds) is not int:
+            return out
+        for label in labels:
+            for basis in ("business", "capture"):
+                out.add(
+                    claim_id(
+                        label,
+                        "freshness",
+                        [column],
+                        {"check": name, "max_lag_seconds": seconds, "basis": basis},
+                    )
+                )
+    elif name == gt.CONTINUITY:
+        grain = arguments.get("grain")
+        by = arguments.get("by", [])
+        if (
+            not isinstance(grain, str)
+            or set(arguments) - {"grain", "by"}
+            or not isinstance(by, list)
+            or not all(isinstance(key, str) for key in by)
+        ):
+            return out
+        for label in labels:
+            out.add(
+                claim_id(
+                    label,
+                    "continuity",
+                    [column, *sorted(by, key=str.lower)],
+                    {
+                        "check": name,
+                        "grain": grain,
+                        "by": sorted(key.lower() for key in by),
+                    },
+                )
+            )
+    return out
+
+
 def _render(
     content: str | None,
     declaration: Declaration,
@@ -2164,14 +2437,21 @@ def _render(
     for name, column in _rendered_columns(declaration, generated).items():
         text = _ensure_column(text, model, name)
         locate = _column_locator(model, name)
+        prior = _prior_references(text, locate)
         if column["description"] is not None:
             text = _set_key(text, locate, "description", column["description"])
         if column["dex"]:
             text = _set_dex(text, locate, column["dex"])
         if column["tests"]:
+            text, note = _retarget_reference(
+                text, locate, (model,), name, prior, column["tests"], model
+            )
+            if note is not None and notes is not None and note not in notes:
+                notes.append(note)
             text, flagged = _add_tests(text, locate, column["tests"])
             if flagged and flagged_tests is not None:
                 flagged_tests.append(True)
+        _note_disagreement(text, locate, model, name, column, notes)
     model_tests = [g["spec"] for g in generated if g["column"] is None]
     if model_tests:
         text, flagged = _add_tests(text, entry, model_tests)
@@ -2402,14 +2682,23 @@ def _render_version(
                 "carried over, so the declared facts apply to this version only"
             )
         locate = _version_column_locator(base, version, name)
+        prior = _prior_references(text, locate)
         if column["description"] is not None:
             text = _set_key(text, locate, "description", column["description"])
         if column["dex"]:
             text = _set_dex(text, locate, column["dex"])
         if column["tests"]:
+            # A test forked from the shared entry carries the claim it was
+            # rendered with there, under the base model's name.
+            text, note = _retarget_reference(
+                text, locate, (label, base), name, prior, column["tests"], label
+            )
+            if note is not None and notes is not None and note not in notes:
+                notes.append(note)
             text, flagged = _add_tests(text, locate, column["tests"])
             if flagged and flagged_tests is not None:
                 flagged_tests.append(True)
+        _note_disagreement(text, locate, label, name, column, notes)
     model_tests = [g["spec"] for g in generated if g["column"] is None]
     if model_tests:
         text, flagged = _add_tests(text, item, model_tests)
@@ -3415,6 +3704,302 @@ def _claim_earlier_renders(text: str, locate: Any, specs: list[Any]) -> str:
 
             text = _set_meta(text, body_of, DEX_META_KEY, {CLAIM_KEY: claim})
     return text
+
+
+#: ``ref('p')``, ``ref("p")``, ``ref('pkg', 'p')`` and ``ref('p', v=2)`` (or
+#: ``version=``), read back to the label a ``references`` names.
+_REF_CALL = re.compile(
+    r"""^\s*ref\(\s*(['"])([^'"]+)\1"""
+    r"""(?:\s*,\s*(['"])([^'"]+)\3)?"""
+    r"""(?:\s*,\s*(?:v|version)\s*=\s*(?:(['"])([^'"]*)\5|([0-9.]+)))?"""
+    r"""\s*\)\s*$"""
+)
+
+
+def _ref_label(to: Any) -> str | None:
+    """The model label a ``relationships`` test's ``to:`` names, or ``None``
+    for anything but a plain ``ref()`` (a ``source()``, Jinja, a typo)."""
+
+    if not isinstance(to, str):
+        return None
+    found = _REF_CALL.match(to)
+    if found is None:
+        return None
+    # A package-qualified ref('pkg', 'p') keeps its package, so it never
+    # reads as the project's own `p`, which a `references` renders bare.
+    name = f"{found.group(2)}.{found.group(4)}" if found.group(4) else found.group(2)
+    version = found.group(6) if found.group(5) else found.group(7)
+    return f"{name}.v{version}" if version else name
+
+
+def _reference_of(test: Any) -> str | None:
+    """The ``references`` a listed ``relationships`` test checks, read from its
+    ``to:`` and ``field:`` (``p.id``), or ``None`` where they are not a plain
+    ``ref()`` and a column name."""
+
+    arguments = _arguments_of(test)
+    label = _ref_label(arguments.get("to"))
+    field = arguments.get("field")
+    if label is None or not isinstance(field, str) or not field.strip():
+        return None
+    return f"{label}.{field.strip()}"
+
+
+def _same_reference(left: str | None, right: str | None) -> bool:
+    return (
+        left is not None
+        and right is not None
+        and left.strip().lower() == right.strip().lower()
+    )
+
+
+def _prior_references(text: str, locate: Any) -> str | None:
+    """The ``references`` the located column's YAML states before this
+    declaration is written into it."""
+
+    node = locate(_compose(text))
+    if node is None:
+        return None
+    stated = _dex_of(_plain(node)).get("references")
+    return stated if isinstance(stated, str) else None
+
+
+def _reference_spec(specs: list[Any]) -> Any:
+    return next(
+        (
+            spec
+            for spec in specs
+            if isinstance(spec, Mapping) and _spec_name(spec) == "relationships"
+        ),
+        None,
+    )
+
+
+def _retarget_reference(
+    text: str,
+    locate: Any,
+    models: tuple[str, ...],
+    column: str,
+    prior: str | None,
+    specs: list[Any],
+    label: str,
+) -> tuple[str, str | None]:
+    """``text`` with Dex's own render of a ``references`` the declaration no
+    longer states pointed at the one it does (#1490).
+
+    A listed test is left as written (#1348), with this exception: a
+    ``relationships`` test whose claim (#1448) is the claim of a ``references``
+    on this column other than the one being declared is Dex's render of a fact
+    the declaration has replaced. The old fact is the one the column's YAML
+    stated before this declaration, or the one the test's own ``to:`` and
+    ``field:`` name; ``models`` are the labels its claim may have been derived
+    under (a version's own, and the shared entry it was forked from). Its
+    ``to:``, ``field:`` and claim are rewritten in place, so a severity, a
+    ``where`` or a name the test carries stays. A test with no claim, a claim
+    of any other fact, arguments that are not exactly ``to`` and ``field``, or
+    YAML shared through an alias is left as written, and
+    :func:`_reference_disagreement` names it. So is a stale render beside a
+    test that already checks the declared parent, which the returned note
+    names (``label`` is the model as the note writes it).
+    """
+
+    spec = _reference_spec(specs)
+    new_claim = claim_of(spec)
+    if spec is None or new_claim is None:
+        return text, None
+    declared = spec["relationships"]["arguments"]
+    declared_ref = f"{_ref_label(declared['to'])}.{declared['field']}"
+    root = _compose(text)
+    found = _child(locate(root), "data_tests") or _child(locate(root), "tests")
+    if found is None or not isinstance(found[1], yaml.SequenceNode):
+        return text, None
+    listed = found[1]
+    relationships = [
+        (index, item, _node_value(item))
+        for index, item in enumerate(listed.value)
+        if isinstance(item, yaml.MappingNode)
+        and len(item.value) == 1
+        and _listed_name(_node_value(item)) == "relationships"
+    ]
+    # A test that already checks the declared parent: pointing a second one
+    # there would give dbt two tests of one name (it names a test after its
+    # arguments), so the stale render stays, named for a reviewer.
+    checking = {
+        index
+        for index, _item, value in relationships
+        if _same_reference(_reference_of(value), declared_ref)
+    }
+    rewritten: int | None = None
+    left: list[str] = []
+    for index, item, value in relationships:
+        claim = claim_of(value)
+        if claim is None or claim == new_claim:
+            continue
+        olds = {
+            old.strip()
+            for old in (prior, _reference_of(value))
+            if old is not None and not _same_reference(old, declared_ref)
+        }
+        stale = {
+            claim_id(model, "references", [column], {"references": old})
+            for model in models
+            for old in olds
+        }
+        if claim not in stale:
+            continue
+        # Another test already checking the declared parent (the test itself
+        # may name it, its arguments edited by hand under the old claim).
+        if (checking - {index}) or rewritten is not None:
+            left.append(_reference_of(value) or sorted(olds)[0])
+            continue
+        if _paths(root, item) > 1 or _carries_anchor(root, item):
+            continue
+        updated = _respell_reference(text, locate, index, declared, new_claim)
+        if updated is not None:
+            text, rewritten = updated, index
+    if not left:
+        return text, None
+    return text, (
+        f"'{label}.{column}' lists the relationships test dex rendered for "
+        f"references {', '.join(sorted(set(left)))} beside one that checks "
+        f"{declared_ref}; it was left as written, so the build still tests the "
+        "parent it names: remove it"
+    )
+
+
+def _tests_of(root: Any, locate: Any) -> Any:
+    found = _child(locate(root), "data_tests") or _child(locate(root), "tests")
+    return found[1] if found is not None else None
+
+
+def _respell_reference(
+    text: str, locate: Any, index: int, declared: Mapping[str, str], claim: str
+) -> str | None:
+    """``text`` with the ``to:``, ``field:`` and claim scalars of the located
+    column's ``index``-th test, a ``relationships`` test, replaced, or ``None``
+    where its shape is not the one Dex renders (arguments other than ``to``
+    and ``field``, or a claim it cannot find).
+
+    Each scalar keeps its quoting style; where the new value does not read
+    back as written in that style (a comma in a flow list, a ``: ``), all
+    three are written double-quoted instead."""
+
+    item = _tests_of(_compose(text), locate).value[index]
+    [(_name, body)] = item.value
+    arguments = _child(body, "arguments")
+    if arguments is None or not isinstance(arguments[1], yaml.MappingNode):
+        return None
+    keys = {_scalar_value(k) for k, _v in arguments[1].value}
+    if keys != {"to", "field"}:
+        return None
+    targets: list[tuple[Any, str]] = []
+    for key in ("to", "field"):
+        node = _child(arguments[1], key)[1]  # type: ignore[index]
+        if not isinstance(node, yaml.ScalarNode):
+            return None
+        targets.append((node, declared[key]))
+    claim_node = None
+    for holder in (_child(body, "config"), None):
+        meta = _child(holder[1], "meta") if holder is not None else _child(body, "meta")
+        dex = _child(meta[1], DEX_META_KEY) if meta is not None else None
+        hit = _child(dex[1], CLAIM_KEY) if dex is not None else None
+        if hit is not None and isinstance(hit[1], yaml.ScalarNode):
+            claim_node = hit[1]
+            break
+    if claim_node is None:
+        return None
+    targets.append((claim_node, claim))
+    expected = _node_value(item)
+    [(name, body_value)] = expected.items()
+    body_value["arguments"] = {**body_value["arguments"], **declared}
+    config = body_value.get("config")
+    for meta in (
+        config.get("meta") if isinstance(config, dict) else None,
+        body_value.get("meta"),
+    ):
+        dex = meta.get(DEX_META_KEY) if isinstance(meta, dict) else None
+        if isinstance(dex, dict) and CLAIM_KEY in dex:
+            dex[CLAIM_KEY] = claim
+            break
+    for quoted in (False, True):
+        edits = [
+            (node.start_mark.index, node.end_mark.index, _scalar(new, node, quoted))
+            for node, new in targets
+        ]
+        candidate = splice(text, edits)
+        try:
+            tests = _tests_of(yaml.compose(candidate), locate)
+        except yaml.YAMLError:
+            continue
+        if (
+            tests is not None
+            and index < len(tests.value)
+            and _node_value(tests.value[index]) == {name: body_value}
+        ):
+            return candidate
+    return None
+
+
+def _scalar(value: str, node: Any, quoted: bool) -> str:
+    """``value`` written in the style of the scalar ``node`` it replaces: plain
+    stays plain and single-quoted stays single-quoted unless ``quoted`` asks
+    for a double-quoted scalar, which reads back as written in any context."""
+
+    if quoted or node.style == '"':
+        return json.dumps(value)
+    if node.style == "'":
+        return "'" + value.replace("'", "''") + "'"
+    return value
+
+
+def _note_disagreement(
+    text: str,
+    locate: Any,
+    label: str,
+    column: str,
+    rendered: Mapping[str, Any],
+    notes: list[str] | None,
+) -> None:
+    note = _reference_disagreement(
+        text, locate, label, column, rendered["dex"].get("references")
+    )
+    if note is not None and notes is not None and note not in notes:
+        notes.append(note)
+
+
+def _reference_disagreement(
+    text: str, locate: Any, label: str, column: str, references: str | None
+) -> str | None:
+    """A warning where the located column declares ``references`` and lists a
+    ``relationships`` test that checks another parent and none that checks it
+    (#1490): Dex leaves a test it did not render as written, so dbt would test
+    the parent the test names, not the one declared."""
+
+    if references is None:
+        return None
+    node = locate(_compose(text))
+    listed = _plain(node).get("data_tests") or _plain(node).get("tests") or []
+    tests = [
+        test
+        for test in (listed if isinstance(listed, list) else [])
+        if _listed_name(test) == "relationships"
+    ]
+    if not tests or any(
+        _same_reference(_reference_of(test), references) for test in tests
+    ):
+        return None
+    named = sorted(
+        {_reference_of(test) or "a parent dex cannot read" for test in tests}
+    )
+    return (
+        f"'{label}.{column}' declares references {references}, but the "
+        f"relationships test it lists checks {', '.join(named)}, so the build "
+        f"tests that parent and not {references}; dex rewrites only a test "
+        "carrying the claim of the reference it replaced, and leaves this one as "
+        "written (written by hand, or for another fact): point its `to:` and "
+        "`field:` at the declared parent, or remove it so the next declaration "
+        "renders the test"
+    )
 
 
 def _node_value(node: Any) -> Any:

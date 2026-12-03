@@ -510,13 +510,21 @@ listed only in the table's second tier reads its nearest listed ancestor, so
 
 | value | meaning |
 |---|---|
-| `exact` | BigQuery: a dry run is what the job will bill |
-| `approximate` | a model of the run (Snowflake, Databricks, Redshift, Postgres, ClickHouse, Trino) |
-| `unknown` | pricing was attempted and produced no number |
+| `exact` | BigQuery: a dry run is what the job will bill, and the command priced all of its work |
+| `approximate` | a model of the run (Snowflake, Databricks, Redshift, Postgres, ClickHouse, Trino), or a floor: a total that leaves out work `cost.unpriced` names |
+| `unknown` | pricing was attempted and produced no number, or only a floor of zero |
 | absent | nothing was priced |
 
 The last two are different states and a host that collapses them admits an
 unpriced build believing it was priced.
+
+The verdict answers for the whole command, not for each statement in it. A
+cold dev target leaves some nodes without a dry run, and a `--verify` phase can
+fail to price before the build writes what it reads. `cost.unpriced` then names
+`build_nodes` or `verification` beside any Elementary code, and the quality
+follows it on the ask, the refusal and the finished build alike, so `exact`
+implies an empty `cost.unpriced`. Branch on the codes, never on the warning text
+that also names them.
 
 `spend` carries `settled` and `unknown_settlement` on success and on failure. dbt
 runs a build's statements, and some adapters report no billing figure at all, so

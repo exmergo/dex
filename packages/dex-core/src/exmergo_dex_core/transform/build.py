@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 from pydantic import BaseModel
@@ -2163,6 +2163,33 @@ _COMPILE_TIMEOUT_SECONDS = 300.0
 _PRICED_RESOURCE_TYPES = {"model", "snapshot", "test"}
 
 
+#: The ``cost.unpriced`` codes a build's own pricing names (#1099), beside the
+#: Elementary package's (#1309). ``build_nodes``: compiled nodes the connector
+#: could not price, usually because a cold dev target does not hold their
+#: inputs yet, or every node where the connector exposes no estimator.
+#: ``verification``: ``--verify`` statements that could not be priced upfront,
+#: which the build prices again after it runs and offers if they do not fit.
+UNPRICED_BUILD_NODES = "build_nodes"
+UNPRICED_VERIFICATION = "verification"
+
+
+class BuildEstimate(NamedTuple):
+    """What :func:`compile_estimate` priced, and what it could not.
+
+    ``total``, ``per_node`` and ``notes`` are what they always were.
+    ``complete`` is false where any node the build runs is missing from
+    ``total``, and ``excluded`` names each node the connector could not price,
+    so a caller learns the estimate is a floor without reading the note that
+    says so (#1099).
+    """
+
+    total: float
+    per_node: dict[str, float]
+    notes: list[str]
+    complete: bool = True
+    excluded: tuple[str, ...] = ()
+
+
 def compile_estimate(
     project_dir: Path | str,
     adapter: Any,
@@ -2176,7 +2203,7 @@ def compile_estimate(
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
-) -> tuple[float, dict[str, float], list[str]]:
+) -> BuildEstimate:
     """Price a ``dbt build`` upfront, for free, by dry-running its compiled SQL.
 
     ``dbt compile`` renders every node's fully-compiled SQL against the dev
@@ -2187,16 +2214,18 @@ def compile_estimate(
     heuristic on the compute-time connectors). The per-node estimates are summed
     into a whole-build total in the connector's paradigm unit.
 
-    Returns ``(total, per_node, notes)``. ``per_node`` maps each priced node's
+    Returns a :class:`BuildEstimate`. ``per_node`` maps each priced node's
     short name to its estimate (the breakdown the confirm handshake surfaces);
-    ``notes`` explains anything left out, so nothing is silently dropped.
+    ``notes`` explains anything left out, so nothing is silently dropped, and
+    ``complete`` and ``excluded`` say the same in structured form.
 
     Degrades rather than fabricates: a node whose compiled SQL cannot be priced
     (a downstream model referencing a dev relation an earlier layer has not built
     yet, an unparseable statement) is skipped and summarized in ``notes``, so on
     a cold dev target the total is an honest partial floor rather than a failure.
     ``query_estimate`` is a duck-typed convention, not part of the ``Adapter``
-    protocol, so an adapter that does not expose it yields ``(0.0, {}, [note])``.
+    protocol, so an adapter that does not expose it yields a zero total with a
+    note, and ``complete`` false.
 
     ``overhead`` is what the warehouse bills the build as a whole rather than
     any node (Snowflake's resume minimum and idle tail), quoted by the caller
@@ -2225,11 +2254,7 @@ def compile_estimate(
     )
     estimator = getattr(adapter, "query_estimate", None)
     if estimator is None and not approved_functions:
-        return (
-            0.0,
-            {},
-            ["connector exposes no estimator; build cost not priced upfront"],
-        )
+        return _unestimated()
 
     _compile_project(
         project,
@@ -2244,13 +2269,20 @@ def compile_estimate(
             artifacts, dialect=adapter.dialect, approved_functions=approved_functions
         )
     if estimator is None:
-        return (
-            0.0,
-            {},
-            ["connector exposes no estimator; build cost not priced upfront"],
-        )
+        return _unestimated()
 
     compiled = _compiled_nodes(artifacts)
+    if compiled is None:
+        lines = {UPTIME_LINE: overhead} if overhead > 0 else {}
+        return BuildEstimate(
+            max(overhead, 0.0),
+            lines,
+            [
+                "dbt compile left no run_results.json or manifest.json to price "
+                "the build from; build cost not priced upfront"
+            ],
+            complete=False,
+        )
     total = 0.0
     per_node: dict[str, float] = {}
     skipped: list[str] = []
@@ -2289,7 +2321,20 @@ def compile_estimate(
     if overhead > 0:
         per_node[UPTIME_LINE] = overhead
         total += overhead
-    return total, per_node, notes
+    return BuildEstimate(
+        total, per_node, notes, complete=not skipped, excluded=tuple(skipped)
+    )
+
+
+def _unestimated() -> BuildEstimate:
+    """A connector with no estimator: nothing is priced, so nothing is complete."""
+
+    return BuildEstimate(
+        0.0,
+        {},
+        ["connector exposes no estimator; build cost not priced upfront"],
+        complete=False,
+    )
 
 
 def unpriced_elementary_work(
@@ -2562,10 +2607,22 @@ def dynamic_bound_nodes(
     return bounded
 
 
-def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]]:
-    """The (label, compiled SQL) of each priced node dbt just compiled."""
+def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]] | None:
+    """The (label, compiled SQL) of each priced node dbt just compiled.
 
+    ``None`` where the compile left no ``run_results.json`` or
+    ``manifest.json`` to read, so a caller cannot take "nothing to price" for
+    "everything priced" (#1099).
+    """
+
+    if not _compile_artifacts_present(artifacts):
+        return None
     return [(label, code) for label, _node, code in _priced_manifest_nodes(artifacts)]
+
+
+def _compile_artifacts_present(artifacts: Path) -> bool:
+    paths = artifact_paths(artifacts)
+    return paths.run_results.is_file() and paths.manifest.is_file()
 
 
 def _priced_manifest_nodes(artifacts: Path) -> list[tuple[str, dict[str, Any], str]]:
