@@ -98,8 +98,9 @@ as does a `not_null` or `unique` that `maintain reconcile` adds,
 so where the Elementary package's test materialization runs (0.20.0 and later)
 it keeps no sample of the test's failing rows, which are key values. Without
 Elementary the flag does nothing; remove it in review to keep samples on a
-test. A test the column already lists is kept as written, under the key it
-already uses, so it gains no flag.
+test. A test the column already lists is kept as written (apart from a
+changed `references`, below), under the key it already uses, so it gains no
+flag.
 
 The rendered `unique`, `not_null` and `relationships` are dbt's own tests, kept
 under their own names because dbt, its packages and tools such as
@@ -173,9 +174,24 @@ test keeps failing, and the last run in which a claim was checked and passed.
   it. A model renamed with `transform rename` keeps its tests' ids, since the
   rename does not touch them. A new model that later takes the old name and
   declares the same facts derives the same ids, so a history kept across a
-  rename should key on the claim and the tested node, not the claim alone. A fact that changes (a `references` to another
-  parent) gets no new id, because the test already listed under that name is
-  kept as written.
+  rename should key on the claim and the tested node, not the claim alone.
+- **A changed `references` moves Dex's own test.** Declaring the column again
+  with another parent rewrites the listed `relationships` test whose claim is
+  the claim of the parent it replaced: its `to:`, its `field:` and its claim
+  change in the same `schema_yml` edit, and everything else on the test (a
+  `name:`, a `severity`, the Elementary flag) stays. The old parent is the one
+  the column's YAML stated, or the one the test's own `to:` and `field:` name.
+  A `relationships` test with no claim, with the claim of any other fact, with
+  arguments other than `to` and `field`, or whose YAML another test aliases is
+  someone's: it stays as written, and the plan warns that the column declares
+  one parent while its test checks another, so the build would test the wrong
+  one. Point that test at the declared parent, or delete it and declare again.
+  A stale render beside a test that already checks the new parent also stays,
+  since dbt would read two tests of one name, and the plan warns you to remove
+  it.
+  Declaring the same parent again changes no byte. A respelling that differs
+  only in case is the same fact: the test stays as it is, and only the
+  column's `references:` takes the new spelling.
 - **Tests Dex rendered before claims.** A test that is exactly what Dex
   rendered earlier (the flag, the same arguments, nothing else) gets its claim
   the next time the declaration renders, and that one key is the only change. A
