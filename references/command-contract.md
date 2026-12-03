@@ -770,6 +770,10 @@ dex maintain snapshot [--project-only]
                                      transform_layer.declared_model_count
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
+  [<objects>]                        narrows every axis; a relation named here is checked whatever it is
+  [--include-elementary]             the Elementary dbt package's own relations are left out of the
+                                     schema, volume and grain axes and named under data.excluded;
+                                     this checks them with the rest (schema, volume and grain take it too)
 dex maintain schema [<objects>]   -> structural drift: columns/tables added, dropped, retyped, renamed;
                                      nullability; dangling sources; a model added, removed, or
                                      content-changed since the baseline (metadata, free everywhere);
@@ -2563,6 +2567,36 @@ of the scanning axes under `data.offer`, which carries `axes` naming what the
 estimate would add. `data.axes_run` names what completed, and reading both is
 how a caller tells "grain found nothing" from "grain did not run", which the
 status used to imply.
+
+**The Elementary package's relations are not the project's drift.** On a project
+that runs the Elementary dbt package, every run appends to the package's history
+tables, leaves some of them empty and some columns NULL, and an upgrade adds a
+column, so against a baseline that pinned them `maintain check` used to report
+`row_count_changed`, `no_rows`, `fully_null_column`, `key_lost_uniqueness` and
+`column_added` on them beside the project's own findings (#1590). The schema,
+volume and grain axes now leave them out (#1613), on `check` and on the focused
+`schema`, `volume` and `grain`. They are recognised by the one shared recogniser
+(`package_relations` in `explore/elementary.py`): the namespace signature
+`explore map` uses (#1311), read over the warehouse's identifiers and the
+baseline's, so a `__tmp_` table the package dropped since the snapshot is not
+reported dropped. Where the newest manifest on disk is readable it can only
+narrow that reading: a recognised relation the manifest says another package
+(the project) builds, in a namespace it names, is the project's, and a relation
+it does not name keeps the signature's reading, since the manifest is parsed for
+dev and the baseline may be production's. They are taken out of both sides
+before any axis plans, so nothing is described, scanned or priced on them, and
+any finding still naming one is dropped, from the envelope and from the drift
+report `reconcile` reads. `data.excluded` is the block `explore map` returns,
+always present on these four commands (`count: 0` and `reason: null` when
+nothing was left out), and a note names the namespaces and the way back. A
+project relation in the package's schema that is named like none of its models
+is still checked; a relation named in `<objects>` is checked whatever it is,
+and a scoped call leaves nothing out; `--include-elementary` checks them with
+the rest, so an upgrade's schema change stays reachable. The semantic axis
+reads the project's definitions against the full warehouse, unchanged, and
+`maintain semantic` carries no `excluded`. Whether the package is running is
+`maintain incidents`'s to read: its `sources` entry, and the coverage timeline,
+which shows a run with the hooks off as an unobserved interval.
 
 **A baseline reports its own coverage, and the axes only compare what it
 covers.** `maintain snapshot` pins the exploration cache, and a cache is thin
