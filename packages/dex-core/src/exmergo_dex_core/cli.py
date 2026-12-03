@@ -1218,6 +1218,25 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=argparse.SUPPRESS,
                         help=f"{include_elementary_help[name]} (left out by default)",
                     )
+                # maintain check and its warehouse axes leave the package's own
+                # relations out too (#1613); this checks them with the rest. On a
+                # metered connector the grain axis then prices them like any
+                # other relation.
+                if group == "maintain" and name in {
+                    "check",
+                    "schema",
+                    "volume",
+                    "grain",
+                }:
+                    sp.add_argument(
+                        "--include-elementary",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help=(
+                            "check the Elementary package's own relations too "
+                            "(left out by default)"
+                        ),
+                    )
                 # transform init takes the project name; plan the intent; apply
                 # the plan id; macro the shipped-macro name (none lists them).
                 # One `argument` dest across these, so the handlers read one

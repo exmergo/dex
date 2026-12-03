@@ -1001,10 +1001,22 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "snapshot",
         "args": {"project_only": "project_only"},
     },
-    ("maintain", "check"): {"method": "check", "args": {"objects": "objects"}},
-    ("maintain", "schema"): {"method": "schema_drift", "args": {"objects": "objects"}},
-    ("maintain", "volume"): {"method": "volume_drift", "args": {"objects": "objects"}},
-    ("maintain", "grain"): {"method": "grain_drift", "args": {"objects": "objects"}},
+    ("maintain", "check"): {
+        "method": "check",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "schema"): {
+        "method": "schema_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "volume"): {
+        "method": "volume_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "grain"): {
+        "method": "grain_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
     ("maintain", "semantic"): {
         "method": "semantic_drift",
         "args": {"objects": "objects"},

@@ -1163,6 +1163,16 @@ class JoinCardinalityCheck(NamedTuple):
     #: The semantic vendor whose join this is, so the finding says whose
     #: claim the data contradicts (#1293).
     declared_by: str | None = None
+    #: The relations at the join's two ends, where each resolves to one, so a
+    #: stored finding names both and a later run that leaves one out (#1613)
+    #: can drop it, as it drops the baseline's joins.
+    from_dataset: str | None = None
+    to_dataset: str | None = None
+    #: The relations an end matches where it matches more than one, recorded
+    #: instead of guessing one, so a stored finding is still dropped when any
+    #: of them is left out, as the planner skips the join then.
+    from_candidates: tuple[str, ...] = ()
+    to_candidates: tuple[str, ...] = ()
 
 
 def grain_plan(
@@ -1171,6 +1181,7 @@ def grain_plan(
     scope: set[str] | None = None,
     definitions: ProjectDefinitions | None = None,
     semantic: SemanticLayer | None = None,
+    excluded: frozenset[str] = frozenset(),
 ) -> GrainPlan:
     """Survey the grain scans from free metadata, measured and declared.
 
@@ -1191,6 +1202,13 @@ def grain_plan(
     re-verifies those for a layer that is not the transformation project), and
     every join whose declared arity makes one side a key. A layer that captured
     neither (dbt's, whose keys arrive through ``definitions``) adds nothing.
+
+    ``excluded`` is the lowered identifiers a drift command left out (the
+    Elementary package's relations, #1613). The measured passes never see them,
+    since the caller takes them out of ``snap``; a declaration or a semantic
+    join that resolves to one is planned for none of them either, so nothing is
+    priced or scanned there. They still resolve against the full listing, so a
+    declaration naming one is not reported as matching no warehouse object.
     """
 
     described: dict[str, tuple[set[str], int | None]] = {}
@@ -1211,6 +1229,8 @@ def grain_plan(
     _fold_semantic_keys(
         declared_by_identifier, notes, semantic, sorted(current), scope, origins
     )
+    for identifier in [i for i in declared_by_identifier if i.lower() in excluded]:
+        del declared_by_identifier[identifier]
     # A count of None is unknown (no free row count on this connector), not
     # zero: the check is planned, and the scan that runs it supplies the count.
     key_checks: list[tuple[Dataset, list[str], int | None]] = []
@@ -1345,6 +1365,7 @@ def grain_plan(
         describe,
         {_join_key(baseline): (baseline, live) for baseline, live in fanout_pairs},
         notes,
+        excluded,
     )
     joins = [
         rel
@@ -1379,7 +1400,7 @@ def grain_plan(
             null_checks.append((dataset, col_metas, meta.row_count))
 
     cardinality_checks = _join_cardinality_checks(
-        semantic, sorted(current), scope, describe, notes
+        semantic, sorted(current), scope, describe, notes, excluded
     )
     if (
         cardinality_checks
@@ -1548,6 +1569,7 @@ def _join_cardinality_checks(
     scope: set[str] | None,
     describe,
     notes: list[str],
+    excluded: frozenset[str] = frozenset(),
 ) -> list[JoinCardinalityCheck]:
     """The key each declared join's arity implies, as checks to run.
 
@@ -1566,6 +1588,22 @@ def _join_cardinality_checks(
         if rel.cardinality is None:
             unchecked.append(rel.name)
             continue
+        # A join either end of which the caller left out (#1613) is skipped
+        # whole, as the baseline's joins are, before either side is described.
+        ends = [
+            _matched_identifier(models[name], known) if name in models else []
+            for name in (rel.model, rel.to_model)
+        ]
+        if excluded and any(
+            identifier.lower() in excluded for matches in ends for identifier in matches
+        ):
+            continue
+        from_dataset, to_dataset = (
+            matches[0] if len(matches) == 1 else None for matches in ends
+        )
+        from_candidates, to_candidates = (
+            tuple(sorted(matches)) if len(matches) > 1 else () for matches in ends
+        )
         sides: list[tuple[str, list[str]]] = []
         if rel.cardinality in ("many_to_one", "one_to_one"):
             sides.append((rel.to_model, [to for _frm, to in rel.column_pairs]))
@@ -1589,6 +1627,8 @@ def _join_cardinality_checks(
             identifier = matches[0]
             if scope is not None and identifier not in scope:
                 continue
+            if identifier.lower() in excluded:
+                continue  # left out by the caller (#1613): not even described
             live_columns, row_count = describe(identifier)
             missing = [c for c in columns if c not in live_columns]
             if missing:
@@ -1611,6 +1651,10 @@ def _join_cardinality_checks(
                     columns=columns,
                     row_count=row_count,
                     declared_by=semantic.vendor,
+                    from_dataset=from_dataset,
+                    to_dataset=to_dataset,
+                    from_candidates=from_candidates,
+                    to_candidates=to_candidates,
                 )
             )
     if unchecked:
@@ -1731,6 +1775,7 @@ def _declared_join_checks(
     describe,
     paired: dict[tuple, tuple[Relationship, Relationship]],
     notes: list[str],
+    excluded: frozenset[str] = frozenset(),
 ) -> list[DeclaredJoinCheck]:
     """The declared joins to hold to an absolute bound (#1095): those the
     baseline holds no measurement of, and those whose measurement already
@@ -1758,6 +1803,8 @@ def _declared_join_checks(
         key = _join_key(rel)
         if scope is not None and not {rel.from_dataset, rel.to_dataset} & scope:
             continue
+        if {rel.from_dataset.lower(), rel.to_dataset.lower()} & excluded:
+            continue  # left out by the caller (#1613): not even described
         if key in paired:
             before_rel, fanout_live = paired[key]
             before = before_rel.orphan_fraction
@@ -2654,6 +2701,16 @@ def grain_drift(
                     "columns": list(check.columns),
                     "distinct_count": count,
                     "row_count": row_count,
+                    **{
+                        key: value
+                        for key, value in (
+                            ("from_dataset", check.from_dataset),
+                            ("to_dataset", check.to_dataset),
+                            ("from_candidates", list(check.from_candidates)),
+                            ("to_candidates", list(check.to_candidates)),
+                        )
+                        if value
+                    },
                     **floor_data,
                 },
             )

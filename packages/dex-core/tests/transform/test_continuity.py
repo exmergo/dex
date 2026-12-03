@@ -220,14 +220,14 @@ def test_rendering_again_adds_nothing():
 @pytest.mark.parametrize(
     "changed", [{"grain": "week", "by": ["region"]}, {"grain": "day"}]
 )
-def test_a_changed_grain_or_key_set_reports_the_old_test_stale_and_keeps_it(changed):
+def test_a_changed_grain_or_key_set_retires_the_old_test_for_the_new_one(changed):
     content = _render(BY_REGION, True)
     generated: list = []
     again = _render(_declared(changed), True, generated=generated, content=content)
-    tests = _tests(again)
-    assert len(tests) == 2
-    stale = [g for g in generated if g["status"] == "stale"]
-    assert [(g["test"], g["reason"], g["cadence"]) for g in stale] == [
+    [test] = _tests(again)
+    assert test[NAME]["arguments"]["grain"] == changed["grain"]
+    retired = [g for g in generated if g["status"] == "retired"]
+    assert [(g["test"], g["reason"], g["cadence"]) for g in retired] == [
         (NAME, "continuity_changed", gt.SCHEDULED)
     ]
 
