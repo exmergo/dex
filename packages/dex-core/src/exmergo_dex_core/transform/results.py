@@ -323,7 +323,10 @@ class DeclareResult(PlanResult):
             "elided_count": self.elided_count,
         }
         if not self.plan_id:
-            return {**payload, "plan_id": None}
+            payload["plan_id"] = None
+            if self.monitors is not None:
+                payload["monitors"] = self.monitors
+            return payload
         return {**payload, **super().data()}
 
 

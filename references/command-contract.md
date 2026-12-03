@@ -1841,11 +1841,12 @@ default, or a filter or operator after it is refused. A key naming a location
   never removed. `data.monitors` holds `vendor`, `package` (`status`,
   `release`), `production` (`status`, `reason`, `prod_target`, `expression`),
   `counts` and `monitors[]` (`model`, `test`, `column`, `arguments`, `field`,
-  `status`, `reason`), and is absent when the setting is unset. Each monitor Dex
-  wrote is a `data.decisions` entry read back from the YAML, with `monitor` and
-  `field` and no `column`, so it settles no change-scope entry. Monitors are not
-  generated tests: `declarations.render_tests` does not govern them and no
-  per-run estimate prices them.
+  `status`, `reason`), and is absent when the setting is unset. `transform plan`
+  and `transform declare` keep this report even when they return `plan_id: null`.
+  Each monitor Dex wrote is a `data.decisions` entry read back from the YAML,
+  with `monitor` and `field` and no `column`, so it settles no change-scope
+  entry. Monitors are not generated tests: `declarations.render_tests` does
+  not govern them and no per-run estimate prices them.
 - The same setting writes Elementary's **PII tag** (#1487). With
   `monitors.vendor: elementary` and the package installed (or added by the
   plan), every plan, with or without a declaration, tags each column a model it

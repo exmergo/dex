@@ -736,7 +736,9 @@ def test_transform_declare_writes_the_monitors_an_earlier_declaration_owes(
         )
 
     _repo(tmp_path, vendor=None)
-    assert declare()["data"]["plan_id"] is None
+    unconfigured = declare()["data"]
+    assert unconfigured["plan_id"] is None
+    assert "monitors" not in unconfigured
 
     _repo(tmp_path)
     proposed = declare()
@@ -2044,6 +2046,70 @@ def test_the_plan_writes_a_dimension_monitor_from_the_cached_domain(
     ]
 
 
+@pytest.mark.parametrize("command", ["plan", "declare"])
+def test_unchanged_models_still_report_stale_monitors(
+    dbt_project_dir: Path, tmp_path: Path, capsys, command: str
+):
+    _install(dbt_project_dir)
+    _repo(tmp_path)
+    _save(tmp_path, _cache(_profile("status", 3)))
+    planned = _plan(tmp_path, capsys, DIMENSIONED)
+    assert planned["status"] == "ok", planned["errors"]
+    applied = _dex(["--repo-root", str(tmp_path), "transform", "apply"], capsys)
+    assert applied["status"] == "ok", applied["errors"]
+
+    _save(tmp_path, _cache(_profile("status", 25)))
+    if command == "plan":
+        result = _plan(tmp_path, capsys, DIMENSIONED)
+    else:
+        result = _dex(
+            ["--repo-root", str(tmp_path), "transform", "declare", "fct_orders"], capsys
+        )
+    assert result["status"] == "ok", result["errors"]
+    assert result["data"]["plan_id"] is None
+    assert result["diffs"] == []
+    report = result["data"]["monitors"]
+    stale = [r for r in report["monitors"] if r["status"] == mon.STALE]
+    assert [(r["model"], r["column"], r["distinct_count"]) for r in stale] == [
+        ("fct_orders", "status", 25)
+    ]
+    assert report["counts"][mon.STALE] == 1
+
+
+@pytest.mark.parametrize("enabled", [None, "false"])
+def test_unprofiled_inputs_do_not_hide_declared_monitors(
+    dbt_project_dir: Path, tmp_path: Path, capsys, enabled: str | None
+):
+    _install(dbt_project_dir, enabled=enabled)
+    _repo(tmp_path)
+    marts = dbt_project_dir / "models" / "marts"
+    marts.mkdir()
+    (marts / "fct_orders.sql").write_text(
+        "select id as order_id, current_timestamp as ordered_at\n"
+        "from {{ ref('stg_customers') }}\n",
+        encoding="utf-8",
+    )
+    (marts / "fct_orders.yml").write_text(
+        _render(_time("ordered_at"), gate=None), encoding="utf-8"
+    )
+    result = _dex(
+        ["--repo-root", str(tmp_path), "transform", "declare", "fct_orders"], capsys
+    )
+    assert result["status"] == "ok", result["errors"]
+    report = result["data"]["monitors"]
+    assert [r["test"] for r in report["monitors"]] == [VOLUME, FRESHNESS]
+    if enabled is None:
+        assert result["data"]["plan_id"] is not None
+        assert result["data"]["skipped"] == []
+        assert report["counts"] == {mon.ADDED: 2}
+    else:
+        assert result["data"]["plan_id"] is None
+        [skipped] = result["data"]["skipped"]
+        assert skipped["reason"] == "unprofiled_inputs"
+        assert report["counts"] == {mon.NOT_RENDERED: 2}
+        assert {r["reason"] for r in report["monitors"]} == {mon.PRODUCTION_DISABLED}
+
+
 def test_the_plan_names_the_profile_a_dimension_needs(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
@@ -2649,6 +2715,13 @@ def test_transform_declare_names_the_profile_a_skipped_model_owes_beside_a_propo
 
     assert both["data"]["plan_id"] is not None, both["errors"]
     assert [p["model"] for p in both["data"]["proposed"]] == ["stg_accounts"]
+    report = both["data"]["monitors"]
+    withheld_dimensions = [r for r in report["monitors"] if r["test"] == DIMENSION]
+    assert {(r["model"], r["reason"]) for r in withheld_dimensions} == {
+        ("stg_accounts", mon.NOT_PROFILED),
+        ("stg_customers", mon.NOT_PROFILED),
+    }
+    assert report["counts"][mon.NOT_RENDERED] == 2
     said = json.dumps(both["data"]["notes"])
     assert "stg_customers.tier" in said
     assert "stg_accounts.tier" not in said
