@@ -5254,6 +5254,584 @@ def _cache_dev_profile(
     )
 
 
+@pytest.mark.parametrize(
+    ("allowlist", "name"),
+    [
+        (["dbt_dev_elementary"], "dbt_dev_elementary.my_table"),
+        (["dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
+        (["shop.dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
+        (["shop.dbt_dev_elementary"], "dbt_dev_elementary.my_table"),
+    ],
+)
+def test_allowlisted_derived_dev_namespace_is_refused_without_calling_it_outside_scope(
+    allowlist, name
+):
+    """An allowlisted derived dev namespace is still refused, honestly (#1673)."""
+
+    # The dev rule wins over the allowlist: `<dev>_elementary` reads only with
+    # `--target dev` even when `bigquery.datasets` lists it. The refusal says
+    # so -- a derived dev namespace, read only with the flag -- without calling
+    # it outside the source scope, which the allowlist contradicts. Every
+    # spelling combination (allowlist bare or project-qualified, relation bare
+    # or project-qualified) must land on the same wording: before this fix the
+    # bare-allowlist spellings read without the flag at all, and the
+    # project-qualified allowlist with a bare relation was refused as outside
+    # the scope. A bare entry spelling the project (`datasets=["shop"]`) is
+    # not one of those spellings: it names the dataset `shop.shop`, not the
+    # project, so it does not list the derived namespace -- that case keeps
+    # the outside-scope wording (see
+    # test_scope_reaches_namespace_does_not_match_a_bare_entry_spelling_the_project).
+    from exmergo_dex_core.explore.commands import _dev_namespace_refusal
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": allowlist,
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    message = _dev_namespace_refusal(engine, [name])
+    assert message is not None
+    assert "derives from the dev namespace" in message
+    assert "--target dev" in message
+    assert "outside the source scope" not in message
+
+
+@pytest.mark.parametrize(
+    ("allowlist", "name"),
+    [
+        (["other.dbt_dev_elementary"], "shop.dbt_dev_elementary.my_table"),
+        (["dbt_dev_other"], "dbt_dev_elementary.my_table"),
+        (["dbt_dev_elementary"], "dbt_dev.stg_orders"),
+    ],
+)
+def test_unallowlisted_dev_namespace_keeps_the_outside_scope_wording(allowlist, name):
+    """A derived namespace the allowlist does not name keeps the old wording."""
+
+    # #1673 changes only the allowlisted case: where the scope does not reach
+    # the namespace, "outside the source scope" is true and stays.
+    from exmergo_dex_core.explore.commands import _dev_namespace_refusal
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": allowlist,
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    message = _dev_namespace_refusal(engine, [name])
+    assert message is not None
+    assert "outside the source scope" in message
+    assert "--target dev" in message
+
+
+def test_derived_dev_namespace_still_refused_when_the_scope_reaches_dev_itself():
+    """A derived dev namespace still needs `--target dev` when the scope
+    reaches the dev namespace itself.
+
+    CodeRabbit on #1681: with `databases=["SHOP"]` the scope reaches the dev
+    namespace `SHOP.DBT_DEV`, so `_dev_relation_test` returned `None` and the
+    derived `SHOP.DBT_DEV_INBOX` read without the flag. The dev rule wins over
+    the allowlist in every spelling (#1673): only the dev namespace itself
+    reads as a source there.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig, SnowflakeTarget
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=["SHOP"],
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+    )
+    message = _dev_namespace_refusal(engine, ["SHOP.DBT_DEV_INBOX.THREADS"])
+    assert message is not None
+    assert "derives from the dev namespace" in message
+    assert "--target dev" in message
+    assert "outside the source scope" not in message
+    # The dev namespace itself still reads as a source: it is not refused,
+    # and its cached profile survives while the derived one is held back.
+    assert _dev_namespace_refusal(engine, ["SHOP.DBT_DEV.STG_ORDERS"]) is None
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="SHOP.DBT_DEV.STG_ORDERS", columns=[]),
+                Dataset(identifier="SHOP.DBT_DEV_INBOX.THREADS", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["SHOP.DBT_DEV.STG_ORDERS"]
+
+
+def test_reached_dev_namespace_reads_as_a_source_when_the_allowlist_qualifies_it():
+    """A reached dev namespace reads as a source when the allowlist spells it
+    project-qualified and the dev dataset is bare (CodeRabbit on #1681).
+
+    With `project="shop"`, `datasets=["shop.dbt_dev"]` and
+    `dev_dataset="dbt_dev"`, the bare dev dataset lives in the configured
+    project, as the adapter reads it, so the scope reaches the dev namespace
+    itself: the exact dev relation reads as a source and its cached profile
+    survives, while a namespace dbt derives from it still reads only with
+    `--target dev`.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["shop.dbt_dev"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _dev_namespace_refusal(engine, ["shop.dbt_dev.orders"]) is None
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="shop.dbt_dev.orders", columns=[]),
+                Dataset(identifier="shop.dbt_dev_elementary.events", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["shop.dbt_dev.orders"]
+    message = _dev_namespace_refusal(engine, ["shop.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "--target dev" in message
+    assert "outside the source scope" in message
+
+
+def test_reached_dev_namespace_reads_as_a_source_when_the_allowlist_is_bare():
+    """A reached dev namespace reads as a source when the allowlist names the
+    dev dataset bare (CodeRabbit on #1681).
+
+    With `project="shop"`, `datasets=["dbt_dev"]` and
+    `dev_dataset="dbt_dev"`, the bare allowlist entry names a dataset in the
+    configured project, as the adapter reads it, so the scope reaches the dev
+    namespace itself: the exact dev relation reads as a source and its cached
+    profile survives, while a namespace dbt derives from it still reads only
+    with `--target dev`.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["dbt_dev"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _dev_namespace_refusal(engine, ["shop.dbt_dev.orders"]) is None
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="shop.dbt_dev.orders", columns=[]),
+                Dataset(identifier="shop.dbt_dev_elementary.events", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["shop.dbt_dev.orders"]
+    message = _dev_namespace_refusal(engine, ["shop.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "--target dev" in message
+    assert "outside the source scope" in message
+
+
+def test_derived_dev_namespace_is_held_back_under_a_project_override():
+    """A derived dev namespace is held back when `--project` overrides the
+    configured project (CodeRabbit on #1681).
+
+    With `engine.project="other"`, configured `project="shop"`,
+    `datasets=["public"]` and `dev_dataset="dbt_dev"`, the adapter reads dev
+    datasets in `other`, so the dev namespace is `other.dbt_dev`: a namespace
+    dbt derives from it is refused and its cached profile dropped, even
+    though the configured project would have named `shop.dbt_dev`.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["public"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        project="other",
+        store=MemoryStore(),
+    )
+    message = _dev_namespace_refusal(engine, ["other.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "--target dev" in message
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="other.dbt_dev.orders", columns=[]),
+                Dataset(identifier="other.dbt_dev_elementary.events", columns=[]),
+                Dataset(identifier="public.customers", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["public.customers"]
+
+
+def test_padded_bare_allowlist_entry_still_reaches_the_dev_namespace():
+    """A whitespace-padded bare allowlist entry still reaches the dev
+    namespace (CodeRabbit on #1681).
+
+    With `project="shop"`, `datasets=[" dbt_dev "]` and
+    `dev_dataset="dbt_dev"`, the adapter strips the entry before
+    qualification, so the scope reaches the dev namespace itself: the exact
+    dev relation reads as a source and its cached profile survives, while a
+    namespace dbt derives from it still reads only with `--target dev`.
+    """
+
+    from exmergo_dex_core.cache import Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _without_dev_profiles,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": [" dbt_dev "],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _dev_namespace_refusal(engine, ["shop.dbt_dev.orders"]) is None
+    cache = _without_dev_profiles(
+        engine,
+        DexCache(
+            datasets=[
+                Dataset(identifier="shop.dbt_dev.orders", columns=[]),
+                Dataset(identifier="shop.dbt_dev_elementary.events", columns=[]),
+            ]
+        ),
+    )
+    assert [d.identifier for d in cache.datasets] == ["shop.dbt_dev.orders"]
+    message = _dev_namespace_refusal(engine, ["shop.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "--target dev" in message
+
+
+def test_query_refuses_a_derived_namespace_when_the_scope_reaches_dev_itself(
+    monkeypatch, fake_sf_connection
+):
+    """`explore query` refuses a derived namespace even when the allowlist
+    reaches the dev namespace itself (CodeRabbit on #1681)."""
+
+    from fakes.snowflake import FakeSnowflakeTable
+
+    import exmergo_dex_core.connect as connect_mod
+    from exmergo_dex_core.config import DexConfig, SnowflakeTarget
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import query
+    from exmergo_dex_core.guards.query_firewall import QueryRefusedError
+    from exmergo_dex_core.storage import MemoryStore
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DBT_DEV_INBOX",
+            name="THREADS",
+            columns=[("ID", "FIXED", False)],
+            rows=6,
+        )
+    )
+    adapter = _sf_adapter(fake_sf_connection, databases=["SHOP"])
+    monkeypatch.setattr(connect_mod, "open_adapter", lambda **_kwargs: adapter)
+    engine = DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=["SHOP"],
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+    )
+    with pytest.raises(QueryRefusedError) as refused:
+        query(engine, "SELECT COUNT(*) FROM SHOP.DBT_DEV_INBOX.THREADS")
+    message = str(refused.value)
+    assert "derives from the dev namespace" in message
+    assert "--target dev" in message
+    assert "outside the source scope" not in message
+    assert fake_sf_connection.data_statements == []
+
+
+def test_scope_reaches_namespace_does_not_match_a_database_to_a_schema_leaf():
+    """A Snowflake database sharing a schema's leaf name does not list that
+    schema (CodeRabbit on #1681).
+
+    `databases=["DBT_DEV_INBOX"]` names a database; it does not reach the
+    schema `SHOP.DBT_DEV_INBOX`. The refusal for that namespace must keep
+    saying outside the source scope instead of claiming the scope lists it.
+    """
+
+    from exmergo_dex_core.config import DexConfig, SnowflakeTarget
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _scope_reaches_namespace,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=["DBT_DEV_INBOX"],
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+    )
+    assert _scope_reaches_namespace(engine, "SHOP.DBT_DEV_INBOX") is False
+    message = _dev_namespace_refusal(engine, ["SHOP.DBT_DEV_INBOX.THREADS"])
+    assert message is not None
+    assert "outside the source scope" in message
+    assert "--target dev" in message
+
+
+def test_scope_reaches_namespace_still_matches_a_bare_bigquery_dataset():
+    """The bare-leaf fallback stays for BigQuery, where scope entries are
+    bare datasets."""
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import _scope_reaches_namespace
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["dbt_dev_elementary"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _scope_reaches_namespace(engine, "shop.dbt_dev_elementary") is True
+
+
+def test_scope_reaches_namespace_does_not_match_a_bare_entry_to_another_project():
+    """A bare BigQuery allowlist entry does not list a namespace in another
+    project (CodeRabbit on #1681).
+
+    `datasets=["dbt_dev_elementary"]` names a dataset in the configured
+    project `shop` only. The leaf fallback must not match it against the
+    derived namespace `other.dbt_dev_elementary`, or the refusal claims the
+    source scope lists a namespace it never named. The same-project spelling
+    still matches.
+    """
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _scope_reaches_namespace,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["dbt_dev_elementary"],
+                    "dev_dataset": "other.dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _scope_reaches_namespace(engine, "other.dbt_dev_elementary") is False
+    assert _scope_reaches_namespace(engine, "shop.dbt_dev_elementary") is True
+    message = _dev_namespace_refusal(engine, ["other.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "outside the source scope" in message
+    assert "which the source scope lists" not in message
+    assert "--target dev" in message
+
+
+def test_scope_reaches_namespace_does_not_match_a_bare_entry_spelling_the_project():
+    """A bare BigQuery allowlist entry spelling the project does not list a
+    derived namespace in it (CodeRabbit on #1681).
+
+    `datasets=["shop"]` with `project="shop"` names the dataset `shop.shop`
+    only. Prefix matching the raw entry would call `shop.dbt_dev_elementary`
+    listed, so the refusal claims the source scope lists a namespace it never
+    named. The dataset the entry does name still matches.
+    """
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import (
+        _dev_namespace_refusal,
+        _scope_reaches_namespace,
+    )
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        config=DexConfig.model_validate(
+            {
+                "connector": "bigquery",
+                "bigquery": {
+                    "project": "shop",
+                    "datasets": ["shop"],
+                    "dev_dataset": "dbt_dev",
+                },
+            }
+        ),
+        store=MemoryStore(),
+    )
+    assert _scope_reaches_namespace(engine, "shop.dbt_dev_elementary") is False
+    assert _scope_reaches_namespace(engine, "shop.shop") is True
+    message = _dev_namespace_refusal(engine, ["shop.dbt_dev_elementary.events"])
+    assert message is not None
+    assert "outside the source scope" in message
+    assert "which the source scope lists" not in message
+    assert "--target dev" in message
+
+
+def test_query_refuses_an_allowlisted_derived_namespace_honestly(
+    monkeypatch, fake_sf_connection
+):
+    """`explore query` refuses an allowlisted derived namespace, honestly (#1673)."""
+
+    # End to end through `query()`: the allowlist names SHOP.DBT_DEV_INBOX, a
+    # namespace dbt derives from the dev one, and the query without the flag is
+    # still refused -- the dev rule wins -- with the wording that says so
+    # instead of "outside the source scope". Nothing runs. `--target dev` still
+    # reads it (covered by
+    # `test_query_on_the_dev_target_reads_a_namespace_dbt_derived`).
+    from fakes.snowflake import FakeSnowflakeTable
+
+    import exmergo_dex_core.connect as connect_mod
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.explore.commands import query
+    from exmergo_dex_core.guards.query_firewall import QueryRefusedError
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DBT_DEV_INBOX",
+            name="THREADS",
+            columns=[("ID", "FIXED", False)],
+            rows=6,
+        )
+    )
+    adapter = _sf_adapter(
+        fake_sf_connection,
+        databases=["SHOP.PUBLIC", "SHOP.DBT_DEV_INBOX"],
+    )
+    monkeypatch.setattr(connect_mod, "open_adapter", lambda **_kwargs: adapter)
+    engine = DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=["SHOP.PUBLIC", "SHOP.DBT_DEV_INBOX"],
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+    )
+    with pytest.raises(QueryRefusedError) as refused:
+        query(engine, "SELECT COUNT(*) FROM SHOP.DBT_DEV_INBOX.THREADS")
+    message = str(refused.value)
+    assert "derives from the dev namespace" in message
+    assert "--target dev" in message
+    assert "outside the source scope" not in message
+    assert fake_sf_connection.data_statements == []
+
+
 def test_query_without_target_names_the_dev_namespace_and_the_flag(
     monkeypatch, fake_sf_connection
 ):

@@ -1,0 +1,1 @@
+**`explore query` over a namespace dbt derives from the dev one that the source scope lists is refused honestly.** The dev rule wins over the allowlist (#1673), so the namespace still reads only with `--target dev`; the refusal now names it as a derived dev namespace instead of calling it outside the source scope, which the allowlist contradicts.

@@ -715,7 +715,7 @@ def scope_origin(connector: str, flag: str | None) -> str:
 
 
 def dev_namespace_outside_allowlist(
-    connector: str, target, scopes: list[str] | None = None
+    connector: str, target, scopes: list[str] | None = None, project: str | None = None
 ) -> str | None:
     """The dev namespace when the source scope does not reach it, else None.
 
@@ -726,12 +726,34 @@ def dev_namespace_outside_allowlist(
     DuckDB has no namespace to be outside of. ``scopes`` is a ``--scope`` that
     narrowed the committed allowlist for this command, and replaces it when
     given, since a narrowed read can miss a namespace the allowlist reaches.
+    ``project`` is the effective BigQuery project (a ``--project`` override
+    wins over the configured one, as the adapter reads it); callers that hold
+    an engine pass it, and the configured project is the fallback.
     """
 
     dev = dev_target_scope(connector, target)
     if dev is None or connector not in _SCOPE_FIELDS:
         return None
+    project = project or getattr(target, "project", None)
+    if connector == "bigquery" and "." not in dev and project:
+        # A bare dev dataset lives in the effective project, as the adapter
+        # reads it, so it is the qualified namespace the allowlist must be
+        # compared against: `scope_within("dbt_dev", ["shop.dbt_dev"])` finds
+        # no match and would call a reached dev namespace outside the scope.
+        dev = f"{project}.{dev}"
     committed = source_scope(connector, target, scopes)
+    if connector == "bigquery" and project:
+        # A bare allowlist entry names a dataset in the effective project,
+        # as the adapter reads it, so compare it qualified: without this a
+        # bare entry never reaches the qualified dev namespace and the exact
+        # dev dataset is refused as outside the scope. Entries that already
+        # contain a dot, including foreign-project entries, stay unchanged.
+        # Entries are stripped first, as the adapter strips them before
+        # qualification, so a padded entry still reaches the dev namespace.
+        committed = [
+            entry if "." in entry else f"{project}.{entry}"
+            for entry in (str(e).strip() for e in committed)
+        ]
     if not committed or scope_within(dev, committed):
         return None
     return dev
