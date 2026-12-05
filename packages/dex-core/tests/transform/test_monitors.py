@@ -188,11 +188,73 @@ def test_a_root_models_setting_reaches_the_package_unless_it_overrides_it():
     )
 
 
-def test_a_setting_on_a_package_folder_does_not_decide_the_package():
-    # Only the package root decides whether its models (and so its tests'
-    # `is_elementary_enabled()`) run; a folder below it is not read.
-    text = "models:\n  elementary:\n    edr:\n      +enabled: false\n"
+@pytest.mark.parametrize(
+    "text",
+    [
+        "models:\n  elementary:\n    edr:\n      +enabled: false\n",
+        (
+            "models:\n  elementary:\n    edr:\n"
+            "      data_monitoring:\n        +enabled: false\n"
+        ),
+        (
+            "models:\n  elementary:\n    edr:\n      data_monitoring:\n"
+            "        data_monitoring:\n          +enabled: false\n"
+        ),
+        (
+            "models:\n  elementary:\n    +enabled: true\n"
+            "    edr:\n      data_monitoring:\n        +enabled: false\n"
+        ),
+    ],
+)
+def test_a_folder_level_false_disables_the_monitor_gate(text: str):
+    assert mon.production_enabled(text, "prod")[:2] == (mon.DISABLED, mon.LITERAL)
+
+
+def test_a_folder_level_true_overrides_a_shallower_false():
+    root_off = (
+        "models:\n  +enabled: false\n  elementary:\n    edr:\n      +enabled: true\n"
+    )
+    assert mon.production_enabled(root_off, "prod")[:2] == (mon.ENABLED, mon.LITERAL)
+
+    pkg_off = (
+        "models:\n  elementary:\n    +enabled: false\n"
+        "    edr:\n      data_monitoring:\n        +enabled: true\n"
+    )
+    assert mon.production_enabled(pkg_off, "prod")[:2] == (mon.ENABLED, mon.LITERAL)
+
+
+def test_an_unrelated_folder_setting_does_not_disable_monitors():
+    text = "models:\n  elementary:\n    edr:\n      alerts:\n        +enabled: false\n"
     assert mon.production_enabled(text, "prod")[:2] == (mon.ENABLED, mon.NOT_SET)
+
+
+def test_an_unreadable_or_target_folder_setting_is_evaluated_like_root():
+    unread = (
+        "models:\n  elementary:\n    +enabled: true\n"
+        "    edr:\n      data_monitoring:\n"
+        "        +enabled: \"{{ env_var('ELEMENTARY_ON', 'true') }}\"\n"
+    )
+    assert mon.production_enabled(unread, "prod")[:2] == (
+        mon.UNKNOWN,
+        mon.EXPRESSION_UNREAD,
+    )
+
+    target_expr = (
+        "models:\n  elementary:\n    edr:\n"
+        "      +enabled: \"{{ target.name != 'dev' }}\"\n"
+    )
+    assert mon.production_enabled(target_expr, None)[:2] == (
+        mon.UNKNOWN,
+        mon.PROD_TARGET_UNSET,
+    )
+    assert mon.production_enabled(target_expr, "prod")[:2] == (
+        mon.ENABLED,
+        mon.TARGET_EXPRESSION,
+    )
+    assert mon.production_enabled(target_expr, "dev")[:2] == (
+        mon.DISABLED,
+        mon.TARGET_EXPRESSION,
+    )
 
 
 # --- rendering ------------------------------------------------------------------

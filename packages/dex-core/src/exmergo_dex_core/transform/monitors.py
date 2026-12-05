@@ -360,21 +360,25 @@ _MEMBERSHIP = re.compile(
 _LITERAL_ITEM = re.compile(r"""^\s*(['"])([^'"]*)\1\s*$""")
 
 
+#: Folders under ``models: elementary:`` where the monitors' models live
+#: (``models/edr/data_monitoring/data_monitoring/data_monitoring_metrics.sql``).
+_MONITOR_MODEL_FOLDERS = ("edr", "data_monitoring", "data_monitoring")
+
+
 def production_enabled(
     project_yml: str | None, prod_target: str | None
 ) -> tuple[str, str, str | None]:
     """Whether ``dbt_project.yml`` (its text) enables the Elementary package on
     the production target: ``(production, reason, expression)``.
 
-    Reads ``models.elementary`` ``+enabled`` (or ``enabled``) at the package's
-    root, the setting the package's own models answer to and so the one its
-    tests' ``is_elementary_enabled()`` reads, else the same key at the root of
-    ``models:``, which dbt applies to a package's models too. Absent at both is
-    dbt's default, enabled. A boolean, or the text ``true``/``false``, is read
-    as written. A Jinja test of ``target.name`` (``==``, ``!=``, ``in``,
-    ``not in`` against literals, the form ``dex init`` writes) is evaluated
-    with ``prod_target``; without one it is ``unknown``. Anything else is
-    ``unknown``, never guessed.
+    Reads ``+enabled`` (or ``enabled``) along ``models`` -> ``elementary`` ->
+    ``edr`` -> ``data_monitoring`` -> ``data_monitoring``, where the monitors'
+    models live, with the deepest level winning as dbt applies config
+    inheritance. Absent along that path is dbt's default, enabled. A boolean,
+    or the text ``true``/``false``, is read as written. A Jinja test of
+    ``target.name`` (``==``, ``!=``, ``in``, ``not in`` against literals, the
+    form ``dex init`` writes) is evaluated with ``prod_target``; without one it
+    is ``unknown``. Anything else is ``unknown``, never guessed.
     """
 
     if project_yml is None:
@@ -388,16 +392,22 @@ def production_enabled(
     models = loaded.get("models")
     if not isinstance(models, Mapping):
         return ENABLED, NOT_SET, None
-    package = models.get(ELEMENTARY)
+    levels: list[Mapping[str, Any]] = [models]
+    current: Any = models
+    for folder in (ELEMENTARY, *_MONITOR_MODEL_FOLDERS):
+        current = current.get(folder)
+        if not isinstance(current, Mapping):
+            break
+        levels.append(current)
     value: Any = None
-    # The package's own setting overrides one at the root of `models:`, which
-    # dbt applies to every package's models too.
-    for level in (package, models):
-        if not isinstance(level, Mapping):
-            continue
-        key = next((k for k in ("+enabled", "enabled") if k in level), None)
-        if key is not None:
-            value = level[key]
+    # dbt applies the deepest setting along the folder path to the monitors'
+    # models, overriding any shallower setting.
+    for level in reversed(levels):
+        if "+enabled" in level:
+            value = level["+enabled"]
+            break
+        if "enabled" in level and not isinstance(level["enabled"], Mapping):
+            value = level["enabled"]
             break
     else:
         return ENABLED, NOT_SET, None
