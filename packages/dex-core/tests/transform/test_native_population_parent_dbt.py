@@ -5,6 +5,8 @@ from __future__ import annotations
 import builtins
 from types import SimpleNamespace
 
+import pytest
+
 from exmergo_dex_core.transform import native_population_parent as subject
 
 
@@ -42,3 +44,29 @@ def test_dbt_parent_resolvable_without_sqlglot_when_model_sql_exists(tmp_path):
         )
     finally:
         builtins.__import__ = real_import
+
+
+@pytest.mark.parametrize(
+    ("connector", "configured_connector"), [("bigquery", "duckdb"), (None, "bigquery")]
+)
+def test_dbt_parent_resolvable_uses_connector_dialect(
+    tmp_path, connector, configured_connector
+):
+    pytest.importorskip("sqlglot")
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "dim_customers.sql").write_text(r"select 'it\'s' as customer_id" + "\n")
+    (tmp_path / "dbt_project.yml").write_text(
+        "name: demo\nversion: '1.0'\nprofile: demo\nmodel-paths: [models]\n"
+    )
+    engine = SimpleNamespace(
+        repo_root=tmp_path,
+        project_dir=lambda: tmp_path,
+        connector=connector,
+        config=SimpleNamespace(connector=configured_connector),
+    )
+
+    assert subject._dbt_parent_resolvable(engine, "dim_customers", ["customer_id"])
+    # A wrong dialect can make the output unparseable, which would accept this
+    # missing column via the existence-only fallback.
+    assert not subject._dbt_parent_resolvable(engine, "dim_customers", ["missing"])

@@ -1020,7 +1020,7 @@ def conversion_probe(
     sql = _wrap(ctes, body, dialect)
     try:
         sql = sqlglot.parse_one(sql, read=dialect).sql(dialect=dialect)
-    except sqlglot.errors.ParseError:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
         return _Built(
             code="probe_failed", reason="the measuring statement did not parse"
         )
@@ -1315,7 +1315,11 @@ def diagnose(
                 render_model_sql(edit.new_content, naming_resolver, view.vars),
                 dialect=dialect,
             )
-        except (UnattributableError, sqlglot.errors.ParseError):
+        except (
+            UnattributableError,
+            sqlglot.errors.ParseError,
+            sqlglot.errors.TokenError,
+        ):
             continue
         prior_plain = None
         if prior_sql is not None:
@@ -1324,7 +1328,11 @@ def diagnose(
                     render_model_sql(prior_sql, naming_resolver, view.vars),
                     dialect=dialect,
                 )
-            except (UnattributableError, sqlglot.errors.ParseError):
+            except (
+                UnattributableError,
+                sqlglot.errors.ParseError,
+                sqlglot.errors.TokenError,
+            ):
                 prior_plain = None
         existing = (
             {f.signature() for f in find_conversions(prior_plain)}
@@ -1360,12 +1368,16 @@ def diagnose(
                             render_model_sql(prior_sql, resolver, view.vars),
                             dialect=dialect,
                         )
-                    except (UnattributableError, sqlglot.errors.ParseError):
+                    except (
+                        UnattributableError,
+                        sqlglot.errors.ParseError,
+                        sqlglot.errors.TokenError,
+                    ):
                         prior_tree = None
                 rendered = (authored_tree, prior_tree)
             except UnattributableError as exc:
                 render_reason = str(exc)
-            except sqlglot.errors.ParseError:
+            except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
                 render_reason = "the authored model did not parse once rendered"
 
         measurable = 0

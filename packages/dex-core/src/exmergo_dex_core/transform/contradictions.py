@@ -703,7 +703,7 @@ def _polarity(expression: str) -> bool | None:
 
     try:
         node = sqlglot.parse_one(expression)
-    except sqlglot.errors.ParseError:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
         return None
     keeps = True
     while isinstance(node, (exp.Not, exp.Paren)):
@@ -991,7 +991,7 @@ def _aggregate(expression: str) -> str | None:
 
     try:
         node = sqlglot.parse_one(expression)
-    except sqlglot.errors.ParseError:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
         return None
     if isinstance(node, exp.Sum):
         return "sum"
@@ -1175,7 +1175,7 @@ def _names_column(fragment: str, column: str) -> bool:
 
     try:
         node = sqlglot.parse_one(fragment)
-    except sqlglot.errors.ParseError:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
         return re.search(rf"\b{re.escape(column)}\b", fragment.lower()) is not None
     return any(c.name.lower() == column for c in node.find_all(exp.Column))
 

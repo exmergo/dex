@@ -333,6 +333,7 @@ def admit_edit(
     pii_overrides: Any = None,
     compiled: Any = None,
     defer_compilation: bool = False,
+    dialect: str | None = None,
 ) -> list[str]:
     """Every check that can refuse one dbt-shaped edit, and the warnings it
     raises. Stores nothing, writes nothing, reads no subprocess.
@@ -393,6 +394,7 @@ def admit_edit(
         # Both the project view and the disk: a file the view skipped (an
         # existing seed it could not decode) is not a new one (#647).
         created=edit.path not in view.files and not resolved.exists(),
+        dialect=dialect,
     )
 
 
@@ -552,6 +554,7 @@ def plan(
                     cache=read_cache() if edit.kind is EditKind.SEED_CSV else None,
                     pii_overrides=pii_overrides,
                     compiled=(compiled_models or {}).get(edit.path),
+                    dialect=dialect,
                 )
             )
         else:
@@ -576,6 +579,7 @@ def plan(
                         # check on disk, so a seed absent from its view is
                         # never assumed new: the relaxation is dbt's only.
                         created=False,
+                        dialect=dialect,
                     )
                 )
         current = view.files.get(edit.path)
@@ -648,7 +652,7 @@ def plan(
     # over its files would find nothing and report that absence as a clean bill.
     # Silence is more honest than a check that cannot see what it is checking.
     if dbt_shaped:
-        warnings.extend(validate_deletions(view, pinned))
+        warnings.extend(validate_deletions(view, pinned, dialect=dialect))
 
         # Late import: scaffold imports PlanEdit from this module.
         from .scaffold import missing_macro_warnings
@@ -675,7 +679,9 @@ def plan(
         if conventions is None or conventions.resolved_keys:
             from .conventions import unresolved_key_warnings
 
-            warnings.extend(unresolved_key_warnings(edits, view, project))
+            warnings.extend(
+                unresolved_key_warnings(edits, view, project, dialect=dialect)
+            )
 
     created_at = datetime.now(UTC).isoformat()
     try:
@@ -914,7 +920,9 @@ def _package_models_restored(
     return restored
 
 
-def validate_deletions(view: DbtProjectView, edits: list[PlanEdit]) -> list[str]:
+def validate_deletions(
+    view: DbtProjectView, edits: list[PlanEdit], *, dialect: str | None = None
+) -> list[str]:
     """Refuse a plan whose deletions would orphan a ``ref()``, atomically.
 
     The project state *after* this plan is computed in memory (current files
@@ -995,7 +1003,7 @@ def validate_deletions(view: DbtProjectView, edits: list[PlanEdit]) -> list[str]
             }
         }
     )
-    index = ReferenceIndex(after, scan_packages=False)
+    index = ReferenceIndex(after, scan_packages=False, dialect=dialect)
 
     restored = _package_models_restored(
         root, deleted_models, surviving.get("dbt_project.yml")
@@ -1410,7 +1418,7 @@ def reserved_column_warnings(edits: list[PlanEdit], dialect: str) -> list[str]:
     return warnings
 
 
-def select_columns(sql: str) -> set[str] | None:
+def select_columns(sql: str, *, dialect: str | None = None) -> set[str] | None:
     """The lowercased output column names of a model's outermost SELECT, or
     ``None`` if they cannot be resolved statically.
 
@@ -1426,7 +1434,7 @@ def select_columns(sql: str) -> set[str] | None:
 
     from .select_list import resolve_select_list
 
-    return resolve_select_list(sql).columns
+    return resolve_select_list(sql, dialect=dialect).columns
 
 
 def _plan_id(

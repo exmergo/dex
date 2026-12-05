@@ -1,0 +1,1 @@
+`transform plan` and static SQL readers now honor the configured connector dialect when tokenizing and parsing model SQL, allowing valid backslash-escaped string literals (such as `'it\'s'`) on BigQuery, Snowflake, Databricks, Redshift, and ClickHouse while still refusing them on dialects that do not accept backslash escapes.

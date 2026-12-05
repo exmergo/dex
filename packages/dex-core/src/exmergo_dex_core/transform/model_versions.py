@@ -575,7 +575,7 @@ def _check_moving_consumers(
         consumer_cols = {col.lower() for col in resolved.columns}
         with contextlib.suppress(Exception):
             text, _rels = _tokenize_relations(consumer_sql)
-            stripped = strip_jinja(text)
+            stripped = strip_jinja(text, dialect=dialect)
             if stripped:
                 parsed = sqlglot.parse_one(stripped, read=dialect or "duckdb")
                 for col in parsed.find_all(exp.Column):

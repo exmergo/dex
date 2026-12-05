@@ -269,3 +269,67 @@ def test_invalid_yaml_preserves_path_line_and_column():
     message = str(exc.value)
     assert "models/staging/schema.yml: invalid YAML:" in message
     assert "line 2, column 30" in message
+
+
+# --- #1653: connector dialect for backslash-escaped string literals -------------
+
+_BACKSLASH_ESCAPE_DIALECTS = (
+    "bigquery",
+    "snowflake",
+    "databricks",
+    "redshift",
+    "clickhouse",
+)
+_NO_BACKSLASH_ESCAPE_DIALECTS = ("duckdb", "postgres", "trino")
+_ESCAPED_QUOTE_MODEL_SQL = (
+    "select id, status\n"
+    "from\n"
+    "  {{ ref('stg_orders') }}\n"
+    "where status not in ('cancelled', 'it\\'s')\n"
+)
+
+
+@pytest.mark.parametrize("dialect", _BACKSLASH_ESCAPE_DIALECTS)
+def test_validate_model_sql_accepts_backslash_escaped_quote_for_dialect(dialect: str):
+    assert validate_edit(_model_sql(_ESCAPED_QUOTE_MODEL_SQL), dialect=dialect) == []
+
+
+@pytest.mark.parametrize("dialect", _BACKSLASH_ESCAPE_DIALECTS)
+def test_validate_snapshot_and_singular_test_accept_backslash_escaped_quote(
+    dialect: str,
+):
+    snapshot = PlanEdit(
+        path="snapshots/orders_snap.sql",
+        new_content=(
+            "{% snapshot orders_snap %}\n"
+            "{{ config(unique_key='id', strategy='timestamp', "
+            "updated_at='updated_at') }}\n"
+            "select id, status, updated_at\n"
+            "from\n"
+            "  {{ ref('stg_orders') }}\n"
+            "where status not in ('cancelled', 'it\\'s')\n"
+            "{% endsnapshot %}\n"
+        ),
+        kind=EditKind.SNAPSHOT_SQL,
+    )
+    singular_test = PlanEdit(
+        path="tests/assert_orders_status.sql",
+        new_content=(
+            "select id\n"
+            "from\n"
+            "  {{ ref('orders') }}\n"
+            "where status in ('cancelled', 'it\\'s')\n"
+        ),
+        kind=EditKind.TEST_SQL,
+    )
+    assert validate_edit(snapshot, dialect=dialect) == []
+    assert validate_edit(singular_test, dialect=dialect) == []
+
+
+@pytest.mark.parametrize("dialect", _NO_BACKSLASH_ESCAPE_DIALECTS)
+def test_validate_model_sql_refuses_backslash_escaped_quote_on_strict_dialect(
+    dialect: str,
+):
+    with pytest.raises(EditValidationError) as exc:
+        validate_edit(_model_sql(_ESCAPED_QUOTE_MODEL_SQL), dialect=dialect)
+    assert r"it\'s" in str(exc.value)

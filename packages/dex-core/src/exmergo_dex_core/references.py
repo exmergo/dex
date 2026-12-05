@@ -149,8 +149,15 @@ class ReferenceIndex:
     places and reporting only one of them is how an override goes unnoticed.
     """
 
-    def __init__(self, view: DbtProjectView, *, scan_packages: bool = True) -> None:
+    def __init__(
+        self,
+        view: DbtProjectView,
+        *,
+        scan_packages: bool = True,
+        dialect: str | None = None,
+    ) -> None:
         self.view = view
+        self._dialect = dialect
         self.limits: list[str] = []
         #: Python models whose text dex could not read. ``dbt.ref`` reaches a
         #: model, seed, or snapshot, and ``dbt.source`` reaches a source, so
@@ -1164,7 +1171,11 @@ class ReferenceIndex:
         level = quiet.level
         quiet.setLevel(logging.ERROR)
         try:
-            statements = [tree for tree in sqlglot.parse(blanked) if tree is not None]
+            statements = [
+                tree
+                for tree in sqlglot.parse(blanked, read=self._dialect)
+                if tree is not None
+            ]
         except Exception:
             self.limits.append(column_parse_limit(path))
             self.column_unread.append(path)
@@ -1199,7 +1210,7 @@ class ReferenceIndex:
         if not columns:
             return
         try:
-            tokens = sqlglot.tokenize(blanked)
+            tokens = sqlglot.tokenize(blanked, read=self._dialect)
         except Exception:
             return
         version = self._version_files.get(path) if package is None else None

@@ -197,7 +197,11 @@ MAX_DOWNSTREAM = 10
 
 
 def downstream(
-    report: Mapping[str, Any], view: Any, edits: Iterable[Any]
+    report: Mapping[str, Any],
+    view: Any,
+    edits: Iterable[Any],
+    *,
+    dialect: str | None = None,
 ) -> dict[str, Any] | None:
     """The unedited models below each rewritten one (#1231), read from the
     project's ``ref()`` graph: what this plan can move without touching.
@@ -209,7 +213,7 @@ def downstream(
 
     from ..references import ReferenceIndex
 
-    index = ReferenceIndex(view)
+    index = ReferenceIndex(view, dialect=dialect)
     edited = {
         PurePosixPath(str(getattr(edit, "path", ""))).stem.lower() for edit in edits
     }
@@ -456,7 +460,7 @@ def scope_for(
             outputs="unchecked",
             reason=str(exc),
         )
-    except sqlglot.errors.ParseError:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
         return ModelScope(
             model=model,
             path=path,
@@ -651,19 +655,24 @@ def _columns_of(prior: str | None, authored: str | None, dialect: str) -> list[s
 def _parse_fragment(fragment: str, dialect: str) -> exp.Expression | None:
     """A predicate or join label as an expression, or ``None`` when unreadable."""
 
-    try:
-        return sqlglot.parse_one(fragment, dialect=dialect)
-    except sqlglot.errors.ParseError:
-        pass
+    # Fragments come from `sql_shape.text(...)` (default sqlglot rendering), whose
+    # escaped quotes (`''`) are rejected by dialects that escape with `\'` (such
+    # as BigQuery); fall back to the default dialect when the connector dialect
+    # cannot parse the rendered fragment.
+    for read in (dialect, None):
+        try:
+            return sqlglot.parse_one(fragment, dialect=read)
+        except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
+            pass
     # A join label (``left join x on a.k = b.k``): read its condition alone.
     lowered = fragment.lower()
     if " on " in lowered:
-        try:
-            return sqlglot.parse_one(
-                fragment[lowered.index(" on ") + 4 :], dialect=dialect
-            )
-        except sqlglot.errors.ParseError:
-            return None
+        condition = fragment[lowered.index(" on ") + 4 :]
+        for read in (dialect, None):
+            try:
+                return sqlglot.parse_one(condition, dialect=read)
+            except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
+                pass
     return None
 
 

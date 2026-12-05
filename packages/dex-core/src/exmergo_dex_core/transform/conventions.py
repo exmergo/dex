@@ -46,7 +46,11 @@ _MAX_NAMED = 3
 
 
 def unresolved_key_warnings(
-    edits: list[PlanEdit], view: DbtProjectView, project: Path
+    edits: list[PlanEdit],
+    view: DbtProjectView,
+    project: Path,
+    *,
+    dialect: str | None = None,
 ) -> list[str]:
     """Warn when an authored model passes a raw foreign key through into a
     folder whose siblings all resolve theirs to a descriptive attribute.
@@ -91,7 +95,10 @@ def unresolved_key_warnings(
     # comparison overlays for the same reason. Two dimensions authored together
     # are each other's precedent, and a sibling this plan removes is none.
     universe = _model_universe(edits, view, project)
-    columns = {path: select_columns(content) for path, content in universe.items()}
+    columns = {
+        path: select_columns(content, dialect=dialect)
+        for path, content in universe.items()
+    }
     parents = _parent_candidates(universe, columns)
 
     warnings: list[str] = []

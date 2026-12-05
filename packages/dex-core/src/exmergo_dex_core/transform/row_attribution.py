@@ -462,13 +462,19 @@ class _Change:
 
 
 def _predicate_mutator(
-    clause: str, dialect: str, *, drop: str | None = None, add: str | None = None
+    clause: str,
+    dialect: str,
+    *,
+    drop: str | None = None,
+    add: exp.Expression | str | None = None,
 ) -> Callable[[exp.Select], None]:
     def mutate(select: exp.Select) -> None:
         preds = sql_shape.predicates(select, clause)
         if drop is not None:
             preds = [p for p in preds if sql_shape.match_key(p) != drop]
-        if add is not None:
+        if isinstance(add, exp.Expression):
+            preds.append(add.copy())
+        elif add is not None:
             preds.append(sqlglot.parse_one(add, dialect=dialect))
         sql_shape.set_predicates(select, clause, preds)
 
@@ -490,10 +496,10 @@ def _clause_changes(
         sql_shape.match_key(p): sql_shape.text(p)
         for p in sql_shape.predicates(prior, clause)
     }
-    after = {
-        sql_shape.match_key(p): sql_shape.text(p)
-        for p in sql_shape.predicates(authored, clause)
+    after_nodes = {
+        sql_shape.match_key(p): p.copy() for p in sql_shape.predicates(authored, clause)
     }
+    after = {key: sql_shape.text(node) for key, node in after_nodes.items()}
     removed = [k for k in before if k not in after]
     added = [k for k in after if k not in before]
     noun = {
@@ -516,7 +522,9 @@ def _clause_changes(
                 detail=(f"the {noun} `{before[old]}` was replaced by `{after[new]}`"),
                 prior=before[old],
                 authored=after[new],
-                mutate=_predicate_mutator(clause, dialect, drop=old, add=after[new]),
+                mutate=_predicate_mutator(
+                    clause, dialect, drop=old, add=after_nodes[new]
+                ),
             )
         ]
 
@@ -538,7 +546,7 @@ def _clause_changes(
             detail=f"the {noun} `{after[key]}` was added",
             prior=None,
             authored=after[key],
-            mutate=_predicate_mutator(clause, dialect, add=after[key]),
+            mutate=_predicate_mutator(clause, dialect, add=after_nodes[key]),
         )
         for key in added
     )
@@ -788,7 +796,7 @@ def classify(
     try:
         prior = sqlglot.parse_one(prior_sql, dialect=dialect)
         authored = sqlglot.parse_one(authored_sql, dialect=dialect)
-    except sqlglot.errors.ParseError as exc:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError) as exc:
         return [], [
             RowPopulationChange(
                 scope=sql_shape.MAIN_SCOPE,
@@ -1120,7 +1128,10 @@ def _prepare(
             sqlglot.parse_one(prior, dialect=dialect),
             sqlglot.parse_one(authored, dialect=dialect),
         )
-    except sqlglot.errors.ParseError as exc:  # pragma: no cover - classify parses first
+    except (
+        sqlglot.errors.ParseError,
+        sqlglot.errors.TokenError,
+    ) as exc:  # pragma: no cover - classify parses first
         record.changes.extend(_named_only(changes, _reason(exc)))
         return _Model(record=record)
     return _Model(record=record, changes=changes, prior=trees[0], authored=trees[1])
@@ -1180,7 +1191,11 @@ def _count(
                         change=position,
                     )
                 )
-            except (UnattributableError, sqlglot.errors.ParseError) as exc:
+            except (
+                UnattributableError,
+                sqlglot.errors.ParseError,
+                sqlglot.errors.TokenError,
+            ) as exc:
                 _mark(model.record.changes[position], _reason(exc))
 
     extra = list(extra or [])
