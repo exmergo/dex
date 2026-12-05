@@ -303,7 +303,7 @@ def inventory(
     package_tests = 0
     tests_on_excluded = 0
     # Each data test, with what it reads, for the downstream walk below.
-    data_tests: list[tuple[str, dict, set[str], set[str]]] = []
+    data_tests: list[tuple[str, dict, set[str], set[str], str]] = []
     for unique_id, test in nodes.items():
         if test.get("resource_type") != "test":
             continue
