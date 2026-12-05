@@ -376,6 +376,11 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
         "from exmergo_dex_core.transform.semantic import _metricflow_validators;"
         "assert _metricflow_validators() is not None,"
         " 'MetricFlow schemas did not import';"
+        # The Dagster runtime, the package that may import it, and the beta API
+        # the floors are pinned for (#1718).
+        "import dagster, dagster_dbt, dagster_dg_cli, dagster_graphql;"
+        "import exmergo_dex_core.dagster;"
+        "assert callable(dagster.AutomationCondition.any_downstream_conditions);"
         "print('every capability imported')",
         extras=["all"],
     )
@@ -1865,6 +1870,198 @@ def test_the_slayer_extra_installs_the_pinned_release_inside_the_dialect_bounds(
 
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "SlayerSemanticLayer"
+
+
+# --- the Dagster install boundary, from an actual wheel ------------------------
+#
+# `[dagster]` is the heaviest runtime an extra brings (#1718), and the one package
+# that may import it is `exmergo_dex_core.dagster`. Three things hold that true:
+# every other module imports on an install that has every extra but this one; the
+# package itself refuses by name there, as a prerequisite and not an ImportError;
+# and no other module in the wheel names Dagster in an import at all, which a
+# `sys.modules` probe could not see when the import sits inside a function.
+
+DAGSTER_PACKAGE = "exmergo_dex_core/dagster/"
+
+
+def _is_dagster_module(name: str) -> bool:
+    top = name.split(".", 1)[0]
+    return top == "dagster" or top.startswith("dagster_")
+
+
+def _dagster_imports(source: str) -> list[tuple[int, str]]:
+    """Every import of a Dagster distribution's module in `source`: the import
+    statements, wherever they sit, and `importlib.import_module` or `__import__`
+    called with a literal name. Relative imports name dex's own modules."""
+
+    import ast
+
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = [node.module]
+        elif (
+            isinstance(node, ast.Call)
+            and (
+                (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "import_module"
+                )
+                or (isinstance(node.func, ast.Name) and node.func.id == "__import__")
+            )
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            names = [node.args[0].value]
+        else:
+            continue
+        found.extend((node.lineno, n) for n in names if _is_dagster_module(n))
+    return found
+
+
+def test_no_module_outside_the_dagster_package_imports_dagster(wheel: str):
+    """Read from the wheel itself, so a module the source tree holds and the
+    wheel does not, or the other way round, cannot slip past. A source scan,
+    because an import inside a function is invisible until the function runs."""
+
+    import zipfile
+
+    offenders = []
+    with zipfile.ZipFile(wheel) as archive:
+        modules = [
+            n
+            for n in archive.namelist()
+            if n.startswith("exmergo_dex_core/") and n.endswith(".py")
+        ]
+        assert any(n.startswith(DAGSTER_PACKAGE) for n in modules), modules
+        for name in modules:
+            if name.startswith(DAGSTER_PACKAGE):
+                continue
+            source = archive.read(name).decode("utf-8")
+            offenders.extend(
+                f"{name}:{line}: {module}" for line, module in _dagster_imports(source)
+            )
+    assert offenders == [], offenders
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import dagster\n", ["dagster"]),
+        ("import os, dagster_dbt.cli as cli\n", ["dagster_dbt.cli"]),
+        ("from dagster_graphql import DagsterGraphQLClient\n", ["dagster_graphql"]),
+        ("def f():\n    from dagster_dg_cli.cli import cli\n", ["dagster_dg_cli.cli"]),
+        ("import importlib\nimportlib.import_module('dagster')\n", ["dagster"]),
+        ("__import__('dagster_dg_core')\n", ["dagster_dg_core"]),
+        # dex's own modules, a relative import and an unrelated name are not Dagster.
+        ("from . import dagster\nfrom .dagster_dependency import x\n", []),
+        ("import exmergo_dex_core.dagster\nimport dagsterish\n", []),
+    ],
+)
+def test_the_scan_sees_every_way_to_import_dagster(source: str, expected: list[str]):
+    """The scan above is only as good as what it recognises, so it is held to the
+    forms an import of Dagster can take."""
+
+    assert [name for _, name in _dagster_imports(source)] == expected
+
+
+def _every_extra_but_dagster() -> list[str]:
+    """Every extra the wheel declares except `[dagster]` and the `[all]` and
+    `[dev]` aggregates, so the only thing such an install lacks is Dagster."""
+
+    extras = _project_metadata()["optional-dependencies"]
+    return sorted(set(extras) - {"all", "dev", "dagster"})
+
+
+DAGSTER_DISTRIBUTIONS = ("dagster", "dagster-dbt", "dagster-dg-cli", "dagster-graphql")
+
+
+def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: str):
+    """Every other module of the installed package imports where everything but
+    Dagster is installed, and the Dagster package refuses by name there.
+
+    Every other extra goes in, so a module behind some other extra is not
+    mistaken for one that needs Dagster: the only thing this environment lacks is
+    the `[dagster]` extra, and the first assertion checks that.
+    """
+
+    done = _run_isolated(
+        wheel,
+        "import importlib, sys\n"
+        "from importlib import metadata\n"
+        "from pathlib import Path\n"
+        "import exmergo_dex_core\n"
+        f"for name in {DAGSTER_DISTRIBUTIONS!r}:\n"
+        "    try:\n"
+        "        metadata.version(name)\n"
+        "    except metadata.PackageNotFoundError:\n"
+        "        continue\n"
+        "    raise SystemExit(f'{name} is installed')\n"
+        "base = Path(exmergo_dex_core.__file__).parent\n"
+        "modules = []\n"
+        "for path in sorted(base.rglob('*.py')):\n"
+        "    parts = list(path.relative_to(base.parent).with_suffix('').parts)\n"
+        "    if parts[-1] == '__init__':\n"
+        "        parts = parts[:-1]\n"
+        "    modules.append('.'.join(parts))\n"
+        "failed = {}\n"
+        "for name in modules:\n"
+        "    if name == 'exmergo_dex_core.dagster' or name.startswith("
+        "'exmergo_dex_core.dagster.'):\n"
+        "        continue\n"
+        "    try:\n"
+        "        importlib.import_module(name)\n"
+        "    except BaseException as exc:\n"
+        "        failed[name] = f'{type(exc).__name__}: {exc}'\n"
+        "assert not failed, failed\n"
+        "assert not [m for m in sys.modules if m.split('.')[0] == 'dagster'"
+        " or m.split('.')[0].startswith('dagster_')]\n"
+        "from exmergo_dex_core import DagsterDependencyError\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        "try:\n"
+        "    import exmergo_dex_core.dagster\n"
+        "except DagsterDependencyError as exc:\n"
+        "    assert not isinstance(exc, ImportError), type(exc).__mro__\n"
+        "    assert 'exmergo-dex-core[dagster]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print(len(modules), 'refused')\n",
+        extras=_every_extra_but_dagster(),
+    )
+
+    assert done.returncode == 0, done.stderr
+    count, verdict = done.stdout.split()
+    assert verdict == "refused"
+    assert int(count) > 100, count
+
+
+def test_a_bare_install_refuses_the_dagster_package_by_name(wheel: str):
+    """The cheapest install there is: no extra at all. Importing the Dagster
+    package is still a prerequisite naming the extra, and asking whether Dagster
+    is here imports nothing of it."""
+
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core.dagster_dependency import (\n"
+        "    DAGSTER_DISTRIBUTIONS, DagsterDependencyError, missing_distributions,\n"
+        ")\n"
+        "assert missing_distributions() == list(DAGSTER_DISTRIBUTIONS)\n"
+        "try:\n"
+        "    import exmergo_dex_core.dagster\n"
+        "except ImportError as exc:\n"
+        "    raise SystemExit(f'an ImportError, not the prerequisite: {exc!r}')\n"
+        "except DagsterDependencyError as exc:\n"
+        "    assert 'pip install \"exmergo-dex-core[dagster]\"' in str(exc), exc\n"
+        "    print('refused')\n"
+        "assert 'exmergo_dex_core.dagster' not in sys.modules\n"
+        "assert not [m for m in sys.modules if m.split('.')[0] == 'dagster']\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
 
 
 # --- the Cube install boundary, from an actual wheel ---------------------------

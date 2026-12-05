@@ -400,8 +400,9 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
     # Always safe: no imports of their own (`errors.py`) or explicitly
     # designed to import without the dialect engine (`guards/dialect.py` is
     # the module that checks whether sqlglot is even installed, and
-    # `slayer/dependency.py` reads distribution metadata rather than importing
-    # SLayer).
+    # `slayer/dependency.py` and `dagster_dependency.py` read distribution
+    # metadata rather than importing SLayer or Dagster).
+    from .dagster_dependency import DagsterDependencyError
     from .demo.warehouse import (
         DemoDependencyError,
         DemoPathError,
@@ -424,6 +425,7 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         (DemoPathError, Reason.REQUEST),
         (DialectDependencyError, Reason.PREREQUISITE),
         (SlayerDependencyError, Reason.PREREQUISITE),
+        (DagsterDependencyError, Reason.PREREQUISITE),
         (PrerequisiteError, Reason.PREREQUISITE),  # CacheRequiredError, NoBaselineError
         (ConnectorError, Reason.CONNECTION),  # every *ConnectionError subclass
         (ConfigurationError, Reason.CONFIGURATION),
@@ -474,6 +476,7 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         (ClusterDependencyError, Reason.PREREQUISITE),  # install the extra, retry
         (DialectDependencyError, Reason.PREREQUISITE),
         (SlayerDependencyError, Reason.PREREQUISITE),
+        (DagsterDependencyError, Reason.PREREQUISITE),
         (PrerequisiteError, Reason.PREREQUISITE),
         (CostGuardError, Reason.GUARD),  # OverCeilingError, CeilingRequiredError
         (BudgetExhaustedError, Reason.GUARD),
