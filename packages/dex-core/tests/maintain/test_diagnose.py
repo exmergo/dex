@@ -661,6 +661,73 @@ def test_the_repository_s_history_reaches_the_fold_and_rules_the_project_out(
     assert project["evidence"]["commit"] == head
 
 
+@pytest.mark.parametrize(
+    ("confirmed", "ceiling", "failing"),
+    [
+        (False, None, ("inv-2", "inv-3")),
+        (True, 1_000.0, ("inv-2", "inv-3")),
+        (True, 55.0, ("inv-2", "inv-3")),
+        (True, 1_000.0, ()),
+    ],
+    ids=["initial-quote", "both-phases", "checks-offered", "no-open-incidents"],
+)
+def test_diagnose_quotes_only_the_phases_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmed, ceiling, failing
+):
+    from exmergo_dex_core.envelope import EstimateQuality, Paradigm
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError, CostGate
+    from exmergo_dex_core.maintain import drift
+
+    root, warehouse, _ = _project(tmp_path, duplicated=True, failing=failing)
+    engine = DexEngine(connector="duckdb", path=str(warehouse), repo_root=str(root))
+    opened = engine._adapter
+
+    def gated(*args, **kwargs):
+        adapter = opened(*args, **kwargs)
+        adapter.query_estimate = lambda sql: 10.0
+        adapter.estimate_quality = EstimateQuality.EXACT
+        adapter.cost_gate = CostGate(
+            paradigm=Paradigm.BYTES_SCANNED,
+            ceiling=ceiling,
+            session_ceiling=10_000.0,
+            session_spent=0.0,
+            confirmed=confirmed,
+            connector="bigquery",
+            command="maintain diagnose",
+        )
+        return adapter
+
+    monkeypatch.setattr(engine, "_adapter", gated)
+    monkeypatch.setattr(drift, "grain_estimate", lambda *args, **kwargs: (70.0, {}))
+    if not confirmed:
+        with pytest.raises(ConfirmationRequiredError) as asked:
+            engine.diagnose()
+        quote = asked.value.request
+        assert quote.data["estimated_bytes"] == 50
+        assert any(
+            "checks" in note and "excluded" in note for note in quote.data["notes"]
+        )
+        assert not any(e["decision"] == "allowed" for e in engine.store._queries)
+        return
+
+    answer = to_envelope(engine.diagnose())
+    prices = answer.data["price"]
+    assert prices["incidents"]["estimate"] == 50
+    expected = 50
+    if failing:
+        checks = prices["checks"]
+        assert checks["estimate"] >= 70
+        if ceiling == 55:
+            assert checks["offered"]
+        else:
+            assert not checks.get("offered")
+            expected += checks["estimate"]
+    else:
+        assert prices["checks"] is None
+    assert answer.cost.estimate == expected
+    assert answer.cost.estimate_quality is EstimateQuality.EXACT
+
+
 def test_the_command_s_spend_sums_the_incident_read_and_the_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
