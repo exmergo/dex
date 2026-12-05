@@ -12,9 +12,11 @@ What it counts, and against what:
   from every denominator and named under ``excluded`` with the reason. An
   ephemeral model is counted and marked: its tests run through its consumers.
 - **Own tests, by kind.** ``generic`` (attached to the resource), ``singular``
-  (a test file that reads it), ``unit`` (a unit test of that model) and
-  ``freshness`` (a source's declared check), with each data test's severity.
-  A disabled test counts nowhere but ``excluded``.
+  (a test file that reads it), ``unit`` (a unit test of that model),
+  ``freshness`` (a source's declared check) and ``monitor`` (an Elementary
+  history test, listed apart: it judges this run against earlier runs'
+  history, so it asserts neither the model nor any column (#1656)), with
+  each data test's severity. A disabled test counts nowhere but ``excluded``.
 - **Downstream tests.** Data tests on the resources that read this one, listed
   apart and never counted toward its own coverage. A unit test on a downstream
   model is not one: it reads fixtures, not this resource.
@@ -198,6 +200,10 @@ def inventory(
     ``None`` means nothing was read, and no record lists referenced columns.
     """
 
+    # Deferred: transform's package import is heavy; only the monitor check
+    # below needs it.
+    from ..transform import elementary as elementary_mod
+
     project = (manifest.get("metadata") or {}).get("project_name")
     nodes: dict[str, dict] = manifest.get("nodes") or {}
     sources: dict[str, dict] = manifest.get("sources") or {}
@@ -305,6 +311,11 @@ def inventory(
             package_tests += 1
             continue
         kind = dbt_tests.data_test_kind(test)
+        if kind == "generic" and elementary_mod.reaches_history_test(manifest, test):
+            # An Elementary history monitor (#1656): it judges this run
+            # against earlier runs' history, so it is listed apart and
+            # asserts nothing.
+            kind = "monitor"
         reads = set(dbt_tests.test_reads(test))
         if kind == "generic":
             owners = set(dbt_tests.generic_test_targets(test))
@@ -319,7 +330,8 @@ def inventory(
             continue
         totals[kind] += 1
         severity = dbt_tests.test_severity(test)
-        severities[severity] += 1
+        if kind != "monitor":
+            severities[severity] += 1
         for owner in mine:
             resource = resources[owner]
             resource.test_ids.add(unique_id)
@@ -327,7 +339,15 @@ def inventory(
             if statuses is not None:
                 record["last_run"] = statuses.get(unique_id, "not_run")
                 summary_statuses[unique_id] = record["last_run"]
-            if kind == "generic":
+            if kind == "monitor":
+                # Listed apart, and it asserts neither the model nor any
+                # column it names (#1656): no asserted/undocumented
+                # bookkeeping, and no declared-fact claim.
+                record["test"] = dbt_tests.generic_test_name(test)
+                column = test.get("column_name")
+                if column:
+                    record["column"] = str(column)
+            elif kind == "generic":
                 record["test"] = dbt_tests.generic_test_name(test)
                 column = test.get("column_name")
                 if column:
@@ -560,7 +580,9 @@ def _record(
     record: dict[str, Any] = {
         "name": resource.label,
         "resource_type": resource.resource_type,
-        "tested": any(own.values()),
+        # A monitor never counts as tested (#1656): it judges this run
+        # against earlier runs' history, not this run's rows.
+        "tested": any(count for kind, count in own.items() if kind != "monitor"),
         "own_tests": own,
         "severity": severity,
     }
@@ -641,7 +663,9 @@ def _summary(
         by_type[resources[unique_id].resource_type].append(resources[unique_id])
 
     def own_tested(resource: _Resource) -> bool:
-        return bool(resource.tests)
+        # A monitor is an own test in the listing, but not an asserting one
+        # (#1656).
+        return any(test["kind"] != "monitor" for test in resource.tests)
 
     def columns(group: list[_Resource], noun: str) -> dict[str, Any]:
         documented = sum(len(_documented(r.node)) for r in group)
@@ -649,7 +673,8 @@ def _summary(
         return _ratio(
             asserted,
             documented,
-            f"documented columns of {prefix}enabled project {noun}",
+            f"documented columns of {prefix}enabled project {noun}, "
+            "Elementary monitors excluded",
         )
 
     def referenced_only(group: list[_Resource], noun: str) -> dict[str, Any]:
@@ -674,7 +699,7 @@ def _summary(
             "with_own_tests": _ratio(
                 sum(1 for r in models if own_tested(r)),
                 len(models),
-                f"{prefix}enabled project models",
+                f"{prefix}enabled project models, Elementary monitors excluded",
             ),
             "with_unit_tests": _ratio(
                 sum(1 for r in models if any(t["kind"] == "unit" for t in r.tests)),
@@ -704,7 +729,7 @@ def _summary(
             "with_own_tests": _ratio(
                 sum(1 for r in group if own_tested(r)),
                 len(group),
-                f"{prefix}enabled project {noun}",
+                f"{prefix}enabled project {noun}, Elementary monitors excluded",
             ),
             "columns_asserted": columns(group, noun),
         }

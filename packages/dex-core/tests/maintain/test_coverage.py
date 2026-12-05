@@ -40,6 +40,7 @@ def _generic(
     package=PROJECT,
     namespace=None,
     name=None,
+    macros=(),
 ) -> dict:
     return {
         "resource_type": "test",
@@ -49,7 +50,10 @@ def _generic(
         "column_name": column,
         "test_metadata": {"name": test, "namespace": namespace, "kwargs": {}},
         "config": {"severity": severity, "enabled": enabled},
-        "depends_on": {"nodes": list(reads if reads is not None else [on])},
+        "depends_on": {
+            "nodes": list(reads if reads is not None else [on]),
+            "macros": list(macros),
+        },
     }
 
 
@@ -94,13 +98,14 @@ def _source(name: str, *, columns=(), freshness=None) -> dict:
     }
 
 
-def _manifest(nodes=None, sources=None, units=None, disabled=None) -> dict:
+def _manifest(nodes=None, sources=None, units=None, disabled=None, macros=None) -> dict:
     return {
         "metadata": {"project_name": PROJECT},
         "nodes": nodes or {},
         "sources": sources or {},
         "unit_tests": units or {},
         "disabled": disabled or {},
+        "macros": macros or {},
     }
 
 
@@ -123,13 +128,14 @@ def test_each_test_kind_counts_apart_with_its_severity():
     )
     inv = coverage_mod.inventory(manifest)
     orders = _record(inv, "models", "orders")
-    assert orders["own_tests"] == {"generic": 2, "singular": 1, "unit": 1}
+    assert orders["own_tests"] == {"generic": 2, "singular": 1, "unit": 1, "monitor": 0}
     assert orders["severity"] == {"error": 2, "warn": 1}
     assert inv.summary["tests"]["by_kind"] == {
         "generic": 2,
         "singular": 1,
         "unit": 1,
         "freshness": 0,
+        "monitor": 0,
     }
     assert inv.summary["tests"]["by_severity"] == {"error": 2, "warn": 1}
 
@@ -164,7 +170,7 @@ def test_package_and_disabled_resources_leave_every_denominator():
     assert inv.summary["models"]["with_own_tests"] == {
         "numerator": 0,
         "denominator": 1,
-        "of": "enabled project models",
+        "of": "enabled project models, Elementary monitors excluded",
     }
     reasons = {(e["name"], e["reason"]) for e in inv.excluded["resources"]}
     assert reasons == {("helper", "package"), ("old", "disabled")}
@@ -202,7 +208,7 @@ def test_downstream_tests_are_listed_apart_and_never_own_coverage():
     inv = coverage_mod.inventory(manifest)
     stg = _record(inv, "models", "stg")
     assert stg["tested"] is False
-    assert stg["own_tests"] == {"generic": 0, "singular": 0, "unit": 0}
+    assert stg["own_tests"] == {"generic": 0, "singular": 0, "unit": 0, "monitor": 0}
     # The unit test on fct reads fixtures, not stg, so it protects nothing here.
     assert stg["downstream_tests"] == {"count": 2, "on": ["agg", "fct"]}
     assert inv.summary["models"]["downstream_only"]["numerator"] == 1
@@ -290,7 +296,12 @@ def test_source_tests_and_freshness_attach_through_their_dependency():
     )
     inv = coverage_mod.inventory(manifest)
     orders = _record(inv, "sources", "raw.orders")
-    assert orders["own_tests"] == {"generic": 1, "singular": 0, "freshness": 1}
+    assert orders["own_tests"] == {
+        "generic": 1,
+        "singular": 0,
+        "freshness": 1,
+        "monitor": 0,
+    }
     assert {"kind": "freshness", "severity": "warn"} in orders["tests"]
     assert inv.summary["sources"]["with_freshness"] == {
         "numerator": 1,
@@ -315,11 +326,13 @@ def test_tests_on_snapshots_and_seeds_count_in_their_own_sections():
     assert _record(inv, "snapshots", "snap")["own_tests"] == {
         "generic": 1,
         "singular": 0,
+        "monitor": 0,
     }
     assert inv.summary["seeds"]["columns_asserted"] == {
         "numerator": 1,
         "denominator": 1,
-        "of": "documented columns of enabled project seeds",
+        "of": "documented columns of enabled project seeds, "
+        "Elementary monitors excluded",
     }
     assert inv.summary["models"]["count"] == 0
 
@@ -350,7 +363,8 @@ def test_columns_asserted_against_documented_and_undocumented_listed_apart():
     assert inv.summary["models"]["columns_asserted"] == {
         "numerator": 2,
         "denominator": 3,
-        "of": "documented columns of enabled project models",
+        "of": "documented columns of enabled project models, "
+        "Elementary monitors excluded",
     }
     tests = _record(inv, "models", "orders")["tests"]
     assert {
@@ -398,7 +412,7 @@ def test_the_selector_narrows_every_section_and_its_denominators():
     assert inv.summary["models"]["with_own_tests"] == {
         "numerator": 0,
         "denominator": 2,
-        "of": "selected enabled project models",
+        "of": "selected enabled project models, Elementary monitors excluded",
     }
     assert inv.summary["sources"]["count"] == 1
     assert any("'nope'" in warning for warning in inv.warnings)
@@ -497,3 +511,84 @@ def test_the_incremental_branch_test_names_are_capped_and_counted():
         len(_record(full, "models", "fct")["incremental"]["incremental_branch_tests"])
         == coverage_mod.TEST_CAP + extra
     )
+
+
+def test_elementary_history_monitors_count_apart_and_assert_nothing():
+    # #1656: the build reads a history monitor's pass as checking nothing
+    # (#1308, `history_unmeasured`); coverage must apply the same reasoning.
+    # The wrapper reaches the package macro through the project's own macro,
+    # and `data_freshness_sla` reads this run's rows, so it keeps counting.
+    macros = {
+        "macro.elementary.test_volume_anomalies": {
+            "depends_on": {"macros": ["macro.elementary.test_table_anomalies"]},
+        },
+        "macro.elementary.test_table_anomalies": {"depends_on": {"macros": []}},
+        "macro.elementary.test_data_freshness_sla": {
+            "depends_on": {"macros": []},
+        },
+        "macro.shop.my_volume_check": {
+            "depends_on": {"macros": ["macro.elementary.test_volume_anomalies"]},
+        },
+    }
+    manifest = _manifest(
+        nodes={
+            f"{M}.orders": _model("orders", columns=["id", "ordered_at"]),
+            f"{M}.events": _model("events", columns=["id", "ordered_at"]),
+            "test.vol": _generic(
+                "volume_anomalies",
+                f"{M}.orders",
+                macros=("macro.elementary.test_volume_anomalies",),
+            ),
+            "test.wrap": _generic(
+                "my_volume_check",
+                f"{M}.events",
+                "ordered_at",
+                macros=("macro.shop.my_volume_check",),
+            ),
+            "test.sla": _generic(
+                "data_freshness_sla",
+                f"{M}.orders",
+                macros=("macro.elementary.test_data_freshness_sla",),
+            ),
+        },
+        macros=macros,
+    )
+    inv = coverage_mod.inventory(manifest)
+    orders = _record(inv, "models", "orders")
+    events = _record(inv, "models", "events")
+    assert orders["own_tests"] == {
+        "generic": 1,
+        "singular": 0,
+        "unit": 0,
+        "monitor": 1,
+    }
+    assert orders["tested"] is True
+    assert events["own_tests"] == {
+        "generic": 0,
+        "singular": 0,
+        "unit": 0,
+        "monitor": 1,
+    }
+    assert events["tested"] is False
+    assert events["columns"]["asserted"] == 0
+    assert events["columns"]["unasserted"] == ["id", "ordered_at"]
+    assert [t["test"] for t in events["tests"]] == ["my_volume_check"]
+    assert inv.summary["tests"]["by_kind"] == {
+        "generic": 1,
+        "singular": 0,
+        "unit": 0,
+        "freshness": 0,
+        "monitor": 2,
+    }
+    assert inv.summary["tests"]["by_severity"] == {"error": 1, "warn": 0}
+    assert inv.summary["models"]["with_own_tests"] == {
+        "numerator": 1,
+        "denominator": 2,
+        "of": "enabled project models, Elementary monitors excluded",
+    }
+    assert inv.summary["models"]["columns_asserted"] == {
+        "numerator": 0,
+        "denominator": 4,
+        "of": "documented columns of enabled project models, "
+        "Elementary monitors excluded",
+    }
