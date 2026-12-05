@@ -376,7 +376,10 @@ _COVERAGE_RESOURCE = (
     "[].ephemeral",
     "[].tested",
     "[].own_tests",
-    *(f"[].own_tests.{kind}" for kind in ("generic", "singular", "unit", "freshness")),
+    *(
+        f"[].own_tests.{kind}"
+        for kind in ("generic", "singular", "unit", "freshness", "monitor")
+    ),
     "[].severity",
     "[].severity.error",
     "[].severity.warn",
@@ -501,7 +504,7 @@ def _coverage_fields() -> frozenset[str]:
             paths |= _under(f"summary.{section}.{name}", *_RATIO[1:])
         paths |= _under(section, *_COVERAGE_RESOURCE[1:])
     paths.add("summary.models.ephemeral")
-    for kind in ("generic", "singular", "unit", "freshness"):
+    for kind in ("generic", "singular", "unit", "freshness", "monitor"):
         paths.add(f"summary.tests.by_kind.{kind}")
     paths |= {"summary.tests.by_kind", "summary.tests.by_severity"}
     paths |= {"summary.tests.by_severity.error", "summary.tests.by_severity.warn"}

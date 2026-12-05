@@ -155,8 +155,11 @@ def runs_full_build(
 
 #: The kinds a test is counted under, apart: a generic data test (a macro
 #: applied in YAML, ``test_metadata`` set), a singular data test (a SELECT file
-#: under the test paths), a native unit test, and a source's freshness check.
-TEST_KINDS = ("generic", "singular", "unit", "freshness")
+#: under the test paths), a native unit test, a source's freshness check, and
+#: an Elementary history monitor (#1656: a generic test that reaches one of
+#: the package's history tests, which judges this run against earlier runs'
+#: stored history and so asserts nothing about this run's rows).
+TEST_KINDS = ("generic", "singular", "unit", "freshness", "monitor")
 
 
 def data_test_kind(test: dict[str, Any]) -> str:
