@@ -27,6 +27,7 @@ from exmergo_dex_core import (
     RequestError,
     StoreRequiredError,
 )
+from exmergo_dex_core.dagster_dependency import DagsterDependencyError
 from exmergo_dex_core.errors import ConfigurationError as _ConfigurationError
 
 
@@ -40,16 +41,29 @@ def _every_refusal_class() -> list[type]:
 
     import importlib
     import pkgutil
+    import sys
+
+    def _behind_an_extra(_name: str) -> None:
+        # walk_packages imports each package to look inside it, and skips only an
+        # ImportError on its own. The Dagster package refuses by name instead
+        # (#1718), which is the same thing: a package behind an extra that is not
+        # installed. Anything else still fails the walk.
+        if not isinstance(sys.exc_info()[1], DagsterDependencyError):
+            raise
 
     found: list[type] = []
     package = importlib.import_module("exmergo_dex_core")
-    for info in pkgutil.walk_packages(package.__path__, f"{package.__name__}."):
+    for info in pkgutil.walk_packages(
+        package.__path__, f"{package.__name__}.", onerror=_behind_an_extra
+    ):
         if info.name.endswith(".conformance"):
             continue  # ships pytest-dependent test code, not engine code
         try:
             module = importlib.import_module(info.name)
-        except ImportError:
-            continue  # a module behind an extra that is not installed
+        except (ImportError, DagsterDependencyError):
+            # A module behind an extra that is not installed. The Dagster package
+            # refuses by name instead of raising ImportError (#1718).
+            continue
         for _, obj in inspect.getmembers(module, inspect.isclass):
             if (
                 issubclass(obj, BaseException)
