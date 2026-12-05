@@ -232,6 +232,7 @@ class Gate:
     production_reason: str
     prod_target: str | None
     expression: str | None = None
+    production_path: str | None = None
 
     @property
     def open(self) -> bool:
@@ -266,23 +267,44 @@ class Gate:
                 if self.production_reason == TARGET_EXPRESSION
                 else "every target"
             )
+            subject = (
+                f"Elementary's monitor models at {self.production_path}"
+                if self.production_path not in (None, "models", f"models.{ELEMENTARY}")
+                else "the Elementary package"
+            )
             return (
-                "monitors.vendor is elementary, but dbt_project.yml disables the "
-                f"Elementary package on {where}, so a monitor written there would "
-                "never run; no monitor was written"
+                f"monitors.vendor is elementary, but dbt_project.yml disables "
+                f"{subject} on {where}, so a monitor written there would never "
+                "run; no monitor was written"
             )
         if reason == PRODUCTION_UNKNOWN:
+            below_pkg = self.production_path not in (
+                None,
+                "models",
+                f"models.{ELEMENTARY}",
+            )
             if self.production_reason == PROD_TARGET_UNSET:
+                what = (
+                    f"Elementary's monitor models at {self.production_path}"
+                    if below_pkg
+                    else "the Elementary package"
+                )
                 why = (
-                    "dbt_project.yml enables the Elementary package per target "
+                    f"dbt_project.yml enables {what} per target "
                     f"({self.expression}) and no dbt_prod_target is committed"
                 )
                 fix = "set dbt_prod_target in .dex/config.yml, then declare again"
             elif self.production_reason == EXPRESSION_UNREAD:
-                why = (
-                    "dex cannot evaluate the Elementary package's +enabled "
-                    f"setting in dbt_project.yml ({self.expression})"
-                )
+                if below_pkg:
+                    why = (
+                        f"dex cannot evaluate +enabled at {self.production_path} "
+                        f"in dbt_project.yml ({self.expression})"
+                    )
+                else:
+                    why = (
+                        "dex cannot evaluate the Elementary package's +enabled "
+                        f"setting in dbt_project.yml ({self.expression})"
+                    )
                 fix = (
                     "dex reads a literal true or false, or a test of target.name "
                     "against literals"
@@ -331,7 +353,9 @@ def gate(
         )
     overlay = package_overlay(edits)
     text = _root_text(project, "dbt_project.yml", overlay or None)
-    production, reason, expression = production_enabled(text, prod_target)
+    production, reason, expression, path = production_enabled(
+        text, prod_target, folders=_MONITOR_MODEL_FOLDERS
+    )
     return Gate(
         vendor=vendor,
         package=package,
@@ -340,6 +364,7 @@ def gate(
         production_reason=reason,
         prod_target=prod_target,
         expression=expression,
+        production_path=path,
     )
 
 
@@ -352,21 +377,34 @@ _MEMBERSHIP = re.compile(
 _LITERAL_ITEM = re.compile(r"""^\s*(['"])([^'"]*)\1\s*$""")
 
 
-#: Folders under ``models: elementary:`` where the monitors' models live
+#: Folders and model name under ``models: elementary:`` where the monitors'
+#: models live
 #: (``models/edr/data_monitoring/data_monitoring/data_monitoring_metrics.sql``).
-_MONITOR_MODEL_FOLDERS = ("edr", "data_monitoring", "data_monitoring")
+_MONITOR_MODEL_FOLDERS = (
+    "edr",
+    "data_monitoring",
+    "data_monitoring",
+    "data_monitoring_metrics",
+)
 
 
 def production_enabled(
-    project_yml: str | None, prod_target: str | None
-) -> tuple[str, str, str | None]:
+    project_yml: str | None,
+    prod_target: str | None,
+    *,
+    folders: tuple[str, ...] = (),
+) -> tuple[str, str, str | None, str | None]:
     """Whether ``dbt_project.yml`` (its text) enables the Elementary package on
-    the production target: ``(production, reason, expression)``.
+    the production target: ``(production, reason, expression, path)``.
 
-    Reads ``+enabled`` (or ``enabled``) along ``models`` -> ``elementary`` ->
-    ``edr`` -> ``data_monitoring`` -> ``data_monitoring``, where the monitors'
-    models live, with the deepest level winning as dbt applies config
-    inheritance. Absent along that path is dbt's default, enabled. A boolean,
+    With the default ``folders=()``, reads ``+enabled`` (or ``enabled``) along
+    ``models`` -> ``elementary``, answering whether the Elementary package
+    itself is enabled. When ``folders`` is supplied (for example
+    :data:`_MONITOR_MODEL_FOLDERS`), walks into those nested folders and model
+    name under ``elementary`` to answer whether those specific models are
+    enabled. The deepest level wins as dbt applies config inheritance, and
+    ``path`` names the dotted key path that decided (or ``None`` when unset or
+    unreadable). Absent along that path is dbt's default, enabled. A boolean,
     or the text ``true``/``false``, is read as written. A Jinja test of
     ``target.name`` (``==``, ``!=``, ``in``, ``not in`` against literals, the
     form ``dex init`` writes) is evaluated with ``prod_target``; without one it
@@ -374,60 +412,70 @@ def production_enabled(
     """
 
     if project_yml is None:
-        return ENABLED, NOT_SET, None
+        return ENABLED, NOT_SET, None, None
     try:
         loaded = yaml.safe_load(project_yml)
     except yaml.YAMLError:
-        return UNKNOWN, PROJECT_UNREADABLE, None
+        return UNKNOWN, PROJECT_UNREADABLE, None, None
     if not isinstance(loaded, Mapping):
-        return ENABLED, NOT_SET, None
+        return ENABLED, NOT_SET, None, None
     models = loaded.get("models")
     if not isinstance(models, Mapping):
-        return ENABLED, NOT_SET, None
-    levels: list[Mapping[str, Any]] = [models]
+        return ENABLED, NOT_SET, None, None
+    levels: list[tuple[str, Mapping[str, Any]]] = [("models", models)]
     current: Any = models
-    for folder in (ELEMENTARY, *_MONITOR_MODEL_FOLDERS):
+    prefix = "models"
+    for folder in (ELEMENTARY, *folders):
         current = current.get(folder)
         if not isinstance(current, Mapping):
             break
-        levels.append(current)
+        prefix = f"{prefix}.{folder}"
+        levels.append((prefix, current))
     value: Any = None
-    # dbt applies the deepest setting along the folder path to the monitors'
+    decided_path: str | None = None
+    # dbt applies the deepest setting along the folder path to the target
     # models, overriding any shallower setting.
-    for level in reversed(levels):
+    for path, level in reversed(levels):
         if "+enabled" in level:
             value = level["+enabled"]
+            decided_path = path
             break
         if "enabled" in level and not isinstance(level["enabled"], Mapping):
             value = level["enabled"]
+            decided_path = path
             break
     else:
-        return ENABLED, NOT_SET, None
+        return ENABLED, NOT_SET, None, None
     if isinstance(value, bool):
-        return (ENABLED if value else DISABLED), LITERAL, None
+        return (ENABLED if value else DISABLED), LITERAL, None, decided_path
     text = str(value).strip()
     if text.lower() in ("true", "false"):
-        return (ENABLED if text.lower() == "true" else DISABLED), LITERAL, None
+        return (
+            (ENABLED if text.lower() == "true" else DISABLED),
+            LITERAL,
+            None,
+            decided_path,
+        )
     compare = _COMPARE.match(text)
     membership = _MEMBERSHIP.match(text)
     if compare is None and membership is None:
-        return UNKNOWN, EXPRESSION_UNREAD, text
+        return UNKNOWN, EXPRESSION_UNREAD, text, decided_path
     if prod_target is None:
-        return UNKNOWN, PROD_TARGET_UNSET, text
+        return UNKNOWN, PROD_TARGET_UNSET, text, decided_path
     if compare is not None:
         operator, _, literal = compare.groups()
         holds = (prod_target == literal) == (operator == "==")
-        return (ENABLED if holds else DISABLED), TARGET_EXPRESSION, text
+        return (ENABLED if holds else DISABLED), TARGET_EXPRESSION, text, decided_path
     if membership is None:  # pragma: no cover - one of the two matched above
-        return UNKNOWN, EXPRESSION_UNREAD, text
+        return UNKNOWN, EXPRESSION_UNREAD, text, decided_path
     operator, body = membership.groups()
     items = [item for item in body.split(",") if item.strip()]
     literals = [_LITERAL_ITEM.match(item) for item in items]
     if not all(literals):
-        return UNKNOWN, EXPRESSION_UNREAD, text
+        return UNKNOWN, EXPRESSION_UNREAD, text, decided_path
     names = {m.group(2) for m in literals if m is not None}
     holds = (prod_target in names) == (operator.split()[0] == "in")
-    return (ENABLED if holds else DISABLED), TARGET_EXPRESSION, text
+    return (ENABLED if holds else DISABLED), TARGET_EXPRESSION, text, decided_path
 
 
 # --- the population filter as a where_expression (#1483) ---------------------
@@ -2232,6 +2280,8 @@ def report(the_gate: Gate, rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
     if the_gate.expression is not None:
         production["expression"] = the_gate.expression
+    if the_gate.production_path is not None:
+        production["path"] = the_gate.production_path
     return {
         "vendor": the_gate.vendor,
         "package": {"status": the_gate.package, "release": the_gate.release},
