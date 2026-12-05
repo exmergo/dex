@@ -1468,9 +1468,9 @@ def _through_ctes(node, cte_scopes: dict, sql_shape, seen: set[str] | None = Non
         )
     if not isinstance(node, exp.Table):
         return None
-    name = node.name.lower()
-    if name not in cte_scopes or name in seen:
-        return node if name not in cte_scopes else None
+    name = _cte_name(node, cte_scopes)
+    if name is None or name in seen:
+        return node if name is None else None
     seen.add(name)
     target_scope = cte_scopes[name]
     if sql_shape.SET_OPERATIONS and isinstance(target_scope, sql_shape.SET_OPERATIONS):
@@ -1485,7 +1485,9 @@ def _through_ctes(node, cte_scopes: dict, sql_shape, seen: set[str] | None = Non
     )
 
 
-def _join_label(join, resolved, name_of, sql_shape=None) -> str:
+def _join_label(
+    join, resolved, name_of, sql_shape=None, cte_scopes=None
+) -> str:
     """One join named the way a reader would name it: how it joins, and what to.
 
     The project's own name for the joined relation where there is one, since
@@ -1508,6 +1510,8 @@ def _join_label(join, resolved, name_of, sql_shape=None) -> str:
             else "a subquery"
         )
         return f"{join.side} join to {target}"
+    if cte_scopes is not None and _cte_name(resolved, cte_scopes) is not None:
+        return f"{join.side} join to '{resolved.name}'"
     return f"{join.side} join to '{name_of(_table_name(resolved))[1]}'"
 
 
@@ -1643,8 +1647,9 @@ def _driving_parent(tree, sql_shape):
                 else "it is a table function with no warehouse parent"
             )
             return None, reducers, found_joins, multiplies, reason, cte_scopes
-        if name in cte_scopes:
-            if name in visited:  # pragma: no cover - a cycle needs invalid SQL
+        cte = _cte_name(relation, cte_scopes)
+        if cte is not None:
+            if cte in visited:  # pragma: no cover - a cycle needs invalid SQL
                 return (
                     None,
                     reducers,
@@ -1653,8 +1658,8 @@ def _driving_parent(tree, sql_shape):
                     "its CTE chain refers back to itself",
                     cte_scopes,
                 )
-            visited.add(name)
-            current = cte_scopes[name]
+            visited.add(cte)
+            current = cte_scopes[cte]
             continue
         return relation, reducers, found_joins, multiplies, None, cte_scopes
 
@@ -1813,6 +1818,7 @@ def row_population_plan(
                         _through_ctes(join.relation, cte_scopes, sql_shape),
                         name_of,
                         sql_shape,
+                        cte_scopes,
                     )
                     for join in found_joins
                 ),

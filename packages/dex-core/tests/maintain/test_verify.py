@@ -2044,6 +2044,37 @@ def test_cross_join_to_set_operation_cte_names_cte_in_detail(tmp_path: Path):
     assert anon.joins == ("cross join to a set operation",)
 
 
+def test_set_operation_cte_join_keeps_cte_name_and_skips_qualified_tables(
+    tmp_path: Path,
+):
+    checks, _ = _plan(
+        tmp_path,
+        {
+            "m.windows": {
+                "resource_type": "model",
+                "name": "windows",
+                "version": 2,
+                "relation_name": '"wh"."main"."windows"',
+                "compiled_code": 'select 1 as id',
+                "config": {"materialized": "table"},
+            },
+            "m.target": _model(
+                "target",
+                "with windows as ("
+                "  select 'w1' as window_id union all select 'w2' as window_id"
+                "), "
+                "orders as ("
+                "  select 1 as id union all select 2 as id"
+                ") "
+                'select * from "wh"."main"."orders" cross join windows',
+            ),
+        },
+    )
+    target = next(c for c in checks if c.model == "target")
+    assert target.parent_relation == "wh.main.orders"
+    assert target.joins == ("cross join to 'windows'",)
+
+
 def test_an_unnest_is_not_mistaken_for_fanout(tmp_path: Path):
     """A construct that turns one row into several is doing its job."""
 
