@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
 
+from ..explore.summary import ExcludedObjects
 from ..results import Result
 from .drift import AxisResult, DriftFinding
 from .reconcile import Proposal
@@ -77,6 +78,11 @@ class SnapshotResult(Result):
     #: ``True`` only when `--project-only` retained the previously measured
     #: warehouse side instead of opening a warehouse connection.
     warehouse_carried_forward: bool = False
+    #: What a cache-pinned snapshot checked about the profiles it pinned, and
+    #: which no longer described their relation (#1518): see
+    #: :class:`~.stale_profiles.ProfileCheck`. ``None`` where the baseline was
+    #: not pinned from the cache (metadata, or carried forward).
+    profile_check: dict[str, Any] | None = None
     transform_layer: LayerFingerprint | None = None
     semantic_layer: LayerFingerprint | None = None
 
@@ -91,6 +97,7 @@ class SnapshotResult(Result):
                 "column_detail_count": self.column_detail_count,
                 "cache_updated_at": self.cache_updated_at,
                 "carried_forward": self.warehouse_carried_forward,
+                "profile_check": self.profile_check,
             },
             "transform_layer": (
                 self.transform_layer.transform_data()
@@ -125,6 +132,11 @@ class DriftResult(Result):
     #: run that focus, which leaves the key out of the payload rather than
     #: reporting a check that was never attempted.
     declaration_drift: dict[str, Any] | None = None
+    #: The Elementary package's relations the warehouse axes left out (#1613),
+    #: in the block ``explore`` returns. ``None`` on a command that reads no
+    #: warehouse axis (``maintain semantic``), which leaves the key out; every
+    #: other drift command carries it, ``count: 0`` when nothing was left out.
+    excluded: ExcludedObjects | None = None
 
     def data(self) -> dict[str, Any]:
         payload = {
@@ -146,6 +158,8 @@ class DriftResult(Result):
         }
         if self.declaration_drift is not None:
             payload["declaration_drift"] = self.declaration_drift
+        if self.excluded is not None:
+            payload["excluded"] = self.excluded.model_dump(mode="json")
         return payload
 
 
@@ -254,7 +268,8 @@ class CoverageResult(Result):
     #: was found, which a note says; every test then reads ``not_run``.
     last_run: dict[str, Any] | None = None
     #: What checks each declared fact (#1283): a summary and one record per
-    #: fact, ``checked_by`` a dbt test, ``maintain verify``, both or nothing.
+    #: fact, ``checked_by`` a dbt test, ``maintain verify``, both or nothing,
+    #: and the tests whose claim names no declared fact (#1498).
     declarations: dict[str, Any] | None = None
     #: What ``--mutate`` refreshed (#1284): the models attempted, refreshed,
     #: refused, skipped, not run and left for the next run. ``None`` without

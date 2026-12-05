@@ -14,6 +14,68 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.19.3] - 2026-12-03
+
+### Added
+
+- **`maintain coverage` matches a declared fact to the tests that carry its claim.** A test Dex rendered for a grain, a reference or a `never` null rule names the fact it checks in `config.meta.dex.claim` (#1448); the declarations section now matches it to that fact by the claim, whatever its kind or column, and shows `claim` on the test's entry in the resource's `tests` list. A test with no claim, hand-written or rendered before #1448, is matched by kind and column as before, as is a generated test such as `dex_freshness`, and each fact says which under `matched_by`. A test whose claim names no fact the declaration still states, a stale render or a test of a model or column renamed since, is listed under `declarations.stale_claims` (a generated test never is, since its claim depends on more than the declaration); it still counts where its kind and column match, so a rename keeps its coverage. Where the declared fact changed, remove the test and declare the fact again to render it with a current claim; a test of a renamed model or column keeps its claim on purpose, so its history stays with it: leave it as it is (#1498). ([#1504](https://github.com/exmergo/dex/pull/1504))
+
+### Changed
+
+- **A changed freshness lag or continuity grain now replaces its old test.**
+  Changing `max_lag`, or a continuity `grain` or `by`, used to render the new
+  test beside the old one, which kept running and failing the build on the old
+  lag. The plan's `schema_yml` diff now removes the superseded `dex_freshness` or
+  `dex_continuity` where it is exactly as Dex rendered it and its replacement is
+  listed. The row reads `status: retired`, with `replaced_by` naming the new
+  claim. A test someone configured, one with nothing to replace it, and one shared
+  through a YAML alias stay listed as `stale`, with `kept` saying why. A version
+  that overrides a shared declaration no longer carries the shared entry's old
+  test into its own entry, and `transform declare` proposes the retirement for a
+  model an earlier plan left with both tests. ([#1636](https://github.com/exmergo/dex/pull/1636))
+
+### Fixed
+
+- `dex maintain check` no longer reports the Elementary dbt package's own tables as drift. Every run grows the package's history tables, leaves some of them empty and some columns NULL, and an upgrade adds a column, none of which is the project's to act on. The schema, volume and grain axes now leave those tables out, on `check` and on `maintain schema`, `volume` and `grain`, so nothing is scanned or priced on them. `data.excluded` names what was left out and a note says so. Your own tables in the same schema are still checked, a table you name is checked whatever it is, and `--include-elementary` checks the package's tables too. ([#1635](https://github.com/exmergo/dex/pull/1635))
+- **`maintain snapshot` no longer pins a cached profile a build has moved past.**
+  Before pinning the exploration cache, it compares each profile's columns with
+  the relation's free table metadata and reads the relation's last successful dbt
+  build. A profile whose columns changed is pinned from the metadata, so the next
+  `maintain check` no longer reports the columns a build added as `column_added`;
+  one older than the relation's last build is pinned with refreshed row counts.
+  Both are reported under `data.baseline.profile_check` with the
+  `explore profile --refresh` that restores them, and a half the snapshot could
+  not check says `unchecked` with a reason. ([#1637](https://github.com/exmergo/dex/pull/1637))
+- Declaring a column again with another `references` now moves the
+  `relationships` test Dex rendered for the old parent: its `to:`, `field:` and
+  claim are rewritten in the same plan, and the rest of the test is kept. A
+  `relationships` test Dex cannot prove it rendered (no claim, or the claim of
+  another fact) stays as written, and the plan warns that the column's test checks
+  a different parent than its declaration names. ([#1638](https://github.com/exmergo/dex/pull/1638))
+- **A build estimate that leaves work out is no longer labelled `exact`.** On a
+  cold BigQuery dev target some nodes cannot be dry-run, and a `--verify` phase
+  can fail to price before the build creates what it reads. The total was then a
+  floor, yet `cost.estimate_quality` still read `exact`. Those gaps are now named
+  in `cost.unpriced` as `build_nodes` and `verification`, beside the Elementary
+  codes. `estimate_quality` follows the list on the ask, on every refusal, on the
+  finished build and on the library's `Result.cost`: `approximate` for a partial
+  total, `unknown` for a zero total that leaves work out, and `exact` only when
+  nothing was left out.
+  A build whose estimate leaves out only Elementary work now reads `approximate`
+  too, since `cost.unpriced` already called that estimate a floor. The warnings
+  naming the unpriced nodes and phases, the spending gates and settlement are
+  unchanged. ([#1639](https://github.com/exmergo/dex/pull/1639))
+- **`transform plan` no longer writes a unit or measure monitor on a column the cached profile types as non-numeric.** A `unit: fraction` or `unit: percent` column, or a measure, on a text, boolean or temporal type was given monitors the package never computes, so they always passed. The monitor is now withheld as `not_numeric`, and its row names the cached type, the profile that typed it and the `explore profile` that would refresh it. A column with no cached profile is still written, and its row names the `explore profile` that would settle its type only where the type is unsettled. The type now settles the column even where the profile carries no distinct count, a list, struct, or map spelling no longer reads as numeric through its element type, and a non-numeric type on any version of a versioned model withholds the shared monitor. ([#1683](https://github.com/exmergo/dex/pull/1683))
+- **The Elementary monitor gate no longer misreads `target.name in ('x')`.**
+  Jinja reads a parenthesised single item with no trailing comma as a string, so
+  `in` and `not in` there test for a substring, not for one of a set of names.
+  The gate read it as a one-name set, so `{{ target.name not in ('nonprod') }}`
+  counted the package as enabled on `prod`, where dbt disables it, and monitors
+  were written that never ran. Such an expression is now read as `unknown` with
+  `expression_unread`, like any expression dex cannot read. Add a trailing comma,
+  `('nonprod',)`, or write a list, `['nonprod']`, to have it evaluated. ([#1695](https://github.com/exmergo/dex/pull/1695))
+
+
 ## [1.19.2] - 2026-11-28
 
 ### Added

@@ -55,7 +55,9 @@ from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
 from . import foreign_keys as fk_mod
+from . import package_relations as package_mod
 from . import snapshot as snapshot_mod
+from . import stale_profiles as stale_mod
 from . import verify as verify_mod
 from .results import (
     CoverageResult,
@@ -541,11 +543,75 @@ def _stored_drift(store: MaintainStore) -> drift_mod.DriftReport | None:
         return None
 
 
+def _check_pinned_profiles(
+    engine: DexEngine,
+    warehouse: snapshot_mod.WarehouseBaseline,
+    connector: str | None,
+) -> stale_mod.ProfileCheck:
+    """Replace or refresh each cached profile that no longer describes its relation.
+
+    Both reads are free: table metadata (the call the schema axis makes) and the
+    dbt runs on disk. Either can be missing, and then that half is reported
+    ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
+    """
+
+    check = stale_mod.ProfileCheck()
+    adapter = None
+    if stale_mod.metadata_read_billed(engine, connector):
+        # Pinning a cache opened no connection before, and a Serverless
+        # workgroup wakes and bills for its catalog: never spent unasked.
+        check.schema_reason = "metadata_read_billed"
+    else:
+        try:
+            adapter = engine._adapter("maintain snapshot")
+        except Exception:  # no connection leaves the check unchecked
+            check.schema_reason = "connection_unavailable"
+        else:
+            check.schema_status = "checked"
+
+    builds: dict[str, str] | None = None
+    try:
+        project = engine.maintain_project()
+    except (ProjectError, RepoRootRequiredError, ValidationError):
+        project = None
+    if project is None:
+        check.builds_reason = "no_project"
+    elif project.name != "dbt":
+        check.builds_reason = "not_dbt"
+    else:
+        try:
+            project_dir = Path(engine.project_dir())
+        except (ProjectError, RepoRootRequiredError):
+            check.builds_reason = "no_project"
+        else:
+            builds, check.builds_reason, check.unattributed_builds = (
+                stale_mod.last_builds(project_dir, connector)
+            )
+            if builds is not None:
+                check.builds_status = "checked"
+                check.built_relations = len(builds)
+
+    warehouse.datasets = stale_mod.check_pinned(
+        warehouse.datasets,
+        adapter=adapter,
+        builds=builds,
+        connector=connector,
+        check=check,
+    )
+    if any(entry.reason == "schema_changed" for entry in check.stale):
+        warehouse.relationships = stale_mod.prune_relationships(
+            warehouse.relationships, warehouse.datasets
+        )
+    return check
+
+
 def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
     Prefers the exploration cache, which carries the grain and cardinality
-    signals metadata alone cannot see; falls back to a metadata-only capture
+    signals metadata alone cannot see, after checking each cached profile against
+    the relation's free metadata and its last build (#1518); falls back to a
+    metadata-only capture
     (free on every connector, so no handshake) and says so, because a
     metadata-only baseline silently disarms two of the four axes.
     """
@@ -553,6 +619,7 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
     store = _maintain_store(engine)
     config = engine.config
     warnings: list[str] = []
+    profile_check: stale_mod.ProfileCheck | None = None
 
     if project_only:
         previous = _require_baseline(store)
@@ -590,6 +657,11 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             connector = cache.provenance.connector or requested
             warehouse_from = "cache"
             cache_updated_at = cache.provenance.updated_at
+            # A profile the cache kept after a build changed its relation is not
+            # the relation the next check will read (#1518): ask, for free,
+            # whether each one still matches before pinning it.
+            profile_check = _check_pinned_profiles(engine, warehouse, connector)
+            warnings.extend(profile_check.warnings())
         else:
             # No cache to pin: capture directly. Metadata is free on every
             # connector, so this path needs no confirm handshake.
@@ -644,6 +716,7 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         - len(warehouse.without_column_detail()),
         cache_updated_at=cache_updated_at,
         warehouse_carried_forward=project_only,
+        profile_check=profile_check.data() if profile_check is not None else None,
         transform_layer=(
             LayerFingerprint(
                 file_count=len(transform_layer.files),
@@ -704,7 +777,12 @@ def cmd_snapshot(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     )
 
 
-def schema_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def schema_drift(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """Source columns and tables added, dropped, retyped, or renamed.
 
     Unlike ``volume_drift``, this loads the live project (degrading quietly,
@@ -731,38 +809,57 @@ def schema_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRe
 
     scope_names = list(objects or [])
     scope = _resolve_scope(scope_names, current, snap)
-    findings = drift_mod.schema_drift(current, snap, scope, current_transform)
-    declared, declared_notes = _declared_schema_drift(engine, current, snap, scope)
+    # The Elementary package's relations, out of both sides before anything
+    # compares them (#1613); `checked` is the baseline less them.
+    left = package_mod.leave_out(
+        engine,
+        [d.identifier for d in current],
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    current = left.datasets(current)
+    checked = left.snapshot(snap)
+    findings = drift_mod.schema_drift(current, checked, scope, current_transform)
+    declared, declared_notes = _declared_schema_drift(engine, current, checked, scope)
     findings.extend(declared)
     warnings.extend(declared_notes)
     # A dataset only one side covers is a block of table_added or table_dropped
     # findings that says nothing about the warehouse moving (#543): named here,
     # beside the findings it accounts for, so the report carries both.
-    warnings.extend(drift_mod.scope_mismatch_warnings(current, snap, scope))
+    warnings.extend(drift_mod.scope_mismatch_warnings(current, checked, scope))
     warnings.extend(
-        drift_mod.built_relation_warnings(current, snap, scope, current_transform)
+        drift_mod.built_relation_warnings(current, checked, scope, current_transform)
     )
     # Not scoped by `objects`: a model's identifier is its project name, not a
     # warehouse identifier, and `scope` above is resolved against the latter.
-    findings.extend(drift_mod.transform_drift(current_transform, snap))
-    drift_mod.annotate_impacts(findings, snap)
+    findings.extend(drift_mod.transform_drift(current_transform, checked))
+    findings = left.findings(findings)
+    drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
-    by_axis = _record_axes(store, snap, connector, {"schema": (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {"schema": (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
-        snap,
+        checked,
         store,
         warnings=warnings
-        + _column_detail_warnings(snap)
-        + _baseline_warnings(store, snap, engine.config.profile_freshness_hours)
+        + _column_detail_warnings(checked)
+        + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + _layer_notes(snap.transform_layer, current_transform),
     )
     result.cost = cost
-    return result
+    return _left_out(result, left, "maintain schema")
 
 
-def volume_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def volume_drift(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """A row count that collapsed, a table that emptied, a load that half-failed."""
 
     return _detect_free_axis(
@@ -771,18 +868,36 @@ def volume_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRe
         drift_mod.volume_drift,
         objects,
         noter=drift_mod.uncomparable_volume,
+        include_elementary=include_elementary,
     )
 
 
 def cmd_schema(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(schema_drift(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        schema_drift(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
 def cmd_volume(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(volume_drift(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        volume_drift(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
-def grain_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def grain_drift(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """A key that lost uniqueness, a changed row-per-entity cardinality, fanout.
 
     This axis scans (exact distinct counts, overlap probes), so on a billed
@@ -803,14 +918,25 @@ def grain_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRes
         if scope_names
         else None
     )
+    # Out of the baseline before the plan surveys it (#1613), so nothing is
+    # described, priced or scanned on the package's relations.
+    left = package_mod.leave_out(
+        engine,
+        [] if include_elementary or scope else adapter_identifiers(adapter),
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    checked = left.snapshot(snap)
     project, _ = _read_project(engine)
     composed_definitions = _composed_definitions(engine, project)
     plan = drift_mod.grain_plan(
         adapter,
-        snap,
+        checked,
         scope,
         composed_definitions,
         semantic=_vendor_semantic_layer(engine),
+        excluded=left.lowered,
     )
     # One statement per table where the adapter can take it (#275), surveyed
     # once so the handshake prices exactly what the run below executes.
@@ -840,24 +966,33 @@ def grain_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRes
     _qualify_uniqueness_findings(findings, notes_by_identifier)
     notes = _flatten_adapter_notes(notes_by_identifier)
 
-    drift_mod.annotate_impacts(findings, snap)
+    findings = left.findings(findings)
+    drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
-    by_axis = _record_axes(store, snap, connector, {"grain": (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {"grain": (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
-        snap,
+        checked,
         store,
-        warnings=_grain_baseline_warnings(snap)
-        + _column_detail_warnings(snap)
-        + _baseline_warnings(store, snap, engine.config.profile_freshness_hours)
+        warnings=_grain_baseline_warnings(checked)
+        + _column_detail_warnings(checked)
+        + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + plan.notes
         + notes,
     )
-    return command_args.stamp_spend(result, adapter)
+    return command_args.stamp_spend(_left_out(result, left, "maintain grain"), adapter)
 
 
 def cmd_grain(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(grain_drift(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        grain_drift(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
 def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
@@ -2030,6 +2165,7 @@ def coverage(
         declarations={
             "summary": declared["summary"],
             "facts": declared["facts"],
+            "stale_claims": declared["stale_claims"],
         },
         last_run=run.run,
         excluded=inventory.excluded,
@@ -2213,7 +2349,12 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     return _drift_envelope(semantic_drift(engine, getattr(args, "objects", None)))
 
 
-def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def check(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """The everyday sweep across every axis.
 
     Two-phase by construction: the free axes (schema, volume, semantic
@@ -2231,6 +2372,12 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     Unscoped, the paid grain/cardinality estimate covers everything the
     baseline knows about; a narrowed run prices and bills only the scoped
     subset, not just the reported findings.
+
+    The Elementary package's relations are left out of the schema, volume and
+    grain axes unless ``include_elementary`` (#1613): taken out of both sides
+    before anything compares, plans or prices them, and named under
+    ``excluded``. The semantic axis reads the full warehouse, since it checks
+    the project's definitions rather than the package's tables.
     """
 
     store = _maintain_store(engine)
@@ -2238,15 +2385,15 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     config = engine.config
     scope_names = list(objects or [])
 
-    warnings = _grain_baseline_warnings(snap) + _column_detail_warnings(snap)
+    layer_warnings: list[str] = []
     current_transform, current_semantic, no_project = _read_layers(engine)
     project_available = no_project is None
     if no_project is not None:
-        warnings.append(f"semantic axis skipped (no project: {no_project})")
+        layer_warnings.append(f"semantic axis skipped (no project: {no_project})")
     # All four layers: `check` sweeps every axis, so both the baseline's limits
     # and the current read's bound what it reports. Added before the two returns
     # so the confirmation path carries them as well.
-    warnings.extend(
+    layer_warnings.extend(
         _layer_notes(
             snap.transform_layer,
             snap.semantic_layer,
@@ -2260,28 +2407,44 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     current_datasets = snapshot_mod.warehouse_from_metadata(adapter).datasets
     scope = _resolve_scope(scope_names, current_datasets, snap) if scope_names else None
     names = _semantic_names(scope_names) if scope_names else None
+    # The warehouse axes read both sides less the Elementary package's
+    # relations (#1613); the semantic axis below keeps the full warehouse.
+    left = package_mod.leave_out(
+        engine,
+        [d.identifier for d in current_datasets],
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    checked_datasets = left.datasets(current_datasets)
+    checked = left.snapshot(snap)
+    warnings = _grain_baseline_warnings(checked) + _column_detail_warnings(checked)
+    warnings.extend(layer_warnings)
 
     schema_findings = drift_mod.schema_drift(
-        current_datasets, snap, scope, current_transform
+        checked_datasets, checked, scope, current_transform
     )
     declared, declared_notes = _declared_schema_drift(
-        engine, current_datasets, snap, scope
+        engine, checked_datasets, checked, scope
     )
     schema_findings.extend(declared)
     warnings.extend(declared_notes)
     # Same as in schema_drift() (#543): a dataset only one side covers is named
     # beside the block of findings it accounts for.
-    warnings.extend(drift_mod.scope_mismatch_warnings(current_datasets, snap, scope))
+    warnings.extend(drift_mod.scope_mismatch_warnings(checked_datasets, checked, scope))
     warnings.extend(
         drift_mod.built_relation_warnings(
-            current_datasets, snap, scope, current_transform
+            checked_datasets, checked, scope, current_transform
         )
     )
     # Not scoped by `objects`, same reason as in schema_drift(): a model's
     # identifier is its project name, not a warehouse identifier.
-    schema_findings.extend(drift_mod.transform_drift(current_transform, snap))
-    volume_findings = drift_mod.volume_drift(current_datasets, snap, scope)
-    warnings.extend(drift_mod.uncomparable_volume(current_datasets, snap, scope))
+    schema_findings.extend(drift_mod.transform_drift(current_transform, checked))
+    schema_findings = left.findings(schema_findings)
+    volume_findings = left.findings(
+        drift_mod.volume_drift(checked_datasets, checked, scope)
+    )
+    warnings.extend(drift_mod.uncomparable_volume(checked_datasets, checked, scope))
     semantic_findings = (
         _semantic_scope(
             drift_mod.semantic_free_drift(
@@ -2310,7 +2473,12 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     project, _ = _read_project(engine)
     composed_definitions = _composed_definitions(engine, project)
     plan = drift_mod.grain_plan(
-        adapter, snap, scope, composed_definitions, semantic=current_semantic
+        adapter,
+        checked,
+        scope,
+        composed_definitions,
+        semantic=current_semantic,
+        excluded=left.lowered,
     )
     # Added before both returns, so a declared grain the survey could not reach
     # is reported whether the scans run or stop at the handshake.
@@ -2355,11 +2523,11 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     # Identical warnings on both paths: what bounds the settled answer bounds the
     # free one too, and the unconfirmed call is the one a session opens with.
     warnings = warnings + _baseline_warnings(
-        store, snap, engine.config.profile_freshness_hours
+        store, checked, engine.config.profile_freshness_hours
     )
 
     if offer is not None:
-        drift_mod.annotate_impacts(schema_findings + volume_findings, snap)
+        drift_mod.annotate_impacts(schema_findings + volume_findings, checked)
         by_axis = {
             "schema": drift_mod.rank_findings(schema_findings),
             "volume": drift_mod.rank_findings(volume_findings),
@@ -2367,21 +2535,27 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
         if project_available:
             by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
         axis_results = _record_axes(
-            store, snap, connector, {a: (f, scope_names) for a, f in by_axis.items()}
+            store,
+            snap,
+            connector,
+            {a: (f, scope_names) for a, f in by_axis.items()},
+            left=left,
         )
-        result = _drift_result(axis_results, snap, store, warnings=warnings)
+        result = _drift_result(axis_results, checked, store, warnings=warnings)
         result.declaration_drift = declaration_status
         result.pending_offer = offer
-        return result
+        return _left_out(result, left, "maintain check")
 
     probes = drift_mod.run_batched_probes(adapter, batched)
     planned_notes = len(plan.notes)
-    grain_findings = drift_mod.grain_drift(
-        adapter,
-        plan,
-        timeout_seconds=config.query.timeout_seconds,
-        min_rows=config.maintain.grain_min_rows,
-        probes=probes,
+    grain_findings = left.findings(
+        drift_mod.grain_drift(
+            adapter,
+            plan,
+            timeout_seconds=config.query.timeout_seconds,
+            min_rows=config.maintain.grain_min_rows,
+            probes=probes,
+        )
     )
     # What the run itself could not judge, said after the plan's own notes.
     warnings.extend(plan.notes[planned_notes:])
@@ -2390,7 +2564,9 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
         scope_names,
     )
 
-    drift_mod.annotate_impacts(schema_findings + volume_findings + grain_findings, snap)
+    drift_mod.annotate_impacts(
+        schema_findings + volume_findings + grain_findings, checked
+    )
     by_axis = {
         "schema": drift_mod.rank_findings(schema_findings),
         "volume": drift_mod.rank_findings(volume_findings),
@@ -2399,15 +2575,25 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     if project_available:
         by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
     axis_results = _record_axes(
-        store, snap, connector, {a: (f, scope_names) for a, f in by_axis.items()}
+        store,
+        snap,
+        connector,
+        {a: (f, scope_names) for a, f in by_axis.items()},
+        left=left,
     )
-    result = _drift_result(axis_results, snap, store, warnings=warnings)
+    result = _drift_result(axis_results, checked, store, warnings=warnings)
     result.declaration_drift = declaration_status
-    return command_args.stamp_spend(result, adapter)
+    return command_args.stamp_spend(_left_out(result, left, "maintain check"), adapter)
 
 
 def cmd_check(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(check(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        check(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
 def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileResult:
@@ -2885,7 +3071,13 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
 
 
 def _detect_free_axis(
-    engine: DexEngine, axis: str, detector, objects: list[str] | None, noter=None
+    engine: DexEngine,
+    axis: str,
+    detector,
+    objects: list[str] | None,
+    noter=None,
+    *,
+    include_elementary: bool = False,
 ) -> DriftResult:
     """One metadata-only detector: free on every connector, so no handshake.
     The cost stamp still reflects the connector's paradigm for the caller.
@@ -2905,19 +3097,50 @@ def _detect_free_axis(
 
     scope_names = list(objects or [])
     scope = _resolve_scope(scope_names, current, snap)
-    findings = detector(current, snap, scope)
-    drift_mod.annotate_impacts(findings, snap)
+    left = package_mod.leave_out(
+        engine,
+        [d.identifier for d in current],
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    current = left.datasets(current)
+    checked = left.snapshot(snap)
+    findings = left.findings(detector(current, checked, scope))
+    drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
-    by_axis = _record_axes(store, snap, connector, {axis: (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {axis: (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
-        snap,
+        checked,
         store,
-        warnings=_baseline_warnings(store, snap, engine.config.profile_freshness_hours)
-        + (noter(current, snap, scope) if noter is not None else []),
+        warnings=_baseline_warnings(
+            store, checked, engine.config.profile_freshness_hours
+        )
+        + (noter(current, checked, scope) if noter is not None else []),
     )
     result.cost = cost
+    return _left_out(result, left, f"maintain {axis}")
+
+
+def adapter_identifiers(adapter) -> list[str]:
+    """Every identifier the connection lists, for the Elementary recogniser."""
+
+    return [meta.identifier for meta in adapter.list_objects()]
+
+
+def _left_out(
+    result: DriftResult, left: package_mod.LeftOut, command: str
+) -> DriftResult:
+    """``result`` carrying what the warehouse axes left out (#1613): always the
+    ``excluded`` block, and the note where something was."""
+
+    result.excluded = left.excluded()
+    if left:
+        result.notes.append(left.note(command))
     return result
 
 
@@ -2952,15 +3175,27 @@ def _resolve_scope(
     return drift_mod.resolve_scope(scope_names, identifiers)
 
 
+#: The axes that read the warehouse's relations, and so leave the Elementary
+#: package's out (#1613); the semantic axis reads the project's definitions.
+_WAREHOUSE_AXES = frozenset({"schema", "volume", "grain"})
+
+
 def _record_axes(
     store: MaintainStore,
     snap: snapshot_mod.Snapshot,
     connector: str | None,
     results: dict[str, tuple[list[drift_mod.DriftFinding], list[str]]],
+    *,
+    left: package_mod.LeftOut = package_mod.NOTHING,
 ) -> dict[str, drift_mod.AxisResult]:
     """Merge this run's axes into the stored drift report. Axes merge across runs so
     a focused detector refreshes only itself, but never across baselines:
-    findings measured against an older snapshot are dropped wholesale."""
+    findings measured against an older snapshot are dropped wholesale.
+
+    ``left`` is what this run left out of the warehouse axes (#1613). A warehouse
+    axis it did not run keeps its findings, less those on a left-out relation, so
+    an axis an earlier ``--include-elementary`` run recorded does not hand
+    ``reconcile`` the package's findings after a run that left them out."""
 
     report = _stored_drift(store)
     if report is None or report.snapshot_created_at != snap.created_at:
@@ -2974,6 +3209,11 @@ def _record_axes(
             run_at=run_at, scope=scope_names or None, findings=findings
         )
         report.axes[axis] = current[axis]
+    if left:
+        for axis in _WAREHOUSE_AXES - set(results):
+            kept = report.axes.get(axis)
+            if kept is not None:
+                kept.findings = left.findings(kept.findings)
     store.save_drift(report)
     return current
 
