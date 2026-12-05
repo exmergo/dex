@@ -2461,7 +2461,7 @@ def test_set_operation_cte_join_keeps_cte_name_and_skips_qualified_tables(
                 "name": "windows",
                 "version": 2,
                 "relation_name": '"wh"."main"."windows"',
-                "compiled_code": 'select 1 as id',
+                "compiled_code": "select 1 as id",
                 "config": {"materialized": "table"},
             },
             "m.target": _model(
