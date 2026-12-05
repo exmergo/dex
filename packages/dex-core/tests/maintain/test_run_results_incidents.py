@@ -14,10 +14,13 @@ from typing import Any
 import pytest
 
 from exmergo_dex_core.maintain import run_results_incidents as rr
+from exmergo_dex_core.maintain.cause_kinds import ArrivalWindows, arrival_window
+from exmergo_dex_core.maintain.diagnosis import DiagnosisRange
 from exmergo_dex_core.maintain.incidents import fold_incidents
 from exmergo_dex_core.maintain.observations import Subject
 from exmergo_dex_core.maintain.timeline import (
     Heartbeat,
+    RunPoint,
     build_timeline,
     subject_histories,
 )
@@ -54,6 +57,7 @@ def _document(
     *,
     invocation: str | None = INV_A,
     generated_at: str = AT,
+    started_at: str | None = None,
     which: str = "build",
 ) -> dict[str, Any]:
     if isinstance(rows, dict):
@@ -77,6 +81,8 @@ def _document(
     }
     if invocation is not None:
         metadata["invocation_id"] = invocation
+    if started_at is not None:
+        metadata["invocation_started_at"] = started_at
     return {
         "metadata": metadata,
         "results": results,
@@ -392,6 +398,39 @@ def test_the_history_is_one_run_and_its_own_retention_bound() -> None:
     assert all(o.commit is None for o in observed.observations)
 
 
+def test_the_run_point_is_the_invocation_start_not_the_generation_time() -> None:
+    observed = _observe({NOT_NULL: "fail"}, started_at="2026-11-15T10:58:00Z")
+    [run] = observed.history.runs
+    assert run.at == datetime(2026, 11, 15, 10, 58, tzinfo=UTC)
+    assert observed.observations[0].at == run.at
+    assert observed.history.retention_bound is not None
+    assert observed.history.retention_bound.at == run.at
+
+
+def test_a_row_landing_between_the_start_and_the_end_is_after_the_run_point() -> None:
+    """``generated_at`` is the run's end, so a row that landed mid-run read as
+    on time while the window was dated there. The window has to start where the
+    run did."""
+
+    observed = _observe({NOT_NULL: "fail"}, started_at="2026-11-15T10:58:00Z")
+    [run] = observed.history.runs
+    window = arrival_window(
+        DiagnosisRange(
+            after=RunPoint(
+                run="dbt-earlier",
+                sequence=1,
+                at=datetime(2026, 11, 15, 9, 58, tzinfo=UTC),
+            ),
+            through=RunPoint(run=run.run, sequence=run.sequence, at=run.at),
+        )
+    )
+    assert isinstance(window, ArrivalWindows)
+    assert window.bad_at == datetime(2026, 11, 15, 10, 58, tzinfo=UTC)
+    landed = datetime(2026, 11, 15, 10, 59, tzinfo=UTC)
+    generated_at = datetime(2026, 11, 15, 11, 0, tzinfo=UTC)
+    assert window.bad_at < landed < generated_at
+
+
 # --- discovery on disk ------------------------------------------------------------
 
 
@@ -425,14 +464,29 @@ def test_a_build_is_read(project: Path) -> None:
 
 
 def test_the_run_s_start_is_read_where_dbt_recorded_it(project: Path) -> None:
-    document = _document({NOT_NULL: "fail"})
-    document["metadata"]["invocation_started_at"] = "2026-11-15T10:58:00Z"
+    document = _document({NOT_NULL: "fail"}, started_at="2026-11-15T10:58:00Z")
     _write(_dex_dir(project), document)
     read = rr.read_run_results(project, _manifest())
     assert read.run is not None
     assert read.run["invocation_started_at"] == "2026-11-15T10:58:00Z"
     assert [o.outcome for o in read.observations] == ["bad"]
     assert any("first_observed: unknown" in note for note in read.notes)
+    assert read.history is not None
+    assert read.history.runs[0].at == datetime(2026, 11, 15, 10, 58, tzinfo=UTC)
+    joined = " ".join(read.notes)
+    assert "invocation_started_at" in joined and "10:58" in joined
+
+
+def test_a_run_with_no_recorded_start_is_dated_at_its_generation_time(
+    project: Path,
+) -> None:
+    _write(_dex_dir(project), _document({NOT_NULL: "fail"}))
+    read = rr.read_run_results(project, _manifest())
+    assert read.run is not None and read.run["invocation_started_at"] is None
+    assert read.history is not None
+    assert read.history.runs[0].at == datetime(2026, 11, 15, 11, 0, tzinfo=UTC)
+    joined = " ".join(read.notes)
+    assert "no invocation_started_at" in joined and "generated_at" in joined
 
 
 @pytest.mark.parametrize("written", ["not a time", "2026-13-45T99:00:00Z", "  "])
@@ -443,6 +497,11 @@ def test_a_start_that_is_not_a_time_is_not_echoed(project: Path, written: str) -
     read = rr.read_run_results(project, _manifest())
     assert read.run is not None
     assert read.run["invocation_started_at"] is None
+    # An unreadable start is no start: the run falls back to its generated_at.
+    assert read.history is not None
+    assert read.history.runs[0].at == datetime(2026, 11, 15, 11, 0, tzinfo=UTC)
+    joined = " ".join(read.notes)
+    assert "no invocation_started_at" in joined and "generated_at" in joined
 
 
 def test_an_unlogged_run_is_refused(project: Path) -> None:
