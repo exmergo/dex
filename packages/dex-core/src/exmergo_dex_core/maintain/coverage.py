@@ -101,6 +101,9 @@ class _Resource:
     undocumented_tested: set[str] = field(default_factory=set)
     downstream: set[str] = field(default_factory=set)
     downstream_via: set[str] = field(default_factory=set)
+    #: Downstream tests that assert something (#1656): monitors read a
+    #: resource without asserting it, so they never land here.
+    downstream_asserting: set[str] = field(default_factory=set)
     incremental_branch_tests: list[str] = field(default_factory=list)
     #: What singular tests read of this resource (#1282), by lowercased column.
     referenced: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -317,7 +320,10 @@ def inventory(
             # asserts nothing.
             kind = "monitor"
         reads = set(dbt_tests.test_reads(test))
-        if kind == "generic":
+        if kind in ("generic", "monitor"):
+            # A monitor is a generic test that wraps a history test (#1656):
+            # it keeps the generic ownership rule, so a wrapper attached to
+            # one model is not listed on every other model it happens to read.
             owners = set(dbt_tests.generic_test_targets(test))
         else:
             owners = reads
@@ -325,7 +331,7 @@ def inventory(
         if not mine:
             tests_on_excluded += 1
             continue
-        data_tests.append((unique_id, test, mine, reads))
+        data_tests.append((unique_id, test, mine, reads, kind))
         if not mine & selected:
             continue
         totals[kind] += 1
@@ -414,11 +420,13 @@ def inventory(
     for unique_id in selected:
         resource = resources[unique_id]
         below = descendants(unique_id)
-        for test_id, _test, owners, reads in data_tests:
+        for test_id, _test, owners, reads, kind in data_tests:
             if test_id in resource.test_ids:
                 continue
             if reads & ({unique_id} | below):
                 resource.downstream.add(test_id)
+                if kind != "monitor":
+                    resource.downstream_asserting.add(test_id)
                 resource.downstream_via |= {
                     resources[owner].label for owner in owners if owner != unique_id
                 }
@@ -707,9 +715,9 @@ def _summary(
                 f"{prefix}enabled project models",
             ),
             "downstream_only": _ratio(
-                sum(1 for r in models if not own_tested(r) and r.downstream),
+                sum(1 for r in models if not own_tested(r) and r.downstream_asserting),
                 len(models),
-                f"{prefix}enabled project models",
+                f"{prefix}enabled project models, Elementary monitors excluded",
             ),
             "incremental_branch_tested": _ratio(
                 sum(1 for r in incremental if r.incremental_branch_tests),

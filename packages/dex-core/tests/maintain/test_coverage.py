@@ -592,3 +592,72 @@ def test_elementary_history_monitors_count_apart_and_assert_nothing():
         "of": "documented columns of enabled project models, "
         "Elementary monitors excluded",
     }
+
+
+def test_a_monitor_wrapper_attaches_only_to_its_own_model():
+    # CodeRabbit on #1763: a monitor wrapper attached to orders that also
+    # reads events must not be listed on events. A monitor keeps the
+    # generic ownership rule (attached_node), not the reads of every node.
+    macros = {
+        "macro.elementary.test_volume_anomalies": {
+            "depends_on": {"macros": ["macro.elementary.test_table_anomalies"]},
+        },
+        "macro.elementary.test_table_anomalies": {"depends_on": {"macros": []}},
+    }
+    manifest = _manifest(
+        nodes={
+            f"{M}.orders": _model("orders", columns=["id"]),
+            f"{M}.events": _model("events", columns=["id"]),
+            "test.vol": _generic(
+                "volume_anomalies",
+                f"{M}.orders",
+                reads=[f"{M}.orders", f"{M}.events"],
+                macros=("macro.elementary.test_volume_anomalies",),
+            ),
+        },
+        macros=macros,
+    )
+    inv = coverage_mod.inventory(manifest)
+    orders = _record(inv, "models", "orders")
+    events = _record(inv, "models", "events")
+    assert orders["own_tests"]["monitor"] == 1
+    assert events["own_tests"] == {
+        "generic": 0,
+        "singular": 0,
+        "unit": 0,
+        "monitor": 0,
+    }
+
+
+def test_monitor_only_downstream_coverage_is_not_downstream_only():
+    # CodeRabbit on #1763: a model whose only downstream cover is a history
+    # monitor is not downstream-covered (#1656 excludes monitors from
+    # assertion counts). The monitor still shows in downstream_tests.
+    macros = {
+        "macro.elementary.test_volume_anomalies": {
+            "depends_on": {"macros": ["macro.elementary.test_table_anomalies"]},
+        },
+        "macro.elementary.test_table_anomalies": {"depends_on": {"macros": []}},
+    }
+    manifest = _manifest(
+        nodes={
+            f"{M}.stg": _model("stg", columns=["id"]),
+            f"{M}.fct": _model("fct", columns=["id"], reads=[f"{M}.stg"]),
+            "test.vol": _generic(
+                "volume_anomalies",
+                f"{M}.fct",
+                "id",
+                macros=("macro.elementary.test_volume_anomalies",),
+            ),
+        },
+        macros=macros,
+    )
+    inv = coverage_mod.inventory(manifest)
+    stg = _record(inv, "models", "stg")
+    assert stg["tested"] is False
+    assert stg["downstream_tests"]["count"] == 1
+    assert inv.summary["models"]["downstream_only"] == {
+        "numerator": 0,
+        "denominator": 2,
+        "of": "enabled project models, Elementary monitors excluded",
+    }
