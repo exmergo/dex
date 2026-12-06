@@ -592,6 +592,69 @@ it names, or none and a `reason`. Nothing is guessed:
 A versioned model that states no `latest_version` still has a default: the greatest
 version, compared as numbers when every version is one, as dbt resolves it.
 
+### Which graph answers what
+
+Dex reads a project's graph in two places, and each answers a different question
+(#1714):
+
+- **The static index answers for a plan not yet applied.** `ReferenceIndex` reads the
+  project's files as they stand, or as a plan would leave them, with no compile. It is
+  always current, free, and needs no dbt, so everything that reasons about a proposed
+  edit asks it.
+- **The manifest answers for what runs.** dbt builds from the `depends_on` its parse
+  writes into `manifest.json`, and an orchestrator schedules from the graph it built
+  out of that manifest.
+- **A plan that depends on both runs the check.** Where something is derived on the
+  index and then run on the manifest's graph, or an orchestrator's, the two are
+  compared first, and each disagreement is reported rather than assumed away.
+
+`exmergo_dex_core.graph_check` is that check, and `dex transform graph-check` runs it
+from the command line. It names every endpoint with the node id above and reports
+each edge found on one side only. It reads identifiers, codes and counts, opens no
+connection and runs no dbt. `compare_project(view, manifest=..., graph=...)` runs it
+on a project held in memory, such as a plan's throwaway copy.
+
+The other side is the manifest on disk, or a **graph file**: how a process that holds
+a graph (an orchestrator's code location) hands it to Dex. The side that has the graph
+reduces it once and writes it down, and the side that checks reads text, as
+dagster-dex's `artifact.py` does. `graph_check.dump` writes one atomically and sorted,
+and `graph_check.loads` refuses any file it cannot vouch for, including one whose
+`schema_version` differs from its own:
+
+```json
+{"schema": "dex.project_graph", "schema_version": 1, "project": "shop",
+ "writer": "my-orchestrator 1.2", "generated_at": "2026-12-06T07:00:00Z",
+ "nodes": [
+   {"id": "raw.orders", "kind": "source", "depends_on": []},
+   {"id": "stg_orders", "kind": "model", "depends_on": ["raw.orders"]},
+   {"id": "dim_customers.v2", "kind": "model", "depends_on": []},
+   {"id": "fct_orders", "kind": "model", "depends_on": ["stg_orders", "dim_customers.v2"]}]}
+```
+
+`kind` is `model`, `seed`, `snapshot` or `source`. A model may be written as its
+label, its manifest unique id, its file stem or its warehouse relation; each is
+translated through `NodeIds`, with the relation read from the manifest on disk. A
+source is `source_name.table` or its unique id, never an asset key (`raw/orders` is
+`source_id_form`). A version's asset key is not a safe id: dagster-dbt names a
+version `<name>_v<N>` even when `defined_in` builds it from another file, so write
+the label or the unique id.
+
+What the check reports:
+
+| Field | Meaning |
+|---|---|
+| `status` | `agree` only when nothing below is listed. |
+| `disagreements[]` | Each edge on one side only: `code` `only_in_index` or `only_in_graph`, its `parent`, `child` and `kind` (`ref` or `source`), and a `reason` where one is known: `child_disabled`, or `child_unresolved_in_index` or `child_unresolved_in_graph` where that side could not read the child's reads. |
+| `nodes.only_in_index`, `nodes.only_in_graph` | Each model, seed or snapshot one side builds and the other does not list; `reason: disabled` where the manifest disables it. |
+| `nodes.kind_differs` | Each id both sides build under different kinds (a seed on one side, a model on the other), with both kinds. |
+| `unresolved[]` | Each edge an endpoint of which names no node, with its `side` and `reason_code`: `bare_name`, `unknown_version`, `not_a_node`, `unread_version_pin`, `indeterminate_ref` or `source_id_form`. |
+| `contracted` | Ephemeral models taken out of the index's graph because the graph file does not list them. dbt inlines an ephemeral model, so an orchestrator draws the edge straight through it. Where a project file is newer than the manifest, the manifest only translates relations, and ephemeral models are read from their own `config()`. |
+| `counts` | Edges on each side and shared, each list's length, and `out_of_scope`: a package's own edges, which are not the project's to compare. |
+
+A versioned model's bare name is never translated quietly to its latest version
+here: an edge to it is `bare_name`, since the side that wrote it did not say which
+version it meant.
+
 Where your format's shape and this model's shape disagree, say so in `notes` rather
 than inventing a value. A fabricated field is indistinguishable from a measured one
 by the time a finding is shown to a human.

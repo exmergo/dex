@@ -114,6 +114,7 @@ _EXPORTS = {
     "OssieDependencyError": "ossie.loader",
     "OverCeilingError": "guards.cost_guard",
     "LineageSelectorError": "explore.lineage_select",
+    "GraphFileError": "graph_check",
     "Paradigm": "envelope",
     "PlanDigestMismatchError": "transform.portable",
     "PlanDocumentError": "transform.portable",
@@ -201,6 +202,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         SemanticLayerError,
         SemanticQueryRefusedError,
     )
+    from .graph_check import GraphFileError
     from .guards.cost_guard import (
         CeilingRequiredError,
         ConfirmationRequiredError,
@@ -316,6 +318,7 @@ __all__ = [
     "ExploreStore",
     "FilesystemStore",
     "FoldInputError",
+    "GraphFileError",
     "HistoryUnreadableError",
     "IncompatibleArtifactsError",
     "InvalidConfigError",

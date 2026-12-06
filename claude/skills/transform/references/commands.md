@@ -440,6 +440,39 @@ macros, semantic YAML, seed headers, and installed packages. Repo-only and free.
   refused, because a column of the same name on another relation is a different
   column. `--full` lifts its caps too.
 
+## `transform graph-check [--graph-file <f>] [--full]`
+
+The reference index compared with the graph that runs. The index (what
+`references`, `rename` and a plan's `change_scope.downstream` read) answers for a
+plan not yet applied; the manifest answers for what dbt runs; run this where
+something derived on the first is run on the second. Repo-only and free: it opens
+no connection and runs no dbt.
+
+- With no flag it reads the manifest on disk. Run `dbt parse` first when the
+  project changed: a project file newer than the manifest is a `data.limits` line.
+- `--graph-file` reads a graph file an orchestrator wrote instead: JSON with
+  `schema: dex.project_graph`, `schema_version: 1`, `writer`, `generated_at`,
+  an optional `project`, and `nodes[]`, each an `id`, a `kind` (`model`, `seed`,
+  `snapshot` or `source`) and its `depends_on` ids. A model id may be its label
+  (`dim_customers.v2`), unique id, file stem or warehouse relation; a source is
+  `source_name.table` or its unique id, never an asset key such as `raw/orders`.
+  Write a version as its label or unique id: dagster-dbt's `<name>_v<N>` key is
+  no file stem when `defined_in` builds the version. A file Dex cannot vouch
+  for, another `schema_version` included, is refused.
+- `data.status` is `agree` or `disagree`, and `data.counts` leads with the totals.
+- `data.disagreements[]`: each edge on one side only, `only_in_index` or
+  `only_in_graph`. `reason: child_disabled` means the manifest disables the
+  model (often `config(enabled=var(...))`, which the index cannot evaluate).
+  `reason: child_unresolved_in_index` pairs with an `indeterminate_ref` entry,
+  such as a `ref(var('x'))`.
+- `data.nodes`: models, seeds and snapshots one side builds and the other lacks,
+  and under `kind_differs` an id the two build as different kinds.
+- `data.unresolved[]`: an endpoint that names no node. `bare_name` is a versioned
+  model's base name, which the check never reads as the latest version.
+- `data.contracted`: ephemeral models taken out of the index's graph, because the
+  graph file (like dagster-dbt's asset graph) does not list them.
+- Capped at 100 entries per list; `--full` lifts the cap.
+
 ## `transform rename <kind> <old> <new> [--edits-file <f>]`
 
 Generates every edit a rename needs (the definition, every model that selects

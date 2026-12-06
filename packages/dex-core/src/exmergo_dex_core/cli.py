@@ -79,6 +79,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "plans",
         "macro",
         "references",
+        # The index compared with the graph that runs (#1714): the manifest's
+        # `depends_on` or an orchestrator's graph file. Repo-only and free.
+        "graph-check",
         "rename",
         "remove",
         "place",
@@ -412,6 +415,14 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "and installed packages, and say how complete the answer is. With "
         "--usage, also how other models filter, branch on or aggregate each "
         "model.column. Repo-only and free.",
+    ),
+    ("transform", "graph-check"): (
+        "compare the reference index with the graph that runs",
+        "Compare the project graph dex reads from the files (the reference "
+        "index) with the graph dbt runs: the manifest's depends_on, or a graph "
+        "file an orchestrator wrote (--graph-file). Reports each edge found on "
+        "one side only, as identifiers and codes. Repo-only and free; runs no "
+        "dbt and opens no connection.",
     ),
     ("transform", "rename"): (
         "plan every edit a rename needs",
@@ -1522,6 +1533,20 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="also report how other models use each model.column",
                     )
+                if group == "transform" and name == "graph-check":
+                    sp.add_argument(
+                        "--graph-file",
+                        default=None,
+                        metavar="PATH",
+                        help="a dex.project_graph file to compare against "
+                        "(default: the dbt manifest on disk)",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=False,
+                        help="lift the cap of 100 entries per list",
+                    )
                 if group == "transform" and name in {"rename", "remove"}:
                     # The write half of `references`, so it sits behind the
                     # dialect gate the read half is routed around: these author
@@ -2096,6 +2121,11 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .references import cmd_references
 
         return cmd_references(args, engine)
+    # The graph check reads files and a manifest, for the same reason.
+    if args.group == "transform" and args.subcommand == "graph-check":
+        from .graph_check import cmd_graph_check
+
+        return cmd_graph_check(args, engine)
 
     # Native semantic authoring is routed around the table for the same trade,
     # and without `ensure_dialect_available`: it authors whole documents through
