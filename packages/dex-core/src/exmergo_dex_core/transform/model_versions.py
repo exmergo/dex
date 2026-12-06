@@ -38,6 +38,7 @@ from typing import Any
 from .. import model_versions as mv
 from ..dbt_project import DbtProjectView, jinja_regions, strip_relation_quoting
 from ..manifest_paths import node_file
+from ..node_ids import label_of, unique_id_of
 from .plans import EditKind, EditOp, PlanEdit, PlanError
 
 #: The model versions need: dbt added them in 1.5.
@@ -703,7 +704,7 @@ def confirm(
         expected_uid: dict[str, str] = {}
         default = entry.get("default", {}).get("after")
         for version in entry.get("versions") or []:
-            uid = f"model.{package}.{base}.v{version['v']}"
+            uid = unique_id_of(package, label_of(base, version["v"]))
             expected_uid[version["label"]] = uid
             node = nodes.get(uid)
             version["unique_id"] = uid
@@ -738,7 +739,7 @@ def confirm(
                     version["label"],
                 )
         if entry.get("unversioned"):
-            expected_uid[base] = f"model.{package}.{base}"
+            expected_uid[base] = unique_id_of(package, base)
         for consumer in entry.get("consumers") or []:
             uid = by_file.get(consumer["path"])
             if uid is None:
@@ -754,8 +755,8 @@ def confirm(
                 for d in (nodes[uid].get("depends_on") or {}).get("nodes") or []
                 if isinstance(d, str)
                 and (
-                    d == f"model.{package}.{base}"
-                    or d.startswith(f"model.{package}.{base}.v")
+                    d == unique_id_of(package, base)
+                    or d.startswith(unique_id_of(package, base) + ".v")
                 )
             ]
             consumer["depends_on"] = depends
