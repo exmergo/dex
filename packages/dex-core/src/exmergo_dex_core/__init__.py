@@ -112,6 +112,7 @@ _EXPORTS = {
     "NoConnectorSelectedError": "errors",
     "OssieDependencyError": "ossie.loader",
     "OverCeilingError": "guards.cost_guard",
+    "LineageSelectorError": "explore.lineage_select",
     "Paradigm": "envelope",
     "PlanDigestMismatchError": "transform.portable",
     "PlanDocumentError": "transform.portable",
@@ -192,6 +193,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .explore.cluster import ClusterDependencyError, ClusterError
     from .explore.commands import CacheRequiredError
     from .explore.diagram import MermaidDiagram, render_er_mermaid
+    from .explore.lineage_select import LineageSelectorError
     from .explore.semantic import (
         SemanticBackendError,
         SemanticLayerError,
@@ -315,6 +317,7 @@ __all__ = [
     "IncompatibleArtifactsError",
     "InvalidConfigError",
     "LedgerUnreadableError",
+    "LineageSelectorError",
     "MaintainStore",
     "MemoryStore",
     "MermaidDiagram",

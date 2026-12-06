@@ -370,12 +370,14 @@ def test_methods_union_intersection_and_globs():
 
 @pytest.mark.parametrize("selector", ["state:modified", "config.materialized:table"])
 def test_a_method_dbt_alone_evaluates_is_refused_by_name(selector):
-    with pytest.raises(select_mod.SelectorError, match="transform build --select"):
+    with pytest.raises(
+        select_mod.LineageSelectorError, match="transform build --select"
+    ):
         select_mod.parse([selector])
 
 
 def test_an_unknown_method_is_refused():
-    with pytest.raises(select_mod.SelectorError, match="not a selection method"):
+    with pytest.raises(select_mod.LineageSelectorError, match="not a selection method"):
         select_mod.parse(["colour:blue"])
 
 

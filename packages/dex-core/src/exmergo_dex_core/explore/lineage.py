@@ -704,11 +704,11 @@ def _depth_value(value: int | bool | str | None) -> int | None:
     try:
         depth = int(value)
     except (TypeError, ValueError) as exc:
-        raise select_mod.SelectorError(
+        raise select_mod.LineageSelectorError(
             f"a depth must be a positive whole number, not {value!r}"
         ) from exc
     if depth < 1:
-        raise select_mod.SelectorError(
+        raise select_mod.LineageSelectorError(
             f"a depth must be a positive whole number, not {value!r}"
         )
     return depth
@@ -760,11 +760,11 @@ def lineage(
 
     mode = engine.resolve_result_mode(result_mode)
     if for_plan is not None and for_plan_document is not None:
-        raise select_mod.SelectorError(
+        raise select_mod.LineageSelectorError(
             "--for-plan and --for-plan-file name the same thing; pass one"
         )
     if for_plan is not None and not str(for_plan).strip():
-        raise select_mod.SelectorError("--for-plan was given an empty plan id")
+        raise select_mod.LineageSelectorError("--for-plan was given an empty plan id")
     # Read the request before the manifest, so a malformed one is refused
     # first and for free.
     _request(select, upstream, downstream)
@@ -806,7 +806,7 @@ def _request(
     selectors = [str(s) for s in (select or []) if str(s).strip()]
     terms = select_mod.parse(selectors)
     if (up is not None or down is not None) and not terms:
-        raise select_mod.SelectorError(
+        raise select_mod.LineageSelectorError(
             "--upstream and --downstream walk from a selection: pass --select"
         )
     return selectors, terms, up, down

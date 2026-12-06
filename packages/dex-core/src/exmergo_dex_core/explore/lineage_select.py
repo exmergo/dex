@@ -68,7 +68,7 @@ _OPERATORS = re.compile(
 )
 
 
-class SelectorError(RequestError):
+class LineageSelectorError(RequestError):
     """A selector ``explore lineage`` cannot evaluate exactly."""
 
 
@@ -99,13 +99,15 @@ def parse_part(text: str) -> Criterion:
 
     match = _OPERATORS.match(text)
     if match is None or not match.group("body"):
-        raise SelectorError(f"`{text}` is not a selector explore lineage can read")
+        raise LineageSelectorError(
+            f"`{text}` is not a selector explore lineage can read"
+        )
     body = match.group("body")
     at = bool(match.group("at"))
     up = _depth(match.group("up"))
     down = _depth(match.group("down"))
     if at and (up is not None or down is not None):
-        raise SelectorError(
+        raise LineageSelectorError(
             f"`{text}` combines `@` with `+`, which dbt does not accept either"
         )
     method, value = "name", body
@@ -115,19 +117,19 @@ def parse_part(text: str) -> Criterion:
         # (`config.materialized:`), named here by the method itself.
         if method.split(".", 1)[0] in REFUSED_METHODS:
             method = method.split(".", 1)[0]
-            raise SelectorError(
+            raise LineageSelectorError(
                 f"the `{method}` method is not evaluated by explore lineage, which "
                 "reads the manifest alone and never starts dbt; pass that selector "
                 "to `transform build --select`, which hands it to dbt, or select "
                 f"with one of: name, {', '.join(f'{m}:' for m in SUPPORTED_METHODS)}"
             )
         if method not in SUPPORTED_METHODS:
-            raise SelectorError(
+            raise LineageSelectorError(
                 f"`{method}:` is not a selection method explore lineage knows; use "
                 f"a name or one of: {', '.join(f'{m}:' for m in SUPPORTED_METHODS)}"
             )
         if not value:
-            raise SelectorError(f"`{text}` names a method with no value")
+            raise LineageSelectorError(f"`{text}` names a method with no value")
     return Criterion(text=text, method=method, value=value, up=up, down=down, at=at)
 
 
@@ -282,7 +284,7 @@ __all__: list[str] = [
     "REFUSED_METHODS",
     "SUPPORTED_METHODS",
     "Criterion",
-    "SelectorError",
+    "LineageSelectorError",
     "evaluate",
     "matches",
     "parse",
