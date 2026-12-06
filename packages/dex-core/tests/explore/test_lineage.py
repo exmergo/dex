@@ -530,7 +530,11 @@ def test_build_evidence_reads_a_run_after_the_plan_was_applied():
     node = graph.nodes["model.shop.fct_orders"]
     applied = datetime(2026, 12, 5, 9, tzinfo=UTC)
     run = SimpleNamespace(generated_at="2026-12-05T10:00:00Z", invocation_id="inv-1")
-    builds = {node.id: ({"status": "success"}, run)}
+    timed = {
+        "status": "success",
+        "timing": [{"name": "execute", "completed_at": "2026-12-05T10:00:00Z"}],
+    }
+    builds = {node.id: (timed, run)}
     stored = _plan(applied_at=applied.isoformat())
     built = lineage_mod._build_entry(
         node, stored, applied, builds, {"inv-1": {"fct_orders"}}
@@ -798,7 +802,17 @@ def test_a_skipped_or_failed_node_is_not_built(status, reason):
         node,
         _plan(applied_at=applied.isoformat()),
         applied,
-        {node.id: ({"status": status}, run)},
+        {
+            node.id: (
+                {
+                    "status": status,
+                    "timing": [
+                        {"name": "execute", "completed_at": "2026-12-05T10:00:00Z"}
+                    ],
+                },
+                run,
+            )
+        },
         {},
     )
     assert entry == {
@@ -1020,3 +1034,122 @@ def test_lineage_runs_without_the_dialect_engine(demo, capsys, monkeypatch):
 
     monkeypatch.setattr(cli_mod, "ensure_dialect_available", _absent)
     assert _lineage(demo, capsys)["status"] == "ok"
+
+
+def test_a_node_with_no_execution_time_is_not_read_as_built():
+    graph = read_graph(_manifest())
+    node = graph.nodes["model.shop.fct_orders"]
+    applied = datetime(2026, 12, 5, 9, tzinfo=UTC)
+    # The run ended after the apply, but nothing says when this node ran.
+    run = SimpleNamespace(generated_at="2026-12-05T10:00:00Z", invocation_id="inv")
+    entry = lineage_mod._build_entry(
+        node,
+        _plan(applied_at=applied.isoformat()),
+        applied,
+        {node.id: ({"status": "success"}, run)},
+        {},
+    )
+    assert entry["reason_code"] == "execution_time_unknown"
+    at_apply = {
+        "status": "success",
+        "timing": [{"name": "execute", "completed_at": applied.isoformat()}],
+    }
+    same = lineage_mod._build_entry(
+        node,
+        _plan(applied_at=applied.isoformat()),
+        applied,
+        {node.id: (at_apply, run)},
+        {},
+    )
+    assert same["reason_code"] == "no_build_after_apply"
+
+
+def test_a_seed_never_takes_a_model_sweep_s_verification():
+    graph = read_graph(_manifest())
+    seed = graph.nodes["seed.shop.fx"]
+    applied = datetime(2026, 12, 5, 9, tzinfo=UTC)
+    run = SimpleNamespace(generated_at="2026-12-05T10:00:00Z", invocation_id="inv")
+    row = {
+        "status": "success",
+        "timing": [{"name": "execute", "completed_at": "2026-12-05T10:00:00Z"}],
+    }
+    entry = lineage_mod._build_entry(
+        seed,
+        _plan(applied_at=applied.isoformat()),
+        applied,
+        {seed.id: (row, run)},
+        {"inv": {"fx"}},
+    )
+    assert entry["state"] == "built" and entry["verified_for_plan"] is False
+
+
+def test_an_edit_only_a_package_file_matches_leaves_the_reach_unbounded():
+    manifest = _manifest()
+    _, node = _model("stg_new", [], path="models/staging/stg_new.sql")
+    node.update(unique_id="model.shared.stg_new", package_name="shared")
+    manifest["nodes"]["model.shared.stg_new"] = node
+    graph = read_graph(manifest)
+    overlay = plan_overlay(
+        graph,
+        manifest,
+        plan_id="p1",
+        edits=[_edit("models/staging/stg_new.sql", old=None)],
+        stored=_plan(),
+        project_dir=None,
+    )
+    assert overlay.bounded is False
+    assert overlay.reason_codes == ["unplaced_edit"]
+    assert overlay.roles["model.shared.stg_new"] == "reached"
+    assert overlay.unplaced == ["models/staging/stg_new.sql"]
+
+
+def test_an_unsuffixed_version_file_never_takes_the_bare_name_s_verdict():
+    manifest = _manifest()
+    manifest["nodes"]["model.shop.dim_customers.v1"]["original_file_path"] = (
+        "models/marts/dim_customers.sql"
+    )
+    graph = read_graph(manifest)
+    overlay = plan_overlay(
+        graph,
+        manifest,
+        plan_id="p1",
+        edits=[_edit("models/marts/dim_customers.sql")],
+        stored=_plan(
+            refactor_models={"dim_customers": "none"},
+            comparisons={"dim_customers": {"status": "equivalent"}},
+        ),
+        project_dir=None,
+    )
+    entries = overlay.evidence["model.shop.dim_customers.v1"]
+    assert all(entry["check"] == "build" for entry in entries)
+
+
+def test_a_document_with_an_empty_project_dir_is_the_repository_root(demo, capsys):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit, TransformPlan
+    from exmergo_dex_core.transform.portable import plan_document
+
+    stored = TransformPlan(
+        plan_id="proot",
+        created_at=datetime.now(UTC).isoformat(),
+        intent="root",
+        project_dir="",
+        edits=[
+            PlanEdit(
+                path="models/staging/stg_orders.sql",
+                kind=EditKind.MODEL_SQL,
+                new_content="select 1",
+            )
+        ],
+    )
+    document = plan_document(stored, read_existing=lambda path: None)
+    path = demo / "plan.json"
+    path.write_text(document.model_dump_json(), encoding="utf-8")
+    refused = _lineage(demo, capsys, "--for-plan-file", str(path))
+    assert refused["status"] == "error"
+    assert "another one" in refused["errors"][0]
+
+
+def test_a_blank_plan_file_in_values_free_mode_carries_a_stable_code(demo, capsys):
+    refused = _lineage(demo, capsys, "--for-plan-file", " ", "--values-free")
+    assert refused["status"] == "error"
+    assert refused["data"].get("code")

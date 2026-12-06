@@ -292,8 +292,8 @@ and reached node lists one `evidence` entry per check that applies to it:
 | `comparison` | `compared` | `transform compare` recorded a verdict (`equivalent`, `as_expected`, `different`, `unexpected`) |
 | `comparison` | `refused` | the compare returned `not_checked`; `reason_code` is its code |
 | `comparison` | `unchecked` | a rewritten model nobody compared: `not_compared` |
-| `build` | `built` | in the latest dated run that attempted it, the node's own execution finished after the plan was applied, with `success`, `pass` or `warn`; `verified_for_plan` is true where a `--verify --for-plan` sweep judged it |
-| `build` | `unchecked` | `plan_unapplied`, `no_build_after_apply`, `never_built`, `skipped`, `build_failed` (with dbt's `result`), `ephemeral`, or `not_built_by_dbt` (a semantic model or metric) |
+| `build` | `built` | in the latest dated run that attempted it, the node's own execution (dbt's `execute` timing) finished strictly after the plan was applied, with `success`, `pass` or `warn`; `verified_for_plan` is true where a `--verify --for-plan` sweep judged it |
+| `build` | `unchecked` | `plan_unapplied`, `no_build_after_apply`, `never_built`, `execution_time_unknown` (no node timing, so nothing shows it ran after the apply), `skipped`, `build_failed` (with dbt's `result`), `ephemeral`, or `not_built_by_dbt` (a semantic model or metric) |
 
 A node nothing checked reads `unchecked` with its reason. Never report it as
 verified. A macro, project, semantic-YAML or delete edit makes

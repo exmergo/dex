@@ -79,6 +79,7 @@ REASON_CODES = (
     "plan_unapplied",
     "no_build_after_apply",
     "never_built",
+    "execution_time_unknown",
     "skipped",
     "build_failed",
     "ephemeral",
@@ -519,6 +520,20 @@ def plan_overlay(
         }
     )
     bounded = reach.reached is not None
+    # An edit matched only by a package's file at the same path places nothing
+    # in this project: the reach is unbounded, as for any unplaced edit.
+    owned_paths = {graph.nodes[uid].path for uid in roots} | {
+        graph.nodes[uid].patch_path for uid in roots
+    }
+    for edit in edits:
+        path = posix(str(getattr(edit, "path", "")))
+        if (
+            _edit_op(edit) != "delete"
+            and _edit_kind(edit)
+            in ("model_sql", "snapshot_sql", "seed_csv", "schema_yml")
+            and path not in owned_paths
+        ):
+            bounded = False
     reasons = [] if bounded else _unbounded_reasons(edits, {p for p in placed if p})
     if bounded:
         reached = select_mod.walk(roots, graph.children, -1) - roots
@@ -570,7 +585,17 @@ def plan_overlay(
             comparisons,
             stored,
             edited=role == "edited",
-            stem=stem if stem and stems.get(stem) == [uid] else None,
+            # A version's unsuffixed file (`dim_teams.sql`) has the bare name
+            # as its stem, which never lends a verdict to a version.
+            stem=(
+                stem
+                if stem
+                and stems.get(stem) == [uid]
+                and not (
+                    node.raw.get("version") not in (None, "") and stem == node.name
+                )
+                else None
+            ),
         )
         if comparison is not None:
             entries.append(comparison)
@@ -703,9 +728,13 @@ def _build_entry(
     # The node's own execution, not the run's artifact stamp, which dbt writes
     # when the whole invocation ends: a node run before the apply, in an
     # invocation that finished after it, built the prior state.
-    finished = _execution_end(row) or getattr(run, "generated_at", None)
+    # With no node timing (Dex's own node record keeps none), nothing shows the
+    # node ran after the apply, so it is not read as built.
+    finished = _execution_end(row)
     ran_at = _parse_time(finished)
-    if ran_at is None or ran_at < applied_at:
+    if ran_at is None:
+        return {**base, "state": "unchecked", "reason_code": "execution_time_unknown"}
+    if ran_at <= applied_at:
         return {**base, "state": "unchecked", "reason_code": "no_build_after_apply"}
     status = str(row.get("status") or "unknown").lower()
     invocation = getattr(run, "invocation_id", None)
@@ -731,8 +760,10 @@ def _build_entry(
         "generated_at": getattr(run, "generated_at", None) or None,
         "completed_at": finished,
         # Sweeps record model labels; a label two nodes share names neither.
+        # A sweep's scope holds model labels only.
         "verified_for_plan": bool(
             label_unique
+            and node.kind == "model"
             and invocation
             and node.label in verified.get(str(invocation), set())
         ),
@@ -922,9 +953,10 @@ def _same_project(
     from ..errors import RequestError
 
     root = getattr(engine, "repo_root", None)
-    if root is None or not plan_dir:
+    if root is None or plan_dir is None:
         return
-    planned = (Path(root) / plan_dir).resolve()
+    # An empty project directory is the repository root, as apply reads it.
+    planned = (Path(root) / (plan_dir or ".")).resolve()
     if planned != project_dir.resolve():
         raise RequestError(
             f"plan {plan_id} was made for the project at `{plan_dir}`, and this "
@@ -946,8 +978,9 @@ def cmd_lineage(args: Any, engine: DexEngine) -> Any:
     from ..errors import DexError
     from ..results import to_envelope
     from ..transform.native_semantic import read_payload_file
+    from ..values_free import call_withholding
 
-    try:
+    def run() -> Any:
         document = None
         path = getattr(args, "for_plan_file", None)
         if path is not None:
@@ -959,16 +992,19 @@ def cmd_lineage(args: Any, engine: DexEngine) -> Any:
             import sys
 
             document = sys.stdin.read() if path == "-" else read_payload_file(path)
-        return to_envelope(
-            engine.lineage(
-                getattr(args, "select", None) or [],
-                upstream=getattr(args, "upstream", None),
-                downstream=getattr(args, "downstream", None),
-                for_plan=getattr(args, "for_plan", None),
-                for_plan_document=document,
-                full=getattr(args, "full", False),
-            )
+        return engine.lineage(
+            getattr(args, "select", None) or [],
+            upstream=getattr(args, "upstream", None),
+            downstream=getattr(args, "downstream", None),
+            for_plan=getattr(args, "for_plan", None),
+            for_plan_document=document,
+            full=getattr(args, "full", False),
         )
+
+    try:
+        # Held to the mode as a whole, so a refusal raised before the engine
+        # call (a blank --for-plan-file) carries the mode's code too.
+        return to_envelope(call_withholding(engine.resolve_result_mode(None), run))
     except (DexError, ValueError) as exc:
         return env.error_for(exc)
 
