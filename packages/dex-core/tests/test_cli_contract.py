@@ -867,6 +867,10 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "references",
         "args": {"names": "names", "kind": "kind", "full": "full", "usage": "usage"},
     },
+    ("transform", "graph-check"): {
+        "method": "graph_check",
+        "args": {"graph_file": "graph_file", "full": "full"},
+    },
     ("transform", "rename"): {
         "method": "rename",
         "args": {

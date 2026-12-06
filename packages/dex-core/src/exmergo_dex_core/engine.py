@@ -91,6 +91,7 @@ if TYPE_CHECKING:
         SemanticQueryResult,
         SemanticValuesResult,
     )
+    from .graph_check import GraphCheckResult
     from .maintain.results import (
         CoverageResult,
         DiagnoseResult,
@@ -1805,6 +1806,18 @@ class DexEngine:
         from . import references as references_mod
 
         return references_mod.run(self, names, kind=kind, full=full, usage=usage)
+
+    def graph_check(
+        self, graph_file: str | None = None, *, full: bool = False
+    ) -> GraphCheckResult:
+        """The reference index compared with the graph that runs (#1714): the
+        dbt manifest on disk, or ``graph_file``, a graph an orchestrator wrote
+        (:mod:`.graph_check`). Each edge on one side only, as identifiers and
+        codes. Repo-only and free on every connector: no connection, no dbt."""
+
+        from . import graph_check as graph_check_mod
+
+        return graph_check_mod.run(self, graph_file, full=full)
 
     def rename(
         self,

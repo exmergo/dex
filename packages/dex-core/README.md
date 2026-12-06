@@ -282,6 +282,8 @@ Other useful entry points:
   dev profile when none exists.
 - `transform references <name>` finds uses across SQL, YAML, macros, and packages,
   reporting any limits to its analysis.
+- `transform graph-check` compares the project graph read from the files with the
+  graph dbt runs (the manifest, or an orchestrator's graph file), edge for edge.
 - `transform rename`, `remove`, and `place` turn refactors into stored plans.
 - `semantic define|update|plan` authors dbt semantic YAML; `semantic ossie`,
   `semantic slayer` and `semantic cube` author native documents. Apply all of them with

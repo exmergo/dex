@@ -451,6 +451,7 @@ files = [
   "src/exmergo_dex_core/maintain",
   "src/exmergo_dex_core/storage",
   "src/exmergo_dex_core/node_ids.py",
+  "src/exmergo_dex_core/graph_check.py",
 ]
 ignore_missing_imports = true
 follow_imports = "silent"
