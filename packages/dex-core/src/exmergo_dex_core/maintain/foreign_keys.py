@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..cache import Relationship, RelationshipKind, match_identifier
 from ..envelope import failure_text
+from ..node_ids import NodeIds
 from ..project_definitions import DeclaredForeignKey, ProjectDefinitions
 from .drift import DriftFinding
 
@@ -81,7 +82,7 @@ def _placement(
     bare name read as the version ``ref()`` resolves to), else the relation it
     reads as a source, else the relation the key itself states, else None."""
 
-    label = definitions.version_defaults.get(name, name)
+    label = NodeIds.from_definitions(definitions).for_edge(name).label or name
     return (
         definitions.model_relations.get(label)
         or definitions.source_relations.get(name)

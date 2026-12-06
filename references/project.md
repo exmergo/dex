@@ -545,6 +545,53 @@ verify` checks every key there as a built model, so a relation the project only
 reads belongs in `source_relations` instead. The dbt format keys a versioned model
 as `<name>.v<N>`, one entry per version, and a source as `source_name.table`.
 
+### Naming a node
+
+Those keys are the node id, and every format supplies the same one (#1710):
+
+- **Inside a project, a node is its model label.** `<name>` for an unversioned
+  model and `<name>.v<N>` for a version of a versioned one, as dbt spells it in its
+  `fqn`, in `dbt ls` and in `--select`. A format with no unique id of its own can
+  still supply a label, so the label is the one id every format shares.
+- **A versioned model's bare name is never a node.** `dim_customers` with versions 1
+  and 2 is the two nodes `dim_customers.v1` and `dim_customers.v2`. The bare name is
+  a name that resolves: to the latest version for an edge, as an unversioned `ref()`
+  does, and to every version for a selection, as dbt's `--select` does.
+- **Between projects, the join is the warehouse relation**, quote-stripped and
+  compared case-insensitively, as the exploration cache compares identifiers. It
+  needs no key aligned with an orchestrator's assets.
+
+`exmergo_dex_core.node_ids` holds every translation, so no reader spells a version,
+a stem or a unique id by hand. A `NodeIds` is built from a dbt manifest
+(`from_manifest`), from the project's files with no compile (`from_files`), or from
+your format's `ProjectDefinitions` (`from_definitions`), and sources combine with
+`merge`:
+
+| From | To the node id | Back |
+|---|---|---|
+| Manifest unique id (`model.shop.dim_customers.v2`) | `from_unique_id` | `to_unique_id` |
+| File stem (`dim_customers_v2`, or a `defined_in` stem) | `from_stem` | `to_stem` |
+| Warehouse relation (`dev.main.dim_customers_v2`) | `from_relation` | `to_relation` |
+| Bare base name, for an edge | `for_edge` (the latest version) | |
+| Bare base name, for a selection | `for_selection` (every version) | |
+| Any of the above | `resolve` | |
+
+`from_definitions` reads `model_relations` and `version_defaults`, so a format that
+fills those two maps gets every translation but the unique id and the stem, which
+only a format that has them can give. Each lookup returns a `Resolved`: the node ids
+it names, or none and a `reason`. Nothing is guessed:
+
+| `reason` | Meaning |
+|---|---|
+| `unknown_version` | The base is versioned and has no such version. |
+| `unknown_model` | Nothing in the project has that name. |
+| `bare_name` | A versioned model's bare name, asked for as one node. |
+| `ambiguous_relation` | Two models build relations that compare equal. |
+| `not_a_model` | A unique id of a node that is not a model. |
+
+A versioned model that states no `latest_version` still has a default: the greatest
+version, compared as numbers when every version is one, as dbt resolves it.
+
 Where your format's shape and this model's shape disagree, say so in `notes` rather
 than inventing a value. A fabricated field is indistinguishable from a measured one
 by the time a finding is shown to a human.

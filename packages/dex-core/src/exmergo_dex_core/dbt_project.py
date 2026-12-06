@@ -47,6 +47,7 @@ from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
 from .errors import ProjectError, RequestError
 from .metricflow_dialect import METRIC_TIME
+from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
 from .project_definitions import (
     DeclaredColumnMeaning,
     DeclaredCompositeKey,
@@ -1501,61 +1502,6 @@ def _version_alias(entry: dict[str, Any]) -> str | None:
     return alias if isinstance(alias, str) and alias else f"{entry['name']}_v{version}"
 
 
-def manifest_node_label(unique_id: str, node: dict[str, Any] | None = None) -> str:
-    """dbt's own readable name for a manifest node, the one a reader scans.
-
-    A versioned model is labelled ``<name>.v<version>``, which is how dbt spells
-    it in its ``fqn``, in ``dbt ls``, and in ``--select``. The version is always
-    part of the label, the latest one included: two versions of one model are
-    two relations that coexist in the manifest under one ``name``, so the bare
-    name cannot tell them apart. Every other node is its manifest ``name``.
-
-    Without the node, the label is read off the unique id: ``model.<package>.
-    <name>`` is at its name, a versioned model adds a ``v<N>`` segment, and a
-    generic test ``test.<package>.<name>.<hash>`` ends in a content hash, so its
-    name is the segment before it. Taking the last segment for everything named
-    versioned models ``v2`` and warning tests ``3249b83c15``.
-
-    Keep scopes and lookups keyed on the unique id and use this only for what
-    is shown: the label is unique per node, but the id is what run results and
-    the manifest cross-reference on.
-    """
-
-    if isinstance(node, dict):
-        name = node.get("name")
-        if isinstance(name, str) and name:
-            version = node.get("version")
-            if node.get("resource_type") == "model" and version not in (None, ""):
-                return f"{name}.v{version}"
-            return name
-    parts = unique_id.split(".")
-    if len(parts) < 3:
-        return parts[-1] if parts else unique_id
-    if parts[0] == "model" and len(parts) == 4:
-        return f"{parts[2]}.{parts[3]}"
-    # A singular test is `test.<package>.<name>` like a model, so segment count
-    # decides, not the resource type: a three-part id is already at its name.
-    if parts[0] == "test" and len(parts) > 3:
-        return parts[-2]
-    return parts[-1]
-
-
-def strip_relation_quoting(relation: str) -> str:
-    """``"db"."schema"."table"`` / `` `project.dataset.table` `` / bracketed
-    forms down to plain dotted parts, matching adapter-normalized identifiers."""
-
-    text = relation.strip()
-    # BigQuery wraps the whole dotted name in one backtick pair; strip before
-    # splitting so the dots become visible.
-    if text.startswith("`") and text.endswith("`"):
-        text = text.strip("`")
-    parts = [
-        part.strip().strip('"').strip("`").lstrip("[").rstrip("]")
-        for part in text.split(".")
-    ]
-    return ".".join(part for part in parts if part)
-
-
 _BIGQUERY_TYPE_ALIASES: dict[str, str] = {
     "int64": "INT64",
     "integer": "INT64",
@@ -2063,7 +2009,7 @@ def _parse_relation_ref(
             if resolved is not None:
                 return resolved
         if version is not None:
-            return f"{name}.v{version}"
+            return label_of(name, version)
         return name
     src = SOURCE_PATTERN.search(value)
     if src:
@@ -2140,6 +2086,13 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
         )
         if declaration is not None:
             defs.model_declarations[label] = declaration
+    # A versioned model whose YAML states no `latest_version` still has a
+    # default: dbt resolves an unversioned ref() to its greatest version (#1710).
+    ids = NodeIds.from_manifest(manifest)
+    for base in ids.versioned_bases():
+        latest = ids.for_edge(base).label
+        if latest is not None:
+            defs.version_defaults.setdefault(base, latest)
     for uid, node in sources.items():
         if not isinstance(node, dict):
             continue

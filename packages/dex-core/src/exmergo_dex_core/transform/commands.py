@@ -43,6 +43,7 @@ from ..edits import ApplyResult as PlanApplyResult
 from ..edits import EditOp, SemanticEditTarget
 from ..errors import DexError, RequestError, UndeclaredPopulationChangeError
 from ..manifest_paths import posix
+from ..node_ids import model_name
 from ..results import to_envelope
 from ..storage import Store, readable_cache
 from . import plans as plans_mod
@@ -1433,7 +1434,7 @@ def _offer_refactor_comparison(
     # while one is blocked, carries the repair beside the rewrite: its baseline
     # is the failed build, so its comparison can never be usable (#1114).
     mixed = sorted(
-        {b.model for b in blocked_all if b.model.split(".v")[0] in touched}
+        {b.model for b in blocked_all if model_name(b.model) in touched}
         | (
             set(blocked_names)
             if blocked_all and any(edit.kind in COMPARE_GLOBAL_KINDS for edit in edits)

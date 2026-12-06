@@ -211,6 +211,38 @@ def test_a_test_on_one_model_pairs_it_with_each_parent_model():
     )
 
 
+def test_a_changed_version_is_verified_and_matched_by_its_node_id():
+    """A version is named ``dim.v2`` (#1710), the name maintain verify takes and
+    labels its findings with; its bare ``dim`` would never match them."""
+
+    from types import SimpleNamespace
+
+    manifest = _manifest()
+    dim = manifest["nodes"].pop("model.shop.dim")
+    manifest["nodes"]["model.shop.dim.v2"] = {
+        **dim,
+        "version": 2,
+        "latest_version": 2,
+        "original_file_path": "models/dim_v2.sql",
+    }
+    for uid in ("test.shop.t", "model.shop.fct"):
+        deps = manifest["nodes"][uid]["depends_on"]["nodes"]
+        deps[deps.index("model.shop.dim")] = "model.shop.dim.v2"
+    found = ck.lineage(manifest, "test.shop.t")
+
+    assert found is not None
+    assert found.models["model.shop.dim.v2"] == "dim.v2"
+    change = ck.project_change(found, ["models/dim_v2.sql"], 1)
+    finding = SimpleNamespace(
+        identifier="dim.v2", code="row_loss", axis="row_population", severity="high"
+    )
+    held = ck.project_verified(
+        change, found.models, [finding], offered=False, suppressed={}
+    )
+    assert held.status == "confirmed"
+    assert held.evidence["models"] == ["dim.v2"]
+
+
 def test_a_test_the_manifest_does_not_hold_has_no_lineage():
     assert ck.lineage(_manifest(), "test.shop.gone") is None
 
