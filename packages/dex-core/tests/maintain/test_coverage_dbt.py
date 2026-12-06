@@ -200,11 +200,12 @@ def test_the_fixture_project_inventories_every_case(repo: Path, capsys):
         "singular": 1,
         "unit": 3,
         "freshness": 1,
+        "monitor": 0,
     }
     assert summary["tests"]["by_severity"] == {"error": 7, "warn": 1}
 
     orders = _named(data, "models", "fct_orders")
-    assert orders["own_tests"] == {"generic": 3, "singular": 1, "unit": 2}
+    assert orders["own_tests"] == {"generic": 3, "singular": 1, "unit": 2, "monitor": 0}
     assert orders["severity"] == {"error": 3, "warn": 1}
     assert orders["incremental"]["incremental_branch_tests"] == ["ut_orders_incr"]
     # The disabled not_null on customer_id asserts nothing.
