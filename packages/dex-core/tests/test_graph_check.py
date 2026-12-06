@@ -796,3 +796,16 @@ def test_a_graph_file_that_is_not_utf8_is_a_typed_refusal(tmp_path: Path, capsys
     payload = _check(tmp_path, capsys, "--graph-file", str(graph))
     assert payload["status"] == "error"
     assert "could not be read" in payload["errors"][0]
+
+
+def test_kind_differs_is_capped_like_the_other_lists():
+    nodes = [(f"n{i}", "seed", "project") for i in range(150)]
+    found = gc.check(
+        _side("index", nodes, []),
+        _side("graph_file", [(n, "model", s) for n, _k, s in nodes], []),
+        NodeIds(),
+    )
+    result = gc.result_of(found, {})
+    assert len(result.nodes["kind_differs"]) == 100
+    assert result.elided["kind_differs"] == 50
+    assert len(gc.result_of(found, {}, full=True).nodes["kind_differs"]) == 150

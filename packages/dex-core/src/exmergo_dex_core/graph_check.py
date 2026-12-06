@@ -966,11 +966,13 @@ def result_of(
     in_index, cut_index = _capped(found.nodes_only_in_index, full)
     in_graph, cut_graph = _capped(found.nodes_only_in_graph, full)
     unresolved, cut_unresolved = _capped(found.unresolved, full)
+    kinds, cut_kinds = _capped(found.kind_differs, full)
     elided = {
         "disagreements": cut_edges,
         "nodes_only_in_index": cut_index,
         "nodes_only_in_graph": cut_graph,
         "unresolved": cut_unresolved,
+        "kind_differs": cut_kinds,
     }
     notes = [
         f"{count} {name.replace('_', ' ')} not shown; --full lists them"
@@ -985,7 +987,7 @@ def result_of(
         nodes={
             "only_in_index": in_index,
             "only_in_graph": in_graph,
-            "kind_differs": found.kind_differs,
+            "kind_differs": kinds,
         },
         unresolved=unresolved,
         limits=found.limits,
