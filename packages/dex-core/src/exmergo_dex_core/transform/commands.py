@@ -3056,7 +3056,6 @@ def test_mutations(
     from ..adapters import get_dialect
     from ..connect import paradigm_for
     from ..envelope import Paradigm
-    from ..guards.cost_guard import skipped_handshake_warning
     from . import dev_target
     from . import mutation as mutation_mod
     from .build import ShadowRun, assert_dev_target
@@ -3379,9 +3378,6 @@ def test_mutations(
     finally:
         if gate is not None:
             gate.settle()
-
-    if paradigm is Paradigm.FREE_LOCAL:
-        warnings.extend(skipped_handshake_warning(paradigm, engine.confirmed))
 
     warnings.extend(_survivor_warnings(result["counts"], result["equivalence"]))
     warnings.extend(below.warnings(result["counts"]))
@@ -6560,7 +6556,6 @@ def _build_project(
         ConfirmationRequiredError,
         estimate_quality_of,
         no_session_ceiling_warning,
-        skipped_handshake_warning,
         unserialized_ledger_warning,
     )
 
@@ -6699,7 +6694,6 @@ def _build_project(
             paradigm,
             connector,
             store,
-            extra_notes=skipped_handshake_warning(paradigm, engine.confirmed),
             verification=verification,
             evidence=_build_evidence(
                 engine,

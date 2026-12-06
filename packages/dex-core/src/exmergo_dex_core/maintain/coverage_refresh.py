@@ -226,7 +226,6 @@ def refresh(
     from .. import command_args
     from ..connect import paradigm_for
     from ..envelope import Cost, Paradigm
-    from ..guards.cost_guard import skipped_handshake_warning
     from ..transform import mutation as mutation_mod
     from ..transform.build import assert_dev_target
     from ..transform.commands import _refresh_session_total, test_mutations
@@ -459,10 +458,6 @@ def refresh(
         if gate is not None:
             gate.settle()
 
-    if paradigm is Paradigm.FREE_LOCAL:
-        # Said once for the batch, never once per model run.
-        unasked = skipped_handshake_warning(paradigm, engine.confirmed)
-        warnings = [w for w in warnings if w not in unasked] + unasked
     for key in ("refused", "not_run", "skipped", "refreshed"):
         block[f"{key}_count"] = len(block[key])
         block[key] = _named(block[key])
