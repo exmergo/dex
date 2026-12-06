@@ -357,6 +357,7 @@ def test_a_dotted_stem_is_looked_up_whole_and_a_file_name_loses_only_its_suffix(
     assert ids.to_stem("dim_teams.v1.5") == "dim_teams_v1.5"
     assert ids.from_stem("dim_teams_v1.5").label == "dim_teams.v1.5"
     assert ids.from_stem("models/dim_teams_v1.5.sql").label == "dim_teams.v1.5"
+    assert ids.from_stem("models/DIM_TEAMS_V1.5.SQL").label == "dim_teams.v1.5"
     assert ids.for_selection("dim_teams_v1.5").labels == ("dim_teams.v1.5",)
 
 

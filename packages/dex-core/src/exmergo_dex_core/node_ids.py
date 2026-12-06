@@ -566,7 +566,7 @@ class NodeIds:
 
         name = PurePosixPath(stem.replace("\\", "/")).name
         found = self._by_stem.get(name.lower())
-        if found is None and PurePosixPath(name).suffix in _MODEL_SUFFIXES:
+        if found is None and PurePosixPath(name).suffix.lower() in _MODEL_SUFFIXES:
             # A file name or path: only a model file's suffix comes off, so a
             # dotted stem (`dim_teams_v1.5`) is looked up whole.
             found = self._by_stem.get(PurePosixPath(name).stem.lower())
