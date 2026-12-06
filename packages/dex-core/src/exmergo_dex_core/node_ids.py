@@ -62,6 +62,7 @@ REASONS = (
 # character, none of them a dot-free separator dbt never emits. Used only where
 # nothing says which bases are versioned.
 _VERSION_SEGMENT = re.compile(r"v[0-9][0-9A-Za-z_.\-]*")
+_MODEL_SUFFIXES = (".sql", ".py")
 
 
 # --- spelling a label -------------------------------------------------------------
@@ -230,6 +231,9 @@ class _Versioned:
     base: str
     labels: list[str] = field(default_factory=list)
     latest: str | None = None
+    #: The ``latest_version`` a source stated, whether or not that version is
+    #: a node here: a stated default that is missing is not replaced by a guess.
+    stated: str | None = None
 
 
 @dataclass
@@ -261,6 +265,7 @@ class NodeIds:
         version: Any = None,
         *,
         latest: bool = False,
+        latest_version: Any = None,
         unique_id: str | None = None,
         stem: str | None = None,
         relation: str | None = None,
@@ -280,6 +285,8 @@ class NodeIds:
                 entry.labels.append(label)
             if latest and entry.latest is None:
                 entry.latest = label
+            if latest_version not in (None, "") and entry.stated is None:
+                entry.stated = mv.version_text(latest_version)
         if unique_id:
             self._unique_ids.setdefault(label, unique_id)
             self._by_unique_id.setdefault(unique_id, label)
@@ -288,8 +295,9 @@ class NodeIds:
             self._by_stem.setdefault(stem.lower(), label)
         if relation:
             plain = strip_relation_quoting(relation)
-            if plain:
-                self._relations.setdefault(label, plain)
+            # Only the relation the forward map keeps is indexed back, so a
+            # relation a later source states and loses never names this node.
+            if plain and self._relations.setdefault(label, plain) == plain:
                 self._by_relation.setdefault(plain.lower(), set()).add(label)
         return label
 
@@ -315,6 +323,7 @@ class NodeIds:
             ids.add(
                 name,
                 version,
+                latest_version=node.get("latest_version"),
                 latest=version not in (None, "")
                 and mv.version_text(version)
                 == mv.version_text(node.get("latest_version")),
@@ -331,7 +340,7 @@ class NodeIds:
         numbers when every version is one (:func:`.model_versions.default_version`)."""
 
         for entry in self._versioned.values():
-            if entry.latest is not None:
+            if entry.latest is not None or entry.stated is not None:
                 continue
             versions = [self._split(label)[1] for label in entry.labels]
             default = mv.default_version(
@@ -368,6 +377,7 @@ class NodeIds:
                     base,
                     item.v,
                     latest=item.v == model.default,
+                    latest_version=model.latest_version,
                     unique_id=f"model.{package}.{base}.v{item.v}" if package else None,
                     stem=item.stem,
                 )
@@ -417,10 +427,12 @@ class NodeIds:
         for source in (self, other):
             for label in source.nodes():
                 base, version = source._split(label)
+                entry = source._versioned.get(base.lower())
                 out.add(
                     base,
                     version,
                     latest=source._is_latest(label),
+                    latest_version=entry.stated if entry is not None else None,
                     unique_id=source._unique_ids.get(label),
                     stem=source._stems.get(label),
                     relation=source._relations.get(label),
@@ -495,6 +507,12 @@ class NodeIds:
 
         entry = self._versioned.get(name.lower())
         if entry is not None:
+            if entry.latest is None and entry.stated is not None:
+                return _none(
+                    "unknown_version",
+                    unknown_version_detail(entry.base, entry.stated, entry.labels)
+                    + ", and it is the latest_version an unversioned reference reads",
+                )
             if entry.latest is None:
                 return _none(
                     "unknown_version",
@@ -527,6 +545,12 @@ class NodeIds:
         kind = unique_id.split(".", 1)[0]
         if kind != "model":
             return _none("not_a_model", f"'{unique_id}' is a {kind}, not a model")
+        if self._by_unique_id:
+            # The source said which unique ids exist: one it did not name (another
+            # package's model of the same name) is not this project's node.
+            return _none("unknown_model", f"no model of this project is '{unique_id}'")
+        # A source with no unique ids (the files with no package, a format's
+        # definitions) can still read the label off the id.
         return self.label(manifest_node_label(unique_id))
 
     def to_unique_id(self, label: str) -> str | None:
@@ -540,7 +564,12 @@ class NodeIds:
         """The node a model file stem builds (``dim_teams_v2``, or the stem a
         version's ``defined_in`` names)."""
 
-        found = self._by_stem.get(PurePosixPath(stem).stem.lower())
+        name = PurePosixPath(stem.replace("\\", "/")).name
+        found = self._by_stem.get(name.lower())
+        if found is None and PurePosixPath(name).suffix in _MODEL_SUFFIXES:
+            # A file name or path: only a model file's suffix comes off, so a
+            # dotted stem (`dim_teams_v1.5`) is looked up whole.
+            found = self._by_stem.get(PurePosixPath(name).stem.lower())
         if found is not None:
             return Resolved((found,))
         return _none(
@@ -592,8 +621,7 @@ class NodeIds:
         ):
             if attempt is not None:
                 return Resolved((attempt,))
-        if "." in name:
-            by_relation = self.from_relation(name)
-            if by_relation or by_relation.reason == "ambiguous_relation":
-                return by_relation
+        by_relation = self.from_relation(name)
+        if by_relation or by_relation.reason == "ambiguous_relation":
+            return by_relation
         return found

@@ -318,3 +318,49 @@ def test_a_formats_definitions_place_each_node():
         "dim_customers.v2",
     )
     assert ids.from_relation("DEV.MAIN.FCT_ORDERS").label == "fct_orders"
+
+
+# --- review fixes -----------------------------------------------------------------
+
+
+def test_a_stated_latest_version_that_is_not_a_node_is_not_replaced_by_a_guess():
+    manifest = _manifest()
+    manifest["nodes"][V2]["config"]["enabled"] = False
+    ids = ni.NodeIds.from_manifest(manifest)
+    found = ids.for_edge("dim_customers")
+    assert found.label is None and found.reason == "unknown_version"
+    assert "latest_version" in (found.detail or "")
+
+
+def test_a_unique_id_from_another_package_is_not_this_project_s_node():
+    ids = ni.NodeIds.from_manifest(_manifest())
+    found = ids.from_unique_id("model.other.fct_orders")
+    assert found.labels == () and found.reason == "unknown_model"
+    # A source that holds no unique ids still reads the label off one.
+    files = ni.NodeIds.from_files(_files(), ["models"])
+    assert files.from_unique_id("model.league.fct_games").label == "fct_games"
+
+
+def test_a_relation_a_merge_loses_does_not_name_the_node():
+    first, second = ni.NodeIds(), ni.NodeIds()
+    first.add("a", relation="dev.main.old")
+    second.add("a", relation="dev.main.new")
+    second.add("b", relation="dev.main.new")
+    merged = first.merge(second)
+    assert merged.to_relation("a") == "dev.main.old"
+    assert merged.from_relation("dev.main.new").label == "b"
+
+
+def test_a_dotted_stem_is_looked_up_whole_and_a_file_name_loses_only_its_suffix():
+    ids = ni.NodeIds()
+    ids.add("dim_teams", "1.5", stem="dim_teams_v1.5")
+    assert ids.to_stem("dim_teams.v1.5") == "dim_teams_v1.5"
+    assert ids.from_stem("dim_teams_v1.5").label == "dim_teams.v1.5"
+    assert ids.from_stem("models/dim_teams_v1.5.sql").label == "dim_teams.v1.5"
+    assert ids.for_selection("dim_teams_v1.5").labels == ("dim_teams.v1.5",)
+
+
+def test_an_unqualified_relation_resolves_too():
+    definitions = ProjectDefinitions(model_relations={"orders_model": "orders_table"})
+    ids = ni.NodeIds.from_definitions(definitions)
+    assert ids.resolve("orders_table").label == "orders_model"

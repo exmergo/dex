@@ -76,13 +76,17 @@ class ForeignKeyResult:
 
 
 def _placement(
-    definitions: ProjectDefinitions, name: str, stated: str | None
+    definitions: ProjectDefinitions,
+    name: str,
+    stated: str | None,
+    ids: NodeIds | None = None,
 ) -> str | None:
     """Where the format puts ``name``: its built relation (a versioned model's
     bare name read as the version ``ref()`` resolves to), else the relation it
     reads as a source, else the relation the key itself states, else None."""
 
-    label = NodeIds.from_definitions(definitions).for_edge(name).label or name
+    ids = ids if ids is not None else NodeIds.from_definitions(definitions)
+    label = ids.for_edge(name).label or name
     return (
         definitions.model_relations.get(label)
         or definitions.source_relations.get(name)
@@ -134,6 +138,7 @@ def plan(
 
     out = ForeignKeyPlan()
     described: dict[str, dict[str, str] | str] = {}
+    ids = NodeIds.from_definitions(definitions)
 
     def columns_of(identifier: str) -> dict[str, str] | str:
         """The relation's columns keyed by lowered name, or why they could not
@@ -160,8 +165,8 @@ def plan(
         if key in seen:
             continue
         seen.add(key)
-        relation = _placement(definitions, fk.model, fk.relation)
-        to_relation = _placement(definitions, fk.to_model, fk.to_relation)
+        relation = _placement(definitions, fk.model, fk.relation, ids)
+        to_relation = _placement(definitions, fk.to_model, fk.to_relation, ids)
         record = _record(fk, relation, to_relation)
 
         if relation is None or to_relation is None:
