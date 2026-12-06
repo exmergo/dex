@@ -1889,10 +1889,40 @@ def _is_dagster_module(name: str) -> bool:
     return top == "dagster" or top.startswith("dagster_")
 
 
+def _literal_import_call(node) -> str | None:
+    """The literal module name a call imports, where the call is `__import__` or
+    `import_module`, however it is reached: `importlib.import_module`, an alias of
+    `importlib`, or the bare name `from importlib import import_module` binds,
+    which is how dex's own package root spells it. The name is the first
+    positional argument or the `name=` keyword."""
+
+    import ast
+
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        called = func.attr
+    elif isinstance(func, ast.Name):
+        called = func.id
+    else:
+        return None
+    if called not in {"__import__", "import_module"}:
+        return None
+    if node.args:
+        argument = node.args[0]
+    else:
+        argument = next((k.value for k in node.keywords if k.arg == "name"), None)
+    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+        return argument.value
+    return None
+
+
 def _dagster_imports(source: str) -> list[tuple[int, str]]:
     """Every import of a Dagster distribution's module in `source`: the import
-    statements, wherever they sit, and `importlib.import_module` or `__import__`
-    called with a literal name. Relative imports name dex's own modules."""
+    statements, wherever they sit, and `__import__` or `import_module` called with
+    a literal name (see `_literal_import_call`). Relative imports name dex's own
+    modules."""
 
     import ast
 
@@ -1902,20 +1932,8 @@ def _dagster_imports(source: str) -> list[tuple[int, str]]:
             names = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             names = [node.module]
-        elif (
-            isinstance(node, ast.Call)
-            and (
-                (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "import_module"
-                )
-                or (isinstance(node.func, ast.Name) and node.func.id == "__import__")
-            )
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            names = [node.args[0].value]
+        elif (called := _literal_import_call(node)) is not None:
+            names = [called]
         else:
             continue
         found.extend((node.lineno, n) for n in names if _is_dagster_module(n))
@@ -1955,6 +1973,11 @@ def test_no_module_outside_the_dagster_package_imports_dagster(wheel: str):
         ("from dagster_graphql import DagsterGraphQLClient\n", ["dagster_graphql"]),
         ("def f():\n    from dagster_dg_cli.cli import cli\n", ["dagster_dg_cli.cli"]),
         ("import importlib\nimportlib.import_module('dagster')\n", ["dagster"]),
+        (
+            "from importlib import import_module\nimport_module('dagster_dbt')\n",
+            ["dagster_dbt"],
+        ),
+        ("import importlib\nimportlib.import_module(name='dagster')\n", ["dagster"]),
         ("__import__('dagster_dg_core')\n", ["dagster_dg_core"]),
         # dex's own modules, a relative import and an unrelated name are not Dagster.
         ("from . import dagster\nfrom .dagster_dependency import x\n", []),
