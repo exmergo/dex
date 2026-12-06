@@ -393,10 +393,10 @@ def from_index(index: ReferenceIndex) -> GraphSide:
             continue
         model = mv.lookup(versions, name)
         if model is not None:
+            # The index resolved the version: a label, ``[]`` for a version the
+            # model lacks, ``None`` for a pin it cannot read. Never the latest
+            # by default here, which would hide an unreadable pin.
             labels = reference.versions
-            if labels is None and reference.form == "yaml_snapshot_relation":
-                target = mv.ref_target(name, None, versions)
-                labels = [target] if target else None
             if not labels:
                 where = f"{reference.path}:{reference.line}"
                 unread = (

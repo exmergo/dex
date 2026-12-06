@@ -809,3 +809,12 @@ def test_kind_differs_is_capped_like_the_other_lists():
     assert len(result.nodes["kind_differs"]) == 100
     assert result.elided["kind_differs"] == 50
     assert len(gc.result_of(found, {}, full=True).nodes["kind_differs"]) == 150
+
+
+def test_a_yaml_snapshot_pin_dex_cannot_read_is_not_the_latest(tmp_path: Path):
+    files = _yaml_snapshot("ref('dim_customers', v=var('which'))")
+    side = _index_side(_project(tmp_path, files))
+    assert not any(child == "customers_snap" for _p, child in _edges(side))
+    assert [(r["child"], r["reason_code"]) for r in side.unresolved] == [
+        ("customers_snap", "unread_version_pin")
+    ]
