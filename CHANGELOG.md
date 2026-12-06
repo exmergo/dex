@@ -14,6 +14,89 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.19.4] - 2026-12-06
+
+### Added
+
+- **A `[dagster]` extra carries the Dagster runtime.** `pip install
+  "exmergo-dex-core[dagster]"` installs Dagster, dagster-dbt (with its dbt-core),
+  dagster-dg-cli and dagster-graphql, importable as `exmergo_dex_core.dagster`, the
+  first piece of running dex inside Dagster (#1716). `[all]` includes it. Without
+  the extra, importing that package refuses with `reason: prerequisite`, naming
+  the install, rather than failing with an ImportError, and no other part of the
+  engine imports Dagster, so every other install is unchanged.
+
+  The skill wrapper installs the extra wherever `.dex/config.yml` sets
+  `orchestration.vendor: dagster`, for every command and for `--warm`; without that
+  setting it resolves exactly the extras it did before.
+
+  Installing the extra holds dbt-core below 1.13 (dagster-dbt's cap) and typer
+  below 0.26 (dagster-dg-cli's). ([#1764](https://github.com/exmergo/dex/pull/1764))
+- **`dex explore lineage` returns the project graph, and what a plan reached in it.**
+  It reads the dbt manifest on disk: sources, models, seeds, snapshots, semantic
+  models and metrics, with typed edges, each node's declared grain, population
+  shape, PII flags and attached tests. `--select` takes dbt selection syntax with
+  `--upstream`/`--downstream` depth, and refuses a method only dbt evaluates.
+  `--for-plan` marks each node edited, reached or outside, with the comparison and
+  build evidence for each, and `unchecked` with a reason code where nothing checked
+  it. Free, connectionless and values-free; the payload is versioned and validates
+  against a JSON schema shipped in the package. `DexEngine.lineage()` returns the
+  same payload. ([#1770](https://github.com/exmergo/dex/pull/1770))
+- **One node id for a project node, with every translation in one place.** Inside a project a node is its model label: `<name>` for an unversioned model, `<name>.v<N>` for a version, as dbt spells it in `--select`. A versioned model's bare name is never a node of its own; as a reference it reads the latest version, and as a selection every version. Between projects, the join is the warehouse relation. The new `exmergo_dex_core.node_ids` module translates a node id to and from its manifest unique id, its file stem (a `defined_in` stem included) and its warehouse relation, built from a dbt manifest, from the project's files with no compile, or from any format's `ProjectDefinitions`. A name that names nothing, such as a version the model does not have, comes back empty with a reason code rather than a guess. `references/project.md` describes the rule under "Naming a node" (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+- **`dex transform graph-check` compares the project graph Dex reads from the files with the graph that runs.**
+  Dex reads a plan that is not yet applied from the project files, while dbt runs
+  what its manifest holds, so a plan that relies on both should pass this check
+  (#1714). It names every node
+  with its node id (`<name>`, or `<name>.v<N>` for a version) and reports each edge
+  found on one side only, each built node one side lacks, and each endpoint that
+  names no node, such as a versioned model's bare name, as identifiers and codes.
+  It reads the manifest on disk, or with `--graph-file` a `dex.project_graph` file an
+  orchestrator writes. A model there may be named by its label, unique id, file
+  stem or warehouse relation. A model disabled through a var reads as
+  `reason: disabled`. An ephemeral model the orchestrator does not list is
+  contracted out of the comparison. Free on every connector: it opens no
+  connection and runs no dbt. `exmergo_dex_core.graph_check` writes and reads the
+  graph file and runs the check on a project held in memory. `references/project.md`
+  states the rule under "Which graph answers what". ([#1773](https://github.com/exmergo/dex/pull/1773))
+
+### Changed
+
+- **A free local connector no longer warns that there was no confirm handshake.**
+  On DuckDB, every command that would have asked for cost confirmation put a
+  `no confirm handshake` note at the top of `warnings`, even though nothing went
+  wrong and nothing was asked of the reader. Those commands still run without
+  asking; the envelope just no longer carries that note. A billed connector still
+  returns `needs_confirmation` when the handshake is required (#1520). ([#1675](https://github.com/exmergo/dex/pull/1675))
+
+### Fixed
+
+- **`transform compare` names a held DuckDB lock instead of blaming the model.** When another `DexEngine` in the same process, or another process, held the dev DuckDB file open, dbt could not open it to compile and the comparison came back `baseline_not_compilable`, pointing at the SQL and at `dbt compile`. It is now `not_checked` with `reason_code: dev_target_locked` and a fixed detail naming the held connection, and that verdict is not recorded on the plan. On DuckDB, `transform build` now releases the engine's connection when the build finishes, with or without `--verify`, as `transform compare` already did, so a second engine in the same process can compare or build against the same file without the first calling `close()`; an engine that ran `explore`, `transform plan`, `transform repair` or `transform test` still holds its handle until it is closed. ([#1601](https://github.com/exmergo/dex/pull/1601))
+- **`transform plan` names an edit path written from the repository root.** Edit
+  paths are relative to the dbt project directory. Where the project sits below the
+  repository root (the demo's `demo_project/dbt`, or a `dbt_project_dir` pin), an
+  edit addressed from the root, such as
+  `demo_project/dbt/models/staging/stg_orders.sql`, was refused as outside the
+  project's authored paths or, with a declaration, as a model whose SELECT list
+  did not produce the declared columns, which sent an agent to rewrite the SQL
+  rather than the path. Where the path, with the project directory removed, names
+  an existing project file, the plan now refuses naming the path, the project
+  directory it should be relative to, and the path to write instead. ([#1692](https://github.com/exmergo/dex/pull/1692))
+- **An over-ceiling refusal on Snowflake names the idle tail when it sets the
+  price.** On a warehouse with a long `AUTO_SUSPEND` (600 seconds by default), a
+  command that resumes it is priced at the idle tail, so a small read such as a
+  first `maintain incidents` could be refused under a modest `budget.ceiling` with
+  nothing saying why the estimate was so large. Where the tail is most of the
+  estimate, the refusal now states the command's own work, what `AUTO_SUSPEND`
+  makes it bill, and the remedies `connect test` names: a 60-second
+  `AUTO_SUSPEND`, or `snowflake.suspend_after_command` with the `OPERATE` grant it
+  needs. It also says that the setting lowers the estimate only after a run whose
+  budget covers the tail has suspended the warehouse once. It applies to every
+  command that refuses through the shared cost handshake. The estimate and the
+  ceiling are unchanged. ([#1693](https://github.com/exmergo/dex/pull/1693))
+- **`maintain incidents` and `maintain diagnose` name the failed model behind a skipped test.** When a model failed to build, dbt skipped its tests, which read as unobserved, so no incident opened and `maintain diagnose` could report nothing on a project whose model was failing. `maintain incidents` now adds a note for each selected test its latest build skipped because a parent failed, naming the failed node and the run, as `maintain verify`'s build status reads it, so an empty list is not read as healthy. `maintain diagnose` gives an open incident whose test was skipped this way a `not_checked` `parent_build_failed` candidate with the failed node (`evidence.caused_by`) and its run (`evidence.run`) (#1659). ([#1697](https://github.com/exmergo/dex/pull/1697))
+- **A failed or changed model version is named by its version.** `transform build` named a failed version of a versioned model by its bare model name in `data.prerequisites`, so two failing versions read the same. It also missed that the plan had edited the version a deliverable required, and reported the failure as `independent`, the claim that the plan could not have caused it. Both now name the version, `dim_customers.v2`, and an edited version reads `edited`. `maintain diagnose` could never confirm a project change on a versioned model, because it asked `maintain verify` about the bare name while verify reports each version by its own; it now asks about the version (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+
+
 ## [1.19.3] - 2026-12-03
 
 ### Added
