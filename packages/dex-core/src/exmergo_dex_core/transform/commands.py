@@ -26,7 +26,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import yaml
@@ -837,6 +837,39 @@ def _keep_one_entry(
     return kept, notes
 
 
+def _refuse_repo_rooted_paths(
+    engine: DexEngine, view: Any, edits: list[PlanEdit]
+) -> None:
+    """Refuse an edit path written from the repository root (#1668).
+
+    Edit paths are relative to the dbt project directory. Where the project sits
+    below the repository root, a path that starts with the project directory and
+    names an existing project file once that prefix is removed is the same file
+    addressed from the wrong place. Left to run, the declaration check reads the
+    model's unedited SQL and refuses with a column error, which sends an agent to
+    rewrite the SQL rather than the path. Runs before that check for that reason.
+    """
+
+    root = Path(engine.require_repo_root("locating the dbt project")).resolve()
+    try:
+        prefix = engine.project_dir().relative_to(root).as_posix()
+    except ValueError:
+        return
+    if prefix == ".":
+        return
+    for edit in edits:
+        # Normalized the way `contained_key` reads a key, so a backslash or a
+        # leading `./` cannot hide the prefix.
+        path = PurePosixPath(edit.path.replace("\\", "/")).as_posix()
+        stripped = path.removeprefix(f"{prefix}/")
+        if stripped != path and path not in view.files and stripped in view.files:
+            raise PlanError(
+                f"edit path '{edit.path}' is written from the repository root; "
+                f"edit paths are relative to the dbt project directory {prefix}/, "
+                f"so write it as '{stripped}'"
+            )
+
+
 def _declare(
     engine: DexEngine, edits: list[PlanEdit], declarations: list[Any] | None
 ) -> tuple[
@@ -879,6 +912,7 @@ def _declare(
             )
         return edits, [], {}, None, None, None, None
     view = load_project(engine.project_dir())
+    _refuse_repo_rooted_paths(engine, view, edits)
 
     warnings: list[str] = []
     generated: list[dict[str, Any]] = []
@@ -3022,7 +3056,6 @@ def test_mutations(
     from ..adapters import get_dialect
     from ..connect import paradigm_for
     from ..envelope import Paradigm
-    from ..guards.cost_guard import skipped_handshake_warning
     from . import dev_target
     from . import mutation as mutation_mod
     from .build import ShadowRun, assert_dev_target
@@ -3345,9 +3378,6 @@ def test_mutations(
     finally:
         if gate is not None:
             gate.settle()
-
-    if paradigm is Paradigm.FREE_LOCAL:
-        warnings.extend(skipped_handshake_warning(paradigm, engine.confirmed))
 
     warnings.extend(_survivor_warnings(result["counts"], result["equivalence"]))
     warnings.extend(below.warnings(result["counts"]))
@@ -6526,7 +6556,6 @@ def _build_project(
         ConfirmationRequiredError,
         estimate_quality_of,
         no_session_ceiling_warning,
-        skipped_handshake_warning,
         unserialized_ledger_warning,
     )
 
@@ -6624,37 +6653,47 @@ def _build_project(
         logged_id = summary.pop("logged_invocation_id", None)
         # Before the shaping on both paths, so the two read the same way; here
         # there is no gate to outlive, on the billed path below there is.
-        verification = _verify_build(
-            engine,
-            checkout,
-            summary,
-            verify,
-            artifact_directory=artifacts_dir,
-            invocation_id=logged_id,
-            retirement=_plan_retirement(engine, for_plan, for_plan_document),
-            toggle=_plan_toggle(engine, for_plan, for_plan_document),
-            plan_edits=_plan_edits(engine, for_plan, for_plan_document),
-            select=select,
-            attribution=_attribution_input(
-                engine, for_plan, for_plan_document, seed_history_dir, target
-            ),
-            history=(seed_history_dir, target),
-            plan_id=for_plan,
-            impact=(
-                _impact_input(
-                    engine, for_plan, for_plan_document, repo_root, target, connector
-                )
-                if verify
-                else None
-            ),
-        )
+        try:
+            verification = _verify_build(
+                engine,
+                checkout,
+                summary,
+                verify,
+                artifact_directory=artifacts_dir,
+                invocation_id=logged_id,
+                retirement=_plan_retirement(engine, for_plan, for_plan_document),
+                toggle=_plan_toggle(engine, for_plan, for_plan_document),
+                plan_edits=_plan_edits(engine, for_plan, for_plan_document),
+                select=select,
+                attribution=_attribution_input(
+                    engine, for_plan, for_plan_document, seed_history_dir, target
+                ),
+                history=(seed_history_dir, target),
+                plan_id=for_plan,
+                impact=(
+                    _impact_input(
+                        engine,
+                        for_plan,
+                        for_plan_document,
+                        repo_root,
+                        target,
+                        connector,
+                    )
+                    if verify
+                    else None
+                ),
+            )
+        finally:
+            # DuckDB: the sweep's reader handle blocks dbt opening the file;
+            # release it, as `transform compare` does (#1378).
+            if connector == "duckdb":
+                engine.close()
         return _shape_build_result(
             summary,
             cost,
             paradigm,
             connector,
             store,
-            extra_notes=skipped_handshake_warning(paradigm, engine.confirmed),
             verification=verification,
             evidence=_build_evidence(
                 engine,

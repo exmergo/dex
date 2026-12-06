@@ -488,12 +488,38 @@ class _WarehouseUptime:
             "statement before it suspends"
         )
 
-    def tail_advice(self, work: float) -> str | None:
+    def estimate_advice(
+        self,
+        estimate: float,
+        per_table: dict[str, float] | None,
+        *,
+        refusal: bool = False,
+    ) -> str | None:
+        """:meth:`tail_advice` for an estimate that already carries the
+        overhead: the work is the breakdown's lines other than
+        :data:`UPTIME_LINE`, or the estimate less the quote where there is no
+        breakdown. Read by the cost ask and by an over-ceiling refusal (#1672)."""
+
+        if self.quote() <= 0:
+            return None  # the estimate carries no tail to advise on
+        work = sum(
+            seconds
+            for line, seconds in (per_table or {}).items()
+            if line != UPTIME_LINE
+        )
+        return self.tail_advice(
+            work if per_table else estimate - self.quote(), refusal=refusal
+        )
+
+    def tail_advice(self, work: float, *, refusal: bool = False) -> str | None:
         """Name the fix where the idle tail, not the work, sets the price:
         what the work alone is, what AUTO_SUSPEND makes it bill, and what would
         bring it down. It recommends ``suspend_after_command`` only while the
         setting is off, and names the grant only once a suspend was refused for
-        lacking it (issue #1021). Advice only: dex never changes the warehouse."""
+        lacking it (issue #1021). A ``refusal`` names the grant with the setting,
+        as ``connect test`` does, and says the setting lowers no quote until a
+        run has suspended the warehouse (#1672). Advice only: dex never changes
+        the warehouse."""
 
         before = self.before
         if before is None or before.get("auto_suspend") is None:
@@ -505,19 +531,32 @@ class _WarehouseUptime:
         if auto_suspend <= _RESUME_MINIMUM_SECONDS or quoted <= max(work, 0.0):
             return None
         name = before["name"] or "the warehouse"
-        steps = [_ENABLE_SUSPEND] if self._suspend is None else []
-        if self._last_suspend() == "refused_grant":
-            steps.append(f"`{_grant(name, self._role)}`")
+        if refusal and self._suspend is None:
+            steps = [_adoption(name, self._role)]
+        else:
+            steps = [_ENABLE_SUSPEND] if self._suspend is None else []
+            if self._last_suspend() == "refused_grant":
+                steps.append(f"`{_grant(name, self._role)}`")
         fix = "A dedicated warehouse with AUTO_SUSPEND = 60"
         if steps:
             fix += f", or {' and '.join(steps)},"
-        return (
+        advice = (
             f"this command's own work is about {work:.0f} warehouse-seconds, and "
             f"{name}'s {auto_suspend}-second AUTO_SUSPEND makes it bill about "
             f"{work + quoted:.0f}. {fix} would bring it to about "
             f"{max(work, _RESUME_MINIMUM_SECONDS):.0f}. "
             "Dex never changes AUTO_SUSPEND itself"
         )
+        if refusal and self._last_suspend() != "suspended":
+            # The quote drops the tail only once a suspend is on record
+            # (`suspend_expected`), and only a command that ran, quoted the
+            # whole tail, records one.
+            advice += (
+                ". snowflake.suspend_after_command lowers the estimate only after "
+                f"a command whose budget covers this tail has suspended {name} "
+                "once, so the first run with it on still needs that budget"
+            )
+        return advice
 
     def settle(self) -> tuple[float, list[str]]:
         """Book the command's overhead once its statements are done.
@@ -1645,17 +1684,9 @@ class SnowflakeAdapter:
         uptime_note = uptime.estimate_note() if uptime is not None else None
         if uptime_note:
             data["notes"].append(uptime_note)
-        if uptime is not None:
-            work = sum(
-                seconds
-                for line, seconds in (per_table or {}).items()
-                if line != UPTIME_LINE
-            )
-            advice = uptime.tail_advice(
-                work if per_table else estimate - uptime.quote()
-            )
-            if advice:
-                data["notes"].append(advice)
+        advice = uptime.estimate_advice(estimate, per_table) if uptime else None
+        if advice:
+            data["notes"].append(advice)
         if per_table:
             data["per_table_seconds"] = per_table
         credits = self._to_credits(estimate)
