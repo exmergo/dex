@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         ClusterResult,
         DiagramResult,
         InventoryResult,
+        LineageResult,
         MapResult,
         ProfileResult,
         QueryBatchResult,
@@ -1318,6 +1319,47 @@ class DexEngine:
             result_mode=mode,
         )
 
+    def lineage(
+        self,
+        select: Sequence[str] | str | None = None,
+        *,
+        upstream: int | bool | None = None,
+        downstream: int | bool | None = None,
+        for_plan: str | None = None,
+        for_plan_document: Any = None,
+        full: bool = False,
+        result_mode: ResultMode | str | None = None,
+    ) -> LineageResult:
+        """The project graph from the dbt manifest, and what a plan reached (#1765).
+
+        Free and connectionless: it reads the manifest on disk, the exploration
+        cache (PII flags) and, with a plan, the plan store and the run artifacts.
+        ``select`` takes dbt selection syntax (a string or a list); ``upstream``
+        and ``downstream`` add the selection's ancestors or descendants, all of
+        them with ``True`` or within that many hops. ``for_plan`` (a stored plan
+        id) or ``for_plan_document`` (an exported plan document) marks each node
+        edited, reached or outside, with its evidence. Returns the envelope the
+        CLI prints; its payload validates against
+        :func:`~.explore.lineage.schema`.
+        """
+
+        from .explore import lineage as lineage_mod
+
+        mode = self.resolve_result_mode(result_mode)
+        selection = [select] if isinstance(select, str) else list(select or [])
+        return call_withholding(
+            mode,
+            lineage_mod.lineage,
+            self,
+            selection,
+            upstream=upstream,
+            downstream=downstream,
+            for_plan=for_plan,
+            for_plan_document=for_plan_document,
+            full=full,
+            result_mode=mode,
+        )
+
     # The two semantic methods import from `explore.semantic.commands`, not from
     # `explore.commands`: on the hosted backend dbt Cloud renders and executes the
     # SQL, so this is the one guarded surface that needs no dialect engine and no
@@ -2152,6 +2194,7 @@ _VALUES_FREE_METHODS = frozenset(
         "relationships",
         "map",
         "diagram",
+        "lineage",
         "query",
         "query_batch",
         "query_across",

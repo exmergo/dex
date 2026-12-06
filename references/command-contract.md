@@ -228,6 +228,20 @@ dex explore diagram               -> the cached map as a Mermaid erDiagram, in `
                                      (#1494), recognised over the cache's identifiers, so the
                                      command stays free; named in data.excluded with a note;
                                      this draws them
+dex explore lineage               -> the project graph from the dbt manifest on disk: sources,
+  [--select <selector>...]           models, seeds, snapshots, semantic models and metrics,
+  [--upstream [N]]                   with typed edges (ref, source, semantic_model,
+  [--downstream [N]]                 metric_input), each node's declared grain, population
+  [--for-plan <id> |                 shape, PII flags and attached tests; identifiers, codes
+   --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
+  [--full]                           schema_version 1) against a shipped JSON schema; free
+                                     and connectionless (no parse, no warehouse); --select
+                                     is dbt syntax evaluated in-process, and a method only
+                                     dbt evaluates is refused by name; --for-plan marks each
+                                     node edited, reached or outside, with comparison and
+                                     build evidence per node, unchecked with a reason code
+                                     where nothing checked it; budgeted (200 nodes, 400
+                                     edges), every cut counted; --full lifts the caps
 dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-major
   [more...] | --sql-file <path>      (variadic: one call answers several questions; a file takes
   [--across <ds,ds>]                 one statement per line or semicolon-separated statements;
