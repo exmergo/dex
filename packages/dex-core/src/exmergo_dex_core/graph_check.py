@@ -351,14 +351,26 @@ def from_index(index: ReferenceIndex) -> GraphSide:
         side.add_node(node_id, "model")
         child_of_path[path] = node_id
 
-    def parent_scope(name: str) -> tuple[str, str]:
+    def parent_scope(name: str) -> tuple[str, str] | None:
         kind = index.node_kind(name)
         if kind is not None:
             return kind, "project"
         packaged = index.package_node_kind(name)
         if packaged is not None:
             return packaged[0], "package"
-        return "model", "project"
+        for declared in ("model", "seed", "snapshot"):
+            if any(
+                reference.package is None
+                for reference in index.declarations_of(name, (declared,))
+            ):
+                return declared, "project"
+        # Nothing the index read declares it: no node, so the edge into it is
+        # reported (`not_a_node`) rather than accepted.
+        return None
+
+    unread_sites = {
+        where for sites in index.unread_version_pins().values() for where in sites
+    }
 
     for reference in index.node_reads():
         if reference.form == "yaml_snapshot_relation":
@@ -386,13 +398,41 @@ def from_index(index: ReferenceIndex) -> GraphSide:
                 target = mv.ref_target(name, None, versions)
                 labels = [target] if target else None
             if not labels:
-                # An unreadable pin is listed below, once per call site.
+                where = f"{reference.path}:{reference.line}"
+                unread = (
+                    labels is None
+                    if reference.form == "yaml_snapshot_relation"
+                    else where in unread_sites
+                )
+                if not unread:
+                    side.unresolved.append(
+                        {
+                            "side": "index",
+                            "parent": name,
+                            "child": child,
+                            "reason_code": "unknown_version",
+                            "where": where,
+                        }
+                    )
+                elif reference.form == "yaml_snapshot_relation":
+                    side.unresolved.append(
+                        {
+                            "side": "index",
+                            "parent": name,
+                            "child": child,
+                            "reason_code": "unread_version_pin",
+                            "where": where,
+                        }
+                    )
+                # A SQL or Python pin dex cannot read is listed below, once
+                # per call site.
                 continue
             for label in labels:
                 side.add_edge(label, child, "ref")
             continue
-        kind, scope = parent_scope(name)
-        side.add_node(name, kind, scope)
+        placed = parent_scope(name)
+        if placed is not None:
+            side.add_node(name, placed[0], placed[1])
         side.add_edge(name, child, "ref")
     for base, sites in sorted(index.unread_version_pins().items()):
         for where in sites:
@@ -411,8 +451,14 @@ def from_index(index: ReferenceIndex) -> GraphSide:
             )
     for kind in ("model", "source"):
         for reference in index.indeterminate_for(kind):
-            child = child_of_path.get(reference.path)
-            if child is None or reference.package is not None:
+            if reference.package is not None:
+                continue
+            if reference.form == "yaml_snapshot_relation" and reference.owner:
+                child = reference.owner
+                side.add_node(child, "snapshot")
+            else:
+                child = child_of_path.get(reference.path)
+            if child is None:
                 continue
             side.unresolved.append(
                 {
@@ -643,15 +689,23 @@ def contract_ephemeral(
         entry = side.nodes.get(key)
         if entry is None or entry[2] != "project":
             continue
-        parents = [(p, k) for p, c, k in side.edges if c.lower() == key]
-        children = [c for p, c, _k in side.edges if p.lower() == key]
-        side.edges = [
+        # Deduplicated: a split and rejoin through ephemeral models would
+        # otherwise double the copies of an edge at every stage.
+        parents = list(
+            dict.fromkeys((p, k) for p, c, k in side.edges if c.lower() == key)
+        )
+        children = list(dict.fromkeys(c for p, c, _k in side.edges if p.lower() == key))
+        kept = [
             (p, c, k) for p, c, k in side.edges if key not in (p.lower(), c.lower())
         ]
+        present = {(p.lower(), c.lower()) for p, c, _k in kept}
         for parent, kind in parents:
             for child in children:
-                if parent.lower() != child.lower():
-                    side.add_edge(parent, child, kind)
+                pair = (parent.lower(), child.lower())
+                if pair[0] != pair[1] and pair not in present:
+                    present.add(pair)
+                    kept.append((parent, child, kind))
+        side.edges = kept
         for row in side.unresolved:
             if str(row.get("child") or "").lower() == key:
                 row["through"] = entry[0]
@@ -679,6 +733,9 @@ class GraphCheck:
     out_of_scope: int
     limits: list[str]
     contracted: list[str] = field(default_factory=list)
+    #: Nodes both sides build under one id and call different kinds (a seed on
+    #: one side, a model on the other).
+    kind_differs: list[dict[str, str]] = field(default_factory=list)
     #: What the other graph was (``describe`` of its side).
     against: dict[str, Any] = field(default_factory=dict)
 
@@ -690,6 +747,7 @@ class GraphCheck:
             or self.nodes_only_in_index
             or self.nodes_only_in_graph
             or self.unresolved
+            or self.kind_differs
         )
 
     def counts(self) -> dict[str, int]:
@@ -702,6 +760,7 @@ class GraphCheck:
             "nodes_only_in_index": len(self.nodes_only_in_index),
             "nodes_only_in_graph": len(self.nodes_only_in_graph),
             "unresolved": len(self.unresolved),
+            "kind_differs": len(self.kind_differs),
             "out_of_scope": self.out_of_scope,
         }
 
@@ -842,6 +901,15 @@ def check(index: GraphSide, graph: GraphSide, ids: NodeIds) -> GraphCheck:
         out_of_scope=index_skipped + graph_skipped,
         limits=list(dict.fromkeys(index.limits + graph.limits)),
         contracted=sorted(index.contracted + graph.contracted, key=str.lower),
+        kind_differs=[
+            {
+                "id": index_built[key][0],
+                "index_kind": index_built[key][1],
+                "graph_kind": graph_built[key][1],
+            }
+            for key in sorted(index_built.keys() & graph_built.keys())
+            if index_built[key][1] != graph_built[key][1]
+        ],
     )
 
 
@@ -914,7 +982,11 @@ def result_of(
         against=against,
         counts=found.counts(),
         disagreements=disagreements,
-        nodes={"only_in_index": in_index, "only_in_graph": in_graph},
+        nodes={
+            "only_in_index": in_index,
+            "only_in_graph": in_graph,
+            "kind_differs": found.kind_differs,
+        },
         unresolved=unresolved,
         limits=found.limits,
         contracted=found.contracted,
@@ -949,6 +1021,9 @@ def _read_manifest(project_dir: Path) -> tuple[dict[str, Any], Path]:
 
 
 def _optional_manifest(project_dir: Path) -> dict[str, Any] | None:
+    """The manifest on disk where it is readable; ``None`` where it is missing
+    or corrupt, since a graph-file comparison only borrows names from it."""
+
     try:
         return _read_manifest(project_dir)[0]
     except PrerequisiteError:
@@ -960,17 +1035,27 @@ def compare_project(
     *,
     manifest: Mapping[str, Any] | None = None,
     graph: GraphFile | None = None,
+    manifest_current: bool = True,
 ) -> GraphCheck:
-    """The check over one loaded project, with no engine and no disk read: the
-    index of ``view`` against ``graph`` where one is given, else against
-    ``manifest``. The entry point for a caller that holds a project in memory,
-    such as a plan validating the tree it would leave (#1724).
+    """The check over one loaded project, with no engine: the index of ``view``
+    against ``graph`` where one is given, else against ``manifest``. The entry
+    point for a caller that holds a project, such as a plan validating the tree
+    it would leave (#1724).
+
+    The index is built as :class:`~.references.ReferenceIndex` builds it from a
+    view: from ``view.files``, plus the Python models under the model paths on
+    disk when the view carries no ``.py`` file, plus the installed packages under
+    ``view.root``. A caller checking a throwaway copy should therefore build the
+    view from that copy.
 
     With a graph file, ``manifest`` (the compile of the same tree, where there is
     one) still names the models: where each builds, so the file may name a model
-    by its relation, and which are ephemeral or disabled. Each ephemeral model the
-    file does not list is contracted out of the index's graph, since an
-    orchestrator schedules nothing for a model dbt inlines.
+    by its relation, and which are ephemeral, disabled or a package's. Each
+    ephemeral model the file does not list is contracted out of the index's
+    graph, since an orchestrator schedules nothing for a model dbt inlines.
+    ``manifest_current=False`` (a project file changed after the manifest) keeps
+    the manifest for translating relations only: ephemeral models are then read
+    from the files, and nothing is called disabled or a package's on its word.
     """
 
     from .references import ReferenceIndex
@@ -991,8 +1076,9 @@ def compare_project(
                 f"is '{view.project_name}'"
             )
         other = from_graph_file(graph, ids)
-        if manifest is not None:
-            compiled = from_manifest(manifest, view.project_name)
+        trusted = manifest if manifest_current else None
+        if trusted is not None:
+            compiled = from_manifest(trusted, view.project_name)
             other.disabled = compiled.disabled
             # A graph file has no packages; the manifest says which of its nodes
             # a package builds (an orchestrator lists them as assets too), even
@@ -1000,7 +1086,7 @@ def compare_project(
             for key, (_node_id, kind, scope) in compiled.nodes.items():
                 if scope == "package" and key in other.nodes:
                     other.nodes[key] = (other.nodes[key][0], kind, scope)
-        ephemeral, limits = ephemeral_nodes(index, manifest)
+        ephemeral, limits = ephemeral_nodes(index, trusted)
         contract_ephemeral(index_side, ephemeral, keep=set(other.nodes))
     else:
         raise RequestError("compare_project needs a manifest or a graph file")
@@ -1020,23 +1106,27 @@ def run(
     from .explore.lineage import _newer_files
 
     project_dir = Path(engine.project_dir())
-    view = load_project(project_dir)
+    # The source files only: the manifest is read below, and in graph-file mode
+    # a corrupt one must not refuse a comparison that does not rest on it.
+    view = load_project(project_dir, read_manifest=False)
     limits: list[str] = []
     graph: GraphFile | None = None
     manifest: dict[str, Any] | None
+    current = True
+    stale = (
+        "{n} project file(s) changed after the manifest was written, so the "
+        "manifest may not be the graph that runs next: run `dbt parse`"
+    )
     if graph_file is None:
         manifest, path = _read_manifest(project_dir)
         newer = _newer_files(project_dir, path)
         if newer:
-            limits.append(
-                f"{newer} project file(s) changed after the manifest was written, so "
-                "the manifest may not be the graph that runs next: run `dbt parse`"
-            )
+            limits.append(stale.format(n=newer))
     else:
         path = Path(graph_file)
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise RequestError(
                 f"the graph file could not be read ({type(exc).__name__}): {graph_file}"
             ) from exc
@@ -1045,7 +1135,20 @@ def run(
         except GraphFileError as exc:
             raise RequestError(f"the graph file is not one dex reads: {exc}") from exc
         manifest = _optional_manifest(project_dir)
-    found = compare_project(view, manifest=manifest, graph=graph)
+        if manifest is not None:
+            from .dbt_project import manifest_file
+
+            newer = _newer_files(project_dir, manifest_file(project_dir))
+            if newer:
+                current = False
+                limits.append(
+                    stale.format(n=newer)
+                    + "; it was used to translate relations only, not to say which "
+                    "models are ephemeral, disabled or a package's"
+                )
+    found = compare_project(
+        view, manifest=manifest, graph=graph, manifest_current=current
+    )
     found.limits = list(dict.fromkeys(found.limits + limits))
     return result_of(found, {**found.against, "path": str(path)}, full=full)
 

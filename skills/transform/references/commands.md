@@ -465,7 +465,8 @@ no connection and runs no dbt.
   model (often `config(enabled=var(...))`, which the index cannot evaluate).
   `reason: child_unresolved_in_index` pairs with an `indeterminate_ref` entry,
   such as a `ref(var('x'))`.
-- `data.nodes`: models, seeds and snapshots one side builds and the other lacks.
+- `data.nodes`: models, seeds and snapshots one side builds and the other lacks,
+  and under `kind_differs` an id the two build as different kinds.
 - `data.unresolved[]`: an endpoint that names no node. `bare_name` is a versioned
   model's base name, which the check never reads as the latest version.
 - `data.contracted`: ephemeral models taken out of the index's graph, because the

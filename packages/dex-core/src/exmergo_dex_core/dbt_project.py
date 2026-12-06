@@ -306,8 +306,13 @@ def find_project(repo_root: Path | str = ".") -> Path:
     )
 
 
-def load(project_dir: Path | str = ".") -> DbtProjectView:
-    """Load the dbt project (source files + manifest if compiled)."""
+def load(
+    project_dir: Path | str = ".", *, read_manifest: bool = True
+) -> DbtProjectView:
+    """Load the dbt project (source files + manifest if compiled).
+
+    ``read_manifest=False`` reads the source files alone, for a caller whose
+    answer does not rest on the manifest (a corrupt one is then no refusal)."""
 
     root = Path(project_dir)
     project_file = root / PROJECT_FILE
@@ -391,7 +396,7 @@ def load(project_dir: Path | str = ".") -> DbtProjectView:
 
     manifest: dict[str, Any] | None = None
     compiled = manifest_file(root)
-    if compiled.is_file():
+    if read_manifest and compiled.is_file():
         try:
             manifest = json.loads(compiled.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:

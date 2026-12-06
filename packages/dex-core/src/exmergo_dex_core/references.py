@@ -1392,6 +1392,7 @@ class ReferenceIndex:
 
         relation = entry.get("relation")
         target = _relation_from(relation)
+        owner = entry.get("name") if isinstance(entry.get("name"), str) else None
         if target is None:
             if isinstance(relation, str):
                 expression = relation if "{{" in relation else "{{ " + relation + " }}"
@@ -1407,6 +1408,7 @@ class ReferenceIndex:
                             resolution=INDETERMINATE,
                             package=package,
                             note="snapshot relation could not be resolved statically",
+                            owner=owner,
                         )
                     )
             return
@@ -1418,9 +1420,30 @@ class ReferenceIndex:
                 kind="source" if "." in target else node_kinds.get(target, "model"),
                 name=target,
                 package=package,
-                owner=entry.get("name") if isinstance(entry.get("name"), str) else None,
+                owner=owner,
+                versions=self._snapshot_relation_versions(relation, target, package),
             )
         )
+
+    def _snapshot_relation_versions(
+        self, relation: Any, target: str, package: str | None
+    ) -> list[str] | None:
+        """The version a YAML snapshot's ``relation: ref(...)`` reads: the one
+        its ``v=`` pins, else the latest. ``None`` where the target is not a
+        versioned model of this project, or the pin names no version it has."""
+
+        if package is not None or not isinstance(relation, str):
+            return None
+        if mv.lookup(self.versions, target) is None:
+            return None
+        expression = relation if "{{" in relation else "{{ " + relation + " }}"
+        call = next((c for c in jinja_calls(expression) if c.callee == "ref"), None)
+        version = _written_version(expression, call) if call is not None else None
+        if version == mv.UNREAD_VERSION:
+            return None
+        label = mv.ref_target(target, version, self.versions)
+        # An empty list: the pin names a version the model does not have.
+        return [label] if label else []
 
     def _scan_model_entry(
         self,

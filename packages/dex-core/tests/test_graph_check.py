@@ -8,6 +8,7 @@ with the node id of #1710 and reports each edge found on one side only.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -382,7 +383,8 @@ def test_dump_writes_the_file_whole(tmp_path: Path):
     gc.dump(target, [gc.GraphNode("a")], writer="w", generated_at="t")
     assert gc.loads(target.read_text(encoding="utf-8")).nodes == (gc.GraphNode("a"),)
     assert [p.name for p in tmp_path.iterdir()] == ["graph.json"]
-    assert target.stat().st_mode & 0o777 == 0o644
+    if os.name == "posix":  # Windows reports synthetic permission bits
+        assert target.stat().st_mode & 0o777 == 0o644
 
 
 # --- the command ----------------------------------------------------------------
@@ -676,3 +678,121 @@ def test_compare_project_runs_on_a_loaded_view_with_no_engine(tmp_path: Path):
     assert found.against["kind"] == "graph_file"
     with pytest.raises(gc.RequestError, match="manifest or a graph file"):
         gc.compare_project(load(root))
+
+
+# --- review follow-ups -----------------------------------------------------------
+
+
+def _yaml_snapshot(relation: str) -> dict[str, str]:
+    files = dict(FILES)
+    files["snapshots/snaps.yml"] = (
+        "version: 2\nsnapshots:\n  - name: customers_snap\n"
+        f'    relation: "{relation}"\n'
+        "    config: {unique_key: id, strategy: check, check_cols: all}\n"
+    )
+    return files
+
+
+def test_a_yaml_snapshot_keeps_the_version_its_relation_pins(tmp_path: Path):
+    side = _index_side(_project(tmp_path, _yaml_snapshot("ref('dim_customers', v=1)")))
+    assert ("dim_customers.v1", "customers_snap") in _edges(side)
+    assert ("dim_customers.v2", "customers_snap") not in _edges(side)
+
+
+def test_a_yaml_snapshot_relation_dex_cannot_read_names_its_snapshot(tmp_path: Path):
+    side = _index_side(_project(tmp_path, _yaml_snapshot("ref(var('which'))")))
+    assert "customers_snap" in side.nodes
+    assert [(r["child"], r["reason_code"]) for r in side.unresolved] == [
+        ("customers_snap", "indeterminate_ref")
+    ]
+
+
+def test_a_version_the_model_does_not_have_is_unknown_not_dropped(tmp_path: Path):
+    files = dict(FILES)
+    files["models/legacy_report.sql"] = (
+        "select * from {{ ref('dim_customers', v=3) }}\n"
+    )
+    side = _index_side(_project(tmp_path, files))
+    assert [(r["parent"], r["reason_code"]) for r in side.unresolved] == [
+        ("dim_customers", "unknown_version")
+    ]
+
+
+def test_a_ref_to_nothing_the_project_declares_is_not_a_node(tmp_path: Path):
+    files = dict(FILES)
+    files["models/legacy_report.sql"] = "select * from {{ ref('missing') }}\n"
+    root = _project(tmp_path, files)
+    ids = _ids(root)
+    index = _index_side(root)
+    assert "missing" not in index.nodes
+    found = gc.check(index, gc.from_graph_file(_graph(EXPECTED), ids), ids)
+    assert {(r["parent"], r["reason_code"]) for r in found.unresolved} == {
+        ("missing", "not_a_node")
+    }
+
+
+def test_one_id_built_as_two_kinds_disagrees():
+    index = _side("index", [("codes", "seed", "project")], [])
+    graph = _side("graph_file", [("codes", "model", "project")], [])
+    found = gc.check(index, graph, NodeIds())
+    assert not found.agrees
+    assert found.kind_differs == [
+        {"id": "codes", "index_kind": "seed", "graph_kind": "model"}
+    ]
+
+
+def test_contraction_does_not_multiply_edges_through_a_diamond():
+    nodes = [("a", "model", "project"), ("z", "model", "project")]
+    edges = []
+    previous = ["a"]
+    ephemeral = set()
+    for stage in range(20):
+        pair = [f"e{stage}l", f"e{stage}r"]
+        nodes += [(n, "model", "project") for n in pair]
+        ephemeral.update(pair)
+        edges += [(p, n) for p in previous for n in pair]
+        previous = pair
+    edges += [(p, "z") for p in previous]
+    side = _side("index", nodes, edges)
+    gc.contract_ephemeral(side, ephemeral, keep={"a", "z"})
+    assert side.edges == [("a", "z", "ref")]
+
+
+def _graph_project(tmp_path: Path, capsys) -> tuple[Path, Path]:
+    pytest.importorskip("duckdb")
+    assert main(["--repo-root", str(tmp_path), "demo"]) == 0
+    capsys.readouterr()
+    manifest_path = tmp_path / "demo_project/dbt/target/manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    graph = tmp_path / "graph.json"
+    gc.dump(
+        graph,
+        gc.nodes_from_manifest(manifest),
+        writer="test",
+        generated_at="2026-12-06T00:00:00Z",
+    )
+    return manifest_path, graph
+
+
+def test_a_corrupt_manifest_does_not_refuse_a_graph_file_check(tmp_path: Path, capsys):
+    manifest_path, graph = _graph_project(tmp_path, capsys)
+    manifest_path.write_text("{not json", encoding="utf-8")
+    payload = _check(tmp_path, capsys, "--graph-file", str(graph))
+    assert payload["status"] == "ok", payload["errors"]
+
+
+def test_a_stale_manifest_only_translates_names(tmp_path: Path, capsys):
+    manifest_path, graph = _graph_project(tmp_path, capsys)
+    model = next((tmp_path / "demo_project/dbt/models").rglob("*.sql"))
+    later = manifest_path.stat().st_mtime + 3600
+    os.utime(model, (later, later))
+    data = _check(tmp_path, capsys, "--graph-file", str(graph))["data"]
+    assert any("translate relations only" in limit for limit in data["limits"])
+
+
+def test_a_graph_file_that_is_not_utf8_is_a_typed_refusal(tmp_path: Path, capsys):
+    _manifest_path, graph = _graph_project(tmp_path, capsys)
+    graph.write_bytes(b"\xff\xfe\x00bad")
+    payload = _check(tmp_path, capsys, "--graph-file", str(graph))
+    assert payload["status"] == "error"
+    assert "could not be read" in payload["errors"][0]
