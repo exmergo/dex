@@ -75,6 +75,7 @@ _EXPORTS = {
     "CubeTransportDependencyError": "cube.transport",
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
+    "DagsterDependencyError": "dagster_dependency",
     "Dataset": "cache",
     "DeclarationError": "transform.declarations",
     "DemoDependencyError": "demo",
@@ -166,6 +167,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .cube.dependency import CubeDependencyError
     from .cube.transport import CubeTransportDependencyError
+    from .dagster_dependency import DagsterDependencyError
     from .demo import (
         DEMO_FILENAME,
         DemoDependencyError,
@@ -295,6 +297,7 @@ __all__ = [
     "CredentialDiscoveryError",
     "CubeDependencyError",
     "CubeTransportDependencyError",
+    "DagsterDependencyError",
     "Dataset",
     "DeclarationError",
     "DemoDependencyError",
