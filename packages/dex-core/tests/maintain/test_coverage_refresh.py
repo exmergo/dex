@@ -751,3 +751,111 @@ def test_a_run_checks_its_own_baseline_price_before_running_it(tmp_path):
     assert shadow.tests == 0
     assert result["counts"]["not_run"] == len(batch.mutants)
     assert any("the confirmed budget" in w for w in warnings)
+
+
+def _monitoring_manifest(
+    *,
+    downstream_regular_test: bool = False,
+    own_regular_test: bool = False,
+    macro_name: str = "test_json_schema",
+) -> dict:
+    manifest = _chain_manifest("a", "b")
+    for uid in ("model.shop.a", "model.shop.b"):
+        manifest["nodes"][uid]["package_name"] = "shop"
+    manifest["child_map"] = {"model.shop.a": ["model.shop.b"], "model.shop.b": []}
+    manifest["macros"] = {
+        "macro.elementary.test_json_schema": {
+            "name": macro_name,
+            "package_name": "elementary",
+            "macro_sql": "{% if elementary.is_elementary_enabled() %}{% endif %}",
+        }
+    }
+    manifest["nodes"]["test.shop.elementary_a.1"] = {
+        "resource_type": "test",
+        "name": "elementary_json_schema_a",
+        "attached_node": "model.shop.a",
+        "depends_on": {
+            "nodes": ["model.shop.a"],
+            "macros": ["macro.elementary.test_json_schema"],
+        },
+        "test_metadata": {"name": "json_schema", "namespace": "elementary"},
+    }
+    if own_regular_test:
+        manifest["nodes"]["test.shop.not_null_a_id.2"] = {
+            "resource_type": "test",
+            "name": "not_null_a_id",
+            "attached_node": "model.shop.a",
+            "depends_on": {"nodes": ["model.shop.a"], "macros": []},
+            "test_metadata": {"name": "not_null"},
+        }
+    if downstream_regular_test:
+        manifest["nodes"]["test.shop.not_null_b_id.3"] = {
+            "resource_type": "test",
+            "name": "not_null_b_id",
+            "attached_node": "model.shop.b",
+            "depends_on": {"nodes": ["model.shop.b"], "macros": []},
+            "test_metadata": {"name": "not_null"},
+        }
+    return manifest
+
+
+def test_monitoring_only_model_is_skipped_and_free(calls):
+    manifest = _monitoring_manifest()
+    block, *_ = refresh_mod.refresh(
+        _Engine(), manifest, _candidates(("a", "missing"), ("b", "missing")), limit=1
+    )
+    assert calls["runs"] == ["b"]
+    assert block["skipped"] == [
+        {"model": "a", "reason_code": "elementary_monitoring_only"}
+    ]
+    assert block["elided"]["count"] == 0
+
+
+def test_monitoring_only_model_runs_on_free_local_with_regular_downstream_test(calls):
+    manifest = _monitoring_manifest(downstream_regular_test=True)
+    block, *_ = refresh_mod.refresh(
+        _Engine("duckdb"), manifest, _candidates(("a", "missing"))
+    )
+    assert calls["runs"] == ["a"]
+    assert block["skipped"] == []
+
+
+def test_monitoring_only_model_skips_when_downstream_routing_is_off(calls):
+    manifest = _monitoring_manifest(downstream_regular_test=True)
+    calls["plan"]["confirmed"] = True
+    block, *_ = refresh_mod.refresh(
+        _Engine("bigquery", budget=100.0), manifest, _candidates(("a", "missing"))
+    )
+    assert calls["prices"] == [] and calls["runs"] == []
+    assert block["skipped"] == [
+        {"model": "a", "reason_code": "elementary_monitoring_only"}
+    ]
+
+
+def test_monitoring_only_model_skips_when_downstream_cannot_carry_mutant(calls):
+    manifest = _monitoring_manifest(downstream_regular_test=True)
+    manifest["nodes"]["model.shop.b"]["config"] = {"sql_header": "set x = 1"}
+    block, *_ = refresh_mod.refresh(
+        _Engine("duckdb"), manifest, _candidates(("a", "missing"))
+    )
+    assert calls["runs"] == []
+    assert block["skipped"] == [
+        {"model": "a", "reason_code": "elementary_monitoring_only"}
+    ]
+
+
+def test_model_with_monitoring_and_regular_test_is_still_attempted(calls):
+    manifest = _monitoring_manifest(own_regular_test=True)
+    block, *_ = refresh_mod.refresh(
+        _Engine("duckdb"), manifest, _candidates(("a", "missing"))
+    )
+    assert calls["runs"] == ["a"]
+    assert block["skipped"] == []
+
+
+def test_reason_code_maps_elementary_monitoring_refusal():
+    code = refresh_mod._reason_code(
+        "every test of 'fct' is an Elementary monitoring test, which a mutation run "
+        "keeps out"
+    )
+    assert code == "elementary_monitoring_only"
