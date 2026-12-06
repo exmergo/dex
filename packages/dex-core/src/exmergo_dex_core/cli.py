@@ -65,6 +65,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "relationships",
         "map",
         "diagram",
+        "lineage",
         "query",
         "cluster",
         "semantic",
@@ -340,6 +341,14 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "draw the cached map as a Mermaid ER diagram",
         "Serialize the .dex/ map as a Mermaid erDiagram. Free and "
         "connectionless: it reads only the cache.",
+    ),
+    ("explore", "lineage"): (
+        "the manifest's graph, and what a plan reached",
+        "Read the dbt manifest's graph: sources, models, seeds, snapshots, "
+        "semantic models and metrics, with typed edges, declarations, PII flags "
+        "and attached tests. With --for-plan, mark each node edited, reached or "
+        "outside, with the comparison and build evidence for each. Free and "
+        "connectionless: it reads the manifest and the .dex/ store only.",
     ),
     ("explore", "query"): (
         "run guarded SELECTs through the query firewall",
@@ -1086,6 +1095,48 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="dbt Cloud runs the query; no cost guard applies",
+                    )
+                if group == "explore" and name == "lineage":
+                    sp.add_argument(
+                        "--select",
+                        nargs="+",
+                        action="extend",
+                        default=None,
+                        metavar="SELECTOR",
+                        help="dbt selection; a method only dbt evaluates is refused",
+                    )
+                    for flag, direction in (
+                        ("--upstream", "ancestors"),
+                        ("--downstream", "descendants"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            nargs="?",
+                            const="unbounded",
+                            default=None,
+                            metavar="N",
+                            help=(
+                                f"add the selection's {direction}, all of them or "
+                                "within N hops"
+                            ),
+                        )
+                    sp.add_argument(
+                        "--for-plan",
+                        default=None,
+                        metavar="PLAN-ID",
+                        help="mark what this stored plan edited and reached",
+                    )
+                    sp.add_argument(
+                        "--for-plan-file",
+                        default=None,
+                        metavar="FILE",
+                        help="the same for an exported plan document (edits only)",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="lift every node, edge, test and PII cap",
                     )
                 # `map --full` profiles every object rather than the top-ranked;
                 # `diagram --full` draws every eligible object and column rather
@@ -1952,6 +2003,12 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             from .explore.semantic.commands import cmd_semantic
 
             return cmd_semantic(args, engine)
+        # `lineage` reads the manifest and parses no SQL, so it runs on a base
+        # install too, ahead of the dialect gate.
+        if args.subcommand == "lineage":
+            from .explore.lineage import cmd_lineage
+
+            return cmd_lineage(args, engine)
 
         ensure_dialect_available()
         from .explore import commands as explore_cmds

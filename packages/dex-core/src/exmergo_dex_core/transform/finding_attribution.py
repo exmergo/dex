@@ -332,6 +332,9 @@ class Reach:
     reached: set[str] | None = None
     created: set[str] = field(default_factory=set)
     edited: set[str] = field(default_factory=set)
+    #: The unique ids the edits matched, which ``edited`` names by label
+    #: (``explore lineage`` keys its nodes on the id, #1765).
+    roots: set[str] = field(default_factory=set)
 
 
 def _kind(edit: Any) -> str:
@@ -411,6 +414,7 @@ def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reac
             if not documented and not declared:
                 bounded = False
     reach.edited = {label_of[uid] for uid in roots if uid in label_of}
+    reach.roots = set(roots)
     if not bounded:
         return reach
 

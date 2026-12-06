@@ -747,6 +747,18 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "diagram",
         "args": {"full": "full", "include_elementary": "include_elementary"},
     },
+    ("explore", "lineage"): {
+        "method": "lineage",
+        "args": {
+            "select": "select",
+            "upstream": "upstream",
+            "downstream": "downstream",
+            "for_plan": "for_plan",
+            # Read from the file into `for_plan_document`.
+            "for_plan_file": _TRANSLATED,
+            "full": "full",
+        },
+    },
     ("explore", "query"): {
         "method": ("query", "query_batch", "query_across"),
         "args": {
