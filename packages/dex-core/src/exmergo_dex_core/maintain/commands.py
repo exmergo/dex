@@ -50,6 +50,7 @@ from ..errors import (
 )
 from ..guards import dialect as dialect_guard
 from ..guards.dialect import DialectDependencyError
+from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
 from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_cache
 from . import declared_facts as facts_mod
@@ -1344,13 +1345,13 @@ def verify(
         model_relations = dict(definitions.model_relations)
         if wanted:
             # A bare model name selects every version of it, the way dbt's own
-            # `--select dim_customers` does; `dim_customers.v2` selects one.
-            # Model names cannot contain a dot, so a label's first segment is
-            # the name it was versioned from.
+            # `--select dim_customers` does; `dim_customers.v2` selects one
+            # (node ids, #1710).
+            ids = NodeIds.from_definitions(definitions)
             wanted |= {
                 label.lower()
-                for label in model_relations
-                if label.split(".", 1)[0].lower() in wanted
+                for name in list(wanted)
+                for label in ids.for_selection(name).labels
             }
             # A version's file stem (`dim_customers_v2`, or a `defined_in`
             # stem) selects the version that file builds, as in `transform
