@@ -913,12 +913,15 @@ dex maintain coverage [<names>] [--full] [--mutate [--max-models N] [--target <t
                                      project's enabled resources (ephemeral models marked); package and
                                      disabled resources, disabled tests and tests on them are counted and
                                      named under excluded. Per resource: own tests by kind (generic,
-                                     singular, unit, freshness) with each data test's severity,
+                                     singular, unit, freshness, monitor) with each data test's severity,
                                      downstream_tests apart (never own coverage; unit tests excluded),
                                      an incremental model's incremental_branch_tests (unit tests that
                                      override is_incremental to true), and columns: documented,
                                      asserted (a generic test attached), unasserted, and
-                                     undocumented_tested (listed, never counted). A generic test is
+                                     undocumented_tested (listed, never counted). A monitor is an
+                                     Elementary history test: it judges this run against earlier runs'
+                                     history, asserts neither the model nor any column, and counts
+                                     toward no assertion figure. A generic test is
                                      named by the test it applies and its column, never by its node
                                      name, which can carry its arguments. data.summary leads: each
                                      ratio is {numerator, denominator, of}, never one blended number.
