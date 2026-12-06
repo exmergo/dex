@@ -114,6 +114,7 @@ ALLOWED_COMMANDS = frozenset(
         "explore relationships",
         "explore map",
         "explore diagram",
+        "explore lineage",
         "explore query",
         "explore semantic list",
         # Names and counts from the parsed manifest; a generic test is named by

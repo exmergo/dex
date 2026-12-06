@@ -1,0 +1,1015 @@
+"""``explore lineage``: the project graph, and what a plan reached in it (#1765).
+
+The graph is read from the dbt manifest on disk and nowhere else: the nodes it
+holds (sources, models, seeds, snapshots, semantic models, metrics) and the
+edges each node's ``depends_on.nodes`` states. Dex never rebuilds the graph from
+SQL and never draws an edge the manifest does not hold. Reading it opens no
+connection and starts no dbt, so the command is free on every connector.
+
+Each node carries what Dex knows about it, as identifiers, codes and counts:
+its declared grain and the shape of its declared population (never the rule's
+words or a filter's values), its PII flags (column, category, confidence), and
+the tests dbt attaches to it (the test and the column, never its arguments,
+which can carry values).
+
+With a plan, each node is ``edited``, ``reached`` or ``outside``, and each
+edited and reached node carries one evidence entry per check that applies to
+it: the comparison ``transform compare`` recorded on the plan, and the build
+the run artifacts show after the plan was applied. A check nothing ran reads
+``unchecked`` with a reason code; it is never left out and never read as
+checked.
+
+The graph read sits in :func:`read_graph` alone, so the project index (#1709)
+can take it over without changing the envelope. Node ids are manifest unique
+ids, with the readable label beside each (#1710 has not ruled yet).
+
+The envelope is versioned (``schema``, ``schema_version``) and validated by the
+JSON schema shipped beside the package, :func:`schema`.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from importlib import resources
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ..cache import match_identifier
+from ..dbt_project import manifest_node_label, strip_relation_quoting
+from ..errors import PrerequisiteError
+from ..manifest_paths import posix
+from . import lineage_select as select_mod
+
+if TYPE_CHECKING:
+    from ..cache import DexCache
+    from ..engine import DexEngine
+    from ..values_free import ResultMode
+    from .results import LineageResult
+
+#: The envelope's name and version. A change to a field's meaning moves the
+#: version; an added optional field does not.
+SCHEMA = "dex.explore.lineage"
+SCHEMA_VERSION = 1
+SCHEMA_RESOURCE = "explore-lineage.v1.json"
+
+#: The node kinds lineage draws, in the order they are listed.
+KINDS = ("source", "seed", "snapshot", "model", "semantic_model", "metric")
+#: The kinds dbt builds into a relation; only these carry build evidence.
+BUILT_KINDS = frozenset({"seed", "snapshot", "model"})
+
+#: Budgets, every one binding unless ``full``. Each cut is counted.
+NODE_CAP = 200
+EDGE_CAP = 400
+TEST_CAP = 12
+PII_CAP = 12
+
+#: Comparison statuses that are a verdict, and those that say nothing ran.
+VERDICTS = frozenset({"equivalent", "as_expected", "different", "unexpected"})
+
+#: The reason codes an ``unchecked`` evidence entry can carry.
+REASON_CODES = (
+    "not_compared",
+    "plan_unapplied",
+    "no_build_after_apply",
+    "never_built",
+    "ephemeral",
+    "not_built_by_dbt",
+    "evidence_not_in_document",
+)
+
+SCHEDULE_NOT_READ = {"read": False, "reason_code": "orchestration_not_configured"}
+
+
+@dataclass
+class LineageNode:
+    """One manifest node, as lineage reads it."""
+
+    id: str
+    kind: str
+    name: str
+    label: str
+    package: str
+    path: str | None
+    tags: list[str]
+    fqn: list[str]
+    source_name: str | None
+    materialization: str | None
+    raw: dict[str, Any] = field(repr=False, default_factory=dict)
+
+
+@dataclass
+class LineageGraph:
+    """Nodes, typed edges and adjacency, built once from one manifest."""
+
+    nodes: dict[str, LineageNode] = field(default_factory=dict)
+    edges: list[tuple[str, str, str]] = field(default_factory=list)
+    parents: dict[str, list[str]] = field(default_factory=dict)
+    children: dict[str, list[str]] = field(default_factory=dict)
+    tests: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    #: ``depends_on`` entries naming a node the manifest does not hold
+    #: (a disabled model, a node of a kind lineage leaves out), counted.
+    dangling: int = 0
+
+
+def schema() -> dict[str, Any]:
+    """The published JSON schema of the ``explore lineage`` payload (``data``)."""
+
+    text = resources.files("exmergo_dex_core.schemas").joinpath(SCHEMA_RESOURCE)
+    return json.loads(text.read_text(encoding="utf-8"))
+
+
+def _kind(resource_type: Any) -> str | None:
+    kind = str(resource_type or "")
+    return kind if kind in KINDS else None
+
+
+def _enabled(node: Mapping[str, Any]) -> bool:
+    config = node.get("config")
+    return not (isinstance(config, Mapping) and config.get("enabled") is False)
+
+
+def _edge_kind(parent: LineageNode, child: LineageNode) -> str:
+    if child.kind == "metric":
+        return "metric_input"
+    if child.kind == "semantic_model":
+        return "semantic_model"
+    if parent.kind == "source":
+        return "source"
+    return "ref"
+
+
+def _strings(value: Any) -> list[str]:
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def read_graph(manifest: Mapping[str, Any]) -> LineageGraph:
+    """The lineage graph a parsed ``manifest.json`` states.
+
+    Every node of a drawn kind that dbt left enabled, and every edge its
+    ``depends_on.nodes`` names between two of them. Tests are not nodes: each
+    is attached to the node it tests, by its test name and column.
+    """
+
+    graph = LineageGraph()
+    entries: list[tuple[str, Mapping[str, Any]]] = []
+    for section in ("nodes", "sources", "semantic_models", "metrics"):
+        block = manifest.get(section)
+        if isinstance(block, Mapping):
+            entries.extend(
+                (str(uid), node)
+                for uid, node in block.items()
+                if isinstance(node, Mapping)
+            )
+    for unique_id, node in entries:
+        kind = _kind(node.get("resource_type"))
+        if kind is None or not _enabled(node):
+            continue
+        config = node.get("config") if isinstance(node.get("config"), Mapping) else {}
+        path = node.get("original_file_path")
+        graph.nodes[unique_id] = LineageNode(
+            id=unique_id,
+            kind=kind,
+            name=str(node.get("name") or unique_id.rsplit(".", 1)[-1]),
+            label=manifest_node_label(unique_id, dict(node)),
+            package=str(node.get("package_name") or ""),
+            path=posix(path) if isinstance(path, str) and path else None,
+            tags=sorted(set(_strings(node.get("tags")) + _strings(config.get("tags")))),
+            fqn=_strings(node.get("fqn")),
+            source_name=str(node.get("source_name")) if kind == "source" else None,
+            materialization=(
+                str(config.get("materialized"))
+                if kind in BUILT_KINDS and config.get("materialized")
+                else None
+            ),
+            raw=dict(node),
+        )
+    seen: set[tuple[str, str]] = set()
+    for unique_id, node in graph.nodes.items():
+        depends = node.raw.get("depends_on")
+        parents = depends.get("nodes") if isinstance(depends, Mapping) else None
+        for parent_id in parents or ():
+            parent_id = str(parent_id)
+            parent = graph.nodes.get(parent_id)
+            if parent is None:
+                if not parent_id.startswith(("macro.", "test.", "operation.")):
+                    graph.dangling += 1
+                continue
+            if (parent_id, unique_id) in seen or parent_id == unique_id:
+                continue
+            seen.add((parent_id, unique_id))
+            graph.edges.append((parent_id, unique_id, _edge_kind(parent, node)))
+            graph.parents.setdefault(unique_id, []).append(parent_id)
+            graph.children.setdefault(parent_id, []).append(unique_id)
+    graph.tests = _attached_tests(manifest, graph)
+    return graph
+
+
+def _attached_tests(
+    manifest: Mapping[str, Any], graph: LineageGraph
+) -> dict[str, list[dict[str, Any]]]:
+    """Each node's tests, as ``{kind, test, column}``, in one pass over the tests."""
+
+    from ..dbt_tests import (
+        data_test_kind,
+        freshness_policy,
+        generic_test_name,
+        generic_test_targets,
+        test_enabled,
+        test_reads,
+    )
+
+    attached: dict[str, list[dict[str, Any]]] = {}
+    nodes = manifest.get("nodes") if isinstance(manifest.get("nodes"), Mapping) else {}
+    for test in nodes.values():
+        if not isinstance(test, Mapping) or test.get("resource_type") != "test":
+            continue
+        if not test_enabled(dict(test)):
+            continue
+        kind = data_test_kind(dict(test))
+        if kind == "generic":
+            targets = generic_test_targets(dict(test))
+            metadata = test.get("test_metadata") or {}
+            kwargs = metadata.get("kwargs") if isinstance(metadata, Mapping) else None
+            column = test.get("column_name") or (
+                kwargs.get("column_name") if isinstance(kwargs, Mapping) else None
+            )
+            item = {
+                "kind": "generic",
+                "test": generic_test_name(dict(test)),
+                "column": str(column) if isinstance(column, str) and column else None,
+            }
+        else:
+            targets = test_reads(dict(test))
+            item = {
+                "kind": "singular",
+                "test": str(test.get("name") or ""),
+                "column": None,
+            }
+        for target in targets:
+            if target in graph.nodes:
+                attached.setdefault(target, []).append(item)
+    units = manifest.get("unit_tests")
+    for unit in units.values() if isinstance(units, Mapping) else ():
+        if not isinstance(unit, Mapping):
+            continue
+        depends = (
+            unit.get("depends_on")
+            if isinstance(unit.get("depends_on"), Mapping)
+            else {}
+        )
+        item = {"kind": "unit", "test": str(unit.get("name") or ""), "column": None}
+        for target in depends.get("nodes") or ():
+            if target in graph.nodes and graph.nodes[target].kind == "model":
+                attached.setdefault(str(target), []).append(item)
+                break
+    for unique_id, node in graph.nodes.items():
+        if node.kind == "source" and freshness_policy(node.raw):
+            attached.setdefault(unique_id, []).append(
+                {"kind": "freshness", "test": "freshness", "column": None}
+            )
+    for items in attached.values():
+        items.sort(key=lambda item: (item["kind"], item["test"], item["column"] or ""))
+    return attached
+
+
+# --- annotations -----------------------------------------------------------
+
+
+def _population(node: LineageNode) -> dict[str, Any] | None:
+    """The declared population's shape: never its rule text, never a value."""
+
+    from ..dbt_project import declared_meaning
+
+    declaration = declared_meaning(node.raw, node.label, relation=None, source="dbt")
+    population = declaration.population if declaration is not None else None
+    if population is None:
+        return None
+    executable = bool(population.filters or population.parent)
+    return {
+        "declared": True,
+        "form": "executable" if executable else "prose",
+        "filter_columns": sorted({f.column for f in population.filters}),
+        "parent": population.parent.model if population.parent else None,
+    }
+
+
+def _grain(node: LineageNode) -> list[str] | None:
+    from ..dbt_project import declared_grain
+
+    return declared_grain(node.raw) if node.kind in BUILT_KINDS else None
+
+
+def _project_pii(node: LineageNode) -> dict[str, dict[str, Any]]:
+    from ..guards.pii_meta import PII_CATEGORY, entry_meta, says_pii
+
+    columns = node.raw.get("columns")
+    found: dict[str, dict[str, Any]] = {}
+    for key, column in columns.items() if isinstance(columns, Mapping) else ():
+        if not isinstance(column, Mapping):
+            continue
+        meta = entry_meta(dict(column))
+        if not says_pii(meta):
+            continue
+        name = str(column.get("name") or key)
+        category = meta.get(PII_CATEGORY)
+        found[name.lower()] = {
+            "column": name,
+            "category": str(category)
+            if isinstance(category, str) and category
+            else None,
+            "confidence": None,
+            "sources": ["project"],
+        }
+    return found
+
+
+def _profile_pii(
+    node: LineageNode, cache: DexCache | None
+) -> dict[str, dict[str, Any]]:
+    if cache is None:
+        return {}
+    relation = node.raw.get("relation_name")
+    if not isinstance(relation, str) or not relation:
+        return {}
+    identifiers = [dataset.identifier for dataset in cache.datasets]
+    matched = match_identifier(strip_relation_quoting(relation), identifiers)
+    if len(matched) != 1:
+        return {}
+    dataset = next(d for d in cache.datasets if d.identifier == matched[0])
+    found: dict[str, dict[str, Any]] = {}
+    for column in dataset.columns:
+        if column.pii is None:
+            continue
+        found[column.name.lower()] = {
+            "column": column.name,
+            "category": str(getattr(column.pii.category, "value", column.pii.category)),
+            "confidence": round(float(column.pii.confidence), 2),
+            "sources": ["profile"],
+        }
+    return found
+
+
+def _pii(node: LineageNode, cache: DexCache | None) -> list[dict[str, Any]]:
+    merged = _project_pii(node)
+    for key, flag in _profile_pii(node, cache).items():
+        if key in merged:
+            merged[key]["sources"] = ["profile", "project"]
+            merged[key]["category"] = merged[key]["category"] or flag["category"]
+            merged[key]["confidence"] = flag["confidence"]
+        else:
+            merged[key] = flag
+    return [merged[key] for key in sorted(merged)]
+
+
+# --- the plan overlay ------------------------------------------------------
+
+
+@dataclass
+class PlanOverlay:
+    """Each node's role and evidence under one plan, and the plan's summary."""
+
+    plan_id: str
+    origin: str
+    applied: bool
+    bounded: bool
+    reason_codes: list[str]
+    roles: dict[str, str]
+    evidence: dict[str, list[dict[str, Any]]]
+    unplaced: list[str]
+    notes: list[str] = field(default_factory=list)
+
+    def summary(self) -> dict[str, Any]:
+        roles = {"edited": 0, "reached": 0, "outside": 0}
+        for role in self.roles.values():
+            roles[role] += 1
+        states = {"compared": 0, "refused": 0, "built": 0, "unchecked": 0}
+        for entries in self.evidence.values():
+            for entry in entries:
+                states[entry["state"]] += 1
+        return {
+            "plan_id": self.plan_id,
+            "source": self.origin,
+            "applied": self.applied,
+            "reach": {"bounded": self.bounded, "reason_codes": self.reason_codes},
+            "unplaced": self.unplaced,
+            "counts": {"roles": roles, "evidence": states},
+        }
+
+
+def _edit_kind(edit: Any) -> str:
+    kind = getattr(edit, "kind", None)
+    return str(getattr(kind, "value", kind) or "")
+
+
+def _edit_op(edit: Any) -> str:
+    op = getattr(edit, "op", None)
+    return str(getattr(op, "value", op) or "upsert")
+
+
+def _unbounded_reasons(edits: Sequence[Any], placed: set[str]) -> list[str]:
+    reasons: set[str] = set()
+    for edit in edits:
+        kind, path = _edit_kind(edit), posix(str(getattr(edit, "path", "")))
+        if _edit_op(edit) == "delete":
+            reasons.add("delete")
+        elif kind == "macro_sql":
+            reasons.add("macro_edit")
+        elif kind in ("project_yml", "packages_yml", "profiles_yml"):
+            reasons.add("project_edit")
+        elif kind == "semantic_yml":
+            reasons.add("semantic_yaml_edit")
+        elif kind in ("model_sql", "snapshot_sql", "seed_csv", "schema_yml") and (
+            path not in placed
+        ):
+            reasons.add("unplaced_edit")
+    return sorted(reasons)
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _verified_invocations(runs: Iterable[Any], plan_id: str) -> dict[str, set[str]]:
+    """Per invocation, the models a ``--verify --for-plan`` sweep of the plan judged."""
+
+    from ..transform.finding_attribution import _read
+
+    found: dict[str, set[str]] = {}
+    directories = {getattr(run, "directory", None) for run in runs}
+    for directory in directories:
+        if directory is None:
+            continue
+        for sweep in _read(Path(directory)):
+            if sweep.get("plan_id") == plan_id and sweep.get("invocation_id"):
+                found.setdefault(str(sweep["invocation_id"]), set()).update(
+                    str(model) for model in sweep.get("scope") or ()
+                )
+    return found
+
+
+def plan_overlay(
+    graph: LineageGraph,
+    manifest: Mapping[str, Any],
+    *,
+    plan_id: str,
+    edits: Sequence[Any],
+    stored: Any | None,
+    project_dir: Path | None,
+) -> PlanOverlay:
+    """Mark each node edited, reached or outside, with its evidence.
+
+    ``stored`` is the stored plan, or ``None`` for a plan document, which
+    carries edits and no evidence.
+    """
+
+    from ..transform.finding_attribution import plan_reach
+
+    reach = plan_reach(edits, manifest)
+    roots = {uid for uid in reach.roots if uid in graph.nodes}
+    placed = {graph.nodes[uid].path for uid in reach.roots if uid in graph.nodes}
+    placed |= {
+        posix(str(patch).split("://", 1)[-1])
+        for uid in reach.roots
+        if uid in graph.nodes
+        for patch in [graph.nodes[uid].raw.get("patch_path")]
+        if isinstance(patch, str)
+    }
+    bounded = reach.reached is not None
+    reasons = [] if bounded else _unbounded_reasons(edits, {p for p in placed if p})
+    if bounded:
+        reached = select_mod.walk(roots, graph.children, -1) - roots
+    else:
+        reached = set(graph.nodes) - roots
+    roles = {
+        uid: "edited" if uid in roots else "reached" if uid in reached else "outside"
+        for uid in graph.nodes
+    }
+    unplaced = sorted(
+        {
+            posix(str(getattr(edit, "path", "")))
+            for edit in edits
+            if _edit_kind(edit) in ("model_sql", "snapshot_sql", "seed_csv")
+            and _edit_op(edit) != "delete"
+            and posix(str(getattr(edit, "path", ""))) not in placed
+        }
+    )
+
+    applied_at = _parse_time(getattr(stored, "applied_at", None)) if stored else None
+    comparisons = _comparisons(stored)
+    builds: dict[str, tuple[dict, Any]] = {}
+    verified: dict[str, set[str]] = {}
+    notes: list[str] = []
+    if stored is not None and applied_at is not None and project_dir is not None:
+        from ..maintain.verify import node_results
+
+        results = node_results(project_dir, manifest=dict(manifest))
+        builds = results.nodes
+        verified = _verified_invocations(results.runs, plan_id)
+
+    evidence: dict[str, list[dict[str, Any]]] = {}
+    for uid, role in roles.items():
+        if role == "outside":
+            continue
+        node = graph.nodes[uid]
+        entries: list[dict[str, Any]] = []
+        comparison = _comparison_entry(
+            node, comparisons, stored, edited=role == "edited"
+        )
+        if comparison is not None:
+            entries.append(comparison)
+        entries.append(_build_entry(node, stored, applied_at, builds, verified))
+        evidence[uid] = entries
+    if stored is None:
+        notes.append(
+            "the plan was read from a document, which carries its edits and no "
+            "evidence: every comparison and build reads unchecked, "
+            "`evidence_not_in_document`; run the command with the plan id where "
+            "the plan store is"
+        )
+    return PlanOverlay(
+        plan_id=plan_id,
+        origin="store" if stored is not None else "document",
+        applied=applied_at is not None,
+        bounded=bounded,
+        reason_codes=reasons,
+        roles=roles,
+        evidence=evidence,
+        unplaced=unplaced,
+        notes=notes,
+    )
+
+
+def _comparisons(stored: Any | None) -> dict[str, dict[str, Any]]:
+    if stored is None:
+        return {}
+    from ..transform.commands import refactor_comparison_states
+
+    return {state["model"]: state for state in refactor_comparison_states(stored) or []}
+
+
+def _comparison_entry(
+    node: LineageNode,
+    comparisons: Mapping[str, dict[str, Any]],
+    stored: Any | None,
+    *,
+    edited: bool,
+) -> dict[str, Any] | None:
+    """The comparison check, where one applies to this node.
+
+    It applies to a model the plan rewrote (the plan records each one) and to
+    a reached model someone compared for the plan. A model the plan created, a
+    seed, a snapshot or a source has no prior results to keep, so no
+    comparison applies to it; a reached model nobody compared carries its
+    build check alone.
+    """
+
+    if node.kind != "model":
+        return None
+    base = {"check": "comparison"}
+    if stored is None:
+        if not edited:
+            return None
+        return {**base, "state": "unchecked", "reason_code": "evidence_not_in_document"}
+    state = comparisons.get(node.label) or comparisons.get(node.name)
+    if state is None or (not edited and state.get("status") == "not_compared"):
+        return None
+    status = state.get("status")
+    if status in VERDICTS:
+        entry = {**base, "state": "compared", "verdict": status}
+        if state.get("compared_at"):
+            entry["compared_at"] = state["compared_at"]
+        return entry
+    if status == "not_checked":
+        return {
+            **base,
+            "state": "refused",
+            "reason_code": state.get("reason_code") or "not_checked",
+        }
+    return {**base, "state": "unchecked", "reason_code": "not_compared"}
+
+
+def _build_entry(
+    node: LineageNode,
+    stored: Any | None,
+    applied_at: datetime | None,
+    builds: Mapping[str, tuple[dict, Any]],
+    verified: Mapping[str, set[str]],
+) -> dict[str, Any]:
+    base = {"check": "build"}
+    if node.kind not in BUILT_KINDS:
+        return {**base, "state": "unchecked", "reason_code": "not_built_by_dbt"}
+    if node.materialization == "ephemeral":
+        return {**base, "state": "unchecked", "reason_code": "ephemeral"}
+    if stored is None:
+        return {**base, "state": "unchecked", "reason_code": "evidence_not_in_document"}
+    if applied_at is None:
+        return {**base, "state": "unchecked", "reason_code": "plan_unapplied"}
+    found = builds.get(node.id)
+    if found is None:
+        return {**base, "state": "unchecked", "reason_code": "never_built"}
+    row, run = found
+    ran_at = _parse_time(getattr(run, "generated_at", None))
+    if ran_at is None or ran_at < applied_at:
+        return {**base, "state": "unchecked", "reason_code": "no_build_after_apply"}
+    invocation = getattr(run, "invocation_id", None)
+    return {
+        **base,
+        "state": "built",
+        "result": str(row.get("status") or "unknown"),
+        "invocation_id": invocation,
+        "generated_at": getattr(run, "generated_at", None) or None,
+        "verified_for_plan": bool(
+            invocation and node.label in verified.get(str(invocation), set())
+        ),
+    }
+
+
+# --- the command -----------------------------------------------------------
+
+
+def _manifest(engine: DexEngine) -> tuple[dict[str, Any], Path, Path]:
+    from ..dbt_project import manifest_file
+    from ..errors import ProjectError, RepoRootRequiredError
+
+    try:
+        project_dir = Path(engine.project_dir())
+    except (ProjectError, RepoRootRequiredError) as exc:
+        raise PrerequisiteError(
+            f"explore lineage reads a dbt project's manifest, and none was found: {exc}"
+        ) from exc
+    path = manifest_file(project_dir)
+    if not path.is_file():
+        raise PrerequisiteError(
+            "explore lineage reads the dbt manifest and found none: run `dbt parse` "
+            "(or `dex transform build`) in the project so `manifest.json` exists. "
+            "Lineage never parses the project itself, so it stays free and "
+            "connectionless"
+        )
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PrerequisiteError(
+            f"the dbt manifest could not be read ({type(exc).__name__}): run "
+            "`dbt parse` to write it again"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise PrerequisiteError(
+            "the dbt manifest is not a JSON object: run `dbt parse`"
+        )
+    return manifest, path, project_dir
+
+
+_SKIP_DIRS = frozenset(
+    {"target", "dbt_packages", "logs", ".dex", ".git", "node_modules"}
+)
+
+
+def _newer_files(project_dir: Path, manifest_path: Path) -> int:
+    """How many project files changed after the manifest was written."""
+
+    try:
+        written = manifest_path.stat().st_mtime
+    except OSError:
+        return 0
+    newer = 0
+    for path in project_dir.rglob("*"):
+        if path.suffix not in (".sql", ".yml", ".yaml", ".csv"):
+            continue
+        if any(part in _SKIP_DIRS for part in path.relative_to(project_dir).parts):
+            continue
+        try:
+            if path.stat().st_mtime > written:
+                newer += 1
+        except OSError:
+            continue
+    return newer
+
+
+def _depth_value(value: int | bool | str | None) -> int | None:
+    """``None`` for no walk, ``-1`` unbounded, else the hops (a positive int)."""
+
+    if value is None or value is False:
+        return None
+    if value is True or value == "unbounded":
+        return -1
+    try:
+        depth = int(value)
+    except (TypeError, ValueError) as exc:
+        raise select_mod.SelectorError(
+            f"a depth must be a positive whole number, not {value!r}"
+        ) from exc
+    if depth < 1:
+        raise select_mod.SelectorError(
+            f"a depth must be a positive whole number, not {value!r}"
+        )
+    return depth
+
+
+def _readable_cache(engine: DexEngine, notes: list[str]) -> DexCache | None:
+    from ..storage.base import readable_cache
+
+    try:
+        return readable_cache(engine.store)
+    except Exception as exc:  # the cache only adds PII flags; its absence is said
+        notes.append(
+            f"the exploration cache could not be read ({type(exc).__name__}), so "
+            "PII flags come from the project's YAML alone"
+        )
+        return None
+
+
+@dataclass
+class PlanInput:
+    """What the overlay reads of one plan: its id, edits, and evidence.
+
+    ``stored`` is the stored plan, or ``None`` for a plan document.
+    """
+
+    plan_id: str
+    edits: list[Any]
+    stored: Any | None = None
+    project_dir: Path | None = None
+
+
+def lineage(
+    engine: DexEngine,
+    select: Sequence[str] | None = None,
+    *,
+    upstream: int | bool | str | None = None,
+    downstream: int | bool | str | None = None,
+    for_plan: str | None = None,
+    for_plan_document: Any = None,
+    full: bool = False,
+    result_mode: ResultMode | None = None,
+) -> LineageResult:
+    """The project graph from the manifest, optionally with a plan's reach.
+
+    Free and connectionless: it reads the manifest on disk, the exploration
+    cache (for PII flags) and, with a plan, the plan store and the run
+    artifacts beside the manifest. Nothing here opens a connection.
+    """
+
+    mode = engine.resolve_result_mode(result_mode)
+    if for_plan is not None and for_plan_document is not None:
+        raise select_mod.SelectorError(
+            "--for-plan and --for-plan-file name the same thing; pass one"
+        )
+    if for_plan is not None and not str(for_plan).strip():
+        raise select_mod.SelectorError("--for-plan was given an empty plan id")
+    # Read the request before the manifest, so a malformed one is refused
+    # first and for free.
+    _request(select, upstream, downstream)
+
+    manifest, manifest_path, project_dir = _manifest(engine)
+    plan: PlanInput | None = None
+    if for_plan is not None:
+        stored = engine.require_full_store("reading a plan").load_plan(for_plan)
+        plan = PlanInput(str(for_plan), list(stored.edits), stored, project_dir)
+    elif for_plan_document is not None:
+        from ..transform.portable import verify_plan_document
+
+        document = verify_plan_document(for_plan_document)
+        plan = PlanInput(document.plan_id, list(document.edits), None, project_dir)
+    notes: list[str] = []
+    cache = _readable_cache(engine, notes)
+    result = compose(
+        manifest,
+        select=select,
+        upstream=upstream,
+        downstream=downstream,
+        plan=plan,
+        cache=cache,
+        newer_files=_newer_files(project_dir, manifest_path),
+        full=full,
+        result_mode=mode,
+    )
+    result.notes[:0] = notes
+    return result
+
+
+def _request(
+    select: Sequence[str] | None,
+    upstream: int | bool | str | None,
+    downstream: int | bool | str | None,
+) -> tuple[list[str], list[list[select_mod.Criterion]], int | None, int | None]:
+    up = _depth_value(upstream)
+    down = _depth_value(downstream)
+    selectors = [str(s) for s in (select or []) if str(s).strip()]
+    terms = select_mod.parse(selectors)
+    if (up is not None or down is not None) and not terms:
+        raise select_mod.SelectorError(
+            "--upstream and --downstream walk from a selection: pass --select"
+        )
+    return selectors, terms, up, down
+
+
+def compose(
+    manifest: Mapping[str, Any],
+    *,
+    select: Sequence[str] | None = None,
+    upstream: int | bool | str | None = None,
+    downstream: int | bool | str | None = None,
+    plan: PlanInput | None = None,
+    cache: DexCache | None = None,
+    newer_files: int = 0,
+    full: bool = False,
+    result_mode: ResultMode | None = None,
+) -> LineageResult:
+    """The lineage result for one parsed manifest, with no engine involved.
+
+    Everything :func:`lineage` returns is computed here from what the caller
+    read: the manifest, the plan, the cache. A host holding a manifest of its
+    own can call it directly; the values-free conformance suite does.
+    """
+
+    from ..values_free import ResultMode as Mode
+    from .results import LineageResult
+
+    mode = result_mode or Mode.FULL
+    selectors, terms, up, down = _request(select, upstream, downstream)
+    graph = read_graph(manifest)
+    notes: list[str] = []
+    warnings: list[str] = []
+
+    if terms:
+        selected, unmatched = select_mod.evaluate(
+            terms, graph.nodes, graph.parents, graph.children
+        )
+        included = set(selected)
+        if up is not None:
+            included |= select_mod.walk(selected, graph.parents, up)
+        if down is not None:
+            included |= select_mod.walk(selected, graph.children, down)
+        warnings.extend(
+            f"the selector `{part}` matched no node in the manifest"
+            for part in unmatched
+        )
+    else:
+        selected, unmatched = set(), []
+        included = set(graph.nodes)
+
+    overlay: PlanOverlay | None = None
+    if plan is not None:
+        overlay = plan_overlay(
+            graph,
+            manifest,
+            plan_id=plan.plan_id,
+            edits=plan.edits,
+            stored=plan.stored,
+            project_dir=plan.project_dir,
+        )
+        notes.extend(overlay.notes)
+        if overlay.unplaced:
+            warnings.append(
+                f"{len(overlay.unplaced)} file(s) the plan writes have no node in the "
+                "manifest yet (a model it creates, or a manifest older than the "
+                "plan): they are listed under plan.unplaced, not drawn; run `dbt "
+                "parse` after applying the plan to place them"
+            )
+        if any(
+            node.raw.get("version") not in (None, "") for node in graph.nodes.values()
+        ):
+            notes.append(
+                "reached nodes are read from the manifest's graph, which follows "
+                "model versions; `transform plan`'s change_scope.downstream does not "
+                "yet, so the two can differ on this project"
+            )
+
+    if newer_files:
+        warnings.append(
+            f"{newer_files} project file(s) changed after the manifest was written, "
+            "so the graph may be out of date: run `dbt parse` to refresh it"
+        )
+    if graph.dangling:
+        notes.append(
+            f"{graph.dangling} dependency reference(s) name a node the manifest does "
+            "not draw (a disabled node, or a kind lineage leaves out) and are not "
+            "edges"
+        )
+
+    rank = {"edited": 0, "reached": 1, "outside": 2}
+    kind_rank = {kind: i for i, kind in enumerate(KINDS)}
+
+    def order(uid: str) -> tuple:
+        node = graph.nodes[uid]
+        role = overlay.roles.get(uid, "outside") if overlay else "outside"
+        return (rank[role], uid not in selected, kind_rank[node.kind], uid)
+
+    ordered = sorted(included, key=order)
+    kept = ordered if full else ordered[:NODE_CAP]
+    elided_nodes = len(ordered) - len(kept)
+    kept_set = set(kept)
+
+    nodes_out: list[dict[str, Any]] = []
+    elided_tests = elided_pii = 0
+    for uid in kept:
+        node = graph.nodes[uid]
+        tests = graph.tests.get(uid, [])
+        pii = _pii(node, cache)
+        shown_tests = tests if full else tests[:TEST_CAP]
+        shown_pii = pii if full else pii[:PII_CAP]
+        elided_tests += len(tests) - len(shown_tests)
+        elided_pii += len(pii) - len(shown_pii)
+        record: dict[str, Any] = {
+            "id": uid,
+            "label": node.label,
+            "kind": node.kind,
+            "package": node.package,
+            "path": node.path,
+            "materialization": node.materialization,
+            "selected": uid in selected,
+            "grain": _grain(node),
+            "population": _population(node),
+            "pii": shown_pii,
+            "tests": {"count": len(tests), "items": shown_tests},
+        }
+        if overlay is not None:
+            role = overlay.roles.get(uid, "outside")
+            plan_record: dict[str, Any] = {"role": role}
+            if role != "outside":
+                plan_record["evidence"] = overlay.evidence.get(uid, [])
+            record["plan"] = plan_record
+        nodes_out.append(record)
+
+    edges = [
+        {"from": parent, "to": child, "kind": kind}
+        for parent, child, kind in graph.edges
+        if parent in kept_set and child in kept_set
+    ]
+    edges.sort(key=lambda edge: (edge["from"], edge["to"]))
+    edges_shown = edges if full else edges[:EDGE_CAP]
+    elided_edges = len(edges) - len(edges_shown)
+
+    for count, what in (
+        (elided_nodes, f"node(s) past the cap of {NODE_CAP}"),
+        (elided_edges, f"edge(s) past the cap of {EDGE_CAP}"),
+        (elided_tests, f"test(s) past the cap of {TEST_CAP} per node"),
+        (elided_pii, f"PII flag(s) past the cap of {PII_CAP} per node"),
+    ):
+        if count:
+            notes.append(f"{count} {what} were left out; --full lists them all")
+    notes.append(
+        "tests, exposures, analyses and disabled nodes are not drawn; each test "
+        "is listed on the node it tests"
+    )
+
+    meta = manifest.get("metadata")
+    meta = meta if isinstance(meta, Mapping) else {}
+    return LineageResult(
+        schema_name=SCHEMA,
+        schema_version=SCHEMA_VERSION,
+        manifest={
+            "project": str(meta.get("project_name") or "") or None,
+            "dbt_version": str(meta.get("dbt_version") or "") or None,
+            "generated_at": str(meta.get("generated_at") or "") or None,
+            "stale": bool(newer_files),
+            "newer_files": newer_files,
+        },
+        selection={
+            "selectors": selectors,
+            "upstream": up,
+            "downstream": down,
+            "unmatched": unmatched,
+            "selected_count": len(selected),
+        },
+        nodes=nodes_out,
+        edges=edges_shown,
+        node_count=len(nodes_out),
+        edge_count=len(edges_shown),
+        elided_node_count=elided_nodes,
+        elided_edge_count=elided_edges,
+        elided_test_count=elided_tests,
+        elided_pii_count=elided_pii,
+        schedule=dict(SCHEDULE_NOT_READ),
+        plan=overlay.summary() if overlay is not None else None,
+        full=full,
+        notes=notes,
+        warnings=warnings,
+        result_mode=mode,
+    )
+
+
+__all__ = [
+    "KINDS",
+    "REASON_CODES",
+    "SCHEMA",
+    "SCHEMA_VERSION",
+    "LineageGraph",
+    "LineageNode",
+    "PlanInput",
+    "PlanOverlay",
+    "compose",
+    "lineage",
+    "plan_overlay",
+    "read_graph",
+    "schema",
+]

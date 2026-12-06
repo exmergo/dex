@@ -880,6 +880,111 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
     | _under("entities", "[]", "[].entity", "[].identifier")
     # The diagram's left-out package tables (#1494): identifiers and counts only.
     | _under("excluded", *_EXCLUDED),
+    # The manifest's graph and a plan's reach (#1765): ids, codes and counts.
+    # A population is its shape (form, filter columns, parent), never its rule
+    # or a filter's values; a test is its name and column, never its arguments.
+    "lineage": _COMMON
+    | frozenset(
+        {
+            "schema",
+            "schema_version",
+            "node_count",
+            "edge_count",
+            "elided_node_count",
+            "elided_edge_count",
+            "elided_test_count",
+            "elided_pii_count",
+            "full",
+        }
+    )
+    | _under(
+        "manifest",
+        ".project",
+        ".dbt_version",
+        ".generated_at",
+        ".stale",
+        ".newer_files",
+    )
+    | _under(
+        "selection",
+        ".selectors",
+        ".selectors[]",
+        ".upstream",
+        ".downstream",
+        ".unmatched",
+        ".unmatched[]",
+        ".selected_count",
+    )
+    | _under("schedule", ".read", ".reason_code")
+    | _under(
+        "nodes",
+        "[]",
+        "[].id",
+        "[].label",
+        "[].kind",
+        "[].package",
+        "[].path",
+        "[].materialization",
+        "[].selected",
+        "[].grain",
+        "[].grain[]",
+        "[].population",
+        "[].population.declared",
+        "[].population.form",
+        "[].population.filter_columns",
+        "[].population.filter_columns[]",
+        "[].population.parent",
+        "[].pii",
+        "[].pii[]",
+        "[].pii[].column",
+        "[].pii[].category",
+        "[].pii[].confidence",
+        "[].pii[].sources",
+        "[].pii[].sources[]",
+        "[].tests",
+        "[].tests.count",
+        "[].tests.items",
+        "[].tests.items[]",
+        "[].tests.items[].kind",
+        "[].tests.items[].test",
+        "[].tests.items[].column",
+        "[].plan",
+        "[].plan.role",
+        "[].plan.evidence",
+        "[].plan.evidence[]",
+        "[].plan.evidence[].check",
+        "[].plan.evidence[].state",
+        "[].plan.evidence[].verdict",
+        "[].plan.evidence[].compared_at",
+        "[].plan.evidence[].reason_code",
+        "[].plan.evidence[].result",
+        "[].plan.evidence[].invocation_id",
+        "[].plan.evidence[].generated_at",
+        "[].plan.evidence[].verified_for_plan",
+    )
+    | _under("edges", "[]", "[].from", "[].to", "[].kind")
+    | _under(
+        "plan",
+        ".plan_id",
+        ".source",
+        ".applied",
+        ".reach",
+        ".reach.bounded",
+        ".reach.reason_codes",
+        ".reach.reason_codes[]",
+        ".unplaced",
+        ".unplaced[]",
+        ".counts",
+        ".counts.roles",
+        ".counts.roles.edited",
+        ".counts.roles.reached",
+        ".counts.roles.outside",
+        ".counts.evidence",
+        ".counts.evidence.compared",
+        ".counts.evidence.refused",
+        ".counts.evidence.built",
+        ".counts.evidence.unchecked",
+    ),
 }
 
 
@@ -1305,6 +1410,121 @@ class ValuesFreeContract:
         assert any("result_mode" in w for w in unpinned.config.load_warnings)
 
     # --- the tripwire ---------------------------------------------------------
+
+    def test_lineage_names_nodes_and_never_a_value(self) -> None:
+        """``explore lineage`` over a manifest carrying the sentinels (#1765).
+
+        Composed from a manifest rather than the engine, since the command reads
+        a dbt project's manifest and this suite carries none. The sentinels sit
+        wherever a manifest holds a value: a population's rule and filter
+        values, a test's name and arguments, descriptions, ``meta`` and SQL. A
+        plan document marks the model edited, so the evidence half is read too.
+        """
+
+        from types import SimpleNamespace
+
+        from .explore.lineage import PlanInput, compose
+
+        value = SENTINELS[0]
+        model = "model.shop.orders"
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {
+                model: {
+                    "unique_id": model,
+                    "resource_type": "model",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "original_file_path": "models/orders.sql",
+                    "description": f"orders {value}",
+                    "raw_code": f"select '{value}' as status",
+                    "config": {
+                        "materialized": "table",
+                        "meta": {
+                            "x": value,
+                            "dex": {
+                                "grain": ["status"],
+                                "population": {
+                                    "rule": f"only {value}",
+                                    "filters": [
+                                        {"column": "status", "includes": [value]}
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                    "columns": {
+                        "status": {
+                            "name": "status",
+                            "description": value,
+                            "config": {"meta": {"contains_pii": True}},
+                        }
+                    },
+                    "depends_on": {"nodes": ["source.shop.raw.orders"]},
+                },
+                "test.shop.accepted": {
+                    "resource_type": "test",
+                    "name": f"accepted_values_orders_status__{value}",
+                    "attached_node": model,
+                    "column_name": "status",
+                    "test_metadata": {
+                        "name": "accepted_values",
+                        "kwargs": {"values": [value]},
+                    },
+                    "config": {"enabled": True},
+                    "depends_on": {"nodes": [model]},
+                },
+            },
+            "sources": {
+                "source.shop.raw.orders": {
+                    "unique_id": "source.shop.raw.orders",
+                    "resource_type": "source",
+                    "name": "orders",
+                    "source_name": "raw",
+                    "package_name": "shop",
+                    "description": value,
+                    "depends_on": {"nodes": []},
+                }
+            },
+            "semantic_models": {
+                "semantic_model.shop.orders": {
+                    "unique_id": "semantic_model.shop.orders",
+                    "resource_type": "semantic_model",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "description": value,
+                    "depends_on": {"nodes": [model]},
+                }
+            },
+            "metrics": {
+                "metric.shop.paid": {
+                    "unique_id": "metric.shop.paid",
+                    "resource_type": "metric",
+                    "name": "paid",
+                    "package_name": "shop",
+                    "filter": {"where_sql_template": f"status = '{value}'"},
+                    "depends_on": {"nodes": ["semantic_model.shop.orders"]},
+                }
+            },
+        }
+        edit = SimpleNamespace(
+            path="models/orders.sql",
+            kind="model_sql",
+            op="upsert",
+            old_content_hash="h",
+        )
+        result = compose(
+            manifest,
+            plan=PlanInput("p1", [edit]),
+            full=True,
+            result_mode=ResultMode.VALUES_FREE,
+        )
+        envelope = to_envelope(result)
+        self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        assert _unknown_paths("lineage", envelope.data) == []
+        roles = {node["id"]: node["plan"]["role"] for node in envelope.data["nodes"]}
+        assert roles[model] == "edited"
+        assert roles["metric.shop.paid"] == "reached"
 
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).

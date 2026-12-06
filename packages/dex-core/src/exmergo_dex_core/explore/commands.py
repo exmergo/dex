@@ -3880,6 +3880,27 @@ def cmd_diagram(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         return env.error_for(exc)
 
 
+def cmd_lineage(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    from ..transform.commands import _for_plan_document
+    from ..transform.plans import PlanNotFoundError
+    from .lineage import lineage
+
+    try:
+        return to_envelope(
+            lineage(
+                engine,
+                getattr(args, "select", None) or [],
+                upstream=getattr(args, "upstream", None),
+                downstream=getattr(args, "downstream", None),
+                for_plan=getattr(args, "for_plan", None),
+                for_plan_document=_for_plan_document(args),
+                full=getattr(args, "full", False),
+            )
+        )
+    except (PlanNotFoundError, CacheUnreadableError, ValueError) as exc:
+        return env.error_for(exc)
+
+
 def cmd_cluster(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     try:
         return to_envelope(

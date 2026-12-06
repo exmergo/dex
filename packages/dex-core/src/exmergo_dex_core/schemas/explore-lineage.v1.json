@@ -1,0 +1,655 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/exmergo/dex/schemas/explore-lineage.v1.json",
+  "title": "dex explore lineage, data payload, version 1",
+  "description": "The project graph from the dbt manifest, with an optional plan's reach and evidence. Identifiers, codes and counts only: no warehouse value, no population rule text, no test argument.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "manifest",
+    "selection",
+    "nodes",
+    "edges",
+    "node_count",
+    "edge_count",
+    "elided_node_count",
+    "elided_edge_count",
+    "elided_test_count",
+    "elided_pii_count",
+    "schedule",
+    "full",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dex.explore.lineage"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "manifest": {
+      "type": "object",
+      "required": [
+        "project",
+        "dbt_version",
+        "generated_at",
+        "stale",
+        "newer_files"
+      ],
+      "properties": {
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dbt_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "newer_files": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "selection": {
+      "type": "object",
+      "required": [
+        "selectors",
+        "upstream",
+        "downstream",
+        "unmatched",
+        "selected_count"
+      ],
+      "properties": {
+        "selectors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "upstream": {
+          "$ref": "#/$defs/depth"
+        },
+        "downstream": {
+          "$ref": "#/$defs/depth"
+        },
+        "unmatched": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "selected_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      }
+    },
+    "node_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "edge_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_node_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_edge_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_test_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_pii_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "schedule": {
+      "type": "object",
+      "required": [
+        "read"
+      ],
+      "properties": {
+        "read": {
+          "type": "boolean"
+        },
+        "reason_code": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan": {
+      "$ref": "#/$defs/plan"
+    },
+    "full": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "result_mode": {
+      "const": "values_free"
+    },
+    "session_ceiling_cap": {
+      "type": "object",
+      "description": "The host's cap on the daily spend ceiling, stamped on every result while one is set."
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "depth": {
+      "description": "null: no walk; -1: unbounded; otherwise the number of hops.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "const": -1
+        },
+        {
+          "type": "integer",
+          "minimum": 1
+        }
+      ]
+    },
+    "kind": {
+      "enum": [
+        "source",
+        "seed",
+        "snapshot",
+        "model",
+        "semantic_model",
+        "metric"
+      ]
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "kind",
+        "package",
+        "path",
+        "materialization",
+        "selected",
+        "grain",
+        "population",
+        "pii",
+        "tests"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The manifest unique id."
+        },
+        "label": {
+          "type": "string",
+          "description": "The readable name; <name>.v<N> for a model version."
+        },
+        "kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "package": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "materialization": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "grain": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1
+            }
+          ]
+        },
+        "population": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "declared",
+                "form",
+                "filter_columns",
+                "parent"
+              ],
+              "properties": {
+                "declared": {
+                  "const": true
+                },
+                "form": {
+                  "enum": [
+                    "prose",
+                    "executable"
+                  ]
+                },
+                "filter_columns": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "parent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "pii": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "column",
+              "category",
+              "confidence",
+              "sources"
+            ],
+            "properties": {
+              "column": {
+                "type": "string"
+              },
+              "category": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "confidence": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "profile",
+                    "project"
+                  ]
+                },
+                "minItems": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "tests": {
+          "type": "object",
+          "required": [
+            "count",
+            "items"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "test",
+                  "column"
+                ],
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "generic",
+                      "singular",
+                      "unit",
+                      "freshness"
+                    ]
+                  },
+                  "test": {
+                    "type": "string"
+                  },
+                  "column": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "plan": {
+          "type": "object",
+          "required": [
+            "role"
+          ],
+          "properties": {
+            "role": {
+              "enum": [
+                "edited",
+                "reached",
+                "outside"
+              ]
+            },
+            "evidence": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/evidence"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "if": {
+            "properties": {
+              "role": {
+                "enum": [
+                  "edited",
+                  "reached"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "role",
+              "evidence"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "evidence"
+              ]
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "edge": {
+      "type": "object",
+      "required": [
+        "from",
+        "to",
+        "kind"
+      ],
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "ref",
+            "source",
+            "semantic_model",
+            "metric_input"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "check",
+        "state"
+      ],
+      "properties": {
+        "check": {
+          "enum": [
+            "comparison",
+            "build"
+          ]
+        },
+        "state": {
+          "enum": [
+            "compared",
+            "refused",
+            "built",
+            "unchecked"
+          ]
+        },
+        "verdict": {
+          "enum": [
+            "equivalent",
+            "as_expected",
+            "different",
+            "unexpected"
+          ]
+        },
+        "compared_at": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "result": {
+          "type": "string"
+        },
+        "invocation_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified_for_plan": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "compared"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "verdict"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": [
+                  "refused",
+                  "unchecked"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason_code"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "built"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "result",
+              "invocation_id",
+              "generated_at",
+              "verified_for_plan"
+            ]
+          }
+        }
+      ]
+    },
+    "plan": {
+      "type": "object",
+      "required": [
+        "plan_id",
+        "source",
+        "applied",
+        "reach",
+        "unplaced",
+        "counts"
+      ],
+      "properties": {
+        "plan_id": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "store",
+            "document"
+          ]
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "reach": {
+          "type": "object",
+          "required": [
+            "bounded",
+            "reason_codes"
+          ],
+          "properties": {
+            "bounded": {
+              "type": "boolean"
+            },
+            "reason_codes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "unplaced": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "counts": {
+          "type": "object",
+          "required": [
+            "roles",
+            "evidence"
+          ],
+          "properties": {
+            "roles": {
+              "type": "object",
+              "required": [
+                "edited",
+                "reached",
+                "outside"
+              ],
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "evidence": {
+              "type": "object",
+              "required": [
+                "compared",
+                "refused",
+                "built",
+                "unchecked"
+              ],
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
