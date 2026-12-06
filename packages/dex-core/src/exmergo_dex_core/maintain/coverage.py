@@ -15,8 +15,9 @@ What it counts, and against what:
   (a test file that reads it), ``unit`` (a unit test of that model),
   ``freshness`` (a source's declared check) and ``monitor`` (an Elementary
   history test, listed apart: it judges this run against earlier runs'
-  history, so it asserts neither the model nor any column (#1656)), with
-  each data test's severity. A disabled test counts nowhere but ``excluded``.
+  history, so it asserts neither the model nor any column (#1656)), and a
+  severity split of the data tests other than monitors. A disabled test
+  counts nowhere but ``excluded``.
 - **Downstream tests.** Data tests on the resources that read this one, listed
   apart and never counted toward its own coverage. A unit test on a downstream
   model is not one: it reads fixtures, not this resource.

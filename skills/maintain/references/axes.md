@@ -507,10 +507,10 @@ it refreshes stale and missing mutation scores, and that runs dbt (see below).
   `singular` (a test file that reads it), `unit` (a unit test on that model),
   `freshness` (a source's declared check) and `monitor` (an Elementary history
   test, which judges this run against earlier runs' history and asserts neither
-  the model nor any column) apart, and `severity` splits its data tests into
-  `error` and `warn`. A monitor counts toward no assertion figure: `tested` is
-  true when any own test other than a monitor exists, so a model whose only
-  tests are monitors reads `tested: false`.
+  the model nor any column) apart, and `severity` splits its data tests other
+  than monitors into `error` and `warn`. A monitor counts toward no assertion
+  figure: `tested` is true when any own test other than a monitor exists, so a
+  model whose only tests are monitors reads `tested: false`.
 - **Downstream.** `downstream_tests.count` is the data tests on the resources
   that read this one, and `on` names those resources. They never count as its
   own coverage. A unit test on a downstream model is not one: it reads fixtures.
