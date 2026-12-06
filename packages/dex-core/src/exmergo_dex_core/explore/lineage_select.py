@@ -139,9 +139,15 @@ def parse(selectors: Iterable[str]) -> list[list[Criterion]]:
     terms: list[list[Criterion]] = []
     for selector in selectors:
         for term in str(selector).split():
-            parts = [part for part in term.split(",") if part]
-            if parts:
-                terms.append([parse_part(part) for part in parts])
+            parts = term.split(",")
+            # An empty part (`,`, `a,`, `a,,b`) is malformed, never "no
+            # selection": read as nothing, it would widen to the whole graph.
+            if any(not part for part in parts):
+                raise LineageSelectorError(
+                    f"`{term}` has an empty part around a comma; a comma joins "
+                    "two selectors into an intersection"
+                )
+            terms.append([parse_part(part) for part in parts])
     return terms
 
 
@@ -164,6 +170,9 @@ def _fqn_matches(pattern: str, fqn: Sequence[str]) -> bool:
     if not fqn:
         return False
     wanted = pattern.split(".")
+    # A bare name matches the node's own name, the fqn's last part.
+    if len(wanted) == 1 and fnmatch.fnmatchcase(fqn[-1], pattern):
+        return True
     # dbt's fqn method matches a prefix of the fqn, or the fqn with its
     # package left off, part by part, each part a glob.
     for parts in (list(fqn), list(fqn[1:])):
@@ -191,15 +200,29 @@ def matches(criterion: Criterion, node: Any) -> bool:
     if method == "source":
         if node.kind != "source":
             return False
-        return _glob(value, node.source_name) or _glob(
-            value, f"{node.source_name}.{node.name}"
+        # dbt reads `source_name`, `source_name.table`, and either one with
+        # the package in front.
+        return any(
+            _glob(value, candidate)
+            for candidate in (
+                node.source_name,
+                f"{node.source_name}.{node.name}",
+                f"{node.package}.{node.source_name}",
+                f"{node.package}.{node.source_name}.{node.name}",
+            )
         )
     if method in ("metric", "semantic_model"):
-        return node.kind == method and _glob(value, node.name)
+        return node.kind == method and (
+            _glob(value, node.name) or _glob(value, f"{node.package}.{node.name}")
+        )
     if method == "tag":
         return any(_glob(value, tag) for tag in node.tags)
     if method == "path":
-        return _path_matches(value, node.path)
+        # dbt matches the file a node is defined in and the YAML that
+        # documents it.
+        return _path_matches(value, node.path) or _path_matches(
+            value, getattr(node, "patch_path", None)
+        )
     if method == "package":
         return _glob(value, node.package)
     if method == "resource_type":

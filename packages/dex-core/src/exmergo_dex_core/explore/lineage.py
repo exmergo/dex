@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 from ..cache import match_identifier
 from ..dbt_project import manifest_node_label, strip_relation_quoting
 from ..errors import PrerequisiteError
-from ..manifest_paths import posix
+from ..manifest_paths import patch_file, posix
 from . import lineage_select as select_mod
 
 if TYPE_CHECKING:
@@ -66,6 +66,10 @@ EDGE_CAP = 400
 TEST_CAP = 12
 PII_CAP = 12
 
+#: dbt statuses that mean a node was built, and those that mean it was not run.
+BUILT_STATUSES = frozenset({"success", "pass", "warn"})
+SKIPPED_STATUSES = frozenset({"skipped", "skip"})
+
 #: Comparison statuses that are a verdict, and those that say nothing ran.
 VERDICTS = frozenset({"equivalent", "as_expected", "different", "unexpected"})
 
@@ -75,6 +79,8 @@ REASON_CODES = (
     "plan_unapplied",
     "no_build_after_apply",
     "never_built",
+    "skipped",
+    "build_failed",
     "ephemeral",
     "not_built_by_dbt",
     "evidence_not_in_document",
@@ -98,6 +104,8 @@ class LineageNode:
     source_name: str | None
     materialization: str | None
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
+    #: The YAML file documenting the node, where one does.
+    patch_path: str | None = None
 
 
 @dataclass
@@ -185,6 +193,11 @@ def read_graph(manifest: Mapping[str, Any]) -> LineageGraph:
                 else None
             ),
             raw=dict(node),
+            patch_path=(
+                patch_file(node["patch_path"])
+                if isinstance(node.get("patch_path"), str)
+                else None
+            ),
         )
     seen: set[tuple[str, str]] = set()
     for unique_id, node in graph.nodes.items():
@@ -231,11 +244,10 @@ def _attached_tests(
         kind = data_test_kind(dict(test))
         if kind == "generic":
             targets = generic_test_targets(dict(test))
-            metadata = test.get("test_metadata") or {}
-            kwargs = metadata.get("kwargs") if isinstance(metadata, Mapping) else None
-            column = test.get("column_name") or (
-                kwargs.get("column_name") if isinstance(kwargs, Mapping) else None
-            )
+            # The structured attachment column only: a model-level test keeps
+            # its arguments in `test_metadata.kwargs`, where a `column_name`
+            # can be an authored expression carrying literals.
+            column = test.get("column_name")
             item = {
                 "kind": "generic",
                 "test": generic_test_name(dict(test)),
@@ -379,6 +391,7 @@ class PlanOverlay:
     roles: dict[str, str]
     evidence: dict[str, list[dict[str, Any]]]
     unplaced: list[str]
+    not_drawn: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     def summary(self) -> dict[str, Any]:
@@ -395,6 +408,7 @@ class PlanOverlay:
             "applied": self.applied,
             "reach": {"bounded": self.bounded, "reason_codes": self.reason_codes},
             "unplaced": self.unplaced,
+            "not_drawn": self.not_drawn,
             "counts": {"roles": roles, "evidence": states},
         }
 
@@ -474,15 +488,36 @@ def plan_overlay(
     from ..transform.finding_attribution import plan_reach
 
     reach = plan_reach(edits, manifest)
-    roots = {uid for uid in reach.roots if uid in graph.nodes}
-    placed = {graph.nodes[uid].path for uid in reach.roots if uid in graph.nodes}
-    placed |= {
-        posix(str(patch).split("://", 1)[-1])
-        for uid in reach.roots
-        if uid in graph.nodes
-        for patch in [graph.nodes[uid].raw.get("patch_path")]
-        if isinstance(patch, str)
+    meta = manifest.get("metadata")
+    project = str(meta.get("project_name") or "") if isinstance(meta, Mapping) else ""
+
+    def owned(uid: str) -> bool:
+        # A plan edits its own project's files: an installed package can hold
+        # a file at the same relative path, which is not the one edited.
+        node = graph.nodes.get(uid)
+        return node is not None and (not project or node.package == project)
+
+    roots = {uid for uid in reach.roots if owned(uid)}
+    # A delete leaves the reach unbounded, but the node it removes is still
+    # in the manifest until the next parse, and it is the one edited.
+    deleted = {
+        posix(str(getattr(edit, "path", "")))
+        for edit in edits
+        if _edit_op(edit) == "delete"
     }
+    roots |= {
+        uid for uid, node in graph.nodes.items() if owned(uid) and node.path in deleted
+    }
+    placed = {graph.nodes[uid].path for uid in roots}
+    placed |= {graph.nodes[uid].patch_path for uid in roots}
+    # A test or an analysis is no graph node: its edit is listed, not drawn.
+    not_drawn = sorted(
+        {
+            posix(str(getattr(edit, "path", "")))
+            for edit in edits
+            if _edit_kind(edit) in ("test_sql", "analysis_sql")
+        }
+    )
     bounded = reach.reached is not None
     reasons = [] if bounded else _unbounded_reasons(edits, {p for p in placed if p})
     if bounded:
@@ -515,18 +550,40 @@ def plan_overlay(
         builds = results.nodes
         verified = _verified_invocations(results.runs, plan_id)
 
+    label_count: dict[str, int] = {}
+    for node in graph.nodes.values():
+        label_count[node.label] = label_count.get(node.label, 0) + 1
+    unique_labels = {label for label, count in label_count.items() if count == 1}
+    stems: dict[str, list[str]] = {}
+    for uid, node in graph.nodes.items():
+        if node.kind == "model" and node.path:
+            stems.setdefault(Path(node.path).stem, []).append(uid)
     evidence: dict[str, list[dict[str, Any]]] = {}
     for uid, role in roles.items():
         if role == "outside":
             continue
         node = graph.nodes[uid]
         entries: list[dict[str, Any]] = []
+        stem = Path(node.path).stem if node.path else None
         comparison = _comparison_entry(
-            node, comparisons, stored, edited=role == "edited"
+            node,
+            comparisons,
+            stored,
+            edited=role == "edited",
+            stem=stem if stem and stems.get(stem) == [uid] else None,
         )
         if comparison is not None:
             entries.append(comparison)
-        entries.append(_build_entry(node, stored, applied_at, builds, verified))
+        entries.append(
+            _build_entry(
+                node,
+                stored,
+                applied_at,
+                builds,
+                verified,
+                label_unique=node.label in unique_labels,
+            )
+        )
         evidence[uid] = entries
     if stored is None:
         notes.append(
@@ -544,6 +601,7 @@ def plan_overlay(
         roles=roles,
         evidence=evidence,
         unplaced=unplaced,
+        not_drawn=not_drawn,
         notes=notes,
     )
 
@@ -551,9 +609,23 @@ def plan_overlay(
 def _comparisons(stored: Any | None) -> dict[str, dict[str, Any]]:
     if stored is None:
         return {}
-    from ..transform.commands import refactor_comparison_states
-
-    return {state["model"]: state for state in refactor_comparison_states(stored) or []}
+    # The states `transform apply` reports (`refactor_comparison_states`),
+    # read here without importing the transform command module.
+    models = getattr(stored, "refactor_models", None) or {}
+    recorded = getattr(stored, "comparisons", None) or {}
+    states: dict[str, dict[str, Any]] = {}
+    for model in set(models) | set(recorded):
+        verdict = recorded.get(model)
+        states[model] = (
+            {
+                "status": verdict.get("status"),
+                "reason_code": verdict.get("reason_code"),
+                "compared_at": verdict.get("compared_at"),
+            }
+            if verdict
+            else {"status": "not_compared"}
+        )
+    return states
 
 
 def _comparison_entry(
@@ -562,6 +634,7 @@ def _comparison_entry(
     stored: Any | None,
     *,
     edited: bool,
+    stem: str | None = None,
 ) -> dict[str, Any] | None:
     """The comparison check, where one applies to this node.
 
@@ -579,7 +652,15 @@ def _comparison_entry(
         if not edited:
             return None
         return {**base, "state": "unchecked", "reason_code": "evidence_not_in_document"}
-    state = comparisons.get(node.label) or comparisons.get(node.name)
+    # Keyed by the model as the compare named it: its label, its file stem
+    # (`orders_v2`, where only this node has it), or for an unversioned
+    # model its name. A bare name never lends a verdict to a version.
+    versioned = node.raw.get("version") not in (None, "")
+    state = (
+        comparisons.get(node.label)
+        or (comparisons.get(stem) if stem else None)
+        or (None if versioned else comparisons.get(node.name))
+    )
     if state is None or (not edited and state.get("status") == "not_compared"):
         return None
     status = state.get("status")
@@ -603,6 +684,8 @@ def _build_entry(
     applied_at: datetime | None,
     builds: Mapping[str, tuple[dict, Any]],
     verified: Mapping[str, set[str]],
+    *,
+    label_unique: bool = True,
 ) -> dict[str, Any]:
     base = {"check": "build"}
     if node.kind not in BUILT_KINDS:
@@ -617,20 +700,51 @@ def _build_entry(
     if found is None:
         return {**base, "state": "unchecked", "reason_code": "never_built"}
     row, run = found
-    ran_at = _parse_time(getattr(run, "generated_at", None))
+    # The node's own execution, not the run's artifact stamp, which dbt writes
+    # when the whole invocation ends: a node run before the apply, in an
+    # invocation that finished after it, built the prior state.
+    finished = _execution_end(row) or getattr(run, "generated_at", None)
+    ran_at = _parse_time(finished)
     if ran_at is None or ran_at < applied_at:
         return {**base, "state": "unchecked", "reason_code": "no_build_after_apply"}
+    status = str(row.get("status") or "unknown").lower()
     invocation = getattr(run, "invocation_id", None)
+    if status in SKIPPED_STATUSES:
+        return {
+            **base,
+            "state": "unchecked",
+            "reason_code": "skipped",
+            "result": status,
+        }
+    if status not in BUILT_STATUSES:
+        return {
+            **base,
+            "state": "unchecked",
+            "reason_code": "build_failed",
+            "result": status,
+        }
     return {
         **base,
         "state": "built",
-        "result": str(row.get("status") or "unknown"),
+        "result": status,
         "invocation_id": invocation,
         "generated_at": getattr(run, "generated_at", None) or None,
+        "completed_at": finished,
+        # Sweeps record model labels; a label two nodes share names neither.
         "verified_for_plan": bool(
-            invocation and node.label in verified.get(str(invocation), set())
+            label_unique
+            and invocation
+            and node.label in verified.get(str(invocation), set())
         ),
     }
+
+
+def _execution_end(row: Mapping[str, Any]) -> str | None:
+    for timing in row.get("timing") or ():
+        if isinstance(timing, Mapping) and timing.get("name") == "execute":
+            completed = timing.get("completed_at")
+            return str(completed) if completed else None
+    return None
 
 
 # --- the command -----------------------------------------------------------
@@ -773,11 +887,13 @@ def lineage(
     plan: PlanInput | None = None
     if for_plan is not None:
         stored = engine.require_full_store("reading a plan").load_plan(for_plan)
+        _same_project(engine, stored.project_dir, project_dir, stored.plan_id)
         plan = PlanInput(str(for_plan), list(stored.edits), stored, project_dir)
     elif for_plan_document is not None:
         from ..transform.portable import verify_plan_document
 
         document = verify_plan_document(for_plan_document)
+        _same_project(engine, document.project_dir, project_dir, document.plan_id)
         plan = PlanInput(document.plan_id, list(document.edits), None, project_dir)
     notes: list[str] = []
     cache = _readable_cache(engine, notes)
@@ -794,6 +910,67 @@ def lineage(
     )
     result.notes[:0] = notes
     return result
+
+
+def _same_project(
+    engine: DexEngine, plan_dir: str | None, project_dir: Path, plan_id: str
+) -> None:
+    """Refuse a plan written for another project than the one whose manifest
+    is read: its edit paths are relative to its own project, and matched
+    against another they name another project's files."""
+
+    from ..errors import RequestError
+
+    root = getattr(engine, "repo_root", None)
+    if root is None or not plan_dir:
+        return
+    planned = (Path(root) / plan_dir).resolve()
+    if planned != project_dir.resolve():
+        raise RequestError(
+            f"plan {plan_id} was made for the project at `{plan_dir}`, and this "
+            "repository's dbt project is another one: lineage reads one manifest, "
+            "so run it where the plan's project is configured"
+        )
+
+
+def cmd_lineage(args: Any, engine: DexEngine) -> Any:
+    """The CLI shim: arguments in, one envelope out.
+
+    Here rather than beside the other explore shims, whose module carries the
+    SQL machinery: lineage parses no SQL, so it runs on a base install, ahead
+    of the dialect gate. Through the engine, so a refusal in values-free mode
+    carries the mode's stable code.
+    """
+
+    from .. import envelope as env
+    from ..errors import DexError
+    from ..results import to_envelope
+    from ..transform.native_semantic import read_payload_file
+
+    try:
+        document = None
+        path = getattr(args, "for_plan_file", None)
+        if path is not None:
+            if not str(path).strip():
+                raise select_mod.LineageSelectorError(
+                    "empty --for-plan-file; pass the plan document's path (or `-` "
+                    "for stdin), or omit the flag"
+                )
+            import sys
+
+            document = sys.stdin.read() if path == "-" else read_payload_file(path)
+        return to_envelope(
+            engine.lineage(
+                getattr(args, "select", None) or [],
+                upstream=getattr(args, "upstream", None),
+                downstream=getattr(args, "downstream", None),
+                for_plan=getattr(args, "for_plan", None),
+                for_plan_document=document,
+                full=getattr(args, "full", False),
+            )
+        )
+    except (DexError, ValueError) as exc:
+        return env.error_for(exc)
 
 
 def _request(
@@ -1007,6 +1184,7 @@ __all__ = [
     "LineageNode",
     "PlanInput",
     "PlanOverlay",
+    "cmd_lineage",
     "compose",
     "lineage",
     "plan_overlay",

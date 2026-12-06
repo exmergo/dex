@@ -960,6 +960,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].plan.evidence[].result",
         "[].plan.evidence[].invocation_id",
         "[].plan.evidence[].generated_at",
+        "[].plan.evidence[].completed_at",
         "[].plan.evidence[].verified_for_plan",
     )
     | _under("edges", "[]", "[].from", "[].to", "[].kind")
@@ -974,6 +975,8 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         ".reach.reason_codes[]",
         ".unplaced",
         ".unplaced[]",
+        ".not_drawn",
+        ".not_drawn[]",
         ".counts",
         ".counts.roles",
         ".counts.roles.edited",

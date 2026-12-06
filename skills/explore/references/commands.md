@@ -292,16 +292,20 @@ and reached node lists one `evidence` entry per check that applies to it:
 | `comparison` | `compared` | `transform compare` recorded a verdict (`equivalent`, `as_expected`, `different`, `unexpected`) |
 | `comparison` | `refused` | the compare returned `not_checked`; `reason_code` is its code |
 | `comparison` | `unchecked` | a rewritten model nobody compared: `not_compared` |
-| `build` | `built` | the latest dated run started after the plan was applied; `result` is dbt's status, `verified_for_plan` true where a `--verify --for-plan` sweep judged it |
-| `build` | `unchecked` | `plan_unapplied`, `no_build_after_apply`, `never_built`, `ephemeral`, or `not_built_by_dbt` (a semantic model or metric) |
+| `build` | `built` | in the latest dated run that attempted it, the node's own execution finished after the plan was applied, with `success`, `pass` or `warn`; `verified_for_plan` is true where a `--verify --for-plan` sweep judged it |
+| `build` | `unchecked` | `plan_unapplied`, `no_build_after_apply`, `never_built`, `skipped`, `build_failed` (with dbt's `result`), `ephemeral`, or `not_built_by_dbt` (a semantic model or metric) |
 
 A node nothing checked reads `unchecked` with its reason. Never report it as
 verified. A macro, project, semantic-YAML or delete edit makes
 `data.plan.reach.bounded` false, and every node is then `reached`. A model the
 plan creates has no node until the manifest is parsed again, so it is listed
-under `data.plan.unplaced`. `--for-plan-file` takes an exported plan document,
-which carries edits and no evidence: every check reads
-`evidence_not_in_document`.
+under `data.plan.unplaced`. An edited test or analysis is no graph node: it is
+listed under `data.plan.not_drawn`. Only files of the project that owns the plan
+are matched, so a package file at the same path is not edited. A plan made for
+another dbt project than the configured one is refused. `--for-plan-file` takes
+an exported plan document, which carries edits and no evidence: each check that
+applies reads `evidence_not_in_document`, while a semantic model, a metric or an
+ephemeral model keeps its own reason (`not_built_by_dbt`, `ephemeral`).
 
 Use `lineage` for "what is above or below this node, and what did the change
 reach". Use `explore diagram` for how tables join, and `transform references` for

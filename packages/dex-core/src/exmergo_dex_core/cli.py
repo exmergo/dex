@@ -2003,6 +2003,12 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             from .explore.semantic.commands import cmd_semantic
 
             return cmd_semantic(args, engine)
+        # `lineage` reads the manifest and parses no SQL, so it runs on a base
+        # install too, ahead of the dialect gate.
+        if args.subcommand == "lineage":
+            from .explore.lineage import cmd_lineage
+
+            return cmd_lineage(args, engine)
 
         ensure_dialect_available()
         from .explore import commands as explore_cmds
@@ -2013,7 +2019,6 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "relationships": explore_cmds.cmd_relationships,
             "map": explore_cmds.cmd_map,
             "diagram": explore_cmds.cmd_diagram,
-            "lineage": explore_cmds.cmd_lineage,
             "query": explore_cmds.cmd_query,
             "cluster": explore_cmds.cmd_cluster,
         }

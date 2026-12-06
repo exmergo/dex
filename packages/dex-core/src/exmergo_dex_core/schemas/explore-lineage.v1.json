@@ -511,6 +511,12 @@
         },
         "verified_for_plan": {
           "type": "boolean"
+        },
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -526,17 +532,38 @@
           "then": {
             "required": [
               "verdict"
-            ]
+            ],
+            "properties": {
+              "check": {
+                "const": "comparison"
+              }
+            }
           }
         },
         {
           "if": {
             "properties": {
               "state": {
-                "enum": [
-                  "refused",
-                  "unchecked"
-                ]
+                "const": "refused"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason_code"
+            ],
+            "properties": {
+              "check": {
+                "const": "comparison"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "unchecked"
               }
             }
           },
@@ -559,8 +586,30 @@
               "result",
               "invocation_id",
               "generated_at",
+              "completed_at",
               "verified_for_plan"
-            ]
+            ],
+            "properties": {
+              "check": {
+                "const": "build"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "check": {
+                "const": "comparison"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "result"
+              ]
+            }
           }
         }
       ]
@@ -573,7 +622,8 @@
         "applied",
         "reach",
         "unplaced",
-        "counts"
+        "counts",
+        "not_drawn"
       ],
       "properties": {
         "plan_id": {
@@ -647,9 +697,49 @@
             }
           },
           "additionalProperties": false
+        },
+        "not_drawn": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Edited files that are no graph node (a test, an analysis)."
         }
       },
       "additionalProperties": false
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "plan"
+        ]
+      },
+      "then": {
+        "properties": {
+          "nodes": {
+            "items": {
+              "required": [
+                "plan"
+              ]
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "nodes": {
+            "items": {
+              "not": {
+                "required": [
+                  "plan"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

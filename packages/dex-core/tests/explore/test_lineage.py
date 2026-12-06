@@ -541,8 +541,14 @@ def test_build_evidence_reads_a_run_after_the_plan_was_applied():
         "result": "success",
         "invocation_id": "inv-1",
         "generated_at": "2026-12-05T10:00:00Z",
+        "completed_at": "2026-12-05T10:00:00Z",
         "verified_for_plan": True,
     }
+    # A label two nodes share names neither in a sweep's scope.
+    shared = lineage_mod._build_entry(
+        node, stored, applied, builds, {"inv-1": {"fct_orders"}}, label_unique=False
+    )
+    assert shared["verified_for_plan"] is False
     later = applied + timedelta(hours=2)
     stale = lineage_mod._build_entry(node, stored, later, builds, {})
     assert stale["reason_code"] == "no_build_after_apply"
@@ -760,3 +766,257 @@ def test_lineage_never_opens_a_connection_even_for_a_plan(demo, capsys, monkeypa
     unreachable_warehouse(monkeypatch)
     for argv in ((), ("--for-plan", "plin1"), ("--select", "+metric:revenue")):
         assert _lineage(demo, capsys, *argv)["status"] == "ok", argv
+
+
+def test_a_node_executed_before_the_apply_is_not_built_by_a_run_that_ended_after():
+    graph = read_graph(_manifest())
+    node = graph.nodes["model.shop.fct_orders"]
+    applied = datetime(2026, 12, 5, 9, tzinfo=UTC)
+    row = {
+        "status": "success",
+        "timing": [
+            {"name": "compile", "completed_at": "2026-12-05T08:58:00Z"},
+            {"name": "execute", "completed_at": "2026-12-05T08:59:00Z"},
+        ],
+    }
+    run = SimpleNamespace(generated_at="2026-12-05T09:30:00Z", invocation_id="inv")
+    entry = lineage_mod._build_entry(
+        node, _plan(applied_at=applied.isoformat()), applied, {node.id: (row, run)}, {}
+    )
+    assert entry["reason_code"] == "no_build_after_apply"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"), [("skipped", "skipped"), ("error", "build_failed")]
+)
+def test_a_skipped_or_failed_node_is_not_built(status, reason):
+    graph = read_graph(_manifest())
+    node = graph.nodes["model.shop.fct_orders"]
+    applied = datetime(2026, 12, 5, 9, tzinfo=UTC)
+    run = SimpleNamespace(generated_at="2026-12-05T10:00:00Z", invocation_id="inv")
+    entry = lineage_mod._build_entry(
+        node,
+        _plan(applied_at=applied.isoformat()),
+        applied,
+        {node.id: ({"status": status}, run)},
+        {},
+    )
+    assert entry == {
+        "check": "build",
+        "state": "unchecked",
+        "reason_code": reason,
+        "result": status,
+    }
+
+
+def test_package_qualified_fqn_leaf_and_yaml_path_selectors():
+    manifest = _manifest()
+    manifest["nodes"]["model.shop.fct_orders"]["patch_path"] = (
+        "shop://models/marts/schema.yml"
+    )
+    graph = read_graph(manifest)
+    assert _select(graph, "source:shop.raw.orders") == {"source.shop.raw.orders"}
+    assert _select(graph, "metric:shop.revenue") == {"metric.shop.revenue"}
+    assert _select(graph, "semantic_model:shop.orders") == {
+        "semantic_model.shop.orders"
+    }
+    assert _select(graph, "fqn:fct_orders") == {"model.shop.fct_orders"}
+    assert _select(graph, "path:models/marts/schema.yml") == {"model.shop.fct_orders"}
+
+
+@pytest.mark.parametrize("selector", [",", "stg_orders,", "a,,b"])
+def test_an_empty_intersection_part_is_refused(selector):
+    with pytest.raises(select_mod.LineageSelectorError, match="empty part"):
+        select_mod.parse([selector])
+
+
+def test_a_model_level_test_shows_no_column_from_its_arguments():
+    manifest = _manifest()
+    test = manifest["nodes"]["test.shop.unique_order_id.abc123"]
+    test.pop("column_name")
+    test["test_metadata"]["kwargs"]["column_name"] = "coalesce(order_id, 'SENTINEL')"
+    items = read_graph(manifest).tests["model.shop.fct_orders"]
+    assert {"kind": "generic", "test": "unique", "column": None} in items
+    assert "SENTINEL" not in json.dumps(items)
+
+
+def test_a_package_file_at_the_same_path_is_not_edited():
+    manifest = _manifest()
+    _, node = _model("stg_orders", [], path="models/staging/stg_orders.sql")
+    node.update(unique_id="model.shared.stg_orders", package_name="shared")
+    manifest["nodes"]["model.shared.stg_orders"] = node
+    graph = read_graph(manifest)
+    overlay = plan_overlay(
+        graph,
+        manifest,
+        plan_id="p1",
+        edits=[_edit("models/staging/stg_orders.sql")],
+        stored=_plan(),
+        project_dir=None,
+    )
+    assert overlay.roles["model.shop.stg_orders"] == "edited"
+    assert overlay.roles["model.shared.stg_orders"] == "outside"
+
+
+def test_a_deleted_model_is_edited_and_a_test_edit_is_listed_not_drawn():
+    manifest = _manifest()
+    graph = read_graph(manifest)
+    overlay = plan_overlay(
+        graph,
+        manifest,
+        plan_id="p1",
+        edits=[
+            _edit("models/marts/rpt_legacy.sql", op="delete"),
+            _edit("tests/assert_no_negatives.sql", kind="test_sql"),
+        ],
+        stored=_plan(),
+        project_dir=None,
+    )
+    assert overlay.roles["model.shop.rpt_legacy"] == "edited"
+    assert overlay.bounded is False and "delete" in overlay.reason_codes
+    assert overlay.not_drawn == ["tests/assert_no_negatives.sql"]
+
+
+def test_a_versioned_model_takes_its_verdict_by_stem_never_by_bare_name():
+    manifest = _manifest()
+    graph = read_graph(manifest)
+    stored = _plan(
+        refactor_models={"dim_customers_v2": "none", "dim_customers": "none"},
+        comparisons={
+            "dim_customers_v2": {"status": "not_checked", "reason_code": "plan_stale"},
+            "dim_customers": {"status": "equivalent"},
+        },
+    )
+    overlay = plan_overlay(
+        graph,
+        manifest,
+        plan_id="p1",
+        edits=[
+            _edit("models/marts/dim_customers_v1.sql"),
+            _edit("models/marts/dim_customers_v2.sql"),
+        ],
+        stored=stored,
+        project_dir=None,
+    )
+    v2 = overlay.evidence["model.shop.dim_customers.v2"][0]
+    assert v2["state"] == "refused" and v2["reason_code"] == "plan_stale"
+    v1 = overlay.evidence["model.shop.dim_customers.v1"]
+    assert all(entry["check"] == "build" for entry in v1)
+
+
+def test_a_plan_made_for_another_project_is_refused(demo, capsys):
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit, TransformPlan
+
+    plan = TransformPlan(
+        plan_id="pother",
+        created_at=datetime.now(UTC).isoformat(),
+        intent="elsewhere",
+        project_dir="other/dbt",
+        edits=[
+            PlanEdit(
+                path="models/staging/stg_orders.sql",
+                kind=EditKind.MODEL_SQL,
+                new_content="select 1",
+            )
+        ],
+    )
+    engine = DexEngine.from_repo(demo)
+    try:
+        engine.require_full_store("test").save_plan(plan)
+    finally:
+        engine.close()
+    refused = _lineage(demo, capsys, "--for-plan", "pother")
+    assert refused["status"] == "error"
+    assert "other/dbt" in refused["errors"][0]
+
+
+def test_a_selector_refusal_in_values_free_mode_carries_a_stable_code(demo, capsys):
+    refused = _lineage(demo, capsys, "--select", "state:modified", "--values-free")
+    assert refused["status"] == "error"
+    assert refused["data"].get("code")
+
+
+def test_the_schema_holds_evidence_to_its_check_and_nodes_to_the_plan():
+    jsonschema = pytest.importorskip("jsonschema")
+    validator = jsonschema.Draft202012Validator(lineage_mod.schema())
+    node = {
+        "id": "model.a.b",
+        "label": "b",
+        "kind": "model",
+        "package": "a",
+        "path": None,
+        "materialization": None,
+        "selected": False,
+        "grain": None,
+        "population": None,
+        "pii": [],
+        "tests": {"count": 0, "items": []},
+    }
+    base = {
+        "schema": "dex.explore.lineage",
+        "schema_version": 1,
+        "manifest": {
+            "project": None,
+            "dbt_version": None,
+            "generated_at": None,
+            "stale": False,
+            "newer_files": 0,
+        },
+        "selection": {
+            "selectors": [],
+            "upstream": None,
+            "downstream": None,
+            "unmatched": [],
+            "selected_count": 0,
+        },
+        "nodes": [node],
+        "edges": [],
+        "node_count": 1,
+        "edge_count": 0,
+        "elided_node_count": 0,
+        "elided_edge_count": 0,
+        "elided_test_count": 0,
+        "elided_pii_count": 0,
+        "schedule": {"read": False, "reason_code": "orchestration_not_configured"},
+        "full": False,
+        "notes": [],
+    }
+    assert validator.is_valid(base)
+    plan = {
+        "plan_id": "p",
+        "source": "store",
+        "applied": False,
+        "reach": {"bounded": True, "reason_codes": []},
+        "unplaced": [],
+        "not_drawn": [],
+        "counts": {
+            "roles": {"edited": 1, "reached": 0, "outside": 0},
+            "evidence": {"compared": 0, "refused": 0, "built": 0, "unchecked": 0},
+        },
+    }
+    # A plan with a node carrying no role, and a role with no plan, both fail.
+    assert not validator.is_valid(base | {"plan": plan})
+    assert not validator.is_valid(
+        base | {"nodes": [node | {"plan": {"role": "outside"}}]}
+    )
+    edited = node | {
+        "plan": {
+            "role": "edited",
+            "evidence": [
+                {"check": "build", "state": "compared", "verdict": "equivalent"}
+            ],
+        }
+    }
+    assert not validator.is_valid(base | {"plan": plan, "nodes": [edited]})
+
+
+def test_lineage_runs_without_the_dialect_engine(demo, capsys, monkeypatch):
+    import exmergo_dex_core.cli as cli_mod
+    from exmergo_dex_core.errors import PrerequisiteError
+
+    def _absent() -> None:
+        raise PrerequisiteError("the [sql] extra is not installed")
+
+    monkeypatch.setattr(cli_mod, "ensure_dialect_available", _absent)
+    assert _lineage(demo, capsys)["status"] == "ok"
