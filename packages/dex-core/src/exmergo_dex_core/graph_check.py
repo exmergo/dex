@@ -55,7 +55,7 @@ from pydantic import Field
 
 from . import model_versions as mv
 from .dbt_project import DbtProjectView, node_files, node_name
-from .errors import PrerequisiteError, RequestError
+from .errors import DexError, PrerequisiteError, RequestError
 from .node_ids import NodeIds, manifest_node_label
 from .results import Result, to_envelope
 
@@ -100,8 +100,11 @@ _CAP = 100
 _SNAPSHOT_BLOCK = re.compile(r"\{%-?\s*snapshot\s+([A-Za-z_][A-Za-z0-9_]*)")
 
 
-class GraphFileError(ValueError):
-    """A graph file could not be read; the message names what was wrong."""
+class GraphFileError(DexError, ValueError):
+    """A graph file could not be read; the message names what was wrong.
+
+    A ``ValueError`` too, as dagster-dex's ``ArtifactError`` is, so a writer's
+    side that already catches one reads the other the same way."""
 
 
 # --- the graph file ---------------------------------------------------------------
