@@ -324,6 +324,10 @@ def billed_handshake(
             *upper_bound_notes(upper_bounds, per_table),
             *_unpriced_notes(unpriced),
             *_unpriced_gap_notes(unpriced, unpriced_codes),
+            # Where the warehouse's idle tail, not the work, sets the price,
+            # the advice the cost ask gives names it and how to shorten it
+            # (#1672). Nothing here changes the estimate or the ceiling.
+            *_tail_advice(uptime, estimate, per_table),
         ]
         if not explained:
             raise
@@ -397,6 +401,16 @@ def billed_handshake(
         raise
     if uptime is not None:
         uptime.admit()
+
+
+def _tail_advice(
+    uptime: Any, estimate: float, per_table: dict[str, float] | None
+) -> list[str]:
+    """The idle-tail advice for a refusal, where the connector gives one."""
+
+    advise = getattr(uptime, "estimate_advice", None)
+    advice = advise(estimate, per_table, refusal=True) if advise is not None else None
+    return [advice] if advice else []
 
 
 def _unpriced_notes(unpriced: dict[str, Any] | None) -> list[str]:
