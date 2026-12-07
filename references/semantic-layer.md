@@ -1195,7 +1195,7 @@ for it has been read for that dialect:
 | connector | |
 |---|---|
 | DuckDB, BigQuery, Snowflake, Postgres, Redshift | supported |
-| Databricks | refused: SLayer buckets a timestamp with Spark's `TRUNC`, which answers NULL below a week, and renders a median with `PERCENTILE_APPROX`; both run and return wrong numbers |
+| Databricks | refused: SLayer buckets a timestamp with Spark's `TRUNC`, which answers NULL below a week, and (with a sqlglot before 30.34) renders a median with `PERCENTILE_APPROX`; both run and return wrong numbers |
 | ClickHouse | refused: SLayer probes the server through a live client while preparing a correlated semi-join, which a dry run would not survive |
 | Trino | refused: SLayer has a Trino dialect, but no golden of its rendered SQL has been read yet |
 

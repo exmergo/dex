@@ -112,8 +112,9 @@ EXCLUDED: dict[str, str] = {
     "databricks": (
         "SLayer renders a Databricks time bucket with Spark's TRUNC, which knows "
         "only year, quarter, month and week and answers NULL for a day, hour, "
-        "minute or second grain, and it renders a median with PERCENTILE_APPROX, "
-        "an approximation; either would run and return the wrong numbers"
+        "minute or second grain, and with a sqlglot before 30.34 it renders a "
+        "median with PERCENTILE_APPROX, an approximation; either would run and "
+        "return the wrong numbers"
     ),
     "clickhouse": (
         "SLayer probes a ClickHouse server's profile through a live client while "

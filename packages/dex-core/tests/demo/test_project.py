@@ -60,7 +60,7 @@ REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 # project, the history and the incident they give (the counts below, the tour),
 # then update the value.
 GOLDEN_PROJECT_DIGEST = (
-    "721d5a7c3decde07ca2d130187467af0387a39e172a69a6a4586067d4d72b072"
+    "9eb7492b13bc1fab2c8f80bda19e7baed2cbaa7ed83ee99a399cdd0a40f0d1f4"
 )
 GOLDEN_HISTORY_DIGEST = (
     "a115bd32616bd242c2b21f33f0e8557593952e3610718c45198fb978b187aad4"
