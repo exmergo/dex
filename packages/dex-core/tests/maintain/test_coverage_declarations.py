@@ -48,10 +48,18 @@ def _test(
     enabled=True,
     namespace=None,
     claim=None,
+    macros=(),
 ) -> dict:
     config: dict[str, Any] = {"severity": "ERROR", "enabled": enabled}
     if claim is not None:
         config["meta"] = {"dex": {"claim": claim}}
+    depends: dict[str, Any] = {
+        # A name, or a full unique id (a package's or a seed's), as dbt
+        # resolves the test's `to` into its dependencies.
+        "nodes": [r if r.count(".") >= 2 else _uid(r) for r in (reads or [on])]
+    }
+    if macros:
+        depends["macros"] = list(macros)
     return {
         "resource_type": "test",
         "name": f"{test}_{on}_{column}",
@@ -64,19 +72,22 @@ def _test(
             "kwargs": kwargs or {},
         },
         "config": config,
-        # A name, or a full unique id (a package's or a seed's), as dbt
-        # resolves the test's `to` into its dependencies.
-        "depends_on": {
-            "nodes": [r if r.count(".") >= 2 else _uid(r) for r in (reads or [on])]
-        },
+        "depends_on": depends,
     }
 
 
-def _manifest(models: list[dict], tests: list[dict] = ()) -> dict:
+def _manifest(
+    models: list[dict],
+    tests: list[dict] = (),
+    macros: dict[str, dict] | None = None,
+) -> dict:
     nodes = {_uid(m["name"]): m for m in models}
     for i, test in enumerate(tests):
         nodes[f"test.{PROJECT}.t{i}"] = test
-    return {"metadata": {"project_name": PROJECT}, "nodes": nodes}
+    manifest: dict[str, Any] = {"metadata": {"project_name": PROJECT}, "nodes": nodes}
+    if macros is not None:
+        manifest["macros"] = macros
+    return manifest
 
 
 def _run(manifest: dict, **kw) -> dict:
@@ -1411,3 +1422,100 @@ def test_a_grain_unique_with_a_stale_claim_still_checks_it_by_kind_and_column() 
     assert out["stale_claims"] == [
         {"model": "orders", "test": "unique", "column": "order_id", "claim": stale}
     ]
+
+
+def _history_macros() -> dict[str, dict]:
+    return {
+        "macro.elementary.test_volume_anomalies": {
+            "depends_on": {"macros": ["macro.elementary.test_table_anomalies"]},
+        },
+        "macro.elementary.test_table_anomalies": {"depends_on": {"macros": []}},
+        "macro.shop.my_not_null_monitor": {
+            "depends_on": {"macros": ["macro.elementary.test_volume_anomalies"]},
+        },
+        "macro.shop.my_unique_monitor": {
+            "depends_on": {"macros": ["macro.elementary.test_volume_anomalies"]},
+        },
+        "macro.shop.my_fk_monitor": {
+            "depends_on": {"macros": ["macro.elementary.test_volume_anomalies"]},
+        },
+    }
+
+
+def test_wrapper_reaching_history_test_does_not_check_declared_facts() -> None:
+    # A project test named `not_null`, `unique`, or `relationships` (or carrying
+    # a claim) that reaches an Elementary history test must not count as
+    # checking a declared fact (#1777).
+    claim_never = claim_id("orders", "null_rule", ["amount"], {"null_rule": "never"})
+    manifest = _manifest(
+        [
+            _model("customers"),
+            _model(
+                "orders",
+                dex={"grain": ["order_id"]},
+                columns={
+                    "amount": {"null_rule": "never"},
+                    "account_key": {"role": "key"},
+                    "customer_id": {
+                        "role": "foreign_key",
+                        "references": "customers.id",
+                    },
+                    "loose_fk": {"role": "foreign_key"},
+                    "total": {"null_rule": "never"},
+                },
+            ),
+        ],
+        [
+            _test(
+                "not_null",
+                "orders",
+                "amount",
+                claim=claim_never,
+                macros=("macro.shop.my_not_null_monitor",),
+            ),
+            _test(
+                "unique",
+                "orders",
+                "order_id",
+                macros=("macro.shop.my_unique_monitor",),
+            ),
+            _test(
+                "unique",
+                "orders",
+                "account_key",
+                macros=("macro.shop.my_unique_monitor",),
+            ),
+            _test(
+                "relationships",
+                "orders",
+                "customer_id",
+                reads=["orders", "customers"],
+                kwargs={"to": "ref('customers')", "field": "id"},
+                macros=("macro.shop.my_fk_monitor",),
+            ),
+            _test(
+                "relationships",
+                "orders",
+                "loose_fk",
+                reads=["orders", "customers"],
+                kwargs={"to": "ref('customers')", "field": "id"},
+                macros=("macro.shop.my_fk_monitor",),
+            ),
+            _test("not_null", "orders", "total"),
+        ],
+        macros=_history_macros(),
+    )
+    out = _run(manifest)
+    never = _fact(out, "null_rule", "amount")
+    assert (never["checked_by"], never["tests"]) == ("none", [])
+    grain = _fact(out, "grain")
+    assert (grain["checked_by"], grain["tests"]) == ("dex_verify", [])
+    key = _fact(out, "key", "account_key")
+    assert (key["checked_by"], key["tests"]) == ("none", [])
+    ref = _fact(out, "references", "customer_id")
+    assert (ref["checked_by"], ref["tests"]) == ("none", [])
+    loose = _fact(out, "foreign_key", "loose_fk")
+    assert (loose["checked_by"], loose["tests"]) == ("none", [])
+    total = _fact(out, "null_rule", "total")
+    assert (total["checked_by"], total["tests"]) == ("dbt_test", ["not_null"])
+    assert out["stale_claims"] == []

@@ -88,6 +88,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import dbt_tests
 from ..guards.pii_meta import entry_meta
+from ..transform import elementary as elementary_mod
 from ..transform.claims import claim_id, claim_in
 
 if TYPE_CHECKING:
@@ -163,6 +164,8 @@ class _Tests:
             if not dbt_tests.test_enabled(test):
                 continue
             if dbt_tests.data_test_kind(test) != "generic":
+                continue
+            if elementary_mod.reaches_history_test(manifest, test):
                 continue
             name = dbt_tests.generic_test_name(test)
             meta = test.get("test_metadata") or {}
