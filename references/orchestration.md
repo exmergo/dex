@@ -2,9 +2,13 @@
 
 Dex authors a dbt project and checks it, and an orchestrator runs it in
 production. This document is where that layer is described for readers of the
-repository. Dex never runs production: everything below is configuration that
-Dex reads to author the orchestration project, and that the orchestrator's
-deployment reads to run it.
+repository. Dex never runs production.
+
+So far this is configuration only: `dex config` validates and edits the block
+below, and no command reads it yet. Authoring the orchestration project from
+it, and reading the orchestrator's run history back, are still to come; until
+then, setting `vendor: dagster` or a schedule changes what the skill wrappers
+install and nothing else.
 
 ## The `orchestration:` block
 

@@ -1092,6 +1092,18 @@ _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 _KEY_LIKE_PART = re.compile(r"(?=[A-Z0-9]*[0-9])[A-Z0-9]{16,}")
 
 
+def is_env_name(value: Any) -> bool:
+    """Whether ``value`` is an environment variable's name as
+    ``orchestration.instance.token_env`` takes one: upper case, digits and
+    underscores, with no part that reads as a key. The one rule the schema
+    refuses by and the config editor shows by, so a value one accepts is never
+    one the other withholds, and a token is never shown."""
+
+    if not isinstance(value, str) or not _ENV_NAME.fullmatch(value.strip()):
+        return False
+    return not any(_KEY_LIKE_PART.fullmatch(p) for p in value.strip().split("_"))
+
+
 def _orchestration_duration(setting: str, value: Any) -> str:
     """``value`` in the declarations' duration grammar, normalized to the
     largest unit that divides it, or a refusal naming ``setting``."""
@@ -1118,6 +1130,10 @@ class OrchestrationSchedule(BaseModel):
     declarations read a deadline's ``timezone``, so ``Europe/Rome`` loads and
     ``CET+1`` does not.
     """
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     cron: str = "0 5 * * *"
     tz: str = "UTC"
@@ -1146,6 +1162,10 @@ class OrchestrationInstance(BaseModel):
     credential-like where it reads as a token or a key, without echoing it.
     Both unset means no instance is read.
     """
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     url: str | None = None
     token_env: str | None = None
@@ -1200,6 +1220,10 @@ class OrchestrationObservation(BaseModel):
     duration in the declarations' grammar; the probes a day are a day divided
     by it, which is what a plan prices."""
 
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     enabled: bool = True
     minimum_interval: str = "15m"
 
@@ -1233,6 +1257,10 @@ class OrchestrationConfig(BaseModel):
     selected by the deployment, never by the committed file, which would
     otherwise point every developer's CLI at production's ledger.
     """
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     vendor: str | None = None
     path: str = "orchestration"

@@ -37,6 +37,8 @@ from .config import (
     DEV_ALIASES,
     SEMANTIC_ENVIRONMENT_BY_VENDOR,
     DexConfig,
+    OrchestrationConfig,
+    is_env_name,
 )
 from .diffs import file_diff
 from .envelope import redact, secret_like
@@ -781,7 +783,10 @@ class ConfigDocument:
                         key_node.value if isinstance(key_node, yaml.ScalarNode) else ""
                     )
                     path = f"{at}.{name}" if at else str(name)
-                    named = secret_like(str(name)) and path not in ENV_NAME_KEYS
+                    shown = isinstance(value_node, yaml.ScalarNode) and _env_name_at(
+                        path, value_node.value
+                    )
+                    named = secret_like(str(name)) and not shown
                     walk(value_node, hidden or named, path)
             elif isinstance(node, yaml.SequenceNode):
                 for item in node.value:
@@ -946,8 +951,16 @@ class ConfigDocument:
         # project's, and a link out of the repository would put it in nobody's
         # review.
         block = mapping.get("orchestration")
-        written = block.get("path") if isinstance(block, dict) else None
-        if self.repo_root is None or not isinstance(written, str) or not written:
+        if self.repo_root is None or not isinstance(block, dict):
+            return
+        # The path the schema keeps: its default where the block writes none,
+        # and the written one as it normalizes it, so a padded spelling or an
+        # omitted key is held to the disk exactly as the folder used will be.
+        written = block.get("path", OrchestrationConfig.model_fields["path"].default)
+        if not isinstance(written, str):
+            return
+        written = written.strip().rstrip("/")
+        if not written:
             return
         lexical = PurePosixPath(written)
         if lexical.is_absolute() or ".." in lexical.parts or "\\" in written:
@@ -1635,18 +1648,29 @@ def _dotted(location: tuple[Any, ...]) -> str:
 ENV_NAME_KEYS = frozenset({"orchestration.instance.token_env"})
 
 
+def _env_name_at(path: str, value: Any) -> bool:
+    """Whether ``value`` at ``path`` is exempt from the credential-name rule:
+    the path is an :data:`ENV_NAME_KEYS` setting and the value is absent or a
+    variable's name. A value that reads as a token stays withheld, so a diff
+    that replaces or removes one never shows it."""
+
+    return path in ENV_NAME_KEYS and (
+        value is None or value is ABSENT or is_env_name(value)
+    )
+
+
 def _credential_in(key: str, value: Any) -> str | None:
     """The first credential-like name on ``key``'s path or anywhere inside
     ``value``, or None. The one rule for what the editor will not write and
-    what a reader must not be shown. A setting in :data:`ENV_NAME_KEYS` is not
-    one by its own name."""
+    what a reader must not be shown. A setting in :data:`ENV_NAME_KEYS` holding
+    a variable's name is not one by its own name."""
 
     path = ""
     for part in re.split(r"[.\[\]]", key):
         if not part:
             continue
         path = f"{path}.{part}" if path else part
-        if secret_like(part) and path not in ENV_NAME_KEYS:
+        if secret_like(part) and not (path == key and _env_name_at(path, value)):
             return part
 
     def inside(found: Any, at: str) -> str | None:
@@ -1654,7 +1678,7 @@ def _credential_in(key: str, value: Any) -> str | None:
         if isinstance(found, dict):
             for name, sub in found.items():
                 child = f"{at}.{name}" if at else str(name)
-                if secret_like(str(name)) and child not in ENV_NAME_KEYS:
+                if secret_like(str(name)) and not _env_name_at(child, sub):
                     return str(name)
                 children.append((sub, child))
         elif isinstance(found, list):

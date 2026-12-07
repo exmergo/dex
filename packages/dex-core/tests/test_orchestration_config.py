@@ -338,7 +338,7 @@ def test_a_credential_key_beneath_the_block_is_still_a_credential(tmp_path):
 
 def test_set_writes_a_variable_name_and_refuses_a_value_hiding_a_credential():
     assert parse_value("orchestration.instance.token_env", "DEX_TOKEN") == "DEX_TOKEN"
-    with pytest.raises(RequestError, match="'password', which reads as a credential"):
+    with pytest.raises(RequestError, match="reads as a credential"):
         parse_value("orchestration.instance.token_env", "{password: hunter2}")
 
 
@@ -557,3 +557,63 @@ def test_the_wrappers_read_the_vendor_config_set_wrote(tmp_path, capsys):
     assert DexConfig.model_validate(
         ConfigDocument.read(path).config().model_dump()
     ).orchestration.enabled
+
+
+# --- review follow-ups ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("token", TOKENS)
+def test_a_diff_replacing_or_removing_a_token_never_shows_it(token):
+    before = ConfigDocument(f"orchestration:\n  instance:\n    token_env: '{token}'\n")
+    replaced = before.with_value("orchestration.instance.token_env", "DEX_TOKEN")
+    removed = before.without("orchestration.instance.token_env")
+    for after in (replaced, removed):
+        assert token not in json.dumps(after.diff_from(before))
+        assert token not in json.dumps(after.changes_from(before, ["orchestration"]))
+    assert "DEX_TOKEN" in json.dumps(replaced.diff_from(before))
+
+
+def test_a_diff_shows_a_variable_name_on_both_sides():
+    before = ConfigDocument("orchestration:\n  instance:\n    token_env: OLD_TOKEN\n")
+    after = before.with_value("orchestration.instance.token_env", "NEW_TOKEN")
+    unified = json.dumps(after.diff_from(before))
+    assert "OLD_TOKEN" in unified and "NEW_TOKEN" in unified
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "orchestration:\n  path: ' linked '\n",
+        "orchestration:\n  path: linked/\n",
+        "orchestration:\n  vendor: dagster\n",
+    ],
+    ids=["padded", "trailing-slash", "default"],
+)
+def test_the_link_check_holds_the_path_the_schema_keeps(tmp_path, text):
+    repo, outside = tmp_path / "repo", tmp_path / "outside"
+    outside.mkdir()
+    _repo(repo, text)
+    name = "orchestration" if "path" not in text else "linked"
+    (repo / name).symlink_to(outside)
+    (problem,) = ConfigDocument.read(repo / ".dex" / "config.yml").problems()
+    assert (problem.key, problem.fatal) == ("orchestration.path", True)
+
+
+def test_with_no_block_a_folder_of_that_name_is_not_checked(tmp_path):
+    repo, outside = tmp_path / "repo", tmp_path / "outside"
+    outside.mkdir()
+    _repo(repo, "connector: duckdb\n")
+    (repo / "orchestration").symlink_to(outside)
+    assert ConfigDocument.read(repo / ".dex" / "config.yml").problems() == []
+
+
+@pytest.mark.parametrize("token", TOKENS)
+def test_a_model_built_directly_never_renders_the_token_it_refuses(token):
+    from exmergo_dex_core.config import OrchestrationInstance
+
+    with pytest.raises(ValidationError) as caught:
+        OrchestrationInstance(token_env=token)
+    assert token not in str(caught.value)
+    with pytest.raises(ValidationError) as caught:
+        OrchestrationConfig(instance={"token_env": token})
+    assert token not in str(caught.value)
