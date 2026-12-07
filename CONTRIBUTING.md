@@ -678,6 +678,43 @@ Apart from the newest slot moving up, a release leaves the matrix only when the
 floor moves. That changes the supported range, so its pull request carries a
 changelog fragment saying so.
 
+## Orchestration fixture tests
+
+`tests/orchestration/fixture.py` builds the DuckDB demo warehouse and dbt project
+with a minimal Dagster Components project beside it, at
+`demo_project/orchestration/`, whose one component is `dagster_dbt`'s dbt project
+component. `tests/orchestration/harness.py` loads its definitions and
+materializes a selection of assets on an ephemeral Dagster instance, in-process.
+The Orchestration work is proved on it. It comes in variants that later work
+needs: a freshness deadline, a capture-basis lag, dbt source freshness on a
+source with a `loaded_at_field`, an incremental model, a failing error-severity
+test, and a `defs.yaml` that does not load. The fixture's docstring has the
+table.
+
+It needs no network and no credentials. A variant that would need a secret (one
+that names one, or whose files read the environment) fails collection, so it
+never reaches CI. The tests that only render files run with the rest of the
+suite. The tests that run dbt through Dagster need the `[dagster]` extra and are
+opt-in:
+
+```
+uv sync --extra duckdb --extra dagster --extra dev
+DEX_TEST_ORCHESTRATION=1 uv run pytest tests/orchestration
+```
+
+Without the variable they collect as skipped with it named in the skip reason.
+With it set, a missing Dagster or dbt fails the test instead of skipping it.
+
+In CI they run in the `Orchestration` workflow
+(`.github/workflows/orchestration.yml`), with `DEX_TEST_ORCHESTRATION=1` on the
+test step and `scripts/check_no_skips.py` over its JUnit report. On a pull
+request it runs only when the change touches what the fixture exercises: the
+Dagster runtime, `transform/classify.py`, the demo, the config, the fixture
+itself, or the dependency pins. `tests/test_orchestration_ci.py` holds that list.
+When you add a module the fixture exercises, add it to both. The release
+workflow calls the same job unconditionally before publishing, because a path
+filter leaves commits on `main` that never ran it.
+
 ## Agent evals (`evals/`)
 
 The Tier-2 agent-eval harness lives at the repo root in `evals/`, separate from
