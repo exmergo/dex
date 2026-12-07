@@ -14,6 +14,151 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.19.4] - 2026-12-06
+
+### Added
+
+- **A `[dagster]` extra carries the Dagster runtime.** `pip install
+  "exmergo-dex-core[dagster]"` installs Dagster, dagster-dbt (with its dbt-core),
+  dagster-dg-cli and dagster-graphql, importable as `exmergo_dex_core.dagster`, the
+  first piece of running dex inside Dagster (#1716). `[all]` includes it. Without
+  the extra, importing that package refuses with `reason: prerequisite`, naming
+  the install, rather than failing with an ImportError, and no other part of the
+  engine imports Dagster, so every other install is unchanged.
+
+  The skill wrapper installs the extra wherever `.dex/config.yml` sets
+  `orchestration.vendor: dagster`, for every command and for `--warm`; without that
+  setting it resolves exactly the extras it did before.
+
+  Installing the extra holds dbt-core below 1.13 (dagster-dbt's cap) and typer
+  below 0.26 (dagster-dg-cli's). ([#1764](https://github.com/exmergo/dex/pull/1764))
+- **`dex explore lineage` returns the project graph, and what a plan reached in it.**
+  It reads the dbt manifest on disk: sources, models, seeds, snapshots, semantic
+  models and metrics, with typed edges, each node's declared grain, population
+  shape, PII flags and attached tests. `--select` takes dbt selection syntax with
+  `--upstream`/`--downstream` depth, and refuses a method only dbt evaluates.
+  `--for-plan` marks each node edited, reached or outside, with the comparison and
+  build evidence for each, and `unchecked` with a reason code where nothing checked
+  it. Free, connectionless and values-free; the payload is versioned and validates
+  against a JSON schema shipped in the package. `DexEngine.lineage()` returns the
+  same payload. ([#1770](https://github.com/exmergo/dex/pull/1770))
+- **One node id for a project node, with every translation in one place.** Inside a project a node is its model label: `<name>` for an unversioned model, `<name>.v<N>` for a version, as dbt spells it in `--select`. A versioned model's bare name is never a node of its own; as a reference it reads the latest version, and as a selection every version. Between projects, the join is the warehouse relation. The new `exmergo_dex_core.node_ids` module translates a node id to and from its manifest unique id, its file stem (a `defined_in` stem included) and its warehouse relation, built from a dbt manifest, from the project's files with no compile, or from any format's `ProjectDefinitions`. A name that names nothing, such as a version the model does not have, comes back empty with a reason code rather than a guess. `references/project.md` describes the rule under "Naming a node" (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+- **`dex transform graph-check` compares the project graph Dex reads from the files with the graph that runs.**
+  Dex reads a plan that is not yet applied from the project files, while dbt runs
+  what its manifest holds, so a plan that relies on both should pass this check
+  (#1714). It names every node
+  with its node id (`<name>`, or `<name>.v<N>` for a version) and reports each edge
+  found on one side only, each built node one side lacks, and each endpoint that
+  names no node, such as a versioned model's bare name, as identifiers and codes.
+  It reads the manifest on disk, or with `--graph-file` a `dex.project_graph` file an
+  orchestrator writes. A model there may be named by its label, unique id, file
+  stem or warehouse relation. A model disabled through a var reads as
+  `reason: disabled`. An ephemeral model the orchestrator does not list is
+  contracted out of the comparison. Free on every connector: it opens no
+  connection and runs no dbt. `exmergo_dex_core.graph_check` writes and reads the
+  graph file and runs the check on a project held in memory. `references/project.md`
+  states the rule under "Which graph answers what". ([#1773](https://github.com/exmergo/dex/pull/1773))
+
+### Changed
+
+- **A free local connector no longer warns that there was no confirm handshake.**
+  On DuckDB, every command that would have asked for cost confirmation put a
+  `no confirm handshake` note at the top of `warnings`, even though nothing went
+  wrong and nothing was asked of the reader. Those commands still run without
+  asking; the envelope just no longer carries that note. A billed connector still
+  returns `needs_confirmation` when the handshake is required (#1520). ([#1675](https://github.com/exmergo/dex/pull/1675))
+
+### Fixed
+
+- **`transform compare` names a held DuckDB lock instead of blaming the model.** When another `DexEngine` in the same process, or another process, held the dev DuckDB file open, dbt could not open it to compile and the comparison came back `baseline_not_compilable`, pointing at the SQL and at `dbt compile`. It is now `not_checked` with `reason_code: dev_target_locked` and a fixed detail naming the held connection, and that verdict is not recorded on the plan. On DuckDB, `transform build` now releases the engine's connection when the build finishes, with or without `--verify`, as `transform compare` already did, so a second engine in the same process can compare or build against the same file without the first calling `close()`; an engine that ran `explore`, `transform plan`, `transform repair` or `transform test` still holds its handle until it is closed. ([#1601](https://github.com/exmergo/dex/pull/1601))
+- **`transform plan` names an edit path written from the repository root.** Edit
+  paths are relative to the dbt project directory. Where the project sits below the
+  repository root (the demo's `demo_project/dbt`, or a `dbt_project_dir` pin), an
+  edit addressed from the root, such as
+  `demo_project/dbt/models/staging/stg_orders.sql`, was refused as outside the
+  project's authored paths or, with a declaration, as a model whose SELECT list
+  did not produce the declared columns, which sent an agent to rewrite the SQL
+  rather than the path. Where the path, with the project directory removed, names
+  an existing project file, the plan now refuses naming the path, the project
+  directory it should be relative to, and the path to write instead. ([#1692](https://github.com/exmergo/dex/pull/1692))
+- **An over-ceiling refusal on Snowflake names the idle tail when it sets the
+  price.** On a warehouse with a long `AUTO_SUSPEND` (600 seconds by default), a
+  command that resumes it is priced at the idle tail, so a small read such as a
+  first `maintain incidents` could be refused under a modest `budget.ceiling` with
+  nothing saying why the estimate was so large. Where the tail is most of the
+  estimate, the refusal now states the command's own work, what `AUTO_SUSPEND`
+  makes it bill, and the remedies `connect test` names: a 60-second
+  `AUTO_SUSPEND`, or `snowflake.suspend_after_command` with the `OPERATE` grant it
+  needs. It also says that the setting lowers the estimate only after a run whose
+  budget covers the tail has suspended the warehouse once. It applies to every
+  command that refuses through the shared cost handshake. The estimate and the
+  ceiling are unchanged. ([#1693](https://github.com/exmergo/dex/pull/1693))
+- **`maintain incidents` and `maintain diagnose` name the failed model behind a skipped test.** When a model failed to build, dbt skipped its tests, which read as unobserved, so no incident opened and `maintain diagnose` could report nothing on a project whose model was failing. `maintain incidents` now adds a note for each selected test its latest build skipped because a parent failed, naming the failed node and the run, as `maintain verify`'s build status reads it, so an empty list is not read as healthy. `maintain diagnose` gives an open incident whose test was skipped this way a `not_checked` `parent_build_failed` candidate with the failed node (`evidence.caused_by`) and its run (`evidence.run`) (#1659). ([#1697](https://github.com/exmergo/dex/pull/1697))
+- **A failed or changed model version is named by its version.** `transform build` named a failed version of a versioned model by its bare model name in `data.prerequisites`, so two failing versions read the same. It also missed that the plan had edited the version a deliverable required, and reported the failure as `independent`, the claim that the plan could not have caused it. Both now name the version, `dim_customers.v2`, and an edited version reads `edited`. `maintain diagnose` could never confirm a project change on a versioned model, because it asked `maintain verify` about the bare name while verify reports each version by its own; it now asks about the version (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+
+
+## [1.19.3] - 2026-12-03
+
+### Added
+
+- **`maintain coverage` matches a declared fact to the tests that carry its claim.** A test Dex rendered for a grain, a reference or a `never` null rule names the fact it checks in `config.meta.dex.claim` (#1448); the declarations section now matches it to that fact by the claim, whatever its kind or column, and shows `claim` on the test's entry in the resource's `tests` list. A test with no claim, hand-written or rendered before #1448, is matched by kind and column as before, as is a generated test such as `dex_freshness`, and each fact says which under `matched_by`. A test whose claim names no fact the declaration still states, a stale render or a test of a model or column renamed since, is listed under `declarations.stale_claims` (a generated test never is, since its claim depends on more than the declaration); it still counts where its kind and column match, so a rename keeps its coverage. Where the declared fact changed, remove the test and declare the fact again to render it with a current claim; a test of a renamed model or column keeps its claim on purpose, so its history stays with it: leave it as it is (#1498). ([#1504](https://github.com/exmergo/dex/pull/1504))
+
+### Changed
+
+- **A changed freshness lag or continuity grain now replaces its old test.**
+  Changing `max_lag`, or a continuity `grain` or `by`, used to render the new
+  test beside the old one, which kept running and failing the build on the old
+  lag. The plan's `schema_yml` diff now removes the superseded `dex_freshness` or
+  `dex_continuity` where it is exactly as Dex rendered it and its replacement is
+  listed. The row reads `status: retired`, with `replaced_by` naming the new
+  claim. A test someone configured, one with nothing to replace it, and one shared
+  through a YAML alias stay listed as `stale`, with `kept` saying why. A version
+  that overrides a shared declaration no longer carries the shared entry's old
+  test into its own entry, and `transform declare` proposes the retirement for a
+  model an earlier plan left with both tests. ([#1636](https://github.com/exmergo/dex/pull/1636))
+
+### Fixed
+
+- `dex maintain check` no longer reports the Elementary dbt package's own tables as drift. Every run grows the package's history tables, leaves some of them empty and some columns NULL, and an upgrade adds a column, none of which is the project's to act on. The schema, volume and grain axes now leave those tables out, on `check` and on `maintain schema`, `volume` and `grain`, so nothing is scanned or priced on them. `data.excluded` names what was left out and a note says so. Your own tables in the same schema are still checked, a table you name is checked whatever it is, and `--include-elementary` checks the package's tables too. ([#1635](https://github.com/exmergo/dex/pull/1635))
+- **`maintain snapshot` no longer pins a cached profile a build has moved past.**
+  Before pinning the exploration cache, it compares each profile's columns with
+  the relation's free table metadata and reads the relation's last successful dbt
+  build. A profile whose columns changed is pinned from the metadata, so the next
+  `maintain check` no longer reports the columns a build added as `column_added`;
+  one older than the relation's last build is pinned with refreshed row counts.
+  Both are reported under `data.baseline.profile_check` with the
+  `explore profile --refresh` that restores them, and a half the snapshot could
+  not check says `unchecked` with a reason. ([#1637](https://github.com/exmergo/dex/pull/1637))
+- Declaring a column again with another `references` now moves the
+  `relationships` test Dex rendered for the old parent: its `to:`, `field:` and
+  claim are rewritten in the same plan, and the rest of the test is kept. A
+  `relationships` test Dex cannot prove it rendered (no claim, or the claim of
+  another fact) stays as written, and the plan warns that the column's test checks
+  a different parent than its declaration names. ([#1638](https://github.com/exmergo/dex/pull/1638))
+- **A build estimate that leaves work out is no longer labelled `exact`.** On a
+  cold BigQuery dev target some nodes cannot be dry-run, and a `--verify` phase
+  can fail to price before the build creates what it reads. The total was then a
+  floor, yet `cost.estimate_quality` still read `exact`. Those gaps are now named
+  in `cost.unpriced` as `build_nodes` and `verification`, beside the Elementary
+  codes. `estimate_quality` follows the list on the ask, on every refusal, on the
+  finished build and on the library's `Result.cost`: `approximate` for a partial
+  total, `unknown` for a zero total that leaves work out, and `exact` only when
+  nothing was left out.
+  A build whose estimate leaves out only Elementary work now reads `approximate`
+  too, since `cost.unpriced` already called that estimate a floor. The warnings
+  naming the unpriced nodes and phases, the spending gates and settlement are
+  unchanged. ([#1639](https://github.com/exmergo/dex/pull/1639))
+- **`transform plan` no longer writes a unit or measure monitor on a column the cached profile types as non-numeric.** A `unit: fraction` or `unit: percent` column, or a measure, on a text, boolean or temporal type was given monitors the package never computes, so they always passed. The monitor is now withheld as `not_numeric`, and its row names the cached type, the profile that typed it and the `explore profile` that would refresh it. A column with no cached profile is still written, and its row names the `explore profile` that would settle its type only where the type is unsettled. The type now settles the column even where the profile carries no distinct count, a list, struct, or map spelling no longer reads as numeric through its element type, and a non-numeric type on any version of a versioned model withholds the shared monitor. ([#1683](https://github.com/exmergo/dex/pull/1683))
+- **The Elementary monitor gate no longer misreads `target.name in ('x')`.**
+  Jinja reads a parenthesised single item with no trailing comma as a string, so
+  `in` and `not in` there test for a substring, not for one of a set of names.
+  The gate read it as a one-name set, so `{{ target.name not in ('nonprod') }}`
+  counted the package as enabled on `prod`, where dbt disables it, and monitors
+  were written that never ran. Such an expression is now read as `unknown` with
+  `expression_unread`, like any expression dex cannot read. Add a trailing comma,
+  `('nonprod',)`, or write a list, `['nonprod']`, to have it evaluated. ([#1695](https://github.com/exmergo/dex/pull/1695))
+
+
 ## [1.19.2] - 2026-11-28
 
 ### Added

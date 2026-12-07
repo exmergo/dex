@@ -36,6 +36,7 @@ from typing import Any
 import yaml
 
 from ..errors import RequestError
+from ..node_ids import base_of, manifest_node_label
 
 #: Where an override lives under the project's first model path.
 OVERRIDE_DIR = "overrides"
@@ -1009,7 +1010,7 @@ def draft(
     further failure a check reveals, then :func:`finish`."""
 
     package = str(node.get("package_name") or unique_id.split(".")[1])
-    name = str(node.get("name") or unique_id.split(".")[-1])
+    name = str(node.get("name") or base_of(manifest_node_label(unique_id)))
     # LF, as every file the plan writes is read back: dbt keeps a package file's
     # CRLF in ``raw_code`` (a Windows checkout), and restated as it stands the
     # override would read back with doubled line breaks and never match the

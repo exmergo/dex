@@ -65,6 +65,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "relationships",
         "map",
         "diagram",
+        "lineage",
         "query",
         "cluster",
         "semantic",
@@ -78,6 +79,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "plans",
         "macro",
         "references",
+        # The index compared with the graph that runs (#1714): the manifest's
+        # `depends_on` or an orchestrator's graph file. Repo-only and free.
+        "graph-check",
         "rename",
         "remove",
         "place",
@@ -341,6 +345,14 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Serialize the .dex/ map as a Mermaid erDiagram. Free and "
         "connectionless: it reads only the cache.",
     ),
+    ("explore", "lineage"): (
+        "the manifest's graph, and what a plan reached",
+        "Read the dbt manifest's graph: sources, models, seeds, snapshots, "
+        "semantic models and metrics, with typed edges, declarations, PII flags "
+        "and attached tests. With --for-plan, mark each node edited, reached or "
+        "outside, with the comparison and build evidence for each. Free and "
+        "connectionless: it reads the manifest and the .dex/ store only.",
+    ),
     ("explore", "query"): (
         "run guarded SELECTs through the query firewall",
         "Run one or more SELECT statements through the query firewall, which "
@@ -403,6 +415,14 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "and installed packages, and say how complete the answer is. With "
         "--usage, also how other models filter, branch on or aggregate each "
         "model.column. Repo-only and free.",
+    ),
+    ("transform", "graph-check"): (
+        "compare the reference index with the graph that runs",
+        "Compare the project graph dex reads from the files (the reference "
+        "index) with the graph dbt runs: the manifest's depends_on, or a graph "
+        "file an orchestrator wrote (--graph-file). Reports each edge found on "
+        "one side only, as identifiers and codes. Repo-only and free; runs no "
+        "dbt and opens no connection.",
     ),
     ("transform", "rename"): (
         "plan every edit a rename needs",
@@ -1087,6 +1107,48 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="dbt Cloud runs the query; no cost guard applies",
                     )
+                if group == "explore" and name == "lineage":
+                    sp.add_argument(
+                        "--select",
+                        nargs="+",
+                        action="extend",
+                        default=None,
+                        metavar="SELECTOR",
+                        help="dbt selection; a method only dbt evaluates is refused",
+                    )
+                    for flag, direction in (
+                        ("--upstream", "ancestors"),
+                        ("--downstream", "descendants"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            nargs="?",
+                            const="unbounded",
+                            default=None,
+                            metavar="N",
+                            help=(
+                                f"add the selection's {direction}, all of them or "
+                                "within N hops"
+                            ),
+                        )
+                    sp.add_argument(
+                        "--for-plan",
+                        default=None,
+                        metavar="PLAN-ID",
+                        help="mark what this stored plan edited and reached",
+                    )
+                    sp.add_argument(
+                        "--for-plan-file",
+                        default=None,
+                        metavar="FILE",
+                        help="the same for an exported plan document (edits only)",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="lift every node, edge, test and PII cap",
+                    )
                 # `map --full` profiles every object rather than the top-ranked;
                 # `diagram --full` draws every eligible object and column rather
                 # than the connected-and-profiled default. Same word, same sense
@@ -1217,6 +1279,25 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=argparse.SUPPRESS,
                         help=f"{include_elementary_help[name]} (left out by default)",
+                    )
+                # maintain check and its warehouse axes leave the package's own
+                # relations out too (#1613); this checks them with the rest. On a
+                # metered connector the grain axis then prices them like any
+                # other relation.
+                if group == "maintain" and name in {
+                    "check",
+                    "schema",
+                    "volume",
+                    "grain",
+                }:
+                    sp.add_argument(
+                        "--include-elementary",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help=(
+                            "check the Elementary package's own relations too "
+                            "(left out by default)"
+                        ),
                     )
                 # transform init takes the project name; plan the intent; apply
                 # the plan id; macro the shipped-macro name (none lists them).
@@ -1451,6 +1532,20 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="also report how other models use each model.column",
+                    )
+                if group == "transform" and name == "graph-check":
+                    sp.add_argument(
+                        "--graph-file",
+                        default=None,
+                        metavar="PATH",
+                        help="a dex.project_graph file to compare against "
+                        "(default: the dbt manifest on disk)",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=False,
+                        help="lift the cap of 100 entries per list",
                     )
                 if group == "transform" and name in {"rename", "remove"}:
                     # The write half of `references`, so it sits behind the
@@ -1933,6 +2028,12 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             from .explore.semantic.commands import cmd_semantic
 
             return cmd_semantic(args, engine)
+        # `lineage` reads the manifest and parses no SQL, so it runs on a base
+        # install too, ahead of the dialect gate.
+        if args.subcommand == "lineage":
+            from .explore.lineage import cmd_lineage
+
+            return cmd_lineage(args, engine)
 
         ensure_dialect_available()
         from .explore import commands as explore_cmds
@@ -2020,6 +2121,11 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .references import cmd_references
 
         return cmd_references(args, engine)
+    # The graph check reads files and a manifest, for the same reason.
+    if args.group == "transform" and args.subcommand == "graph-check":
+        from .graph_check import cmd_graph_check
+
+        return cmd_graph_check(args, engine)
 
     # Native semantic authoring is routed around the table for the same trade,
     # and without `ensure_dialect_available`: it authors whole documents through

@@ -34,6 +34,7 @@ import yaml
 
 from ..edits import EditOp
 from ..manifest_paths import posix
+from ..node_ids import manifest_node_label, parse_label
 from .global_edits import PREREQUISITE_GLOBAL_KINDS
 from .plans import EditKind, PlanEdit
 
@@ -82,21 +83,38 @@ def _section(manifest: Mapping[str, Any], name: str) -> Mapping[str, Any]:
 
 
 def _name_of(unique_id: str) -> str:
+    """The model or node name, without a version: what an override is named."""
+
     parts = unique_id.split(".")
     return parts[2] if len(parts) >= 3 else unique_id
 
 
+def _label(unique_id: str, node: Any) -> str:
+    """The node's id (#1710): ``dim_customers.v2`` for a version, read from the
+    node where it states its version and from the unique id otherwise."""
+
+    held = node if isinstance(node, Mapping) else None
+    if held is not None and held.get("version") in (None, ""):
+        held = None
+    return manifest_node_label(unique_id, held)
+
+
 def _required_names(unique_id: str, node: Any) -> set[str]:
-    """Every name a required deliverable may use for this node, lowercased: the
-    manifest name, and the file stem an edit's path gives it, which differs for a
-    versioned model (``dim_customers.v2`` in ``dim_customers_v2.sql``)."""
+    """Every name a required deliverable may use for this node, lowercased: its
+    node id (#1710), which is how a build requires a version (``dim_customers.v2``),
+    and the file stem an edit's path gives it (``dim_customers_v2.sql``). A
+    versioned model's bare base name is not one of them: it names no single node,
+    so it never matches a sibling version."""
 
     parts = unique_id.split(".")
     if len(parts) < 3 or parts[0] in ("test", "unit_test"):
         return set()
-    names = {parts[2].lower()}
-    if parts[0] == "model" and len(parts) == 4 and parts[3].startswith("v"):
-        names.add(f"{parts[2]}_{parts[3]}".lower())
+    label = _label(unique_id, node)
+    names = {label.lower()}
+    base, version = parse_label(label)
+    if version is not None:
+        # dbt's own stem for a version, for a manifest that carries no path.
+        names.add(f"{base}_v{version}".lower())
     path = node.get("original_file_path") if isinstance(node, Mapping) else None
     if path:
         names.add(PurePosixPath(posix(path)).stem.lower())
@@ -408,7 +426,7 @@ def diagnose(
             }
         )
         entry: dict[str, Any] = {
-            "node": str((node or {}).get("name") or _name_of(unique_id)),
+            "node": _label(unique_id, node),
             "unique_id": unique_id,
             "owner": owner,
             "status": status,

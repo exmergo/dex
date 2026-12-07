@@ -747,6 +747,18 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "diagram",
         "args": {"full": "full", "include_elementary": "include_elementary"},
     },
+    ("explore", "lineage"): {
+        "method": "lineage",
+        "args": {
+            "select": "select",
+            "upstream": "upstream",
+            "downstream": "downstream",
+            "for_plan": "for_plan",
+            # Read from the file into `for_plan_document`.
+            "for_plan_file": _TRANSLATED,
+            "full": "full",
+        },
+    },
     ("explore", "query"): {
         "method": ("query", "query_batch", "query_across"),
         "args": {
@@ -854,6 +866,10 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     ("transform", "references"): {
         "method": "references",
         "args": {"names": "names", "kind": "kind", "full": "full", "usage": "usage"},
+    },
+    ("transform", "graph-check"): {
+        "method": "graph_check",
+        "args": {"graph_file": "graph_file", "full": "full"},
     },
     ("transform", "rename"): {
         "method": "rename",
@@ -1001,10 +1017,22 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "snapshot",
         "args": {"project_only": "project_only"},
     },
-    ("maintain", "check"): {"method": "check", "args": {"objects": "objects"}},
-    ("maintain", "schema"): {"method": "schema_drift", "args": {"objects": "objects"}},
-    ("maintain", "volume"): {"method": "volume_drift", "args": {"objects": "objects"}},
-    ("maintain", "grain"): {"method": "grain_drift", "args": {"objects": "objects"}},
+    ("maintain", "check"): {
+        "method": "check",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "schema"): {
+        "method": "schema_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "volume"): {
+        "method": "volume_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "grain"): {
+        "method": "grain_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
     ("maintain", "semantic"): {
         "method": "semantic_drift",
         "args": {"objects": "objects"},

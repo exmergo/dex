@@ -75,6 +75,7 @@ _EXPORTS = {
     "CubeTransportDependencyError": "cube.transport",
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
+    "DagsterDependencyError": "dagster_dependency",
     "Dataset": "cache",
     "DeclarationError": "transform.declarations",
     "DemoDependencyError": "demo",
@@ -112,6 +113,8 @@ _EXPORTS = {
     "NoConnectorSelectedError": "errors",
     "OssieDependencyError": "ossie.loader",
     "OverCeilingError": "guards.cost_guard",
+    "LineageSelectorError": "explore.lineage_select",
+    "GraphFileError": "graph_check",
     "Paradigm": "envelope",
     "PlanDigestMismatchError": "transform.portable",
     "PlanDocumentError": "transform.portable",
@@ -165,6 +168,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .cube.dependency import CubeDependencyError
     from .cube.transport import CubeTransportDependencyError
+    from .dagster_dependency import DagsterDependencyError
     from .demo import (
         DEMO_FILENAME,
         DemoDependencyError,
@@ -192,11 +196,13 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .explore.cluster import ClusterDependencyError, ClusterError
     from .explore.commands import CacheRequiredError
     from .explore.diagram import MermaidDiagram, render_er_mermaid
+    from .explore.lineage_select import LineageSelectorError
     from .explore.semantic import (
         SemanticBackendError,
         SemanticLayerError,
         SemanticQueryRefusedError,
     )
+    from .graph_check import GraphFileError
     from .guards.cost_guard import (
         CeilingRequiredError,
         ConfirmationRequiredError,
@@ -293,6 +299,7 @@ __all__ = [
     "CredentialDiscoveryError",
     "CubeDependencyError",
     "CubeTransportDependencyError",
+    "DagsterDependencyError",
     "Dataset",
     "DeclarationError",
     "DemoDependencyError",
@@ -311,10 +318,12 @@ __all__ = [
     "ExploreStore",
     "FilesystemStore",
     "FoldInputError",
+    "GraphFileError",
     "HistoryUnreadableError",
     "IncompatibleArtifactsError",
     "InvalidConfigError",
     "LedgerUnreadableError",
+    "LineageSelectorError",
     "MaintainStore",
     "MemoryStore",
     "MermaidDiagram",

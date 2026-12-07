@@ -448,6 +448,61 @@ class DiagramResult(Result):
         }
 
 
+class LineageResult(Result):
+    """The project graph from the manifest, with a plan's reach (#1765).
+
+    Versioned: ``schema`` and ``schema_version`` name the JSON schema the
+    payload validates against (:func:`~.lineage.schema`). Nodes and edges are
+    lists of records, never objects keyed by a node id, for the reason
+    :class:`DiagramResult` gives. Every field is an identifier, a code or a
+    count, so the payload is the same in values-free mode.
+
+    ``notes`` is always reported: an empty list would be the positive
+    statement that nothing was capped or left out, and lineage always leaves
+    tests out as nodes, which a note says.
+    """
+
+    always_reports_notes: ClassVar[bool] = True
+
+    schema_name: str = ""
+    schema_version: int = 0
+    manifest: dict[str, Any] = Field(default_factory=dict)
+    selection: dict[str, Any] = Field(default_factory=dict)
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+    node_count: int = 0
+    edge_count: int = 0
+    elided_node_count: int = 0
+    elided_edge_count: int = 0
+    elided_test_count: int = 0
+    elided_pii_count: int = 0
+    schedule: dict[str, Any] = Field(default_factory=dict)
+    #: The plan's summary; ``None`` (and absent from the payload) with no plan.
+    plan: dict[str, Any] | None = None
+    full: bool = False
+
+    def data(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": self.schema_name,
+            "schema_version": self.schema_version,
+            "manifest": dict(self.manifest),
+            "selection": dict(self.selection),
+            "nodes": [dict(node) for node in self.nodes],
+            "edges": [dict(edge) for edge in self.edges],
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "elided_node_count": self.elided_node_count,
+            "elided_edge_count": self.elided_edge_count,
+            "elided_test_count": self.elided_test_count,
+            "elided_pii_count": self.elided_pii_count,
+            "schedule": dict(self.schedule),
+            "full": self.full,
+        }
+        if self.plan is not None:
+            payload["plan"] = dict(self.plan)
+        return payload
+
+
 class QueryResult(Result):
     """One firewalled SELECT, capped and returned columnar.
 

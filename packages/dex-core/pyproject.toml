@@ -305,6 +305,38 @@ metric-views = ["exmergo-dex-core[sql]"]
 # and a base install refuses `vendor: snowflake` by name; a packaging test holds
 # both.
 semantic-views = ["exmergo-dex-core[sql]"]
+# The Dagster runtime (`orchestration.vendor: dagster`, #1716), importable as
+# `exmergo_dex_core.dagster`. Heavy, so never in a base install: Dagster brings
+# gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, and dagster-dbt its own
+# dbt-core. Nothing outside that one
+# package may import `dagster`, `dagster_dbt`, `dagster_graphql` or `dagster_dg*`,
+# and the package checks `exmergo_dex_core.dagster_dependency.ensure_available`
+# before it imports any of them, so an install without the extra is refused by
+# name rather than with an ImportError; a packaging test holds both true.
+#
+# The floors are the releases this was tested on, not the first releases that
+# ship Components and the `[dbt-core]` packaging. The integration declares asset
+# automation with `AutomationCondition.any_downstream_conditions()`, which Dagster
+# still marks beta, so its behaviour can move inside a minor; a floor below the
+# tested release would let an install take one nobody ran. Raise these on
+# evidence, with the four moving together (the 0.x dagster-dbt line tracks the
+# 1.x one release for release).
+#
+# Two caps come in with it, both from the Dagster side and both narrower than
+# the rest of `[all]` would pick on its own. `dagster-dbt[dbt-core]` caps dbt-core
+# below 1.13, so an install with this extra stays on dbt 1.12, which every
+# adapter floor below already targets. And dagster-dg-cli (through
+# dagster-dg-core) caps typer below 0.26, which moved the lock's typer from 0.27
+# down to 0.25; dex never imports typer (it arrives through dbt and
+# dagster-dg-cli), so the cap costs nothing.
+# `[all]` resolves the extra beside every other one on each pull request, so a
+# cap that tightens past what the rest needs fails CI rather than an install.
+dagster = [
+  "dagster>=1.13.32",
+  "dagster-dbt[dbt-core]>=0.29.32",
+  "dagster-dg-cli>=1.13.32",
+  "dagster-graphql>=1.13.32",
+]
 # k-means clustering (`explore cluster`). scikit-learn pulls numpy and scipy, so
 # it is deliberately NOT a base dependency: the light default and the [duckdb]
 # on-ramp stay lean, and this extra is installed only when clustering is actually
@@ -372,7 +404,7 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
 # scikit-learn); the light default and the [duckdb] on-ramp are unchanged.
 all = [
-  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,databricks,duckdb,metric-views,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
+  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
 # Contributor tooling, plus the optional libraries the suite exercises directly
 # (the clustering tests need scikit-learn, the firewall tests need the dialect
@@ -415,7 +447,7 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 # This package lives in a subdirectory; the repository .git is two levels up.
 root = "../.."
-fallback_version = "1.19.2"
+fallback_version = "1.19.4"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -450,6 +482,8 @@ plugins = ["pydantic.mypy"]
 files = [
   "src/exmergo_dex_core/maintain",
   "src/exmergo_dex_core/storage",
+  "src/exmergo_dex_core/node_ids.py",
+  "src/exmergo_dex_core/graph_check.py",
 ]
 ignore_missing_imports = true
 follow_imports = "silent"

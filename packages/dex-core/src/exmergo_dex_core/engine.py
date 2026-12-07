@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         ClusterResult,
         DiagramResult,
         InventoryResult,
+        LineageResult,
         MapResult,
         ProfileResult,
         QueryBatchResult,
@@ -90,6 +91,7 @@ if TYPE_CHECKING:
         SemanticQueryResult,
         SemanticValuesResult,
     )
+    from .graph_check import GraphCheckResult
     from .maintain.results import (
         CoverageResult,
         DiagnoseResult,
@@ -1318,6 +1320,47 @@ class DexEngine:
             result_mode=mode,
         )
 
+    def lineage(
+        self,
+        select: Sequence[str] | str | None = None,
+        *,
+        upstream: int | bool | None = None,
+        downstream: int | bool | None = None,
+        for_plan: str | None = None,
+        for_plan_document: Any = None,
+        full: bool = False,
+        result_mode: ResultMode | str | None = None,
+    ) -> LineageResult:
+        """The project graph from the dbt manifest, and what a plan reached (#1765).
+
+        Free and connectionless: it reads the manifest on disk, the exploration
+        cache (PII flags) and, with a plan, the plan store and the run artifacts.
+        ``select`` takes dbt selection syntax (a string or a list); ``upstream``
+        and ``downstream`` add the selection's ancestors or descendants, all of
+        them with ``True`` or within that many hops. ``for_plan`` (a stored plan
+        id) or ``for_plan_document`` (an exported plan document) marks each node
+        edited, reached or outside, with its evidence. Returns the envelope the
+        CLI prints; its payload validates against
+        :func:`~.explore.lineage.schema`.
+        """
+
+        from .explore import lineage as lineage_mod
+
+        mode = self.resolve_result_mode(result_mode)
+        selection = [select] if isinstance(select, str) else list(select or [])
+        return call_withholding(
+            mode,
+            lineage_mod.lineage,
+            self,
+            selection,
+            upstream=upstream,
+            downstream=downstream,
+            for_plan=for_plan,
+            for_plan_document=for_plan_document,
+            full=full,
+            result_mode=mode,
+        )
+
     # The two semantic methods import from `explore.semantic.commands`, not from
     # `explore.commands`: on the hosted backend dbt Cloud renders and executes the
     # SQL, so this is the one guarded surface that needs no dialect engine and no
@@ -1400,25 +1443,51 @@ class DexEngine:
 
         return maintain.snapshot(self, project_only=project_only)
 
-    def check(self, objects: list[str] | None = None) -> DriftResult:
+    def check(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.check(self, objects)
+        return maintain.check(self, objects, include_elementary=include_elementary)
 
-    def schema_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def schema_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(self, objects)
+        return maintain.schema_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def volume_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def volume_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(self, objects)
+        return maintain.volume_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def grain_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def grain_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.grain_drift(self, objects)
+        return maintain.grain_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
     def semantic_drift(self, objects: list[str] | None = None) -> DriftResult:
         from .maintain import commands as maintain
@@ -1737,6 +1806,18 @@ class DexEngine:
         from . import references as references_mod
 
         return references_mod.run(self, names, kind=kind, full=full, usage=usage)
+
+    def graph_check(
+        self, graph_file: str | None = None, *, full: bool = False
+    ) -> GraphCheckResult:
+        """The reference index compared with the graph that runs (#1714): the
+        dbt manifest on disk, or ``graph_file``, a graph an orchestrator wrote
+        (:mod:`.graph_check`). Each edge on one side only, as identifiers and
+        codes. Repo-only and free on every connector: no connection, no dbt."""
+
+        from . import graph_check as graph_check_mod
+
+        return graph_check_mod.run(self, graph_file, full=full)
 
     def rename(
         self,
@@ -2126,6 +2207,7 @@ _VALUES_FREE_METHODS = frozenset(
         "relationships",
         "map",
         "diagram",
+        "lineage",
         "query",
         "query_batch",
         "query_across",

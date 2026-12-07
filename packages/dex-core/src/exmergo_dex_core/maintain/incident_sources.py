@@ -27,6 +27,12 @@ connection, with the ``dex config set`` that would add it: the allowlist is a co
 boundary, so this command never reads past it. An empty ``incidents`` list
 means no failure only where a source reads ``read``.
 
+A test its latest build skipped because a parent failed is unobserved, so no
+incident opens for it, and the failure is the parent's, which is no test. Each
+one is named in a note with the failed node and the run, read as ``maintain
+verify``'s build status reads it (``node_skipped``, #1659), so an empty list is
+not read as a healthy project.
+
 Read-only: nothing here writes to the warehouse or the project, and no incident
 state is kept between calls.
 """
@@ -155,6 +161,9 @@ class IncidentRead:
     fold: IncidentFold | None = None
     manifest: dict[str, Any] | None = None
     project_dir: Path | None = None
+    #: Each selected test its latest build skipped because a parent failed, by
+    #: ``unique_id``: ``maintain verify``'s ``node_skipped`` finding for it.
+    left_by_failed_parent: dict[str, Any] = field(default_factory=dict)
 
 
 def read(
@@ -256,6 +265,12 @@ def read(
             "build overwrites the file, so this source reports an open incident "
             "and never a close"
         )
+    left = _left_by_failed_parent(project_dir, manifest, selected, observations)
+    notes.extend(
+        f"{finding.detail}, so the test was not observed: no incident opens or "
+        "closes for it, and its absence here is not a pass"
+        for finding in left.values()
+    )
 
     result = IncidentsResult(
         incidents=[incident.model_dump(mode="json") for incident in fold.incidents],
@@ -281,7 +296,65 @@ def read(
         command_args.stamp_spend(result, opened)
         if priced is not None and result.price is not None:
             result.price["settled"] = result.spend
-    return IncidentRead(result, fold=fold, manifest=manifest, project_dir=project_dir)
+    return IncidentRead(
+        result,
+        fold=fold,
+        manifest=manifest,
+        project_dir=project_dir,
+        left_by_failed_parent=left,
+    )
+
+
+def _left_by_failed_parent(
+    project_dir: Path,
+    manifest: Mapping[str, Any],
+    selected: set[str] | None,
+    observations: Sequence[Observation],
+) -> dict[str, Any]:
+    """Each current test, of those selected, that its latest build skipped
+    because a parent failed, by ``unique_id``: the ``node_skipped`` finding
+    ``maintain verify``'s build status gives it, which walks the skip back to
+    the failed node and names the run it was read from (#1659). The build
+    status overlays every run on disk, so a stale local run can hold the skip;
+    a test a source observed after that run is dropped. A later skip is no
+    observation, so it keeps the note."""
+
+    from ..dbt_project import manifest_node_label
+    from .verify import build_status_findings
+
+    findings, _ = build_status_findings(project_dir)
+    # Matched on the label verify names a node by (dbt's name); two
+    # tests sharing one would need node_skipped to carry the unique_id.
+    skipped = {
+        f.identifier: f
+        for f in findings
+        if f.code == "node_skipped" and "caused_by" in f.data
+    }
+    if not skipped:
+        return {}
+    left: dict[str, Any] = {}
+    for uid in sorted(current_tests(dict(manifest))):
+        if selected is not None and uid not in selected:
+            continue
+        node = (manifest.get("nodes") or {}).get(uid) or (
+            manifest.get("unit_tests") or {}
+        ).get(uid)
+        finding = skipped.get(
+            manifest_node_label(uid, node if isinstance(node, dict) else None)
+        )
+        if finding is None:
+            continue
+        skipped_at = parse_time(str(finding.data["run"].get("generated_at") or ""))
+        if skipped_at is not None and any(
+            o.test == uid
+            and o.outcome != "unobserved"
+            and o.at is not None
+            and o.at > skipped_at
+            for o in observations
+        ):
+            continue
+        left[uid] = finding
+    return left
 
 
 #: The longest key a :class:`~.observations.Subject` holds.

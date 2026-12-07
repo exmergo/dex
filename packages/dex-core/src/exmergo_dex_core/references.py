@@ -20,6 +20,13 @@ verdict that is ``incomplete`` unless every reason to doubt it has been ruled
 out. A completeness claim that is not complete is worse than no claim: it is the
 one thing a caller would act on without checking.
 
+**Which graph answers what.** This index answers for a plan not yet applied: it
+reads the files as they stand, or as a plan would leave them, with no compile. The
+dbt manifest answers for what runs. A plan that depends on both runs the check in
+:mod:`.graph_check`, which compares this index's edges with the manifest's
+``depends_on`` or an orchestrator's graph file and reports each edge on one side
+only (#1714).
+
 Read-only and repo-only. Nothing here opens a connection, and it stays inside the
 zero-extra install: ``sqlglot`` is reached lazily for column resolution and its
 absence becomes a stated limit rather than a refusal.
@@ -579,6 +586,63 @@ class ReferenceIndex:
                     reached.add(parent)
                     pending.append(parent)
         return reached
+
+    def node_reads(self) -> list[Reference]:
+        """Every resolved ``ref()`` and ``source()`` call in this project's own
+        files (SQL, Python and YAML alike), in scan order. The graph check
+        (:mod:`.graph_check`) reads its edges from here; a reference dex could
+        not resolve is in :meth:`indeterminate_for`."""
+
+        return [
+            reference
+            for references in self._by_name.values()
+            for reference in references
+            if reference.package is None
+            and reference.form
+            in (
+                "ref_call",
+                "source_call",
+                "python_ref",
+                "python_source",
+                "yaml_snapshot_relation",
+            )
+        ]
+
+    def project_node_kinds(self) -> dict[str, str]:
+        """Each node file this project holds, by node name (its stem): ``model``,
+        ``seed`` or ``snapshot``. Python models are not here (dex does not read
+        them as files it edits); :meth:`python_models` has them."""
+
+        return dict(self._node_kinds)
+
+    def python_models(self) -> dict[str, str]:
+        """This project's Python models: node name -> file path."""
+
+        return {
+            name: reference.path
+            for (kind, name), references in self._declared.items()
+            if kind == "model"
+            for reference in references
+            if reference.form == "python_model" and reference.package is None
+        }
+
+    def version_label_of_file(self, path: str) -> str | None:
+        """The version label a model file builds (``dim_teams.v2``), or ``None``
+        for a file that builds no version."""
+
+        return self._version_files.get(path)
+
+    def unread_version_pins(self) -> dict[str, list[str]]:
+        """Versioned base name -> each ``path:line`` whose ``ref()`` pins a
+        version with an expression dex cannot read."""
+
+        return {base: list(where) for base, where in self._unread_pins.items()}
+
+    @property
+    def python_unread(self) -> list[str]:
+        """Python models whose ``ref()`` and ``source()`` calls were not read."""
+
+        return list(self._python_unread)
 
     def node_kind(self, node: str) -> str | None:
         """What this project builds ``node`` as, or ``None`` if it does not.
@@ -1328,6 +1392,7 @@ class ReferenceIndex:
 
         relation = entry.get("relation")
         target = _relation_from(relation)
+        owner = entry.get("name") if isinstance(entry.get("name"), str) else None
         if target is None:
             if isinstance(relation, str):
                 expression = relation if "{{" in relation else "{{ " + relation + " }}"
@@ -1343,6 +1408,7 @@ class ReferenceIndex:
                             resolution=INDETERMINATE,
                             package=package,
                             note="snapshot relation could not be resolved statically",
+                            owner=owner,
                         )
                     )
             return
@@ -1354,8 +1420,30 @@ class ReferenceIndex:
                 kind="source" if "." in target else node_kinds.get(target, "model"),
                 name=target,
                 package=package,
+                owner=owner,
+                versions=self._snapshot_relation_versions(relation, target, package),
             )
         )
+
+    def _snapshot_relation_versions(
+        self, relation: Any, target: str, package: str | None
+    ) -> list[str] | None:
+        """The version a YAML snapshot's ``relation: ref(...)`` reads: the one
+        its ``v=`` pins, else the latest. ``None`` where the target is not a
+        versioned model of this project, or the pin names no version it has."""
+
+        if package is not None or not isinstance(relation, str):
+            return None
+        if mv.lookup(self.versions, target) is None:
+            return None
+        expression = relation if "{{" in relation else "{{ " + relation + " }}"
+        call = next((c for c in jinja_calls(expression) if c.callee == "ref"), None)
+        version = _written_version(expression, call) if call is not None else None
+        if version == mv.UNREAD_VERSION:
+            return None
+        label = mv.ref_target(target, version, self.versions)
+        # An empty list: the pin names a version the model does not have.
+        return [label] if label else []
 
     def _scan_model_entry(
         self,
