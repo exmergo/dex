@@ -33,6 +33,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
 from .config import (
+    _ORCHESTRATION_PATHS_REFUSED,
     CONFIG_FILE,
     DEV_ALIASES,
     SEMANTIC_ENVIRONMENT_BY_VENDOR,
@@ -909,7 +910,7 @@ class ConfigDocument:
         if isinstance(value, dict):
             for name, sub in value.items():
                 path = f"{prefix}{name}"
-                if secret_like(str(name)) and path not in ENV_NAME_KEYS:
+                if secret_like(str(name)) and not _env_name_at(path, sub):
                     found.append(
                         ConfigProblem(
                             "secret_like_key",
@@ -971,15 +972,41 @@ class ConfigDocument:
         except (OSError, RuntimeError):
             return
         if resolved != root and root not in resolved.parents:
-            found.append(
-                ConfigProblem(
-                    "invalid",
-                    "orchestration.path",
-                    "leads outside the repository through a symbolic link; name a "
-                    "folder inside it",
-                    line=self._line_of("orchestration.path"),
-                )
+            reason = (
+                "leads outside the repository through a symbolic link; name a "
+                "folder inside it"
             )
+        elif resolved == root:
+            reason = (
+                "leads to the repository root through a symbolic link; name the "
+                "folder the orchestration project lives in"
+            )
+        else:
+            # The schema refuses `.git` and `.dex` by name, in any case; a link
+            # inside the repository can still lead into either.
+            inside = resolved.relative_to(root).parts[0].casefold()
+            refused = next(
+                (
+                    name
+                    for name in _ORCHESTRATION_PATHS_REFUSED
+                    if inside == name.casefold()
+                ),
+                None,
+            )
+            if refused is None:
+                return
+            reason = (
+                f"leads inside {refused}/ through a symbolic link, which holds "
+                "dex's or git's own state; name a folder of the repository's own"
+            )
+        found.append(
+            ConfigProblem(
+                "invalid",
+                "orchestration.path",
+                reason,
+                line=self._line_of("orchestration.path"),
+            )
+        )
 
     def _render_test_kinds(
         self, mapping: dict[str, Any], found: list[ConfigProblem]

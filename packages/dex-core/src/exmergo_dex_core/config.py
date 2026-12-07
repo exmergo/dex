@@ -1300,9 +1300,19 @@ class OrchestrationConfig(BaseModel):
                 "orchestration.path names the repository root; name the folder the "
                 "orchestration project lives in, such as 'orchestration'"
             )
-        if path.parts[0] in _ORCHESTRATION_PATHS_REFUSED:
+        # Case folded: on a case-insensitive filesystem (macOS and Windows by
+        # default) `.GIT/hooks` is git's own hooks folder.
+        refused = next(
+            (
+                name
+                for name in _ORCHESTRATION_PATHS_REFUSED
+                if path.parts[0].casefold() == name.casefold()
+            ),
+            None,
+        )
+        if refused is not None:
             raise ValueError(
-                f"orchestration.path: '{path}' is inside {path.parts[0]}/, which "
+                f"orchestration.path: '{path}' is inside {refused}/, which "
                 "holds dex's or git's own state; name a folder of the repository's own"
             )
         return str(path)

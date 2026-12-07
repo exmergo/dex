@@ -63,8 +63,10 @@ What each refuses, and why:
   loads in production. So `24h` (or `1d`) is refused here, and `23h` loads.
 - **`path` stays inside the repository's own folders.** An absolute path,
   `..`, a backslash and a glob are refused, and so are the repository root
-  (`.`) and anything under `.dex/` or `.git/`. Where the folder exists, a
-  symbolic link that leads out of the repository is refused too.
+  (`.`) and anything under `.dex/` or `.git/`, in any case (`.GIT/hooks` is
+  git's hooks folder on a case-insensitive filesystem). Where the folder
+  exists, a symbolic link that leads out of the repository, to its root, or
+  into `.dex/` or `.git/` is refused too.
 - **`instance.url` is a plain API base:** http or https, naming a host, with
   no user, password, query string or fragment, since this file is committed.
 - **`instance.token_env` is a name, not a token.** It names the environment

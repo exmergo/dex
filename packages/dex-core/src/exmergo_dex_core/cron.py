@@ -96,7 +96,7 @@ def _field_problem(
             return "has an empty item in its list"
         base, slash, step = item.partition("/")
         if slash:
-            if not step.isdigit() or int(step) == 0:
+            if not (step.isascii() and step.isdigit()) or int(step) == 0:
                 return "has a step that is not a whole number above zero"
             if int(step) > high:
                 return f"has a step larger than {high}"

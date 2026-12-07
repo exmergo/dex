@@ -142,6 +142,8 @@ def test_a_five_field_cron_is_kept_with_single_spaces(written, stored):
         ("0 5 ? * *", "the day of month field '?' is not a number"),
         ("0 5 * * FRI-MON", "range whose start is after its end"),
         ("*/0 * * * *", "step that is not a whole number above zero"),
+        ("*/\u0665 * * * *", "step that is not a whole number above zero"),
+        ("*/\u00b2 * * * *", "step that is not a whole number above zero"),
         ("5/15 * * * *", "write the range ('5-59/15')"),
         ("0,,5 * * * *", "empty item"),
         ("", "is a cron expression written as text"),
@@ -244,6 +246,8 @@ def test_the_observation_interval_takes_the_same_grammar():
         ("", "an empty path"),
         (".dex/orchestration", "inside .dex/"),
         (".git/hooks", "inside .git/"),
+        (".GIT/hooks", "inside .git/"),
+        (".Dex/x", "inside .dex/"),
     ],
 )
 def test_an_orchestration_path_outside_the_repositorys_own_folders_is_refused(
@@ -262,7 +266,9 @@ def test_an_orchestration_path_inside_the_repository_loads(written, stored):
     assert _orchestration({"path": written}).path == stored
 
 
-def test_a_path_that_leaves_the_repository_through_a_link_is_refused(tmp_path):
+def test_a_path_that_leaves_the_repository_through_a_link_is_refused(
+    tmp_path, symlinks
+):
     repo, outside = tmp_path / "repo", tmp_path / "outside"
     outside.mkdir()
     _repo(repo, "orchestration:\n  path: linked\n")
@@ -280,6 +286,32 @@ def test_a_path_that_leaves_the_repository_through_a_link_is_refused(tmp_path):
     (repo / "linked").symlink_to(repo / "inside", target_is_directory=True)
     (repo / "inside").mkdir()
     assert ConfigDocument.read(repo / ".dex" / "config.yml").problems() == []
+
+
+@pytest.mark.parametrize(
+    ("target", "says"),
+    [
+        (".git/hooks", "inside .git/"),
+        (".dex", "inside .dex/"),
+        (".", "repository root"),
+    ],
+    ids=["git-hooks", "dex", "root"],
+)
+def test_a_link_inside_the_repository_into_its_own_state_is_refused(
+    tmp_path, symlinks, target, says
+):
+    repo = tmp_path / "repo"
+    _repo(repo, "orchestration:\n  path: orch\n")
+    (repo / ".git" / "hooks").mkdir(parents=True)
+    (repo / "orch").symlink_to(repo / target, target_is_directory=True)
+    (problem,) = ConfigDocument.read(repo / ".dex" / "config.yml").problems()
+    assert (problem.kind, problem.key, problem.fatal) == (
+        "invalid",
+        "orchestration.path",
+        True,
+    )
+    assert says in problem.message
+    assert "symbolic link" in problem.message
 
 
 def test_a_path_written_outside_is_refused_by_the_schema_not_called_a_link(tmp_path):
@@ -309,7 +341,15 @@ def test_token_env_naming_a_variable_loads_and_is_not_a_credential_key(tmp_path)
 @pytest.mark.parametrize("token", TOKENS)
 def test_a_token_written_as_token_env_is_refused_and_never_repeated(tmp_path, token):
     _repo(tmp_path, f"orchestration:\n  instance:\n    token_env: '{token}'\n")
-    (problem,) = ConfigDocument.read(tmp_path / ".dex" / "config.yml").problems()
+    problems = ConfigDocument.read(tmp_path / ".dex" / "config.yml").problems()
+    # The exemption holds a variable's name only: a token there is also a
+    # credential-like key, as it would be under any other name.
+    assert {(p.kind, p.key) for p in problems} == {
+        ("invalid", "orchestration.instance.token_env"),
+        ("secret_like_key", "orchestration.instance.token_env"),
+    }
+    assert all(token not in p.describe() for p in problems)
+    (problem,) = [p for p in problems if p.kind == "invalid"]
     assert (problem.kind, problem.key, problem.fatal) == (
         "invalid",
         "orchestration.instance.token_env",
@@ -589,7 +629,7 @@ def test_a_diff_shows_a_variable_name_on_both_sides():
     ],
     ids=["padded", "trailing-slash", "default"],
 )
-def test_the_link_check_holds_the_path_the_schema_keeps(tmp_path, text):
+def test_the_link_check_holds_the_path_the_schema_keeps(tmp_path, symlinks, text):
     repo, outside = tmp_path / "repo", tmp_path / "outside"
     outside.mkdir()
     _repo(repo, text)
@@ -599,7 +639,7 @@ def test_the_link_check_holds_the_path_the_schema_keeps(tmp_path, text):
     assert (problem.key, problem.fatal) == ("orchestration.path", True)
 
 
-def test_with_no_block_a_folder_of_that_name_is_not_checked(tmp_path):
+def test_with_no_block_a_folder_of_that_name_is_not_checked(tmp_path, symlinks):
     repo, outside = tmp_path / "repo", tmp_path / "outside"
     outside.mkdir()
     _repo(repo, "connector: duckdb\n")
