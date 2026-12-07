@@ -98,7 +98,8 @@
               "reference/command-contract",
               "reference/project-formats",
               "reference/storage-backends",
-              "reference/host-integration"
+              "reference/host-integration",
+              "reference/orchestration"
             ]
           },
           {

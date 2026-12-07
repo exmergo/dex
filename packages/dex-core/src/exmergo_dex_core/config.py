@@ -14,9 +14,18 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
+from .cron import valid_cron
 from .errors import ConfigurationError
+from .semantic_declarations import lag_seconds, normalized_lag, valid_timezone
 from .session_cap import SessionCeilingCap, ceiling_in_force, ceiling_source
 from .storage import DEX_DIR
 
@@ -1059,6 +1068,246 @@ class MonitorsConfig(BaseModel):
         return value.strip()
 
 
+#: The orchestrators an ``orchestration:`` block can name. The skill wrappers
+#: read ``orchestration.vendor`` before the engine is installed, to select the
+#: matching extra, and a test holds their spelling to this one.
+ORCHESTRATION_VENDORS = ("dagster",)
+
+#: The longest ``orchestration.deadline_lead``, exclusive. Dagster refuses a
+#: freshness window longer than the smallest interval between a deadline's
+#: ticks, which is a day for any daily or weekday deadline, and it refuses it
+#: when the code location loads, in production. Refused here instead.
+DEADLINE_LEAD_LIMIT_SECONDS = 86400
+
+#: Where an orchestration project cannot live: the repository root (every
+#: edit confined to the folder would be confined to nothing) and the folders
+#: dex and git keep their own state in.
+_ORCHESTRATION_PATHS_REFUSED = (DEX_DIR, ".git")
+
+#: An environment variable's name, as ``orchestration.instance.token_env``
+#: writes it: upper case, digits and underscores, not starting with a digit.
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
+#: A part of such a name, between underscores, that reads as a key rather than
+#: a word: long and holding a digit, as an AWS access key id does.
+_KEY_LIKE_PART = re.compile(r"(?=[A-Z0-9]*[0-9])[A-Z0-9]{16,}")
+
+
+def _orchestration_duration(setting: str, value: Any) -> str:
+    """``value`` in the declarations' duration grammar, normalized to the
+    largest unit that divides it, or a refusal naming ``setting``."""
+
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{setting} is a whole number and a unit, s, m, h, d or w, written as "
+            "text (for example '2h')"
+        )
+    try:
+        return normalized_lag(lag_seconds(value))
+    except ValueError as exc:
+        raise ValueError(
+            f"{setting}: {str(exc).replace('max_lag', 'the duration')}"
+        ) from exc
+
+
+class OrchestrationSchedule(BaseModel):
+    """A cron and the IANA time zone it ticks in.
+
+    ``orchestration.default_schedule`` is what a model with nothing declared
+    about when it must be current is scheduled on. ``cron`` is five fields
+    (``exmergo_dex_core.cron``); ``tz`` is an IANA zone name, read as the
+    declarations read a deadline's ``timezone``, so ``Europe/Rome`` loads and
+    ``CET+1`` does not.
+    """
+
+    cron: str = "0 5 * * *"
+    tz: str = "UTC"
+
+    @field_validator("cron", mode="before")
+    @classmethod
+    def _check_cron(cls, value: Any) -> str:
+        return valid_cron("orchestration.default_schedule.cron", value)
+
+    @field_validator("tz", mode="before")
+    @classmethod
+    def _check_tz(cls, value: Any) -> str:
+        try:
+            return valid_timezone(value)
+        except ValueError as exc:
+            raise ValueError(f"orchestration.default_schedule.tz: {exc}") from exc
+
+
+class OrchestrationInstance(BaseModel):
+    """The orchestrator instance whose run history ``maintain`` reads.
+
+    ``url`` is its API, an http or https URL with no user, password, query
+    string or fragment, since this file is committed. ``token_env`` names the
+    environment variable the token is read from at run time. It is a name, not
+    a token: written in upper case, digits and underscores, and refused as
+    credential-like where it reads as a token or a key, without echoing it.
+    Both unset means no instance is read.
+    """
+
+    url: str | None = None
+    token_env: str | None = None
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _check_url(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("orchestration.instance.url is a URL written as text")
+        _check_api_url(
+            "orchestration.instance.url",
+            value.strip(),
+            example="http://localhost:3000/graphql",
+            where_read=(
+                "The token is read from the environment variable "
+                "orchestration.instance.token_env names"
+            ),
+        )
+        return value.strip()
+
+    @field_validator("token_env", mode="before")
+    @classmethod
+    def _check_token_env(cls, value: Any) -> Any:
+        # No message carries the value: one that is not a name may be the
+        # token itself. Each opens with the setting in backticks, because the
+        # envelope masks the word after `token_env:` as a token's value, and
+        # these words are the reason, not a value.
+        if value is None:
+            return None
+        if not isinstance(value, str) or not _ENV_NAME.fullmatch(value.strip()):
+            raise ValueError(
+                "`orchestration.instance.token_env` names an environment variable "
+                "in upper case, digits and underscores (for example "
+                "`DAGSTER_CLOUD_API_TOKEN`). What is written there is not one, and "
+                "may be a credential; this file is committed, so set the token in "
+                "the environment and name the variable here"
+            )
+        name = value.strip()
+        if any(_KEY_LIKE_PART.fullmatch(part) for part in name.split("_")):
+            raise ValueError(
+                "`orchestration.instance.token_env` reads as a credential rather "
+                "than an environment variable's name, and this file is committed; "
+                "set the token in the environment and name the variable here"
+            )
+        return name
+
+
+class OrchestrationObservation(BaseModel):
+    """How often an observed source is probed. ``minimum_interval`` is a
+    duration in the declarations' grammar; the probes a day are a day divided
+    by it, which is what a plan prices."""
+
+    enabled: bool = True
+    minimum_interval: str = "15m"
+
+    @field_validator("minimum_interval", mode="before")
+    @classmethod
+    def _check_interval(cls, value: Any) -> str:
+        return _orchestration_duration(
+            "orchestration.observation.minimum_interval", value
+        )
+
+    @property
+    def minimum_interval_seconds(self) -> int:
+        return lag_seconds(self.minimum_interval)
+
+
+class OrchestrationConfig(BaseModel):
+    """Where the project's orchestration lives, and the defaults it is derived
+    with.
+
+    ``vendor``: unset by default, which is orchestration off; ``dagster`` is
+    the one orchestrator. ``path`` is the orchestration project's folder,
+    relative to the repository and inside it. ``default_schedule`` schedules a
+    model nothing declares a deadline or a lag for. ``deadline_lead`` is how
+    long before a declared deadline its build is triggered, under a day.
+    ``scheduled_checks_cron`` runs the checks tagged to run on a schedule rather
+    than on every build. ``instance`` is the orchestrator's API and the variable
+    its token is read from. ``observation`` is how often an observed source is
+    probed.
+
+    The block holds no store: the shared store a deployment spends through is
+    selected by the deployment, never by the committed file, which would
+    otherwise point every developer's CLI at production's ledger.
+    """
+
+    vendor: str | None = None
+    path: str = "orchestration"
+    default_schedule: OrchestrationSchedule = Field(
+        default_factory=OrchestrationSchedule
+    )
+    deadline_lead: str = "2h"
+    scheduled_checks_cron: str = "0 3 * * *"
+    instance: OrchestrationInstance = Field(default_factory=OrchestrationInstance)
+    observation: OrchestrationObservation = Field(
+        default_factory=OrchestrationObservation
+    )
+
+    @field_validator("vendor", mode="before")
+    @classmethod
+    def _check_vendor(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        # Case-insensitive, as `semantic.vendor` is and as the skill wrappers
+        # read it to pick the extra: a spelling that selects the extra loads.
+        name = value.strip().lower() if isinstance(value, str) else None
+        if name not in ORCHESTRATION_VENDORS:
+            raise ValueError(
+                "orchestration.vendor must be one of "
+                f"{', '.join(ORCHESTRATION_VENDORS)}, or unset for no orchestration"
+            )
+        return name
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _check_path(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("orchestration.path is a folder written as text")
+        path = _repository_relative("orchestration.path", value.strip().rstrip("/"))
+        if not path.parts:
+            raise ValueError(
+                "orchestration.path names the repository root; name the folder the "
+                "orchestration project lives in, such as 'orchestration'"
+            )
+        if path.parts[0] in _ORCHESTRATION_PATHS_REFUSED:
+            raise ValueError(
+                f"orchestration.path: '{path}' is inside {path.parts[0]}/, which "
+                "holds dex's or git's own state; name a folder of the repository's own"
+            )
+        return str(path)
+
+    @field_validator("deadline_lead", mode="before")
+    @classmethod
+    def _check_lead(cls, value: Any) -> str:
+        lead = _orchestration_duration("orchestration.deadline_lead", value)
+        if lag_seconds(lead) >= DEADLINE_LEAD_LIMIT_SECONDS:
+            raise ValueError(
+                f"orchestration.deadline_lead: {value.strip()} is a day or more. "
+                "Dagster refuses a freshness window longer than the time between "
+                "a daily deadline's ticks, when the code location loads in "
+                "production; write a lead under 24h"
+            )
+        return lead
+
+    @field_validator("scheduled_checks_cron", mode="before")
+    @classmethod
+    def _check_checks_cron(cls, value: Any) -> str:
+        return valid_cron("orchestration.scheduled_checks_cron", value)
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the project names an orchestrator at all."""
+
+        return self.vendor is not None
+
+    @property
+    def deadline_lead_seconds(self) -> int:
+        return lag_seconds(self.deadline_lead)
+
+
 class TransformConfig(BaseModel):
     """Where the project's layers live, for what ``transform plan`` derives.
 
@@ -1480,28 +1729,46 @@ def _check_cube_url(url: str) -> None:
     server bind hosts from the environment.
     """
 
+    _check_api_url(
+        "semantic.cube.url",
+        url,
+        example="https://cube.example.com/cubejs-api",
+        where_read="A Cube server's secret is read from the environment",
+    )
+
+
+def _check_api_url(setting: str, url: str, *, example: str, where_read: str) -> None:
+    """Refuse a committed API URL that is not a plain base: an http or https
+    URL naming a host, with no user or password (this file is committed), and
+    no query string or fragment (where a token travels, or what changes per
+    request). ``where_read`` says where the service's secret is read instead.
+    """
+
     from urllib.parse import urlsplit
 
+    # No message carries the URL: one written with a password, or a token in
+    # its query string, would otherwise be echoed into an envelope and a log.
     try:
         parts = urlsplit(url)
         parts.port  # noqa: B018  (raises on a malformed port)
     except ValueError as exc:
-        raise ValueError(f"semantic.cube.url: '{url}' is not a URL: {exc}") from exc
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError(
-            f"semantic.cube.url: '{url}' has to be an http or https URL naming a "
-            "host, such as https://cube.example.com/cubejs-api"
-        )
+            f"{setting} is not a URL; write one such as {example}"
+        ) from exc
     if parts.username is not None or parts.password is not None:
         raise ValueError(
-            "semantic.cube.url carries a user or password, and this file is "
-            "committed. A Cube server's secret is read from the environment, never "
-            "from configuration; write the URL without it"
+            f"{setting} carries a user or password, and this file is "
+            f"committed. {where_read}, never from configuration; write the URL "
+            "without it"
+        )
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError(
+            f"{setting} has to be an http or https URL naming a host, such as {example}"
         )
     if parts.query or parts.fragment:
         raise ValueError(
-            f"semantic.cube.url: '{url}' carries a query string or fragment; write "
-            "only the API base"
+            f"{setting} carries a query string or fragment, which is where a token "
+            "travels; write only the API base"
         )
 
 
@@ -1925,6 +2192,13 @@ class DexConfig(BaseModel):
     """The shape of ``.dex/config.yml``: one optional target per connector plus
     the connector selection, budgets, and engine limits."""
 
+    # A refusal's text never carries the value refused: the file is one a person
+    # may have pasted a token into (``orchestration.instance.token_env``), and a
+    # host printing a ValidationError would otherwise echo it. The document layer
+    # builds its own messages from each error's ``msg`` and says when it may
+    # quote a value.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     # Where this config was read from, stamped by `load_config` and absent on one
     # a host built itself. Private, so it never joins a dump and can never be
     # written back into the file it names.
@@ -2057,6 +2331,9 @@ class DexConfig(BaseModel):
     # Which vendor's monitors a declaration also writes (issue #1482). Unset
     # by default: a plan writes no monitor.
     monitors: MonitorsConfig = Field(default_factory=MonitorsConfig)
+    # Where the project's orchestration lives and the defaults a schedule is
+    # derived with (issue #1717). Unset vendor by default: orchestration off.
+    orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
     query: QueryLimits = Field(default_factory=QueryLimits)
     # Opt-in tightening for a guarded build in a sandbox. Off by default, so an
     # interactive build behaves exactly as it did before this existed.

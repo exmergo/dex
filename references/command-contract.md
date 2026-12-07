@@ -134,7 +134,10 @@ dex config get [key]              -> the effective value of every setting, or of
                                      source (file, default, derived, or environment), the
                                      line it was written on, and as_written when the
                                      file's spelling was normalized. A value under a
-                                     credential-like name is withheld. Reads only the
+                                     credential-like name is withheld, except a setting
+                                     that names an environment variable
+                                     (orchestration.instance.token_env), whose value
+                                     the schema holds to a name. Reads only the
                                      file, before any engine exists: no connection, no
                                      connector extra. Refuses a file no command could
                                      load, naming its problems in data.problems
