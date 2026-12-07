@@ -505,6 +505,7 @@ def assert_generated_test_parity(
 
     from transform.generated_parity import ROWS, run_parity
 
+    _parity_threads(root, connector)
     report = run_parity(
         lambda argv: run_cli(argv, capsys),
         root,
@@ -519,6 +520,47 @@ def assert_generated_test_parity(
         r.label for r in ROWS
     )
     return report
+
+
+#: The dbt threads the parity build runs with on a metered warehouse. `transform
+#: init` renders one thread there (BigQuery four), which is right for a user's
+#: project and leaves the harness's ~170 tiny, independent fixture models to
+#: build one at a time: most of each warehouse job's run, and on Redshift most of
+#: the RPU-hours its daily usage limit allows. The models are independent and
+#: each statement keeps its own timeout, so only the wall time changes.
+PARITY_THREADS = 8
+_THREADED_CONNECTORS = frozenset({"bigquery", "snowflake", "databricks", "redshift"})
+
+
+def beside_parity(names):
+    """``names`` without the parity harness's relations (``dex_parity_*``).
+
+    CI runs the parity test in a group of its own, beside the rest of the
+    transform suite and in the same scratch scope (tests/integration_groups.py),
+    so a listing that proves a command materialized nothing has to leave out
+    the relations that group creates and drops meanwhile. Works on bare names
+    and on ``(schema, name)`` pairs, in either case."""
+
+    def parity(item) -> bool:
+        name = item[-1] if isinstance(item, tuple) else item
+        return str(name).lower().startswith("dex_parity_")
+
+    return {item for item in names if not parity(item)}
+
+
+def _parity_threads(root: Path, connector: str) -> None:
+    """Raise the dev output's threads in the project ``transform init`` wrote."""
+
+    if connector not in _THREADED_CONNECTORS:
+        return
+    import yaml
+
+    [profiles] = root.glob("*/profiles.yml")
+    rendered = yaml.safe_load(profiles.read_text(encoding="utf-8"))
+    for profile in rendered.values():
+        dev = profile["outputs"]["dev"]
+        dev["threads"] = max(int(dev.get("threads") or 1), PARITY_THREADS)
+    profiles.write_text(yaml.safe_dump(rendered, sort_keys=False), encoding="utf-8")
 
 
 #: The downstream probe (#648): an intermediate model with one row its filter

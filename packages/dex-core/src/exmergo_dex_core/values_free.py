@@ -148,10 +148,20 @@ SESSION_CEILING_CAP_MESSAGE = (
     "DexEngine(session_ceiling_cap=...)) and never read from the repository, so it "
     "has no effect here"
 )
+# And for the store a deployment's orchestrated runs spend through: selected
+# by the deployment, never by the committed file, which would otherwise point
+# every developer's CLI at production's ledger.
+ORCHESTRATION_STORE_MESSAGE = (
+    "is selected by the deployment that runs the orchestration project, in its "
+    "own configuration, and never read from the repository: committed here it "
+    "would point every developer's CLI at production's ledger, so it has no "
+    "effect here"
+)
 CALLER_ONLY_SETTINGS: dict[str, str] = {
     **dict.fromkeys(CALLER_ONLY_KEYS, CALLER_ONLY_MESSAGE),
     "session_ceiling_cap": SESSION_CEILING_CAP_MESSAGE,
     "budget.session_ceiling_cap": SESSION_CEILING_CAP_MESSAGE,
+    "orchestration.store": ORCHESTRATION_STORE_MESSAGE,
 }
 
 

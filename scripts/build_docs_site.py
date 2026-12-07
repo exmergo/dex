@@ -410,6 +410,16 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "orchestration.md",
+        "reference/orchestration",
+        PageMeta(
+            "Orchestration",
+            "Where a project's orchestration lives in .dex/config.yml: the "
+            "orchestrator, its folder, the default schedule, the deadline lead, "
+            "and what each setting refuses.",
+        ),
+    ),
+    ReferencePage(
         "dex-telemetry.md",
         "reference/dex-telemetry",
         PageMeta(

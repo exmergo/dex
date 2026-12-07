@@ -25,7 +25,7 @@ import shutil
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Union, get_args, get_origin
 
 import yaml
@@ -33,10 +33,13 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
 from .config import (
+    _ORCHESTRATION_PATHS_REFUSED,
     CONFIG_FILE,
     DEV_ALIASES,
     SEMANTIC_ENVIRONMENT_BY_VENDOR,
     DexConfig,
+    OrchestrationConfig,
+    is_env_name,
 )
 from .diffs import file_diff
 from .envelope import redact, secret_like
@@ -774,20 +777,25 @@ class ConfigDocument:
             return self.text
         spans: set[tuple[int, int]] = set()
 
-        def walk(node: yaml.Node, hidden: bool) -> None:
+        def walk(node: yaml.Node, hidden: bool, at: str) -> None:
             if isinstance(node, yaml.MappingNode):
                 for key_node, value_node in node.value:
                     name = (
                         key_node.value if isinstance(key_node, yaml.ScalarNode) else ""
                     )
-                    walk(value_node, hidden or secret_like(str(name)))
+                    path = f"{at}.{name}" if at else str(name)
+                    shown = isinstance(value_node, yaml.ScalarNode) and _env_name_at(
+                        path, value_node.value
+                    )
+                    named = secret_like(str(name)) and not shown
+                    walk(value_node, hidden or named, path)
             elif isinstance(node, yaml.SequenceNode):
                 for item in node.value:
-                    walk(item, hidden)
+                    walk(item, hidden, at)
             elif hidden and node.end_mark.index > node.start_mark.index:
                 spans.add((node.start_mark.index, node.end_mark.index))
 
-        walk(self._root, False)
+        walk(self._root, False, "")
         shown = self.text
         for start, end in sorted(spans, reverse=True):
             breaks = "".join(char for char in shown[start:end] if char in "\r\n")
@@ -811,6 +819,7 @@ class ConfigDocument:
         self._unknown_keys(self._mapping(), DexConfig, "", found)
         self._credential_keys(self._mapping(), "", found)
         self._project_pin(self._mapping(), found)
+        self._orchestration_path(self._mapping(), found)
         self._render_test_kinds(self._mapping(), found)
         self._check_dev_aliases(self._mapping(), found)
         try:
@@ -901,7 +910,7 @@ class ConfigDocument:
         if isinstance(value, dict):
             for name, sub in value.items():
                 path = f"{prefix}{name}"
-                if secret_like(str(name)):
+                if secret_like(str(name)) and not _env_name_at(path, sub):
                     found.append(
                         ConfigProblem(
                             "secret_like_key",
@@ -933,6 +942,71 @@ class ConfigDocument:
                     line=self._line_of("dbt_project_dir"),
                 )
             )
+
+    def _orchestration_path(
+        self, mapping: dict[str, Any], found: list[ConfigProblem]
+    ) -> None:
+        # The schema refuses a path written outside the repository; only the
+        # disk can say one written inside it leads outside through a link. Fatal,
+        # as the schema's refusal is: what is written there is the orchestration
+        # project's, and a link out of the repository would put it in nobody's
+        # review.
+        block = mapping.get("orchestration")
+        if self.repo_root is None or not isinstance(block, dict):
+            return
+        # The path the schema keeps: its default where the block writes none,
+        # and the written one as it normalizes it, so a padded spelling or an
+        # omitted key is held to the disk exactly as the folder used will be.
+        written = block.get("path", OrchestrationConfig.model_fields["path"].default)
+        if not isinstance(written, str):
+            return
+        written = written.strip().rstrip("/")
+        if not written:
+            return
+        lexical = PurePosixPath(written)
+        if lexical.is_absolute() or ".." in lexical.parts or "\\" in written:
+            return  # the schema refuses it, naming why
+        try:
+            root = self.repo_root.resolve()
+            resolved = (root / written).resolve()
+        except (OSError, RuntimeError):
+            return
+        if resolved != root and root not in resolved.parents:
+            reason = (
+                "leads outside the repository through a symbolic link; name a "
+                "folder inside it"
+            )
+        elif resolved == root:
+            reason = (
+                "leads to the repository root through a symbolic link; name the "
+                "folder the orchestration project lives in"
+            )
+        else:
+            # The schema refuses `.git` and `.dex` by name, in any case; a link
+            # inside the repository can still lead into either.
+            inside = resolved.relative_to(root).parts[0].casefold()
+            refused = next(
+                (
+                    name
+                    for name in _ORCHESTRATION_PATHS_REFUSED
+                    if inside == name.casefold()
+                ),
+                None,
+            )
+            if refused is None:
+                return
+            reason = (
+                f"leads inside {refused}/ through a symbolic link, which holds "
+                "dex's or git's own state; name a folder of the repository's own"
+            )
+        found.append(
+            ConfigProblem(
+                "invalid",
+                "orchestration.path",
+                reason,
+                line=self._line_of("orchestration.path"),
+            )
+        )
 
     def _render_test_kinds(
         self, mapping: dict[str, Any], found: list[ConfigProblem]
@@ -1593,30 +1667,55 @@ def _dotted(location: tuple[Any, ...]) -> str:
     return key
 
 
+#: Settings whose value is the name of an environment variable, such as
+#: ``DAGSTER_CLOUD_API_TOKEN``. The key reads as a credential (it says which
+#: variable holds one), but its value is a name the schema checks is a name and
+#: refuses where it reads as a token, so the key is written, read and shown like
+#: any other setting. Anything credential-like beneath one is still refused.
+ENV_NAME_KEYS = frozenset({"orchestration.instance.token_env"})
+
+
+def _env_name_at(path: str, value: Any) -> bool:
+    """Whether ``value`` at ``path`` is exempt from the credential-name rule:
+    the path is an :data:`ENV_NAME_KEYS` setting and the value is absent or a
+    variable's name. A value that reads as a token stays withheld, so a diff
+    that replaces or removes one never shows it."""
+
+    return path in ENV_NAME_KEYS and (
+        value is None or value is ABSENT or is_env_name(value)
+    )
+
+
 def _credential_in(key: str, value: Any) -> str | None:
     """The first credential-like name on ``key``'s path or anywhere inside
     ``value``, or None. The one rule for what the editor will not write and
-    what a reader must not be shown."""
+    what a reader must not be shown. A setting in :data:`ENV_NAME_KEYS` holding
+    a variable's name is not one by its own name."""
 
+    path = ""
     for part in re.split(r"[.\[\]]", key):
-        if part and secret_like(part):
+        if not part:
+            continue
+        path = f"{path}.{part}" if path else part
+        if secret_like(part) and not (path == key and _env_name_at(path, value)):
             return part
 
-    def inside(found: Any) -> str | None:
-        children: list[Any] = []
+    def inside(found: Any, at: str) -> str | None:
+        children: list[tuple[Any, str]] = []
         if isinstance(found, dict):
             for name, sub in found.items():
-                if secret_like(str(name)):
+                child = f"{at}.{name}" if at else str(name)
+                if secret_like(str(name)) and not _env_name_at(child, sub):
                     return str(name)
-                children.append(sub)
+                children.append((sub, child))
         elif isinstance(found, list):
-            children = found
-        for child in children:
-            if (hit := inside(child)) is not None:
+            children = [(item, at) for item in found]
+        for child, child_at in children:
+            if (hit := inside(child, child_at)) is not None:
                 return hit
         return None
 
-    return inside(value)
+    return inside(value, path)
 
 
 def _withheld(key: str, value: Any) -> bool:
@@ -1706,6 +1805,7 @@ def _is_free_form(annotation: Any) -> bool:
 __all__ = [
     "ABSENT",
     "CONFIG_RELPATH",
+    "ENV_NAME_KEYS",
     "ConfigDocument",
     "ConfigEditError",
     "ConfigProblem",

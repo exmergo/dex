@@ -45,9 +45,9 @@ name: Integration
 #   scripts/setup_postgres_dev.sh applies locally): free, keyless, and
 #   fork-runnable by construction, kept here for pattern parity with the other
 #   connectors rather than as a cost decision.
-#   Elementary: no setup. The fixture's two files run in a step of the postgres
-#   job and in the elementary_duckdb job, installing the package from the dbt
-#   package hub; neither needs an account.
+#   Elementary: no setup. The fixture's two files run in the
+#   elementary_postgres and elementary_duckdb jobs, installing the package from
+#   the dbt package hub; neither needs an account.
 #   ClickHouse: the exhaustive suite remains a free, keyless, fork-runnable
 #   container started by scripts/setup_clickhouse_dev.sh. A separate narrow
 #   ClickHouse Cloud job uses the protected clickhouse-cloud-integration
@@ -109,13 +109,44 @@ concurrency:
 # the newest supported: the unit matrix covers 3.11 to 3.14 offline, and these
 # live jobs run once, on the version most likely to differ, rather than
 # multiplying cloud spend across four (#795).
+#
+# A job is held to four minutes. The ones whose suite takes longer run as a
+# matrix of groups (packages/dex-core/tests/integration_groups.py, which says
+# how a cut has to respect shared fixtures and the scratch scope a live
+# warehouse's groups share), each group printing its slowest tests. Every group
+# reports what it collected and selected, before any credential is minted where
+# the job mints one, and the `integration-groups` job below proves a job's
+# groups ran its whole suite between them, once each, as ci.yml does for the
+# unit tests.
 jobs:
+  # The split jobs' groups, read from tests/integration_groups.py rather than
+  # listed here, so a group added there cannot be missing from a matrix below.
+  groups:
+    runs-on: ubuntu-latest
+    outputs:
+      elementary_duckdb: ${{ steps.groups.outputs.elementary_duckdb }}
+      elementary_postgres: ${{ steps.groups.outputs.elementary_postgres }}
+      bigquery: ${{ steps.groups.outputs.bigquery }}
+      snowflake: ${{ steps.groups.outputs.snowflake }}
+      databricks: ${{ steps.groups.outputs.databricks }}
+      redshift: ${{ steps.groups.outputs.redshift }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: groups
+        run: python3 scripts/check_test_groups.py matrix --suite integration >> "$GITHUB_OUTPUT"
+
   bigquery:
     # Forks have a different repository name, so they skip here; a fork can run
     # the same suite against its own GCP project via the DEX_TEST_BQ_* env.
     if: github.repository == 'exmergo/dex'
+    name: bigquery (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.bigquery) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     # The environment carries the GCP variables and, via its deployment branch
     # policy (main only), refuses this job to a workflow modified on a branch
     # before the auth step can run. Same posture as the release workflow's
@@ -141,6 +172,21 @@ jobs:
       # which skips itself without it.
       - name: Sync (bigquery + duckdb + slayer + dev extras)
         run: uv sync --extra bigquery --extra duckdb --extra slayer --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m bigquery -q --collect-only
+          --integration-group bigquery/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-bigquery-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-bigquery-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-bigquery-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
       # Exports Application Default Credentials (credential file plus
       # GOOGLE_APPLICATION_CREDENTIALS/GOOGLE_CLOUD_PROJECT), which is exactly
       # the discovery path the engine uses: no CI special-casing anywhere.
@@ -155,13 +201,20 @@ jobs:
       - name: Live BigQuery integration suite
         run: >-
           uv run --with pytest-rerunfailures==16.7
-          pytest tests/integration -q -m bigquery
+          pytest tests/integration -m bigquery -q --durations=15
+          --integration-group bigquery/${{ matrix.group }}
           --reruns 1 --only-rerun "Unable to retrieve Identity Pool subject token"
 
   snowflake:
     if: github.repository == 'exmergo/dex'
+    name: snowflake (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.snowflake) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     # The environment carries the Snowflake variables and, via its deployment
     # branch policy (main only), refuses this job to a workflow modified on a
     # branch before the token is minted. The Snowflake-side pin mirrors it:
@@ -197,22 +250,42 @@ jobs:
       # (test_snowflake_semantic_views.py); each skips itself without its extra.
       - name: Sync (snowflake + duckdb + slayer + semantic-views + dev extras)
         run: uv sync --extra snowflake --extra duckdb --extra slayer --extra semantic-views --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m snowflake -q --collect-only
+          --integration-group snowflake/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-snowflake-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-snowflake-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-snowflake-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
       # Mint the GitHub OIDC token Snowflake validates (audience pinned to
       # what the service user's OIDC_AUDIENCE_LIST expects) and hand it to the
       # connector through the same SNOWFLAKE_* discovery path the engine uses
-      # everywhere: no CI special-casing.
+      # everywhere: no CI special-casing. Only the keyless groups mint it; the
+      # transform groups run on the key pair below and never hold this token.
       - name: Mint GitHub OIDC token for Snowflake
+        if: matrix.group != 'parity' && matrix.group != 'transform'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const token = await core.getIDToken('snowflakecomputing.com')
             core.setSecret(token)
             core.exportVariable('SNOWFLAKE_TOKEN', token)
-      # Keyless: connect, explore, and the transform tests' own skip guard all
-      # run on the workload identity above. The transform tests skip themselves
-      # here (dbt cannot authenticate that way) and run in the next step.
+      # Keyless: connect, explore, SLayer and the Semantic Views run on the
+      # workload identity above. The transform suite (dbt cannot authenticate
+      # that way) is the `parity` and `transform` groups, on the steps below.
       - name: Live Snowflake integration suite
-        run: uv run pytest tests/integration -q -m snowflake
+        if: matrix.group != 'parity' && matrix.group != 'transform'
+        run: >-
+          uv run pytest tests/integration -m snowflake -q --durations=15
+          --integration-group snowflake/${{ matrix.group }}
       # The one step that cannot be keyless. dbt-snowflake's profile has no
       # workload-identity provider field, so `transform init` refuses to render
       # a WIF profile and these tests need a durable credential: a key pair on
@@ -227,6 +300,7 @@ jobs:
       # be enough. The test step gets only the file's path, and the file is
       # owner-only because dex refuses a key file other accounts can read.
       - name: Materialize the dbt key pair for the transform suite
+        if: matrix.group == 'parity' || matrix.group == 'transform'
         env:
           SNOWFLAKE_DBT_USER: ${{ vars.DEX_TEST_SNOWFLAKE_DBT_USER }}
           SNOWFLAKE_PRIVATE_KEY: ${{ secrets.DEX_TEST_SNOWFLAKE_PRIVATE_KEY }}
@@ -244,25 +318,32 @@ jobs:
       # Emptying SNOWFLAKE_TOKEN and the WIF provider is what makes discovery
       # pick the key pair rather than the token the job already minted.
       - name: Live Snowflake transform suite (dbt, key pair)
+        if: matrix.group == 'parity' || matrix.group == 'transform'
         env:
           SNOWFLAKE_USER: ${{ vars.DEX_TEST_SNOWFLAKE_DBT_USER }}
           SNOWFLAKE_AUTHENTICATOR: SNOWFLAKE_JWT
           SNOWFLAKE_WORKLOAD_IDENTITY_PROVIDER: ""
           SNOWFLAKE_TOKEN: ""
           SNOWFLAKE_PRIVATE_KEY_FILE: ${{ runner.temp }}/snowflake_ci_dbt_key.p8
-        run: uv run pytest tests/integration/test_snowflake_transform.py -q -m snowflake
+        run: >-
+          uv run pytest tests/integration -m snowflake -q --durations=15
+          --integration-group snowflake/${{ matrix.group }}
       - name: Remove the dbt key pair
         if: always()
         run: rm -f "$RUNNER_TEMP/snowflake_ci_dbt_key.p8"
 
   databricks:
     if: github.repository == 'exmergo/dex'
+    name: databricks (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.databricks) }}
     runs-on: ubuntu-latest
-    # 25, not the usual 15: the suite took ten minutes on 2026-11-23 and ran
-    # past fifteen later that day once the generated-test parity harness grew
-    # (temporal, freshness and continuity rows), with warehouse cold starts
-    # on top. Every statement stays capped by STATEMENT_TIMEOUT.
-    timeout-minutes: 25
+    # Above the four-minute target for a warehouse cold start: every statement
+    # stays capped by STATEMENT_TIMEOUT.
+    timeout-minutes: 10
     # The environment carries the Databricks variables and, via its deployment
     # branch policy (main only), refuses this job to a workflow modified on a
     # branch before the token is minted. The Databricks-side pin mirrors it:
@@ -295,6 +376,21 @@ jobs:
           python-version: "3.14"
       - name: Sync (databricks + duckdb + dev extras)
         run: uv sync --extra databricks --extra duckdb --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m databricks -q --collect-only
+          --integration-group databricks/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-databricks-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-databricks-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-databricks-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
       # dbt needs a token to select its SDK-backed token branch instead of an
       # interactive browser flow. Keep this bootstrap exchange; the explicit
       # github-oidc auth type above makes both clients acquire fresh tokens
@@ -329,15 +425,22 @@ jobs:
       - name: Live Databricks integration suite
         run: >-
           uv run --with pytest-rerunfailures==16.7
-          pytest tests/integration -q -m databricks
+          pytest tests/integration -m databricks -q --durations=15
+          --integration-group databricks/${{ matrix.group }}
           --reruns 1
           --only-rerun "Cannot get GitHub OIDC token"
           --only-rerun "environment variables are set but no credential resolved"
 
   redshift:
     if: github.repository == 'exmergo/dex'
+    name: redshift (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.redshift) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     # The environment carries the AWS variables and, via its deployment branch
     # policy (main only), refuses this job to a workflow modified on a branch
     # before the role is assumed. The AWS-side pin mirrors it: the role's
@@ -365,6 +468,21 @@ jobs:
       # which skips itself without it.
       - name: Sync (redshift + duckdb + slayer + dev extras)
         run: uv sync --extra redshift --extra duckdb --extra slayer --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m redshift -q --collect-only
+          --integration-group redshift/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-redshift-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-redshift-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-redshift-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
       # Assume the OIDC-trusted role, exporting AWS_* credentials into the
       # default chain, which is exactly the discovery path the engine uses:
       # no CI special-casing anywhere.
@@ -374,15 +492,17 @@ jobs:
           role-to-assume: ${{ vars.DEX_TEST_REDSHIFT_ROLE_ARN }}
           aws-region: ${{ vars.DEX_TEST_REDSHIFT_REGION }}
       - name: Live Redshift integration suite
+        if: matrix.group != 'parity' && matrix.group != 'transform'
         run: >-
-          uv run pytest tests/integration -q -m redshift
-          --ignore=tests/integration/test_redshift_transform.py
+          uv run pytest tests/integration -m redshift -q --durations=15
+          --integration-group redshift/${{ matrix.group }}
       # The dbt_dev password is the transform suite's alone; the engine itself
       # stays keyless (IAM temporary credentials through the assumed role). So
       # it rides on this step and no other. The secret is readable only by this
       # environment, whose deployments are pinned to main, so a pull request
       # cannot reach it.
       - name: Live Redshift transform suite (dbt, dbt_dev password)
+        if: matrix.group == 'parity' || matrix.group == 'transform'
         env:
           DEX_TEST_REDSHIFT_DEV_PASSWORD: ${{ secrets.DEX_TEST_REDSHIFT_DEV_PASSWORD }}
         run: |
@@ -391,20 +511,16 @@ jobs:
             echo "::error::DEX_TEST_REDSHIFT_DEV_PASSWORD is missing from the redshift-integration environment; re-run scripts/setup_redshift_ci.sh"
             exit 1
           fi
-          uv run pytest tests/integration/test_redshift_transform.py -q -m redshift
+          uv run pytest tests/integration -m redshift -q --durations=15 \
+            --integration-group "redshift/${{ matrix.group }}"
 
   postgres:
     # No repository gate and no environment: the target is a job-local service
     # container, so there is nothing to authenticate against and nothing a
     # fork could spend.
     runs-on: ubuntu-latest
-    # 30, double the usual 15: the Elementary step below builds six
-    # variants at each Postgres slot of the release matrix. At two releases it
-    # took 6:25 to 9:22 on hosted runners on main (2026-11-23 and 24), and the
-    # whole job 8:47 to 12:42. The third slot, 0.20.0 (#1446), adds 11 of the
-    # step's 33 cases and one more build inside a twelfth, about 3 to 5
-    # minutes, so the job stays under 18.
-    timeout-minutes: 30
+    # The Elementary fixture on Postgres is the elementary_postgres job below.
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: packages/dex-core
@@ -462,35 +578,114 @@ jobs:
         run: uv sync --extra postgres --extra duckdb --extra slayer --extra dev
       - name: Live Postgres integration suite
         run: >-
-          uv run pytest tests/integration -q -m postgres
+          uv run pytest tests/integration -q -m postgres --durations=15
           --ignore=tests/integration/test_postgres_elementary.py
-      # The Elementary fixture at the matrix's Postgres slots (POSTGRES_VERSIONS
-      # in tests/transform/elementary_fixture.py; how a release is added is in
-      # CONTRIBUTING.md, "The release matrix"). Its own step, with DEX_TEST_ELEMENTARY on the step
-      # rather than the job, so the suite above never runs it a second time. The
-      # file skips itself without the variable, and pytest counts a skip as a
-      # pass, so check_no_skips.py fails the step on any skip rather than
-      # letting a dropped variable read as green.
+
+  elementary_postgres:
+    # The Elementary fixture at the matrix's Postgres slots (POSTGRES_VERSIONS
+    # in tests/transform/elementary_fixture.py; how a release is added is in
+    # CONTRIBUTING.md, "The release matrix"), over the postgres job's service
+    # container. Its file took 12 to 13 minutes as one step (2026-12-06), so
+    # it runs in groups, cut by release so each group installs the package
+    # only at the releases it reads. Like postgres, no repository gate.
+    name: elementary_postgres (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.elementary_postgres) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    # The postgres job's service container, digest and hardening included.
+    services:
+      postgres:
+        image: postgres@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d # 16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --cap-drop ALL
+          --cap-add SETUID
+          --cap-add SETGID
+          --security-opt no-new-privileges:true
+          --pids-limit 256
+          --memory 1g
+    env:
+      DEX_TEST_PG_DSN: postgresql://dex_ro:dex_ro@localhost:5432/dex_dogfood
+      DEX_TEST_PG_DEV_PASSWORD: dbt_dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refuse an unhardened service container
+        working-directory: .
+        run: >-
+          scripts/check_container_hardening.sh "${{ job.services.postgres.id }}"
+          sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+          SETUID SETGID
+      - name: Seed the service container
+        working-directory: .
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS dex_dogfood WITH (FORCE)" \
+            -c "CREATE DATABASE dex_dogfood"
+          PGPASSWORD=postgres psql -h localhost -U postgres -d dex_dogfood \
+            -v ON_ERROR_STOP=1 -f scripts/postgres_seed.sql
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (postgres + duckdb + dev extras)
+        run: uv sync --extra postgres --extra duckdb --extra dev
+      # DEX_TEST_ELEMENTARY rides on this step rather than the job, so the
+      # general suite above never runs the file a second time. The file skips
+      # itself without the variable, and pytest counts a skip as a pass, so
+      # check_no_skips.py fails the step on any skip rather than letting a
+      # dropped variable read as green.
       - name: Elementary fixture on Postgres
         env:
           DEX_TEST_ELEMENTARY: "1"
         run: |
-          uv run pytest tests/integration/test_postgres_elementary.py -q -m postgres \
-            --junitxml "$RUNNER_TEMP/elementary-postgres.xml"
-          uv run python ../../scripts/check_no_skips.py "$RUNNER_TEMP/elementary-postgres.xml"
+          uv run pytest tests/integration/test_postgres_elementary.py -m postgres -q \
+            --durations=15 \
+            --integration-group "elementary_postgres/${{ matrix.group }}" \
+            --integration-group-report "$RUNNER_TEMP/integration-group-elementary_postgres-${{ matrix.group }}.json" \
+            --junitxml "$RUNNER_TEMP/elementary-postgres-${{ matrix.group }}.xml"
+          uv run python ../../scripts/check_no_skips.py "$RUNNER_TEMP/elementary-postgres-${{ matrix.group }}.xml"
+      # The JSON proves coverage; the JUnit keeps every case's duration, so the
+      # groups can be rebalanced without another profiling run.
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-elementary_postgres-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/integration-group-elementary_postgres-${{ matrix.group }}.json
+            ${{ runner.temp }}/elementary-postgres-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
 
   elementary_duckdb:
     # The Elementary fixture's own file, on local DuckDB at the releases that
     # carry DuckDB macros. It needs no service and no account, only the dbt
     # package hub, so like postgres it has no repository gate. It is here
     # rather than in ci.yml because installing the package needs the network,
-    # and pull requests stay deterministic (#1380).
+    # and pull requests stay deterministic (#1380). The file's cases took 22 to
+    # 28 minutes as one step on main (2026-12-06), so it runs in groups.
+    name: elementary_duckdb (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.elementary_duckdb) }}
     runs-on: ubuntu-latest
-    # The file's 55 cases took 14:47 and 23:33 on two hosted runs on main
-    # (2026-11-23). Open pull requests add cases to it, so the limit leaves
-    # room for a slow runner: a run that hits it is cancelled, and main reads
-    # red.
-    timeout-minutes: 45
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: packages/dex-core
@@ -508,9 +703,56 @@ jobs:
         env:
           DEX_TEST_ELEMENTARY: "1"
         run: |
-          uv run pytest tests/transform/test_elementary_fixture.py -q \
-            --junitxml "$RUNNER_TEMP/elementary-duckdb.xml"
-          uv run python ../../scripts/check_no_skips.py "$RUNNER_TEMP/elementary-duckdb.xml"
+          uv run pytest tests/transform/test_elementary_fixture.py -q --durations=15 \
+            --integration-group "elementary_duckdb/${{ matrix.group }}" \
+            --integration-group-report "$RUNNER_TEMP/integration-group-elementary_duckdb-${{ matrix.group }}.json" \
+            --junitxml "$RUNNER_TEMP/elementary-duckdb-${{ matrix.group }}.xml"
+          uv run python ../../scripts/check_no_skips.py "$RUNNER_TEMP/elementary-duckdb-${{ matrix.group }}.xml"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-elementary_duckdb-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/integration-group-elementary_duckdb-${{ matrix.group }}.json
+            ${{ runner.temp }}/elementary-duckdb-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  # The split jobs' gate: red unless every group passed and, between them, each
+  # job's groups ran its whole suite, once each. Splitting a suite is the one way
+  # a test could stop running with nothing failing, so this is checked from what
+  # the groups report rather than trusted from how they were cut. always() so a
+  # failed or cancelled group fails this rather than skipping it; a live job a
+  # fork skips owes no report.
+  integration-groups:
+    needs:
+      # `groups` too: were it to fail, every split job would be skipped and
+      # nothing below would have a report to miss.
+      - groups
+      - elementary_duckdb
+      - elementary_postgres
+      - bigquery
+      - snowflake
+      - databricks
+      - redshift
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: integration-group-*
+          path: integration-group-reports
+      - name: Every group ran, and together each job's groups ran its whole suite
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/check_test_groups.py verify integration-group-reports --suite integration
+      - name: Every group passed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "split jobs finished with: ${{ join(needs.*.result, ', ') }}"
+          exit 1
 
   cube:
     # No repository gate and no environment: a governed Cube query (#913) is
