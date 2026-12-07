@@ -155,6 +155,12 @@ class _Tests:
         self.by_model: dict[
             str, list[tuple[str, str | None, dict, list[str], str | None]]
         ] = defaultdict(list)
+        # (model uid) -> list of (test name, column lowered, claim) for
+        # tests excluded from coverage (e.g. Elementary history wrappers) so
+        # stale() still reports outdated claims on them.
+        self._excluded_claims: dict[
+            str, list[tuple[str, str | None, str]]
+        ] = defaultdict(list)
         #: The claim ids each model's declaration states, set as its facts are
         #: read: a test carrying any other claim is stale, and is listed apart.
         self.claims: dict[str, set[str]] = {}
@@ -165,16 +171,19 @@ class _Tests:
                 continue
             if dbt_tests.data_test_kind(test) != "generic":
                 continue
-            if elementary_mod.reaches_history_test(manifest, test):
-                continue
             name = dbt_tests.generic_test_name(test)
             meta = test.get("test_metadata") or {}
             raw = meta.get("kwargs")
             kwargs: dict[str, Any] = raw if isinstance(raw, dict) else {}
             column = test.get("column_name") or kwargs.get("column_name")
             column_key = _bare(str(column)) if column else None
-            reads = dbt_tests.test_reads(test)
             claim = claim_in(test)
+            if elementary_mod.reaches_history_test(manifest, test):
+                if claim is not None:
+                    for owner in dbt_tests.generic_test_targets(test):
+                        self._excluded_claims[owner].append((name, column_key, claim))
+                continue
+            reads = dbt_tests.test_reads(test)
             for owner in dbt_tests.generic_test_targets(test):
                 self.by_model[owner].append((name, column_key, kwargs, reads, claim))
         self.labels = labels
@@ -213,9 +222,13 @@ class _Tests:
 
         generated = {kind.name for kind in generated_tests.kinds()}
         known = self.claims.get(model, set())
+        candidates = [
+            *((name, col, claim) for name, col, _kwargs, _reads, claim in self.by_model.get(model, [])),
+            *self._excluded_claims.get(model, []),
+        ]
         return [
             (name, col, claim)
-            for name, col, _kwargs, _reads, claim in self.by_model.get(model, [])
+            for name, col, claim in candidates
             if claim is not None and claim not in known and _base(name) not in generated
         ]
 

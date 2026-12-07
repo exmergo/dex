@@ -1519,3 +1519,26 @@ def test_wrapper_reaching_history_test_does_not_check_declared_facts() -> None:
     total = _fact(out, "null_rule", "total")
     assert (total["checked_by"], total["tests"]) == ("dbt_test", ["not_null"])
     assert out["stale_claims"] == []
+
+
+def test_wrapper_reaching_history_test_still_reports_stale_claims() -> None:
+    stale = _grain_claim("unique", ["legacy_id"])
+    manifest = _manifest(
+        [_model("orders", dex={"grain": ["order_id"]})],
+        [
+            _test(
+                "unique",
+                "orders",
+                "order_id",
+                claim=stale,
+                macros=("macro.shop.my_unique_monitor",),
+            ),
+        ],
+        macros=_history_macros(),
+    )
+    out = _run(manifest)
+    grain = _fact(out, "grain")
+    assert (grain["checked_by"], grain["tests"]) == ("dex_verify", [])
+    assert out["stale_claims"] == [
+        {"model": "orders", "test": "unique", "column": "order_id", "claim": stale}
+    ]
