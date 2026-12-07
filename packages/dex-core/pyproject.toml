@@ -233,12 +233,13 @@ trino = [
 # connector and cost guard. Just the metricflow library (not dbt-metricflow, whose
 # CLI bundle pulls a dbt adapter the active connector extra already provides).
 # One minor line, because MetricFlow's renderer and manifest-parser modules are
-# internal API that moves between minors: 0.213 is the line dbt Core 1.12 requires,
-# and it ships its schemas only as `metricflow_semantic_interfaces` (no
+# internal API that moves between minors: 0.214 is the line this was last moved
+# to, on the suite passing against it under dbt Core 1.12, and like 0.213 it
+# ships its schemas only as `metricflow_semantic_interfaces` (no
 # `dbt_semantic_interfaces` at all), which `transform/semantic.py` imports first.
 # `explore semantic list --local` is a pure manifest read-view and needs none of
 # this.
-semantic = ["metricflow>=0.213,<0.214", "exmergo-dex-core[sql]"]
+semantic = ["metricflow>=0.214,<0.215", "exmergo-dex-core[sql]"]
 # The hosted dbt Cloud Semantic Layer backend (`explore semantic --api`): a thin
 # GraphQL client over httpx, nothing else. No warehouse client and no dbt-core:
 # dbt Cloud owns the warehouse connection and executes server-side, so a
@@ -412,7 +413,7 @@ all = [
 # runs the whole suite without also picking a connector. towncrier is the version
 # scripts/prepare_release.sh runs, so the changelog tests exercise it offline;
 # tests/test_changelog.py fails if the two pins part.
-dev = ["ruff==0.17.5", "towncrier==26.9.0", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
+dev = ["ruff==0.17.6", "towncrier==26.9.0", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
 
 [project.urls]
 Homepage = "https://www.exmergo.com/dex"
