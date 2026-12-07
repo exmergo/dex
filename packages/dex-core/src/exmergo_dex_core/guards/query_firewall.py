@@ -818,6 +818,59 @@ def _bound_dimension_values(
 # --- taint analysis ------------------------------------------------------------
 
 
+def _cte_is_recursive(cte: exp.CTE) -> bool:
+    """True when this CTE's body refers to its own name under WITH RECURSIVE."""
+
+    parent = cte.parent
+    if not isinstance(parent, exp.With) or not parent.args.get("recursive"):
+        return False
+    name = cte.alias_or_name.lower()
+    return any(
+        (table.name or "").lower() == name for table in cte.this.find_all(exp.Table)
+    )
+
+
+def _recursive_cte_seed(
+    cte: exp.CTE,
+    env: dict[str, _Source],
+    known: dict[str, Dataset],
+    tables: set[str],
+    dialect: str,
+) -> _Outputs:
+    """A derived-source placeholder so the recursive member can resolve the
+    CTE name before the body has been fully evaluated.
+
+    Column names and initial taint come from the anchor (the leftmost
+    set-operation member), which must not itself refer to the CTE. When the
+    body is not a set operation, the declared column list is used with empty
+    taint. The placeholder is then replaced by a fixpoint of the body: the
+    body is re-evaluated until no column's taint grows, so a value moved
+    from one column to another on a later iteration is still flagged.
+    """
+
+    body = cte.this
+    if (
+        isinstance(body, _QUERY_ROOTS)
+        and not isinstance(body, exp.Select)
+        and getattr(body, "left", None) is not None
+    ):
+        anchor = body
+        while (
+            isinstance(anchor, _QUERY_ROOTS)
+            and not isinstance(anchor, exp.Select)
+            and getattr(anchor, "left", None) is not None
+        ):
+            anchor = anchor.left
+        return _query_outputs(anchor, env, known, tables, dialect)
+    alias = cte.args.get("alias")
+    columns = alias.args.get("columns") if alias is not None else None
+    if columns:
+        return {
+            identifier.name.lower(): set() for identifier in columns if identifier.name
+        }
+    return {}
+
+
 def _query_outputs(
     node: exp.Expression,
     env: dict[str, _Source],
@@ -841,9 +894,28 @@ def _query_outputs(
     # ones.
     local_env = dict(env)
     for cte in node.ctes:
-        local_env[cte.alias_or_name.lower()] = _query_outputs(
-            cte.this, local_env, known, tables, dialect
-        )
+        name = cte.alias_or_name.lower()
+        if _cte_is_recursive(cte):
+            # Pre-bind the name as a derived source so the recursive member's
+            # self-reference does not fall through to _resolve_dataset and get
+            # refused as an unprofiled warehouse relation. Then re-evaluate the
+            # body until no column's taint grows: a recursive member can move a
+            # value from one column to another on each iteration, so one pass
+            # can miss taint that reaches a column only on a later row.
+            seed = _recursive_cte_seed(cte, local_env, known, tables, dialect)
+            while True:
+                local_env[name] = seed
+                outputs = _query_outputs(cte.this, local_env, known, tables, dialect)
+                grown = {
+                    column: seed.get(column, set()) | taint
+                    for column, taint in outputs.items()
+                }
+                if grown == seed:
+                    break
+                seed = grown
+            local_env[name] = grown
+            continue
+        local_env[name] = _query_outputs(cte.this, local_env, known, tables, dialect)
 
     if isinstance(node, exp.Select):
         return _select_outputs(node, local_env, known, tables, dialect, correlated)

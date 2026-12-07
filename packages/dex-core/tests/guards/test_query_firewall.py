@@ -205,6 +205,92 @@ def test_multiple_ctes_resolve_across_set_operations(
     assert inspected.tables == expected_tables
 
 
+_RECURSIVE_SPINE = """
+WITH RECURSIVE chain(id) AS (
+  SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+  UNION ALL
+  SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+)
+SELECT * FROM chain
+"""
+
+
+def test_recursive_cte_self_reference_is_a_derived_source(cache: DexCache):
+    """A WITH RECURSIVE self-reference is a derived source, not a warehouse
+    relation, so the firewall no longer refuses it as missing from the cache."""
+
+    inspected = inspect_query(_RECURSIVE_SPINE, cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+    assert inspected.sql
+
+
+def test_ordinary_cte_beside_the_recursive_case_is_unchanged(cache: DexCache):
+    """An ordinary (non-recursive) CTE still resolves only the tables it reads."""
+
+    inspected = inspect_query(
+        "WITH chain AS (SELECT ID FROM RAW_LISTINGS WHERE ID = 1) SELECT * FROM chain",
+        cache,
+        LIMITS,
+    )
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_cte_taint_includes_the_recursive_member(cache: DexCache):
+    """PII that enters only through the recursive member still taints the CTE."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT h.NAME FROM chain c JOIN RAW_HOSTS h ON h.ID = c.id
+    )
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_recursive_cte_taint_includes_the_anchor(cache: DexCache):
+    """PII that enters only through the anchor still taints a self-reference."""
+
+    sql = """
+    WITH RECURSIVE chain(name) AS (
+      SELECT NAME FROM RAW_HOSTS WHERE ID = 1
+      UNION ALL
+      SELECT c.name FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = 1
+    )
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_recursive_cte_still_refuses_an_unprofiled_relation(cache: DexCache):
+    """A recursive member that reads a genuinely unprofiled relation is refused."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT u.ID FROM chain c JOIN UNPROFILED u ON u.ID = c.id
+    )
+    SELECT * FROM chain
+    """
+    assert "not profiled" in _refusal(sql, cache).lower()
+
+
+def test_recursive_cte_taint_follows_a_value_moved_between_columns(cache: DexCache):
+    """PII that reaches a column only on a later iteration still taints it."""
+
+    sql = """
+    WITH RECURSIVE chain(a, b) AS (
+      SELECT ID AS a, ID AS b FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT c.b AS a, h.NAME AS b FROM chain c JOIN RAW_HOSTS h ON h.ID = c.a
+    )
+    SELECT a FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
 # --- refused: value-carrying paths from flagged columns -------------------------
 
 
