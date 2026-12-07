@@ -99,6 +99,17 @@ someone moves it. To reproduce one group locally, run
 between them, ran every collected test exactly once
 (`scripts/check_test_groups.py`).
 
+The integration workflow splits its slow jobs the same way, by
+`tests/integration_groups.py`: the Elementary fixture jobs and the live
+warehouse jobs (BigQuery, Snowflake, Databricks, Redshift) each run as a matrix
+of groups, so each job stays under four minutes. A cut keeps together the tests
+that share a session fixture and, on a live warehouse, every test that writes
+the scratch scope or lists it, since a job's groups run at the same time against
+it. To reproduce one group locally, run its job's pytest command with
+`--integration-group <job>/<group>`. The `integration-groups` job stays red
+unless each split job's groups, between them, collected and selected its whole
+suite exactly once.
+
 Transform groups cover builds, dependencies, artifact edits, retirement,
 refactors, contracts, semantic derivation, monitors, PII and planning. Real dbt
 mutation cases run separately for coverage, equivalence and downstream routing;
@@ -609,13 +620,14 @@ In CI both files run in the integration workflow
 (`.github/workflows/integration.yml`): on a push to `main` that matches the
 workflow's `paths` filter (any change under `packages/dex-core/`, for one), on the
 weekly schedule and on a manual dispatch, never on a pull request, since
-installing the package needs the network. The Postgres file runs in its own step
-of the `postgres` job and the DuckDB file in the `elementary_duckdb` job, each
-with `DEX_TEST_ELEMENTARY=1` on that step. Because a skip counts as a pass, each
-step then runs `scripts/check_no_skips.py` over the JUnit report pytest wrote,
-which fails the step on any skipped case (an expected failure, `xfail`,
+installing the package needs the network. The Postgres file runs in the
+`elementary_postgres` job and the DuckDB file in the `elementary_duckdb` job,
+each with `DEX_TEST_ELEMENTARY=1` on its step. Because a skip counts as a pass,
+each step then runs `scripts/check_no_skips.py` over the JUnit report pytest
+wrote, which fails the step on any skipped case (an expected failure, `xfail`,
 included) or an empty run, so a dropped variable fails rather than reading as
-green.
+green. Both jobs run as parallel groups (`tests/integration_groups.py`), so a
+new case lands in a group's catch-all and runs either way.
 
 ### The release matrix
 

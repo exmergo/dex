@@ -18,6 +18,7 @@ from .conftest import (
     assert_generated_test_parity,
     assert_ok,
     assert_unpivot_build,
+    beside_parity,
     downstream_probe_edits,
     integration_budget,
     unpivot_fixture_edits,
@@ -320,9 +321,9 @@ def test_mutation_coverage_prices_the_batch_then_measures_the_tests(
 
     client = bigquery.Client(project=bq_project)
     try:
-        before = {
+        before = beside_parity(
             t.table_id for t in client.list_tables(f"{bq_project}.{bq_scratch_dataset}")
-        }
+        )
 
         # Unconfirmed: one estimate for the whole batch, and nothing has run.
         rc, unconfirmed = run_cli(
@@ -397,9 +398,9 @@ def test_mutation_coverage_prices_the_batch_then_measures_the_tests(
         assert data["spend"]["bytes_billed"] is not None
 
         # Ephemeral mutants materialize nothing, so the dataset is unchanged.
-        after = {
+        after = beside_parity(
             t.table_id for t in client.list_tables(f"{bq_project}.{bq_scratch_dataset}")
-        }
+        )
         assert after == before
 
         client.delete_table(
@@ -453,9 +454,9 @@ def test_mutation_downstream_tests_catch_what_the_models_own_miss_live(
 
     client = bigquery.Client(project=bq_project)
     dataset = f"{bq_project}.{bq_scratch_dataset}"
-    before = {t.table_id for t in client.list_tables(dataset)}
+    before = beside_parity(t.table_id for t in client.list_tables(dataset))
     assert_downstream_run(run_cli, capsys, root, 4 * MAX_BYTES)
-    assert {t.table_id for t in client.list_tables(dataset)} == before
+    assert beside_parity(t.table_id for t in client.list_tables(dataset)) == before
 
 
 def test_generated_tests_agree_with_maintain_verify_live(

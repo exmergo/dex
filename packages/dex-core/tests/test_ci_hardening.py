@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 from pathlib import Path
 
+import integration_groups
 import pytest
 import yaml
 
@@ -484,30 +486,65 @@ def test_the_cloud_api_key_reaches_exactly_one_step(jobs):
     assert holders == ["Materialize the Cloud API key for the commands that read it"]
 
 
+def _gated_groups(step: dict) -> set[str]:
+    """The matrix groups a step's ``if:`` admits (``matrix.group == 'x' || ...``)."""
+
+    condition = str(step.get("if", ""))
+    assert "!=" not in condition, condition
+    return set(re.findall(r"matrix\.group == '([^']+)'", condition))
+
+
+def _transform_groups(job: str) -> set[str]:
+    """The groups of ``job`` (tests/integration_groups.py) that run nothing but
+    its transform suite, the only tests a dbt credential is for."""
+
+    transform = f"tests/integration/test_{job}_transform.py"
+    found = {
+        group
+        for group, prefixes in integration_groups.JOBS[job].items()
+        if prefixes and all(prefix.startswith(transform) for prefix in prefixes)
+    }
+    assert found, f"no {job} group holds only {transform}"
+    return found
+
+
 def test_the_snowflake_transform_suite_gets_a_key_path_not_the_key(jobs):
     """The suite runs dbt and the engine; neither needs the PEM, only its path.
     Unsetting the PEM for the pytest child alone would not do: a child can read
-    its parent shell's initial environment."""
+    its parent shell's initial environment. The key pair is for the transform
+    suite's groups alone, and they never mint the keyless token."""
 
+    steps = jobs["snowflake"]["steps"]
     suite = next(
         step
-        for step in jobs["snowflake"]["steps"]
-        if "test_snowflake_transform.py" in str(step.get("run", ""))
+        for step in steps
+        if step.get("name") == "Live Snowflake transform suite (dbt, key pair)"
     )
     env = suite.get("env") or {}
     assert "SNOWFLAKE_PRIVATE_KEY_FILE" in env
     assert "SNOWFLAKE_PRIVATE_KEY" not in env
     assert _secret_refs(env) == {}
+    groups = _transform_groups("snowflake")
+    assert _gated_groups(suite) == groups
+    assert "--integration-group snowflake/${{ matrix.group }}" in suite["run"]
+    pem = next(
+        step for step in steps if "SNOWFLAKE_PRIVATE_KEY" in (step.get("env") or {})
+    )
+    assert _gated_groups(pem) == groups
+    mint = next(step for step in steps if "github-script" in str(step.get("uses", "")))
+    for group in groups:
+        assert f"matrix.group != '{group}'" in str(mint.get("if", ""))
 
 
 def test_the_redshift_dev_password_rides_only_on_the_transform_step(jobs):
     holders = [
-        str(step.get("run", ""))
+        step
         for step in jobs["redshift"]["steps"]
         if "DEX_TEST_REDSHIFT_DEV_PASSWORD" in _secret_refs(step.get("env"))
     ]
     assert len(holders) == 1
-    assert "test_redshift_transform.py" in holders[0]
+    assert _gated_groups(holders[0]) == _transform_groups("redshift")
+    assert '--integration-group "redshift/${{ matrix.group }}"' in holders[0]["run"]
 
 
 def test_the_ci_postgres_service_runs_the_dogfood_script_s_image(jobs):
@@ -520,7 +557,13 @@ def test_the_ci_postgres_service_runs_the_dogfood_script_s_image(jobs):
         for line in script.splitlines()
         if line.startswith("DIGEST=")
     )
-    assert jobs["postgres"]["services"]["postgres"]["image"] == f"postgres@{digest}"
+    services = {
+        name: job["services"]["postgres"]["image"]
+        for name, job in jobs.items()
+        if "postgres" in (job.get("services") or {})
+    }
+    assert {"postgres", "elementary_postgres"} <= set(services)
+    assert set(services.values()) == {f"postgres@{digest}"}, services
 
 
 def test_the_trino_catalog_sidecar_runs_the_postgres_dogfood_image():
