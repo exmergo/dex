@@ -25,6 +25,7 @@ __all__ = [
     "bucket",
     "list_element",
     "spelled",
+    "unwrapped",
 ]
 
 #: The kinds of value a column can be read as.
@@ -85,6 +86,34 @@ def spelled(raw: str | None) -> str:
     """The type's name as the buckets compare it: upper case, no parameters."""
 
     return (raw or "").upper().split("(")[0].strip()
+
+
+# Wrapper constructors that decorate a type without changing what it holds:
+# ClickHouse encodes nullability and low-cardinality storage in the type, so
+# `system.columns` spells a number `Nullable(Int64)`.
+_TYPE_WRAPPER = re.compile(
+    r"^(?:NULLABLE|LOWCARDINALITY)\s*\((?P<inner>.*)\)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def unwrapped(raw: str | None) -> str:
+    """The spelling under any ``Nullable(...)`` and ``LowCardinality(...)``
+    wrappers, in either nesting order: ``Nullable(Array(Int64))`` is
+    ``Array(Int64)``, ``LowCardinality(Nullable(String))`` is ``String``.
+
+    A wrapper says how the value is stored, not what it is, so a reader
+    judging the kind of a column (a list? a scalar?) must see through it.
+    ``adapters/clickhouse.py::unwrap_type`` is this same read, kept under
+    that name where the adapter's own predicates call it.
+    """
+
+    text = (raw or "").strip()
+    while True:
+        found = _TYPE_WRAPPER.match(text)
+        if found is None:
+            return text
+        text = found.group("inner").strip()
 
 
 # A list suffix: DuckDB's and Postgres's `T[]`, DuckDB's fixed-size `T[3]`.

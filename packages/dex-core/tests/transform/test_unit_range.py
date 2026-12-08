@@ -494,3 +494,17 @@ models:
         [{"model": "m", "columns": {"x": {"range": {"min": 1}}}}]
     )
     assert _check_ranges(decl, files, "models/m.yml", None) == []
+def test_a_list_column_is_not_checked_as_is_numeric_type_does_not(tmp_path: Path):
+    """A container is not a number as ``is_numeric_type`` reads one, so the
+    test checks nothing on it rather than comparing a list to a scalar."""
+    status, failures, sql = _failures(tmp_path, _shares("[0.5]", "[1.5]"))
+    assert (status, failures) == ("pass", 0)
+    assert "1 = 0" in sql
+
+
+def test_a_struct_column_is_not_checked_as_is_numeric_type_does_not(
+    tmp_path: Path,
+):
+    status, failures, sql = _failures(tmp_path, _shares("{'x': 1}", "{'x': 2}"))
+    assert (status, failures) == ("pass", 0)
+    assert "1 = 0" in sql
