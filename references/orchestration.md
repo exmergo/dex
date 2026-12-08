@@ -172,8 +172,15 @@ attributes:
   project: "{{ context.project_root }}/../dbt"
   schedule: "{{ context.project_root }}/dex_schedule.yml"
   target: "{{ env.DBT_TARGET }}"
-  store: {backend: postgres, dsn_env: DEX_STORE_DSN}
+  store: {backend: filesystem}
 ```
+
+`store` names a backend dex ships (`filesystem`, `sqlite`), a dotted path, or
+one an installed plug-in registers; left out, it is the repository's
+`cache.backend`. A plug-in backend whose secret lives in the environment names
+the variable with an option ending in `_env`, for example
+`{backend: <plug-in>, dsn_env: DEX_STORE_DSN}`; the `[dagster]` extra ships no
+such backend.
 
 What it applies to each model an entry names:
 
@@ -240,10 +247,18 @@ named by an option ending in `_env`, which holds a variable's name and is read
 where the backend runs; a connection string (a URL, or libpq's
 `password=` form) or a credential-like option name, at any depth of the options,
 is refused without being repeated, and a backend that refuses to build is named
-with its message withheld, since it may repeat an option. In a `deployment`
-load it also
-sets `DEX_RESULT_MODE=values_free` and `DEX_SESSION_CEILING_CAP` for the
-process, so any engine built in it inherits both.
+with its message withheld, since it may repeat an option. The engine is the
+component's `engine` attribute, and a Dex call made in the code location goes
+through it. In a `deployment` load the component also sets
+`DEX_RESULT_MODE=values_free` and `DEX_SESSION_CEILING_CAP` for the process.
+Only the `dex` CLI reads those two variables: a `dex` command the process runs
+inherits both. A library caller constructing its own engine does not, and pins
+both itself, `DexEngine(result_mode="values_free",
+session_ceiling_cap=component.session_ceiling_cap)`. The process's cap is the
+lowest of every repository a deployment load in it pinned, never above the
+host's own `DEX_SESSION_CEILING_CAP`; each component's own engine keeps its own
+repository's cap, and a later load never reads an earlier load's value as the
+host's.
 
 **Two load modes.** `deployment`, the default for every `dg`, daemon or code
 server load, refuses when the dbt target is a dev target Dex builds into (`dev`

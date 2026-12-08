@@ -428,8 +428,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         """The engine any Dex call this process makes goes through: values-free,
         under the committed daily ceiling, on the store the attributes name.
 
-        In ``deployment`` the same two pins are set for the process, so an engine
-        built elsewhere in it inherits them. In ``dev_build`` the process is Dex's
+        In ``deployment`` the same two pins are set as the process's environment
+        (:func:`_pin_process_cap` says which cap), which the ``dex`` CLI reads;
+        a library caller building its own engine passes both itself, since
+        ``DexEngine`` reads neither variable. In ``dev_build`` the process is Dex's
         own build, whose engine its host already chose, so the process is left as
         it is.
         """
@@ -461,8 +463,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
         cap = _session_cap(config)
         if mode == DEPLOYMENT:
             os.environ[RESULT_MODE_ENV] = ResultMode.VALUES_FREE.value
-            if cap is not None:
-                os.environ[SESSION_CEILING_CAP_ENV] = format_magnitude(cap)
+            _pin_process_cap(cap)
         self.session_ceiling_cap = cap
         return DexEngine(
             config=config,
@@ -491,6 +492,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
             self._applied = cached
         return cached
 
+    def _index_for(self, manifest: Mapping[str, Any]) -> "_ManifestIndex":
+        index = getattr(self, "_index", None)
+        return index if index is not None else _ManifestIndex.of(manifest)
+
     def _source_key(
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
     ) -> dg.AssetKey:
@@ -506,9 +511,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         any policy Dagster's own validation refuses, naming the entry."""
 
         schedule = self._schedule_file
+        index = self._index = _ManifestIndex.of(manifest)
         observed: set[str] = set()
         for entry in schedule.sources():
-            unique_id = _source_unique_id(manifest, entry)
+            unique_id = _source_unique_id(index, entry)
             if entry.trigger == "observation":
                 observed.add(unique_id)
         # Every unobserved source, not only a model's own parents: a downstream
@@ -529,7 +535,16 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         applied: dict[str, _Applied] = {}
         for entry in schedule.models():
-            unique_id = _model_unique_id(manifest, entry)
+            unique_id = _model_unique_id(index, entry)
+            if unique_id in applied:
+                # `orders` and `orders.v2` with v2 the latest: one model, two
+                # entries, and the second would replace the first unseen.
+                first = applied[unique_id].entry
+                raise DexComponentError(
+                    f"{SCHEDULE_FILE}: {first.label} (line {first.line}) and "
+                    f"{entry.label} (line {entry.line}) name the same model "
+                    f"({unique_id}); one entry per model"
+                )
             parents = (
                 manifest["nodes"][unique_id].get("depends_on", {}).get("nodes", [])
             )
@@ -600,7 +615,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         applied = self._applied_for(manifest, project)
         sources_by_id = {
-            _source_unique_id(manifest, entry): entry
+            _source_unique_id(self._index_for(manifest), entry): entry
             for entry in self._schedule_file.sources()
         }
         assets: list[dict[str, Any]] = []
@@ -666,9 +681,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
         text = json.dumps(self.graph(definitions, manifest, project), indent=2) + "\n"
         path = self.graph_path
         try:
-            if path.is_file() and path.read_text(encoding="utf-8") == text:
+            if _reads_as(path, text):
                 return
-            path.write_text(text, encoding="utf-8", newline="\n")
+            _replace_whole(path, text)
         except OSError as error:
             # A deployed code location may run on a read-only file system. The
             # graph is for a plan, which reads it where it was written, so failing
@@ -682,6 +697,37 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
 
 # --- helpers -------------------------------------------------------------------------
+
+
+def _reads_as(path: Path, text: str) -> bool:
+    """Whether the graph on disk is already ``text``. A file that is not
+    UTF-8 is not, and is replaced like any stale graph."""
+
+    if not path.is_file():
+        return False
+    try:
+        return path.read_bytes().decode("utf-8") == text
+    except UnicodeDecodeError:
+        return False
+
+
+def _replace_whole(path: Path, text: str) -> None:
+    """Write ``text`` beside ``path`` and move it into place once complete,
+    so a write cut short (a full disk) leaves the last graph as it was
+    rather than a truncated one. The partial file is removed on failure."""
+
+    import tempfile
+
+    handle, partial = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".partial", dir=path.parent
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as out:
+            out.write(text)
+        Path(partial).replace(path)
+    except BaseException:
+        Path(partial).unlink(missing_ok=True)
+        raise
 
 
 def _repository_root(project_dir: Path) -> Path:
@@ -726,31 +772,91 @@ def _check_mode(mode: str, target: str, config: DexConfig) -> None:
         )
 
 
-def _session_cap(config: DexConfig) -> float | None:
-    """The committed daily ceiling, lowered by any cap the host already pinned."""
+#: What this process's deployment loads have done to the cap variable: the
+#: value the host set (``host``), the value a load last wrote (``wrote``),
+#: and the cap of each repository a load pinned (``caps``). Held so a load
+#: never reads back, as the host's pin, a value an earlier load wrote.
+_PROCESS_CAP: dict[str, Any] = {"host": None, "wrote": None, "caps": []}
 
-    pinned = parse_session_ceiling_cap(
-        os.environ.get(SESSION_CEILING_CAP_ENV), source="environment"
-    )
+
+def _host_pin() -> float | None:
+    """The cap the host pinned for the process, never one a load wrote.
+
+    A variable that no longer holds what a load last wrote was set by the
+    host (or by nobody yet), so it is read as the host's, and the loads
+    before it are forgotten.
+    """
+
+    current = os.environ.get(SESSION_CEILING_CAP_ENV)
+    if current != _PROCESS_CAP["wrote"]:
+        _PROCESS_CAP.update(host=current, wrote=None, caps=[])
+    pinned = parse_session_ceiling_cap(_PROCESS_CAP["host"], source="environment")
+    return None if pinned is None else pinned.value
+
+
+def _session_cap(config: DexConfig) -> float | None:
+    """This repository's cap: its committed daily ceiling, lowered by any
+    cap the host pinned, and never by another repository loaded before it."""
+
     candidates = [
         value
-        for value in (config.budget.session_ceiling, pinned and pinned.value)
+        for value in (config.budget.session_ceiling, _host_pin())
         if value is not None and math.isfinite(value) and value > 0
     ]
     return min(candidates) if candidates else None
 
 
-def _model_unique_id(manifest: Mapping[str, Any], entry: ScheduleEntry) -> str:
-    """The manifest node ``entry`` names: a model by name, a version by its label
-    (``dim_customers.v2``), and a versioned model's bare name as the version an
-    unversioned ``ref()`` resolves to."""
+def _pin_process_cap(cap: float | None) -> None:
+    """Pin the cap an engine built elsewhere in this process inherits.
 
-    base, _, label = entry.name.partition(".v")
-    found = [
-        (unique_id, node)
-        for unique_id, node in manifest.get("nodes", {}).items()
-        if node.get("resource_type") == "model" and node.get("name") == base
-    ]
+    The rule: the lowest cap of every repository a deployment load in this
+    process pinned, and never above the host's own. A process that loads two
+    repositories leaves the stricter bound on whatever else it runs, while
+    each component's own engine keeps its own repository's cap.
+    """
+
+    if cap is None:
+        return
+    _host_pin()
+    _PROCESS_CAP["caps"].append(cap)
+    value = format_magnitude(min(_PROCESS_CAP["caps"]))
+    os.environ[SESSION_CEILING_CAP_ENV] = value
+    _PROCESS_CAP["wrote"] = value
+
+
+@dataclass(frozen=True)
+class _ManifestIndex:
+    """The manifest's models by name and sources by (source, table), read
+    once per definitions build rather than once per entry. Each bucket keeps
+    every match, so version selection and the ambiguity refusals still see
+    them all."""
+
+    models: Mapping[str, list[tuple[str, Mapping[str, Any]]]]
+    sources: Mapping[tuple[str, str], list[str]]
+
+    @classmethod
+    def of(cls, manifest: Mapping[str, Any]) -> "_ManifestIndex":
+        models: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+        for unique_id, node in manifest.get("nodes", {}).items():
+            if node.get("resource_type") == "model":
+                models.setdefault(node.get("name"), []).append((unique_id, node))
+        sources: dict[tuple[str, str], list[str]] = {}
+        for unique_id, node in manifest.get("sources", {}).items():
+            key = (node.get("source_name"), node.get("name"))
+            sources.setdefault(key, []).append(unique_id)
+        return cls(models=models, sources=sources)
+
+
+def _model_unique_id(index: _ManifestIndex, entry: ScheduleEntry) -> str:
+    """The manifest node ``entry`` names: a model by name, a version by its label
+    (``dim_customers.v2``, ``orders.v1.1``, read as :mod:`..node_ids` reads a
+    label), and a versioned model's bare name as the version an unversioned
+    ``ref()`` resolves to."""
+
+    from ..node_ids import parse_label
+
+    base, label = parse_label(entry.name)
+    found = list(index.models.get(base, []))
     if label:
         found = [(u, n) for u, n in found if str(n.get("version")) == label]
     elif any(n.get("version") is not None for _, n in found):
@@ -773,13 +879,9 @@ def _model_unique_id(manifest: Mapping[str, Any], entry: ScheduleEntry) -> str:
     return found[0][0]
 
 
-def _source_unique_id(manifest: Mapping[str, Any], entry: ScheduleEntry) -> str:
+def _source_unique_id(index: _ManifestIndex, entry: ScheduleEntry) -> str:
     source_name, _, table = entry.name.partition(".")
-    found = [
-        unique_id
-        for unique_id, node in manifest.get("sources", {}).items()
-        if node.get("source_name") == source_name and node.get("name") == table
-    ]
+    found = index.sources.get((source_name, table), [])
     if len(found) != 1:
         raise DexComponentError(
             f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) names a source the "

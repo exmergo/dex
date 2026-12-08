@@ -122,7 +122,7 @@ _PROBE_KEYS = ("rung", "column")
 _EVIDENCE_KEYS = ("kind", "field", "basis")
 _JOB_KEYS = ("name", "cron", "tz", "select")
 
-_MODEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.v[0-9]+)?")
+_MODEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.v[0-9][0-9A-Za-z_.\-]*)?")
 _SOURCE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*")
 _JOB_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -219,6 +219,11 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 def _construct_unique(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> dict:
     seen: set[Any] = set()
     for key_node, _ in node.value:
+        if not isinstance(key_node, yaml.ScalarNode):
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: line {key_node.start_mark.line + 1}: a mapping "
+                "key is a sequence or a mapping; a key here is a name"
+            )
         key = loader.construct_object(key_node, deep=True)
         if key in seen:
             raise ScheduleFileError(
@@ -239,7 +244,10 @@ def read_schedule(path: Path | str) -> ScheduleFile:
 
     location = Path(path)
     try:
-        text = location.read_text(encoding="utf-8")
+        # newline="": the text, each entry's text and the digest are the
+        # file's own bytes, CRLF included, not a normalized copy.
+        with location.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
     except FileNotFoundError:
         raise ScheduleFileError(
             f"no {location.name} at {location}: the schedule attribute names a "
@@ -321,6 +329,11 @@ def _as_written(node: yaml.Node | None, lines: Sequence[str]) -> tuple[int, str]
     if node is None:
         return 0, ""
     first = node.start_mark.line
+    if getattr(node, "flow_style", False):
+        # `{model: a, trigger: none}`: exactly its own braces, since another
+        # entry may share its line.
+        whole = "".join(lines)
+        return first + 1, whole[node.start_mark.index : node.end_mark.index]
     end = node.end_mark
     # A block mapping ends where the next token starts: the next item's dash,
     # or the start of the line after it. Only a line with text of this node's
@@ -488,16 +501,16 @@ def _duration(label: str, setting: str, value: Any) -> int:
         ) from None
 
 
-def _has_tz(value: Any) -> bool:
-    """Whether a zone is written anywhere inside ``value``."""
+def _has_tz(value: Mapping[str, Any]) -> bool:
+    """Whether the freshness block writes a zone of its own.
 
-    if isinstance(value, dict):
-        return any(
-            key in ("tz", "timezone") or _has_tz(sub) for key, sub in value.items()
-        )
-    if isinstance(value, list):
-        return any(_has_tz(sub) for sub in value)
-    return False
+    Its own keys only, not every nested value: each field a freshness block
+    may hold is a scalar (a key it may not hold is refused, and a field that
+    is not text is refused by its own check), and a walk through nested
+    values can be made exponential by YAML aliases.
+    """
+
+    return any(key in ("tz", "timezone") for key in value)
 
 
 def _freshness(label: str, raw: Any, tz: str | None) -> Freshness | None:

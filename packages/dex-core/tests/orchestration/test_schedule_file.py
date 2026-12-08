@@ -312,3 +312,62 @@ def test_a_file_that_exists_is_read(tmp_path):
     path = tmp_path / "dex_schedule.yml"
     path.write_text(SCHEDULE_TEXT, encoding="utf-8")
     assert len(read_schedule(path).entries) == 5
+
+
+# --- CodeRabbit's review of #1785 ---------------------------------------------------
+
+
+def test_a_dotted_version_label_is_read_as_dbt_writes_it():
+    schedule = load_schedule(_entry("  - model: orders.v1.1\n    trigger: none\n"))
+    assert schedule.entries[0].name == "orders.v1.1"
+
+
+def test_a_version_label_that_is_not_one_is_refused():
+    with pytest.raises(ScheduleFileError, match="version's label"):
+        load_schedule(_entry("  - model: orders.vx\n    trigger: none\n"))
+
+
+def test_a_sequence_as_a_mapping_key_is_refused_by_line():
+    with pytest.raises(ScheduleFileError, match="line 3: a mapping key is a sequence"):
+        load_schedule(_entry("  - ? [model, a]\n    : x\n"))
+
+
+def test_a_crlf_file_keeps_its_line_endings_and_its_own_digest(tmp_path):
+    lf, crlf = tmp_path / "lf.yml", tmp_path / "crlf.yml"
+    lf.write_bytes(SCHEDULE_TEXT.encode())
+    crlf.write_bytes(SCHEDULE_TEXT.replace("\n", "\r\n").encode())
+    read_lf, read_crlf = read_schedule(lf), read_schedule(crlf)
+    assert read_crlf.entries[0].text.endswith("\r\n")
+    assert read_lf.entries[0].text.endswith("}\n")
+    assert read_lf.sha256 != read_crlf.sha256
+
+
+def test_two_flow_entries_on_one_line_keep_their_own_text():
+    schedule = load_schedule(
+        "version: 1\nentries: [{model: a, trigger: none}, {model: b, trigger: none}]\n"
+    )
+    assert [e.text for e in schedule.entries] == [
+        "{model: a, trigger: none}",
+        "{model: b, trigger: none}",
+    ]
+
+
+def test_aliased_values_under_freshness_are_refused_without_walking_them():
+    import time
+
+    # Inside the freshness block, each key references the one before twice:
+    # walking every nested value visits about 2**23 leaves before the unknown
+    # keys are refused.
+    keys = ["l0: &l0 [1, 1]"] + [
+        f"l{i}: &l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, 23)
+    ]
+    text = _entry(
+        "  - model: a\n    trigger: downstream\n"
+        "    freshness: {kind: materialized_within, fail_window: 6h, "
+        + ", ".join(keys)
+        + "}\n"
+    )
+    started = time.perf_counter()
+    with pytest.raises(ScheduleFileError, match="does not read: l0"):
+        load_schedule(text)
+    assert time.perf_counter() - started < 1.0

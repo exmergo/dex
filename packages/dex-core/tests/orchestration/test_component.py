@@ -429,6 +429,22 @@ def test_a_credential_read_through_a_template_is_refused(built, tmp_path, monkey
     assert "not-a-real-token" not in refused
 
 
+def test_the_attributes_are_checked_with_no_component_file_to_read(
+    built, tmp_path, monkeypatch
+):
+    # A load with no defs.yaml behind it (a component constructed in Python)
+    # has only the attributes Dagster hands over: those are checked too.
+    from exmergo_dex_core.dagster import component
+
+    monkeypatch.setattr(component, "_component_file", lambda context: [])
+    monkeypatch.setenv("DAGSTER_CLOUD_API_TOKEN", "not-a-real-token")
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, target="{{ env.DAGSTER_CLOUD_API_TOKEN }}")
+    refused = _refusal(fixture)
+    assert "reads an environment variable this component does not allow" in refused
+    assert "not-a-real-token" not in refused
+
+
 @pytest.mark.parametrize(
     "template",
     [
@@ -842,3 +858,98 @@ def test_a_graph_file_that_cannot_be_written_does_not_stop_the_load(built, tmp_p
     definitions = load_definitions(fixture)
     assert "stg_orders" in _specs(definitions)
     assert graph.is_dir()
+
+
+# --- CodeRabbit's review of #1785 ---------------------------------------------------
+
+
+def test_a_later_repository_keeps_its_own_ceiling(built, tmp_path, monkeypatch):
+    monkeypatch.delenv("DEX_SESSION_CEILING_CAP", raising=False)
+    strict = _copy(built("scheduled"), tmp_path / "strict")
+    loose = _copy(built("scheduled"), tmp_path / "loose")
+    _with_config(strict, budget={"session_ceiling": 40})
+    _with_config(loose, budget={"session_ceiling": 500})
+    assert _component(strict).session_ceiling_cap == 40
+    # The first load wrote 40 for the process; the second never reads it back
+    # as the host's pin.
+    assert _component(loose).session_ceiling_cap == 500
+    # What else the process runs inherits the stricter of the two.
+    assert os.environ["DEX_SESSION_CEILING_CAP"] == "40"
+
+
+def test_a_host_pin_set_after_a_load_is_read_as_the_hosts(built, tmp_path, monkeypatch):
+    monkeypatch.delenv("DEX_SESSION_CEILING_CAP", raising=False)
+    fixture = _copy(built("scheduled"), tmp_path)
+    _with_config(fixture, budget={"session_ceiling": 500})
+    _component(fixture)
+    monkeypatch.setenv("DEX_SESSION_CEILING_CAP", "30")
+    assert _component(fixture).session_ceiling_cap == 30
+
+
+def test_two_entries_naming_one_model_are_refused_naming_both(built, tmp_path):
+    fixture = _copy(built("versioned"), tmp_path)
+    schedule = fixture.schedule.read_text(encoding="utf-8")
+    _set_schedule(
+        fixture, schedule + f"  - model: {VERSIONED_MODEL}.v2\n    trigger: none\n"
+    )
+    refused = _refusal(fixture)
+    assert f"model {VERSIONED_MODEL} (line" in refused
+    assert f"model {VERSIONED_MODEL}.v2 (line" in refused
+    assert "name the same model" in refused
+
+
+def test_one_entry_for_an_older_version_by_its_label_loads(built, tmp_path):
+    fixture = _copy(built("versioned"), tmp_path)
+    schedule = fixture.schedule.read_text(encoding="utf-8")
+    _set_schedule(
+        fixture, schedule + f"  - model: {VERSIONED_MODEL}.v1\n    trigger: none\n"
+    )
+    load_definitions(fixture)
+    (v1,) = (
+        a for a in _graph(fixture)["assets"] if a["key"] == f"{VERSIONED_MODEL}_v1"
+    )
+    assert v1["entry"].startswith(f"  - model: {VERSIONED_MODEL}.v1\n")
+
+
+def test_a_dotted_version_label_resolves_to_its_node():
+    from exmergo_dex_core.dagster.component import _ManifestIndex, _model_unique_id
+    from exmergo_dex_core.orchestration_schedule import load_schedule
+
+    manifest = {
+        "nodes": {
+            f"model.p.orders.v{v}": {
+                "resource_type": "model",
+                "name": "orders",
+                "version": v,
+                "latest_version": 2,
+            }
+            for v in (1.1, 2)
+        }
+    }
+    (entry,) = load_schedule(
+        "version: 1\nentries:\n  - model: orders.v1.1\n    trigger: none\n"
+    ).entries
+    assert _model_unique_id(_ManifestIndex.of(manifest), entry) == "model.p.orders.v1.1"
+
+
+def test_a_graph_that_is_not_utf8_is_replaced_not_fatal(built, tmp_path):
+    fixture = _copy(built("scheduled"), tmp_path)
+    (fixture.orchestration_dir / GRAPH).write_bytes(b"\xff\xfe not a graph")
+    assert "stg_orders" in _specs(load_definitions(fixture))
+    assert _graph(fixture)["version"] == 1
+
+
+def test_a_graph_write_cut_short_leaves_the_last_graph_whole(tmp_path, monkeypatch):
+    from exmergo_dex_core.dagster import component
+
+    graph = tmp_path / GRAPH
+    graph.write_text('{"version": 1}\n', encoding="utf-8")
+
+    def full_disk(self, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "replace", full_disk)
+    with pytest.raises(OSError):
+        component._replace_whole(graph, '{"version": 1, "assets": []}\n')
+    assert graph.read_text(encoding="utf-8") == '{"version": 1}\n'
+    assert [p.name for p in tmp_path.iterdir()] == [GRAPH]
