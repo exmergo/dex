@@ -40,7 +40,7 @@ from ..config import PIIOverrideMatcher
 from ..errors import WarehouseQueryError
 from ..guards import elementary_values
 from ..progress import ProgressReporter
-from ..semantic_types import UNPLACEABLE, list_element, spelled
+from ..semantic_types import UNPLACEABLE, list_element, spelled, unwrapped
 
 # approx_count_distinct error observed in practice reaches ~14% in both
 # directions at tens of thousands of rows (27,044 approx on 26,599 unique;
@@ -365,32 +365,48 @@ def _is_string_type(data_type: str) -> bool:
 
 def _is_composite_type(data_type: str) -> bool:
     """Whether the type spells a container, not a scalar: a list (``ARRAY<T>``,
-    ``T[]``), a struct (``STRUCT<...>``, ``RECORD``), a map (``MAP<...>``), or
-    any other spelling in ``semantic_types.UNPLACEABLE``. The element spelling
-    can carry a numeric hint (``ARRAY<INT64>``), so this is checked before any
-    hint match, never after it. The list check runs on the raw spelling
-    through ``list_element``, which already matches every ``T[]`` and ``T[N]``
-    spelling first: ``spelled`` strips parameters, so a parameterized array
-    (``DECIMAL(10,2)[]``) or a fixed-size one (``INTEGER[3]``) never ends
-    with ``[]`` after it, and no separate suffix check is needed.
+    ``T[]``), a struct (``STRUCT<...>``, ``RECORD``), a map (``MAP<...>``), a
+    range (Postgres's ``int4range``/`numrange`/...), a ``row(...)`` (Trino), a
+    ``Tuple(...)`` (ClickHouse), or any other spelling in
+    ``semantic_types.UNPLACEABLE``. The element spelling can carry a numeric
+    hint (``ARRAY<INT64>``), so this is checked before any hint match, never
+    after it. A ``Nullable(...)`` or ``LowCardinality(...)`` wrapper is seen
+    through first, through ``unwrapped``: it decorates storage, so
+    ``Nullable(Array(Int64))`` is the array underneath it while
+    ``Nullable(Int64)`` stays the scalar. The list check then runs on the
+    unwrapped spelling through ``list_element``, which already matches every
+    ``T[]`` and ``T[N]`` spelling first: ``spelled`` strips parameters, so a
+    parameterized array (``DECIMAL(10,2)[]``) or a fixed-size one
+    (``INTEGER[3]``) never ends with ``[]`` after it, and no separate suffix
+    check is needed. A Postgres range spells its name with a ``RANGE``
+    suffix (``int4range``, ``numrange``, ``daterange``, the multiranges too),
+    so the suffix catches the whole family; ``row`` and ``tuple`` spell the
+    container name up front.
     """
 
-    if list_element(data_type) is not None:
+    text = unwrapped(data_type)
+    if list_element(text) is not None:
         return True
-    name = spelled(data_type)
-    return name.startswith(UNPLACEABLE)
+    name = spelled(text)
+    return (
+        name.startswith(UNPLACEABLE)
+        or name.endswith("RANGE")
+        or name in ("ROW", "TUPLE")
+    )
 
 
 def is_numeric_type(data_type: str) -> bool:
     """Whether a connector's raw column type is numeric (integer, decimal, or
     float). Substring-matched against ``_NUMERIC_HINTS`` so it holds across
-    dialects (DuckDB BIGINT/HUGEINT, BigQuery INT64/FLOAT64/NUMERIC, Snowflake
-    NUMBER, Postgres double precision). Booleans and temporals are excluded
-    first, because ``INTERVAL`` and ``BOOL`` would otherwise match the ``INT``
-    hint, and composite spellings before that, because ``ARRAY<INT64>`` or
-    ``STRUCT<x INT64>`` would otherwise match it through the element. Shared
-    so numeric-feature selection for `explore cluster` and min/max safety stay
-    single-sourced on one hint set."""
+    dialects (DuckDB BIGINT/HUGEINT, BigQuery INT64/FLOAT64/NUMERIC,
+    Postgres double precision). Snowflake's ``NUMBER`` never reaches this:
+    ``SHOW COLUMNS`` spells it ``FIXED``, which the hints do carry. Booleans
+    and temporals are excluded first, because ``INTERVAL`` and ``BOOL``
+    would otherwise match the ``INT`` hint, and composite spellings before
+    that, because ``ARRAY<INT64>`` or ``STRUCT<x INT64>`` would otherwise
+    match it through the element. Shared so numeric-feature selection for
+    `explore cluster` and min/max safety stay single-sourced on one hint
+    set."""
 
     if _is_composite_type(data_type):
         return False
