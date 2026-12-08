@@ -87,7 +87,12 @@ INCREMENTAL_MODEL = "fct_shipments"
 
 #: How a rendered file can read the environment. A variant whose files do needs
 #: something set where it runs, which the fixture's CI job never has.
-_ENV_READS = re.compile(r"env_var\s*\(|\{\{-?\s*env\.|\$\{[A-Za-z_]")
+#: Recognized: dbt's ``env_var(``, a Dagster ``{{ env.X }}`` template, a shell
+#: ``${X}``, and Python's ``os.environ`` and ``getenv``. Anything else a variant
+#: reads it must name in ``secrets``.
+_ENV_READS = re.compile(
+    r"env_var\s*\(|\{\{-?\s*env\.|\$\{[A-Za-z_]|\bos\.environ\b|\bgetenv\s*\("
+)
 
 requires_orchestration = pytest.mark.skipif(
     not os.environ.get(ENV),
@@ -409,10 +414,12 @@ def render(chosen: Variant, root: Path, dbt: str) -> tuple[Files, Files]:
 def refuse_secret_variants(variants: Iterable[Variant]) -> None:
     """Refuse every variant that would need a secret where it runs.
 
-    A variant needs one when it names one (``secrets``) or when any file it
-    renders reads the environment (dbt's ``env_var``, a Dagster ``{{ env.X }}``
-    template, a shell ``${X}``). The fixture's CI job runs with none set, so such
-    a variant could only fail or skip there.
+    A variant needs one when it names one (``secrets``) or when a file it
+    renders reads the environment in a way :data:`_ENV_READS` recognizes (dbt's
+    ``env_var``, a Dagster ``{{ env.X }}`` template, a shell ``${X}``, Python's
+    ``os.environ`` or ``getenv``). A read of any other shape is not seen, so a
+    variant that makes one names it in ``secrets``. The fixture's CI job runs
+    with none set, so such a variant could only fail or skip there.
     """
 
     refused: list[str] = []
@@ -457,18 +464,24 @@ def variants_collected(items: Iterable[Any]) -> list[str]:
 def refuse_collected(
     items: Iterable[Any], known: tuple[Variant, ...] | None = None
 ) -> None:
-    """Fail the collection when a collected test names a variant that is unknown
-    or needs a secret: called from this folder's ``conftest.py``."""
+    """Fail the collection of this folder's tests when any variant needs a
+    secret, or a test is parametrized (as ``variant_name``) over an unknown one.
 
-    by_name = {chosen.name: chosen for chosen in (VARIANTS if known is None else known)}
-    names = variants_collected(items)
-    unknown = [name for name in names if name not in by_name]
+    Every registered variant is checked, not only those a test names in its
+    parameters: most tests reach a variant through the ``built`` fixture, inside
+    the test body, where collection cannot see which one. Called from this
+    folder's ``conftest.py`` with the items under it.
+    """
+
+    registered = VARIANTS if known is None else known
+    by_name = {chosen.name: chosen for chosen in registered}
+    unknown = [name for name in variants_collected(items) if name not in by_name]
     if unknown:
         raise pytest.UsageError(
             f"unknown orchestration fixture variant(s): {', '.join(unknown)}"
         )
     try:
-        refuse_secret_variants(by_name[name] for name in names)
+        refuse_secret_variants(registered)
     except SecretVariantError as error:
         raise pytest.UsageError(str(error)) from error
 

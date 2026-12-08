@@ -691,14 +691,19 @@ source with a `loaded_at_field`, an incremental model, a failing error-severity
 test, and a `defs.yaml` that does not load. The fixture's docstring has the
 table.
 
-It needs no network and no credentials. A variant that would need a secret (one
-that names one, or whose files read the environment) fails collection, so it
-never reaches CI. The tests that only render files run with the rest of the
-suite. The tests that run dbt through Dagster need the `[dagster]` extra and are
-opt-in:
+It needs no network and no credentials. Collecting the folder's tests fails when
+any registered variant would need a secret, so such a variant never reaches CI.
+A variant needs one when it names it in `Variant.secrets`, or when its files read
+the environment in a way the fixture recognizes: dbt's `env_var(`, a Dagster
+`{{ env.X }}` template, a shell `${X}`, or Python's `os.environ` or `getenv`. A
+variant that reads the environment any other way has to name the variable in
+`secrets` itself. The tests that only render files run with the rest of the
+suite. The tests that run dbt through Dagster need the `[dagster]` extra (part of
+`all`) and are opt-in. Add it to the sync you already use, since `uv sync`
+removes the extras a command does not name:
 
 ```
-uv sync --extra duckdb --extra dagster --extra dev
+uv sync --extra duckdb --extra bigquery --extra dagster --extra dev
 DEX_TEST_ORCHESTRATION=1 uv run pytest tests/orchestration
 ```
 

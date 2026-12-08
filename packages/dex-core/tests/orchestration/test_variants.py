@@ -185,14 +185,25 @@ ENV_TEMPLATE = Variant(
 )
 
 
+def _python_env_read(dbt_files, orchestration_files) -> None:
+    path = f"src/{ROOT_MODULE}/definitions.py"
+    orchestration_files[path] = (
+        "import os\n" + orchestration_files[path] + "TOKEN = os.environ['TOKEN']\n"
+    )
+
+
+ENV_PYTHON = Variant("env_python", "a definitions.py reading a token", _python_env_read)
+
+
 @pytest.mark.parametrize(
     ("refused", "reason"),
     [
         (NAMED, "names GOOGLE_APPLICATION_CREDENTIALS"),
         (ENV_PROFILE, "dbt/profiles.yml"),
         (ENV_TEMPLATE, f"orchestration/{DEFS}"),
+        (ENV_PYTHON, f"orchestration/src/{ROOT_MODULE}/definitions.py"),
     ],
-    ids=["named", "env_var", "dagster_template"],
+    ids=["named", "env_var", "dagster_template", "python_environ"],
 )
 def test_a_variant_that_needs_a_secret_is_refused_and_the_shipped_ones_pass(
     refused, reason
@@ -203,21 +214,29 @@ def test_a_variant_that_needs_a_secret_is_refused_and_the_shipped_ones_pass(
     refuse_secret_variants(VARIANTS)
 
 
-def test_a_collected_variant_that_needs_a_secret_fails_collection():
-    known = (*VARIANTS, NAMED)
+def test_a_registered_variant_that_needs_a_secret_fails_collection_unnamed():
+    # Most tests reach a variant through `built(...)` in their body, so no
+    # parameter names it: the rule checks every registered variant.
     with pytest.raises(pytest.UsageError, match="bigquery"):
-        refuse_collected([_item("clean"), _item("bigquery")], known=known)
-    refuse_collected([_item("clean"), _item("deadline")], known=known)
+        refuse_collected([_item("clean")], known=(*VARIANTS, NAMED))
+    with pytest.raises(pytest.UsageError, match="bigquery"):
+        refuse_collected([SimpleNamespace()], known=(*VARIANTS, NAMED))
+    refuse_collected([_item("clean"), _item("deadline")], known=VARIANTS)
+    refuse_collected([SimpleNamespace()], known=VARIANTS)
 
 
-def test_a_test_not_parametrized_over_a_variant_is_left_alone():
-    refuse_collected(
-        [SimpleNamespace(), SimpleNamespace(callspec=SimpleNamespace(params={}))]
-    )
+def _hook_item(path: Path) -> SimpleNamespace:
+    return SimpleNamespace(path=path, callspec=SimpleNamespace(params={}))
 
 
-def test_the_collection_hook_is_wired_to_the_rule():
+def test_the_collection_hook_refuses_for_this_folder_and_leaves_others(monkeypatch):
     from . import conftest
 
-    source = inspect.getsource(conftest.pytest_collection_modifyitems)
-    assert "refuse_collected(items)" in source
+    monkeypatch.setattr(orchestration_fixture, "VARIANTS", (*VARIANTS, NAMED))
+    inside = _hook_item(conftest.HERE / "test_fixture.py")
+    outside = _hook_item(conftest.HERE.parent / "test_config.py")
+    with pytest.raises(pytest.UsageError, match="bigquery"):
+        conftest.pytest_collection_modifyitems(None, None, [outside, inside])
+    conftest.pytest_collection_modifyitems(None, None, [outside])
+    monkeypatch.setattr(orchestration_fixture, "VARIANTS", VARIANTS)
+    conftest.pytest_collection_modifyitems(None, None, [outside, inside])
