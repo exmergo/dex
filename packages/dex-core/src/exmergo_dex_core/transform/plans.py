@@ -439,8 +439,11 @@ def _proposed_path_families(
             break
         families: list[tuple[str, list[str]]] = []
         for family, key, default in _PATH_FAMILY_KEYS:
-            configured = raw.get(key, [default])
-            if isinstance(configured, str):
+            # A null key is dbt's default, as an absent one is.
+            configured = raw.get(key)
+            if configured is None:
+                configured = [default]
+            elif isinstance(configured, str):
                 configured = [configured]
             if not isinstance(configured, list):
                 configured = []

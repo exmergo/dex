@@ -209,7 +209,7 @@ def admit_orchestration_edit(edit: Any, surface: OrchestrationSurface | None) ->
     reasons = {
         "alias_cycle": "a value contains itself through a YAML alias",
         "too_large": f"YAML aliases expand it past {MAX_EXPANDED_VALUES} values",
-        "too_deep": f"YAML aliases nest it deeper than {MAX_NESTING_DEPTH} levels",
+        "too_deep": f"it nests deeper than {MAX_NESTING_DEPTH} levels",
     }
     for document in documents:
         unbounded = expansion_problem(document)

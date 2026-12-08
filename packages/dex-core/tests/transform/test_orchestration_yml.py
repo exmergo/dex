@@ -801,7 +801,7 @@ def _chained(depth: int) -> str:
 
 
 def test_a_plan_refuses_a_defs_yaml_nested_past_the_depth_bound(repo):
-    with pytest.raises(PlanError, match="YAML aliases nest it deeper than"):
+    with pytest.raises(PlanError, match="it nests deeper than 100 levels"):
         _within_a_second(lambda: _plan(repo, _edit(DEFS, _chained(600))))
 
 
@@ -825,7 +825,7 @@ def _orchestration_beside_models(repo) -> str:
     return beside
 
 
-def _project_yml(repo, model_paths: list[str]) -> PlanEdit:
+def _project_yml(repo, model_paths: list[str] | None) -> PlanEdit:
     """An edit of the dbt project's dbt_project.yml naming ``model_paths``."""
 
     project = repo / "analytics/dbt_project.yml"
@@ -848,6 +848,17 @@ def test_a_plan_that_moves_a_dbt_path_over_the_schedule_is_refused(repo):
             repo,
             _project_yml(repo, ["models", "orch"]),
             _edit(f"{beside}/dex_schedule.yml", SCHEDULE_TEXT),
+        )
+
+
+def test_a_plan_that_sets_a_dbt_path_to_null_reads_dbts_default(repo):
+    # dbt reads a null `model-paths` as its default, `models`.
+    inside = _orchestration_inside_models(repo)
+    with pytest.raises(PlanError, match=r"model paths \(models\)"):
+        _plan(
+            repo,
+            _project_yml(repo, None),
+            _edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT),
         )
 
 

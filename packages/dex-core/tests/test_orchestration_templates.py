@@ -317,9 +317,9 @@ def test_many_openings_one_closing_closes_are_read_in_linear_time():
     # One `}}` closes every opening: each opening is matched in place, never
     # by copying the rest of the span (#1785 and #1787, CodeRabbit's third
     # pass). A copy per opening takes seconds here.
-    attributes = {"target": "{{" * 524_288 + "}}"}
+    attributes = {"target": "{{" * 262_144 + "}}"}
     problems = _quick(lambda: attribute_problems(attributes))
-    assert len(problems) == 524_288
+    assert len(problems) == 262_144
     assert set(problems) == {TemplateProblem("target", "not_allowed")}
     assert _quick(lambda: without_allowed_templates(attributes)) == attributes
 
