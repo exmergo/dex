@@ -223,7 +223,10 @@ class _Tests:
         generated = {kind.name for kind in generated_tests.kinds()}
         known = self.claims.get(model, set())
         candidates = [
-            *((name, col, claim) for name, col, _kwargs, _reads, claim in self.by_model.get(model, [])),
+            *(
+                (name, col, claim)
+                for name, col, _kwargs, _reads, claim in self.by_model.get(model, [])
+            ),
             *self._excluded_claims.get(model, []),
         ]
         return [
