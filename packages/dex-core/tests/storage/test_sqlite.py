@@ -310,11 +310,10 @@ def test_a_deferred_cache_lock_keeps_the_lock_a_sharing_backend_took_first(
     contender = SqliteStore(tmp_path)
     seen: dict[str, object] = {}
 
-    def contend(label: str, timeout: float, hold: float = 0.0) -> None:
+    def contend(label: str, timeout: float) -> None:
         try:
             with contender.cache_lock(timeout=timeout):
                 seen[label] = "acquired"
-                time.sleep(hold)
         except TimeoutError:
             seen[label] = "timed out"
 
@@ -328,10 +327,21 @@ def test_a_deferred_cache_lock_keeps_the_lock_a_sharing_backend_took_first(
 
     # Released exactly once: a holder on another thread takes it, and while it
     # does, this thread is excluded rather than let through by a bad depth.
-    holder = threading.Thread(target=contend, args=("after", 5, 0.5))
+    acquired, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with contender.cache_lock(timeout=5):
+            seen["after"] = "acquired"
+            acquired.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
     holder.start()
-    time.sleep(0.2)
-    with pytest.raises(TimeoutError), sqlite.cache_lock(timeout=0.1):
-        pass
-    holder.join()
+    try:
+        assert acquired.wait(10), "the holder never took the released lock"
+        with pytest.raises(TimeoutError), sqlite.cache_lock(timeout=0.1):
+            pass
+    finally:
+        release.set()
+        holder.join()
     assert seen["after"] == "acquired", seen
