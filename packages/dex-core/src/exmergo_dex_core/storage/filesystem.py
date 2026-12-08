@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING
 
 from ..cache import DexCache
 from ..errors import ConfigurationError
-from .base import Document, StoreContext, mutation_record_key, spend_total
+from .base import Document, LockScope, StoreContext, mutation_record_key, spend_total
 
 if TYPE_CHECKING:
     from ..maintain.drift import DriftReport
@@ -175,7 +175,16 @@ _DOCUMENT_FILES = {
 
 
 class FilesystemStore:
-    """Reads and writes the `.dex/` state for a given repo root."""
+    """Reads and writes the `.dex/` state for a given repo root.
+
+    Its spend lock is an advisory file lock beside the ledger, so it excludes
+    every process on this machine that opens the same `.dex/` and promises
+    nothing across machines (``lock_scope: host``); a network filesystem's
+    locking is not one dex relies on.
+    """
+
+    #: How far :meth:`spend_lock` reaches (see :class:`~.base.LockScope`).
+    lock_scope = LockScope.HOST
 
     def __init__(self, repo_root: Path | str = "."):
         self.root = Path(repo_root)

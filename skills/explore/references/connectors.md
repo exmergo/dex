@@ -107,6 +107,12 @@ it; the ask is never made, every envelope reports the cap as
 `data.session_ceiling_cap`, and a refusal over it names the cap. Only the host
 can raise it.
 
+The daily ceiling binds as far as the store's spend lock reaches, which
+`connect test` reports as `data.lock_scope`. The CLI's `.dex/` store reports
+`host`: every command on this machine, and an orchestrator run in development on
+it, counts against the same day. `none` means the store has no lock and the
+ceiling is advisory; `null` means the store declares no reach it can back.
+
 ### BigQuery reserve
 
 A BigQuery profiling estimate holds a 10 MB floor per table for each escalation

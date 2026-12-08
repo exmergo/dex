@@ -128,7 +128,9 @@ dex feedback [--command <sub>]    -> what a bug report needs: data.environment (
                                      before any engine; allowed in values-free mode. A
                                      reason: internal error envelope carries data.report,
                                      the same prefilled bug link, never the error text
-dex connect test                  -> {capabilities, dialect, read_only: true}
+dex connect test                  -> {capabilities, dialect, read_only: true,
+                                     lock_scope: how far the store's spend lock
+                                     reaches, so how far the cumulative ceiling binds}
 dex config get [key]              -> the effective value of every setting, or of those
                                      under key, as flat rows under data.settings: value,
                                      source (file, default, derived, or environment), the

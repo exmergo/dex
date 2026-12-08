@@ -435,7 +435,7 @@ def test_an_unknown_key_in_the_block_warns_naming_the_key_it_was_meant_to_be(tmp
     )
 
 
-def test_a_store_in_the_block_is_named_as_the_deployments_to_select(tmp_path):
+def test_a_store_in_the_block_has_no_effect_since_runs_use_the_repos_store(tmp_path):
     _repo(tmp_path, "orchestration:\n  store:\n    backend: postgres\n")
     (problem,) = ConfigDocument.read(tmp_path / ".dex" / "config.yml").problems()
     assert (problem.kind, problem.key, problem.fatal) == (
@@ -443,7 +443,8 @@ def test_a_store_in_the_block_is_named_as_the_deployments_to_select(tmp_path):
         "orchestration.store",
         False,
     )
-    assert "selected by the deployment" in problem.message
+    assert "the repository's own store" in problem.message
+    assert "lock_scope" in problem.message
     with pytest.raises(RequestError):
         parse_value("orchestration.store", "postgres")
 

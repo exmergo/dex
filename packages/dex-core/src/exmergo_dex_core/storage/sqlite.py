@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 
 from ..cache import DexCache
 from ..errors import ConfigurationError
-from .base import Document, StoreContext, mutation_record_key, spend_total
+from .base import Document, LockScope, StoreContext, mutation_record_key, spend_total
 from .filesystem import CACHE_LOCK_FILE, hold_file_lock
 
 if TYPE_CHECKING:
@@ -115,8 +115,35 @@ def _held_depths() -> dict[str, int]:
     return depths
 
 
+def _held_connections() -> dict[str, sqlite3.Connection]:
+    """The connection holding each database's spend lock on this thread.
+
+    While a thread holds the spend lock, its own reads and writes of that file
+    have to run inside the lock's transaction: the lock is a `BEGIN IMMEDIATE`
+    on one connection, and SQLite gives a second connection to the same file no
+    write while it is open, so a ledger append on the store's ordinary
+    connection would wait on the very lock its own thread holds and fail with
+    "database is locked". Keyed by the database path rather than the instance,
+    so two stores on one file share it the way they share the lock.
+    """
+
+    connections = getattr(_HELD, "connections", None)
+    if connections is None:
+        connections = {}
+        _HELD.connections = connections
+    return connections
+
+
 class SqliteStore:
-    """Reads and writes `.dex/dex.db` for a given repo root."""
+    """Reads and writes `.dex/dex.db` for a given repo root.
+
+    Its spend lock is a ``BEGIN IMMEDIATE`` on the one database file, so it
+    excludes every process on this machine that opens that file and promises
+    nothing across machines (``lock_scope: host``).
+    """
+
+    #: How far :meth:`spend_lock` reaches (see :class:`~.base.LockScope`).
+    lock_scope = LockScope.HOST
 
     def __init__(self, repo_root: Path | str = "."):
         self.root = Path(repo_root)
@@ -201,6 +228,26 @@ class SqliteStore:
             )
         return self._lock_conn
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        """The connection one operation runs on, committed when it is done.
+
+        Inside a spend lock this thread holds, that is the lock's own connection
+        and its open transaction, committed when the lock is released, so the
+        day's spend the gate reads and the reservation it books land in one
+        transaction. Anywhere else it is the shared connection, serialized
+        across threads and committed per operation, as it always was.
+        """
+
+        held = _held_connections().get(str(self.path))
+        if held is not None:
+            yield held
+            return
+        with self._conn_lock:
+            conn = self._connection()
+            yield conn
+            conn.commit()
+
     # --- documents ------------------------------------------------------------
 
     def load_cache(self) -> DexCache | None:
@@ -231,40 +278,33 @@ class SqliteStore:
         return self._save_document(Document.DRIFT, report.model_dump_json())
 
     def _load_document(self, document: Document) -> str | None:
-        with self._conn_lock:
-            row = (
-                self._connection()
-                .execute("SELECT body FROM documents WHERE kind = ?", (document.value,))
-                .fetchone()
-            )
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT body FROM documents WHERE kind = ?", (document.value,)
+            ).fetchone()
         return None if row is None else row[0]
 
     def _save_document(self, document: Document, body: str) -> str:
-        with self._conn_lock:
-            conn = self._connection()
+        with self._session() as conn:
             conn.execute(
                 "INSERT INTO documents(kind, body) VALUES (?, ?) "
                 "ON CONFLICT(kind) DO UPDATE SET body = excluded.body",
                 (document.value, body),
             )
-            conn.commit()
         return self.locator(document)
 
     # --- ledgers --------------------------------------------------------------
 
     def append_query_log(self, entry: dict) -> None:
-        with self._conn_lock:
-            conn = self._connection()
+        with self._session() as conn:
             conn.execute(
                 "INSERT INTO query_log(entry) VALUES (?)", (json.dumps(entry),)
             )
-            conn.commit()
 
     def append_spend_log(self, entry: dict) -> None:
         at = entry.get("at")
         connector = entry.get("connector")
-        with self._conn_lock:
-            conn = self._connection()
+        with self._session() as conn:
             conn.execute(
                 "INSERT INTO spend_log(at, connector, entry) VALUES (?, ?, ?)",
                 (
@@ -273,7 +313,6 @@ class SqliteStore:
                     json.dumps(entry),
                 ),
             )
-            conn.commit()
 
     def spend_since(
         self,
@@ -293,12 +332,8 @@ class SqliteStore:
         query = (
             "SELECT entry FROM spend_log WHERE at >= ? AND (? IS NULL OR connector = ?)"
         )
-        with self._conn_lock:
-            rows = (
-                self._connection()
-                .execute(query, (cutoff_iso, connector, connector))
-                .fetchall()
-            )
+        with self._session() as conn:
+            rows = conn.execute(query, (cutoff_iso, connector, connector)).fetchall()
         entries = []
         for (raw,) in rows:
             try:
@@ -330,12 +365,8 @@ class SqliteStore:
             "SELECT entry FROM spend_log WHERE (? IS NULL OR connector = ?) "
             "ORDER BY rowid DESC LIMIT ?"
         )
-        with self._conn_lock:
-            rows = (
-                self._connection()
-                .execute(query, (connector, connector, limit))
-                .fetchall()
-            )
+        with self._session() as conn:
+            rows = conn.execute(query, (connector, connector, limit)).fetchall()
         entries = []
         for (raw,) in reversed(rows):
             try:
@@ -359,6 +390,11 @@ class SqliteStore:
         the same reason: the OS-level primitive underneath is not itself
         re-entrant, so a nested acquisition on one thread has to take a fast path
         that never touches the connection at all.
+
+        While held, this thread's own operations on the file run on the lock's
+        connection (:meth:`_session`), so the gate's read of the day's spend and
+        the reservation it books are one transaction rather than a write that
+        waits on the lock its own thread holds.
         """
 
         key = str(self.path)
@@ -378,6 +414,11 @@ class SqliteStore:
                 "another thread still holds it"
             )
         try:
+            # Create and migrate the file before the transaction opens: the
+            # migration writes on the shared connection, which could not write
+            # once this one holds `BEGIN IMMEDIATE`.
+            with self._conn_lock:
+                self._connection()
             conn = self._lock_connection()
             remaining = max(deadline - time.monotonic(), 0.0)
             conn.execute(f"PRAGMA busy_timeout = {int(remaining * 1000)}")
@@ -389,10 +430,13 @@ class SqliteStore:
                     "another process still holds it"
                 ) from exc
             depths[key] = 1
+            connections = _held_connections()
+            connections[key] = conn
             try:
                 yield
             finally:
                 depths[key] = 0
+                connections.pop(key, None)
                 conn.execute("COMMIT")
         finally:
             _process_lock(key).release()
@@ -415,8 +459,7 @@ class SqliteStore:
     # --- plans ----------------------------------------------------------------
 
     def save_plan(self, plan: TransformPlan) -> str:
-        with self._conn_lock:
-            conn = self._connection()
+        with self._session() as conn:
             conn.execute(
                 "INSERT INTO plans(plan_id, created_at, applied_at, body) "
                 "VALUES (?, ?, ?, ?) "
@@ -431,18 +474,15 @@ class SqliteStore:
                     plan.model_dump_json(),
                 ),
             )
-            conn.commit()
         return self.plan_locator(plan.plan_id)
 
     def load_plan(self, plan_id: str) -> TransformPlan:
         from ..transform.plans import PlanNotFoundError, TransformPlan
 
-        with self._conn_lock:
-            row = (
-                self._connection()
-                .execute("SELECT body FROM plans WHERE plan_id = ?", (plan_id,))
-                .fetchone()
-            )
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT body FROM plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
         if row is None:
             raise PlanNotFoundError(
                 f"no plan '{plan_id}' in {self.path}; run `transform plan` first "
@@ -453,26 +493,20 @@ class SqliteStore:
     def list_plans(self) -> list[TransformPlan]:
         from ..transform.plans import TransformPlan
 
-        with self._conn_lock:
-            rows = (
-                self._connection()
-                .execute("SELECT body FROM plans ORDER BY created_at DESC")
-                .fetchall()
-            )
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT body FROM plans ORDER BY created_at DESC"
+            ).fetchall()
         return [TransformPlan.model_validate_json(row[0]) for row in rows]
 
     def latest_plan(self, kind: EditKind | None = None) -> TransformPlan | None:
         from ..transform.plans import TransformPlan
 
-        with self._conn_lock:
-            rows = (
-                self._connection()
-                .execute(
-                    "SELECT body FROM plans WHERE applied_at IS NULL "
-                    "ORDER BY created_at DESC"
-                )
-                .fetchall()
-            )
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT body FROM plans WHERE applied_at IS NULL "
+                "ORDER BY created_at DESC"
+            ).fetchall()
         for (raw,) in rows:
             plan = TransformPlan.model_validate_json(raw)
             if kind is None or all(edit.kind is kind for edit in plan.edits):
@@ -487,26 +521,20 @@ class SqliteStore:
 
     def save_mutation_record(self, record: dict) -> str:
         kind = self._MUTATION_PREFIX + mutation_record_key(str(record["model_id"]))
-        with self._conn_lock:
-            conn = self._connection()
+        with self._session() as conn:
             conn.execute(
                 "INSERT INTO documents(kind, body) VALUES (?, ?) "
                 "ON CONFLICT(kind) DO UPDATE SET body = excluded.body",
                 (kind, json.dumps(record, sort_keys=True)),
             )
-            conn.commit()
         return f"{self.path}#{kind}"
 
     def load_mutation_records(self) -> dict[str, dict]:
-        with self._conn_lock:
-            rows = (
-                self._connection()
-                .execute(
-                    "SELECT body FROM documents WHERE kind LIKE ?",
-                    (self._MUTATION_PREFIX + "%",),
-                )
-                .fetchall()
-            )
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT body FROM documents WHERE kind LIKE ?",
+                (self._MUTATION_PREFIX + "%",),
+            ).fetchall()
         records: dict[str, dict] = {}
         for (body,) in rows:
             try:
