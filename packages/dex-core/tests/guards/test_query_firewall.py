@@ -291,6 +291,111 @@ def test_recursive_cte_taint_follows_a_value_moved_between_columns(cache: DexCac
     assert "PII-flagged" in _refusal(sql, cache)
 
 
+_REORDERED_CHAIN = """
+WITH RECURSIVE chain(b, a) AS (
+  SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+  UNION ALL
+  SELECT '' AS x, '' AS y FROM chain WHERE FALSE
+)
+SELECT {column} FROM chain
+"""
+
+
+def test_recursive_cte_declared_columns_rename_by_position(cache: DexCache):
+    """The declared list names the body's columns by position, so `a` holds
+    NAME here and `b` holds the cleared id."""
+
+    assert "PII-flagged" in _refusal(_REORDERED_CHAIN.format(column="a"), cache)
+    inspected = inspect_query(_REORDERED_CHAIN.format(column="b"), cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_HOSTS"]
+
+
+def test_recursive_cte_declared_columns_follow_the_recursive_member(
+    cache: DexCache,
+):
+    """A declared list combined with a recursive member that moves NAME into the
+    second declared column: that column is refused, the other is allowed."""
+
+    sql = """
+    WITH RECURSIVE chain(b, a) AS (
+      SELECT ID AS x, ID AS y FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT h.ID, h.NAME FROM chain c JOIN RAW_HOSTS h ON h.ID = c.b
+    )
+    SELECT {column} FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert inspect_query(sql.format(column="b"), cache, LIMITS).sql
+
+
+def test_recursive_cte_declared_list_of_a_different_length_is_conservative(
+    cache: DexCache,
+):
+    """A list that does not match the body's width cannot be paired by position,
+    so every column carries every taint."""
+
+    sql = """
+    WITH RECURSIVE chain(a) AS (
+      SELECT ID, NAME FROM RAW_HOSTS
+      UNION ALL
+      SELECT '', '' FROM chain WHERE FALSE
+    )
+    SELECT a FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_ordinary_cte_declared_columns_rename_by_position(cache: DexCache):
+    """The same positional rename holds for a CTE that is not recursive."""
+
+    sql = """
+    WITH t(b, a) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+    )
+    SELECT {column} FROM t
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert inspect_query(sql.format(column="b"), cache, LIMITS).sql
+
+
+def test_inner_cte_shadowing_the_recursive_name_is_not_a_self_reference(
+    cache: DexCache,
+):
+    """A reference bound to an inner CTE of the same name is not recursion, so
+    the query takes the ordinary path, as it did before the recursive path."""
+
+    sql = """
+    WITH RECURSIVE chain AS (
+      WITH chain AS (SELECT ID FROM RAW_LISTINGS)
+      SELECT ID FROM chain
+      UNION ALL
+      SELECT ID FROM RAW_LISTINGS
+    )
+    SELECT ID FROM chain
+    """
+    inspected = inspect_query(sql, cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_reference_beside_a_shadowed_one_is_still_recursive(
+    cache: DexCache,
+):
+    """An inner CTE shadows the name only under its own WITH: a self-reference
+    elsewhere in the body still resolves as the recursive source."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      SELECT ID FROM RAW_LISTINGS
+      UNION ALL
+      SELECT x.id FROM (
+        WITH chain AS (SELECT ID FROM RAW_LISTINGS) SELECT ID AS id FROM chain
+      ) x JOIN chain c ON c.id = x.id
+    )
+    SELECT id FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
 # --- refused: value-carrying paths from flagged columns -------------------------
 
 

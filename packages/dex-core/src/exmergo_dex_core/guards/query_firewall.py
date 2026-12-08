@@ -818,16 +818,71 @@ def _bound_dimension_values(
 # --- taint analysis ------------------------------------------------------------
 
 
+def _shadowed_by_inner_cte(table: exp.Table, cte: exp.CTE, name: str) -> bool:
+    """True when ``table`` names an inner CTE called ``name``, not ``cte`` itself.
+
+    A ``WITH`` inside the body can reuse the outer name, and a reference under
+    it binds to that inner CTE. A CTE sees the ones before it, and itself only
+    under ``WITH RECURSIVE``; the query a ``WITH`` is attached to sees them all.
+    """
+
+    child: exp.Expression = table
+    while child is not cte.this and child.parent is not None:
+        parent = child.parent
+        visible: list[exp.CTE] = []
+        if isinstance(parent, exp.With):
+            siblings = parent.expressions
+            visible = siblings[: siblings.index(child) + bool(parent.recursive)]
+        elif isinstance(parent, _QUERY_ROOTS) and not isinstance(child, exp.With):
+            visible = parent.ctes
+        if any(c.alias_or_name.lower() == name for c in visible):
+            return True
+        child = parent
+    return False
+
+
 def _cte_is_recursive(cte: exp.CTE) -> bool:
-    """True when this CTE's body refers to its own name under WITH RECURSIVE."""
+    """True when this CTE's body refers to its own name under WITH RECURSIVE.
+
+    A reference that an inner CTE of the same name shadows does not count.
+    """
 
     parent = cte.parent
     if not isinstance(parent, exp.With) or not parent.args.get("recursive"):
         return False
     name = cte.alias_or_name.lower()
     return any(
-        (table.name or "").lower() == name for table in cte.this.find_all(exp.Table)
+        (table.name or "").lower() == name
+        and not _shadowed_by_inner_cte(table, cte, name)
+        for table in cte.this.find_all(exp.Table)
     )
+
+
+def _declared_columns(cte: exp.CTE, outputs: _Outputs) -> _Outputs:
+    """``outputs`` under the CTE's declared column list, if it has one.
+
+    ``WITH t(b, a) AS (SELECT x AS a, y AS b ...)`` names the columns by
+    position, so ``t.a`` holds what the body's first column holds. A list whose
+    length differs from the body's (or a body with duplicate output names, where
+    positions cannot be told apart) is invalid or ambiguous SQL, so every column
+    then carries every taint.
+    """
+
+    alias = cte.args.get("alias")
+    columns = alias.args.get("columns") if alias is not None else None
+    if not columns:
+        return outputs
+    names = [identifier.name.lower() for identifier in columns]
+    taints = list(outputs.values())
+    if len(names) != len(taints) or getattr(outputs, "width", len(taints)) != len(
+        taints
+    ):
+        everything = set().union(*taints)
+        return {name: set(everything) for name in (*names, *outputs)}
+    renamed: _Outputs = {}
+    for name, taint in zip(names, taints, strict=True):
+        renamed[name] = renamed.get(name, set()) | taint
+    return renamed
 
 
 def _recursive_cte_seed(
@@ -861,7 +916,9 @@ def _recursive_cte_seed(
             and getattr(anchor, "left", None) is not None
         ):
             anchor = anchor.left
-        return _query_outputs(anchor, env, known, tables, dialect)
+        return _declared_columns(
+            cte, _query_outputs(anchor, env, known, tables, dialect)
+        )
     alias = cte.args.get("alias")
     columns = alias.args.get("columns") if alias is not None else None
     if columns:
@@ -905,7 +962,10 @@ def _query_outputs(
             seed = _recursive_cte_seed(cte, local_env, known, tables, dialect)
             while True:
                 local_env[name] = seed
-                outputs = _query_outputs(cte.this, local_env, known, tables, dialect)
+                outputs = _declared_columns(
+                    cte,
+                    _query_outputs(cte.this, local_env, known, tables, dialect),
+                )
                 grown = {
                     column: seed.get(column, set()) | taint
                     for column, taint in outputs.items()
@@ -915,7 +975,9 @@ def _query_outputs(
                 seed = grown
             local_env[name] = grown
             continue
-        local_env[name] = _query_outputs(cte.this, local_env, known, tables, dialect)
+        local_env[name] = _declared_columns(
+            cte, _query_outputs(cte.this, local_env, known, tables, dialect)
+        )
 
     if isinstance(node, exp.Select):
         return _select_outputs(node, local_env, known, tables, dialect, correlated)
