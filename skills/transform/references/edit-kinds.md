@@ -46,6 +46,7 @@ plain model named `<model>_v2`. Recipe: [model-versions.md](model-versions.md).
 | `packages_yml` | project root | the guarded way to declare a dbt package |
 | `project_yml` | project root `dbt_project.yml` | keeps a `name` |
 | `profiles_yml` | project root `profiles.yml` | every secret as exactly `{{ env_var('NAME') }}` (an empty default at most); a literal credential, a non-empty default, or anything beside the reference is refused so none reaches the diff |
+| `orchestration_yml` | under `orchestration.path`, written from the repository root: `<path>/dex_schedule.yml`, or a `defs.yaml` under `<path>/src/<name>/defs/` | YAML whose documents are mappings; a `{{` anywhere in `dex_schedule.yml` refuses the plan. Any other path, a Python file, a path reached through a symbolic link, and any edit with `orchestration.vendor` unset are refused. `transform classify` reads a `defs.yaml` by allowlist (see `references/orchestration.md`) |
 
 Config kinds, snapshots, and seeds are all parsed by dbt at plan time.
 

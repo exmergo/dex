@@ -1,0 +1,392 @@
+"""The ``orchestration_yml`` edit kind, confined to ``orchestration.path`` (#1721).
+
+Planned, stored, exported and applied like every other kind, but written into
+the orchestration project beside the dbt project rather than into it. Each
+acceptance is a pair: a case built to break the guarantee, which must fail, and
+a case built to hold it, which must pass.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+
+from exmergo_dex_core import DexEngine
+from exmergo_dex_core.cli import main
+from exmergo_dex_core.edits import EditOp, content_hash
+from exmergo_dex_core.transform.classify import ArtifactClass, classify_content
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit, PlanError
+
+ORCH = "orchestration"
+DEFS = f"{ORCH}/src/x/defs/y/defs.yaml"
+SCHEDULE = f"{ORCH}/dex_schedule.yml"
+
+DEX_DEFS = """\
+type: exmergo_dex_core.dagster.DexDbtProjectComponent
+attributes:
+  project: "{{ context.project_root }}/../analytics"
+  schedule: "{{ context.project_root }}/dex_schedule.yml"
+  target: "{{ env.DBT_TARGET }}"
+"""
+
+SCHEDULE_TEXT = """\
+version: 1
+entries:
+  - model: stg_customers
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: Europe/Rome
+"""
+
+
+def _config(repo: Path, *, vendor: str | None = "dagster") -> None:
+    document: dict = {
+        "connector": "duckdb",
+        "duckdb": {"path": "dev.duckdb"},
+        "dbt_project_dir": "analytics",
+    }
+    if vendor is not None:
+        document["orchestration"] = {"vendor": vendor, "path": ORCH}
+    (repo / ".dex").mkdir(exist_ok=True)
+    (repo / ".dex" / "config.yml").write_text(
+        yaml.safe_dump(document, sort_keys=False), encoding="utf-8"
+    )
+
+
+@pytest.fixture
+def repo(dbt_project_dir: Path) -> Path:
+    root = dbt_project_dir.parent
+    _config(root)
+    (root / ORCH).mkdir()
+    return root
+
+
+def _edit(path: str, content: str | None, op: EditOp = EditOp.UPSERT) -> PlanEdit:
+    return PlanEdit(
+        path=path, new_content=content, op=op, kind=EditKind.ORCHESTRATION_YML
+    )
+
+
+def _plan(root: Path, *edits: PlanEdit):
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.plan("orchestration", edits=list(edits))
+
+
+def _apply(root: Path, plan_id: str):
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.apply(plan_id)
+
+
+# --- where it may write -------------------------------------------------------------
+
+
+def test_a_defs_yaml_under_src_defs_plans(repo):
+    planned = _plan(repo, _edit(DEFS, DEX_DEFS))
+    assert planned.plan_id
+    assert planned.paths == [DEFS]
+
+
+def test_the_same_content_as_a_python_file_is_refused_by_kind(repo):
+    with pytest.raises(PlanError, match="not a file an orchestration_yml edit writes"):
+        _plan(repo, _edit(f"{ORCH}/src/x/defs/y/assets.py", DEX_DEFS))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "analytics/dex_schedule.yml",  # outside orchestration.path
+        f"{ORCH}/src/x/dex_schedule.yml",  # a schedule below the root
+        f"{ORCH}/defs.yaml",  # a defs.yaml outside src/<name>/defs/
+        f"{ORCH}/src/x/defs.yaml",
+        f"{ORCH}/pyproject.toml",
+        f"{ORCH}/src/x/defs/y/../../../../analytics/dbt_project.yml",
+        f"{ORCH}\\dex_schedule.yml",
+        f"/{SCHEDULE}",
+    ],
+)
+def test_any_other_path_is_refused(repo, path):
+    with pytest.raises(PlanError):
+        _plan(repo, _edit(path, SCHEDULE_TEXT))
+
+
+def test_the_schedule_file_at_the_root_plans(repo):
+    assert _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT)).paths == [SCHEDULE]
+
+
+def test_a_path_reached_through_a_symlink_out_of_the_path_is_refused(repo, tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (repo / ORCH / "src" / "x").mkdir(parents=True)
+    link = repo / ORCH / "src" / "x" / "defs"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # A Windows account without the symlink privilege can still make a
+        # directory junction, which leads out of the path the same way.
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    with pytest.raises(PlanError, match="through a symbolic link"):
+        _plan(repo, _edit(f"{ORCH}/src/x/defs/defs.yaml", DEX_DEFS))
+    assert not (outside / "defs.yaml").exists()
+
+
+def test_with_orchestration_off_the_kind_is_refused_naming_the_setting(repo):
+    _config(repo, vendor=None)
+    with pytest.raises(PlanError, match=r"orchestration.vendor"):
+        _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT))
+
+
+# --- what classify reads ------------------------------------------------------------
+
+
+def _class(content: str) -> ArtifactClass:
+    return classify_content(content, path=DEFS).artifact_class
+
+
+def test_a_component_type_naming_an_arbitrary_class_is_executable():
+    content = DEX_DEFS.replace(
+        "exmergo_dex_core.dagster.DexDbtProjectComponent", "my_pkg.evil.Component"
+    )
+    result = classify_content(content, path=DEFS)
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+    assert ("component_type", "my_pkg.evil.Component") in {
+        (s.signal, s.detail) for s in result.signals
+    }
+
+
+@pytest.mark.parametrize(
+    "component",
+    [
+        "exmergo_dex_core.dagster.DexDbtProjectComponent",
+        "dagster_dbt.DbtProjectComponent",
+    ],
+)
+def test_the_allowlisted_component_is_declarative(component):
+    content = DEX_DEFS.replace(
+        "exmergo_dex_core.dagster.DexDbtProjectComponent", component
+    )
+    assert _class(content) is ArtifactClass.DECLARATIVE
+
+
+def test_a_dbt_target_read_from_the_environment_is_declarative():
+    assert "{{ env.DBT_TARGET }}" in DEX_DEFS
+    assert _class(DEX_DEFS) is ArtifactClass.DECLARATIVE
+
+
+@pytest.mark.parametrize(
+    ("template", "code"),
+    [
+        ("{{ env.DAGSTER_CLOUD_API_TOKEN }}", "env_name"),
+        ("{{ some_function() }}", "not_allowed"),
+        ("{{ env.DBT_PASSWORD }}", "env_name"),
+        ("{% if true %}prod{% endif %}", "block"),
+    ],
+)
+def test_any_other_template_is_executable(template, code):
+    content = DEX_DEFS.replace("{{ env.DBT_TARGET }}", template)
+    result = classify_content(content, path=DEFS)
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+    assert ("component_template", "attributes.target", code) in {
+        (s.signal, s.where, s.detail) for s in result.signals
+    }
+
+
+def test_an_environment_read_outside_target_project_and_schedule_is_executable():
+    content = DEX_DEFS + "  translation:\n    description: '{{ env.DBT_TARGET }}'\n"
+    result = classify_content(content, path=DEFS)
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+    assert "env_attribute" in {s.detail for s in result.signals}
+
+
+@pytest.mark.parametrize("key", ["post_processing", "template_vars_module"])
+def test_a_component_file_holding_more_than_its_attributes_is_executable(key):
+    content = DEX_DEFS + f"{key}: {{}}\n"
+    result = classify_content(content, path=DEFS)
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+    assert ("component_file_key", key) in {(s.signal, s.where) for s in result.signals}
+
+
+def test_a_hook_inside_an_allowlisted_component_still_counts():
+    content = DEX_DEFS + "  op:\n    tags: {post-hook: 'grant select on x'}\n"
+    assert _class(content) is ArtifactClass.EXECUTABLE
+
+
+def test_a_schedule_file_is_declarative():
+    assert (
+        classify_content(SCHEDULE_TEXT, path=SCHEDULE).artifact_class
+        is ArtifactClass.DECLARATIVE
+    )
+
+
+# --- the schedule file holds no template --------------------------------------------
+
+
+def test_a_template_in_the_schedule_file_refuses_the_plan(repo):
+    with pytest.raises(PlanError, match=r"line 6 holds '\{\{'"):
+        _plan(
+            repo,
+            _edit(SCHEDULE, SCHEDULE_TEXT.replace("Europe/Rome", "{{ env.DEX_TZ }}")),
+        )
+
+
+def test_the_same_file_without_it_plans(repo):
+    assert _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT)).plan_id
+
+
+def test_a_file_that_is_not_yaml_refuses_the_plan(repo):
+    with pytest.raises(PlanError, match="not YAML"):
+        _plan(repo, _edit(SCHEDULE, "version: [1\n"))
+
+
+# --- stale-file protection ---------------------------------------------------------
+
+
+def test_editing_the_schedule_by_hand_after_planning_needs_confirmation(
+    repo, monkeypatch, capsys
+):
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    changed = SCHEDULE_TEXT.replace("0 5", "0 6")
+    plan_id = _plan(repo, _edit(SCHEDULE, changed)).plan_id
+    hand = SCHEDULE_TEXT.replace("0 5", "30 4")
+    (repo / SCHEDULE).write_text(hand, encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+    main(["transform", "apply", plan_id])
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["status"] == "needs_confirmation"
+    assert (repo / SCHEDULE).read_text(encoding="utf-8") == hand
+
+
+def test_an_untouched_schedule_applies(repo):
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    changed = SCHEDULE_TEXT.replace("0 5", "0 6")
+    plan_id = _plan(repo, _edit(SCHEDULE, changed)).plan_id
+    result = _apply(repo, plan_id)
+    assert result.written == [SCHEDULE]
+    assert (repo / SCHEDULE).read_text(encoding="utf-8") == changed
+
+
+def test_a_plan_pins_the_file_as_it_read(repo):
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    with DexEngine.from_repo(str(repo)) as engine:
+        plan_id = engine.plan(
+            "o", edits=[_edit(SCHEDULE, SCHEDULE_TEXT + "jobs: []\n")]
+        ).plan_id
+        stored = engine.export_plan(plan_id).plan
+    (edit,) = stored["edits"]
+    assert edit["old_content_hash"] == content_hash(SCHEDULE_TEXT)
+
+
+def test_an_edit_already_on_disk_is_left_out_of_the_plan(repo):
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    planned = _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT))
+    assert not planned.plan_id
+    assert "no plan was stored" in " ".join(planned.notes)
+
+
+def test_a_delete_plans_and_applies(repo):
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    plan_id = _plan(repo, _edit(SCHEDULE, None, EditOp.DELETE)).plan_id
+    assert _apply(repo, plan_id).written == [SCHEDULE]
+    assert not (repo / SCHEDULE).exists()
+
+
+# --- one plan with a model and an orchestration file --------------------------------
+
+
+MART = "select 1 as id\n"
+
+
+def _mixed(repo: Path) -> str:
+    return _plan(
+        repo,
+        PlanEdit(
+            path="models/staging/mart.sql",
+            new_content=MART,
+            kind=EditKind.MODEL_SQL,
+        ),
+        _edit(SCHEDULE, SCHEDULE_TEXT),
+    ).plan_id
+
+
+def test_a_plan_with_a_model_and_a_schedule_writes_both(repo):
+    result = _apply(repo, _mixed(repo))
+    assert sorted(result.written) == sorted(["models/staging/mart.sql", SCHEDULE])
+    assert (repo / "analytics/models/staging/mart.sql").read_text() == MART
+    assert (repo / SCHEDULE).read_text(encoding="utf-8") == SCHEDULE_TEXT
+
+
+def test_a_conflict_on_the_schedule_writes_neither(repo):
+    plan_id = _mixed(repo)
+    (repo / SCHEDULE).write_text("version: 1\n", encoding="utf-8")
+    result = _apply(repo, plan_id)
+    assert result.written == []
+    assert [c["path"] for c in result.conflicts] == [SCHEDULE]
+    assert not (repo / "analytics/models/staging/mart.sql").exists()
+
+
+def test_a_conflict_on_the_model_writes_neither(repo):
+    plan_id = _mixed(repo)
+    (repo / "analytics/models/staging/mart.sql").write_text("select 2\n")
+    result = _apply(repo, plan_id)
+    assert result.written == []
+    assert not (repo / SCHEDULE).exists()
+
+
+# --- export and apply --plan-file ---------------------------------------------------
+
+
+def _second_checkout(repo: Path, tmp_path: Path) -> Path:
+    """The committed half of the repo: the dbt project, the orchestration
+    project, and `.dex/config.yml`, with no plan store."""
+
+    target = tmp_path / "second"
+    shutil.copytree(repo / "analytics", target / "analytics")
+    shutil.copytree(repo / ORCH, target / ORCH)
+    (target / ".dex").mkdir(parents=True)
+    shutil.copy(repo / ".dex" / "config.yml", target / ".dex" / "config.yml")
+    return target
+
+
+def _exported(repo: Path) -> tuple[dict, str]:
+    with DexEngine.from_repo(str(repo)) as engine:
+        plan_id = engine.plan("o", edits=[_edit(SCHEDULE, SCHEDULE_TEXT)]).plan_id
+        exported = engine.export_plan(plan_id)
+    return exported.plan, exported.digest
+
+
+def test_an_exported_plan_carries_the_kind_and_applies_elsewhere(repo, tmp_path):
+    document, digest = _exported(repo)
+    assert [e["kind"] for e in document["edits"]] == ["orchestration_yml"]
+    second = _second_checkout(repo, tmp_path)
+    with DexEngine.from_repo(str(second)) as engine:
+        result = engine.apply_plan_document(document, expect_digest=digest)
+    assert result.written == [SCHEDULE]
+    assert (second / SCHEDULE).read_text(encoding="utf-8") == SCHEDULE_TEXT
+
+
+def test_a_file_edited_in_that_checkout_is_a_conflict(repo, tmp_path):
+    document, digest = _exported(repo)
+    second = _second_checkout(repo, tmp_path)
+    (second / SCHEDULE).write_text("version: 1\n", encoding="utf-8")
+    with DexEngine.from_repo(str(second)) as engine:
+        result = engine.apply_plan_document(document, expect_digest=digest)
+    assert result.written == []
+    assert [c["path"] for c in result.conflicts] == [SCHEDULE]
+
+
+def test_a_checkout_with_orchestration_off_refuses_the_document(repo, tmp_path):
+    document, digest = _exported(repo)
+    second = _second_checkout(repo, tmp_path)
+    _config(second, vendor=None)
+    with DexEngine.from_repo(str(second)) as engine, pytest.raises(PlanError):
+        engine.apply_plan_document(document, expect_digest=digest)
+    assert not (second / SCHEDULE).exists()

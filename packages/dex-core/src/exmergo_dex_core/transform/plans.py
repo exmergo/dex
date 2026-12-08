@@ -83,6 +83,12 @@ class EditKind(str, Enum):
     # profiles carries a secret-guard so no credential enters the plan diff.
     PROJECT_YML = "project_yml"
     PROFILES_YML = "profiles_yml"
+    # A file of the orchestration project beside the dbt project (#1721):
+    # `dex_schedule.yml` and a component's `defs.yaml`, under
+    # `orchestration.path` and nowhere else. Its path is written from the
+    # repository root, since the orchestration project is not inside the dbt
+    # project, and `transform.orchestration_edits` is its containment.
+    ORCHESTRATION_YML = "orchestration_yml"
 
 
 class PlanEdit(Edit):
@@ -353,6 +359,12 @@ def admit_edit(
     refuses on its own terms first; dbt's parser is the backstop behind it.
     """
 
+    # An orchestration file is not in the dbt project, so none of dbt's
+    # placement applies to it; `plan` admits it against the orchestration
+    # surface instead (`orchestration_edits.admit_orchestration_edit`).
+    if edit.kind is EditKind.ORCHESTRATION_YML:
+        return []
+
     from ..dbt_project import contained_path, path_family
 
     resolved = contained_path(project, edit.path, view).resolve()
@@ -410,8 +422,13 @@ def plan(
     conventions: ConventionWarnings | None = None,
     dialect: str | None = None,
     compiled_models: Any = None,
+    orchestration: Any = None,
 ) -> tuple[TransformPlan, list[dict[str, Any]], list[str]]:
     """Validate agent-authored edits and store them as a plan. Writes no source file.
+
+    ``orchestration`` is the orchestration project an ``orchestration_yml`` edit
+    may write into (:class:`~.orchestration_edits.OrchestrationSurface`), or
+    ``None`` where orchestration is off, which refuses such an edit.
 
     Returns the plan, the reviewable diffs against the current project, and any
     validation warnings. Each edit is pinned to the sha256 of the file it would
@@ -539,6 +556,32 @@ def plan(
         return cached[0]
 
     for edit in edits:
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # Beside the dbt project, not in it: pinned against the file on
+            # disk under orchestration.path, never against the project view.
+            from .orchestration_edits import admit_orchestration_edit
+
+            if edit_target != "project":
+                raise PlanError(
+                    f"an orchestration_yml edit ('{edit.path}') belongs in a "
+                    "project plan, not a semantic one"
+                )
+            admit_orchestration_edit(edit, orchestration)
+            found = orchestration.read(edit.path)
+            if edit.op is EditOp.DELETE and found is None:
+                raise PlanError(
+                    f"nothing to delete at '{edit.path}': the orchestration "
+                    "project has no such file"
+                )
+            pinned.append(
+                edit.model_copy(
+                    update={"old_content_hash": found.sha256 if found else None}
+                )
+            )
+            diffs.append(
+                file_diff(edit.path, found.content if found else None, edit.new_content)
+            )
+            continue
         # Containment is checked at plan time as well as at write time, so a bad
         # path is refused before it ever becomes a stored proposal. Which surface
         # it is checked against is the format's to say; that it is checked at all
@@ -648,7 +691,15 @@ def plan(
     # over its files would find nothing and report that absence as a clean bill.
     # Silence is more honest than a check that cannot see what it is checking.
     if dbt_shaped:
-        warnings.extend(validate_deletions(view, pinned))
+        # The orchestration project's files are not the dbt project's: none of
+        # the checks below reads them.
+        edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+        warnings.extend(
+            validate_deletions(
+                view,
+                [e for e in pinned if e.kind is not EditKind.ORCHESTRATION_YML],
+            )
+        )
 
         # Late import: scaffold imports PlanEdit from this module.
         from .scaffold import missing_macro_warnings
@@ -709,9 +760,14 @@ def apply(
     confirmed: bool = False,
     project_format: EditableProject | None = None,
     semantic_layer: SemanticEditTarget | None = None,
+    orchestration: Any = None,
 ) -> ApplyResult:
     """Write a stored plan's edits into its source, hash-checked and
     all-or-nothing.
+
+    ``orchestration`` is where the plan's ``orchestration_yml`` edits are
+    written (:class:`~.orchestration_edits.OrchestrationSurface`), re-checked
+    against what the configuration names now; ``None`` refuses them.
 
     ``project_format`` is the tier-3 format the plan should be written through.
     Omitting it writes with dbt's own writer, which is what every caller
@@ -747,8 +803,14 @@ def apply(
         )
     elif project_format is None:
         from ..dbt_project import write_edits
+        from .orchestration_edits import write_with_orchestration
 
-        result = write_edits(list(stored.edits), project, confirmed=confirmed)
+        result = write_with_orchestration(
+            list(stored.edits),
+            orchestration,
+            confirmed=confirmed,
+            write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+        )
     else:
         # Containment is re-checked here, against the surface the format declares
         # now, for the same reason the hashes are re-checked: a plan is a stored
@@ -761,12 +823,22 @@ def apply(
         # A hard refusal rather than a conflict: `confirmed` is the handshake for
         # a human edit someone can look at and accept, and no one accepts a write
         # outside the surface the format itself declared.
+        from .orchestration_edits import write_with_orchestration
+
+        # The orchestration project is not the format's: its edits are
+        # contained by the orchestration surface, and the format writes the rest.
+        theirs = [e for e in stored.edits if e.kind is not EditKind.ORCHESTRATION_YML]
         if isinstance(project_format, PlacingProject):
             surface = list(project_format.editing_surface())
-            for edit in stored.edits:
+            for edit in theirs:
                 contained_key(edit.path, surface)
-        result = project_format.write_edits(
-            list(stored.edits), project, confirmed=confirmed
+        result = write_with_orchestration(
+            list(stored.edits),
+            orchestration,
+            confirmed=confirmed,
+            write_rest=lambda rest: project_format.write_edits(
+                rest, project, confirmed=confirmed
+            ),
         )
     if result.written:
         # The first apply's preimages only: a confirmed re-apply over a human

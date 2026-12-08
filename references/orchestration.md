@@ -98,3 +98,36 @@ An unknown key under `orchestration:` rides every envelope's `warnings` with
 the key it was probably meant to be, as anywhere else in the file. `dex config
 get|set|unset|validate` cover the block through the same in-place editor as
 every other setting.
+
+## Orchestration edits (`orchestration_yml`)
+
+A change reaches the orchestration project the way any change reaches the dbt
+project: as a plan edit, here of kind `orchestration_yml`, with the same
+diffs, hash pinning, stale-file protection and portability.
+
+- **Where.** A path is written from the repository root, so
+  `orchestration/dex_schedule.yml` for the default `path`. The kind writes two
+  shapes of file, both YAML: `dex_schedule.yml` at the orchestration project's
+  root, and a `defs.yaml` under `src/<name>/defs/`, at any depth there. Any
+  other path, any Python file, and a path that reaches its file through a
+  symbolic link (or a Windows junction) are refused, and with
+  `orchestration.vendor` unset the kind is refused, naming the setting.
+- **What.** Each file is YAML whose documents are mappings. `dex_schedule.yml`
+  is a generated declaration nothing renders, so a `{{` anywhere in it refuses
+  the plan, naming the line.
+- **Classify.** `transform classify` reads a component file (a mapping with a
+  `type` and `attributes`) by allowlist, not by detection. A `type` other than
+  `exmergo_dex_core.dagster.DexDbtProjectComponent` or
+  `dagster_dbt.DbtProjectComponent` is `executable`, and so is a top-level
+  `post_processing` or `template_vars_module`, and any template other than
+  `{{ context.project_root }}` and, in `target`, `project` or `schedule`,
+  `{{ env.NAME }}` where `NAME` matches `^DEX_[A-Z0-9_]+$` or
+  `^DBT_[A-Z0-9_]+$` and has no credential-like part. The rule is
+  `exmergo_dex_core.orchestration_templates`, the one the Dex component refuses
+  to load by, so the two cannot disagree. The rest of the file is read as any
+  YAML is: a hook inside it is still executable. A schedule file is
+  `declarative`.
+- **Apply.** `transform apply` and `apply --plan-file` write orchestration files
+  under the orchestration project the applying checkout's configuration names,
+  re-checked there. A file edited since planning is a conflict, and a conflict on
+  either side of a plan that also edits the dbt project writes neither side.

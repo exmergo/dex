@@ -87,6 +87,14 @@ EXECUTABLE_SIGNALS = frozenset(
         "dependency_tarball",
         "dependency_private",
         "dependency",
+        # A Dagster component file read by allowlist (#1721): a `type:` that is
+        # not Dex's component or Dagster's dbt component names a Python class
+        # the code location imports and runs; a template the shared rule
+        # refuses renders code or a variable; `post_processing` or
+        # `template_vars_module` applies or imports something beside it.
+        "component_type",
+        "component_template",
+        "component_file_key",
     }
 )
 
@@ -428,6 +436,60 @@ def _document_signals(document: Any, signals: list[ArtifactSignal]) -> None:
     )
 
 
+def _is_component_file(document: Any) -> bool:
+    """A Dagster component file, read by its shape: a mapping whose ``type``
+    names a class and which carries ``attributes``. Read from the content, as
+    every shape here is, never from the ``defs.yaml`` filename."""
+
+    return (
+        isinstance(document, dict)
+        and isinstance(document.get("type"), str)
+        and "attributes" in document
+    )
+
+
+def _component_signals(document: dict[str, Any], signals: list[ArtifactSignal]) -> None:
+    """A component file read by allowlist, not by detection (#1721).
+
+    The rule is :mod:`exmergo_dex_core.orchestration_templates`, the one the
+    Dex component refuses to load by, so the two never disagree: a ``type``
+    outside the allowlist, a refused top-level key, and each template the rule
+    refuses is executable. The rest of the document is then read as any YAML
+    is, with the allowed templates taken out, so a hook or a grant inside it
+    still counts, and an allowed template decides nothing.
+    """
+
+    from ..orchestration_templates import (
+        ALLOWED_COMPONENT_TYPES,
+        component_file_problems,
+        without_allowed_templates,
+    )
+
+    if document["type"] not in ALLOWED_COMPONENT_TYPES:
+        signals.append(
+            ArtifactSignal(
+                signal="component_type", where="type", detail=document["type"]
+            )
+        )
+    for problem in component_file_problems(document):
+        if problem.code == "file_key":
+            signals.append(
+                ArtifactSignal(signal="component_file_key", where=problem.where)
+            )
+        else:
+            signals.append(
+                ArtifactSignal(
+                    signal="component_template",
+                    where=f"attributes.{problem.where}",
+                    detail=problem.code,
+                )
+            )
+    stripped = dict(document)
+    stripped["attributes"] = without_allowed_templates(document.get("attributes"))
+    _document_signals(stripped, signals)
+    _walk_yaml(stripped, "", signals)
+
+
 def _looks_like_delimited_data(content: str) -> bool:
     """A header row and at least one body row, every row the same width.
 
@@ -476,6 +538,11 @@ def classify_content(
     except yaml.YAMLError:
         parsed = False
 
+    if parsed and _is_component_file(document):
+        _component_signals(document, signals)
+        return _verdict(
+            path, signals, basis, parsed=True, default=ArtifactClass.DECLARATIVE
+        )
     if parsed and isinstance(document, (dict, list)):
         _document_signals(document, signals)
         _walk_yaml(document, "", signals)

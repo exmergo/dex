@@ -366,8 +366,19 @@ def plan(
             "skeleton"
         )
 
-    edits, unchanged_notes = _skip_unchanged(engine, edits, declarations)
-    if not edits:
+    # The orchestration project's files ride the same plan, but no dbt step
+    # below reads them: they are admitted, pinned and stored by `plans.plan`
+    # against the orchestration surface alone (#1721).
+    orchestration_edits = [e for e in edits if e.kind is EditKind.ORCHESTRATION_YML]
+    edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+    orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
+        engine, orchestration_edits
+    )
+    edits, unchanged_notes = (
+        _skip_unchanged(engine, edits, declarations) if edits else ([], [])
+    )
+    unchanged_notes = unchanged_notes + orchestration_unchanged
+    if not edits and not orchestration_edits:
         # Every edit, a rendered declaration included, is already the tree:
         # nothing would change, so no plan is stored and `plan_id` is null, as
         # `transform declare` answers the same no-op.
@@ -376,6 +387,15 @@ def plan(
             notes=["every edit matches the tree, so no plan was stored"],
             warnings=unchanged_notes + scaffold_notes + declaration_notes,
         )
+    if not edits:
+        # Orchestration files alone: no dbt model, test or parse is involved.
+        result = _make_plan(
+            engine, intent, [], no_parse=no_parse, orchestration=orchestration_edits
+        )
+        result.warnings = (
+            unchanged_notes + scaffold_notes + declaration_notes + result.warnings
+        )
+        return result
 
     from . import model_versions as versions_mod
 
@@ -515,7 +535,9 @@ def plan(
                     _confirm_versions(version_report, parse_result, view.project_name)
                 )
 
-    result = _make_plan(engine, intent, edits, no_parse=no_parse)
+    result = _make_plan(
+        engine, intent, edits, no_parse=no_parse, orchestration=orchestration_edits
+    )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
     result.warnings.extend(declaration_notes)
@@ -5716,6 +5738,7 @@ def _apply_stored(
             None if stored.edit_target == "semantic" else engine.editable_project()
         ),
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -6099,6 +6122,7 @@ def apply_document(
         expect_digest=expect_digest,
         confirmed=engine.confirmed,
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -8567,8 +8591,51 @@ def _failure_message(prefix: str, messages: list[str]) -> str:
     return f"{prefix}: {messages[0]}" if messages else prefix
 
 
+def _orchestration_surface(engine: DexEngine, repo_root: Any) -> Any:
+    """Where an `orchestration_yml` edit may write, or None with
+    orchestration off (#1721)."""
+
+    from .orchestration_edits import orchestration_surface
+
+    return orchestration_surface(engine.config, repo_root)
+
+
+def _skip_unchanged_orchestration(
+    engine: DexEngine, edits: list[PlanEdit]
+) -> tuple[list[PlanEdit], list[str]]:
+    """Leave out an orchestration upsert whose content is already the file,
+    as `_skip_unchanged` does for the dbt project's (#1415)."""
+
+    if not edits:
+        return [], []
+    surface = _orchestration_surface(
+        engine, engine.require_repo_root("planning an orchestration edit")
+    )
+    if surface is None:
+        return edits, []  # `plans.plan` refuses them, naming the setting
+    kept: list[PlanEdit] = []
+    same: list[str] = []
+    for edit in edits:
+        found = surface.read(edit.path)
+        if (
+            edit.op is EditOp.UPSERT
+            and found is not None
+            and found.content == edit.new_content
+        ):
+            same.append(edit.path)
+        else:
+            kept.append(edit)
+    notes = [f"left out, already the file on disk: {', '.join(same)}"] if same else []
+    return kept, notes
+
+
 def _make_plan(
-    engine: DexEngine, intent: str, edits: list[PlanEdit], *, no_parse: bool = False
+    engine: DexEngine,
+    intent: str,
+    edits: list[PlanEdit],
+    *,
+    no_parse: bool = False,
+    orchestration: list[PlanEdit] | None = None,
 ) -> PlanResult:
     from ..adapters import get_dialect
     from ..adapters.project import PlacingProject, placement_gap
@@ -8637,7 +8704,7 @@ def _make_plan(
     try:
         stored, diffs, warnings = plans_mod.plan(
             intent,
-            edits,
+            [*edits, *(orchestration or [])],
             None if places else engine.project_dir(),
             repo_root,
             store=engine.require_full_store("storing a semantic plan"),
@@ -8659,6 +8726,7 @@ def _make_plan(
             # tier is `None` and validates against dbt's surface as before.
             project_format=editable,
             compiled_models=compiled_models,
+            orchestration=_orchestration_surface(engine, repo_root),
         )
     except DexError as exc:
         # A format with a placement gap fell back to dbt's project and dbt's

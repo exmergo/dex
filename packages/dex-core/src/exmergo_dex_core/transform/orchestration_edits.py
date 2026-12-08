@@ -1,0 +1,252 @@
+"""The `orchestration_yml` edit kind: where it may write, and what it holds (#1721).
+
+An orchestration project (``orchestration.path`` in ``.dex/config.yml``) sits
+beside the dbt project, not inside it, so its edits cannot be placed by the dbt
+project's path families. This module is their containment instead, and every
+route that writes a plan (``transform apply``, ``apply --plan-file``) asks it,
+as the planner does:
+
+- A path is written from the repository root, ``orchestration/dex_schedule.yml``
+  for the default ``path``, so a plan carrying it reads the same in every
+  checkout.
+- Two shapes of file, and only YAML: ``dex_schedule.yml`` at the orchestration
+  project's root, and a ``defs.yaml`` under ``src/<name>/defs/``, at any depth
+  there. Any other path, any Python file, and any path that reaches its file
+  through a symbolic link is refused.
+- A ``dex_schedule.yml`` is a generated declaration that nothing renders, so a
+  ``{{`` in it refuses the plan, naming the line. Each file must be YAML whose
+  documents are mappings.
+
+Orchestration off (``orchestration.vendor`` unset) is no surface at all, and an
+``orchestration_yml`` edit is refused naming the setting.
+
+What a ``defs.yaml`` holds is not refused here: ``transform classify`` reads it
+by allowlist (:mod:`exmergo_dex_core.orchestration_templates`), and the Dex
+component refuses to load what that rule refuses.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import yaml
+
+from ..dbt_project import write_project_file
+from ..diffs import file_diff
+from ..edits import ApplyResult, Conflict, EditOp, content_hash
+from .plans import EditKind, PlanError
+
+__all__ = [
+    "SCHEDULE_FILE",
+    "OrchestrationSurface",
+    "admit_orchestration_edit",
+    "orchestration_surface",
+]
+
+#: The schedule file, at the orchestration project's root.
+SCHEDULE_FILE = "dex_schedule.yml"
+
+#: A ``defs.yaml`` under ``src/<name>/defs/``, at any depth below ``defs/``.
+_DEFS_YAML = re.compile(
+    r"src/[A-Za-z_][A-Za-z0-9_]*/defs(?:/[A-Za-z0-9_][A-Za-z0-9_.\-]*)*/defs\.yaml"
+)
+
+
+@dataclass(frozen=True)
+class CurrentFile:
+    """A file as it reads on disk, in the shape the planner pins against."""
+
+    content: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class OrchestrationSurface:
+    """The orchestration project an ``orchestration_yml`` edit may write into:
+    ``path`` under ``repo_root``, as ``orchestration.path`` names it."""
+
+    repo_root: Path
+    path: str
+
+    @property
+    def base(self) -> Path:
+        return self.repo_root / self.path
+
+    def contained(self, rel_path: str) -> Path:
+        """The file ``rel_path`` names, or a refusal saying why it may not be
+        written. ``rel_path`` is written from the repository root."""
+
+        if "\\" in rel_path or rel_path.startswith("/") or Path(rel_path).is_absolute():
+            raise PlanError(
+                f"an orchestration_yml edit's path is written from the repository "
+                f"root with forward slashes, got '{rel_path}'"
+            )
+        parts = PurePosixPath(rel_path).parts
+        if any(part in ("", ".", "..") for part in parts):
+            raise PlanError(
+                f"an orchestration_yml edit's path may not hold '.' or '..', got "
+                f"'{rel_path}'"
+            )
+        prefix = PurePosixPath(self.path).parts
+        if tuple(parts[: len(prefix)]) != prefix or len(parts) == len(prefix):
+            raise PlanError(
+                f"an orchestration_yml edit must live under orchestration.path "
+                f"('{self.path}'), got '{rel_path}'"
+            )
+        inner = "/".join(parts[len(prefix) :])
+        if inner != SCHEDULE_FILE and not _DEFS_YAML.fullmatch(inner):
+            raise PlanError(
+                f"'{rel_path}' is not a file an orchestration_yml edit writes: it "
+                f"writes {self.path}/{SCHEDULE_FILE} and a defs.yaml under "
+                f"{self.path}/src/<name>/defs/, and no other file, Python included"
+            )
+        lexical = self.base.joinpath(*parts[len(prefix) :])
+        base = self.base.resolve()
+        resolved = lexical.resolve()
+        try:
+            reached = resolved.relative_to(base).as_posix()
+        except ValueError:
+            reached = None
+        if reached != inner:
+            raise PlanError(
+                f"'{rel_path}' reaches its file through a symbolic link"
+                + ("" if reached is not None else " out of orchestration.path")
+                + "; an orchestration_yml edit writes the file at its own path"
+            )
+        return lexical
+
+    def read(self, rel_path: str) -> CurrentFile | None:
+        """``rel_path``'s current content, or None where there is no file."""
+
+        target = self.contained(rel_path)
+        if not target.is_file():
+            return None
+        try:
+            content = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise PlanError(f"'{rel_path}' is not UTF-8 text") from None
+        return CurrentFile(content=content, sha256=content_hash(content))
+
+
+def orchestration_surface(
+    config: Any, repo_root: Path | str
+) -> OrchestrationSurface | None:
+    """The surface ``config`` names, or None where orchestration is off."""
+
+    orchestration = getattr(config, "orchestration", None)
+    if orchestration is None or not getattr(orchestration, "vendor", None):
+        return None
+    return OrchestrationSurface(repo_root=Path(repo_root), path=orchestration.path)
+
+
+def require_surface(surface: OrchestrationSurface | None) -> OrchestrationSurface:
+    if surface is None:
+        raise PlanError(
+            "an orchestration_yml edit writes into the orchestration project, and "
+            "orchestration is off here: set orchestration.vendor (and, if it is "
+            "not 'orchestration', orchestration.path) in .dex/config.yml"
+        )
+    return surface
+
+
+def admit_orchestration_edit(edit: Any, surface: OrchestrationSurface | None) -> None:
+    """Every check that can refuse one ``orchestration_yml`` edit at plan time:
+    where it writes, then, for an upsert, whether its content is what the file
+    promises. Writes nothing."""
+
+    if edit.kind is not EditKind.ORCHESTRATION_YML:  # pragma: no cover - caller's job
+        raise PlanError(f"'{edit.path}' is not an orchestration_yml edit")
+    surface = require_surface(surface)
+    surface.contained(edit.path)
+    if edit.new_content is None:
+        return
+    name = PurePosixPath(edit.path).name
+    if name == SCHEDULE_FILE:
+        for number, line in enumerate(edit.new_content.splitlines(), start=1):
+            if "{{" in line:
+                raise PlanError(
+                    f"{edit.path}: line {number} holds '{{{{'; the schedule file is "
+                    "a declaration nothing renders, so it holds no template"
+                )
+    try:
+        documents = list(yaml.safe_load_all(edit.new_content))
+    except yaml.YAMLError as error:
+        mark = getattr(error, "problem_mark", None)
+        where = f"line {mark.line + 1}: " if mark is not None else ""
+        raise PlanError(f"{edit.path}: {where}not YAML") from None
+    if not documents or not all(isinstance(d, dict) for d in documents):
+        raise PlanError(f"{edit.path}: each document is a YAML mapping")
+
+
+def write_with_orchestration(
+    edits: list[Any],
+    surface: OrchestrationSurface | None,
+    *,
+    confirmed: bool,
+    write_rest: Callable[[list[Any]], ApplyResult],
+) -> ApplyResult:
+    """Write a plan whose edits may include ``orchestration_yml`` ones.
+
+    The orchestration files are staged first, with the hash check every writer
+    makes: a file edited since planning is a conflict, an edit already on disk
+    is a no-op, and a delete of a file already gone is one too. A conflict on
+    either side, unconfirmed, writes nothing on either. ``write_rest`` writes
+    the other edits, as the plan's own writer does.
+    """
+
+    ours = [e for e in edits if getattr(e, "kind", None) is EditKind.ORCHESTRATION_YML]
+    rest = [
+        e for e in edits if getattr(e, "kind", None) is not EditKind.ORCHESTRATION_YML
+    ]
+    if not ours:
+        return write_rest(rest)
+    surface = require_surface(surface)
+
+    staged: list[tuple[Path, Any]] = []
+    conflicts: list[Conflict] = []
+    diffs: list[dict[str, Any]] = []
+    for edit in ours:
+        target = surface.contained(edit.path)
+        found = surface.read(edit.path)
+        current = None if found is None else found.content
+        if edit.op is EditOp.DELETE and current is None:
+            continue
+        if edit.op is EditOp.UPSERT and current == edit.new_content:
+            continue
+        found_hash = None if found is None else found.sha256
+        if found_hash != edit.old_content_hash:
+            conflicts.append(
+                Conflict(
+                    path=edit.path,
+                    expected_sha256=edit.old_content_hash,
+                    found_sha256=found_hash,
+                )
+            )
+        diffs.append(file_diff(edit.path, current, edit.new_content))
+        staged.append((target, edit))
+
+    if conflicts and not confirmed:
+        return ApplyResult(written=[], diffs=diffs, conflicts=conflicts)
+    result = write_rest(rest) if rest else ApplyResult()
+    if result.conflicts and not result.written:
+        return ApplyResult(
+            written=[],
+            diffs=[*result.diffs, *diffs],
+            conflicts=[*result.conflicts, *conflicts],
+        )
+    written = list(result.written)
+    for target, edit in staged:
+        if edit.op is EditOp.DELETE:
+            target.unlink(missing_ok=True)
+        else:
+            write_project_file(target, edit.new_content)
+        written.append(edit.path)
+    return ApplyResult(
+        written=written,
+        diffs=[*result.diffs, *diffs],
+        conflicts=[*result.conflicts, *conflicts],
+    )

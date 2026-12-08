@@ -350,6 +350,7 @@ def apply_document(
     confirmed: bool = False,
     project_dir: str | None = None,
     semantic_layer: SemanticEditTarget | None = None,
+    orchestration: Any = None,
 ) -> tuple[PortablePlan, ApplyResult]:
     """Apply a plan document in this checkout. Verifies before it writes.
 
@@ -399,9 +400,19 @@ def apply_document(
         )
     view = load(project)
     from ..dbt_project import path_family
+    from .orchestration_edits import write_with_orchestration
 
     for portable in plan.edits:
+        if portable.kind is EditKind.ORCHESTRATION_YML:
+            # Contained by this checkout's orchestration surface instead, as
+            # the writer re-checks it; never placed by dbt's path families.
+            continue
         assert_kind_placement(
             portable.as_edit(), path_family(project, portable.path, view), view
         )
-    return plan, write_edits(edits, project, confirmed=confirmed)
+    return plan, write_with_orchestration(
+        edits,
+        orchestration,
+        confirmed=confirmed,
+        write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+    )

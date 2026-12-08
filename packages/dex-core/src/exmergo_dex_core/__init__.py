@@ -85,6 +85,7 @@ _EXPORTS = {
     "DexCache": "cache",
     "DexConfig": "config",
     "DexEngine": "engine",
+    "DexComponentError": "orchestration_templates",
     "DexError": "errors",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
@@ -224,6 +225,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .metric_views.dependency import MetricViewDependencyError
     from .metric_views.ossie_bridge import ConversionError
     from .onboarding import SetupResult
+    from .orchestration_templates import DexComponentError
     from .ossie.loader import OssieDependencyError
     from .results import (
         BudgetExhaustedError,
@@ -309,6 +311,7 @@ __all__ = [
     "DemoPathError",
     "DemoTargetExistsError",
     "DexCache",
+    "DexComponentError",
     "DexConfig",
     "DexEngine",
     "DexError",
