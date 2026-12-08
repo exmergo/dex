@@ -40,12 +40,14 @@ from typing import Any
 
 from .config import is_env_name
 from .envelope import secret_like
+from .errors import DexError
 
 __all__ = [
     "ALLOWED_COMPONENT_TYPES",
     "DEX_COMPONENT_TYPE",
     "ENV_TEMPLATE_ATTRIBUTES",
     "REFUSED_FILE_KEYS",
+    "DexComponentError",
     "TemplateProblem",
     "attribute_problems",
     "component_file_problems",
@@ -81,6 +83,14 @@ _TEMPLATE_ENV = re.compile(r"(?:DEX|DBT)_[A-Z0-9_]+")
 _TEMPLATE_OPEN = re.compile(r"\{\{|\{%|\{#")
 _TEMPLATE_CONTEXT = re.compile(r"\s*context\.project_root\s*")
 _TEMPLATE_ENV_READ = re.compile(r"\s*env\.([A-Za-z0-9_]+)\s*")
+
+
+class DexComponentError(DexError):
+    """The Dex dbt component refuses to load, naming what is wrong.
+
+    Defined here, with no Dagster import, so a host can catch it, and import
+    it from the package root, on an install without the ``[dagster]`` extra.
+    """
 
 
 @dataclass(frozen=True)

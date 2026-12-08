@@ -85,6 +85,7 @@ from ..orchestration_schedule import (
 )
 from ..orchestration_templates import (
     ENV_TEMPLATE_ATTRIBUTES,
+    DexComponentError,
     TemplateProblem,
     attribute_problems,
     component_file_problems,
@@ -129,10 +130,6 @@ RESULT_MODE_ENV = "DEX_RESULT_MODE"
 _LOAD_MODE: ContextVar[str] = ContextVar(
     "exmergo_dex_core.dagster.load_mode", default=DEPLOYMENT
 )
-
-
-class DexComponentError(DexError):
-    """The Dex dbt component refuses to load, naming what is wrong."""
 
 
 @contextmanager
