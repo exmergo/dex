@@ -1,0 +1,82 @@
+name: Orchestration
+
+# The orchestration fixture (#1719): the DuckDB demo dbt project with a Dagster
+# Components project beside it, loaded and materialized in-process on an
+# ephemeral Dagster instance (packages/dex-core/tests/orchestration/). Every
+# Orchestration item (#1716) is proved on it.
+#
+# DuckDB only, keyless and offline once the environment is synced: the job
+# reads no secret, has no environment and holds only `contents: read`. A
+# fixture variant that would need a secret is refused when the tests are
+# collected, so it can never reach this job.
+#
+# On a pull request it runs only when the change touches what the fixture
+# exercises:
+#   - exmergo_dex_core/dagster/ and dagster_dependency.py: the Dagster runtime,
+#     where the dbt component (#1720) lands;
+#   - transform/classify.py, which the hostile-input tests (#1743) exercise;
+#   - demo/: the warehouse and dbt project the fixture is built from;
+#   - config.py, which reads the orchestration block the fixture writes;
+#   - the fixture, its tests, this workflow, and the dependency pins (a Dagster
+#     or dbt bump lands in pyproject.toml and uv.lock).
+# Each later item adds its own module here (the run-history reader, #1731; the
+# orchestration result types), and tests/test_orchestration_ci.py holds the list.
+#
+# A path filter leaves commits on main that never ran this job, so release.yml
+# also calls it, unconditionally, before anything is published.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "packages/dex-core/src/exmergo_dex_core/dagster/**"
+      - "packages/dex-core/src/exmergo_dex_core/dagster_dependency.py"
+      - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
+      - "packages/dex-core/src/exmergo_dex_core/demo/**"
+      - "packages/dex-core/src/exmergo_dex_core/config.py"
+      - "packages/dex-core/tests/orchestration/**"
+      - "packages/dex-core/tests/test_orchestration_ci.py"
+      - "packages/dex-core/pyproject.toml"
+      - "packages/dex-core/uv.lock"
+      - "scripts/check_no_skips.py"
+      - ".github/workflows/orchestration.yml"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    name: orchestration fixture (DuckDB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      # --locked: the Dagster and dbt the fixture runs are the ones the lock pins.
+      - name: Sync (duckdb + dagster + dev extras)
+        run: uv sync --locked --extra duckdb --extra dagster --extra dev --python 3.14
+      # The gated tests skip themselves without the variable, so any skip fails
+      # the step.
+      - name: Orchestration fixture
+        env:
+          DEX_TEST_ORCHESTRATION: "1"
+        run: |
+          uv run --no-sync pytest tests/orchestration -q --durations=15 \
+            --junitxml "$RUNNER_TEMP/orchestration-fixture.xml"
+          uv run --no-sync python ../../scripts/check_no_skips.py "$RUNNER_TEMP/orchestration-fixture.xml"
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orchestration-fixture
+          path: ${{ runner.temp }}/orchestration-fixture.xml
+          if-no-files-found: error
+          retention-days: 3

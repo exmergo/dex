@@ -8,10 +8,13 @@ name: Release
 # self-consistent before it publishes. Its one write outside PyPI is the Dex
 # section of the documentation site, committed to exmergo/docs after publish.
 #
-# There is no test gate here. A tag points at a commit on main, every commit on
-# main arrived through a pull request, and ci.yml's `tests` and `safety` jobs
-# gate that pull request; re-running the same suite on the same commit at tag
-# time would pay twice for an answer that cannot differ.
+# There is one test gate here, the orchestration fixture. A tag points at a
+# commit on main, every commit on main arrived through a pull request, and
+# ci.yml's `tests` and `safety` jobs gate that pull request; re-running the same
+# suite on the same commit at tag time would pay twice for an answer that cannot
+# differ. The orchestration fixture (orchestration.yml) is the exception: it runs
+# on a pull request only when the change touches the paths it exercises, so a
+# tagged commit may never have run it, and it has to pass before publish.
 on:
   push:
     tags: ["v*.*.*"]
@@ -20,6 +23,11 @@ permissions:
   contents: read
 
 jobs:
+  # The orchestration fixture, the same job a pull request runs, unconditionally:
+  # DuckDB, keyless, read-only token (#1719).
+  orchestration:
+    uses: ./.github/workflows/orchestration.yml
+
   # Read-only guard, run before publishing: the wrapper pins are bumped before
   # the tag (scripts/prepare_release.sh), so the tagged commit must already pin
   # the version this tag will publish and carry its CHANGELOG.md section, which
@@ -107,7 +115,7 @@ jobs:
           echo "Every plugin manifest is at ${VERSION}."
 
   publish:
-    needs: [verify-coupling]
+    needs: [verify-coupling, orchestration]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

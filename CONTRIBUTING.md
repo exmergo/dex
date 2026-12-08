@@ -678,6 +678,48 @@ Apart from the newest slot moving up, a release leaves the matrix only when the
 floor moves. That changes the supported range, so its pull request carries a
 changelog fragment saying so.
 
+## Orchestration fixture tests
+
+`tests/orchestration/fixture.py` builds the DuckDB demo warehouse and dbt project
+with a minimal Dagster Components project beside it, at
+`demo_project/orchestration/`, whose one component is `dagster_dbt`'s dbt project
+component. `tests/orchestration/harness.py` loads its definitions and
+materializes a selection of assets on an ephemeral Dagster instance, in-process.
+The Orchestration work is proved on it. It comes in variants that later work
+needs: a freshness deadline, a capture-basis lag, dbt source freshness on a
+source with a `loaded_at_field`, an incremental model, a failing error-severity
+test, and a `defs.yaml` that does not load. The fixture's docstring has the
+table.
+
+It needs no network and no credentials. Collecting the folder's tests fails when
+any registered variant would need a secret, so such a variant never reaches CI.
+A variant needs one when it names it in `Variant.secrets`, or when its files read
+the environment in a way the fixture recognizes: dbt's `env_var(`, a Dagster
+`{{ env.X }}` template, a shell `${X}`, or Python's `os.environ` or `getenv`. A
+variant that reads the environment any other way has to name the variable in
+`secrets` itself. The tests that only render files run with the rest of the
+suite. The tests that run dbt through Dagster need the `[dagster]` extra (part of
+`all`) and are opt-in. Add it to the sync you already use, since `uv sync`
+removes the extras a command does not name:
+
+```
+uv sync --extra duckdb --extra bigquery --extra dagster --extra dev
+DEX_TEST_ORCHESTRATION=1 uv run pytest tests/orchestration
+```
+
+Without the variable they collect as skipped with it named in the skip reason.
+With it set, a missing Dagster or dbt fails the test instead of skipping it.
+
+In CI they run in the `Orchestration` workflow
+(`.github/workflows/orchestration.yml`), with `DEX_TEST_ORCHESTRATION=1` on the
+test step and `scripts/check_no_skips.py` over its JUnit report. On a pull
+request it runs only when the change touches what the fixture exercises: the
+Dagster runtime, `transform/classify.py`, the demo, the config, the fixture
+itself, or the dependency pins. `tests/test_orchestration_ci.py` holds that list.
+When you add a module the fixture exercises, add it to both. The release
+workflow calls the same job unconditionally before publishing, because a path
+filter leaves commits on `main` that never ran it.
+
 ## Agent evals (`evals/`)
 
 The Tier-2 agent-eval harness lives at the repo root in `evals/`, separate from

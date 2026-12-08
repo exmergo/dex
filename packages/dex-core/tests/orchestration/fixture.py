@@ -1,0 +1,533 @@
+"""The demo's dbt project with a Dagster Components project beside it (#1719).
+
+Every Orchestration item (#1716) is proved on this one fixture: the DuckDB warehouse
+and dbt project ``dex demo`` writes, and ``demo_project/orchestration/``, a minimal
+Dagster Components project whose one component is ``dagster_dbt.DbtProjectComponent``
+over that dbt project. :mod:`.harness` loads its definitions and materializes a
+selection on an ephemeral Dagster instance, in-process.
+
+It needs no network and no credentials, by construction:
+
+- the demo's ``packages.yml`` (Elementary, from the dbt package hub) is left out,
+  and the component never installs packages (``install_deps: false``);
+- the demo's seeded ``target/`` and ``dbt_packages/`` are left out, so every
+  manifest the fixture reads is one dbt wrote;
+- the profile names the warehouse by its absolute path: the component runs dbt
+  from a copy of the project in its defs state folder, where the demo's relative
+  path would name a new, empty file;
+- the component runs the ``dbt`` beside this interpreter, so a host with dbt
+  Fusion (``dbtf``) on PATH, which the component prefers, runs the same build;
+- a variant that would need a secret is refused at collection
+  (:func:`refuse_secret_variants`, called from this folder's ``conftest.py``).
+
+| Variant | What it adds to the demo |
+| --- | --- |
+| ``clean`` | a ``warn`` severity on the unique test the demo's data fails |
+| ``deadline`` | a 07:00 Europe/Rome deadline on ``shipped_at`` |
+| ``capture_lag`` | a six-hour capture-basis lag on ``loaded_at`` |
+| ``source_freshness`` | source freshness on ``shipments``; none on ``orders`` |
+| ``incremental`` | ``fct_shipments``, incremental with a ``{{ this }}`` watermark |
+| ``failing_test`` | the same unique test at ``error`` severity |
+| ``broken_defs`` | a ``defs.yaml`` with a misspelled ``project`` attribute |
+
+``clean`` exists so a whole-project build succeeds: ``stg_order_items``' unique
+test fails on the demo's double-loaded batch, and ``failing_test`` is the same
+project with that failure at ``error``. ``source_freshness`` keeps the demo's
+split: ``shipments`` has a ``loaded_at_field``, ``orders`` has none. Every
+variant's freshness declaration is one Dex accepts
+(:class:`~exmergo_dex_core.semantic_declarations.Freshness`).
+
+What the fixture cannot show: one writer (DuckDB allows one), no billing, one
+host, and only strings the project wrote. Those are the shared store's
+two-process test (#1727) and the hostile-input test (#1743).
+
+Opt-in, like the Elementary fixture: set ``DEX_TEST_ORCHESTRATION=1`` and the tests
+marked :data:`requires_orchestration` run; without it they collect as skipped,
+naming the variable. Where it is set, a missing Dagster or dbt fails rather than
+skips, and CI fails any skip (``scripts/check_no_skips.py``).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sys
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from exmergo_dex_core.config import DexConfig
+
+ENV = "DEX_TEST_ORCHESTRATION"
+
+#: Where the fixture writes, relative to its root: the layout ``dex demo`` uses,
+#: with the Dagster project beside the dbt project.
+WAREHOUSE = "dex_demo.duckdb"
+DBT_DIR = "demo_project/dbt"
+ORCHESTRATION_DIR = "demo_project/orchestration"
+
+#: The Dagster project's Python package and code location.
+ROOT_MODULE = "dex_orchestration"
+CODE_LOCATION = "dex_demo"
+#: The component's folder under ``defs/``, and so its defs state key's stem.
+COMPONENT = "analytics"
+
+#: The demo's models and tests a variant edits.
+STAGING_YML = "models/staging/_staging.yml"
+SHIPMENTS_YML = "models/staging/stg_shipments.yml"
+SOURCES_YML = "models/staging/_sources.yml"
+DUPLICATED_KEY_TEST = "unique_stg_order_items_order_item_id"
+INCREMENTAL_MODEL = "fct_shipments"
+
+#: How a rendered file can read the environment. A variant whose files do needs
+#: something set where it runs, which the fixture's CI job never has.
+#: Recognized: dbt's ``env_var(``, a Dagster ``{{ env.X }}`` template, a shell
+#: ``${X}``, and Python's ``os.environ`` and ``getenv``. Anything else a variant
+#: reads it must name in ``secrets``.
+_ENV_READS = re.compile(
+    r"env_var\s*\(|\{\{-?\s*env\.|\$\{[A-Za-z_]|\bos\.environ\b|\bgetenv\s*\("
+)
+
+requires_orchestration = pytest.mark.skipif(
+    not os.environ.get(ENV),
+    reason=f"runs dbt through Dagster on the demo project; set {ENV}=1 to run",
+)
+
+#: ``dbt`` files and Dagster project files, each a path under its project and the
+#: file's text. A variant edits both in place.
+Files = dict[str, str]
+Edit = Callable[[Files, Files], None]
+
+
+@dataclass(frozen=True)
+class Variant:
+    """One shape of the fixture: an edit over the base files, and what it needs.
+
+    ``secrets`` names any environment variable a variant reads a credential
+    from. The fixture's CI job sets none, so a variant naming one is refused at
+    collection rather than left to fail, or skip, where it runs.
+    """
+
+    name: str
+    summary: str
+    edit: Edit = field(repr=False)
+    secrets: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class OrchestrationFixture:
+    """A built fixture: where everything is, and the config that names it."""
+
+    root: Path
+    variant: str
+    config: DexConfig
+
+    @property
+    def warehouse(self) -> Path:
+        return self.root / WAREHOUSE
+
+    @property
+    def dbt_dir(self) -> Path:
+        return self.root / DBT_DIR
+
+    @property
+    def orchestration_dir(self) -> Path:
+        """Where the Dagster project is: read from ``.dex/config.yml``'s
+        ``orchestration.path``, as every later item reads it."""
+
+        return self.root / self.config.orchestration.path
+
+    @property
+    def defs_yaml(self) -> Path:
+        return (
+            self.orchestration_dir
+            / "src"
+            / ROOT_MODULE
+            / "defs"
+            / COMPONENT
+            / "defs.yaml"
+        )
+
+
+class SecretVariantError(ValueError):
+    """A variant needs something the fixture's CI job does not have."""
+
+
+# --- the base files --------------------------------------------------------------
+
+
+def dbt_executable() -> str:
+    """The ``dbt`` installed beside this interpreter, else the one on PATH.
+
+    Named explicitly in ``defs.yaml``: left unset, the component runs ``dbtf``
+    whenever it is on PATH, so the same fixture would build with a different dbt
+    on a host with Fusion installed.
+    """
+
+    beside = shutil.which("dbt", path=str(Path(sys.executable).parent))
+    found = beside or shutil.which("dbt")
+    if found is None:
+        if os.environ.get(ENV):
+            pytest.fail(f"{ENV} is set but no dbt executable is installed")
+        pytest.skip("needs the dbt executable")
+    return found
+
+
+def _dbt_files(warehouse: Path) -> Files:
+    """The demo's hand-authored dbt project, as ``dex demo`` writes it, less
+    Elementary, with the warehouse named by its absolute path."""
+
+    from exmergo_dex_core.demo import build_tables
+    from exmergo_dex_core.demo.elementary import seeded_runs
+    from exmergo_dex_core.demo.project import build_project
+
+    # The sources do not depend on the clock: any runs will do, and these are
+    # anchored so the files are the same on every call.
+    runs = seeded_runs(datetime(2026, 1, 5, tzinfo=UTC))
+    project = build_project(build_tables(), WAREHOUSE, runs)
+    files = dict(project.sources)
+    files.pop("packages.yml")
+    project_yml = yaml.safe_load(files["dbt_project.yml"])
+    # Elementary's folder config would name nothing without the package.
+    project_yml.pop("models", None)
+    files["dbt_project.yml"] = _dump(project_yml)
+    profiles = yaml.safe_load(files["profiles.yml"])
+    for profile in profiles.values():
+        for output in profile["outputs"].values():
+            output["path"] = warehouse.as_posix()
+    files["profiles.yml"] = _dump(profiles)
+    _set_key_test_severity(files, DUPLICATED_KEY_TEST, "warn")
+    return files
+
+
+def _orchestration_files(dbt: str) -> Files:
+    """A minimal Dagster Components project over the dbt project beside it."""
+
+    package = f"src/{ROOT_MODULE}"
+    return {
+        "pyproject.toml": (
+            "[project]\n"
+            f'name = "{ROOT_MODULE.replace("_", "-")}"\n'
+            'version = "0.0.0"\n'
+            'requires-python = ">=3.11"\n'
+            "\n"
+            "[tool.dg]\n"
+            'directory_type = "project"\n'
+            "\n"
+            "[tool.dg.project]\n"
+            f'root_module = "{ROOT_MODULE}"\n'
+            f'code_location_name = "{CODE_LOCATION}"\n'
+        ),
+        f"{package}/__init__.py": "",
+        # What `dg dev` and `dagster dev -m` load; the harness reads the same
+        # folder through ComponentTree.for_project.
+        f"{package}/definitions.py": (
+            "from pathlib import Path\n"
+            "\n"
+            "import dagster as dg\n"
+            "\n"
+            "\n"
+            "@dg.definitions\n"
+            "def defs() -> dg.Definitions:\n"
+            "    return dg.load_from_defs_folder(\n"
+            "        path_within_project=Path(__file__).parent\n"
+            "    )\n"
+        ),
+        f"{package}/defs/__init__.py": "",
+        f"{package}/defs/{COMPONENT}/defs.yaml": _dump(
+            {
+                "type": "dagster_dbt.DbtProjectComponent",
+                "attributes": {
+                    # Resolved from this file's folder. `profiles_dir` is not
+                    # (it reads from the process's working directory), so it is
+                    # left to dbt's default, the project directory.
+                    "project": {
+                        "project_dir": "../../../../../dbt",
+                        "target": "dev",
+                        "install_deps": False,
+                    },
+                    "dbt_executable": dbt,
+                },
+            }
+        ),
+    }
+
+
+def _dump(document: Any) -> str:
+    return yaml.safe_dump(document, sort_keys=False)
+
+
+# --- the variants ----------------------------------------------------------------
+
+
+def _set_key_test_severity(files: Files, test: str, severity: str) -> None:
+    """Give ``unique`` on ``stg_order_items.order_item_id`` a stated severity."""
+
+    if test != DUPLICATED_KEY_TEST:
+        raise ValueError(f"no test {test} to set a severity on")
+    document = yaml.safe_load(files[STAGING_YML])
+    (model,) = (m for m in document["models"] if m["name"] == "stg_order_items")
+    (column,) = model["columns"]
+    column["data_tests"] = [
+        {"unique": {"config": {"severity": severity}}}
+        if t == "unique" or (isinstance(t, dict) and "unique" in t)
+        else t
+        for t in column["data_tests"]
+    ]
+    files[STAGING_YML] = "version: 2\n\n" + _dump({"models": document["models"]})
+
+
+def _edit_shipments_column(
+    files: Files, name: str, change: Callable[[dict[str, Any]], None]
+) -> None:
+    """Apply ``change`` to the ``dex`` metadata of one column of ``stg_shipments``."""
+
+    document = yaml.safe_load(files[SHIPMENTS_YML])
+    (column,) = (c for c in document["models"][0]["columns"] if c["name"] == name)
+    change(column["config"]["meta"]["dex"])
+    files[SHIPMENTS_YML] = "version: 2\n\n" + _dump({"models": document["models"]})
+
+
+def _clean(dbt: Files, orchestration: Files) -> None:
+    """The base, as it is."""
+
+
+def _deadline(dbt: Files, orchestration: Files) -> None:
+    _edit_shipments_column(
+        dbt,
+        "shipped_at",
+        lambda dex: dex["freshness"].update(
+            {"deadline": "07:00", "timezone": "Europe/Rome"}
+        ),
+    )
+
+
+def _capture_lag(dbt: Files, orchestration: Files) -> None:
+    _edit_shipments_column(
+        dbt,
+        "loaded_at",
+        lambda dex: dex.update(freshness={"max_lag": "6h", "basis": "capture"}),
+    )
+
+
+def _source_freshness(dbt: Files, orchestration: Files) -> None:
+    document = yaml.safe_load(dbt[SOURCES_YML])
+    for table in document["sources"][0]["tables"]:
+        if "loaded_at_field" in table:
+            table["freshness"] = {
+                "warn_after": {"count": 12, "period": "hour"},
+                "error_after": {"count": 24, "period": "hour"},
+            }
+    dbt[SOURCES_YML] = "version: 2\n\n" + _dump({"sources": document["sources"]})
+
+
+_INCREMENTAL_SQL = """\
+{{ config(materialized='incremental', unique_key='shipment_id') }}
+select shipment_id, carrier, parcels, shipped_at, loaded_at
+from {{ ref('stg_shipments') }}
+{% if is_incremental() %}
+where loaded_at > (select max(loaded_at) from {{ this }})
+{% endif %}
+"""
+
+
+def _incremental(dbt: Files, orchestration: Files) -> None:
+    dbt[f"models/marts/{INCREMENTAL_MODEL}.sql"] = _INCREMENTAL_SQL
+    dbt[f"models/marts/{INCREMENTAL_MODEL}.yml"] = "version: 2\n\n" + _dump(
+        {
+            "models": [
+                {
+                    "name": INCREMENTAL_MODEL,
+                    "description": "One row per shipment, appended as it lands.",
+                    "config": {"meta": {"dex": {"grain": ["shipment_id"]}}},
+                    "columns": [
+                        {
+                            "name": "shipment_id",
+                            "data_tests": ["unique", "not_null"],
+                        },
+                        {
+                            "name": "loaded_at",
+                            "config": {"meta": {"dex": {"role": "time"}}},
+                        },
+                    ],
+                }
+            ]
+        }
+    )
+
+
+def _failing_test(dbt: Files, orchestration: Files) -> None:
+    _set_key_test_severity(dbt, DUPLICATED_KEY_TEST, "error")
+
+
+def _broken_defs(dbt: Files, orchestration: Files) -> None:
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["projekt"] = document["attributes"].pop("project")
+    orchestration[path] = _dump(document)
+
+
+VARIANTS: tuple[Variant, ...] = (
+    Variant("clean", "the demo; a whole-project build succeeds", _clean),
+    Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
+    Variant("capture_lag", "a six-hour capture-basis lag on loaded_at", _capture_lag),
+    Variant(
+        "source_freshness",
+        "dbt source freshness on shipments, none on orders",
+        _source_freshness,
+    ),
+    Variant("incremental", "fct_shipments, incremental on loaded_at", _incremental),
+    Variant("failing_test", "an error-severity test the data fails", _failing_test),
+    Variant("broken_defs", "a defs.yaml loading refuses", _broken_defs),
+)
+
+NAMES: tuple[str, ...] = tuple(v.name for v in VARIANTS)
+
+
+def variant(name: str) -> Variant:
+    for known in VARIANTS:
+        if known.name == name:
+            return known
+    raise ValueError(
+        f"no orchestration fixture variant {name!r}; known: {', '.join(NAMES)}"
+    )
+
+
+# --- rendering and building -------------------------------------------------------
+
+
+def render(chosen: Variant, root: Path, dbt: str) -> tuple[Files, Files]:
+    """The dbt and Dagster project files for ``chosen`` under ``root``. Pure."""
+
+    dbt_files = _dbt_files(root / WAREHOUSE)
+    orchestration_files = _orchestration_files(dbt)
+    chosen.edit(dbt_files, orchestration_files)
+    return dbt_files, orchestration_files
+
+
+def refuse_secret_variants(variants: Iterable[Variant]) -> None:
+    """Refuse every variant that would need a secret where it runs.
+
+    A variant needs one when it names one (``secrets``) or when a file it
+    renders reads the environment in a way :data:`_ENV_READS` recognizes (dbt's
+    ``env_var``, a Dagster ``{{ env.X }}`` template, a shell ``${X}``, Python's
+    ``os.environ`` or ``getenv``). A read of any other shape is not seen, so a
+    variant that makes one names it in ``secrets``. The fixture's CI job runs
+    with none set, so such a variant could only fail or skip there.
+    """
+
+    refused: list[str] = []
+    for chosen in variants:
+        if chosen.secrets:
+            refused.append(f"{chosen.name} (names {', '.join(chosen.secrets)})")
+            continue
+        dbt_files, orchestration_files = render(chosen, Path("/fixture"), "dbt")
+        reads = sorted(
+            f"{prefix}/{path}"
+            for prefix, files in (
+                ("dbt", dbt_files),
+                ("orchestration", orchestration_files),
+            )
+            for path, text in files.items()
+            if _ENV_READS.search(text)
+        )
+        if reads:
+            refused.append(
+                f"{chosen.name} (reads the environment in {', '.join(reads)})"
+            )
+    if refused:
+        raise SecretVariantError(
+            "the orchestration fixture runs with no secret, so these variants cannot "
+            "run there: " + "; ".join(refused)
+        )
+
+
+def variants_collected(items: Iterable[Any]) -> list[str]:
+    """The variant names collected tests are parametrized with (as
+    ``variant_name``), in order."""
+
+    found: list[str] = []
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        name = callspec.params.get("variant_name") if callspec is not None else None
+        if isinstance(name, str) and name not in found:
+            found.append(name)
+    return found
+
+
+def refuse_collected(
+    items: Iterable[Any], known: tuple[Variant, ...] | None = None
+) -> None:
+    """Fail the collection of this folder's tests when any variant needs a
+    secret, or a test is parametrized (as ``variant_name``) over an unknown one.
+
+    Every registered variant is checked, not only those a test names in its
+    parameters: most tests reach a variant through the ``built`` fixture, inside
+    the test body, where collection cannot see which one. Called from this
+    folder's ``conftest.py`` with the items under it.
+    """
+
+    registered = VARIANTS if known is None else known
+    by_name = {chosen.name: chosen for chosen in registered}
+    unknown = [name for name in variants_collected(items) if name not in by_name]
+    if unknown:
+        raise pytest.UsageError(
+            f"unknown orchestration fixture variant(s): {', '.join(unknown)}"
+        )
+    try:
+        refuse_secret_variants(registered)
+    except SecretVariantError as error:
+        raise pytest.UsageError(str(error)) from error
+
+
+def _write(base: Path, files: Files) -> None:
+    for relative, text in files.items():
+        path = base / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _config_text() -> str:
+    return _dump(
+        {
+            "connector": "duckdb",
+            "duckdb": {"path": WAREHOUSE},
+            "dbt_project_dir": DBT_DIR,
+            "orchestration": {"vendor": "dagster", "path": ORCHESTRATION_DIR},
+        }
+    )
+
+
+def build(root: Path, name: str) -> OrchestrationFixture:
+    """Write variant ``name`` under ``root``: the warehouse, the dbt project, the
+    Dagster project, and the ``.dex/config.yml`` that names them.
+
+    The warehouse is the demo's, with the loader's ``shipments`` dated back from
+    now, so ``stg_shipments``' twelve-hour freshness test passes on a build that
+    follows. ``root`` must not hold a fixture already.
+    """
+
+    from exmergo_dex_core.demo import generate_demo_warehouse
+    from exmergo_dex_core.demo.elementary import seeded_runs
+    from exmergo_dex_core.demo.project import shipments_table
+
+    chosen = variant(name)
+    refuse_secret_variants([chosen])
+    dbt_files, orchestration_files = render(chosen, root, dbt_executable())
+    generate_demo_warehouse(
+        root / WAREHOUSE, extra=shipments_table(seeded_runs(datetime.now(UTC)))
+    )
+    _write(root / DBT_DIR, dbt_files)
+    _write(root / ORCHESTRATION_DIR, orchestration_files)
+    config_path = root / ".dex" / "config.yml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_text = _config_text()
+    config_path.write_text(config_text, encoding="utf-8")
+    config = DexConfig.model_validate(yaml.safe_load(config_text))
+    return OrchestrationFixture(root=root, variant=name, config=config)
