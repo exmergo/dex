@@ -189,6 +189,22 @@ def admit_orchestration_edit(edit: Any, surface: OrchestrationSurface | None) ->
         raise PlanError(f"{edit.path}: {where}not YAML") from None
     if not documents or not all(isinstance(d, dict) for d in documents):
         raise PlanError(f"{edit.path}: each document is a YAML mapping")
+    from ..orchestration_templates import MAX_EXPANDED_VALUES, expansion_problem
+
+    for document in documents:
+        unbounded = expansion_problem(document)
+        if unbounded is not None:
+            # Dagster's own parse of a defs.yaml expands every alias before
+            # any component code runs, so the plan is where Dex can refuse.
+            raise PlanError(
+                f"{edit.path}: "
+                + (
+                    "a value contains itself through a YAML alias"
+                    if unbounded.code == "alias_cycle"
+                    else f"YAML aliases expand it past {MAX_EXPANDED_VALUES} values"
+                )
+                + "; an orchestration file is a tree, and far smaller"
+            )
 
 
 def write_with_orchestration(

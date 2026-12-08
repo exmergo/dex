@@ -119,7 +119,7 @@ AUTHORITY_SIGNALS = frozenset(
 #: Signals that leave the verdict unknown: dex can see that the content depends
 #: on something but not on what, so neither declarative nor a weaker class is a
 #: claim it can make.
-UNKNOWN_SIGNALS = frozenset({"env_var_computed"})
+UNKNOWN_SIGNALS = frozenset({"env_var_computed", "alias_expansion"})
 
 #: Jinja callees that name something the project already declares, rather than
 #: running code of the repository's choosing. `doc` is here because a
@@ -542,6 +542,24 @@ def classify_content(
     except yaml.YAMLError:
         parsed = False
 
+    if parsed and isinstance(document, (dict, list)):
+        from ..orchestration_templates import expansion_problem
+
+        unbounded = expansion_problem(document)
+        if unbounded is not None:
+            # Read no further: a few doubled aliases nested a few dozen deep
+            # expand to billions of values, and walking them is the attack.
+            signal = (
+                "component_template"
+                if _is_component_file(document)
+                else "alias_expansion"
+            )
+            signals.append(
+                ArtifactSignal(signal=signal, where="content", detail=unbounded.code)
+            )
+            return _verdict(
+                path, signals, basis, parsed=True, default=ArtifactClass.UNKNOWN
+            )
     if parsed and _is_component_file(document):
         _component_signals(document, signals)
         return _verdict(

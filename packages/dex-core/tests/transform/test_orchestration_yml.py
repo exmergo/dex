@@ -599,3 +599,65 @@ def test_an_orchestration_edit_leaves_a_builds_coverage_determined(dbt_project_d
     assert not undetermined
     assert "stg_customers" in str(required)
     assert f"{SCHEDULE}: an orchestration file, building no node" in basis
+
+
+# --- values YAML aliases expand (#1785's second review) ------------------------------
+
+
+def _aliased(depth: int, *, component: bool = True) -> str:
+    """A file whose `deep` value doubles at each of ``depth`` levels of YAML
+    aliases: 2**depth items, from ``depth`` short lines."""
+
+    anchors = ["&l0 [x, x]"] + [
+        f"&l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)
+    ]
+    deep = f"[{', '.join(anchors)}]"
+    if component:
+        return DEX_DEFS + f"  store: {{backend: filesystem, deep: {deep}}}\n"
+    return SCHEDULE_TEXT + f"jobs_note: {deep}\n"
+
+
+def _within_a_second(call):
+    import time
+
+    started = time.perf_counter()
+    result = call()
+    assert time.perf_counter() - started < 1.0
+    return result
+
+
+def test_a_plan_refuses_a_defs_yaml_its_aliases_expand_past_the_bound(repo):
+    with pytest.raises(PlanError, match="YAML aliases expand it past"):
+        _within_a_second(lambda: _plan(repo, _edit(DEFS, _aliased(22))))
+
+
+def test_a_plan_refuses_a_value_that_contains_itself(repo):
+    content = DEX_DEFS + "  store: &s {backend: filesystem, again: *s}\n"
+    with pytest.raises(PlanError, match="contains itself through a YAML alias"):
+        _plan(repo, _edit(DEFS, content))
+
+
+def test_a_plan_takes_a_defs_yaml_with_a_few_aliases(repo):
+    assert _plan(repo, _edit(DEFS, _aliased(5))).plan_id
+
+
+def test_classify_reads_an_aliased_component_file_without_expanding_it():
+    result = _within_a_second(lambda: classify_content(_aliased(22), path=DEFS))
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+    assert ("component_template", "too_large") in {
+        (s.signal, s.detail) for s in result.signals
+    }
+
+
+def test_classify_reads_any_other_aliased_yaml_as_unknown_without_expanding_it():
+    result = _within_a_second(
+        lambda: classify_content(_aliased(22, component=False), path=SCHEDULE)
+    )
+    assert result.artifact_class is ArtifactClass.UNKNOWN
+    assert ("alias_expansion", "too_large") in {
+        (s.signal, s.detail) for s in result.signals
+    }
+
+
+def test_classify_reads_a_few_aliases_as_any_value():
+    assert _class(_aliased(5)) is ArtifactClass.DECLARATIVE
