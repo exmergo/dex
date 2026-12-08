@@ -228,7 +228,9 @@ file holds `type` and `attributes` only: `post_processing` and
 `template_vars_module` refuse to load, since either could apply a condition or a
 template variable beside the schedule. Dagster imports a `template_vars_module`
 before the component is asked to load, so the refusal stops the code location
-loading; it does not stop that module's import.
+loading; it does not stop that module's import. The rule has one home,
+`exmergo_dex_core.orchestration_templates`, with no Dagster import, so the
+component and `transform classify` read a component file the same way.
 
 **At load** the component builds an engine in values-free mode, under the
 lower of the committed `budget.session_ceiling` and any cap the host already

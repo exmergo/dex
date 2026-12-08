@@ -76,13 +76,19 @@ from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
 from ..config import CONFIG_FILE, DEX_DIR, DexConfig, is_env_name, load_config
-from ..envelope import secret_like
 from ..errors import DexError
 from ..orchestration_schedule import (
     SCHEDULE_FILE,
     ScheduleEntry,
     ScheduleFile,
     read_schedule,
+)
+from ..orchestration_templates import (
+    ENV_TEMPLATE_ATTRIBUTES,
+    TemplateProblem,
+    attribute_problems,
+    component_file_problems,
+    credential_name,
 )
 from ..session_cap import (
     SESSION_CEILING_CAP_ENV,
@@ -124,12 +130,6 @@ _LOAD_MODE: ContextVar[str] = ContextVar(
     "exmergo_dex_core.dagster.load_mode", default=DEPLOYMENT
 )
 
-#: The variables a template may read: Dex's and dbt's own, never a credential.
-_TEMPLATE_ENV = re.compile(r"(?:DEX|DBT)_[A-Z0-9_]+")
-_TEMPLATE_OPEN = re.compile(r"\{\{|\{%|\{#")
-_TEMPLATE_CONTEXT = re.compile(r"\s*context\.project_root\s*")
-_TEMPLATE_ENV_READ = re.compile(r"\s*env\.([A-Za-z0-9_]+)\s*")
-
 
 class DexComponentError(DexError):
     """The Dex dbt component refuses to load, naming what is wrong."""
@@ -159,40 +159,49 @@ def load_mode() -> str:
 
 
 # --- templates ---------------------------------------------------------------------
+#
+# The rule itself is :mod:`exmergo_dex_core.orchestration_templates`, which
+# `transform classify` reads too (#1721): one rule, so the component and the
+# classifier cannot disagree. Here it is only turned into refusals.
+
+#: What each problem the shared rule reports reads as, as a refusal. A problem
+#: never carries the text it refused, and neither does its message.
+_REFUSALS = {
+    "block": (
+        "attribute `{where}` holds a template block or comment; this component "
+        "allows only {{{{ context.project_root }}}} and {{{{ env.DEX_* }}}} or "
+        "{{{{ env.DBT_* }}}}"
+    ),
+    "unclosed": "attribute `{where}` opens a template it never closes",
+    "not_allowed": (
+        "attribute `{where}` holds a template this component does not allow; it "
+        "allows only {{{{ context.project_root }}}} and {{{{ env.DEX_* }}}} or "
+        "{{{{ env.DBT_* }}}}"
+    ),
+    "env_name": (
+        "attribute `{where}` reads an environment variable this component does "
+        "not allow: a template reads a DEX_ or DBT_ variable that is not "
+        "credential-like, and a credential is read where it is used, never "
+        "through defs.yaml"
+    ),
+    "env_attribute": (
+        "attribute `{where}` reads an environment variable; a template may read "
+        "one only in {attributes}, where a deployment names its own target and "
+        "paths"
+    ),
+    "file_key": (
+        "defs.yaml holds `{where}`; the Dex component takes `type` and "
+        "`attributes` only, so nothing applies a condition, a policy or a "
+        "template variable beside dex_schedule.yml"
+    ),
+}
 
 
-def _strings(value: Any, path: str) -> Iterator[tuple[str, str]]:
-    if isinstance(value, str):
-        yield path, value
-    elif isinstance(value, Mapping):
-        for key, sub in value.items():
-            yield from _strings(sub, f"{path}.{key}" if path else str(key))
-    elif isinstance(value, (list, tuple)):
-        for index, sub in enumerate(value):
-            yield from _strings(sub, f"{path}[{index}]")
-
-
-#: The attributes an ``{{ env.NAME }}`` template may stand in: where a
-#: deployment names its own target and paths. Anywhere else (a description, a
-#: tag, ``translation``) a variable's value would be shown in Dagster's UI.
-_ENV_TEMPLATE_ATTRIBUTES = ("target", "project", "schedule")
-
-#: Parts of a variable's name that read as a credential's, beyond what
-#: :func:`~exmergo_dex_core.envelope.secret_like` already reads: a DSN, a URL
-#: or a connection string carries one.
-_CREDENTIAL_PARTS = frozenset(
-    {"AUTH", "CONN", "CONNECTION", "DSN", "KEY", "PASS", "PWD", "URI", "URL"}
-)
-
-#: What a component file may hold beside ``attributes``. ``post_processing``
-#: would apply conditions or metadata after the schedule, and
-#: ``template_vars_module`` would add code to the template scope.
-_REFUSED_FILE_KEYS = ("post_processing", "template_vars_module")
-
-
-def _credential_name(name: str) -> bool:
-    return secret_like(name) or any(
-        part in _CREDENTIAL_PARTS for part in name.upper().split("_")
+def _refuse(problem: TemplateProblem) -> None:
+    raise DexComponentError(
+        _REFUSALS[problem.code].format(
+            where=problem.where, attributes=", ".join(ENV_TEMPLATE_ATTRIBUTES)
+        )
     )
 
 
@@ -216,66 +225,22 @@ def _component_file(context: Any) -> list[dict[str, Any]]:
 
 
 def _refuse_component_file(documents: list[dict[str, Any]]) -> None:
+    """Refuse the first thing the shared rule refuses in the component file:
+    a ``post_processing`` or ``template_vars_module``, then a template."""
+
     for document in documents:
-        for key in _REFUSED_FILE_KEYS:
-            if key in document:
-                raise DexComponentError(
-                    f"defs.yaml holds `{key}`; the Dex component takes `type` and "
-                    "`attributes` only, so nothing applies a condition, a policy "
-                    "or a template variable beside dex_schedule.yml"
-                )
-        _refuse_templates(document.get("attributes"))
+        for problem in component_file_problems(document):
+            _refuse(problem)
 
 
 def _refuse_templates(attributes: Any) -> None:
-    """Every template in ``defs.yaml``'s attributes is one this component
-    allows: ``{{ context.project_root }}``, or ``{{ env.NAME }}`` for a Dex or
-    dbt variable that is not credential-like, in ``target``, ``project`` or
-    ``schedule``. Checked before Dagster renders anything, and no refusal
-    repeats the text it refused."""
+    """Every template in ``defs.yaml``'s attributes is one the shared rule
+    allows. Checked before Dagster renders anything, and no refusal repeats the
+    text it refused."""
 
     raw = attributes.model_dump() if hasattr(attributes, "model_dump") else attributes
-    for where, text in _strings(raw or {}, ""):
-        for opened in _TEMPLATE_OPEN.finditer(text):
-            if opened.group() != "{{":
-                raise DexComponentError(
-                    f"attribute `{where}` holds a template block or comment; this "
-                    "component allows only {{ context.project_root }} and "
-                    "{{ env.DEX_* }} or {{ env.DBT_* }}"
-                )
-            closing = text.find("}}", opened.end())
-            if closing < 0:
-                raise DexComponentError(
-                    f"attribute `{where}` opens a template it never closes"
-                )
-            inner = text[opened.end() : closing]
-            if _TEMPLATE_CONTEXT.fullmatch(inner):
-                continue
-            read = _TEMPLATE_ENV_READ.fullmatch(inner)
-            if read is None:
-                raise DexComponentError(
-                    f"attribute `{where}` holds a template this component does not "
-                    "allow; it allows only {{ context.project_root }} and "
-                    "{{ env.DEX_* }} or {{ env.DBT_* }}"
-                )
-            name = read.group(1)
-            if (
-                not _TEMPLATE_ENV.fullmatch(name)
-                or _credential_name(name)
-                or not is_env_name(name)
-            ):
-                raise DexComponentError(
-                    f"attribute `{where}` reads an environment variable this "
-                    "component does not allow: a template reads a DEX_ or DBT_ "
-                    "variable that is not credential-like, and a credential is read "
-                    "where it is used, never through defs.yaml"
-                )
-            if where.split(".", 1)[0].split("[", 1)[0] not in _ENV_TEMPLATE_ATTRIBUTES:
-                raise DexComponentError(
-                    f"attribute `{where}` reads an environment variable; a template "
-                    f"may read one only in {', '.join(_ENV_TEMPLATE_ATTRIBUTES)}, "
-                    "where a deployment names its own target and paths"
-                )
+    for problem in attribute_problems(raw):
+        _refuse(problem)
 
 
 # --- the store -----------------------------------------------------------------------
@@ -324,7 +289,7 @@ def _refuse_store_credentials(value: Any, where: str) -> None:
                         "environment and name the variable here"
                     )
                 continue
-            if _credential_name(name):
+            if credential_name(name):
                 raise DexComponentError(
                     f"attribute `{at}` reads as a credential; a store's secret is "
                     "read from the environment where it is used: name the variable "
