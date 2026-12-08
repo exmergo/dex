@@ -28,7 +28,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -132,6 +132,22 @@ def _held_connections() -> dict[str, sqlite3.Connection]:
         connections = {}
         _HELD.connections = connections
     return connections
+
+
+def _released_on_commit() -> dict[str, list[ExitStack]]:
+    """Cache locks this thread took inside its spend lock, released at its commit.
+
+    Such a cache write joins the spend lock's transaction, so other connections
+    see it only once that transaction commits. A cache lock released at the end
+    of its own block would let another holder read the cache as it was, merge
+    onto it and overwrite the write once it lands, so it is held until then.
+    """
+
+    pending = getattr(_HELD, "released_on_commit", None)
+    if pending is None:
+        pending = {}
+        _HELD.released_on_commit = pending
+    return pending
 
 
 class SqliteStore:
@@ -437,7 +453,11 @@ class SqliteStore:
             finally:
                 depths[key] = 0
                 connections.pop(key, None)
-                conn.execute("COMMIT")
+                try:
+                    conn.execute("COMMIT")
+                finally:
+                    for held in reversed(_released_on_commit().pop(key, [])):
+                        held.close()
         finally:
             _process_lock(key).release()
 
@@ -450,11 +470,26 @@ class SqliteStore:
         write transaction held open on another connection would block that very
         write. The lock file is the one :class:`~.filesystem.FilesystemStore`
         uses, so two backends pointed at one `.dex/` still exclude each other.
+
+        Taken inside a spend lock this thread holds, it stays held until that
+        lock commits, since that is when the block's cache write becomes
+        visible to anyone else.
         """
 
         self.dex_dir.mkdir(parents=True, exist_ok=True)
-        with hold_file_lock(self.dex_dir / CACHE_LOCK_FILE, "cache", timeout):
-            yield
+        lock_path = self.dex_dir / CACHE_LOCK_FILE
+        key = str(self.path)
+        if key not in _held_connections():
+            with hold_file_lock(lock_path, "cache", timeout):
+                yield
+            return
+        # Inside this thread's spend lock: the block's writes become visible
+        # only when that lock commits, so the cache lock is released then, not
+        # here (see `_released_on_commit`).
+        held = ExitStack()
+        held.enter_context(hold_file_lock(lock_path, "cache", timeout))
+        _released_on_commit().setdefault(key, []).append(held)
+        yield
 
     # --- plans ----------------------------------------------------------------
 

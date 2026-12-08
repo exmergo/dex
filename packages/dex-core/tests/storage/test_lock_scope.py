@@ -94,7 +94,7 @@ def test_the_scope_is_exported_at_the_top_level():
 
 
 def _connect(tmp_path, store):
-    import duckdb
+    duckdb = pytest.importorskip("duckdb")
 
     from exmergo_dex_core import DexConfig, DexEngine
 

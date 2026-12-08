@@ -152,10 +152,10 @@ SESSION_CEILING_CAP_MESSAGE = (
 # through the repository's own store, the one `cache.backend` selects, so a
 # second store setting here would only look like it changed something.
 ORCHESTRATION_STORE_MESSAGE = (
-    "has no effect here: an orchestrated run spends through the repository's own "
-    "store, the one cache.backend selects, so its billed work counts against the "
-    "same cumulative ceiling as the session that started it, as far as that "
-    "store's lock_scope reaches"
+    "has no effect here: what dex runs inside an orchestrated run spends through "
+    "the repository's own store, the one cache.backend selects, so it counts "
+    "against the same cumulative ceiling as the session that started it, as far "
+    "as that store's lock_scope reaches"
 )
 CALLER_ONLY_SETTINGS: dict[str, str] = {
     **dict.fromkeys(CALLER_ONLY_KEYS, CALLER_ONLY_MESSAGE),

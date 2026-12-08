@@ -1253,11 +1253,14 @@ class OrchestrationConfig(BaseModel):
     its token is read from. ``observation`` is how often an observed source is
     probed.
 
-    The block holds no store. An orchestrator run spends through the
-    repository's own store, the one ``cache.backend`` selects, so in development,
-    where every run is a process on one machine, its billed work counts against
-    the same cumulative ceiling as the agent session that started it (the
-    store's ``lock_scope`` says how far that holds). Production has no session
+    The block holds no store. What dex runs inside an orchestrator run (its
+    checks and probes, which go through the cost gate) spends through the
+    repository's own store, the one ``cache.backend`` selects, so in
+    development, where every run is a process on one machine, that work counts
+    against the same cumulative ceiling as the agent session that started it
+    (the store's ``lock_scope`` says how far that holds). A ``dbt build`` the
+    orchestrator runs directly does not pass through dex's gate and is not in
+    its ledger. Production has no session
     to bound: there the per-command ceiling and a schedule priced on the plan
     bound the spend.
     """

@@ -207,11 +207,16 @@ on.
 from spending past a day's limit. An agent session's commands share one `.dex/`
 on one machine, and so does an orchestrator the agent runs in development, whose
 default launcher starts every run as a process on that machine from the same
-checkout. `host` covers both, so a run's billed work counts against the same
-cumulative ceiling as the session that started it. A production deployment has
-no session to bound: there the per-command ceiling, which the warehouse enforces
-in every worker (`maximum_bytes_billed`, statement timeouts), and a schedule
-priced on the plan before anyone approves it are what bound the spend.
+checkout. `host` covers both, so what dex runs inside such a run (its checks and
+probes, which go through the cost gate) counts against the same cumulative
+ceiling as the session that started it. A `dbt build` the orchestrator runs
+directly does not pass through dex's gate and is not in the ledger. A production deployment has
+no session to bound: there the per-command ceiling (`budget.ceiling`, which dex
+hands the warehouse with every statement it runs, as `maximum_bytes_billed` or a
+statement timeout, so it holds in each worker with no shared state) and a
+schedule priced on the plan before anyone approves it are what bound the spend.
+A `dbt build` the orchestrator runs is not a dex statement: its cap is the
+project's profile, which `transform preflight` reports.
 
 **Reading it back.** `lock_scope_of(store)` returns the declared `LockScope`, or
 `None` when the reach is unknown: no declaration, a value that is not a scope, or

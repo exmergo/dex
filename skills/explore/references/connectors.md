@@ -109,8 +109,9 @@ can raise it.
 
 The daily ceiling binds as far as the store's spend lock reaches, which
 `connect test` reports as `data.lock_scope`. The CLI's `.dex/` store reports
-`host`: every command on this machine, and an orchestrator run in development on
-it, counts against the same day. `none` means the store has no lock and the
+`host`: every command on this machine that uses the same `.dex/` store, an
+orchestrator run in development from that checkout included, counts against the
+same day. Another repository on the machine has its own ledger and its own day. `none` means the store has no lock and the
 ceiling is advisory; `null` means the store declares no reach it can back.
 
 ### BigQuery reserve

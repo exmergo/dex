@@ -240,7 +240,7 @@ The ceiling binds among the commands that share one store's ledger and its spend
 lock, so it reaches as far as that lock does: the store's `lock_scope`, which
 `connect test` reports as `data.lock_scope`. The CLI's `.dex/` store declares
 `host`, which covers an agent session and an orchestrator it runs in development
-on the same machine; a store with no lock declares `none` and every billed
+from the same checkout (another repository on the machine keeps its own ledger); a store with no lock declares `none` and every billed
 command warns that the ceiling is advisory there. It is an agent-session guard: a
 production deployment, with nobody present, is bounded by the per-command ceiling
 and a schedule priced on the plan instead. See `references/storage.md`.
