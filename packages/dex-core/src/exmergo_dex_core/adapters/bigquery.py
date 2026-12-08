@@ -447,6 +447,21 @@ class BigQueryAdapter:
             return project == self.project.lower()
         return qualified in {d.lower() for d in self._dataset_ids()}
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the dataset list this command read covered ``namespace``.
+
+        The enumerate set ``list_objects`` iterated, in warehouse spelling —
+        ``in_scope``'s question narrowed to what was actually read: a dataset
+        the caller cannot see is absent from ``list_datasets`` while an
+        unscoped ``in_scope`` still answers for it, and coverage is the claim
+        a drop verdict needs (#1661).
+        """
+
+        qualified = namespace.strip()
+        if "." not in qualified:
+            qualified = f"{self.project}.{qualified}"
+        return qualified in set(self._dataset_ids())
+
     def _resolve_datasets(self) -> list[str]:
         if not self.target.datasets:
             datasets = self._request(

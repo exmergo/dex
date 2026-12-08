@@ -431,27 +431,55 @@ def _in_listing(forms: set[str], connector: str | None, identifier: str) -> bool
     return identifier in forms or _key(connector, identifier) in forms
 
 
-def _scope_looked(adapter: Any, identifier: str) -> bool:
-    """Whether the listing covered this relation's own namespace (#984).
+def _held_namespaces(listing: list[Any]) -> set[str]:
+    """Every namespace the listing placed at least one object in.
 
-    A scoped connection's listing holds only what its committed allowlist
-    covers, so an entry outside it was never looked for: that is missing
-    evidence, not a drop, the same rule #984's carry-forward follows. An
-    adapter that cannot say, or a scope read that fails, is not coverage
-    evidence either.
+    Spelled the way identifiers carry it (the dotted prefix), plus the bare
+    ``schema`` form, so a cached ``schema.name`` entry checks against the same
+    evidence. A namespace with objects listed is provably inside the read;
+    an empty one leaves no trace here and only the adapter can answer for it.
+    """
+
+    out: set[str] = set()
+    for obj in listing:
+        if "." in obj.identifier:
+            out.add(obj.identifier.rpartition(".")[0])
+        schema = getattr(obj, "schema", None)
+        if schema:
+            out.add(schema)
+    return out
+
+
+def _listing_covered(
+    adapter: Any, identifier: str, held_namespaces: set[str] | None
+) -> bool:
+    """Whether the listing's enumeration covered this relation's namespace.
+
+    The drop verdict needs coverage evidence — that the read enumerated the
+    namespace — not scope membership, which is #984's carry-forward question
+    and is not the same thing. A dataset a BigQuery caller can no longer see
+    is filtered out of ``list_datasets`` while an unscoped ``in_scope`` still
+    answers for it, and a ClickHouse ``in_scope`` folds ``Sales`` into a
+    committed ``sales`` the inventory's case-sensitive filter did not read:
+    either way "not in the listing" was missing evidence, never a drop. The
+    adapter's ``listing_covered`` answers in warehouse spellings; an adapter
+    without it, or one whose read of the answer fails, leaves the listed
+    objects as the only coverage evidence. Uncovered means keep: absence of
+    evidence is never a drop.
     """
 
     if "." not in identifier:
         # A bare identifier has no namespace to scope; the spellings the
         # listing holds already decide whether it is there.
         return True
-    in_scope = getattr(adapter, "in_scope", None)
-    if in_scope is None:
-        return True
-    try:
-        return bool(in_scope(identifier.rpartition(".")[0]))
-    except Exception:
-        return False
+    namespace = identifier.rpartition(".")[0]
+    covered = getattr(adapter, "listing_covered", None)
+    if covered is not None:
+        try:
+            return bool(covered(namespace))
+        except Exception:  # cannot say → listed objects are the only evidence
+            logger.debug("listing coverage unreadable", exc_info=True)
+    return namespace in (held_namespaces or ())
 
 
 def check_pinned(
@@ -472,17 +500,18 @@ def check_pinned(
     """
 
     held = None if listing is None else _held_forms(listing, connector)
+    held_namespaces = None if listing is None else _held_namespaces(listing)
     pinned: list[Dataset] = []
     for dataset in datasets:
         if (
             held is not None
             and not _in_listing(held, connector, dataset.identifier)
-            and _scope_looked(adapter, dataset.identifier)
+            and _listing_covered(adapter, dataset.identifier, held_namespaces)
         ):
-            # Read, in scope, and not held: the relation is gone, not
-            # unreadable. It is left out of the baseline and named, so the
-            # next `maintain check` does not report it dropped since the
-            # snapshot (#1661).
+            # Its namespace was inside what the listing read, and the listing
+            # does not hold it: the relation is gone, not unreadable. It is
+            # left out of the baseline and named, so the next `maintain check`
+            # does not report it dropped since the snapshot (#1661).
             check.dropped += 1
             check.stale.append(
                 StaleProfile(
