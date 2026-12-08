@@ -85,6 +85,7 @@ from ..orchestration_schedule import (
 )
 from ..orchestration_templates import (
     ENV_TEMPLATE_ATTRIBUTES,
+    MAX_EXPANDED_VALUES,
     DexComponentError,
     TemplateProblem,
     attribute_problems,
@@ -191,6 +192,15 @@ _REFUSALS = {
         "`attributes` only, so nothing applies a condition, a policy or a "
         "template variable beside dex_schedule.yml"
     ),
+    "alias_cycle": (
+        "defs.yaml has a value that contains itself through a YAML alias; a "
+        "component file is a tree"
+    ),
+    "too_large": (
+        "defs.yaml expands, through YAML aliases, to more than "
+        f"{MAX_EXPANDED_VALUES} values in `{{where}}`; a component file is far "
+        "smaller"
+    ),
 }
 
 
@@ -226,7 +236,7 @@ def _refuse_component_file(documents: list[dict[str, Any]]) -> None:
     a ``post_processing`` or ``template_vars_module``, then a template."""
 
     for document in documents:
-        for problem in component_file_problems(document):
+        for problem in component_file_problems(document, first=True):
             _refuse(problem)
 
 
@@ -236,7 +246,7 @@ def _refuse_templates(attributes: Any) -> None:
     text it refused."""
 
     raw = attributes.model_dump() if hasattr(attributes, "model_dump") else attributes
-    for problem in attribute_problems(raw):
+    for problem in attribute_problems(raw, first=True):
         _refuse(problem)
 
 

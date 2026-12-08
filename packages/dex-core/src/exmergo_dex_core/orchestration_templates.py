@@ -46,12 +46,14 @@ __all__ = [
     "ALLOWED_COMPONENT_TYPES",
     "DEX_COMPONENT_TYPE",
     "ENV_TEMPLATE_ATTRIBUTES",
+    "MAX_EXPANDED_VALUES",
     "REFUSED_FILE_KEYS",
     "DexComponentError",
     "TemplateProblem",
     "attribute_problems",
     "component_file_problems",
     "credential_name",
+    "expansion_problem",
     "without_allowed_templates",
 ]
 
@@ -102,7 +104,9 @@ class TemplateProblem:
     ``not_allowed`` (a template that is neither form), ``env_name`` (a variable
     that is not a non-credential ``DEX_`` or ``DBT_`` name) and
     ``env_attribute`` (an allowed variable outside ``target``, ``project`` and
-    ``schedule``).
+    ``schedule``), ``alias_cycle`` (a value that contains itself through a
+    YAML alias) and ``too_large`` (values that expand, through aliases, past
+    :data:`MAX_EXPANDED_VALUES`). The last two are found before any walk.
     """
 
     where: str
@@ -115,6 +119,56 @@ def credential_name(name: str) -> bool:
     return secret_like(name) or any(
         part in _CREDENTIAL_PARTS for part in name.upper().split("_")
     )
+
+
+#: The most values a component file's attributes may expand to through YAML
+#: aliases. A real ``defs.yaml`` holds dozens. A few doubled aliases nested a
+#: few dozen deep expand to billions, so a document past this bound is
+#: refused before anything walks it.
+MAX_EXPANDED_VALUES = 10_000
+
+
+def expansion_problem(value: Any, where: str = "") -> TemplateProblem | None:
+    """Whether ``value`` contains itself through a YAML alias
+    (``alias_cycle``), or expands past :data:`MAX_EXPANDED_VALUES`
+    (``too_large``); None where it is a tree within the bound.
+
+    Linear in the distinct values: a value an alias shares is sized once and
+    its size reused, and the count stops at the bound, so the check costs
+    nothing like the expansion it guards against.
+    """
+
+    sizes: dict[int, int] = {}
+    open_: set[int] = set()
+
+    def size(node: Any) -> int | str:
+        """The values ``node`` expands to, or the code that stops the count."""
+
+        if not isinstance(node, (Mapping, list, tuple)):
+            return 1
+        key = id(node)
+        if key in sizes:
+            return sizes[key]
+        if key in open_:
+            return "alias_cycle"
+        open_.add(key)
+        total = 1
+        for child in node.values() if isinstance(node, Mapping) else node:
+            counted = size(child)
+            if isinstance(counted, str):
+                return counted
+            total += counted
+            if total > MAX_EXPANDED_VALUES:
+                return "too_large"
+        open_.discard(key)
+        sizes[key] = total
+        return total
+
+    try:
+        counted = size(value)
+    except RecursionError:
+        counted = "too_large"
+    return TemplateProblem(where, counted) if isinstance(counted, str) else None
 
 
 def _strings(value: Any, path: str) -> Iterator[tuple[str, str]]:
@@ -169,31 +223,57 @@ def _templates(
             yield opened.start(), end, None
 
 
-def attribute_problems(attributes: Any) -> list[TemplateProblem]:
+def attribute_problems(
+    attributes: Any, *, first: bool = False
+) -> list[TemplateProblem]:
     """Every template in a component's ``attributes`` the rule refuses, in
-    document order. ``where`` is the attribute path (``target``,
-    ``translation.description``)."""
+    document order, or only the first with ``first``. ``where`` is the
+    attribute path (``target``, ``translation.description``).
 
+    Attributes that are not a tree within :data:`MAX_EXPANDED_VALUES` are one
+    problem, found before anything walks them.
+    """
+
+    unbounded = expansion_problem(attributes, "attributes")
+    if unbounded is not None:
+        return [unbounded]
     found: list[TemplateProblem] = []
     for where, text in _strings(attributes or {}, ""):
-        found.extend(p for _, _, p in _templates(where, text) if p is not None)
+        for _, _, problem in _templates(where, text):
+            if problem is not None:
+                found.append(problem)
+                if first:
+                    return found
     return found
 
 
-def component_file_problems(document: Mapping[str, Any]) -> list[TemplateProblem]:
+def component_file_problems(
+    document: Mapping[str, Any], *, first: bool = False
+) -> list[TemplateProblem]:
     """What the rule refuses in one document of a component file: a refused
-    top-level key, then each refused template in its ``attributes``."""
+    top-level key, then each refused template in its ``attributes``, or only
+    the first with ``first``. A refused key is found before the attributes
+    are read at all."""
 
     found = [
         TemplateProblem(key, "file_key") for key in REFUSED_FILE_KEYS if key in document
     ]
-    return found + attribute_problems(document.get("attributes"))
+    if found and first:
+        return found[:1]
+    return found + attribute_problems(document.get("attributes"), first=first)
 
 
 def without_allowed_templates(attributes: Any, *, placeholder: str = "") -> Any:
     """``attributes`` with every template the rule allows replaced by
     ``placeholder``, and every other template left in place, so a reader that
-    treats any template as executable reads only the refused ones."""
+    treats any template as executable reads only the refused ones.
+
+    Attributes that are not a tree within :data:`MAX_EXPANDED_VALUES` come
+    back as they are: copying them would expand every alias.
+    """
+
+    if expansion_problem(attributes) is not None:
+        return attributes
 
     def strip(value: Any, path: str) -> Any:
         if isinstance(value, str):

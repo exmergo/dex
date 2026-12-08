@@ -286,7 +286,7 @@ def load_schedule(text: str) -> ScheduleFile:
         )
     if type(version) is not int or version != SCHEDULE_VERSION:
         raise ScheduleFileError(
-            f"{SCHEDULE_FILE} is version {version!r}; this release reads version "
+            f"{SCHEDULE_FILE} is version {_named(version)}; this release reads version "
             f"{SCHEDULE_VERSION} only"
         )
     lines = text.splitlines(keepends=True)
@@ -342,6 +342,21 @@ def _as_written(node: yaml.Node | None, lines: Sequence[str]) -> tuple[int, str]
     last = end.line if before.strip() else end.line - 1
     last = max(first, min(last, len(lines) - 1))
     return first + 1, "".join(lines[first : last + 1])
+
+
+def _named(value: Any) -> str:
+    """How a refusal shows a value it refuses: a short name or a number as
+    written, and anything else by what it is, never formatted. A value an
+    alias builds can expand to billions of items, so formatting it is the
+    attack, not the error message."""
+
+    if isinstance(value, str) and len(value) <= 60:
+        return repr(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return "a name too long to repeat"
+    return f"a {type(value).__name__}, where a name belongs"
 
 
 def _refuse_unknown(found: Mapping[str, Any], known: Sequence[str], where: str) -> None:
@@ -406,8 +421,8 @@ def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
     allowed = _MODEL_TRIGGERS if kind == "model" else _SOURCE_TRIGGERS
     if trigger not in TRIGGERS:
         raise ScheduleFileError(
-            f"{SCHEDULE_FILE}: {label}: trigger {trigger!r} is not one this version "
-            f"reads ({', '.join(TRIGGERS)})"
+            f"{SCHEDULE_FILE}: {label}: trigger {_named(trigger)} is not one this "
+            f"version reads ({', '.join(TRIGGERS)})"
         )
     if trigger not in allowed:
         raise ScheduleFileError(
@@ -478,6 +493,11 @@ def _cron(label: str, setting: str, value: Any) -> str:
 
 
 def _tz(label: str, setting: str, value: Any) -> str:
+    if not isinstance(value, str):
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: {label}: {setting} is an IANA time zone name, "
+            f"written as text, not {_named(value)}"
+        )
     try:
         return valid_timezone(value)
     except ValueError as error:
@@ -526,7 +546,7 @@ def _freshness(label: str, raw: Any, tz: str | None) -> Freshness | None:
     kind = raw.get("kind")
     if kind not in FRESHNESS_KINDS:
         raise ScheduleFileError(
-            f"{SCHEDULE_FILE}: {label}: freshness kind {kind!r} is not one this "
+            f"{SCHEDULE_FILE}: {label}: freshness kind {_named(kind)} is not one this "
             f"version reads ({', '.join(FRESHNESS_KINDS)})"
         )
     _refuse_unknown(raw, _FRESHNESS_KEYS[kind], f"{label}'s freshness")
@@ -580,8 +600,8 @@ def _probe(label: str, raw: Any) -> Probe | None:
     rung = raw.get("rung")
     if rung not in PROBE_RUNGS:
         raise ScheduleFileError(
-            f"{SCHEDULE_FILE}: {label}: probe rung {rung!r} is not one this version "
-            f"reads ({', '.join(PROBE_RUNGS)})"
+            f"{SCHEDULE_FILE}: {label}: probe rung {_named(rung)} is not one this "
+            f"version reads ({', '.join(PROBE_RUNGS)})"
         )
     column = raw.get("column")
     if column is not None and not isinstance(column, str):
@@ -604,7 +624,7 @@ def _evidence(label: str, raw: Any) -> Mapping[str, str] | None:
     kind = raw.get("kind")
     if kind not in EVIDENCE_KINDS:
         raise ScheduleFileError(
-            f"{SCHEDULE_FILE}: {label}: evidence kind {kind!r} is not one this "
+            f"{SCHEDULE_FILE}: {label}: evidence kind {_named(kind)} is not one this "
             f"version reads ({', '.join(EVIDENCE_KINDS)})"
         )
     if kind == "declaration" and not isinstance(raw.get("field"), str):
@@ -615,10 +635,15 @@ def _evidence(label: str, raw: Any) -> Mapping[str, str] | None:
     basis = raw.get("basis")
     if basis is not None and basis not in EVIDENCE_BASES:
         raise ScheduleFileError(
-            f"{SCHEDULE_FILE}: {label}: evidence basis {basis!r} is not one this "
+            f"{SCHEDULE_FILE}: {label}: evidence basis {_named(basis)} is not one this "
             f"version reads ({', '.join(EVIDENCE_BASES)})"
         )
-    return {str(k): str(v) for k, v in raw.items()}
+    for key, value in raw.items():
+        if not isinstance(value, str):
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label}: evidence {key} is text, not {_named(value)}"
+            )
+    return {str(k): v for k, v in raw.items()}
 
 
 def _not_carried(label: str, raw: Any) -> tuple[str, ...]:

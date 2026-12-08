@@ -9,17 +9,22 @@ which must be reported, and the same form held to it, which must not.
 
 from __future__ import annotations
 
+import time
+
 import pytest
+import yaml
 
 from exmergo_dex_core.orchestration_templates import (
     ALLOWED_COMPONENT_TYPES,
     DEX_COMPONENT_TYPE,
     ENV_TEMPLATE_ATTRIBUTES,
+    MAX_EXPANDED_VALUES,
     REFUSED_FILE_KEYS,
     TemplateProblem,
     attribute_problems,
     component_file_problems,
     credential_name,
+    expansion_problem,
     without_allowed_templates,
 )
 
@@ -198,3 +203,99 @@ def test_the_allowed_types_are_dexs_component_and_dagsters_dbt_component():
         "dagster_dbt.DbtProjectComponent",
     )
     assert ENV_TEMPLATE_ATTRIBUTES == ("target", "project", "schedule")
+
+
+# --- values YAML aliases expand (#1785's second review) ------------------------------
+
+
+#: Deep enough to expand far past the bound (2**24 items), shallow enough that
+#: code walking every item takes seconds rather than hours, so a regression
+#: shows as a failed timing rather than a hang.
+BOMB_DEPTH = 24
+
+
+def _doubled(depth: int) -> str:
+    """Attributes whose `deep` value doubles at each of ``depth`` levels:
+    2**depth leaves, from a document of ``depth`` lines."""
+
+    levels = ["l0: &l0 [x, x]"] + [
+        f"l{i}: &l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)
+    ]
+    return "\n".join("    " + line for line in levels)
+
+
+def _component(depth: int, *, extra: str = "") -> dict:
+    return yaml.safe_load(
+        "type: exmergo_dex_core.dagster.DexDbtProjectComponent\n"
+        + extra
+        + "attributes:\n  target: prod\n  deep:\n"
+        + _doubled(depth)
+        + "\n"
+    )
+
+
+def _quick(call):
+    started = time.perf_counter()
+    result = call()
+    assert time.perf_counter() - started < 1.0
+    return result
+
+
+def test_a_refused_key_is_found_before_aliased_attributes_are_read():
+    document = _component(BOMB_DEPTH, extra="post_processing: {}\n")
+    problems = _quick(lambda: component_file_problems(document, first=True))
+    assert problems == [TemplateProblem("post_processing", "file_key")]
+
+
+def test_attributes_aliased_past_the_bound_are_one_problem_found_before_any_walk():
+    document = _component(BOMB_DEPTH)
+    assert _quick(lambda: attribute_problems(document["attributes"])) == [
+        TemplateProblem("attributes", "too_large")
+    ]
+    assert _quick(lambda: component_file_problems(document)) == [
+        TemplateProblem("attributes", "too_large")
+    ]
+
+
+def test_attributes_that_contain_themselves_are_refused_as_a_cycle():
+    attributes = yaml.safe_load("&a {target: prod, again: *a}\n")
+    assert attributes["again"] is attributes
+    assert _quick(lambda: attribute_problems(attributes)) == [
+        TemplateProblem("attributes", "alias_cycle")
+    ]
+    assert _quick(lambda: without_allowed_templates(attributes)) is attributes
+
+
+def test_aliases_within_the_bound_are_read_as_any_value():
+    # 2**10 leaves is far under the bound: shared values are still read.
+    attributes = _component(10)["attributes"]
+    assert expansion_problem(attributes) is None
+    assert attribute_problems(attributes) == []
+    attributes["target"] = "{{ env.HOME }}"
+    assert attribute_problems(attributes) == [TemplateProblem("target", "env_name")]
+
+
+def test_stripping_aliased_attributes_past_the_bound_does_not_expand_them():
+    # 2**16 items: past the bound, and small enough that a copy, the defect
+    # this guards against, is cheap to make and fails the identity check.
+    attributes = _component(16)["attributes"]
+    assert _quick(lambda: without_allowed_templates(attributes)) is attributes
+
+
+def test_the_first_problem_alone_is_returned_on_request():
+    attributes = {"target": "{{ env.HOME }}", "project": "{% raw %}"}
+    assert attribute_problems(attributes) == [
+        TemplateProblem("target", "env_name"),
+        TemplateProblem("project", "block"),
+    ]
+    assert attribute_problems(attributes, first=True) == [
+        TemplateProblem("target", "env_name")
+    ]
+    document = {"post_processing": {}, "attributes": attributes}
+    assert component_file_problems(document, first=True) == [
+        TemplateProblem("post_processing", "file_key")
+    ]
+
+
+def test_the_bound_is_far_above_a_real_component_file():
+    assert MAX_EXPANDED_VALUES >= 1_000

@@ -209,6 +209,12 @@ class DexEngine:
     ``decline_session_ceiling`` answer, and no config write lifts spend above
     it. Like ``result_mode`` it is never read from ``config``, and every result
     reports it as ``session_ceiling_cap``.
+
+    Neither is read from the environment either: the engine never reads
+    ``DEX_RESULT_MODE`` or ``DEX_SESSION_CEILING_CAP``. Those two variables are
+    the ``dex`` CLI's, which passes them in here. A library caller pins both by
+    passing them, as a Dagster code location's component does for its own
+    engine (:mod:`.dagster.component`).
     """
 
     def __init__(

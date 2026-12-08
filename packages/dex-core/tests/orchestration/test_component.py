@@ -953,3 +953,58 @@ def test_a_graph_write_cut_short_leaves_the_last_graph_whole(tmp_path, monkeypat
         component._replace_whole(graph, '{"version": 1, "assets": []}\n')
     assert graph.read_text(encoding="utf-8") == '{"version": 1}\n'
     assert [p.name for p in tmp_path.iterdir()] == [GRAPH]
+
+
+# --- aliased attributes (#1785's second review) ---------------------------------------
+
+
+#: Deep enough that the attributes expand far past the component's bound
+#: (2**16 items), shallow enough that Dagster's own parse of defs.yaml, which
+#: runs before the component loads and expands aliases itself, stays fast. At
+#: 22 levels that parse alone takes over ten seconds; bounding it is Dagster's,
+#: and a Dex plan refuses such a defs.yaml before it is written (#1721).
+DAGSTER_SAFE_DEPTH = 16
+
+
+def _aliased_defs(
+    fixture: OrchestrationFixture, depth: int, *, extra: str = ""
+) -> None:
+    """Rewrite the copy's defs.yaml with a `store` option that doubles at each
+    of ``depth`` levels of YAML aliases.
+
+    `store` is the component's own attribute, which Dagster passes through
+    as it is, so the component is the first to read the value. An attribute
+    Dagster's own model validates deeply (`translation`) is Dagster's to
+    bound, before the component is asked to load."""
+
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
+    lines = [f"type: {document['type']}", *extra.splitlines(), "attributes:"]
+    for key, value in document["attributes"].items():
+        lines.append(f"  {key}: {json.dumps(value)}")
+    anchors = ["&l0 [x, x]"] + [
+        f"&l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)
+    ]
+    lines.append(f"  store: {{backend: filesystem, deep: [{', '.join(anchors)}]}}")
+    fixture.defs_yaml.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_a_refused_key_beside_aliased_attributes_is_refused_first(built, tmp_path):
+    import time
+
+    fixture = _copy(built("scheduled"), tmp_path)
+    _aliased_defs(fixture, DAGSTER_SAFE_DEPTH, extra="post_processing: {}")
+    started = time.perf_counter()
+    refused = _refusal(fixture)
+    assert time.perf_counter() - started < 30
+    assert "defs.yaml holds `post_processing`" in refused
+
+
+def test_aliased_attributes_past_the_bound_are_refused_before_any_walk(built, tmp_path):
+    import time
+
+    fixture = _copy(built("scheduled"), tmp_path)
+    _aliased_defs(fixture, DAGSTER_SAFE_DEPTH)
+    started = time.perf_counter()
+    refused = _refusal(fixture)
+    assert time.perf_counter() - started < 30
+    assert "expands, through YAML aliases, to more than" in refused

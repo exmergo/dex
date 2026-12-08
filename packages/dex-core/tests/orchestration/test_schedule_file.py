@@ -371,3 +371,69 @@ def test_aliased_values_under_freshness_are_refused_without_walking_them():
     with pytest.raises(ScheduleFileError, match="does not read: l0"):
         load_schedule(text)
     assert time.perf_counter() - started < 1.0
+
+
+# --- an aliased value is never formatted (#1785's second review) ----------------------
+
+
+def _chain(depth: int) -> list[str]:
+    """``depth`` anchors, each doubling the one before: ``*l{depth-1}`` is
+    2**depth items, written in ``depth`` short lines."""
+
+    return ["&l0 [x, x]"] + [f"&l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)]
+
+
+def _refused_quickly(text: str) -> str:
+    import time
+
+    started = time.perf_counter()
+    with pytest.raises(ScheduleFileError) as raised:
+        load_schedule(text)
+    assert time.perf_counter() - started < 1.0
+    message = str(raised.value)
+    assert "'x'" not in message  # the expansion is never repeated
+    return message
+
+
+def test_an_aliased_freshness_kind_is_refused_without_formatting_it():
+    anchors = ", ".join(f"a{i}: {a}" for i, a in enumerate(_chain(24)))
+    message = _refused_quickly(
+        _entry(
+            "  - model: a\n    trigger: downstream\n"
+            f"    freshness: {{{anchors}, kind: *l23}}\n"
+        )
+    )
+    assert "freshness kind a list, where a name belongs" in message
+
+
+def test_an_aliased_evidence_field_is_refused_without_formatting_it():
+    message = _refused_quickly(
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            f"    evidence: {{kind: default, field: [{', '.join(_chain(24))}]}}\n"
+        )
+    )
+    assert "evidence field is text, not a list" in message
+
+
+def test_an_aliased_version_is_refused_without_formatting_it():
+    message = _refused_quickly(
+        "entries:\n  - model: a\n    trigger: none\n"
+        f"    evidence: {{kind: default, field: x, note: [{', '.join(_chain(24))}]}}\n"
+        "version: *l23\n"
+    )
+    assert "is version a list, where a name belongs" in message
+
+
+def test_a_zone_that_is_not_text_is_refused_without_formatting_it():
+    message = _refused_quickly(
+        _entry(
+            '  - model: a\n    trigger: on_cron\n    cron: "0 5 * * *"\n    tz: [x]\n'
+        )
+    )
+    assert "tz is an IANA time zone name, written as text, not a list" in message
+
+
+def test_a_name_that_is_a_name_is_still_shown_as_written():
+    message = _refused_quickly(_entry("  - model: a\n    trigger: hourly\n"))
+    assert "trigger 'hourly' is not one this version reads" in message
