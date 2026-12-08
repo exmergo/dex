@@ -193,11 +193,16 @@ def _templates(
 ) -> Iterator[tuple[int, int, TemplateProblem | None]]:
     """Each template in ``text``: its span, and the problem it is, or None."""
 
+    # The next `}}` at or after an opening, found once and reused until an
+    # opening passes it: with no `}}` left, every later opening is unclosed
+    # without another search, so a string of many `{{` reads in linear time.
+    closing = -2
     for opened in _TEMPLATE_OPEN.finditer(text):
         if opened.group() != "{{":
             yield opened.start(), opened.end(), TemplateProblem(where, "block")
             continue
-        closing = text.find("}}", opened.end())
+        if closing != -1 and closing < opened.end():
+            closing = text.find("}}", opened.end())
         if closing < 0:
             yield opened.start(), len(text), TemplateProblem(where, "unclosed")
             continue

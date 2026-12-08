@@ -299,3 +299,25 @@ def test_the_first_problem_alone_is_returned_on_request():
 
 def test_the_bound_is_far_above_a_real_component_file():
     assert MAX_EXPANDED_VALUES >= 1_000
+
+
+# --- many openings and no closing (#1787's review) -----------------------------------
+
+
+def test_many_unclosed_openings_are_read_in_linear_time():
+    attributes = {"target": "{{" * 131_072}
+    problems = _quick(lambda: attribute_problems(attributes))
+    assert len(problems) == 131_072
+    assert set(problems) == {TemplateProblem("target", "unclosed")}
+    assert _quick(lambda: without_allowed_templates(attributes)) == attributes
+
+
+def test_closed_and_unclosed_templates_keep_their_verdicts():
+    text = "{{ env.DBT_TARGET }} and {{ env.HOME }} then {{ context.project_root"
+    assert attribute_problems({"target": text}) == [
+        TemplateProblem("target", "env_name"),
+        TemplateProblem("target", "unclosed"),
+    ]
+    assert without_allowed_templates({"target": text}) == {
+        "target": " and {{ env.HOME }} then {{ context.project_root"
+    }
