@@ -10,7 +10,10 @@ hermetically, against the workflows:
   touches only an unrelated module;
 - the job sets the variable on its test step, checks that step's JUnit report
   for skips, and reads no secret, has no environment and only reads contents;
-- release.yml calls the same workflow unconditionally, and publishing needs it.
+- neither the job nor its test step carries a key that lets a failure pass
+  (``continue-on-error``, ``if``, a ``shell`` or folder of its own);
+- release.yml calls the same workflow unconditionally, and publishing needs it
+  with the default success gate.
 """
 
 from __future__ import annotations
@@ -135,6 +138,19 @@ def _job() -> dict:
     return job
 
 
+#: Keys that let a failing or skipped step, or job, pass: a gate holds none.
+_STEP_BYPASSES = ("continue-on-error", "if", "shell", "working-directory")
+
+
+def test_the_gate_job_and_its_steps_carry_nothing_that_lets_a_failure_pass():
+    job = _job()
+    assert "continue-on-error" not in job
+    assert "if" not in job
+    for step in job["steps"]:
+        if "pytest" in step.get("run", "") or "uv sync" in step.get("run", ""):
+            assert not [k for k in _STEP_BYPASSES if k in step], step["name"]
+
+
 def test_the_job_is_keyless():
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "secrets." not in text
@@ -172,4 +188,11 @@ def test_the_release_runs_the_fixture_unconditionally_before_publishing():
         if job.get("uses") == "./.github/workflows/orchestration.yml"
     ]
     assert "if" not in release["jobs"][calls]
-    assert calls in release["jobs"]["publish"]["needs"]
+    assert "continue-on-error" not in release["jobs"][calls]
+    publish = release["jobs"]["publish"]
+    assert calls in publish["needs"]
+    # A status function in publish's own `if` replaces the default success()
+    # gate, so publish would run after the fixture failed.
+    assert not re.search(
+        r"always\(\)|cancelled\(\)|failure\(\)", str(publish.get("if", ""))
+    )
