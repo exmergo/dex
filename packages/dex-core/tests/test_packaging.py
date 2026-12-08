@@ -702,6 +702,10 @@ class TinyStore:
     two instances built from one key see the same documents. That is what a hosted
     backend does between requests, and nothing here resets it."""
 
+    # A plain string: a backend needs no import from dex to declare its reach.
+    # The spend lock below is a threading lock, so it reaches this process.
+    lock_scope = "process"
+
     _state: dict = {}
 
     _locks: dict = {}
@@ -839,6 +843,9 @@ from exmergo_dex_core.storage.conformance import ExploreStoreContract
 
 class TinyExploreStore:
     """The narrow tier, written from `ExploreStore` alone, and durable per key."""
+
+    # No spend lock, so the cumulative ceiling is advisory here, and it says so.
+    lock_scope = "none"
 
     _state: dict = {}
 

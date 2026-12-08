@@ -246,3 +246,102 @@ def test_the_lock_does_not_block_an_unrelated_document_read(tmp_path: Path):
         loaded = store.load_cache()
     assert loaded is not None
     assert [d.identifier for d in loaded.datasets] == ["db.main.orders"]
+
+
+def _cache_with(identifier: str) -> DexCache:
+    return DexCache(datasets=[Dataset(identifier=identifier, row_count=1)])
+
+
+def test_a_cache_write_nested_in_the_spend_lock_stays_locked_until_it_commits(
+    tmp_path: Path,
+):
+    """The cache lock outlives its block when the spend lock encloses it.
+
+    Inside a held spend lock this store's writes join the lock's transaction
+    and become visible only when it commits. Releasing the cache lock at the
+    end of its own block would let another holder read the cache as it was,
+    merge onto that, and overwrite the write once it lands: a profile or a PII
+    flag lost. So the cache lock is held until the spend lock commits.
+    """
+
+    import threading
+
+    writer, reader = SqliteStore(tmp_path), SqliteStore(tmp_path)
+    writer.save_cache(_cache_with("db.main.before"))
+    seen: dict[str, object] = {}
+
+    def contend(timeout: float, label: str) -> None:
+        try:
+            with reader.cache_lock(timeout=timeout):
+                seen[label] = [d.identifier for d in reader.load_cache().datasets]
+        except TimeoutError:
+            seen[label] = "timed out"
+
+    with writer.spend_lock(timeout=5):
+        with writer.cache_lock(timeout=5):
+            writer.save_cache(_cache_with("db.main.after"))
+        early = threading.Thread(target=contend, args=(0.3, "early"))
+        early.start()
+        early.join()
+    late = threading.Thread(target=contend, args=(5, "late"))
+    late.start()
+    late.join()
+
+    assert seen["early"] == "timed out", seen
+    assert seen["late"] == ["db.main.after"], seen
+
+
+def test_a_deferred_cache_lock_keeps_the_lock_a_sharing_backend_took_first(
+    tmp_path: Path,
+):
+    """Both file-backed stores hold one cache-lock file, so ownership is shared.
+
+    A filesystem cache lock encloses a SQLite cache lock that the spend lock
+    defers until its commit. The filesystem block ending must not release the
+    file while that deferred hold is still owed, and the depth must come back
+    to zero, not below it, so the next holder really takes the lock.
+    """
+
+    import threading
+
+    from exmergo_dex_core.storage import FilesystemStore
+
+    sqlite, files = SqliteStore(tmp_path), FilesystemStore(tmp_path)
+    contender = SqliteStore(tmp_path)
+    seen: dict[str, object] = {}
+
+    def contend(label: str, timeout: float) -> None:
+        try:
+            with contender.cache_lock(timeout=timeout):
+                seen[label] = "acquired"
+        except TimeoutError:
+            seen[label] = "timed out"
+
+    with sqlite.spend_lock(timeout=5):
+        with files.cache_lock(timeout=5), sqlite.cache_lock(timeout=5):
+            pass
+        inside = threading.Thread(target=contend, args=("while_deferred", 0.3))
+        inside.start()
+        inside.join()
+    assert seen["while_deferred"] == "timed out", seen
+
+    # Released exactly once: a holder on another thread takes it, and while it
+    # does, this thread is excluded rather than let through by a bad depth.
+    acquired, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with contender.cache_lock(timeout=5):
+            seen["after"] = "acquired"
+            acquired.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert acquired.wait(10), "the holder never took the released lock"
+        with pytest.raises(TimeoutError), sqlite.cache_lock(timeout=0.1):
+            pass
+    finally:
+        release.set()
+        holder.join()
+    assert seen["after"] == "acquired", seen
