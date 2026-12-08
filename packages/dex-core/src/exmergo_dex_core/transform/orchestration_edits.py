@@ -85,11 +85,11 @@ class OrchestrationSurface:
                 f"an orchestration_yml edit's path is written from the repository "
                 f"root with forward slashes, got '{rel_path}'"
             )
-        parts = PurePosixPath(rel_path).parts
+        parts = tuple(rel_path.split("/"))
         if any(part in ("", ".", "..") for part in parts):
             raise PlanError(
-                f"an orchestration_yml edit's path may not hold '.' or '..', got "
-                f"'{rel_path}'"
+                "an orchestration_yml edit's path holds no '.', '..' or empty "
+                f"segment, got '{rel_path}'"
             )
         prefix = PurePosixPath(self.path).parts
         if tuple(parts[: len(prefix)]) != prefix or len(parts) == len(prefix):
@@ -106,6 +106,13 @@ class OrchestrationSurface:
             )
         lexical = self.base.joinpath(*parts[len(prefix) :])
         base = self.base.resolve()
+        repo = self.repo_root.resolve()
+        if base == repo or repo not in base.parents:
+            raise PlanError(
+                f"orchestration.path ('{self.path}') resolves outside the "
+                "repository, through a symbolic link or a junction; an "
+                "orchestration_yml edit writes inside the repository only"
+            )
         resolved = lexical.resolve()
         try:
             reached = resolved.relative_to(base).as_posix()
@@ -113,9 +120,11 @@ class OrchestrationSurface:
             reached = None
         if reached != inner:
             raise PlanError(
-                f"'{rel_path}' reaches its file through a symbolic link"
-                + ("" if reached is not None else " out of orchestration.path")
-                + "; an orchestration_yml edit writes the file at its own path"
+                f"'{rel_path}' does not resolve to its own path"
+                + ("" if reached is not None else ", out of orchestration.path")
+                + ": a symbolic link or a junction on the way, or a folder "
+                "spelled in another case than on disk. An orchestration_yml "
+                "edit writes the file at its own path"
             )
         return lexical
 
@@ -188,6 +197,7 @@ def write_with_orchestration(
     *,
     confirmed: bool,
     write_rest: Callable[[list[Any]], ApplyResult],
+    rest_conflicts: Callable[[list[Any]], ApplyResult] | None = None,
 ) -> ApplyResult:
     """Write a plan whose edits may include ``orchestration_yml`` ones.
 
@@ -195,7 +205,10 @@ def write_with_orchestration(
     makes: a file edited since planning is a conflict, an edit already on disk
     is a no-op, and a delete of a file already gone is one too. A conflict on
     either side, unconfirmed, writes nothing on either. ``write_rest`` writes
-    the other edits, as the plan's own writer does.
+    the other edits, as the plan's own writer does, and ``rest_conflicts``
+    reads, without writing, the conflicts and diffs it would report: an
+    unconfirmed conflict here lists both sides', so a confirmation never
+    covers a conflict nobody was shown.
     """
 
     ours = [e for e in edits if getattr(e, "kind", None) is EditKind.ORCHESTRATION_YML]
@@ -230,7 +243,12 @@ def write_with_orchestration(
         staged.append((target, edit))
 
     if conflicts and not confirmed:
-        return ApplyResult(written=[], diffs=diffs, conflicts=conflicts)
+        theirs = rest_conflicts(rest) if rest and rest_conflicts else ApplyResult()
+        return ApplyResult(
+            written=[],
+            diffs=[*theirs.diffs, *diffs],
+            conflicts=[*theirs.conflicts, *conflicts],
+        )
     result = write_rest(rest) if rest else ApplyResult()
     if result.conflicts and not result.written:
         return ApplyResult(
@@ -250,3 +268,43 @@ def write_with_orchestration(
         diffs=[*result.diffs, *diffs],
         conflicts=[*result.conflicts, *conflicts],
     )
+
+
+def dbt_conflicts(edits: list[Any], project: Path) -> ApplyResult:
+    """The conflicts and diffs ``dbt_project.write_edits`` would report for
+    ``edits``, read without writing anything: each file re-hashed against the
+    hash the plan pinned, an edit already on disk and a delete of a file
+    already gone left out. Nothing is returned for a path the dbt project
+    does not contain, which ``write_edits`` refuses on its own."""
+
+    from ..dbt_project import DbtProjectError, contained_path, load
+
+    if not edits:
+        return ApplyResult()
+    try:
+        view = load(project)
+    except DbtProjectError:
+        return ApplyResult()
+    conflicts: list[Conflict] = []
+    diffs: list[dict[str, Any]] = []
+    for edit in edits:
+        try:
+            target = contained_path(project, edit.path, view)
+        except DbtProjectError:
+            continue
+        current = target.read_text(encoding="utf-8") if target.is_file() else None
+        if edit.op is EditOp.DELETE and current is None:
+            continue
+        if edit.op is EditOp.UPSERT and current == edit.new_content:
+            continue
+        found = None if current is None else content_hash(current)
+        if found != edit.old_content_hash:
+            conflicts.append(
+                Conflict(
+                    path=edit.path,
+                    expected_sha256=edit.old_content_hash,
+                    found_sha256=found,
+                )
+            )
+            diffs.append(file_diff(edit.path, current, edit.new_content))
+    return ApplyResult(conflicts=conflicts, diffs=diffs)

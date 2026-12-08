@@ -6327,10 +6327,18 @@ def _classify_stored(
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
     classifications = []
+    surface = _orchestration_surface(engine, repo_root)
     for edit in stored.edits:
         existing = None
         candidate = project / edit.path
-        if edit.op is EditOp.DELETE and candidate.is_file():
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes (#1721).
+            if edit.op is EditOp.DELETE and surface is not None:
+                with contextlib.suppress(DexError, OSError):
+                    found = surface.read(edit.path)
+                    existing = None if found is None else found.content
+        elif edit.op is EditOp.DELETE and candidate.is_file():
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 existing = candidate.read_text(encoding="utf-8")
         classifications.append(classify_edit(edit, existing_content=existing))

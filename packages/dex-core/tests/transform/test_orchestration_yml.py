@@ -133,7 +133,7 @@ def test_a_path_reached_through_a_symlink_out_of_the_path_is_refused(repo, tmp_p
         import _winapi
 
         _winapi.CreateJunction(str(outside), str(link))
-    with pytest.raises(PlanError, match="through a symbolic link"):
+    with pytest.raises(PlanError, match="does not resolve to its own path"):
         _plan(repo, _edit(f"{ORCH}/src/x/defs/defs.yaml", DEX_DEFS))
     assert not (outside / "defs.yaml").exists()
 
@@ -390,3 +390,212 @@ def test_a_checkout_with_orchestration_off_refuses_the_document(repo, tmp_path):
     with DexEngine.from_repo(str(second)) as engine, pytest.raises(PlanError):
         engine.apply_plan_document(document, expect_digest=digest)
     assert not (second / SCHEDULE).exists()
+
+
+# --- the cold review ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content", ["type: evil.Mod\n", "type: evil.Mod\nrequirements:\n  env: [FOO]\n"]
+)
+def test_a_component_file_with_no_attributes_is_still_read_by_allowlist(content):
+    result = classify_content(content, path=DEFS)
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+    assert ("component_type", "evil.Mod") in {
+        (s.signal, s.detail) for s in result.signals
+    }
+
+
+def test_a_type_that_is_not_a_class_name_is_executable():
+    result = classify_content("type: [a, b]\nattributes: {}\n", path=DEFS)
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+
+
+def test_the_allowlisted_component_with_no_attributes_is_declarative():
+    content = "type: exmergo_dex_core.dagster.DexDbtProjectComponent\n"
+    assert _class(content) is ArtifactClass.DECLARATIVE
+
+
+def test_a_conflict_on_both_sides_lists_both_before_anything_is_confirmed(repo):
+    plan_id = _mixed(repo)
+    (repo / SCHEDULE).write_text("version: 1\n", encoding="utf-8")
+    (repo / "analytics/models/staging/mart.sql").write_text("select 2\n")
+    result = _apply(repo, plan_id)
+    assert result.written == []
+    assert sorted(c["path"] for c in result.conflicts) == sorted(
+        ["models/staging/mart.sql", SCHEDULE]
+    )
+
+
+def test_classify_reads_an_orchestration_delete_from_its_own_file(repo):
+    (repo / ORCH / "src/x/defs/y").mkdir(parents=True)
+    (repo / DEFS).write_text(DEX_DEFS, encoding="utf-8")
+    plan_id = _plan(repo, _edit(DEFS, None, EditOp.DELETE)).plan_id
+    with DexEngine.from_repo(str(repo)) as engine:
+        (verdict,) = engine.classify(plan_id).classifications
+    assert verdict.basis == "existing_content"
+    assert verdict.artifact_class is ArtifactClass.DECLARATIVE
+
+
+def test_grounding_answers_for_a_mixed_plan(repo):
+    # A smoke test: the orchestration file is left out of the dbt view before
+    # the reference index reads it, which no grounding output shows (#1721).
+    # The guarantee it holds is that grounding answers at all.
+    with DexEngine.from_repo(str(repo)) as engine:
+        grounded = engine.ground(_mixed(repo))
+    assert SCHEDULE not in str(grounded.model_dump())
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{ORCH}/./dex_schedule.yml",
+        f"{ORCH}//dex_schedule.yml",
+        f"{ORCH}2/dex_schedule.yml",  # a prefix that is a substring
+        f"{ORCH}/src/x/defs/./y/defs.yaml",
+    ],
+)
+def test_a_path_spelled_another_way_is_refused(repo, path):
+    with pytest.raises(PlanError):
+        _plan(repo, _edit(path, SCHEDULE_TEXT))
+
+
+def test_two_edits_of_one_file_are_refused(repo):
+    with pytest.raises(PlanError, match="two edits of this file"):
+        _plan(
+            repo,
+            _edit(SCHEDULE, SCHEDULE_TEXT),
+            _edit(SCHEDULE, SCHEDULE_TEXT + "jobs: []\n"),
+        )
+
+
+def _link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+def test_a_link_planted_after_planning_is_refused_at_apply(repo, tmp_path):
+    plan_id = _plan(repo, _edit(DEFS, DEX_DEFS)).plan_id
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (repo / ORCH / "src" / "x").mkdir(parents=True)
+    _link(repo / ORCH / "src" / "x" / "defs", outside)
+    with pytest.raises(PlanError, match="does not resolve to its own path"):
+        _apply(repo, plan_id)
+    assert not list(outside.rglob("defs.yaml"))
+
+
+def test_an_orchestration_path_that_leads_out_of_the_repository_is_refused(
+    repo, tmp_path_factory
+):
+    # The fixture's repository is the test's tmp_path, so the target is made
+    # in a folder of its own, outside it.
+    outside = tmp_path_factory.mktemp("outside_the_repository")
+    (repo / ORCH).rmdir()
+    _link(repo / ORCH, outside)
+    # The configuration refuses it when it loads (#1717); the surface refuses
+    # it too, for a link made after the engine loaded, or a host building the
+    # surface itself.
+    with pytest.raises(Exception, match="leads outside the repository"):
+        _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT))
+    from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
+
+    surface = OrchestrationSurface(repo_root=repo, path=ORCH)
+    with pytest.raises(PlanError, match="resolves outside the repository"):
+        surface.contained(SCHEDULE)
+    assert not (outside / "dex_schedule.yml").exists()
+
+
+def test_a_forged_document_naming_a_path_outside_is_refused(repo, tmp_path):
+    from exmergo_dex_core.transform.portable import plan_digest
+
+    exported, _ = _exported(repo)
+    document = (
+        exported if isinstance(exported, dict) else exported.model_dump(mode="json")
+    )
+    document["edits"][0]["path"] = "analytics/dbt_project.yml"
+    document["digest"] = plan_digest(document)
+    second = _second_checkout(repo, tmp_path)
+    before = (second / "analytics/dbt_project.yml").read_text(encoding="utf-8")
+    with DexEngine.from_repo(str(second)) as engine, pytest.raises(PlanError):
+        engine.apply_plan_document(document, expect_digest=document["digest"])
+    after = (second / "analytics/dbt_project.yml").read_text(encoding="utf-8")
+    assert after == before
+
+
+# --- transform compare on a plan with an orchestration file ------------------------
+
+
+def test_compare_answers_for_a_plan_that_also_edits_the_schedule(tmp_path):
+    pytest.importorskip("dbt.adapters.duckdb")
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.storage import FilesystemStore
+
+    root = tmp_path / "analytics"
+    (root / "models").mkdir(parents=True)
+    (root / "dbt_project.yml").write_text(
+        'name: p\nversion: "1.0.0"\nprofile: p\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (root / "profiles.yml").write_text(
+        "p:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+        f"      path: {tmp_path / 'dev.duckdb'}\n",
+        encoding="utf-8",
+    )
+    (root / "models/teams.sql").write_text("select 10 as team_id", encoding="utf-8")
+    (root / "models/team_ids.sql").write_text(
+        "select team_id from {{ ref('teams') }}", encoding="utf-8"
+    )
+    (tmp_path / ORCH).mkdir()
+    (tmp_path / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    engine = DexEngine(
+        connector="duckdb",
+        path=str(tmp_path / "dev.duckdb"),
+        repo_root=str(tmp_path),
+        store=FilesystemStore(tmp_path),
+        config=DexConfig(
+            connector="duckdb",
+            dbt_target="dev",
+            dbt_project_dir="analytics",
+            orchestration={"vendor": "dagster", "path": ORCH},
+        ),
+    )
+    engine.build(target="dev")
+    plan_id = engine.plan(
+        "a refactor and its schedule",
+        edits=[
+            PlanEdit(
+                path="models/team_ids.sql",
+                new_content=(
+                    "with t as (select team_id from {{ ref('teams') }})\n"
+                    "select team_id from t"
+                ),
+                kind=EditKind.MODEL_SQL,
+            ),
+            _edit(SCHEDULE, SCHEDULE_TEXT + "jobs: []\n"),
+        ],
+    ).plan_id
+    result = engine.compare(plan_id)
+    assert result.status == "equivalent", result.detail
+
+
+def test_an_orchestration_edit_leaves_a_builds_coverage_determined(dbt_project_dir):
+    from exmergo_dex_core.transform.evidence import required_nodes
+
+    model = PlanEdit(
+        path="models/staging/stg_customers.sql",
+        new_content="select 2 as id\n",
+        kind=EditKind.MODEL_SQL,
+    )
+    required, basis, undetermined = required_nodes(
+        [model, _edit(SCHEDULE, SCHEDULE_TEXT)], dbt_project_dir
+    )
+    assert not undetermined
+    assert "stg_customers" in str(required)
+    assert f"{SCHEDULE}: an orchestration file, building no node" in basis

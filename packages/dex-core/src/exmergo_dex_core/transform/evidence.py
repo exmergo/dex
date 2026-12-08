@@ -411,6 +411,11 @@ def required_nodes(
             kinds[req_name] = "test"
             basis.append(f"{edit.path}: runs test '{req_name}'")
             continue
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # Beside the dbt project, not in it: it names no node and moves
+            # none, so it leaves the plan's coverage as it is.
+            basis.append(f"{edit.path}: an orchestration file, building no node")
+            continue
         if edit.kind in {EditKind.SCHEMA_YML, EditKind.SEMANTIC_YML}:
             (
                 model_names,
@@ -733,6 +738,8 @@ def plan_drift(edits: list[PlanEdit], project: Path) -> list[PlanDrift]:
     for edit in edits:
         if edit.op is not EditOp.UPSERT or edit.new_content is None:
             continue
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            continue  # not under the dbt project; apply re-checks its hash
         target = project / edit.path
         found = (
             content_hash(target.read_text(encoding="utf-8"))

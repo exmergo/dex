@@ -437,15 +437,12 @@ def _document_signals(document: Any, signals: list[ArtifactSignal]) -> None:
 
 
 def _is_component_file(document: Any) -> bool:
-    """A Dagster component file, read by its shape: a mapping whose ``type``
-    names a class and which carries ``attributes``. Read from the content, as
-    every shape here is, never from the ``defs.yaml`` filename."""
+    """A Dagster component file, read by its shape: a mapping with a
+    ``type``, which is all Dagster needs to load one (``attributes`` is
+    optional). Read from the content, as every shape here is, never from the
+    ``defs.yaml`` filename."""
 
-    return (
-        isinstance(document, dict)
-        and isinstance(document.get("type"), str)
-        and "attributes" in document
-    )
+    return isinstance(document, dict) and "type" in document
 
 
 def _component_signals(document: dict[str, Any], signals: list[ArtifactSignal]) -> None:
@@ -465,10 +462,17 @@ def _component_signals(document: dict[str, Any], signals: list[ArtifactSignal]) 
         without_allowed_templates,
     )
 
-    if document["type"] not in ALLOWED_COMPONENT_TYPES:
+    component_type = document["type"]
+    if not isinstance(component_type, str) or (
+        component_type not in ALLOWED_COMPONENT_TYPES
+    ):
         signals.append(
             ArtifactSignal(
-                signal="component_type", where="type", detail=document["type"]
+                signal="component_type",
+                where="type",
+                detail=component_type
+                if isinstance(component_type, str)
+                else "not a class name",
             )
         )
     for problem in component_file_problems(document):

@@ -529,6 +529,7 @@ def plan(
 
     warnings: list[str] = []
     pinned: list[PlanEdit] = []
+    orchestration_paths: set[str] = set()
     diffs: list[dict[str, Any]] = []
     # Read at most once, and only when something needs it: a seed in the plan, or
     # a star the contract comparison can only read through a profile.
@@ -567,6 +568,14 @@ def plan(
                     "project plan, not a semantic one"
                 )
             admit_orchestration_edit(edit, orchestration)
+            # One edit per orchestration file: a second, however spelled on a
+            # case-insensitive disk, would be staged too and silently win.
+            if edit.path.casefold() in orchestration_paths:
+                raise PlanError(
+                    f"{edit.path}: the plan holds two edits of this file; one "
+                    "edit per file"
+                )
+            orchestration_paths.add(edit.path.casefold())
             found = orchestration.read(edit.path)
             if edit.op is EditOp.DELETE and found is None:
                 raise PlanError(
@@ -803,13 +812,14 @@ def apply(
         )
     elif project_format is None:
         from ..dbt_project import write_edits
-        from .orchestration_edits import write_with_orchestration
+        from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
         result = write_with_orchestration(
             list(stored.edits),
             orchestration,
             confirmed=confirmed,
             write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+            rest_conflicts=lambda rest: dbt_conflicts(rest, project),
         )
     else:
         # Containment is re-checked here, against the surface the format declares
@@ -823,7 +833,7 @@ def apply(
         # A hard refusal rather than a conflict: `confirmed` is the handshake for
         # a human edit someone can look at and accept, and no one accepts a write
         # outside the surface the format itself declared.
-        from .orchestration_edits import write_with_orchestration
+        from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
         # The orchestration project is not the format's: its edits are
         # contained by the orchestration surface, and the format writes the rest.
@@ -839,6 +849,7 @@ def apply(
             write_rest=lambda rest: project_format.write_edits(
                 rest, project, confirmed=confirmed
             ),
+            rest_conflicts=lambda rest: dbt_conflicts(rest, project),
         )
     if result.written:
         # The first apply's preimages only: a confirmed re-apply over a human

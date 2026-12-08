@@ -400,7 +400,7 @@ def apply_document(
         )
     view = load(project)
     from ..dbt_project import path_family
-    from .orchestration_edits import write_with_orchestration
+    from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
     for portable in plan.edits:
         if portable.kind is EditKind.ORCHESTRATION_YML:
@@ -415,4 +415,5 @@ def apply_document(
         orchestration,
         confirmed=confirmed,
         write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+        rest_conflicts=lambda rest: dbt_conflicts(rest, project),
     )

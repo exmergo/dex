@@ -759,7 +759,7 @@ def _chosen_model(stored: TransformPlan, project: Path, model: str | None) -> st
 
 def _stale_paths(stored: TransformPlan, project: Path) -> list[str]:
     stale = []
-    for edit in stored.edits:
+    for edit in _dbt_edits(stored):
         path = project / edit.path
         found = (
             content_hash(path.read_text(encoding="utf-8")) if path.is_file() else None
@@ -767,6 +767,15 @@ def _stale_paths(stored: TransformPlan, project: Path) -> list[str]:
         if found != edit.old_content_hash:
             stale.append(edit.path)
     return stale
+
+
+def _dbt_edits(stored: TransformPlan) -> list[PlanEdit]:
+    """The plan's edits to the dbt project: an orchestration file (#1721)
+    is not in it, is not compiled, and does not change a model's results."""
+
+    return [
+        edit for edit in stored.edits if edit.kind is not EditKind.ORCHESTRATION_YML
+    ]
 
 
 def _touched(stored: TransformPlan) -> list[PlanEdit]:
@@ -835,7 +844,7 @@ def _compile_proposed(
     view = load_project(project)
     paths: dict[str, str] = {}
     with _shadow(engine, project, target, connector) as shadow:
-        for edit in stored.edits:
+        for edit in _dbt_edits(stored):
             if edit.op is EditOp.DELETE:
                 shadow.remove(edit.path)
             else:
