@@ -1297,6 +1297,20 @@ def test_postgres_in_scope_with_a_dot_in_the_database_name():
     scoped = make_adapter(connection, target=PostgresTarget(schemas=["shop"]))
     assert scoped.in_scope("shop.v2.raw") is False
     assert scoped.in_scope("shop.v2.shop") is True
+def test_postgres_listing_covered_is_the_read_scope_exactly(fake_pg_connection):
+    """#1661: coverage names what the listing enumerated, in warehouse
+    spelling — a case-only difference is not coverage, and neither is a
+    schema outside the committed scope."""
+
+    adapter = make_adapter(fake_pg_connection)
+    assert adapter.listing_covered("dexdb.shop") is True
+    assert adapter.listing_covered("dexdb.legacy") is True
+    assert adapter.listing_covered("other_db.shop") is False
+
+    scoped = make_adapter(fake_pg_connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.listing_covered("dexdb.shop") is True
+    assert scoped.listing_covered("dexdb.legacy") is False
+    assert scoped.listing_covered("dexdb.Shop") is False
 
 
 def test_a_boolean_column_gets_no_min_or_max(fake_pg_connection):
