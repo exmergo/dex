@@ -60,7 +60,14 @@ from .session_cap import (
     moot_write_warning,
     parse_session_ceiling_cap,
 )
-from .storage import ExploreStore, MemoryStore, Store, StoreContext, build_store
+from .storage import (
+    ExploreStore,
+    MemoryStore,
+    Store,
+    StoreContext,
+    build_store,
+    lock_scope_of,
+)
 from .values_free import (
     ResultMode,
     ValuesFreeCode,
@@ -1070,10 +1077,12 @@ class DexEngine:
 
         def run() -> ConnectResult:
             adapter = self._adapter("connect test")
+            scope = lock_scope_of(self.store)
             return ConnectResult(
                 capabilities=adapter.capabilities(),
                 cost=command_args.preflight_cost(adapter),
                 result_mode=mode,
+                lock_scope=scope.value if scope is not None else None,
             )
 
         return call_withholding(mode, run)

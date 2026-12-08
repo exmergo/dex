@@ -138,9 +138,14 @@ class ConnectResult(Result):
     """
 
     capabilities: dict[str, Any] = Field(default_factory=dict)
+    #: How far the store's spend lock reaches (``none``, ``process``, ``host``,
+    #: ``shared``), or ``None`` when the store declares nothing it can back. The
+    #: cumulative ceiling binds within that reach and no further, so the report
+    #: that says what the budget looks like says how far it holds.
+    lock_scope: str | None = None
 
     def data(self) -> dict[str, Any]:
-        return dict(self.capabilities)
+        return {**self.capabilities, "lock_scope": self.lock_scope}
 
 
 def to_envelope(result: Result, *, hints: dict[str, Any] | None = None) -> env.Envelope:

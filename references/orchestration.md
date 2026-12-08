@@ -79,10 +79,16 @@ What each refuses, and why:
   credential-like, and no refusal repeats it. Anything credential-like
   beneath the block is refused as it is anywhere else in the file.
 
-The block holds no store. The shared store a deployment's runs spend through
-is selected by the deployment, in its own configuration, and never by the
-committed file: a committed store would point every developer's CLI at
-production's ledger. A `store` key here is reported as having no effect.
+The block holds no store. An orchestrated run spends through the repository's
+own store, the one `cache.backend` selects. In development, where an
+orchestrator's default launcher runs every run as a process on one machine,
+that puts its billed work under the same cumulative ceiling as the agent
+session that started it: the store's `lock_scope` (`host` for the shipped
+file-backed stores; see `references/storage.md`) says how far that holds, and
+`connect test` reports it. Production has no session to bound: there the
+per-command ceiling, which the warehouse enforces in every worker, and a
+schedule priced on the plan bound the spend. A `store` key here is reported as
+having no effect.
 
 An unknown key under `orchestration:` rides every envelope's `warnings` with
 the key it was probably meant to be, as anywhere else in the file. `dex config

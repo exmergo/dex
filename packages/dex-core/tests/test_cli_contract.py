@@ -215,6 +215,16 @@ def test_connect_test_against_duckdb_is_ok(duckdb_file: Path, capsys):
     }
 
 
+def test_connect_test_reports_how_far_the_spend_lock_reaches(duckdb_file, capsys):
+    """The CLI's store is the repo's `.dex/`, whose file lock reaches every
+    process on this machine and no further, so that is what it reports (#1727)."""
+
+    rc = main(["connect", "test", "--path", str(duckdb_file)])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["data"]["lock_scope"] == "host"
+
+
 @pytest.mark.parametrize(
     "argv_builder",
     [

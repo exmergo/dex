@@ -36,7 +36,13 @@ from exmergo_dex_core.guards.cost_guard import (
     OverCeilingError,
     utc_day_start,
 )
-from exmergo_dex_core.storage import FilesystemStore, MemoryStore
+from exmergo_dex_core.storage import (
+    FilesystemStore,
+    LockScope,
+    MemoryStore,
+    SqliteStore,
+    lock_scope_of,
+)
 
 CEILING = 1_000.0
 ESTIMATE = 600.0  # two of these do not fit under CEILING; exactly one does
@@ -94,14 +100,17 @@ def _ledger_total(root: Path) -> float:
 # --- threads sharing one store ---------------------------------------------------
 
 
-@pytest.mark.parametrize("store_factory", ["filesystem", "memory"])
+@pytest.mark.parametrize("store_factory", ["filesystem", "memory", "sqlite"])
 def test_concurrent_threads_cannot_both_pass_one_session_ceiling(
     tmp_path, store_factory
 ):
     """The acceptance test, in its in-process shape.
 
-    Both shipped backends, because the guarantee is the store's to provide and
-    a host picks the store.
+    Every shipped backend, because the guarantee is the store's to provide and
+    a host picks the store. SQLite is here since #1727: its lock was a
+    `BEGIN IMMEDIATE` the gate's own ledger writes then waited on, so every
+    billed command under a cumulative ceiling failed with "database is locked"
+    and nothing running the gate against it could have noticed.
 
     **The barrier sits between building the gates and admitting through them**,
     which is the thing worth being deliberate about. Ten commands issued at the
@@ -112,9 +121,11 @@ def test_concurrent_threads_cannot_both_pass_one_session_ceiling(
     broken code some of the time is worse than no test.
     """
 
-    store = (
-        FilesystemStore(tmp_path) if store_factory == "filesystem" else MemoryStore()
-    )
+    store = {
+        "filesystem": lambda: FilesystemStore(tmp_path),
+        "memory": MemoryStore,
+        "sqlite": lambda: SqliteStore(tmp_path),
+    }[store_factory]()
     results: list = []
     gates = [_new_gate(store, index) for index in range(10)]
     ready = threading.Barrier(len(gates))
@@ -182,16 +193,34 @@ import json, os, sys, time
 from exmergo_dex_core.config import Budget, DexConfig
 from exmergo_dex_core.connect import new_cost_gate
 from exmergo_dex_core.guards.cost_guard import CostGuardError
-from exmergo_dex_core.storage import FilesystemStore
+from exmergo_dex_core.storage import FilesystemStore, SqliteStore
 
-root, ready, go, ceiling, estimate, actual = sys.argv[1:7]
+root, ready, go, ceiling, estimate, actual, locked, delay, backend = sys.argv[1:10]
+Base = SqliteStore if backend == "sqlite" else FilesystemStore
+
+
+# The real store, with two calibration knobs: a pause between reading the day's
+# spend and booking against it, which widens the race to something two
+# processes reliably hit, and the lock hidden, which is the defect the test has
+# to be able to see.
+class Store(Base):
+
+    if locked != "locked":
+        spend_lock = None
+
+    def spend_since(self, *args, **kwargs):
+        total = super().spend_since(*args, **kwargs)
+        time.sleep(float(delay))
+        return total
+
+
 gate = new_cost_gate(
     "bigquery",
     DexConfig(
         connector="bigquery",
         budget=Budget(ceiling=float(ceiling), session_ceiling=float(ceiling)),
     ),
-    FilesystemStore(root),
+    Store(root),
     confirmed=True,
     command="explore profile",
 )
@@ -217,20 +246,22 @@ finally:
 """
 
 
-def test_concurrent_processes_cannot_both_pass_one_session_ceiling(tmp_path):
-    """The acceptance test, in the shape the defect was reported in.
-
-    The CLI is one command per process, so the ledger on disk is the only thing
-    two commands share and the file lock is the only thing that can serialize
-    them. This is the assertion an in-process test cannot make: a `threading`
-    lock would pass it while the CLI stayed broken.
-    """
+def _race(
+    tmp_path: Path,
+    count: int,
+    *,
+    locked: bool = True,
+    delay: float = 0.0,
+    backend: str = "filesystem",
+):
+    """``count`` child processes, released together against one `.dex/`, each
+    admitting one estimate; returns each one's outcome and the repo root."""
 
     root = tmp_path / "repo"
     (root / ".dex").mkdir(parents=True)
     go = tmp_path / "go"
     children = []
-    for index in range(6):
+    for index in range(count):
         ready = tmp_path / f"ready-{index}"
         children.append(
             (
@@ -246,6 +277,9 @@ def test_concurrent_processes_cannot_both_pass_one_session_ceiling(tmp_path):
                         str(CEILING),
                         str(ESTIMATE),
                         str(ACTUAL),
+                        "locked" if locked else "unlocked",
+                        str(delay),
+                        backend,
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -268,9 +302,61 @@ def test_concurrent_processes_cannot_both_pass_one_session_ceiling(tmp_path):
         stdout, stderr = child.communicate(timeout=120)
         assert child.returncode == 0, stderr
         outcomes.append(json.loads(stdout.strip())["outcome"])
+    return outcomes, root
 
+
+def test_concurrent_processes_cannot_both_pass_one_session_ceiling(tmp_path):
+    """The acceptance test, in the shape the defect was reported in.
+
+    The CLI is one command per process, so the ledger on disk is the only thing
+    two commands share and the file lock is the only thing that can serialize
+    them. This is the assertion an in-process test cannot make: a `threading`
+    lock would pass it while the CLI stayed broken.
+    """
+
+    outcomes, root = _race(tmp_path, 6)
     assert outcomes.count("admitted") == 1, outcomes
     assert _ledger_total(root) == ACTUAL
+
+
+def _settled(root: Path, backend: str) -> float:
+    if backend == "filesystem":
+        return _ledger_total(root)
+    return SqliteStore(root).spend_since(utc_day_start(), connector="bigquery")
+
+
+@pytest.mark.parametrize("backend", ["filesystem", "sqlite"])
+def test_the_host_scope_holds_across_processes_with_the_race_held_open(
+    tmp_path, backend
+):
+    """What `lock_scope: host` claims, proved with the window wide open (#1727).
+
+    Each child pauses between reading the day's spend and booking against it,
+    so without serialization both would read zero. With the store's lock they
+    cannot: the second waits, reads the first one's hold, and is refused. The
+    twin below runs the same race with the lock hidden and sees it, which is
+    what makes this pass mean something.
+    """
+
+    store_class = SqliteStore if backend == "sqlite" else FilesystemStore
+    assert lock_scope_of(store_class(tmp_path)) is LockScope.HOST
+    outcomes, root = _race(tmp_path, 2, delay=0.3, backend=backend)
+    assert sorted(outcomes) == ["admitted", "refused"], outcomes
+    assert _settled(root, backend) == ACTUAL
+
+
+@pytest.mark.parametrize("backend", ["filesystem", "sqlite"])
+def test_the_same_race_without_the_lock_admits_both(tmp_path, backend):
+    """The calibration: the test above can see the race it claims to close.
+
+    Same children, same pause, the spend lock hidden. Both read an empty day,
+    both book, both are admitted against headroom for one: the defect the lock
+    exists to prevent, reproduced on purpose.
+    """
+
+    outcomes, root = _race(tmp_path, 2, locked=False, delay=0.3, backend=backend)
+    assert outcomes == ["admitted", "admitted"], outcomes
+    assert _settled(root, backend) == 2 * ACTUAL
 
 
 def test_an_unreleased_reservation_holds_its_estimate_rather_than_freeing_it(tmp_path):
