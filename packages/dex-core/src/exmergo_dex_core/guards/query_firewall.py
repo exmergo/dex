@@ -904,20 +904,31 @@ def _recursive_cte_seed(
     """
 
     body = cte.this
+    while isinstance(body, exp.Subquery):
+        body = body.this
     if (
         isinstance(body, _QUERY_ROOTS)
         and not isinstance(body, exp.Select)
         and getattr(body, "left", None) is not None
     ):
-        anchor = body
-        while (
-            isinstance(anchor, _QUERY_ROOTS)
-            and not isinstance(anchor, exp.Select)
-            and getattr(anchor, "left", None) is not None
-        ):
+        # A WITH on the body (or on a nested set operation on the way down)
+        # is in scope for the anchor, so register it as the full evaluation
+        # of the body will.
+        anchor: exp.Expression = body
+        scope = env
+        while True:
+            while isinstance(anchor, exp.Subquery):
+                anchor = anchor.this
+            if not (
+                isinstance(anchor, _QUERY_ROOTS)
+                and not isinstance(anchor, exp.Select)
+                and getattr(anchor, "left", None) is not None
+            ):
+                break
+            scope = _register_ctes(anchor, scope, known, tables, dialect)
             anchor = anchor.left
         return _declared_columns(
-            cte, _query_outputs(anchor, env, known, tables, dialect)
+            cte, _query_outputs(anchor, scope, known, tables, dialect)
         )
     alias = cte.args.get("alias")
     columns = alias.args.get("columns") if alias is not None else None
@@ -944,11 +955,49 @@ def _query_outputs(
     """
 
     _require_query_shape(node)
-    # sqlglot attaches a WITH clause to the query root. For a plain query that
-    # root is a Select, but for UNION/INTERSECT/EXCEPT it is the set operation.
-    # Register CTEs here so both sides of any query shape resolve the same local
-    # relations. Process them in order because later CTEs may reference earlier
-    # ones.
+    local_env = _register_ctes(node, env, known, tables, dialect)
+
+    if isinstance(node, exp.Select):
+        return _select_outputs(node, local_env, known, tables, dialect, correlated)
+    if isinstance(node, _QUERY_ROOTS):  # set operation: UNION/INTERSECT/EXCEPT
+        left = _query_outputs(node.left, local_env, known, tables, dialect, correlated)
+        right = _query_outputs(
+            node.right, local_env, known, tables, dialect, correlated
+        )
+        # Column names come from the left side; taints merge positionally, and a
+        # length mismatch (invalid SQL anyway) merges everything conservatively.
+        left_items = list(left.items())
+        right_taints = list(right.values())
+        if (
+            len(left_items) != len(right_taints)
+            or getattr(left, "width", len(left)) != len(left)
+            or getattr(right, "width", len(right)) != len(right)
+        ):
+            everything = set().union(*left.values(), *right.values())
+            return {name: set(everything) for name, _ in left_items}
+        return {
+            name: taint | right_taints[i] for i, (name, taint) in enumerate(left_items)
+        }
+    if isinstance(node, exp.Subquery):
+        return _query_outputs(node.this, local_env, known, tables, dialect, correlated)
+
+
+def _register_ctes(
+    node: exp.Expression,
+    env: dict[str, _Source],
+    known: dict[str, Dataset],
+    tables: set[str],
+    dialect: str,
+) -> dict[str, _Source]:
+    """``env`` with the CTEs of the WITH attached to ``node`` resolved.
+
+    sqlglot attaches a WITH clause to the query root. For a plain query that
+    root is a Select, but for UNION/INTERSECT/EXCEPT it is the set operation.
+    Register CTEs here so both sides of any query shape resolve the same local
+    relations. Process them in order because later CTEs may reference earlier
+    ones.
+    """
+
     local_env = dict(env)
     for cte in node.ctes:
         name = cte.alias_or_name.lower()
@@ -978,30 +1027,7 @@ def _query_outputs(
         local_env[name] = _declared_columns(
             cte, _query_outputs(cte.this, local_env, known, tables, dialect)
         )
-
-    if isinstance(node, exp.Select):
-        return _select_outputs(node, local_env, known, tables, dialect, correlated)
-    if isinstance(node, _QUERY_ROOTS):  # set operation: UNION/INTERSECT/EXCEPT
-        left = _query_outputs(node.left, local_env, known, tables, dialect, correlated)
-        right = _query_outputs(
-            node.right, local_env, known, tables, dialect, correlated
-        )
-        # Column names come from the left side; taints merge positionally, and a
-        # length mismatch (invalid SQL anyway) merges everything conservatively.
-        left_items = list(left.items())
-        right_taints = list(right.values())
-        if (
-            len(left_items) != len(right_taints)
-            or getattr(left, "width", len(left)) != len(left)
-            or getattr(right, "width", len(right)) != len(right)
-        ):
-            everything = set().union(*left.values(), *right.values())
-            return {name: set(everything) for name, _ in left_items}
-        return {
-            name: taint | right_taints[i] for i, (name, taint) in enumerate(left_items)
-        }
-    if isinstance(node, exp.Subquery):
-        return _query_outputs(node.this, local_env, known, tables, dialect, correlated)
+    return local_env
 
 
 #: Select arguments that hold the query's own sources or projections, which the

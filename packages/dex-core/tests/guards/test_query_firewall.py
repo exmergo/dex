@@ -396,6 +396,91 @@ def test_recursive_reference_beside_a_shadowed_one_is_still_recursive(
     assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
 
 
+def test_recursive_cte_body_in_redundant_parentheses_finds_its_anchor(
+    cache: DexCache,
+):
+    """Extra parentheses around the body and no declared list: the anchor
+    still names the columns the recursive member reads through the CTE."""
+
+    sql = """
+    WITH RECURSIVE chain AS ((
+      SELECT ID AS id FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+    ))
+    SELECT * FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_cte_body_in_redundant_parentheses_keeps_taint(
+    cache: DexCache,
+):
+    """The parenthesized body is still tainted by PII in either member."""
+
+    anchor = """
+    WITH RECURSIVE chain AS ((
+      SELECT NAME AS name FROM RAW_HOSTS WHERE ID = 1
+      UNION ALL
+      SELECT c.name FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = 1
+    ))
+    SELECT * FROM chain
+    """
+    member = """
+    WITH RECURSIVE chain AS ((
+      SELECT ID AS id FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT h.NAME FROM chain c JOIN RAW_HOSTS h ON h.ID = c.id
+    ))
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(anchor, cache)
+    assert "PII-flagged" in _refusal(member, cache)
+
+
+def test_recursive_cte_anchor_sees_the_body_with_scope(cache: DexCache):
+    """A WITH inside the recursive body is in scope for its anchor."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      WITH base AS (SELECT ID FROM RAW_LISTINGS)
+      SELECT ID FROM base WHERE ID = 1
+      UNION ALL
+      SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+    )
+    SELECT * FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_cte_anchor_through_the_body_with_keeps_taint(
+    cache: DexCache,
+):
+    """PII that reaches the anchor through the body's WITH still taints the CTE,
+    and a body CTE that reads an unprofiled relation is still refused."""
+
+    tainted = """
+    WITH RECURSIVE chain(name) AS (
+      WITH base AS (SELECT NAME FROM RAW_HOSTS)
+      SELECT NAME FROM base
+      UNION ALL
+      SELECT c.name FROM chain c WHERE FALSE
+    )
+    SELECT name FROM chain
+    """
+    unprofiled = """
+    WITH RECURSIVE chain(id) AS (
+      WITH base AS (SELECT ID FROM UNPROFILED)
+      SELECT ID FROM base
+      UNION ALL
+      SELECT c.id FROM chain c WHERE FALSE
+    )
+    SELECT id FROM chain
+    """
+    assert "PII-flagged" in _refusal(tainted, cache)
+    assert "not profiled" in _refusal(unprofiled, cache).lower()
+
+
 # --- refused: value-carrying paths from flagged columns -------------------------
 
 
