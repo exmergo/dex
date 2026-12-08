@@ -94,6 +94,7 @@ def test_only_classify_runs_the_job_and_only_an_unrelated_module_does_not():
         f"{SRC}/dagster/__init__.py",
         f"{SRC}/dagster/component.py",
         f"{SRC}/dagster_dependency.py",
+        f"{SRC}/orchestration_schedule.py",
         f"{SRC}/demo/project.py",
         f"{SRC}/config.py",
         "packages/dex-core/tests/orchestration/fixture.py",

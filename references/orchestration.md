@@ -4,11 +4,13 @@ Dex authors a dbt project and checks it, and an orchestrator runs it in
 production. This document is where that layer is described for readers of the
 repository. Dex never runs production.
 
-So far this is configuration only: `dex config` validates and edits the block
-below, and no command reads it yet. Authoring the orchestration project from
-it, and reading the orchestrator's run history back, are still to come; until
-then, setting `vendor: dagster` or a schedule changes what the skill wrappers
-install and nothing else.
+So far this is configuration and the Dagster component: `dex config` validates
+and edits the block below, and the component applies a schedule file in a
+Dagster project (see "The Dex dbt component" below). No command reads the block
+yet. Deriving the schedule file from declarations, authoring the orchestration
+project, and reading the orchestrator's run history back are still to come;
+until then, setting `vendor: dagster` or a schedule changes what the skill
+wrappers install and nothing else.
 
 ## The `orchestration:` block
 
@@ -98,3 +100,140 @@ An unknown key under `orchestration:` rides every envelope's `warnings` with
 the key it was probably meant to be, as anywhere else in the file. `dex config
 get|set|unset|validate` cover the block through the same in-place editor as
 every other setting.
+
+## The schedule file, `dex_schedule.yml`
+
+The schedule file is what an orchestration project applies: one entry per
+model and per source, plus `jobs`. It is generated at plan time from the
+declarations, and a person may edit it; the component applies it as it stands
+and derives nothing. Version 1:
+
+```yaml
+version: 1
+entries:
+  - model: stg_shipments
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: Europe/Rome
+    freshness:
+      kind: materialized_by
+      deadline_cron: "0 7 * * *"
+      lower_bound_delta: 2h
+    evidence: {kind: declaration, field: freshness.deadline, basis: capture}
+  - model: stg_orders
+    trigger: downstream
+    freshness: {kind: materialized_within, fail_window: 1d, warn_window: 12h}
+    evidence: {kind: consumer}
+  - source: shop.shipments
+    trigger: observation
+    probe: {rung: metadata, column: loaded_at}
+    evidence: {kind: declaration, field: loaded_at_field}
+jobs:
+  - name: dex_scheduled_checks
+    cron: "0 3 * * *"
+    tz: UTC
+    select: "tag:dex_scheduled"
+```
+
+| Key | What it is |
+|---|---|
+| `model` or `source` | What the entry is for: a model as dbt names it, one version of a versioned model by its label (`dim_customers.v2`, and the bare name for the version an unversioned `ref()` resolves to), a source as `<source name>.<table name>`. |
+| `trigger` | `on_cron`, `downstream` or `none` for a model; `observation` or `none` for a source. |
+| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. |
+| `freshness` | `kind: materialized_by` with `deadline_cron` and `lower_bound_delta`, or `kind: materialized_within` with `fail_window`, an optional `warn_window`, and an optional `margin` (shown, applied to nothing). Durations are the declarations' grammar (`2h`). |
+| `probe` | An `observation` source's probe: `rung` (`metadata`, `pruned` or `scan`) and the `column` it reads, which `pruned` and `scan` need. |
+| `evidence` | Where the entry came from: `declaration` (with its `field`, and a `basis` of `business` or `capture`), `default` or `consumer`. |
+| `not_carried` | Declaration fields the entry could not carry. |
+| `partitions` | Left out or null in this release. |
+| `jobs` | Scheduled jobs, each a `name`, `cron`, `tz` and dbt `select`ion. Read and checked; what runs them is still to come. |
+
+The file refuses to load, naming the entry, on: a `version` other than `1`; a
+`trigger`, freshness `kind`, probe `rung` or evidence `kind` this version does
+not read; a key it does not read; a key written twice; two entries for one
+model or source; `materialized_by` without `deadline_cron` or
+`lower_bound_delta`, or with no entry `tz` to read the deadline in; a `tz` (or
+`timezone`) anywhere inside `freshness`; `on_cron` without `cron` or `tz`; a
+`cron` on any other trigger; a `tz` on a `downstream` or `observation` entry; a
+zone that is not an IANA name; `observation` without a `probe`, or a `probe` on
+anything else; a value for `partitions`; and any `{{` in the file, comments
+included, since nothing renders it. Only structure refuses: whether a trigger
+reaches its window is judged at plan and at verify.
+`exmergo_dex_core.orchestration_schedule` is the reader, and needs no Dagster.
+
+## The Dex dbt component
+
+`exmergo_dex_core.dagster.DexDbtProjectComponent` (the `[dagster]` extra) is
+`dagster_dbt.DbtProjectComponent` plus the schedule file, configured in
+`defs.yaml`:
+
+```yaml
+type: exmergo_dex_core.dagster.DexDbtProjectComponent
+attributes:
+  project: "{{ context.project_root }}/../dbt"
+  schedule: "{{ context.project_root }}/dex_schedule.yml"
+  target: "{{ env.DBT_TARGET }}"
+  store: {backend: postgres, dsn_env: DEX_STORE_DSN}
+```
+
+What it applies to each model an entry names:
+
+- `on_cron`: `AutomationCondition.on_cron(cron, cron_timezone=tz)`, with
+  `.ignore()` over every dbt source that no `observation` entry names. Nothing
+  materializes or observes such a source, so it is never newly updated, and
+  `on_cron`'s `all_deps_updated_since_cron` would never be true for a model
+  reading it. An observed source stays in the condition, so its consumer still
+  waits for new data. Every unobserved source is ignored, not only the model's
+  own parents, because a `downstream` parent evaluates this condition against
+  its own parents.
+- `downstream`: `AutomationCondition.any_downstream_conditions()` (beta in
+  Dagster; the `[dagster]` extra pins its floor). `none`: no condition. A model
+  with no entry keeps the stock component's spec.
+- `freshness`: `FreshnessPolicy.cron(deadline_cron, lower_bound_delta,
+  timezone=tz)` or `FreshnessPolicy.time_window(fail_window, warn_window)`. A
+  policy Dagster's own validation refuses (a lower bound longer than the
+  deadline's interval) refuses to load, naming the entry.
+- every dbt test's check is blocking exactly when the test's `severity` is
+  `error` (the default), so `all_deps_blocking_checks_passed()` stops its
+  children after a failure, and a `warn` test never does.
+
+An entry naming a model or source the manifest does not have refuses to load,
+naming it.
+
+**The graph file.** At load the component writes `dex_schedule.graph.json`
+beside the schedule file: each asset's key, its dependency keys (a `ref()` of a
+versioned model is the latest version's key), its entry's text as the schedule
+file wrote it, the source keys its trigger ignores, and its checks with whether
+each blocks; each source's key and entry text; the unobserved sources; and the
+schedule file's digest. Text as written, never a parsed condition or policy, so
+the file cannot become a second reader that disagrees with the first, and a
+plan reads it with no Dagster import and no connection. It is rewritten only
+when it changes.
+
+**What it never does:** derive anything at load, call a Dex write verb, or read
+a value from the warehouse.
+
+**Templates.** The attributes may hold `{{ context.project_root }}` and
+`{{ env.NAME }}` where `NAME` is a `DEX_` or `DBT_` variable that is not
+credential-like; any other template (another variable, a block, a filter, the
+deprecated `{{ project_root }}`) refuses to load, without repeating it. That is
+how a deployment sets its own dbt target without its own `defs.yaml`.
+
+**At load** the component builds an engine in values-free mode, under the
+lower of the committed `budget.session_ceiling` and any cap the host already
+pinned, on the store `store` names (`backend` and the backend's non-secret
+options; the repository's `cache.backend` where it is left out). A secret is
+named by an option ending in `_env`, which holds a variable's name and is read
+where the backend runs; a literal connection string, or a credential-like
+option name, is refused without being repeated. In a `deployment` load it also
+sets `DEX_RESULT_MODE=values_free` and `DEX_SESSION_CEILING_CAP` for the
+process, so any engine built in it inherits both.
+
+**Two load modes.** `deployment`, the default for every `dg`, daemon or code
+server load, refuses when the dbt target is a dev target Dex builds into (`dev`
+or `dbt_target`), so a production deployment cannot write into Dex's dev
+namespace, and refuses a load that names no target, since a profile's default
+may be that dev target. `dev_build` requires the dev target (as `transform
+build` does) and is selected only in-process by Dex's own build; no attribute,
+environment variable or flag selects it. The component finds the repository's
+`.dex/config.yml` at or above the dbt project, and refuses to load without
+one.
