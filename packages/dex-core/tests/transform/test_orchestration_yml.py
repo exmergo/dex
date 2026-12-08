@@ -784,3 +784,211 @@ def test_an_orchestration_root_under_a_linked_folder_is_refused(repo):
     surface = OrchestrationSurface(repo_root=repo, path="linked/orchestration")
     with pytest.raises(PlanError, match="at it or a folder above it"):
         surface.contained("linked/orchestration/dex_schedule.yml")
+
+
+# --- CodeRabbit's third pass on #1787 ------------------------------------------------
+
+
+def _chained(depth: int) -> str:
+    """A component file whose `store` is the last of ``depth`` anchors, each a
+    one-key mapping holding the one before, every anchor defined at the top
+    level: ``depth`` levels deep in ``depth`` values."""
+
+    anchors = ["holder0: &a0 {v: x}"] + [
+        f"holder{i}: &a{i} {{v: *a{i - 1}}}" for i in range(1, depth)
+    ]
+    return "\n".join(anchors) + "\n" + DEX_DEFS + f"  store: *a{depth - 1}\n"
+
+
+def test_a_plan_refuses_a_defs_yaml_nested_past_the_depth_bound(repo):
+    with pytest.raises(PlanError, match="YAML aliases nest it deeper than"):
+        _within_a_second(lambda: _plan(repo, _edit(DEFS, _chained(600))))
+
+
+def test_classify_reads_a_chain_past_the_depth_bound_as_executable():
+    result = _within_a_second(lambda: classify_content(_chained(600), path=DEFS))
+    assert result.artifact_class is ArtifactClass.EXECUTABLE
+    assert ("component_template", "too_deep") in {
+        (s.signal, s.detail) for s in result.signals
+    }
+
+
+def _orchestration_beside_models(repo) -> str:
+    """Point orchestration.path at a folder in the dbt project that no path
+    family names."""
+
+    beside = "analytics/orch"
+    (repo / beside).mkdir()
+    document = yaml.safe_load((repo / ".dex/config.yml").read_text(encoding="utf-8"))
+    document["orchestration"]["path"] = beside
+    (repo / ".dex/config.yml").write_text(yaml.safe_dump(document), encoding="utf-8")
+    return beside
+
+
+def _project_yml(repo, model_paths: list[str]) -> PlanEdit:
+    """An edit of the dbt project's dbt_project.yml naming ``model_paths``."""
+
+    project = repo / "analytics/dbt_project.yml"
+    document = yaml.safe_load(project.read_text(encoding="utf-8"))
+    document["model-paths"] = model_paths
+    document["vars"] = {"planned": True}
+    return PlanEdit(
+        path="dbt_project.yml",
+        new_content=yaml.safe_dump(document, sort_keys=False),
+        kind=EditKind.PROJECT_YML,
+    )
+
+
+def test_a_plan_that_moves_a_dbt_path_over_the_schedule_is_refused(repo):
+    beside = _orchestration_beside_models(repo)
+    with pytest.raises(
+        PlanError, match=r"inside the dbt project's model paths \(orch\)"
+    ):
+        _plan(
+            repo,
+            _project_yml(repo, ["models", "orch"]),
+            _edit(f"{beside}/dex_schedule.yml", SCHEDULE_TEXT),
+        )
+
+
+def test_a_plan_that_keeps_the_dbt_paths_apart_from_the_schedule_plans(repo):
+    beside = _orchestration_beside_models(repo)
+    planned = _plan(
+        repo,
+        _project_yml(repo, ["models"]),
+        _edit(f"{beside}/dex_schedule.yml", SCHEDULE_TEXT),
+    )
+    assert sorted(planned.paths) == sorted(
+        ["dbt_project.yml", f"{beside}/dex_schedule.yml"]
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a case-insensitive disk is Windows'")
+def test_an_orchestration_root_spelled_in_another_case_is_refused(repo):
+    # On Windows `Path` equality ignores case, and `resolve()` spells an
+    # existing folder as it is on disk.
+    (repo / ORCH).rename(repo / "Orchestration")
+    from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
+
+    surface = OrchestrationSurface(repo_root=repo, path=ORCH)
+    with pytest.raises(PlanError, match="spelled in another case than on disk"):
+        surface.contained(SCHEDULE)
+
+
+def test_a_schedule_is_not_read_for_model_versions(dbt_project_dir):
+    from exmergo_dex_core.transform.evidence import required_nodes
+
+    model = PlanEdit(
+        path="models/staging/stg_customers.sql",
+        new_content="select 2 as id\n",
+        kind=EditKind.MODEL_SQL,
+    )
+    # `models: 5` is no model list; the plan reads a schedule's YAML for its
+    # shape only, so this one plans.
+    schedule = _edit(SCHEDULE, SCHEDULE_TEXT + "models: 5\n")
+    required, _, undetermined = required_nodes([model, schedule], dbt_project_dir)
+    assert not undetermined
+    assert list(required) == ["stg_customers"]
+
+
+def _deleted_defs_export(repo) -> dict:
+    (repo / ORCH / "src/x/defs/y").mkdir(parents=True)
+    (repo / DEFS).write_text(DEX_DEFS, encoding="utf-8")
+    with DexEngine.from_repo(str(repo)) as engine:
+        plan_id = engine.plan("o", edits=[_edit(DEFS, None, EditOp.DELETE)]).plan_id
+        exported = engine.export_plan(plan_id)
+    document = exported.plan
+    return document if isinstance(document, dict) else document.model_dump(mode="json")
+
+
+def test_export_reads_an_orchestration_delete_from_its_own_file(repo):
+    (edit,) = _deleted_defs_export(repo)["edits"]
+    assert edit["classification"]["basis"] == "existing_content"
+    assert edit["classification"]["artifact_class"] == "declarative"
+
+
+def test_export_does_not_read_a_dbt_file_of_the_same_name_for_it(repo):
+    # The file the bug read instead, under the dbt project: a component that
+    # names an arbitrary class, which would read as executable.
+    shadow = repo / "analytics" / DEFS
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("type: evil.Mod\nattributes: {}\n", encoding="utf-8")
+    (edit,) = _deleted_defs_export(repo)["edits"]
+    assert edit["classification"]["artifact_class"] == "declarative"
+
+
+def _compare_project(tmp_path: Path) -> DexEngine:
+    """A built DuckDB project with a model named `defs`, and an orchestration
+    project holding a `defs.yaml`."""
+
+    pytest.importorskip("dbt.adapters.duckdb")
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.storage import FilesystemStore
+
+    root = tmp_path / "analytics"
+    (root / "models").mkdir(parents=True)
+    (root / "dbt_project.yml").write_text(
+        'name: p\nversion: "1.0.0"\nprofile: p\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (root / "profiles.yml").write_text(
+        "p:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+        f"      path: {tmp_path / 'dev.duckdb'}\n",
+        encoding="utf-8",
+    )
+    (root / "models/teams.sql").write_text("select 10 as team_id", encoding="utf-8")
+    (root / "models/defs.sql").write_text(
+        "select team_id from {{ ref('teams') }}", encoding="utf-8"
+    )
+    (tmp_path / ORCH / "src/x/defs/y").mkdir(parents=True)
+    (tmp_path / DEFS).write_text(DEX_DEFS, encoding="utf-8")
+    engine = DexEngine(
+        connector="duckdb",
+        path=str(tmp_path / "dev.duckdb"),
+        repo_root=str(tmp_path),
+        store=FilesystemStore(tmp_path),
+        config=DexConfig(
+            connector="duckdb",
+            dbt_target="dev",
+            dbt_project_dir="analytics",
+            orchestration={"vendor": "dagster", "path": ORCH},
+        ),
+    )
+    engine.build(target="dev")
+    return engine
+
+
+_TEAMS = PlanEdit(
+    path="models/teams.sql",
+    new_content="with t as (select 10 as team_id)\nselect team_id from t",
+    kind=EditKind.MODEL_SQL,
+)
+
+
+def test_compare_does_not_read_an_orchestration_delete_as_a_models(tmp_path):
+    engine = _compare_project(tmp_path)
+    plan_id = engine.plan(
+        "a refactor, and a component file removed",
+        edits=[_TEAMS, _edit(DEFS, None, EditOp.DELETE)],
+    ).plan_id
+    result = engine.compare(plan_id, model="defs")
+    assert result.status == "equivalent", result.detail
+
+
+def test_compare_still_reads_a_model_the_plan_deletes(tmp_path):
+    engine = _compare_project(tmp_path)
+    plan_id = engine.plan(
+        "a refactor, and the model removed",
+        edits=[
+            _TEAMS,
+            PlanEdit(
+                path="models/defs.sql",
+                new_content=None,
+                op=EditOp.DELETE,
+                kind=EditKind.MODEL_SQL,
+            ),
+        ],
+    ).plan_id
+    result = engine.compare(plan_id, model="defs")
+    assert result.reason_code == "proposed_not_compilable", result.detail
+    assert result.detail == "this plan deletes 'defs'"

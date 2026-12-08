@@ -6076,8 +6076,21 @@ def _export_stored(
     repo_root = Path(engine.require_repo_root("exporting a plan"))
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
+    surface = _orchestration_surface(engine, repo_root)
+    orchestration = {
+        edit.path for edit in stored.edits if edit.kind is EditKind.ORCHESTRATION_YML
+    }
 
     def read_existing(rel_path: str) -> str | None:
+        if rel_path in orchestration:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes, as classify reads it (#1721).
+            if surface is None:
+                return None
+            with contextlib.suppress(DexError, OSError):
+                found = surface.read(rel_path)
+                return None if found is None else found.content
+            return None
         candidate = project / rel_path
         if not candidate.is_file():
             return None

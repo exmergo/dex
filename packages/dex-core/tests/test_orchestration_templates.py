@@ -19,6 +19,7 @@ from exmergo_dex_core.orchestration_templates import (
     DEX_COMPONENT_TYPE,
     ENV_TEMPLATE_ATTRIBUTES,
     MAX_EXPANDED_VALUES,
+    MAX_NESTING_DEPTH,
     REFUSED_FILE_KEYS,
     TemplateProblem,
     attribute_problems,
@@ -312,6 +313,17 @@ def test_many_unclosed_openings_are_read_in_linear_time():
     assert _quick(lambda: without_allowed_templates(attributes)) == attributes
 
 
+def test_many_openings_one_closing_closes_are_read_in_linear_time():
+    # One `}}` closes every opening: each opening is matched in place, never
+    # by copying the rest of the span (#1785 and #1787, CodeRabbit's third
+    # pass). A copy per opening takes seconds here.
+    attributes = {"target": "{{" * 524_288 + "}}"}
+    problems = _quick(lambda: attribute_problems(attributes))
+    assert len(problems) == 524_288
+    assert set(problems) == {TemplateProblem("target", "not_allowed")}
+    assert _quick(lambda: without_allowed_templates(attributes)) == attributes
+
+
 def test_closed_and_unclosed_templates_keep_their_verdicts():
     text = "{{ env.DBT_TARGET }} and {{ env.HOME }} then {{ context.project_root"
     assert attribute_problems({"target": text}) == [
@@ -321,3 +333,41 @@ def test_closed_and_unclosed_templates_keep_their_verdicts():
     assert without_allowed_templates({"target": text}) == {
         "target": " and {{ env.HOME }} then {{ context.project_root"
     }
+
+
+# --- a chain of aliases, each holding the last (#1787, CodeRabbit's third pass) ------
+
+
+def _chained(depth: int) -> dict:
+    """A component file whose `project` is the last of ``depth`` anchors, each
+    a one-key mapping holding the one before: ``depth`` levels deep in
+    ``depth`` values, every anchor defined at the top level."""
+
+    anchors = ["holder0: &a0 {v: x}"] + [
+        f"holder{i}: &a{i} {{v: *a{i - 1}}}" for i in range(1, depth)
+    ]
+    return yaml.safe_load(
+        "\n".join(anchors) + f"\nattributes:\n  project: *a{depth - 1}\n"
+    )
+
+
+def test_a_chain_past_the_depth_bound_is_one_problem_found_before_any_walk():
+    document = _chained(600)
+    attributes = document["attributes"]
+    assert _quick(lambda: attribute_problems(attributes)) == [
+        TemplateProblem("attributes", "too_deep")
+    ]
+    # The whole document reaches each anchor at the top level first, so the
+    # chain's depth is found from the heights already counted.
+    assert _quick(lambda: expansion_problem(document)) == TemplateProblem(
+        "", "too_deep"
+    )
+    assert _quick(lambda: without_allowed_templates(attributes)) is attributes
+
+
+def test_a_chain_within_the_depth_bound_is_read_as_any_value():
+    document = _chained(MAX_NESTING_DEPTH - 2)
+    attributes = document["attributes"]
+    assert expansion_problem(document) is None
+    assert attribute_problems(attributes) == []
+    assert without_allowed_templates(attributes) == attributes

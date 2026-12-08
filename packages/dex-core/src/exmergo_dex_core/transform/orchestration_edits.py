@@ -108,7 +108,10 @@ class OrchestrationSurface:
         base = self.base.resolve()
         repo = self.repo_root.resolve()
         spelled = repo.joinpath(*PurePosixPath(self.path).parts)
-        if base != spelled and base != repo and repo in base.parents:
+        # Compared by parts, which compare case-sensitively everywhere: a
+        # Windows `Path` compares without case, and there `resolve()` spells
+        # an existing folder as it is on disk.
+        if base.parts != spelled.parts and base != repo and repo in base.parents:
             raise PlanError(
                 f"orchestration.path ('{self.path}') does not resolve to its own "
                 "path: a symbolic link or a junction at it or a folder above it, "
@@ -197,21 +200,25 @@ def admit_orchestration_edit(edit: Any, surface: OrchestrationSurface | None) ->
         raise PlanError(f"{edit.path}: {where}not YAML") from None
     if not documents or not all(isinstance(d, dict) for d in documents):
         raise PlanError(f"{edit.path}: each document is a YAML mapping")
-    from ..orchestration_templates import MAX_EXPANDED_VALUES, expansion_problem
+    from ..orchestration_templates import (
+        MAX_EXPANDED_VALUES,
+        MAX_NESTING_DEPTH,
+        expansion_problem,
+    )
 
+    reasons = {
+        "alias_cycle": "a value contains itself through a YAML alias",
+        "too_large": f"YAML aliases expand it past {MAX_EXPANDED_VALUES} values",
+        "too_deep": f"YAML aliases nest it deeper than {MAX_NESTING_DEPTH} levels",
+    }
     for document in documents:
         unbounded = expansion_problem(document)
         if unbounded is not None:
             # Dagster's own parse of a defs.yaml expands every alias before
             # any component code runs, so the plan is where Dex can refuse.
             raise PlanError(
-                f"{edit.path}: "
-                + (
-                    "a value contains itself through a YAML alias"
-                    if unbounded.code == "alias_cycle"
-                    else f"YAML aliases expand it past {MAX_EXPANDED_VALUES} values"
-                )
-                + "; an orchestration file is a tree, and far smaller"
+                f"{edit.path}: {reasons[unbounded.code]}; an orchestration "
+                "file is a tree, and far smaller"
             )
 
 

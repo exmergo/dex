@@ -855,7 +855,7 @@ def _compile_proposed(
         if not any(Path(path).stem == model for path in paths):
             deleted = any(
                 edit.op is EditOp.DELETE and Path(edit.path).stem == model
-                for edit in stored.edits
+                for edit in _dbt_edits(stored)
             )
             if deleted:
                 raise _NotComparableError(

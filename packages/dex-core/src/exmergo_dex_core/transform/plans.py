@@ -408,6 +408,49 @@ def admit_edit(
     )
 
 
+#: Each path family's key in ``dbt_project.yml``, and dbt's default where the
+#: key is absent, in :meth:`DbtProjectView.path_families`'s order.
+_PATH_FAMILY_KEYS = (
+    ("macro", "macro-paths", "macros"),
+    ("snapshot", "snapshot-paths", "snapshots"),
+    ("seed", "seed-paths", "seeds"),
+    ("test", "test-paths", "tests"),
+    ("analysis", "analysis-paths", "analyses"),
+    ("model", "model-paths", "models"),
+)
+
+
+def _proposed_path_families(
+    view: Any, edits: list[PlanEdit]
+) -> list[tuple[str, list[str]]]:
+    """The dbt project's path families as the plan leaves them: read from the
+    ``dbt_project.yml`` the plan writes, where it writes one, and otherwise
+    the project's own. A proposed file that is not a YAML mapping is the
+    ``project_yml`` edit's to refuse; until then the project's paths stand."""
+
+    for edit in edits:
+        if edit.kind is not EditKind.PROJECT_YML or edit.op is not EditOp.UPSERT:
+            continue
+        try:
+            raw = yaml.safe_load(edit.new_content or "") or {}
+        except yaml.YAMLError:
+            break
+        if not isinstance(raw, dict):
+            break
+        families: list[tuple[str, list[str]]] = []
+        for family, key, default in _PATH_FAMILY_KEYS:
+            configured = raw.get(key, [default])
+            if isinstance(configured, str):
+                configured = [configured]
+            if not isinstance(configured, list):
+                configured = []
+            families.append(
+                (family, [path for path in configured if isinstance(path, str)])
+            )
+        return families
+    return view.path_families()
+
+
 def plan(
     intent: str,
     edits: list[PlanEdit],
@@ -599,8 +642,10 @@ def plan(
             if dbt_shaped:
                 # dbt reads any YAML under its paths (a model path's YAML is
                 # model properties), so a file under orchestration.path that
-                # is also under one would be two projects' at once.
-                for family, configured_paths in view.path_families():
+                # is also under one would be two projects' at once. The paths
+                # are the ones the plan leaves, read from a dbt_project.yml
+                # it writes.
+                for family, configured_paths in _proposed_path_families(view, edits):
                     for configured in configured_paths:
                         under = (project / configured).resolve()
                         if target == under or under in target.parents:

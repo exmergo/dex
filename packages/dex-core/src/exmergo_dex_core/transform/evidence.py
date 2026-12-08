@@ -467,6 +467,9 @@ def _version_map(edits: list[PlanEdit], project: Path) -> dict[str, Any]:
         return {}
     files = {path: source.content for path, source in view.files.items()}
     for edit in edits:
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # Not the dbt project's file: no model is versioned in it (#1721).
+            continue
         if edit.op is EditOp.DELETE:
             files.pop(edit.path, None)
         elif edit.new_content is not None:
