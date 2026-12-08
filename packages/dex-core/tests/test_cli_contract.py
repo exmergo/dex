@@ -219,8 +219,9 @@ def test_connect_test_reports_how_far_the_spend_lock_reaches(duckdb_file, capsys
     """The CLI's store is the repo's `.dex/`, whose file lock reaches every
     process on this machine and no further, so that is what it reports (#1727)."""
 
-    # Its own repo root, so a `cache.backend` set wherever the suite runs
-    # cannot pick another store.
+    # Its own repo root, bounded by a `.git` marker so discovery cannot walk up
+    # to a `.dex/config.yml` (and a `cache.backend`) above the fixture.
+    (duckdb_file.parent / ".git").mkdir(exist_ok=True)
     rc = main(
         [
             "--repo-root",

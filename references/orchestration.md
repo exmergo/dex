@@ -90,8 +90,8 @@ file-backed stores; see `references/storage.md`) says how far that holds, and
 `connect test` reports it. Production has no session to bound: there the
 per-command ceiling, which dex hands the warehouse with every statement it runs
 in each worker, and a schedule priced on the plan bound the spend (a `dbt build`
-is capped by the project's profile instead, which `transform preflight`
-reports). A `store` key here is reported as
+the orchestrator runs directly is capped only by whatever its profile sets,
+which may be nothing; `transform preflight` reports whether a cap binds). A `store` key here is reported as
 having no effect.
 
 An unknown key under `orchestration:` rides every envelope's `warnings` with

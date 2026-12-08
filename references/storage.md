@@ -215,8 +215,9 @@ no session to bound: there the per-command ceiling (`budget.ceiling`, which dex
 hands the warehouse with every statement it runs, as `maximum_bytes_billed` or a
 statement timeout, so it holds in each worker with no shared state) and a
 schedule priced on the plan before anyone approves it are what bound the spend.
-A `dbt build` the orchestrator runs is not a dex statement: its cap is the
-project's profile, which `transform preflight` reports.
+A `dbt build` the orchestrator runs is not a dex statement: it is capped only by
+whatever the project's profile sets, which may be nothing, and `transform
+preflight` reports whether a cap binds.
 
 **Reading it back.** `lock_scope_of(store)` returns the declared `LockScope`, or
 `None` when the reach is unknown: no declaration, a value that is not a scope, or

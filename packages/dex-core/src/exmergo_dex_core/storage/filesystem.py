@@ -32,7 +32,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..cache import DexCache
 from ..errors import ConfigurationError
@@ -123,7 +123,9 @@ def hold_file_lock(path: Path, label: str, timeout: float) -> Iterator[None]:
 
     The OS lock keeps processes apart and the per-path :func:`_process_lock`
     keeps threads apart; a nested acquisition on the holding thread takes the
-    fast path and touches no descriptor. Raises the builtin
+    fast path and touches no descriptor. Holds on one thread are counted, and
+    the last to end releases the lock, whichever frame took it
+    (:func:`_release_file_lock`). Raises the builtin
     :class:`TimeoutError` when ``timeout`` elapses, naming ``label``. The file
     is created and never removed, for the reason :meth:`FilesystemStore.spend_lock`
     gives.
@@ -131,22 +133,24 @@ def hold_file_lock(path: Path, label: str, timeout: float) -> Iterator[None]:
 
     key = str(path)
     depths = _held_depths()
-    if depths.get(key, 0):
+    if depths.get(key, 0) > 0:
         depths[key] += 1
         try:
             yield
         finally:
-            depths[key] -= 1
+            _release_file_lock(key)
         return
 
     deadline = time.monotonic() + timeout
-    if not _process_lock(key).acquire(timeout=max(timeout, 0.0)):
+    process_lock = _process_lock(key)
+    if not process_lock.acquire(timeout=max(timeout, 0.0)):
         raise TimeoutError(
             f"waited {timeout}s for the {label} lock at {path} and another "
             "thread still holds it"
         )
     try:
-        with path.open("a", encoding="utf-8") as handle:
+        handle = path.open("a", encoding="utf-8")
+        try:
             while not _lock_descriptor(handle):
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
@@ -154,14 +158,50 @@ def hold_file_lock(path: Path, label: str, timeout: float) -> Iterator[None]:
                         "another process still holds it"
                     )
                 time.sleep(0.01)
-            depths[key] = 1
-            try:
-                yield
-            finally:
-                depths[key] = 0
-                _unlock_descriptor(handle)
+        except BaseException:
+            handle.close()
+            raise
+    except BaseException:
+        process_lock.release()
+        raise
+    depths[key] = 1
+    _held_handles()[key] = (handle, process_lock)
+    try:
+        yield
     finally:
-        _process_lock(key).release()
+        _release_file_lock(key)
+
+
+def _held_handles() -> dict[str, tuple[Any, threading.RLock]]:
+    handles = getattr(_HELD, "handles", None)
+    if handles is None:
+        handles = {}
+        _HELD.handles = handles
+    return handles
+
+
+def _release_file_lock(key: str) -> None:
+    """Drop one hold on ``key``; the hold that brings it to zero releases it.
+
+    Counted rather than owned by the outermost frame, because holds need not
+    end in the order they began: a SQLite cache lock taken inside a spend lock
+    is released when that lock commits, which can be after an enclosing
+    filesystem cache lock on the same file has ended. Whichever exit is last
+    unlocks the file and the thread lock, so neither is released while a hold
+    is still owed, and the count never goes below zero.
+    """
+
+    depths = _held_depths()
+    depths[key] -= 1
+    if depths[key] > 0:
+        return
+    depths.pop(key, None)
+    handle, process_lock = _held_handles().pop(key)
+    try:
+        _unlock_descriptor(handle)
+    finally:
+        handle.close()
+        process_lock.release()
 
 
 _DOCUMENT_FILES = {

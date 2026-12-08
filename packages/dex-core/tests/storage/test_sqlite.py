@@ -289,3 +289,49 @@ def test_a_cache_write_nested_in_the_spend_lock_stays_locked_until_it_commits(
 
     assert seen["early"] == "timed out", seen
     assert seen["late"] == ["db.main.after"], seen
+
+
+def test_a_deferred_cache_lock_keeps_the_lock_a_sharing_backend_took_first(
+    tmp_path: Path,
+):
+    """Both file-backed stores hold one cache-lock file, so ownership is shared.
+
+    A filesystem cache lock encloses a SQLite cache lock that the spend lock
+    defers until its commit. The filesystem block ending must not release the
+    file while that deferred hold is still owed, and the depth must come back
+    to zero, not below it, so the next holder really takes the lock.
+    """
+
+    import threading
+
+    from exmergo_dex_core.storage import FilesystemStore
+
+    sqlite, files = SqliteStore(tmp_path), FilesystemStore(tmp_path)
+    contender = SqliteStore(tmp_path)
+    seen: dict[str, object] = {}
+
+    def contend(label: str, timeout: float, hold: float = 0.0) -> None:
+        try:
+            with contender.cache_lock(timeout=timeout):
+                seen[label] = "acquired"
+                time.sleep(hold)
+        except TimeoutError:
+            seen[label] = "timed out"
+
+    with sqlite.spend_lock(timeout=5):
+        with files.cache_lock(timeout=5), sqlite.cache_lock(timeout=5):
+            pass
+        inside = threading.Thread(target=contend, args=("while_deferred", 0.3))
+        inside.start()
+        inside.join()
+    assert seen["while_deferred"] == "timed out", seen
+
+    # Released exactly once: a holder on another thread takes it, and while it
+    # does, this thread is excluded rather than let through by a bad depth.
+    holder = threading.Thread(target=contend, args=("after", 5, 0.5))
+    holder.start()
+    time.sleep(0.2)
+    with pytest.raises(TimeoutError), sqlite.cache_lock(timeout=0.1):
+        pass
+    holder.join()
+    assert seen["after"] == "acquired", seen
