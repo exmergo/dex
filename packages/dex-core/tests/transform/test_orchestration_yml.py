@@ -661,3 +661,126 @@ def test_classify_reads_any_other_aliased_yaml_as_unknown_without_expanding_it()
 
 def test_classify_reads_a_few_aliases_as_any_value():
     assert _class(_aliased(5)) is ArtifactClass.DECLARATIVE
+
+
+# --- CodeRabbit's review of #1787 ---------------------------------------------------
+
+
+def _cli_plan(repo, monkeypatch, capsys, payload: dict) -> dict:
+    path = repo / "payload.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.chdir(repo)
+    main(["transform", "plan", "orchestration", "--edits-file", str(path)])
+    return json.loads(capsys.readouterr().out)
+
+
+def _toggled(repo) -> dict:
+    """A payload whose one dbt edit is already the tree, an orchestration
+    edit that is not, and a toggle contract over a model that reads the flag."""
+
+    (repo / "analytics/models/staging/fees.sql").write_text(
+        "select {% if var('fee_flag', true) %}1{% else %}0{% endif %} as fee\n",
+        encoding="utf-8",
+    )
+    current = (repo / "analytics/models/staging/stg_customers.sql").read_text(
+        encoding="utf-8"
+    )
+    return {
+        "edits": [
+            {
+                "path": "models/staging/stg_customers.sql",
+                "kind": "model_sql",
+                "content": current,
+            },
+            {"path": SCHEDULE, "kind": "orchestration_yml", "content": SCHEDULE_TEXT},
+        ],
+        "toggle": {
+            "variable": "fee_flag",
+            "on_value": True,
+            "off_value": False,
+            "columns": ["fee"],
+        },
+    }
+
+
+def test_a_toggle_left_with_only_orchestration_files_is_refused(
+    repo, monkeypatch, capsys
+):
+    envelope = _cli_plan(repo, monkeypatch, capsys, _toggled(repo))
+    assert envelope["status"] == "error", envelope
+    assert "a toggle contract holds the dbt project's models" in json.dumps(
+        envelope["errors"]
+    )
+
+
+def test_the_same_files_without_the_toggle_plan(repo, monkeypatch, capsys):
+    payload = _toggled(repo)
+    del payload["toggle"]
+    envelope = _cli_plan(repo, monkeypatch, capsys, payload)
+    assert envelope["status"] == "ok", envelope
+    assert envelope["data"]["paths"] == [SCHEDULE]
+
+
+def _orchestration_inside_models(repo) -> str:
+    """Point orchestration.path inside the dbt project's model paths."""
+
+    inside = "analytics/models/orch"
+    (repo / inside).mkdir(parents=True)
+    document = yaml.safe_load((repo / ".dex/config.yml").read_text(encoding="utf-8"))
+    document["orchestration"]["path"] = inside
+    (repo / ".dex/config.yml").write_text(yaml.safe_dump(document), encoding="utf-8")
+    return inside
+
+
+def test_an_orchestration_file_inside_a_dbt_path_is_refused(repo):
+    inside = _orchestration_inside_models(repo)
+    with pytest.raises(PlanError, match="inside the dbt project's model paths"):
+        _plan(repo, _edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT))
+
+
+def test_an_orchestration_file_beside_the_dbt_project_plans(repo):
+    assert _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT)).paths == [SCHEDULE]
+
+
+def test_two_kinds_landing_on_one_file_are_refused(repo):
+    inside = _orchestration_inside_models(repo)
+    with pytest.raises(PlanError, match="are the same file"):
+        _plan(
+            repo,
+            PlanEdit(
+                path="models/orch/dex_schedule.yml",
+                new_content="version: 2\n",
+                kind=EditKind.SCHEMA_YML,
+            ),
+            _edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT),
+        )
+
+
+def test_a_model_and_a_schedule_on_two_files_plan(repo):
+    assert _mixed(repo)
+
+
+def test_an_orchestration_root_that_is_a_link_is_refused(repo):
+    real = repo / "real_orchestration"
+    real.mkdir()
+    (repo / ORCH).rmdir()
+    _link(repo / ORCH, real)
+    from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
+
+    surface = OrchestrationSurface(repo_root=repo, path=ORCH)
+    with pytest.raises(PlanError, match="at it or a folder above it"):
+        surface.contained(SCHEDULE)
+    with pytest.raises(PlanError, match="at it or a folder above it"):
+        _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT))
+    assert not (real / "dex_schedule.yml").exists()
+
+
+def test_an_orchestration_root_under_a_linked_folder_is_refused(repo):
+    real = repo / "real_parent"
+    (real / "orchestration").mkdir(parents=True)
+    _link(repo / "linked", real)
+    from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
+
+    surface = OrchestrationSurface(repo_root=repo, path="linked/orchestration")
+    with pytest.raises(PlanError, match="at it or a folder above it"):
+        surface.contained("linked/orchestration/dex_schedule.yml")

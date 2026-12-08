@@ -556,6 +556,25 @@ def plan(
                 )
         return cached[0]
 
+    # One file, one edit, across kinds: an orchestration edit and another
+    # kind's edit that land on the same file would both be pinned to its
+    # hash, and apply would write one and then the other over it. Checked
+    # before any edit is admitted, so it is named for what it is.
+    if orchestration is not None:
+        orchestration_targets = {
+            orchestration.contained(e.path).resolve(): e.path
+            for e in edits
+            if e.kind is EditKind.ORCHESTRATION_YML
+        }
+        for edit in edits:
+            if edit.kind is EditKind.ORCHESTRATION_YML:
+                continue
+            other = orchestration_targets.get((project / edit.path).resolve())
+            if other is not None:
+                raise PlanError(
+                    f"{edit.path} and {other} are the same file; one edit per file"
+                )
+
     for edit in edits:
         if edit.kind is EditKind.ORCHESTRATION_YML:
             # Beside the dbt project, not in it: pinned against the file on
@@ -576,6 +595,21 @@ def plan(
                     "edit per file"
                 )
             orchestration_paths.add(edit.path.casefold())
+            target = orchestration.contained(edit.path).resolve()
+            if dbt_shaped:
+                # dbt reads any YAML under its paths (a model path's YAML is
+                # model properties), so a file under orchestration.path that
+                # is also under one would be two projects' at once.
+                for family, configured_paths in view.path_families():
+                    for configured in configured_paths:
+                        under = (project / configured).resolve()
+                        if target == under or under in target.parents:
+                            raise PlanError(
+                                f"{edit.path} is inside the dbt project's "
+                                f"{family} paths ({configured}), which dbt "
+                                "reads; orchestration.path must not overlap "
+                                "the dbt project's paths"
+                            )
             found = orchestration.read(edit.path)
             if edit.op is EditOp.DELETE and found is None:
                 raise PlanError(

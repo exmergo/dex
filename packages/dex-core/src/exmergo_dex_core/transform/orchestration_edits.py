@@ -107,6 +107,14 @@ class OrchestrationSurface:
         lexical = self.base.joinpath(*parts[len(prefix) :])
         base = self.base.resolve()
         repo = self.repo_root.resolve()
+        spelled = repo.joinpath(*PurePosixPath(self.path).parts)
+        if base != spelled and base != repo and repo in base.parents:
+            raise PlanError(
+                f"orchestration.path ('{self.path}') does not resolve to its own "
+                "path: a symbolic link or a junction at it or a folder above it, "
+                "or a folder spelled in another case than on disk. An "
+                "orchestration_yml edit writes through no link"
+            )
         if base == repo or repo not in base.parents:
             raise PlanError(
                 f"orchestration.path ('{self.path}') resolves outside the "

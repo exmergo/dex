@@ -389,6 +389,16 @@ def plan(
         )
     if not edits:
         # Orchestration files alone: no dbt model, test or parse is involved.
+        if toggle_stated is not None:
+            # A toggle contract is checked by compiling the dbt models; with
+            # no dbt edit left there is nothing for it to hold, and storing
+            # the plan without it would discard a contract the caller stated.
+            raise ValueError(
+                "a toggle contract holds the dbt project's models, and every "
+                "dbt edit in this payload is already the tree, leaving only "
+                "orchestration files; plan the orchestration files without "
+                "the toggle, or include the model edits the toggle governs"
+            )
         result = _make_plan(
             engine, intent, [], no_parse=no_parse, orchestration=orchestration_edits
         )
