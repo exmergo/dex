@@ -47,6 +47,7 @@ __all__ = [
     "DEX_COMPONENT_TYPE",
     "ENV_TEMPLATE_ATTRIBUTES",
     "MAX_EXPANDED_VALUES",
+    "MAX_NESTING_DEPTH",
     "REFUSED_FILE_KEYS",
     "DexComponentError",
     "TemplateProblem",
@@ -105,8 +106,10 @@ class TemplateProblem:
     that is not a non-credential ``DEX_`` or ``DBT_`` name) and
     ``env_attribute`` (an allowed variable outside ``target``, ``project`` and
     ``schedule``), ``alias_cycle`` (a value that contains itself through a
-    YAML alias) and ``too_large`` (values that expand, through aliases, past
-    :data:`MAX_EXPANDED_VALUES`). The last two are found before any walk.
+    YAML alias), ``too_large`` (values that expand, through aliases, past
+    :data:`MAX_EXPANDED_VALUES`) and ``too_deep`` (values nested, through
+    aliases, deeper than :data:`MAX_NESTING_DEPTH`). The last three are found
+    before any walk.
     """
 
     where: str
@@ -127,47 +130,69 @@ def credential_name(name: str) -> bool:
 #: refused before anything walks it.
 MAX_EXPANDED_VALUES = 10_000
 
+#: The deepest a component file's values may nest, counting each mapping and
+#: list, with YAML aliases followed. A real ``defs.yaml`` nests a handful deep.
+#: A chain of aliases, each holding the last, nests as deep as it is long in
+#: few values, and every reader that walks it recurses once per level, so a
+#: document past this bound is refused before anything walks it.
+MAX_NESTING_DEPTH = 100
+
 
 def expansion_problem(value: Any, where: str = "") -> TemplateProblem | None:
     """Whether ``value`` contains itself through a YAML alias
-    (``alias_cycle``), or expands past :data:`MAX_EXPANDED_VALUES`
-    (``too_large``); None where it is a tree within the bound.
+    (``alias_cycle``), expands past :data:`MAX_EXPANDED_VALUES`
+    (``too_large``) or nests deeper than :data:`MAX_NESTING_DEPTH`
+    (``too_deep``); None where it is a tree within both bounds.
 
     Linear in the distinct values: a value an alias shares is sized once and
-    its size reused, and the count stops at the bound, so the check costs
-    nothing like the expansion it guards against.
+    its size and height reused, and the walk stops at either bound, so the
+    check costs nothing like the expansion it guards against, and recurses no
+    deeper than :data:`MAX_NESTING_DEPTH` itself.
     """
 
-    sizes: dict[int, int] = {}
+    # A shared value's count of values and its height (the levels of mapping
+    # and list it holds, itself included), so a value an alias reaches again,
+    # at any level, is neither walked again nor let past the depth bound.
+    sizes: dict[int, tuple[int, int]] = {}
     open_: set[int] = set()
 
-    def size(node: Any) -> int | str:
-        """The values ``node`` expands to, or the code that stops the count."""
+    def size(node: Any, level: int) -> tuple[int, int] | str:
+        """The values ``node`` expands to and its height, or the code that
+        stops the count. ``level`` is the level ``node`` sits at, 1 for
+        ``value``."""
 
         if not isinstance(node, (Mapping, list, tuple)):
-            return 1
+            return 1, 0
         key = id(node)
         if key in sizes:
-            return sizes[key]
+            total, height = sizes[key]
+            if level + height - 1 > MAX_NESTING_DEPTH:
+                return "too_deep"
+            return total, height
         if key in open_:
             return "alias_cycle"
+        if level > MAX_NESTING_DEPTH:
+            return "too_deep"
         open_.add(key)
-        total = 1
+        total, height = 1, 1
         for child in node.values() if isinstance(node, Mapping) else node:
-            counted = size(child)
+            counted = size(child, level + 1)
             if isinstance(counted, str):
                 return counted
-            total += counted
+            total += counted[0]
+            height = max(height, counted[1] + 1)
             if total > MAX_EXPANDED_VALUES:
                 return "too_large"
         open_.discard(key)
-        sizes[key] = total
-        return total
+        sizes[key] = (total, height)
+        return total, height
 
     try:
-        counted = size(value)
+        counted = size(value, 1)
     except RecursionError:
-        counted = "too_large"
+        # Only a caller already near the interpreter's limit gets here: the
+        # walk itself stops at MAX_NESTING_DEPTH.
+        counted = "too_deep"
     return TemplateProblem(where, counted) if isinstance(counted, str) else None
 
 
@@ -207,11 +232,13 @@ def _templates(
             yield opened.start(), len(text), TemplateProblem(where, "unclosed")
             continue
         end = closing + 2
-        inner = text[opened.end() : closing]
-        if _TEMPLATE_CONTEXT.fullmatch(inner):
+        # Matched in place, between the opening and its `}}`: a slice would
+        # copy the rest of the span for every opening that one `}}` closes,
+        # and `"{{" * n + "}}"` would read in quadratic time.
+        if _TEMPLATE_CONTEXT.fullmatch(text, opened.end(), closing):
             yield opened.start(), end, None
             continue
-        read = _TEMPLATE_ENV_READ.fullmatch(inner)
+        read = _TEMPLATE_ENV_READ.fullmatch(text, opened.end(), closing)
         if read is None:
             yield opened.start(), end, TemplateProblem(where, "not_allowed")
             continue
@@ -235,8 +262,9 @@ def attribute_problems(
     document order, or only the first with ``first``. ``where`` is the
     attribute path (``target``, ``translation.description``).
 
-    Attributes that are not a tree within :data:`MAX_EXPANDED_VALUES` are one
-    problem, found before anything walks them.
+    Attributes that are not a tree within :data:`MAX_EXPANDED_VALUES` and
+    :data:`MAX_NESTING_DEPTH` are one problem, found before anything walks
+    them.
     """
 
     unbounded = expansion_problem(attributes, "attributes")
@@ -273,8 +301,9 @@ def without_allowed_templates(attributes: Any, *, placeholder: str = "") -> Any:
     ``placeholder``, and every other template left in place, so a reader that
     treats any template as executable reads only the refused ones.
 
-    Attributes that are not a tree within :data:`MAX_EXPANDED_VALUES` come
-    back as they are: copying them would expand every alias.
+    Attributes that are not a tree within :data:`MAX_EXPANDED_VALUES` and
+    :data:`MAX_NESTING_DEPTH` come back as they are: copying them would
+    expand every alias, or recurse once per level of a chain of them.
     """
 
     if expansion_problem(attributes) is not None:

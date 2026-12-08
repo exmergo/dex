@@ -1008,3 +1008,20 @@ def test_aliased_attributes_past_the_bound_are_refused_before_any_walk(built, tm
     refused = _refusal(fixture)
     assert time.perf_counter() - started < 30
     assert "expands, through YAML aliases, to more than" in refused
+
+
+def test_attributes_chained_past_the_depth_bound_are_refused_before_any_walk(
+    built, tmp_path
+):
+    # A chain of aliases, each holding the last: few values, and as deep as
+    # it is long (#1787, CodeRabbit's third pass). Every reader that walks it
+    # recurses once per level.
+    fixture = _copy(built("scheduled"), tmp_path)
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
+    lines = [f"type: {document['type']}", "attributes:"]
+    for key, value in document["attributes"].items():
+        lines.append(f"  {key}: {json.dumps(value)}")
+    anchors = ["&a0 {v: x}"] + [f"&a{i} {{v: *a{i - 1}}}" for i in range(1, 150)]
+    lines.append(f"  store: {{backend: filesystem, deep: [{', '.join(anchors)}]}}")
+    fixture.defs_yaml.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert "nests, through YAML aliases, deeper than" in _refusal(fixture)

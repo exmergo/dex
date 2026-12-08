@@ -86,6 +86,7 @@ from ..orchestration_schedule import (
 from ..orchestration_templates import (
     ENV_TEMPLATE_ATTRIBUTES,
     MAX_EXPANDED_VALUES,
+    MAX_NESTING_DEPTH,
     DexComponentError,
     TemplateProblem,
     attribute_problems,
@@ -200,6 +201,11 @@ _REFUSALS = {
         "defs.yaml expands, through YAML aliases, to more than "
         f"{MAX_EXPANDED_VALUES} values in `{{where}}`; a component file is far "
         "smaller"
+    ),
+    "too_deep": (
+        "defs.yaml nests, through YAML aliases, deeper than "
+        f"{MAX_NESTING_DEPTH} levels in `{{where}}`; a component file is far "
+        "shallower"
     ),
 }
 
