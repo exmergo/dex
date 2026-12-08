@@ -649,7 +649,7 @@ def test_a_relation_outside_the_listings_scope_is_kept(maintain_repo, monkeypatc
 
     from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
 
-    monkeypatch.setattr(DuckDBAdapter, "in_scope", lambda self, namespace: False)
+    monkeypatch.setattr(DuckDBAdapter, "listing_covered", lambda self, namespace: False)
     maintain_repo.sql("DROP TABLE customers")
 
     payload = maintain_repo.snapshot()
@@ -660,3 +660,101 @@ def test_a_relation_outside_the_listings_scope_is_kept(maintain_repo, monkeypatc
     assert check["listing"] == {"status": "checked", "listed": 2, "dropped": 0}
     assert check["schema"] == {"status": "checked", "compared": 2, "unreadable": 1}
     assert check["stale"] == []
+
+
+def _pinned(datasets, adapter, listing, *, connector="bigquery"):
+    """``check_pinned``'s surviving identifiers for a stubbed adapter+listing."""
+
+    from exmergo_dex_core.adapters.base import ObjectMeta
+    from exmergo_dex_core.cache import Dataset
+    from exmergo_dex_core.maintain import stale_profiles
+
+    objects = [
+        ObjectMeta(
+            identifier=identifier,
+            object_type="table",
+            schema=identifier.rpartition(".")[0].rpartition(".")[2],
+            name=identifier.rpartition(".")[2],
+            row_count=None,
+            byte_size=None,
+            column_count=0,
+        )
+        for identifier in listing
+    ]
+    check = stale_profiles.ProfileCheck()
+    pinned = stale_profiles.check_pinned(
+        [Dataset(identifier=identifier) for identifier in datasets],
+        adapter=adapter,
+        listing=objects,
+        builds=None,
+        connector=connector,
+        check=check,
+    )
+    return {d.identifier for d in pinned}, check
+
+
+def test_a_namespace_the_listing_never_enumerated_keeps_its_entry():
+    """Coverage evidence, not scope membership, decides a drop (#1661).
+
+    A BigQuery dataset the caller can no longer see is filtered out of
+    ``list_datasets``, while an unscoped ``in_scope`` still answers True for
+    it: configured-scope membership is not proof the listing looked. Without
+    coverage evidence the entry keeps — absence of evidence is never a drop.
+    """
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"proj.ds"}
+
+    pinned, check = _pinned(
+        ["proj.revoked.t", "proj.ds.t"], Adapter(), ["proj.ds.other"]
+    )
+
+    assert pinned == {"proj.revoked.t"}
+    assert check.dropped == 1
+    assert [s.identifier for s in check.stale] == ["proj.ds.t"]
+
+
+def test_an_enumerated_namespace_holding_nothing_still_drops():
+    """A namespace the listing read and found empty is coverage (#1661)."""
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"proj.ds"}
+
+    pinned, check = _pinned(["proj.ds.gone"], Adapter(), ["proj.other.t"])
+
+    assert pinned == set()
+    assert check.dropped == 1
+
+
+def test_a_case_only_scope_mismatch_is_not_coverage():
+    """``Sales`` is not the committed ``sales`` where the warehouse keeps case."""
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"sales"}
+
+    pinned, check = _pinned(
+        ["Sales.customers"],
+        Adapter(),
+        ["sales.orders"],
+        connector="clickhouse",
+    )
+
+    assert pinned == {"Sales.customers"}
+    assert check.dropped == 0
+    assert check.stale == []
+
+
+def test_without_a_coverage_hook_listed_objects_are_the_evidence():
+    """No ``listing_covered``: an object in the namespace is the only proof."""
+
+    pinned, check = _pinned(
+        ["proj.ds.t", "proj.unlisted.t"],
+        object(),
+        ["proj.ds.other"],
+    )
+
+    assert pinned == {"proj.unlisted.t"}
+    assert check.dropped == 1

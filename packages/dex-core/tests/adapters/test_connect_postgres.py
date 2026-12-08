@@ -1281,6 +1281,22 @@ def test_postgres_in_scope_respects_schemas_and_database(fake_pg_connection):
     assert scoped.in_scope("dexdb.legacy") is False
 
 
+def test_postgres_listing_covered_is_the_read_scope_exactly(fake_pg_connection):
+    """#1661: coverage names what the listing enumerated, in warehouse
+    spelling — a case-only difference is not coverage, and neither is a
+    schema outside the committed scope."""
+
+    adapter = make_adapter(fake_pg_connection)
+    assert adapter.listing_covered("dexdb.shop") is True
+    assert adapter.listing_covered("dexdb.legacy") is True
+    assert adapter.listing_covered("other_db.shop") is False
+
+    scoped = make_adapter(fake_pg_connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.listing_covered("dexdb.shop") is True
+    assert scoped.listing_covered("dexdb.legacy") is False
+    assert scoped.listing_covered("dexdb.Shop") is False
+
+
 def test_a_boolean_column_gets_no_min_or_max(fake_pg_connection):
     """Postgres has no MIN(boolean), so asking for one refused the whole profile
     of Elementary's dbt_invocations (its full_refresh column, #1470)."""

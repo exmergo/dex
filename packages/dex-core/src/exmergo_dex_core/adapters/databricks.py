@@ -530,6 +530,17 @@ class DatabricksAdapter:
                 return True
         return False
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the resolved scopes this command's listing read covered
+        ``namespace`` — ``in_scope``'s pairing under warehouse spelling, not
+        its fold (#1661)."""
+
+        token = namespace.strip()
+        catalog, _, schema = token.partition(".")
+        return any(
+            c == catalog and (s is None or s == schema) for c, s in self._scopes()
+        )
+
     def _resolve_scopes(self) -> list[tuple[str, str | None]]:
         if not self.target.catalogs:
             # Nothing committed: every catalog the principal can see is the

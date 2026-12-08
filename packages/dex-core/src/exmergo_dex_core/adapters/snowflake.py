@@ -1315,6 +1315,17 @@ class SnowflakeAdapter:
         """Whether a dotted namespace lies inside this Snowflake scope (#984)."""
         return scope_within(namespace, self._scopes())
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the resolved scopes this command's listing read covered
+        ``namespace`` — the same prefix containment ``in_scope`` answers for
+        the committed allowlist, but exact: quoted identifiers keep case on
+        Snowflake, so a coverage verdict cannot fold (#1661)."""
+
+        entry = namespace.strip()
+        return any(
+            entry == scope or entry.startswith(scope + ".") for scope in self._scopes()
+        )
+
     def _resolve_scopes(self) -> list[str]:
         committed = self.target.databases
         if committed:
