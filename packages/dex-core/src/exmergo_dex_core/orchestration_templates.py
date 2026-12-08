@@ -107,8 +107,8 @@ class TemplateProblem:
     ``env_attribute`` (an allowed variable outside ``target``, ``project`` and
     ``schedule``), ``alias_cycle`` (a value that contains itself through a
     YAML alias), ``too_large`` (values that expand, through aliases, past
-    :data:`MAX_EXPANDED_VALUES`) and ``too_deep`` (values nested, through
-    aliases, deeper than :data:`MAX_NESTING_DEPTH`). The last three are found
+    :data:`MAX_EXPANDED_VALUES`) and ``too_deep`` (values nested deeper than
+    :data:`MAX_NESTING_DEPTH`, aliases followed). The last three are found
     before any walk.
     """
 

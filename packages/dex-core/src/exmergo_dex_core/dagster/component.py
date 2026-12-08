@@ -203,9 +203,8 @@ _REFUSALS = {
         "smaller"
     ),
     "too_deep": (
-        "defs.yaml nests, through YAML aliases, deeper than "
-        f"{MAX_NESTING_DEPTH} levels in `{{where}}`; a component file is far "
-        "shallower"
+        f"defs.yaml nests deeper than {MAX_NESTING_DEPTH} levels in "
+        "`{where}`, aliases followed; a component file is far shallower"
     ),
 }
 
@@ -800,7 +799,9 @@ def _host_pin() -> float | None:
 
     A variable that no longer holds what a load last wrote was set by the
     host (or by nobody yet), so it is read as the host's, and the loads
-    before it are forgotten.
+    before it are forgotten. A host that sets it to the value it already
+    holds changes nothing this can read, so a host pins its own cap before
+    the first deployment load, or passes it to the engine it builds.
     """
 
     current = os.environ.get(SESSION_CEILING_CAP_ENV)

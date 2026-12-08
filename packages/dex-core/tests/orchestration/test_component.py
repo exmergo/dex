@@ -1024,4 +1024,4 @@ def test_attributes_chained_past_the_depth_bound_are_refused_before_any_walk(
     anchors = ["&a0 {v: x}"] + [f"&a{i} {{v: *a{i - 1}}}" for i in range(1, 150)]
     lines.append(f"  store: {{backend: filesystem, deep: [{', '.join(anchors)}]}}")
     fixture.defs_yaml.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    assert "nests, through YAML aliases, deeper than" in _refusal(fixture)
+    assert "defs.yaml nests deeper than 100 levels" in _refusal(fixture)
