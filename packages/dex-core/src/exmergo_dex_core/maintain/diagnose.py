@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import command_args
 from ..cache import Dataset
+from ..guards.cost_guard import ConfirmationRequiredError
 from ..values_free import require_allowed
 from . import cause_kinds as ck
 from . import diagnose_kinds as dk
@@ -70,6 +71,7 @@ from .results import DiagnoseResult
 if TYPE_CHECKING:
     from ..adapters.base import Adapter
     from ..engine import DexEngine
+    from ..envelope import Cost
     from .drift import GrainPlan
     from .incidents import Incident
     from .snapshot import SemanticLayerSnapshot, Snapshot
@@ -106,13 +108,21 @@ def diagnose(
 
     require_allowed(engine.result_mode, COMMAND)
     history = _history(engine)
-    got = incident_sources.read(
-        engine,
-        objects,
-        invocations=invocations,
-        history=history,
-        command=COMMAND,
-    )
+    try:
+        got = incident_sources.read(
+            engine,
+            objects,
+            invocations=invocations,
+            history=history,
+            command=COMMAND,
+        )
+    except ConfirmationRequiredError as exc:
+        if exc.request is not None:
+            exc.request.data.setdefault("notes", []).append(
+                "This estimate covers the incident read. Diagnostic checks are "
+                "excluded because they depend on which incidents are open."
+            )
+        raise
     read = got.result
     warnings = list(read.warnings)
     notes = list(read.notes)
@@ -148,6 +158,7 @@ def diagnose(
 
     diagnoses: list[dict[str, Any]] = []
     checks_price: dict[str, Any] | None = None
+    checks_quote: Cost | None = None
     adapter: Adapter | None = None
     if open_incidents:
         manifest = got.manifest or {}
@@ -190,7 +201,7 @@ def diagnose(
         )
         if any(w.specs for w in work) or schedule is not None or arrival is not None:
             adapter = adapter_for()
-            checks_price = _confirm_all(
+            checks_price, checks_quote = _confirm_all(
                 engine,
                 adapter,
                 work,
@@ -232,7 +243,16 @@ def diagnose(
             for item in work
         )
 
+    cost = checks_quote or read.cost
+    if checks_quote is not None and read.price and read.price["estimate"] is not None:
+        # Keep the ceiling on the initial quote. The checks can see a smaller
+        # remaining budget after the incident read has settled.
+        cost = read.cost.model_copy(
+            update={"estimate": read.price["estimate"] + checks_quote.estimate}
+        )
+
     result = DiagnoseResult(
+        cost=cost,
         diagnoses=diagnoses,
         not_diagnosed=skipped,
         series={
@@ -696,7 +716,7 @@ def _confirm_all(
     warnings: list[str] | None = None,
     schedule: dk.SchedulePlan | None = None,
     arrival: dk.ArrivalPlan | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Cost | None]:
     """Plan every candidate's check, price them as one handshake, run them,
     and record each candidate's answer on its work item.
 
@@ -847,7 +867,7 @@ def _confirm_all(
     if arrival_alone is not None:
         price["arrival_offered"] = arrival_alone
     if not planned and schedule is None and arrival is None:
-        return price
+        return price, None
     if left is not None and estimate > left:
         # One confirmation covers the whole command: what the incident read
         # spent comes out of the same per-command ceiling, and checks that no
@@ -870,8 +890,8 @@ def _confirm_all(
                     check=GRAIN_CHECK,
                 )
             )
-        return price
-    command_args.billed_handshake(
+        return price, None
+    quote = command_args.billed_handshake(
         COMMAND,
         adapter,
         estimate,
@@ -905,6 +925,8 @@ def _confirm_all(
         ],
         axes=["grain"] if planned else [],
     )
+    if quote is not None:
+        price["estimate"] = quote.estimate
     if arrival is not None:
         dk.run_arrival(engine, adapter, arrival, COMMAND)
     if schedule is not None:
@@ -928,7 +950,7 @@ def _confirm_all(
         item.candidates.append(candidate)
         if candidate.status == "confirmed":
             item.next_steps.append(_repair_step(held_plan))
-    return price
+    return price, quote
 
 
 def _resolve(identifiers: Mapping[str, Any], spec: _Spec) -> str | None:

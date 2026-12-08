@@ -647,11 +647,11 @@ and takes each open incident to a cause, or to none.
   or grouping on a dimension is not traced, nor is a semantic model written
   inline under a model's `models:` entry, which the fingerprint does not read.
   Repo-only: no warehouse query.
-- **Priced.** The incident read prices its own statements first; the checks
-  are then priced together as one handshake before any probe runs, within
-  what the per-command ceiling has left after the read. Checks that do not
-  fit are offered (`scan_offered`, `price.checks.offered`), not asked for
-  again, and `data.spend` sums both phases.
+- **Priced.** The first confirmation quotes the incident read. Once Dex knows
+  which incidents are open, it prices their checks against the remaining command
+  budget. `cost.estimate` adds the estimates for the read and the checks that
+  ran. Checks that exceed the budget are offered (`scan_offered`,
+  `price.checks.offered`). `data.spend` sums what both phases billed.
 
 ## No value crosses into an incident
 

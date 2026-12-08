@@ -60,6 +60,7 @@ from .results import IncidentsResult
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
+    from ..envelope import Cost
 
 COMMAND = "maintain incidents"
 
@@ -221,6 +222,7 @@ def read(
         engine, project_dir, manifest, claims, window_size, steps, command
     )
     priced: dict[str, Any] | None = elementary.extra.pop("_price", None)
+    quote = elementary.extra.pop("_quote", None)
     opened = elementary.extra.pop("_adapter", None)
     warnings.extend(elementary.extra.pop("_warnings", []))
     dbt = _dbt(project_dir, manifest, claims, elementary.history, steps, notes)
@@ -292,6 +294,8 @@ def read(
     # part of it ran still reports what that part billed. Only then: an engine
     # held across commands keeps the last one's settled gate, which a call that
     # read files alone must not report as its own.
+    if quote is not None:
+        result.cost = quote
     if opened is not None:
         command_args.stamp_spend(result, opened)
         if priced is not None and result.price is not None:
@@ -800,7 +804,8 @@ def _read_elementary(
         _reraise_cost(exc)
         return _Source("refused", "catalog_unavailable", str(exc), base)
     try:
-        priced = _price(engine, adapter, plan, command)
+        priced, quote = _price(engine, adapter, plan, command)
+        base["_quote"] = quote
         # From here a refusal may follow spend, so it keeps what was priced.
         base["_price"] = priced
         read = reader.read_elementary(
@@ -913,7 +918,7 @@ def _command_advice(message: str) -> str:
 
 def _price(
     engine: DexEngine, adapter: Any, plan: Any, command: str = COMMAND
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Cost | None]:
     """Price every statement the read sends, and any profile the firewall needs
     first, as one handshake on the read's one adapter: on a billed connector an
     unconfirmed call raises the ask here, before any statement runs. A part
@@ -954,7 +959,7 @@ def _price(
             "firewall reads PII flags from the cache: this estimate covers "
             "profiling them first"
         )
-    command_args.billed_handshake(
+    quote = command_args.billed_handshake(
         command,
         adapter,
         total,
@@ -962,10 +967,10 @@ def _price(
         notes=notes,
     )
     return {
-        "estimate": total,
+        "estimate": quote.estimate if quote is not None else total,
         "per_statement": per_statement,
         "profile_estimate": profile_estimate if to_profile else None,
-    }
+    }, quote
 
 
 # --- dbt's run results ---------------------------------------------------------
