@@ -14,8 +14,9 @@ configured in ``defs.yaml``::
 What it applies, per entry the schedule file holds
 (:mod:`exmergo_dex_core.orchestration_schedule`):
 
-- ``on_cron``: ``AutomationCondition.on_cron(cron, cron_timezone=tz)``, which
-  ignores every dbt source no ``observation`` entry names. Nothing materializes
+- ``on_cron``: ``AutomationCondition.on_cron(cron, cron_timezone=tz) &
+  AutomationCondition.all_deps_blocking_checks_passed()``, which ignores every
+  dbt source no ``observation`` entry names. Nothing materializes
   or observes such a source, so it is never newly updated, and
   ``all_deps_updated_since_cron`` would never be true for the model reading it.
   An observed source stays in the condition, so its consumer still waits for
@@ -25,8 +26,14 @@ What it applies, per entry the schedule file holds
 - ``freshness``: ``FreshnessPolicy.cron`` for ``materialized_by``, in the
   entry's zone, and ``FreshnessPolicy.time_window`` for ``materialized_within``.
 - every dbt test's check is blocking exactly when the test's severity is
-  ``error``, so ``all_deps_blocking_checks_passed()`` stops its children and a
-  ``warn`` test never does.
+  ``error``, so the ``all_deps_blocking_checks_passed()`` in a child's
+  ``on_cron`` stops the child after the test fails, and a ``warn`` test never
+  does.
+
+The component file holds ``type`` and ``attributes`` only: ``post_processing``
+and ``template_vars_module`` refuse to load, since either could apply something
+beside the schedule. An ``{{ env.NAME }}`` template may stand only in
+``target``, ``project`` or ``schedule``.
 
 At load it writes the graph it built beside the schedule file
 (:data:`GRAPH_FILE`): each asset key, its dependency keys, and its entry as
@@ -47,6 +54,7 @@ target, and only Dex's own build selects it, in-process
 # annotations at runtime to build the attributes model.
 
 import json
+import logging
 import math
 import os
 import re
@@ -59,6 +67,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import dagster as dg
+import yaml
 from dagster.components.resolved.context import ResolutionContext
 from dagster.components.resolved.model import Resolver
 from dagster_dbt import DbtProject, DbtProjectComponent
@@ -103,6 +112,8 @@ DEV_BUILD = "dev_build"
 #: The graph file the component writes beside ``dex_schedule.yml``.
 GRAPH_FILE = "dex_schedule.graph.json"
 GRAPH_VERSION = 1
+
+_LOG = logging.getLogger(__name__)
 
 #: The environment variable that pins values-free mode for every Dex call.
 RESULT_MODE_ENV = "DEX_RESULT_MODE"
@@ -161,11 +172,67 @@ def _strings(value: Any, path: str) -> Iterator[tuple[str, str]]:
             yield from _strings(sub, f"{path}[{index}]")
 
 
+#: The attributes an ``{{ env.NAME }}`` template may stand in: where a
+#: deployment names its own target and paths. Anywhere else (a description, a
+#: tag, ``translation``) a variable's value would be shown in Dagster's UI.
+_ENV_TEMPLATE_ATTRIBUTES = ("target", "project", "schedule")
+
+#: Parts of a variable's name that read as a credential's, beyond what
+#: :func:`~exmergo_dex_core.envelope.secret_like` already reads: a DSN, a URL
+#: or a connection string carries one.
+_CREDENTIAL_PARTS = frozenset(
+    {"AUTH", "CONN", "CONNECTION", "DSN", "KEY", "PASS", "PWD", "URI", "URL"}
+)
+
+#: What a component file may hold beside ``attributes``. ``post_processing``
+#: would apply conditions or metadata after the schedule, and
+#: ``template_vars_module`` would add code to the template scope.
+_REFUSED_FILE_KEYS = ("post_processing", "template_vars_module")
+
+
+def _credential_name(name: str) -> bool:
+    return secret_like(name) or any(
+        part in _CREDENTIAL_PARTS for part in name.upper().split("_")
+    )
+
+
+def _component_file(context: Any) -> list[dict[str, Any]]:
+    """The documents of the ``defs.yaml`` the component is loaded from, or none
+    where it is constructed some other way."""
+
+    try:
+        path = Path(context.path)
+    except Exception:  # a load with no component file behind it
+        return []
+    if path.is_dir():
+        path = path / "defs.yaml"
+    if not path.is_file():
+        return []
+    try:
+        documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
+    except (OSError, yaml.YAMLError):
+        return []  # Dagster reads the same file, and refuses it in its own words
+    return [d for d in documents if isinstance(d, dict)]
+
+
+def _refuse_component_file(documents: list[dict[str, Any]]) -> None:
+    for document in documents:
+        for key in _REFUSED_FILE_KEYS:
+            if key in document:
+                raise DexComponentError(
+                    f"defs.yaml holds `{key}`; the Dex component takes `type` and "
+                    "`attributes` only, so nothing applies a condition, a policy "
+                    "or a template variable beside dex_schedule.yml"
+                )
+        _refuse_templates(document.get("attributes"))
+
+
 def _refuse_templates(attributes: Any) -> None:
     """Every template in ``defs.yaml``'s attributes is one this component
     allows: ``{{ context.project_root }}``, or ``{{ env.NAME }}`` for a Dex or
-    dbt variable that is not credential-like. Checked before Dagster renders
-    anything, and no refusal repeats the text it refused."""
+    dbt variable that is not credential-like, in ``target``, ``project`` or
+    ``schedule``. Checked before Dagster renders anything, and no refusal
+    repeats the text it refused."""
 
     raw = attributes.model_dump() if hasattr(attributes, "model_dump") else attributes
     for where, text in _strings(raw or {}, ""):
@@ -194,7 +261,7 @@ def _refuse_templates(attributes: Any) -> None:
             name = read.group(1)
             if (
                 not _TEMPLATE_ENV.fullmatch(name)
-                or secret_like(name)
+                or _credential_name(name)
                 or not is_env_name(name)
             ):
                 raise DexComponentError(
@@ -202,6 +269,12 @@ def _refuse_templates(attributes: Any) -> None:
                     "component does not allow: a template reads a DEX_ or DBT_ "
                     "variable that is not credential-like, and a credential is read "
                     "where it is used, never through defs.yaml"
+                )
+            if where.split(".", 1)[0].split("[", 1)[0] not in _ENV_TEMPLATE_ATTRIBUTES:
+                raise DexComponentError(
+                    f"attribute `{where}` reads an environment variable; a template "
+                    f"may read one only in {', '.join(_ENV_TEMPLATE_ATTRIBUTES)}, "
+                    "where a deployment names its own target and paths"
                 )
 
 
@@ -222,32 +295,51 @@ def _store_options(store: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         raise DexComponentError(
             "attribute `store` names its backend: {backend: <name>, ...}"
         )
-    options: dict[str, Any] = {}
-    for key, value in store.items():
-        if key == "backend":
-            continue
-        if secret_like(str(key)):
-            raise DexComponentError(
-                f"attribute `store.{key}` reads as a credential; a store's secret is "
-                "read from the environment where it is used: name the variable with "
-                "an option ending in _env"
-            )
-        if str(key).endswith("_env"):
-            if not is_env_name(value):
-                raise DexComponentError(
-                    f"attribute `store.{key}` names an environment variable, in upper "
-                    "case, digits and underscores; what is written there is not "
-                    "one, and may be a credential, so set it in the environment and "
-                    "name the variable here"
-                )
-        elif isinstance(value, str) and "://" in value:
-            raise DexComponentError(
-                f"attribute `store.{key}` reads as a connection string, which may "
-                "carry a credential; name the variable that holds it with an "
-                "option ending in _env"
-            )
-        options[str(key)] = value
+    options = {str(k): v for k, v in store.items() if k != "backend"}
+    _refuse_store_credentials(options, "store")
     return backend.strip(), options
+
+
+#: Text that reads as a connection string, which carries its credential: a URL
+#: with a scheme, or libpq's keyword form.
+_CONNECTION_TEXT = re.compile(r"://|\b(?:password|passwd|pwd)\s*=", re.IGNORECASE)
+
+
+def _refuse_store_credentials(value: Any, where: str) -> None:
+    """Refuse a credential anywhere in the store's options, nested mappings and
+    lists included, without repeating it. An option ending in ``_env`` holds a
+    variable's name; any other option whose name reads as a credential's, or
+    whose text reads as a connection string, is refused."""
+
+    if isinstance(value, Mapping):
+        for key, sub in value.items():
+            name = str(key)
+            at = f"{where}.{name}"
+            if name.endswith("_env"):
+                if not is_env_name(sub):
+                    raise DexComponentError(
+                        f"attribute `{at}` names an environment variable, in upper "
+                        "case, digits and underscores; what is written there is "
+                        "not one, and may be a credential, so set it in the "
+                        "environment and name the variable here"
+                    )
+                continue
+            if _credential_name(name):
+                raise DexComponentError(
+                    f"attribute `{at}` reads as a credential; a store's secret is "
+                    "read from the environment where it is used: name the variable "
+                    "with an option ending in _env"
+                )
+            _refuse_store_credentials(sub, at)
+    elif isinstance(value, (list, tuple)):
+        for index, sub in enumerate(value):
+            _refuse_store_credentials(sub, f"{where}[{index}]")
+    elif isinstance(value, str) and _CONNECTION_TEXT.search(value):
+        raise DexComponentError(
+            f"attribute `{where}` reads as a connection string, which may carry a "
+            "credential; name the variable that holds it with an option ending in "
+            "_env"
+        )
 
 
 # --- the component -------------------------------------------------------------------
@@ -321,6 +413,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
     def load(
         cls, attributes: "BaseModel | None", context: dg.ComponentLoadContext
     ) -> "DexDbtProjectComponent":
+        # The whole component file, not only the attributes Dagster hands over:
+        # `post_processing` is resolved by Dagster itself, with the same scope.
+        _refuse_component_file(_component_file(context))
         _refuse_templates(attributes)
         component = super().load(attributes, context)
         component._prepare(load_mode())
@@ -385,7 +480,22 @@ class DexDbtProjectComponent(DbtProjectComponent):
             backend, options = config.cache.backend, dict(config.cache.options)
         else:
             backend, options = _store_options(self.store)
-        store = build_store(backend, StoreContext(repo_root=str(root), options=options))
+        refused: str | None = None
+        try:
+            store = build_store(
+                backend, StoreContext(repo_root=str(root), options=options)
+            )
+        except Exception as error:
+            refused = type(error).__name__
+        if refused is not None:
+            # A backend's own message may repeat an option it was handed. Raised
+            # outside the handler, so the error does not even sit behind this one
+            # as its context, where anything walking the chain would print it.
+            raise DexComponentError(
+                f"the store backend '{backend}' refused to build ({refused}); its "
+                "message is withheld, since it may repeat an option. Build it with "
+                "the same options outside Dagster to read it"
+            )
         cap = _session_cap(config)
         if mode == DEPLOYMENT:
             os.environ[RESULT_MODE_ENV] = ResultMode.VALUES_FREE.value
@@ -593,9 +703,20 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> None:
         text = json.dumps(self.graph(definitions, manifest, project), indent=2) + "\n"
         path = self.graph_path
-        if path.is_file() and path.read_text(encoding="utf-8") == text:
-            return
-        path.write_text(text, encoding="utf-8", newline="\n")
+        try:
+            if path.is_file() and path.read_text(encoding="utf-8") == text:
+                return
+            path.write_text(text, encoding="utf-8", newline="\n")
+        except OSError as error:
+            # A deployed code location may run on a read-only file system. The
+            # graph is for a plan, which reads it where it was written, so failing
+            # to write it never stops the code location loading.
+            _LOG.warning(
+                "the Dex component could not write %s (%s); the code location "
+                "loads, and a plan reads the last graph written",
+                path.name,
+                type(error).__name__,
+            )
 
 
 # --- helpers -------------------------------------------------------------------------
@@ -710,8 +831,12 @@ def _condition(
     entry: ScheduleEntry, unobserved: dg.AssetSelection | None
 ) -> dg.AutomationCondition | None:
     if entry.trigger == "on_cron":
-        condition = dg.AutomationCondition.on_cron(
-            entry.cron, cron_timezone=entry.tz or "UTC"
+        # The trigger, stopped by a parent's failed blocking check: on_cron alone
+        # waits only for its parents to update, and a parent whose
+        # error-severity test failed has updated.
+        condition = (
+            dg.AutomationCondition.on_cron(entry.cron, cron_timezone=entry.tz or "UTC")
+            & dg.AutomationCondition.all_deps_blocking_checks_passed()
         )
         return condition if unobserved is None else condition.ignore(unobserved)
     if entry.trigger == "downstream":

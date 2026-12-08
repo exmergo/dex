@@ -113,6 +113,17 @@ def _refusal(fixture: OrchestrationFixture) -> str:
     return str(raised.value)
 
 
+def _applied(cron: str):
+    """What an ``on_cron`` entry in Europe/Rome applies, before the ignore."""
+
+    import dagster as dg
+
+    return (
+        dg.AutomationCondition.on_cron(cron, cron_timezone=ROME)
+        & dg.AutomationCondition.all_deps_blocking_checks_passed()
+    )
+
+
 def _unobserved_selection():
     import dagster as dg
 
@@ -144,13 +155,13 @@ def test_the_clean_schedule_loads_and_each_asset_carries_its_condition(loaded):
     specs = _specs(definitions)
     ignore = _unobserved_selection()
     assert specs["stg_orders"].automation_condition == (
-        dg.AutomationCondition.on_cron("0 5 * * *", ROME).ignore(ignore)
+        _applied("0 5 * * *").ignore(ignore)
     )
     assert specs["stg_shipments"].automation_condition == (
-        dg.AutomationCondition.on_cron("0 5 * * *", ROME).ignore(ignore)
+        _applied("0 5 * * *").ignore(ignore)
     )
     assert specs[CHILD_MODEL].automation_condition == (
-        dg.AutomationCondition.on_cron("30 6 * * *", ROME).ignore(ignore)
+        _applied("30 6 * * *").ignore(ignore)
     )
     assert specs["stg_order_items"].automation_condition == (
         dg.AutomationCondition.any_downstream_conditions()
@@ -200,9 +211,10 @@ def test_without_it_the_condition_and_the_policy_carry_the_entrys_zone(loaded):
     _, definitions = loaded("scheduled")
     spec = _specs(definitions)["stg_shipments"]
     assert spec.automation_condition == (
-        dg.AutomationCondition.on_cron("0 5 * * *", cron_timezone=ROME).ignore(
-            _unobserved_selection()
-        )
+        (
+            dg.AutomationCondition.on_cron("0 5 * * *", cron_timezone=ROME)
+            & dg.AutomationCondition.all_deps_blocking_checks_passed()
+        ).ignore(_unobserved_selection())
     )
     policy = spec.freshness_policy
     assert type(policy).__name__ == "CronFreshnessPolicy"
@@ -229,9 +241,10 @@ def test_an_on_cron_entry_is_exactly_its_condition_when_every_source_is_observed
     )
     specs = _specs(load_definitions(fixture))
     # Nothing is left unobserved, so nothing is ignored: the condition is
-    # exactly the entry's.
+    # exactly the entry's cron in its zone, stopped by a failed blocking check.
     assert specs["stg_orders"].automation_condition == (
         dg.AutomationCondition.on_cron("0 5 * * *", cron_timezone=ROME)
+        & dg.AutomationCondition.all_deps_blocking_checks_passed()
     )
     assert specs["stg_order_items"].automation_condition == (
         dg.AutomationCondition.any_downstream_conditions()
@@ -339,39 +352,61 @@ def test_a_graph_naming_the_bare_base_name_fails_the_check(loaded):
 # --- blocking -------------------------------------------------------------------------
 
 
-def _child_blocked(definitions) -> bool:
-    """Materialize ``stg_order_items`` (its unique test fails on the demo's data),
-    then ask whether its child passes ``all_deps_blocking_checks_passed()``."""
+def _child_runs_on_its_tick(definitions) -> int:
+    """With the child's condition as the component applied it: evaluate before
+    its 06:30 Europe/Rome tick, materialize ``stg_order_items`` (its unique test
+    fails on the demo's data), evaluate after the tick, and return how many
+    times the child was requested."""
 
     import dagster as dg
 
-    definitions = definitions.map_resolved_asset_specs(
-        func=lambda spec: spec.replace_attributes(
-            automation_condition=(
-                dg.AutomationCondition.all_deps_blocking_checks_passed()
-            )
-        ),
-        selection=[CHILD_MODEL],
-    )
     job = definitions.resolve_implicit_global_asset_job_def()
+    selection = dg.AssetSelection.assets(CHILD_MODEL)
     with dg.DagsterInstance.ephemeral() as instance:
+        before = dg.evaluate_automation_conditions(
+            defs=definitions,
+            instance=instance,
+            asset_selection=selection,
+            evaluation_time=datetime(2026, 1, 5, 5, 0, tzinfo=UTC),
+        )
         job.execute_in_process(
             instance=instance,
             asset_selection=[dg.AssetKey("stg_order_items")],
             raise_on_error=False,
         )
-        result = dg.evaluate_automation_conditions(
+        after = dg.evaluate_automation_conditions(
             defs=definitions,
             instance=instance,
-            asset_selection=dg.AssetSelection.assets(CHILD_MODEL),
+            asset_selection=selection,
+            evaluation_time=datetime(2026, 1, 5, 5, 45, tzinfo=UTC),
+            cursor=before.cursor,
         )
-        return result.get_num_requested(dg.AssetKey(CHILD_MODEL)) == 0
+        return after.get_num_requested(dg.AssetKey(CHILD_MODEL))
 
 
 def test_an_error_severity_test_blocks_its_children(loaded):
     _, definitions = loaded("scheduled_error")
     assert _check_specs(definitions)[DUPLICATED_KEY_TEST].blocking
-    assert _child_blocked(definitions)
+    assert _child_runs_on_its_tick(definitions) == 0
+
+
+def test_without_the_blocking_condition_the_failed_parent_does_not_stop_the_child(
+    loaded,
+):
+    # The break case: the same failure, the child's condition without
+    # all_deps_blocking_checks_passed(). The parent updated, so on_cron fires.
+    import dagster as dg
+
+    _, definitions = loaded("scheduled_error")
+    unblocked = definitions.map_resolved_asset_specs(
+        func=lambda spec: spec.replace_attributes(
+            automation_condition=dg.AutomationCondition.on_cron(
+                "30 6 * * *", ROME
+            ).ignore(_unobserved_selection())
+        ),
+        selection=[CHILD_MODEL],
+    )
+    assert _child_runs_on_its_tick(unblocked) == 1
 
 
 def test_a_warn_severity_test_never_blocks(loaded):
@@ -379,7 +414,7 @@ def test_a_warn_severity_test_never_blocks(loaded):
     checks = _check_specs(definitions)
     assert not checks[DUPLICATED_KEY_TEST].blocking
     assert checks["unique_stg_orders_order_id"].blocking
-    assert not _child_blocked(definitions)
+    assert _child_runs_on_its_tick(definitions) == 1
 
 
 # --- templates ------------------------------------------------------------------------
@@ -545,12 +580,11 @@ def _ticks(definitions, *, select: str) -> Iterator:
 
 
 def test_without_the_ignore_a_consumer_of_an_unobserved_source_never_runs(loaded):
-    import dagster as dg
 
     _, definitions = loaded("scheduled")
     plain = definitions.map_resolved_asset_specs(
         func=lambda spec: spec.replace_attributes(
-            automation_condition=dg.AutomationCondition.on_cron("0 5 * * *", ROME)
+            automation_condition=_applied("0 5 * * *")
         ),
         selection=["stg_orders"],
     )
@@ -701,6 +735,10 @@ def test_a_store_names_its_secret_by_variable_and_never_reads_it(
         {"backend": "filesystem", "dsn_env": "postgresql://user:pw@host/db"},
         {"backend": "filesystem", "dsn": "postgresql://user:pw@host/db"},
         {"backend": "filesystem", "password": "hunter2-not-real"},
+        {"backend": "filesystem", "pwd": "hunter2-not-real"},
+        {"backend": "filesystem", "conninfo": "host=db password=hunter2-not-real"},
+        {"backend": "filesystem", "options": {"password": "hunter2-not-real"}},
+        {"backend": "filesystem", "hosts": ["postgresql://user:pw@host/db"]},
     ],
 )
 def test_a_literal_credential_in_store_is_refused_without_repeating_it(
@@ -712,3 +750,95 @@ def test_a_literal_credential_in_store_is_refused_without_repeating_it(
     assert "credential" in refused
     assert "pw@host" not in refused
     assert "hunter2" not in refused
+
+
+def echoing_store(context):
+    """A store factory whose refusal repeats an option it was handed, as a
+    third-party backend's may."""
+
+    raise RuntimeError(f"cannot reach {context.options['host']}")
+
+
+def test_a_backends_own_refusal_is_withheld(built, tmp_path):
+    fixture = _copy(built("scheduled"), tmp_path)
+    backend = f"{__name__}:echoing_store"
+    _set_attributes(fixture, store={"backend": backend, "host": "hidden-x.internal"})
+    refused = _refusal(fixture)
+    assert f"the store backend '{backend}' refused to build" in refused
+    assert "hidden-x" not in refused
+
+
+# --- the rest of the component file (cold review) ----------------------------------
+
+
+def _set_file_key(fixture: OrchestrationFixture, key: str, value) -> None:
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
+    document[key] = value
+    fixture.defs_yaml.write_text(yaml.safe_dump(document, sort_keys=False))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        (
+            "post_processing",
+            {"assets": [{"target": "*", "attributes": {"tags": {"team": "data"}}}]},
+        ),
+        ("template_vars_module", ".template_vars"),
+    ],
+)
+def test_a_component_file_holding_more_than_its_attributes_is_refused(
+    built, tmp_path, key, value
+):
+    fixture = _copy(built("scheduled"), tmp_path)
+    # A module that exists: Dagster imports it before the component loads.
+    (fixture.defs_yaml.parent / "template_vars.py").write_text(
+        "import dagster as dg\n\n\n@dg.template_var\ndef team():\n    return 'data'\n",
+        encoding="utf-8",
+    )
+    _set_file_key(fixture, key, value)
+    refused = _refusal(fixture)
+    assert f"defs.yaml holds `{key}`" in refused
+
+
+def test_the_component_file_with_type_and_attributes_alone_loads(loaded):
+    fixture, _ = loaded("scheduled")
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
+    assert set(document) == {"type", "attributes"}
+
+
+@pytest.mark.parametrize(
+    "translation",
+    [
+        {"description": "{{ env.DBT_TARGET }}"},
+        {"description": "{{ env.DEX_STORE_DSN }}"},
+    ],
+)
+def test_an_env_template_outside_target_project_and_schedule_is_refused(
+    built, tmp_path, monkeypatch, translation
+):
+    monkeypatch.setenv("DBT_TARGET", DEPLOY_TARGET)
+    monkeypatch.setenv("DEX_STORE_DSN", "postgresql://user:pw@host/db")
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, translation=translation)
+    refused = _refusal(fixture)
+    assert "DexComponentError" in refused
+    assert "pw@host" not in refused
+
+
+@pytest.mark.parametrize("name", ["DBT_DSN", "DEX_STORE_URL", "DBT_PASS", "DEX_KEY"])
+def test_a_dex_or_dbt_variable_named_as_a_credential_is_refused(built, tmp_path, name):
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, target="{{ env." + name + " }}")
+    assert "does not allow" in _refusal(fixture)
+
+
+def test_a_graph_file_that_cannot_be_written_does_not_stop_the_load(built, tmp_path):
+    fixture = _copy(built("scheduled"), tmp_path)
+    graph = fixture.orchestration_dir / GRAPH
+    if graph.exists():
+        graph.unlink()
+    graph.mkdir()  # writing a file there fails, as on a read-only file system
+    definitions = load_definitions(fixture)
+    assert "stg_orders" in _specs(definitions)
+    assert graph.is_dir()

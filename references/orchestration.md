@@ -177,8 +177,9 @@ attributes:
 
 What it applies to each model an entry names:
 
-- `on_cron`: `AutomationCondition.on_cron(cron, cron_timezone=tz)`, with
-  `.ignore()` over every dbt source that no `observation` entry names. Nothing
+- `on_cron`: `AutomationCondition.on_cron(cron, cron_timezone=tz) &
+  AutomationCondition.all_deps_blocking_checks_passed()`, with `.ignore()` over
+  every dbt source that no `observation` entry names. Nothing
   materializes or observes such a source, so it is never newly updated, and
   `on_cron`'s `all_deps_updated_since_cron` would never be true for a model
   reading it. An observed source stays in the condition, so its consumer still
@@ -193,8 +194,10 @@ What it applies to each model an entry names:
   policy Dagster's own validation refuses (a lower bound longer than the
   deadline's interval) refuses to load, naming the entry.
 - every dbt test's check is blocking exactly when the test's `severity` is
-  `error` (the default), so `all_deps_blocking_checks_passed()` stops its
-  children after a failure, and a `warn` test never does.
+  `error` (the default). `on_cron` alone waits only for a parent to update, and
+  a parent whose error-severity test failed has updated, so it is the
+  `all_deps_blocking_checks_passed()` in a child's condition that stops the
+  child after the failure; a `warn` test never stops it.
 
 An entry naming a model or source the manifest does not have refuses to load,
 naming it.
@@ -207,24 +210,36 @@ each blocks; each source's key and entry text; the unobserved sources; and the
 schedule file's digest. Text as written, never a parsed condition or policy, so
 the file cannot become a second reader that disagrees with the first, and a
 plan reads it with no Dagster import and no connection. It is rewritten only
-when it changes.
+when it changes, and a write that fails (a read-only file system in a deployed
+code location) is logged as a warning and never stops the load.
 
 **What it never does:** derive anything at load, call a Dex write verb, or read
 a value from the warehouse.
 
-**Templates.** The attributes may hold `{{ context.project_root }}` and
-`{{ env.NAME }}` where `NAME` is a `DEX_` or `DBT_` variable that is not
-credential-like; any other template (another variable, a block, a filter, the
-deprecated `{{ project_root }}`) refuses to load, without repeating it. That is
-how a deployment sets its own dbt target without its own `defs.yaml`.
+**Templates.** The attributes may hold `{{ context.project_root }}`, and, in
+`target`, `project` or `schedule` only, `{{ env.NAME }}` where `NAME` is a
+`DEX_` or `DBT_` variable that is not credential-like (no part of it reads as a
+password, token, key, DSN, URL or connection). Any other template (another
+variable, a variable anywhere else, such as a `translation` description that
+Dagster's UI would show, a block, a filter, the deprecated
+`{{ project_root }}`) refuses to load, without repeating it. That is how a
+deployment sets its own dbt target without its own `defs.yaml`. The component
+file holds `type` and `attributes` only: `post_processing` and
+`template_vars_module` refuse to load, since either could apply a condition or a
+template variable beside the schedule. Dagster imports a `template_vars_module`
+before the component is asked to load, so the refusal stops the code location
+loading; it does not stop that module's import.
 
 **At load** the component builds an engine in values-free mode, under the
 lower of the committed `budget.session_ceiling` and any cap the host already
 pinned, on the store `store` names (`backend` and the backend's non-secret
 options; the repository's `cache.backend` where it is left out). A secret is
 named by an option ending in `_env`, which holds a variable's name and is read
-where the backend runs; a literal connection string, or a credential-like
-option name, is refused without being repeated. In a `deployment` load it also
+where the backend runs; a connection string (a URL, or libpq's
+`password=` form) or a credential-like option name, at any depth of the options,
+is refused without being repeated, and a backend that refuses to build is named
+with its message withheld, since it may repeat an option. In a `deployment`
+load it also
 sets `DEX_RESULT_MODE=values_free` and `DEX_SESSION_CEILING_CAP` for the
 process, so any engine built in it inherits both.
 
