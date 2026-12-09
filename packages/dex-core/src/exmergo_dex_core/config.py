@@ -69,6 +69,7 @@ PROD_PARTS: dict[str, tuple[int, ...]] = {
     "redshift": (1,),
     "clickhouse": (1,),
     "trino": (2,),
+    "motherduck": (1,),
 }
 
 _PROD_SPELLING = {
@@ -80,6 +81,7 @@ _PROD_SPELLING = {
     "redshift": "a schema",
     "clickhouse": "a database",
     "trino": "catalog.schema",
+    "motherduck": "a schema, such as main",
 }
 
 
@@ -763,6 +765,111 @@ class TrinoTarget(BaseModel):
             cat, sc = value.split(".", 1)
             object.__setattr__(self, "dev_catalog", cat)
             object.__setattr__(self, "dev_schema", sc)
+
+
+class MotherDuckMirror(BaseModel):
+    """Where ``dex mirror`` writes its local copy (#1793): a path relative to
+    the repository root, named ``<database>.duckdb`` so the copy's three-part
+    identifiers match the live database's. That it resolves inside the
+    repository, symlinks included, is checked when the mirror is written,
+    since only then is the root known."""
+
+    path: str
+
+
+class MotherDuckTarget(BaseModel):
+    """Non-secret MotherDuck connection target (#822). The token is never here:
+    it is read from ``MOTHERDUCK_TOKEN`` or ``motherduck_token`` in the
+    environment, and Dex refuses before opening anything when neither is set,
+    because the extension would otherwise start an interactive browser login.
+
+    ``database`` is one database, or a share attached to the workspace under
+    an alias, spelled as a plain identifier: nothing here can add a connection
+    option. ``schemas`` is the source allowlist inside it. ``dev`` is the
+    schema dbt builds into inside the local mirror, never on MotherDuck.
+    ``instance`` is the size of the instance Dex's token runs on (the
+    read-scaling size for a read-scaling token), declared because a
+    read-scaling token cannot discover it; it decides how a command is priced.
+    ``read_from`` is where ``explore`` and ``maintain`` read: ``live`` (the
+    default) is MotherDuck, priced; ``mirror`` is the local copy, free and as
+    old as its last refresh. dbt runs on the mirror under either.
+    """
+
+    database: str
+    schemas: list[str] = Field(default_factory=list)
+    #: The schema dbt builds into inside the local mirror (#1793).
+    dev: str | None = "dbt_dev"
+    #: Where the project's models build in production on MotherDuck (#1462).
+    #: Catalog metadata only, never rows, never a build.
+    prod: str | None = None
+    instance: str = "pulse"
+    cooldown_seconds: int | None = None
+    compute_unit_price_usd: float | None = None
+    memory_limit: str = "2GB"
+    threads: int = 4
+    mirror: MotherDuckMirror | None = None
+    read_from: Literal["live", "mirror"] = "live"
+
+    @model_validator(mode="after")
+    def _check_target(self) -> MotherDuckTarget:
+        from .motherduck_pricing import COOLDOWN_RANGE, DATABASE_NAME, INSTANCES
+
+        database = self.database.strip()
+        if not DATABASE_NAME.fullmatch(database):
+            raise ValueError(
+                "motherduck.database is a plain identifier: the name of one "
+                "database, or the alias a share is attached under. It never "
+                "carries md:, a share URL, or connection options"
+            )
+        self.database = database
+        for schema in self.schemas:
+            if not DATABASE_NAME.fullmatch(schema.strip()):
+                raise ValueError(
+                    f"motherduck.schemas entries are plain schema names, got '{schema}'"
+                )
+        self.schemas = [schema.strip() for schema in self.schemas]
+        if self.instance not in INSTANCES:
+            raise ValueError(
+                f"motherduck.instance must be one of {', '.join(INSTANCES)}, "
+                f"got '{self.instance}'"
+            )
+        if self.cooldown_seconds is not None:
+            if self.instance == "pulse":
+                raise ValueError(
+                    "motherduck.cooldown_seconds does not apply to a pulse "
+                    "instance, which bills per query and has no cooldown. "
+                    "Remove it, or set the instance size the token runs on"
+                )
+            low, high = COOLDOWN_RANGE
+            if not low <= self.cooldown_seconds <= high:
+                raise ValueError(
+                    f"motherduck.cooldown_seconds is between {low} and {high}, "
+                    f"got {self.cooldown_seconds}"
+                )
+        self.dev = check_dev("motherduck", self.dev)
+        self.prod = check_prod("motherduck", self.prod, self.dev)
+        if self.mirror is not None:
+            raw = self.mirror.path.strip()
+            pure = PurePosixPath(raw.replace("\\", "/"))
+            if not raw or pure.is_absolute() or re.match(r"^[A-Za-z]:", raw):
+                raise ValueError(
+                    "motherduck.mirror.path is relative to the repository root"
+                )
+            if pure.name != f"{self.database}.duckdb":
+                raise ValueError(
+                    f"motherduck.mirror.path is named {self.database}.duckdb, so "
+                    "the copy's identifiers match the live database's, got "
+                    f"'{pure.name}'"
+                )
+        return self
+
+    @property
+    def mirror_relative(self) -> str:
+        """The mirror's path relative to the repository root."""
+
+        if self.mirror is not None:
+            return self.mirror.path.strip()
+        return f".dex/mirror/{self.database}.duckdb"
 
 
 class QueryLimits(BaseModel):
@@ -2330,6 +2437,7 @@ class DexConfig(BaseModel):
     redshift: RedshiftTarget | None = None
     clickhouse: ClickHouseTarget | None = None
     trino: TrinoTarget | None = None
+    motherduck: MotherDuckTarget | None = None
     dbt_target: str | None = None
     # The dbt target the project's production runs use (#1462, #1481): the
     # production counterpart of `dbt_target`, beside each connector's `prod`

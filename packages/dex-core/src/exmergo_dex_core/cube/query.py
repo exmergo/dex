@@ -54,6 +54,7 @@ CUBE_CONNECTORS: dict[str, tuple[str, str]] = {
 #: Why each connector outside :data:`CUBE_CONNECTORS` is refused, by name.
 UNSUPPORTED_CONNECTORS: dict[str, str] = {
     "databricks": "its rendered SQL has no reviewed golden yet",
+    "motherduck": "its rendered SQL has no reviewed golden yet",
 }
 
 # Dialects whose string literals take a backslash escape, for the scanner that

@@ -25,6 +25,8 @@ This module is the only place in the engine that knows these file names.
 from __future__ import annotations
 
 import json
+import os
+import sys
 import tempfile
 import threading
 import time
@@ -115,6 +117,40 @@ except ImportError:  # Windows
     def _unlock_descriptor(handle) -> None:
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+
+#: Win32 access and disposition flags for :func:`_append_line`.
+_FILE_APPEND_DATA = 0x0004
+_FILE_SHARE_ALL = 0x0007  # read, write and delete
+_OPEN_ALWAYS = 4
+
+
+def _append_line(path: Path, line: str) -> None:
+    """Append one whole line to ``path``, safely beside another process doing
+    the same.
+
+    POSIX ``O_APPEND`` moves to the end and writes as one step, so two
+    processes' lines never land on each other. Windows' C runtime emulates it
+    with a seek and then a write, and a second process writing in between is
+    overwritten: a spend row lost, a day's spend under-counted. A handle opened
+    with append access only (``FILE_APPEND_DATA``) has the system put every
+    write at the end as one step, so each line is written through one there.
+    """
+
+    data = line.encode("utf-8")
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+
+        handle = _winapi.CreateFile(
+            str(path), _FILE_APPEND_DATA, _FILE_SHARE_ALL, 0, _OPEN_ALWAYS, 0, 0
+        )
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+        with os.fdopen(fd, "wb", buffering=0) as stream:
+            stream.write(data)
+        return
+    with path.open("ab", buffering=0) as stream:
+        stream.write(data)
 
 
 @contextmanager
@@ -506,5 +542,4 @@ class FilesystemStore:
     def _append(self, document: Document, entry: dict) -> None:
         self.dex_dir.mkdir(parents=True, exist_ok=True)
         path = self.dex_dir / _DOCUMENT_FILES[document]
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry) + "\n")
+        _append_line(path, json.dumps(entry) + "\n")

@@ -283,6 +283,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "maintain-incidents": (  # 157s
         "tests/maintain/test_elementary_incidents.py",
         "tests/maintain/test_incident_sources.py",
+        "tests/maintain/test_dagster_incidents.py",
     ),
     "maintain-coverage": (  # 134s
         "tests/maintain/test_coverage_refresh.py",

@@ -1,6 +1,6 @@
 """``dex maintain incidents``: the incidents the sources hold, read and priced (#1472).
 
-Two sources feed the one fold (:func:`~.incidents.fold_incidents`), in this
+Three sources feed the one fold (:func:`~.incidents.fold_incidents`), in this
 precedence, which is the fold's tie-break between sources failing in the run that
 opens an incident:
 
@@ -19,6 +19,13 @@ opens an incident:
    the same invocation, or the place after the window where it started later; a run
    that is neither is reported and left out of the fold, since it has no place in
    the order.
+3. **Dagster's run history** (:mod:`.dagster_runs`, :mod:`.dagster_incidents`,
+   #1732), where ``orchestration.instance.url`` names an instance: its newest
+   runs, as many as ``invocations``, read through its GraphQL API with each check
+   execution of a dbt test an observation and each run's commit from two named
+   tags. A run Elementary recorded (by ``job_run_id``) is that invocation:
+   Elementary's row stands and Dagster supplies the commit. No instance is
+   ``missing``, never an empty history.
 
 Each source works alone and each is reported under ``sources`` as ``read``,
 ``missing`` or ``refused``, with a reason code for the last two. A schema
@@ -41,12 +48,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+
+import yaml
 
 from .. import command_args
 from ..errors import RequestError
@@ -70,9 +80,10 @@ MAX_INVOCATIONS = 2000
 
 ELEMENTARY = "elementary"
 DBT_RUN_RESULTS = "dbt_run_results"
+DAGSTER = "dagster"
 
 #: Every source, in the precedence the fold reads them in.
-SOURCES: tuple[str, ...] = (ELEMENTARY, DBT_RUN_RESULTS)
+SOURCES: tuple[str, ...] = (ELEMENTARY, DBT_RUN_RESULTS, DAGSTER)
 
 SourceStatus = Literal["read", "missing", "refused"]
 
@@ -90,7 +101,11 @@ SourceStatus = Literal["read", "missing", "refused"]
 #: refused a statement of the read, its words masked) or ``firewall_refused``.
 #: A cost refusal (a confirmation, a budget, a ceiling) is the command's and is
 #: raised, never a status. dbt's run results: ``no_project``, ``no_manifest``
-#: and the adapter's own codes (:mod:`.run_results_incidents`).
+#: and the adapter's own codes (:mod:`.run_results_incidents`). Dagster:
+#: ``instance_unconfigured`` (missing: no ``orchestration.instance.url``), and
+#: the reader's own codes, refused (:mod:`.dagster_runs`: ``token_missing``,
+#: ``unreachable``, ``token_refused``, ``schema_unrecognised``,
+#: ``instance_error``).
 
 #: The two tables the reader reads, as the package's models name them.
 _TABLES = ("dbt_invocations", "elementary_test_results")
@@ -152,6 +167,27 @@ def incidents(
 
 
 @dataclass(frozen=True)
+class ExtraSource:
+    """A source a library caller read itself and hands the fold, under its own
+    name: the observations it made and the runs it holds.
+
+    The Dagster diagnosis sensor (#1730) builds one from a check's evaluations
+    in the Dagster instance. Each observation's subject is re-keyed by the
+    manifest's claims, as every other source's is, so a claim-keyed test is the
+    same subject whichever source saw it.
+    """
+
+    name: str
+    observations: tuple[Observation, ...]
+    history: SourceHistory
+
+
+#: Why Elementary and dbt's run results were not read when a caller's own
+#: source was folded alone (``exclusive``).
+SUPERSEDED = "superseded_by_extra"
+
+
+@dataclass(frozen=True)
 class IncidentRead:
     """What one read of the sources returns: the command's result, and for a
     caller that goes on from it (``maintain diagnose``, #1475) the fold itself,
@@ -173,20 +209,36 @@ def read(
     invocations: int | None = None,
     history: CommitHistory | None = None,
     command: str = COMMAND,
+    extra: Sequence[ExtraSource] = (),
+    exclusive: bool = False,
+    manifest: Mapping[str, Any] | None = None,
 ) -> IncidentRead:
     """The read :func:`incidents` reports, with the fold kept.
 
     ``history`` is handed to the fold, so each incident's ``onset`` carries
     the commits it spans (#1467). ``command`` names the caller on the cost
     gate's ask, so a confirmation names the command that asked.
+
+    ``extra`` folds sources the caller read itself beside the two this module
+    reads; with ``exclusive`` they are folded alone, and Elementary and dbt's
+    run results are reported ``missing`` with :data:`SUPERSEDED`, read not at
+    all, so the read spends nothing. ``manifest`` is the manifest the caller
+    already holds (a Dagster component's, whose dbt runs leave none in the
+    project's target path), used in place of the newest one on disk.
     """
+
+    if exclusive and not extra:
+        raise ValueError("an exclusive read needs at least one extra source")
 
     window_size = check_invocations(invocations)
     warnings: list[str] = []
     notes: list[str] = []
     steps: list[dict[str, str]] = []
 
-    project_dir, manifest, why = _project(engine)
+    project_dir, on_disk, why = _project(engine)
+    if manifest is not None and project_dir is not None:
+        on_disk = dict(manifest)
+    manifest = on_disk
     if project_dir is None or manifest is None:
         code = "no_project" if project_dir is None else "no_manifest"
         if project_dir is not None:
@@ -204,7 +256,7 @@ def read(
             project_dir=project_dir,
         )
 
-    claims, over_long = _bounded_claims(manifest)
+    claims, over_long = bounded_claims(manifest)
     if over_long:
         warnings.append(
             f"{over_long} test claim(s) are longer than {_MAX_KEY_CHARS} "
@@ -217,17 +269,60 @@ def read(
             "selects no test"
         )
 
-    elementary = _elementary(
-        engine, project_dir, manifest, claims, window_size, steps, command
-    )
-    priced: dict[str, Any] | None = elementary.extra.pop("_price", None)
-    opened = elementary.extra.pop("_adapter", None)
-    warnings.extend(elementary.extra.pop("_warnings", []))
-    dbt = _dbt(project_dir, manifest, claims, elementary.history, steps, notes)
-    warnings.extend(dbt.extra.pop("_warnings", []))
-    held_at: int | None = dbt.extra.pop("_held_note_at", None)
+    if exclusive:
+        names = ", ".join(source.name for source in extra)
+        elementary = _Source(
+            "missing", SUPERSEDED, f"the caller's own source ({names}) was read alone"
+        )
+        dbt = _Source(
+            "missing", SUPERSEDED, f"the caller's own source ({names}) was read alone"
+        )
+        dagster = _Source(
+            "missing", SUPERSEDED, f"the caller's own source ({names}) was read alone"
+        )
+        priced = None
+        opened = None
+        held_at = None
+    else:
+        elementary = _elementary(
+            engine, project_dir, manifest, claims, window_size, steps, command
+        )
+        priced = elementary.extra.pop("_price", None)
+        opened = elementary.extra.pop("_adapter", None)
+        warnings.extend(elementary.extra.pop("_warnings", []))
+        jobs = elementary.extra.pop("_dagster_runs", {})
+        if any(source.name == DAGSTER for source in extra):
+            dagster = _Source(
+                "missing",
+                SUPERSEDED,
+                "the caller's own Dagster read stands in its place",
+            )
+        else:
+            dagster = _dagster(
+                engine, project_dir, manifest, claims, window_size, elementary, jobs
+            )
+        warnings.extend(dagster.extra.pop("_warnings", []))
+        # Each Elementary run a Dagster run executed, carrying its commit.
+        recommitted = dagster.extra.pop("_elementary", None)
+        if recommitted is not None:
+            elementary.history = recommitted
+        dbt = _dbt(project_dir, manifest, claims, elementary.history, steps, notes)
+        warnings.extend(dbt.extra.pop("_warnings", []))
+        held_at = dbt.extra.pop("_held_note_at", None)
 
-    read = [source for source in (elementary, dbt) if source.history is not None]
+    added = [_rekeyed(source, claims) for source in extra]
+    if not exclusive:
+        # A caller's own sources, dbt's run and Dagster's runs after
+        # Elementary's window share one order (#1732).
+        _interleave(
+            elementary.history,
+            [dagster, dbt, *added],
+            {1: dbt.extra.pop("_started", None)},
+        )
+    read = [
+        source for source in (elementary, dbt, dagster) if source.history is not None
+    ]
+    read.extend(added)
     observations = [
         observation
         for source in read
@@ -278,9 +373,20 @@ def read(
             name: schedule.model_dump(mode="json")
             for name, schedule in fold.schedules.items()
         },
-        window=_window(window_size, elementary.history, dbt),
+        window=_window(
+            window_size,
+            elementary.history
+            if elementary.history is not None or exclusive
+            else dagster.history,
+            added[0] if exclusive and len(added) == 1 else dbt,
+        ),
         price=_price_report(priced),
-        sources={ELEMENTARY: elementary.report(), DBT_RUN_RESULTS: dbt.report()},
+        sources={
+            ELEMENTARY: elementary.report(),
+            DBT_RUN_RESULTS: dbt.report(),
+            DAGSTER: dagster.report(),
+            **{source.extra["name"]: source.report() for source in added},
+        },
         scope=None
         if selected is None
         else {"objects": _names(objects), "tests": len(selected)},
@@ -302,6 +408,26 @@ def read(
         manifest=manifest,
         project_dir=project_dir,
         left_by_failed_parent=left,
+    )
+
+
+def _rekeyed(source: ExtraSource, claims: Mapping[str, str]) -> _Source:
+    """``source`` as the fold takes it, each subject keyed by the test's claim
+    where the manifest gives it one."""
+
+    # A caller's own Dagster read (the diagnosis sensor's, #1730) takes the
+    # place of the GraphQL read, which is then not made.
+    if source.name in (ELEMENTARY, DBT_RUN_RESULTS):
+        raise ValueError(f"an extra source may not be named {source.name}")
+    observations = tuple(
+        o.model_copy(update={"subject": Subject.of(o.test, claims.get(o.test))})
+        for o in source.observations
+    )
+    return _Source(
+        "read",
+        extra={"name": source.name, "runs": len(source.history.runs)},
+        observations=observations,
+        history=source.history,
     )
 
 
@@ -361,7 +487,7 @@ def _left_by_failed_parent(
 _MAX_KEY_CHARS = 512
 
 
-def _bounded_claims(manifest: Mapping[str, Any]) -> tuple[dict[str, str], int]:
+def bounded_claims(manifest: Mapping[str, Any]) -> tuple[dict[str, str], int]:
     """The manifest's claims, less those too long to key a subject, and how many
     were dropped: both readers and the current subjects read this one map, so a
     test is keyed alike everywhere (by its ``unique_id`` where its claim is
@@ -855,6 +981,7 @@ def _read_elementary(
             "commits_unread": read.commits_unread,
             "severities_unread": read.severities_unread,
             "passes_unobserved": read.passes_unobserved,
+            "_dagster_runs": dict(read.dagster_runs),
         },
         observations=read.observations,
         history=read.history,
@@ -993,6 +1120,7 @@ def _dbt(
     started = parse_time(str((found.run or {}).get("invocation_started_at") or ""))
     sequence, placed_as = _place(found.history, started, elementary)
     extra["placed"] = placed_as
+    extra["_started"] = started
     if sequence is None:
         extra["folded"] = False
         notes.extend(found.notes)
@@ -1043,6 +1171,274 @@ def _dbt(
     else:
         notes.extend(found.notes)
     return _Source("read", extra=extra, observations=observations, history=history)
+
+
+_DAGSTER_DETAIL = {
+    "token_missing": (
+        "orchestration.instance.token_env names an environment variable that is "
+        "not set, so no request was sent"
+    ),
+    "unreachable": "the Dagster instance could not be reached",
+    "token_refused": "the Dagster instance refused the token",
+    "schema_unrecognised": (
+        "the Dagster instance answered outside the GraphQL schema this release reads"
+    ),
+    "instance_error": "the Dagster instance answered the read with an error",
+}
+
+#: How far below ``orchestration.path`` the component's graph file is looked
+#: for, and the folders never walked into.
+_GRAPH_DEPTH = 4
+_GRAPH_SKIPPED = frozenset({"node_modules", "__pycache__", "site-packages"})
+
+
+def _graph(root: Path, folder: str) -> tuple[dict[str, Any] | None, str]:
+    """The component's graph file under ``folder``, and how it was found:
+    ``read``, ``absent``, ``several`` (two projects, so neither is read) or
+    ``unreadable``."""
+
+    from .dagster_incidents import GRAPH_FILE
+
+    base = (root / folder).resolve()
+    found: list[Path] = []
+    if base.is_dir():
+        for current, dirs, files in os.walk(base):
+            depth = len(Path(current).relative_to(base).parts)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and d not in _GRAPH_SKIPPED
+                and depth < _GRAPH_DEPTH
+            )
+            if GRAPH_FILE in files:
+                found.append(Path(current) / GRAPH_FILE)
+                if len(found) > 1:
+                    return None, "several"
+    if not found:
+        return None, "absent"
+    loaded: Any = None
+    with contextlib.suppress(OSError, ValueError):
+        loaded = json.loads(found[0].read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict) or not _graph_shape(loaded):
+        return None, "unreadable"
+    return loaded, "read"
+
+
+def _graph_shape(graph: Mapping[str, Any]) -> bool:
+    """Whether ``assets`` and each asset's ``checks`` are lists where present."""
+
+    assets = graph.get("assets")
+    if assets is None:
+        return True
+    if not isinstance(assets, list):
+        return False
+    return all(
+        not isinstance(asset, Mapping)
+        or asset.get("checks") is None
+        or isinstance(asset.get("checks"), list)
+        for asset in assets
+    )
+
+
+def _dagster(
+    engine: DexEngine,
+    project_dir: Path,
+    manifest: Mapping[str, Any],
+    claims: Mapping[str, str],
+    window_size: int,
+    elementary: _Source,
+    jobs: Mapping[str, Sequence[str]],
+) -> _Source:
+    """Dagster's run history, read through its GraphQL API and placed on
+    Elementary's order (#1732)."""
+
+    from .dagster_incidents import dagster_history
+    from .dagster_runs import UNCONFIGURED, read_dagster_runs
+
+    orchestration = engine.config.orchestration
+    read = read_dagster_runs(orchestration.instance, runs=window_size)
+    if read.reason_code == UNCONFIGURED:
+        return _Source(
+            "missing",
+            UNCONFIGURED,
+            "orchestration.instance.url names no Dagster instance, so its run "
+            "history was not read",
+        )
+    if read.reason_code is not None or read.runs is None:
+        code = read.reason_code or "schema_unrecognised"
+        return _Source("refused", code, _DAGSTER_DETAIL.get(code))
+    root = Path(engine.repo_root or ".")
+    graph, graph_status = _graph(root, orchestration.path)
+    warned: list[str] = []
+    if graph_status == "several":
+        warned.append(
+            f"more than one Dagster graph file is under {orchestration.path}, so "
+            "neither was read: a check maps to a dbt test only where one test of "
+            "the manifest carries its name"
+        )
+    built = dagster_history(
+        read.runs,
+        manifest=manifest,
+        claims=claims,
+        graph=graph,
+        elementary=elementary.history,
+        elementary_observations=elementary.observations,
+        jobs=jobs,
+    )
+    overridden = _run_identity_vars(project_dir)
+    if overridden:
+        warned.append(
+            f"dbt_project.yml sets vars {', '.join(overridden)}, which Elementary "
+            "reads before the ORCHESTRATOR and JOB_RUN_ID the Dex component sets, "
+            "so Elementary may not record which Dagster run executed each "
+            "invocation: such a run is placed by its start alone"
+        )
+    if built.unplaced:
+        warned.append(
+            f"{built.unplaced} Dagster run(s) started within Elementary's window "
+            "and Elementary recorded none of them, so they have no place in the "
+            "one order and were not folded"
+        )
+    return _Source(
+        "read",
+        extra={
+            "_warnings": warned,
+            "_elementary": built.elementary if built.matched else None,
+            "runs": read.run_count.to_json(),
+            "cut": read.cut.to_json(),
+            "placed": built.placed,
+            "matched": built.matched,
+            "unplaced": built.unplaced,
+            "commits": built.commits,
+            "commits_read": read.commits_read.to_json(),
+            "checks_read": read.checks_read.to_json(),
+            "checks_cut": read.checks_cut.to_json(),
+            "unmapped": built.unmapped,
+            "ambiguous": built.ambiguous,
+            "superseded": built.superseded,
+            "graph": graph_status,
+        },
+        observations=built.observations,
+        history=built.history,
+    )
+
+
+def _run_identity_vars(project_dir: Path) -> list[str]:
+    """The vars in ``dbt_project.yml`` that stand in for the run identity the
+    Dex component hands Elementary (``ORCHESTRATOR=dagster``, ``JOB_RUN_ID``).
+
+    Elementary resolves ``orchestrator`` and ``job_run_id`` from dbt's vars
+    before the environment, the package's own ``vars.elementary`` scope first.
+    A value that reads the same environment variable, or ``orchestrator:
+    dagster``, does not stand in for it.
+    """
+
+    try:
+        raw = yaml.safe_load((project_dir / "dbt_project.yml").read_text("utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return []
+    declared = raw.get("vars") if isinstance(raw, Mapping) else None
+    if not isinstance(declared, Mapping):
+        return []
+    scoped = declared.get("elementary")
+    found: list[str] = []
+    for name, env in (("orchestrator", "ORCHESTRATOR"), ("job_run_id", "JOB_RUN_ID")):
+        if isinstance(scoped, Mapping) and name in scoped:
+            value = scoped[name]
+        elif name in declared:
+            value = declared[name]
+        else:
+            continue
+        text = str(value) if value is not None else ""
+        if env in text or (name == "orchestrator" and text.strip() == "dagster"):
+            continue
+        found.append(name)
+    return found
+
+
+def _interleave(
+    elementary: SourceHistory | None,
+    sources: Sequence[_Source],
+    started: Mapping[int, datetime | None] | None = None,
+) -> None:
+    """Number the runs placed after Elementary's window by when they started,
+    every source's together, so none leaves another out of the order.
+
+    Each source places its runs after Elementary's newest on its own (dbt's,
+    Dagster's, a caller's own), so where two did, their numbers would collide.
+    Runs Elementary holds keep their place; with no Elementary read, every run
+    is after it. Each source keeps its own order: a run is never put before an
+    earlier run of its own source, so two runs of one source that started at
+    the same moment stay as that source ordered them. A run two sources name
+    (one run id) takes one place, at the earliest start either gives it, so
+    the fold sees one sequence for it. Where the sources' orders disagree, the
+    earliest start decides. ``started`` gives, by a source's position, the
+    start to use for all of its runs (dbt's, whose ``at`` is its end).
+    """
+
+    newest = elementary.runs[-1].sequence if elementary and elementary.runs else 0
+    last = datetime.max.replace(tzinfo=UTC)
+
+    def moment(value: datetime | None) -> datetime:
+        if value is None:
+            return last
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+    queues: list[list[tuple[datetime, str]]] = []
+    for position, source in enumerate(sources):
+        runs = source.history.runs if source.history is not None else ()
+        after = sorted(
+            (ref for ref in runs if ref.sequence > newest), key=lambda r: r.sequence
+        )
+        given = (started or {}).get(position)
+        queues.append(
+            [
+                (moment(given if position in (started or {}) else ref.at), ref.run)
+                for ref in after
+            ]
+        )
+    if sum(1 for queue in queues if queue) < 2:
+        return
+    # Each distinct run once: its earliest start, the first source naming it
+    # breaking a tie, and the run before it in each source's own order.
+    rank: dict[str, tuple[datetime, int]] = {}
+    before: dict[str, set[str]] = {}
+    for position, queue in enumerate(queues):
+        for index, (at, run) in enumerate(queue):
+            rank[run] = min(rank.get(run, (at, position)), (at, position))
+            waits = before.setdefault(run, set())
+            if index:
+                waits.add(queue[index - 1][1])
+    order: list[str] = []
+    placed: set[str] = set()
+    while len(order) < len(rank):
+        left = [run for run in rank if run not in placed]
+        ready = [run for run in left if before[run] <= placed] or left
+        chosen = min(ready, key=lambda run: rank[run])
+        order.append(chosen)
+        placed.add(chosen)
+    place = {run: newest + n for n, run in enumerate(order, start=1)}
+    for source in sources:
+        history = source.history
+        if history is None:
+            continue
+        source.history = history.model_copy(
+            update={
+                "runs": tuple(
+                    ref.model_copy(update={"sequence": place[ref.run]})
+                    if ref.run in place and ref.sequence > newest
+                    else ref
+                    for ref in history.runs
+                )
+            }
+        )
+        source.observations = tuple(
+            o.model_copy(update={"sequence": place[o.run]})
+            if o.run in place and o.sequence > newest
+            else o
+            for o in source.observations
+        )
 
 
 def _only_dbt_reports(count: int) -> str:
@@ -1147,7 +1543,10 @@ __all__ = [
     "DEFAULT_INVOCATIONS",
     "MAX_INVOCATIONS",
     "SOURCES",
+    "SUPERSEDED",
+    "ExtraSource",
     "IncidentRead",
+    "bounded_claims",
     "check_invocations",
     "incidents",
     "read",

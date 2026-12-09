@@ -52,6 +52,13 @@ from typing import TYPE_CHECKING
 # subprocess per command, so keeping package import to almost nothing is free
 # latency on every invocation.
 _EXPORTS = {
+    "MirrorDependencyError": "mirror.writer",
+    "MirrorError": "mirror.writer",
+    "MirrorGuardError": "mirror.writer",
+    "MirrorInterruptedError": "mirror.writer",
+    "MirrorRequestError": "mirror.writer",
+    "MotherDuckConnectionError": "adapters.motherduck",
+    "MotherDuckTokenMissingError": "connect",
     "SetupResult": "onboarding",
     "BaselineUnreadableError": "maintain.commands",
     "BudgetExhaustedError": "results",
@@ -76,6 +83,7 @@ _EXPORTS = {
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
     "DagsterDependencyError": "dagster_dependency",
+    "DiagnoseCodesError": "maintain.diagnosis_codes",
     "Dataset": "cache",
     "DeclarationError": "transform.declarations",
     "DemoDependencyError": "demo",
@@ -85,6 +93,7 @@ _EXPORTS = {
     "DexCache": "cache",
     "DexConfig": "config",
     "DexEngine": "engine",
+    "DexComponentError": "orchestration_templates",
     "DexError": "errors",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
@@ -123,6 +132,7 @@ _EXPORTS = {
     "PlanNotFoundError": "transform.plans",
     "PrerequisiteError": "errors",
     "ProjectError": "errors",
+    "QueryNotAllowedError": "maintain.dagster_runs",
     "QueryRefusedError": "guards.query_firewall",
     "Relationship": "cache",
     "RepoRootRequiredError": "errors",
@@ -130,6 +140,7 @@ _EXPORTS = {
     "UndeclaredPopulationChangeError": "errors",
     "Result": "results",
     "ScaffoldError": "transform.scaffold",
+    "ScheduleFileError": "orchestration_schedule",
     "ScaffoldPrerequisiteError": "transform.scaffold",
     "ScopeError": "connect",
     "SlayerDependencyError": "slayer.dependency",
@@ -158,12 +169,16 @@ _EXPORTS = {
 }
 
 if TYPE_CHECKING:  # what a type checker and an IDE see; never run
+    from .adapters.motherduck import (
+        MotherDuckConnectionError,
+    )
     from .cache import ColumnProfile, Dataset, DexCache, Relationship
     from .config import DexConfig
     from .config_document import ConfigEditError, InvalidConfigError
     from .connect import (
         ConnectionSource,
         CredentialDiscoveryError,
+        MotherDuckTokenMissingError,
         ScopeError,
         SemanticSource,
     )
@@ -217,13 +232,24 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .guards.query_firewall import QueryRefusedError
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
+    from .maintain.dagster_runs import QueryNotAllowedError
+    from .maintain.diagnosis_codes import DiagnoseCodesError
     from .maintain.elementary_layouts import ElementaryLayoutError
     from .maintain.elementary_refusals import ElementaryReadError
     from .maintain.incidents import FoldInputError
     from .maintain.snapshot import Snapshot
     from .metric_views.dependency import MetricViewDependencyError
     from .metric_views.ossie_bridge import ConversionError
+    from .mirror.writer import (
+        MirrorDependencyError,
+        MirrorError,
+        MirrorGuardError,
+        MirrorInterruptedError,
+        MirrorRequestError,
+    )
     from .onboarding import SetupResult
+    from .orchestration_schedule import ScheduleFileError
+    from .orchestration_templates import DexComponentError
     from .ossie.loader import OssieDependencyError
     from .results import (
         BudgetExhaustedError,
@@ -309,9 +335,11 @@ __all__ = [
     "DemoPathError",
     "DemoTargetExistsError",
     "DexCache",
+    "DexComponentError",
     "DexConfig",
     "DexEngine",
     "DexError",
+    "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
     "ElementaryLayoutError",
@@ -331,8 +359,15 @@ __all__ = [
     "MemoryStore",
     "MermaidDiagram",
     "MetricViewDependencyError",
+    "MirrorDependencyError",
+    "MirrorError",
+    "MirrorGuardError",
+    "MirrorInterruptedError",
+    "MirrorRequestError",
     "MissingPackagesError",
     "ModelVersionError",
+    "MotherDuckConnectionError",
+    "MotherDuckTokenMissingError",
     "NoBaselineError",
     "NoConnectorSelectedError",
     "OssieDependencyError",
@@ -345,6 +380,7 @@ __all__ = [
     "PlanNotFoundError",
     "PrerequisiteError",
     "ProjectError",
+    "QueryNotAllowedError",
     "QueryRefusedError",
     "Relationship",
     "RepairRefusedError",
@@ -354,6 +390,7 @@ __all__ = [
     "ResultMode",
     "ScaffoldError",
     "ScaffoldPrerequisiteError",
+    "ScheduleFileError",
     "ScopeError",
     "SemanticBackendError",
     "SemanticLayerError",

@@ -32,8 +32,14 @@ work is free and local, there is no cost ceiling, only resource bounds: a memory
 limit and a thread cap (defaults: 2GB, 4 threads), overridable from config. The
 adapter (`adapters/duckdb.py`) owns all of this.
 
-`dex demo` is the one place a DuckDB file is created, and it is deliberately not the
-adapter (see the next section).
+`dex demo` and `dex mirror` are the two places a DuckDB file is created, and
+neither is the adapter (see the next section, and [`motherduck.md`](motherduck.md)
+for the mirror).
+
+A `--path` or `duckdb.path` that starts with `md:` or `motherduck:` is refused:
+it would open MotherDuck through this free adapter, with no cost guard. Use the
+`motherduck` connector, or `dex mirror` for a local copy. Inventory here hides
+the `_dex_mirror` schema, where a mirror keeps its manifest.
 
 ## The demo warehouse
 
@@ -173,7 +179,9 @@ so a relative `path:` in `profiles.yml` resolves to a database inside the projec
 never a stray file at the caller's shell cwd. If that dev DuckDB file does not yet
 exist and the project reads from `sources`, build refuses with an actionable
 message rather than letting dbt create an empty database: seed the dev target first
-(copy the shared source warehouse, or point the dev `path:` at an existing file). A
+(copy the shared source warehouse, or point the dev `path:` at an existing file;
+for a MotherDuck source, `dex mirror` makes that copy, and the refusal names it
+instead, whether or not the project declares sources). A
 source-less project is allowed to create its dev database on first build, with a
 warning.
 

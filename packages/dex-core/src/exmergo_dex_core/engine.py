@@ -99,6 +99,8 @@ if TYPE_CHECKING:
         SemanticValuesResult,
     )
     from .graph_check import GraphCheckResult
+    from .maintain.diagnosis_codes import DiagnoseCodesResult
+    from .maintain.incident_sources import ExtraSource
     from .maintain.results import (
         CoverageResult,
         DiagnoseResult,
@@ -209,6 +211,12 @@ class DexEngine:
     ``decline_session_ceiling`` answer, and no config write lifts spend above
     it. Like ``result_mode`` it is never read from ``config``, and every result
     reports it as ``session_ceiling_cap``.
+
+    Neither is read from the environment either: the engine never reads
+    ``DEX_RESULT_MODE`` or ``DEX_SESSION_CEILING_CAP``. Those two variables are
+    the ``dex`` CLI's, which passes them in here. A library caller pins both by
+    passing them, as a Dagster code location's component does for its own
+    engine (:mod:`.dagster.component`).
     """
 
     def __init__(
@@ -468,6 +476,10 @@ class DexEngine:
                 connection=self.connection,
             )
             adapter = self._adapter_instance
+            if getattr(self, "_mirror_of", None):
+                # The mirror holds the data as of its last refresh; a profile
+                # taken on it is dated so (explore/profile.py).
+                adapter.data_as_of = self._mirror_as_of
         else:
             adapter = self._adapter_instance
             outgoing = command_args.cost_gate(adapter)
@@ -681,6 +693,7 @@ class DexEngine:
             ),
             "clickhouse": lambda t: bool(t and (t.host or t.database)),
             "trino": lambda t: bool(t and t.host),
+            "motherduck": lambda t: bool(t and t.database),
         }
         target = getattr(self.config, connector, None)
         if configured.get(connector, lambda _t: False)(target):
@@ -734,9 +747,13 @@ class DexEngine:
                     if raw.is_absolute() or self.repo_root is None
                     else Path(self.repo_root) / raw
                 )
-            if path is not None:
+            if path is not None and not str(path).strip().lower().startswith(
+                ("md:", "motherduck:")
+            ):
+                # A MotherDuck spelling is refused before it opens (#822); shown
+                # as typed rather than resolved into a local path it never was.
                 path = str(Path(path).resolve())
-            return compact(path=path)
+            return compact(path=path, mirror_of=getattr(self, "_mirror_of", None))
         if connector == "bigquery":
             return compact(
                 project=getattr(adapter, "project", None)
@@ -785,6 +802,14 @@ class DexEngine:
                 host=getattr(adapter, "host", None)
                 or getattr(configured, "host", None),
                 catalogs=shown(self.scopes or getattr(configured, "catalogs", None)),
+            )
+        if connector == "motherduck":
+            # The database and schemas only, never the md: connection string,
+            # which is where a token would sit if one were ever put there.
+            return compact(
+                database=getattr(configured, "database", None),
+                schemas=shown(self.scopes or getattr(configured, "schemas", None)),
+                instance=getattr(configured, "instance", None),
             )
         return {}
 
@@ -1086,6 +1111,80 @@ class DexEngine:
             )
 
         return call_withholding(mode, run)
+
+    def mirror(self, *, attach_target: str | None = None) -> Any:
+        """Create or refresh the local DuckDB mirror of the configured
+        MotherDuck database (#1793). Priced and confirmed like any billed
+        command; refused in values-free mode, which it was not reviewed for.
+        ``attach_target`` replaces ``md:<database>`` and exists for tests."""
+
+        from .mirror.commands import run_mirror
+        from .values_free import require_allowed
+
+        # A held connection may be reading the mirror this replaces; closing it
+        # first lets the rename land (Windows refuses a file held open) and the
+        # next command reopen the refreshed file rather than the old one. Done
+        # before any refusal, so neither a refusal nor a failure here can report
+        # an earlier command's spend as its own.
+        self.close()
+        self._last_spend = None
+        require_allowed(self.result_mode, "mirror")
+        return run_mirror(self, attach_target=attach_target)
+
+    def serve_from_mirror(self, *, required: bool = True) -> None:
+        """Switch this engine onto the local mirror of the configured MotherDuck
+        database (#822), for a command that must not run on MotherDuck: dbt
+        builds there, and so does every read of the dev target.
+
+        The config becomes :func:`connect.mirror_view`, a DuckDB view of the
+        same project, so the build, compare and verify code runs unchanged and
+        free. ``--scope`` is refused by name rather than dropped: it narrows a
+        billed read, and the mirror is a local file holding only the
+        allowlisted schemas. With ``required``, a mirror that has not been
+        written yet is refused naming `dex mirror`, before dbt can create an
+        empty file in its place.
+        """
+
+        from .errors import PrerequisiteError, RequestError
+
+        target = self.config.motherduck
+        if target is None:
+            return
+        if self.scopes:
+            raise RequestError(
+                "--scope does not apply here: this command runs on the local "
+                f"mirror of MotherDuck database '{target.database}' "
+                f"({target.mirror_relative}), which is free and holds only the "
+                "allowlisted schemas. Drop --scope"
+            )
+        if self.path is not None:
+            raise RequestError(
+                "--path does not apply to the motherduck connector; the mirror "
+                "is motherduck.mirror.path in .dex/config.yml"
+            )
+        path = connect.mirror_path(self.config, self.repo_root or ".")
+        if required and (path is None or not path.is_file()):
+            raise PrerequisiteError(
+                f"this command runs on the local mirror of MotherDuck database "
+                f"'{target.database}' ({target.mirror_relative}), which does not "
+                "exist yet. Run `dex mirror` to see what the copy costs, then "
+                "`dex mirror --confirm` to write it. dbt never builds on "
+                "MotherDuck"
+            )
+        self.close()
+        self._last_spend = None
+        refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
+        view = connect.mirror_view(self.config)
+        self.config = view
+        self._declared = view
+        self.connector = None
+        self._mirror_of = target.database
+        # One cache for both reads of the same database: the mirror's profiles
+        # are the live database's, under the same identifiers.
+        from .storage.mirror_view import mirror_cache_view
+
+        self._mirror_as_of = refreshed_at
+        self.store = mirror_cache_view(self.store, live="motherduck")
 
     # --- explore --------------------------------------------------------------
     #
@@ -1575,6 +1674,9 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         invocations: int | None = None,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
     ) -> DiagnoseResult:
         """Each open incident on the selected models' tests, diagnosed (#1475).
 
@@ -1585,11 +1687,50 @@ class DexEngine:
         what was ruled out and the window no recorded state covers. On a billed
         connector the incident read and then the checks each raise
         :class:`~.guards.cost_guard.ConfirmationRequiredError` before they scan.
+
+        ``extra`` folds incident sources the caller read itself (the Dagster
+        sensor's check history), alone with ``exclusive``, and ``manifest`` is
+        a manifest the caller holds: the route that rebuilds, in full, a
+        diagnosis :meth:`diagnose_codes` made from the same history.
         """
 
         from .maintain import diagnose
 
-        return diagnose.diagnose(self, objects, invocations=invocations)
+        return diagnose.diagnose(
+            self,
+            objects,
+            invocations=invocations,
+            extra=extra,
+            exclusive=exclusive,
+            manifest=manifest,
+        )
+
+    def diagnose_codes(
+        self,
+        objects: list[str] | None = None,
+        *,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> DiagnoseCodesResult:
+        """:meth:`diagnose`, reduced to codes, counts and manifest identifiers
+        (#1730): the ``dex_diagnosis`` entries the Dagster diagnosis sensor
+        writes, versioned as ``dex.dagster.diagnosis`` 1.
+
+        The one way to diagnose on an engine pinned to values-free mode, where
+        :meth:`diagnose` is refused. ``extra`` folds sources the caller read
+        itself (the sensor's Dagster check history), alone with ``exclusive``;
+        ``manifest`` is the manifest the caller holds. On a billed connector it
+        runs only with a committed ``budget.ceiling``. A refusal is a
+        :class:`~.maintain.diagnosis_codes.DiagnoseCodesError` carrying a code
+        and nothing else.
+        """
+
+        from .maintain import diagnose
+
+        return diagnose.diagnose_codes(
+            self, objects, extra=extra, exclusive=exclusive, manifest=manifest
+        )
 
     # --- transform --------------------------------------------------------
     #
@@ -2222,6 +2363,10 @@ _VALUES_FREE_METHODS = frozenset(
         "query_across",
         "semantic_list",
         "coverage",
+        # Returns codes, counts and manifest identifiers by its type alone
+        # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
+        # `values_free.reduced_scope`; the command itself stays refused.
+        "diagnose_codes",
         # The engine's own plumbing.
         "resolve_result_mode",
         "connection_provenance",
@@ -2244,6 +2389,11 @@ def _refused_in_values_free(name: str, method: Any) -> Any:
     @functools.wraps(method)
     def guarded(self: DexEngine, *args: Any, **kwargs: Any) -> Any:
         if self.result_mode is ResultMode.VALUES_FREE:
+            # A refused call spends nothing, so it must not report an earlier
+            # command's spend as its own on a reused engine: settle and drop
+            # what the last command held first.
+            self.close()
+            self._last_spend = None
             raise ValuesFreeError(
                 ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=f"DexEngine.{name}"
             )

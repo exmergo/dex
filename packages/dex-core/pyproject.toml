@@ -158,6 +158,17 @@ duckdb = [
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
 ]
+# MotherDuck (#822): the duckdb client and its MotherDuck extension, which the
+# client downloads on the first `md:` open. Capped below 2.1 because MotherDuck
+# supports a bounded window of client releases (1.4.0 to 2.0.1 when this was
+# written), and an unsupported client fails at connect. dbt-duckdb builds into
+# the local mirror `dex mirror` writes (#1793), never on MotherDuck.
+motherduck = [
+  "duckdb>=1.5,<2.1",
+  "dbt-duckdb>=1.11",
+  "urllib3>=2.8.0",
+  "exmergo-dex-core[sql]",
+]
 # 3.17 is the floor for workload-identity auth (the keyless CI path). Like
 # [duckdb], the extra carries the dbt adapter so transform can build against a
 # Snowflake dev target with one install.
@@ -308,8 +319,11 @@ metric-views = ["exmergo-dex-core[sql]"]
 semantic-views = ["exmergo-dex-core[sql]"]
 # The Dagster runtime (`orchestration.vendor: dagster`, #1716), importable as
 # `exmergo_dex_core.dagster`. Heavy, so never in a base install: Dagster brings
-# gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, and dagster-dbt its own
-# dbt-core. Nothing outside that one
+# gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, dagster-dbt its own
+# dbt-core, and dagster-webserver (which serves an instance's GraphQL API, to
+# `dg dev` and to the run-history reader's fixture, #1731) starlette and
+# uvicorn. dex's run-history reader itself (`maintain/dagster_runs.py`) imports
+# none of them: it speaks HTTP with the standard library. Nothing outside that one
 # package may import `dagster`, `dagster_dbt`, `dagster_graphql` or `dagster_dg*`,
 # and the package checks `exmergo_dex_core.dagster_dependency.ensure_available`
 # before it imports any of them, so an install without the extra is refused by
@@ -337,6 +351,7 @@ dagster = [
   "dagster-dbt[dbt-core]>=0.29.32",
   "dagster-dg-cli>=1.13.32",
   "dagster-graphql>=1.13.32",
+  "dagster-webserver>=1.13.32",
 ]
 # k-means clustering (`explore cluster`). scikit-learn pulls numpy and scipy, so
 # it is deliberately NOT a base dependency: the light default and the [duckdb]
@@ -405,7 +420,7 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
 # scikit-learn); the light default and the [duckdb] on-ramp are unchanged.
 all = [
-  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
+  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
 # Contributor tooling, plus the optional libraries the suite exercises directly
 # (the clustering tests need scikit-learn, the firewall tests need the dialect
@@ -468,6 +483,7 @@ markers = [
   "postgres: PostgreSQL-specific integration tests",
   "redshift: Redshift-specific integration tests",
   "clickhouse: ClickHouse-specific integration tests",
+  "motherduck: MotherDuck-specific integration tests",
   "clickhouse_cloud: narrow ClickHouse Cloud integration tests (protected credentials required)",
   "trino: Trino-specific integration tests (the keyless local container)",
   "trino_iceberg: narrow Trino integration tests against the Glue and S3 Iceberg catalog (protected credentials required)",
@@ -482,6 +498,7 @@ python_version = "3.11"
 plugins = ["pydantic.mypy"]
 files = [
   "src/exmergo_dex_core/maintain",
+  "src/exmergo_dex_core/readings.py",
   "src/exmergo_dex_core/storage",
   "src/exmergo_dex_core/node_ids.py",
   "src/exmergo_dex_core/graph_check.py",

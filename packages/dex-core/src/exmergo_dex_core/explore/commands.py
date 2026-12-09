@@ -672,7 +672,11 @@ def _dev_target_adapter(engine: DexEngine, command: str) -> tuple[Adapter, list[
         return adapter, [
             "--target dev widened nothing: "
             + (
-                "DuckDB's dev target is the file this connection already reads"
+                (
+                    "the dev schema is in the local mirror this command already reads"
+                    if getattr(engine, "_mirror_of", None)
+                    else "DuckDB's dev target is the file this connection already reads"
+                )
                 if adapter.name == "duckdb"
                 else f"no dev namespace is configured under `{adapter.name}:` in "
                 ".dex/config.yml"
