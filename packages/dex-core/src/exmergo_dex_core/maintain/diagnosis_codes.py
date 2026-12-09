@@ -257,6 +257,18 @@ def incident_id(subject_kind: str, subject: str, first_run: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def subject_ref(subject: str) -> str:
+    """The subject as the entry carries it: itself where it is an identifier,
+    else a digest of it (``sha256:<hex>``), so a claim written with a space
+    still has an entry. The incident id is always computed from the subject
+    itself, so both spellings name one incident."""
+
+    found = as_identifier(subject)
+    if found is not None:
+        return found
+    return "sha256:" + hashlib.sha256(subject.encode("utf-8")).hexdigest()
+
+
 def as_code(value: object) -> str | None:
     """``value`` where it is a code, else ``None``."""
 
@@ -361,8 +373,8 @@ def reduce(
     through = _run(span.get("through"))
     after_raw = span.get("after")
     after = "unknown" if after_raw == "unknown" else _run(after_raw)
-    subject = as_identifier(diagnosis.get("subject"))
-    if subject is None or through is None:
+    subject = diagnosis.get("subject")
+    if not isinstance(subject, str) or not subject or through is None:
         raise ValueError("the diagnosis names no subject or first run Dex can carry")
     causes = tuple(_candidate(c, counter) for c in diagnosis.get("causes") or ())
     ruled = tuple(_candidate(c, counter) for c in diagnosis.get("ruled_out") or ())
@@ -378,7 +390,7 @@ def reduce(
         incident=IncidentRef(
             id=incident_id(subject_kind, subject, through),
             subject_kind=subject_kind,
-            subject=subject,
+            subject=subject_ref(subject),
             tests=counter.many(diagnosis.get("tests") or ()),
             first_run=through,
         ),
@@ -411,16 +423,15 @@ def undiagnosed(
 
     if status is Status.DIAGNOSED:
         raise ValueError("an undiagnosed entry cannot read diagnosed")
-    kept_subject = as_identifier(subject)
     kept_run = as_identifier(first_run)
-    if kept_subject is None or kept_run is None:
+    if not subject or kept_run is None:
         raise ValueError("the failure names no subject or run Dex can carry")
     kept_test = as_identifier(test)
     return DiagnosisCodes(
         incident=IncidentRef(
-            id=incident_id(subject_kind, kept_subject, kept_run),
+            id=incident_id(subject_kind, subject, kept_run),
             subject_kind=subject_kind,
-            subject=kept_subject,
+            subject=subject_ref(subject),
             tests=(kept_test,) if kept_test else (),
             first_run=kept_run,
         ),
@@ -493,5 +504,6 @@ __all__ = [
     "json_schema",
     "reduce",
     "schema",
+    "subject_ref",
     "undiagnosed",
 ]

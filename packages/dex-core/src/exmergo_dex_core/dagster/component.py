@@ -43,18 +43,13 @@ import and no connection.
 What it never does: derive anything at load, call a Dex write verb, or read a
 value. It reads the manifest dbt wrote and the two files it is pointed at.
 
-Beside the assets it registers one sensor, ``dex_diagnose`` (:mod:`.sensor`,
-#1730), running by default: each failing dbt test's incident is diagnosed with
-the engine's values-free :meth:`~exmergo_dex_core.engine.DexEngine.diagnose_codes`
-and its cause written onto the check's asset as a ``dex_diagnosis`` entry of
-codes and identifiers. That is the one Dex read the process makes, and only its
-reduction to codes leaves it.
-
-Two load modes. ``deployment``, for every ``dg``, daemon or code-server load,
-refuses when the dbt target is the dev target Dex builds into, so a production
-deployment cannot write into Dex's dev namespace. ``dev_build`` requires that
-target, and only Dex's own build selects it, in-process
-(:func:`_dev_build_load`): no attribute, environment variable or flag does.
+Beside the assets it registers one sensor, ``dex_diagnose_<dbt project>``
+(:mod:`.sensor`, #1730), running by default: each failing dbt test's incident
+is diagnosed with the engine's values-free
+:meth:`~exmergo_dex_core.engine.DexEngine.diagnose_codes` and its cause written
+onto the check's asset as a ``dex_diagnosis`` entry of codes and identifiers.
+That is the one Dex read the process makes, and only its reduction to codes
+leaves it.
 """
 
 # No `from __future__ import annotations`: Dagster reads the dataclass fields'
@@ -107,7 +102,7 @@ from ..session_cap import (
 )
 from ..values_free import ResultMode
 from .reader import CheckTarget
-from .sensor import Diagnoser, diagnosis_sensor
+from .sensor import Diagnoser, diagnosis_sensor, sensor_name
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -629,8 +624,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
             manifest=manifest,
             targets=_check_targets(definitions, manifest),
         )
+        name = sensor_name((manifest.get("metadata") or {}).get("project_name"))
         return dg.Definitions.merge(
-            definitions, dg.Definitions(sensors=[diagnosis_sensor(diagnoser)])
+            definitions,
+            dg.Definitions(sensors=[diagnosis_sensor(diagnoser, name=name)]),
         )
 
     def _diagnosis_engine(self) -> "DexEngine":

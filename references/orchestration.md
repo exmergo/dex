@@ -275,7 +275,9 @@ one.
 
 When a dbt test fails in a Dagster run, the cause is on the asset's page by the
 time someone looks. The component registers one sensor beside the assets,
-`dex_diagnose`, running by default. For each dbt test's check a finished run
+`dex_diagnose_<dbt project>` (the dbt project's name, so two components in
+one code location keep two sensors, each with its own cursor), running by
+default. For each dbt test's check a finished run
 evaluated as failed, it diagnoses the incident the failure belongs to and
 writes the answer into Dagster, and nowhere else, as one `dex_diagnosis`
 metadata entry of an asset observation on the check's asset.
@@ -338,8 +340,12 @@ The entry is `dex.dagster.diagnosis` version 1, published as the JSON schema
 `exmergo_dex_core.maintain.diagnosis_codes.schema()`. Every string field is an
 enum, a code (a lower-case token) or an identifier (a dbt `unique_id`, a
 relation, a column, a package or a run id, in a charset with no space and no
-quote). It holds no envelope and no free text: `maintain diagnose` rebuilds the
-full report, with every candidate's detail and evidence, on demand.
+quote). It holds no envelope and no free text. The full report, with every
+candidate's detail and evidence, is `maintain diagnose`'s, over the incident
+sources the CLI reads (Elementary's tables, dbt's run results): where neither
+holds the failure, the CLI cannot rebuild a diagnosis made from Dagster's
+history alone. A library caller rebuilds it by handing `DexEngine.diagnose` the
+same history the sensor read (`extra=[...]`, `exclusive=True`), in full mode.
 
 | Field | Holds |
 |---|---|

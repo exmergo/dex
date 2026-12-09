@@ -71,7 +71,10 @@ Dagster diagnosis sensor calls (`references/orchestration.md`). It runs
 length of that call only, through a scope no CLI path opens and that a thread
 the call did not start is not inside. Its result is a type whose every string
 field is an enum, a code or a manifest identifier (`dex.dagster.diagnosis`),
-and a refusal is an exception carrying a code and no context. Every other rule
+and a refusal is an exception carrying a code and no context. Its result
+(`DiagnoseCodesResult`) is reduced by its type and is not a `Result`, so it
+carries no `result_mode` marker: a host asserts the mode on every other result,
+and on this one relies on the type. Every other rule
 of the mode still holds inside the call, keyed off the engine's pinned mode:
 what a profile writes to the cache, what the ledger records, what an error
 says. `maintain diagnose` and `maintain incidents` stay refused on the CLI and

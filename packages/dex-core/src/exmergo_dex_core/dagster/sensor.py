@@ -1,12 +1,12 @@
 """The diagnosis sensor: a failing dbt test's cause, written into Dagster (#1730).
 
-``dex_diagnose`` watches the runs that finished, failed or succeeded (a run
-that succeeds can still carry a failed ``warn`` check), and for each dbt test's
-check a run evaluated as failed, diagnoses the incident it belongs to with
-:meth:`~exmergo_dex_core.engine.DexEngine.diagnose_codes` on the component's
-values-free engine. The answer is written into Dagster only, as one
-``dex_diagnosis`` metadata entry of an ``AssetObservation`` on the check's
-asset: ``dex.dagster.diagnosis`` version 1
+``dex_diagnose_<dbt project>`` watches the runs that finished, failed or
+succeeded (a run that succeeds can still carry a failed ``warn`` check), and for
+each dbt test's check a run evaluated as failed, diagnoses the incident it
+belongs to with :meth:`~exmergo_dex_core.engine.DexEngine.diagnose_codes` on
+the component's values-free engine. The answer is written into Dagster only,
+as one ``dex_diagnosis`` metadata entry of an ``AssetObservation`` on the
+check's asset: ``dex.dagster.diagnosis`` version 1
 (:class:`~exmergo_dex_core.maintain.diagnosis_codes.DiagnosisCodes`), codes,
 counts and manifest identifiers, never an envelope or free text.
 
@@ -35,6 +35,7 @@ than its own ``dex_diagnosis`` entries), log a value, or start a run.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -50,7 +51,8 @@ from . import reader
 if TYPE_CHECKING:
     from ..engine import DexEngine
 
-#: The sensor's name, and the metadata key its entries are written under.
+#: The sensor's name, before the dbt project's (:func:`sensor_name`), and the
+#: metadata key its entries are written under.
 SENSOR_NAME = "dex_diagnose"
 METADATA_KEY = "dex_diagnosis"
 
@@ -139,11 +141,22 @@ class Diagnoser:
     targets: Mapping[dg.AssetCheckKey, reader.CheckTarget]
 
 
-def diagnosis_sensor(diagnoser: Diagnoser) -> dg.SensorDefinition:
-    """The ``dex_diagnose`` sensor, running by default."""
+def sensor_name(project: str | None) -> str:
+    """``dex_diagnose_<dbt project>``: one sensor per Dex component, named the
+    same on every load so Dagster keeps its cursor, and apart from another
+    component's in the same code location."""
+
+    part = re.sub(r"[^a-z0-9_]+", "_", (project or "").lower()).strip("_")
+    return f"{SENSOR_NAME}_{part}" if part else SENSOR_NAME
+
+
+def diagnosis_sensor(
+    diagnoser: Diagnoser, *, name: str = SENSOR_NAME
+) -> dg.SensorDefinition:
+    """The diagnosis sensor, named ``name``, running by default."""
 
     @dg.sensor(
-        name=SENSOR_NAME,
+        name=name,
         minimum_interval_seconds=MINIMUM_INTERVAL,
         default_status=dg.DefaultSensorStatus.RUNNING,
         description=(
@@ -296,13 +309,14 @@ def _entry(
         reason = code or "unexpected_error"
         status = dc.Status.UNCHECKED if reason in _UNCHECKED else dc.Status.REFUSED
         return undiagnosed(status, reason)
+    carried = dc.subject_ref(subject.key)
     for diagnosis in result.diagnoses:
-        if diagnosis.incident.subject == subject.key and target.test in (
+        if diagnosis.incident.subject == carried and target.test in (
             diagnosis.incident.tests
         ):
             return diagnosis
     for skipped in result.not_diagnosed:
-        if skipped.subject == subject.key:
+        if skipped.subject == carried:
             return undiagnosed(dc.Status.NOT_DIAGNOSED, skipped.reason)
     return undiagnosed(dc.Status.NOT_DIAGNOSED, "not_found")
 
@@ -333,5 +347,6 @@ __all__ = [
     "Cursor",
     "Diagnoser",
     "diagnosis_sensor",
+    "sensor_name",
     "tick",
 ]

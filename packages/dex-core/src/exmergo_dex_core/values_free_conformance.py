@@ -1619,14 +1619,10 @@ class ValuesFreeContract:
             for run, outcome in zip(runs, ("good", "bad"), strict=True)
         )
         store = RecordingStore()
-        engine = DexEngine(
-            connector="duckdb",
-            path=str(warehouse),
-            config=DexConfig(connector="duckdb"),
-            store=store,
-            repo_root=str(root),
-            result_mode=ResultMode.VALUES_FREE.value,
-        )
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        # The host's engine, over a project this test writes: the dbt project
+        # is found from the repository root.
+        engine.repo_root = str(root)
 
         result = engine.diagnose_codes(
             extra=[

@@ -315,23 +315,34 @@ def diagnose_codes(
     paradigm = engine.paradigm
     scope = lock_scope_of(engine.store)
     billed = paradigm is not None and paradigm is not Paradigm.FREE_LOCAL
-    # The committed ceiling, never a per-call budget: nobody is present to
-    # choose one, so only a limit committed before the run may admit spend.
-    if billed and engine.config.budget.ceiling is None:
-        raise dc.DiagnoseCodesError("no_committed_budget")
+    committed = engine.config.budget.ceiling
     code: str | None = None
     result: DiagnoseResult | None = None
+    held_budget = engine.budget
     try:
         try:
-            with reduced_scope("diagnose_codes"):
-                result = diagnose(
-                    engine,
-                    objects,
-                    extra=extra,
-                    exclusive=exclusive,
-                    manifest=manifest,
-                )
+            # The committed ceiling admits spend, never a per-call budget alone:
+            # nobody is present to choose one. A host's own budget still binds
+            # where it is the lower of the two.
+            if billed and committed is None:
+                code = "no_committed_budget"
+            else:
+                if billed and committed is not None:
+                    engine.budget = (
+                        committed
+                        if held_budget is None
+                        else min(held_budget, committed)
+                    )
+                with reduced_scope("diagnose_codes"):
+                    result = diagnose(
+                        engine,
+                        objects,
+                        extra=extra,
+                        exclusive=exclusive,
+                        manifest=manifest,
+                    )
         finally:
+            engine.budget = held_budget
             # One call, one connection: settle the gate and let the warehouse
             # go, so a long-lived caller (a Dagster process) holds no spend
             # reservation and no file lock between diagnoses. A DuckDB file
@@ -362,9 +373,10 @@ def diagnose_codes(
         except ValueError:
             continue
     skipped = [
-        dc.Undiagnosed(subject=subject, reason=reason)
+        dc.Undiagnosed(subject=dc.subject_ref(subject), reason=reason)
         for entry in result.not_diagnosed
-        if (subject := dc.as_identifier(entry.get("subject"))) is not None
+        if isinstance(subject := entry.get("subject"), str)
+        and subject
         and (reason := dc.as_code(entry.get("reason"))) is not None
     ]
     return dc.DiagnoseCodesResult(

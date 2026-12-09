@@ -389,6 +389,112 @@ def test_checks_that_do_not_fit_are_recorded_as_the_offer(
     assert diagnosis.verdict is dc.Verdict.NO_CAUSE
 
 
+def test_a_hosts_larger_budget_never_lifts_the_committed_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, warehouse, _ = _project(tmp_path, duplicated=True)
+    config = DexConfig(connector="duckdb", budget=Budget(ceiling=1_000.0))
+    engine = _engine(root, warehouse, config=config, budget=10_000_000.0)
+    _billed(monkeypatch)
+    seen: list[float | None] = []
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        seen.append(engine.budget)
+        raise RuntimeError("stop before any read")
+
+    monkeypatch.setattr(diagnose_mod, "diagnose", record)
+    with pytest.raises(dc.DiagnoseCodesError):
+        engine.diagnose_codes(extra=[_source("bad")], exclusive=True)
+
+    assert seen == [1_000.0]
+    assert engine.budget == 10_000_000.0
+
+
+def test_a_hosts_smaller_budget_still_binds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, warehouse, _ = _project(tmp_path, duplicated=True)
+    config = DexConfig(connector="duckdb", budget=Budget(ceiling=1_000.0))
+    engine = _engine(root, warehouse, config=config, budget=10.0)
+    _billed(monkeypatch)
+    seen: list[float | None] = []
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        seen.append(engine.budget)
+        raise RuntimeError("stop before any read")
+
+    monkeypatch.setattr(diagnose_mod, "diagnose", record)
+    with pytest.raises(dc.DiagnoseCodesError):
+        engine.diagnose_codes(extra=[_source("bad")], exclusive=True)
+
+    assert seen == [10.0]
+
+
+def test_the_early_refusal_closes_a_connection_the_engine_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, warehouse, _ = _project(tmp_path, duplicated=True)
+    engine = _engine(root, warehouse)
+    engine.inventory()
+    assert engine._adapter_instance is not None
+    _billed(monkeypatch)
+
+    with pytest.raises(dc.DiagnoseCodesError) as raised:
+        engine.diagnose_codes(extra=[_source("bad")], exclusive=True)
+
+    assert raised.value.code == "no_committed_budget"
+    assert engine._adapter_instance is None
+
+
+def test_a_claim_written_with_a_space_is_carried_as_a_digest(tmp_path: Path):
+    root, warehouse, _ = _project(tmp_path, duplicated=True)
+    manifest = json.loads((root / "target" / "manifest.json").read_text())
+    claim = "orders uniqueness"
+    manifest["nodes"][TEST]["config"]["meta"] = {"dex": {"claim": claim}}
+
+    [diagnosis] = (
+        _engine(root, warehouse)
+        .diagnose_codes(
+            extra=[_source("good", "bad")], exclusive=True, manifest=manifest
+        )
+        .diagnoses
+    )
+
+    assert diagnosis.incident.subject_kind == "claim"
+    assert diagnosis.incident.subject == dc.subject_ref(claim)
+    assert diagnosis.incident.subject.startswith("sha256:")
+    assert diagnosis.incident.id == dc.incident_id("claim", claim, "run-2")
+    assert [c.kind for c in diagnosis.causes] == ["duplicate_load"]
+
+
+def test_an_undiagnosed_entry_carries_a_claim_with_a_space():
+    entry = dc.undiagnosed(
+        subject_kind="claim",
+        subject="orders uniqueness",
+        test=TEST,
+        first_run="run-1",
+        status=dc.Status.UNCHECKED,
+        reason="no_committed_budget",
+        spend=_spend(),
+    )
+
+    assert entry.incident.subject == dc.subject_ref("orders uniqueness")
+    assert entry.incident.id == dc.incident_id("claim", "orders uniqueness", "run-1")
+
+
+def test_the_full_diagnosis_rebuilds_from_the_same_history(tmp_path: Path):
+    root, warehouse, _ = _project(tmp_path, duplicated=True)
+    engine = DexEngine(connector="duckdb", path=str(warehouse), repo_root=str(root))
+
+    result = engine.diagnose(extra=[_source("good", "bad")], exclusive=True)
+
+    [diagnosis] = result.diagnoses
+    assert diagnosis["range"]["through"]["run"] == "run-2"
+    [cause] = diagnosis["causes"]
+    assert cause["kind"] == "duplicate_load"
+    assert cause["detail"]
+
+
 @pytest.mark.parametrize(
     ("raised", "code"),
     [

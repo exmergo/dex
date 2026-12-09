@@ -112,7 +112,7 @@ def _tick(definitions: Any, instance: Any, cursor: str | None) -> Any:
 
     from exmergo_dex_core.dagster.sensor import SENSOR_NAME
 
-    (sensor,) = (s for s in definitions.sensors if s.name == SENSOR_NAME)
+    (sensor,) = (s for s in definitions.sensors if s.name.startswith(SENSOR_NAME))
     result = sensor(
         dg.build_sensor_context(
             instance=instance, definitions=definitions, cursor=cursor
@@ -479,3 +479,19 @@ def test_a_reader_that_takes_event_messages_turns_the_canary_red(
     canary = _canary(tmp_path, caplog, capfd)
 
     assert CAST_SENTINEL in _leaks(canary).get("logs", [])
+
+
+# --- the sensor's name ------------------------------------------------------------
+
+
+def test_the_sensor_is_named_after_its_dbt_project(story: Story):
+    names = [s.name for s in story.definitions.sensors]
+    assert "dex_diagnose_analytics" in names
+
+
+def test_two_projects_name_two_sensors():
+    from exmergo_dex_core.dagster.sensor import SENSOR_NAME, sensor_name
+
+    assert sensor_name("analytics") != sensor_name("finance")
+    assert sensor_name("Shop-Analytics") == "dex_diagnose_shop_analytics"
+    assert sensor_name(None) == SENSOR_NAME

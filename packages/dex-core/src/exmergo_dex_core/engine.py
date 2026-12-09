@@ -1583,6 +1583,9 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         invocations: int | None = None,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
     ) -> DiagnoseResult:
         """Each open incident on the selected models' tests, diagnosed (#1475).
 
@@ -1593,11 +1596,23 @@ class DexEngine:
         what was ruled out and the window no recorded state covers. On a billed
         connector the incident read and then the checks each raise
         :class:`~.guards.cost_guard.ConfirmationRequiredError` before they scan.
+
+        ``extra`` folds incident sources the caller read itself (the Dagster
+        sensor's check history), alone with ``exclusive``, and ``manifest`` is
+        a manifest the caller holds: the route that rebuilds, in full, a
+        diagnosis :meth:`diagnose_codes` made from the same history.
         """
 
         from .maintain import diagnose
 
-        return diagnose.diagnose(self, objects, invocations=invocations)
+        return diagnose.diagnose(
+            self,
+            objects,
+            invocations=invocations,
+            extra=extra,
+            exclusive=exclusive,
+            manifest=manifest,
+        )
 
     def diagnose_codes(
         self,
