@@ -204,3 +204,8 @@ the diff before writing; the profile still has to be changed to match.
   `cp shared/f1.duckdb <project>/dev.duckdb`), or point the dev target at an
   existing file. A project without sources just gets a warning and an empty
   database, which is fine for model-only builds.
+- MotherDuck: dbt never builds on MotherDuck. `dex mirror --confirm --budget
+  <seconds>` copies the source tables into `.dex/mirror/<database>.duckdb`, and
+  that file is the dev target: dbt builds into `motherduck.dev` inside it,
+  locally and free. A refresh replaces the file and drops what dbt built
+  (`data.dropped_dev_relations`), so build again after one.

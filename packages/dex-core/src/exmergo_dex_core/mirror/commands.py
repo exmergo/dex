@@ -1,0 +1,561 @@
+"""``dex mirror`` (#1793): copy the allowlisted tables of a MotherDuck database
+into a local DuckDB file Dex owns.
+
+The file is the dbt dev target for MotherDuck (builds run locally and free, and
+never write to MotherDuck) and a free, offline copy ``explore`` and
+``maintain`` read once ``duckdb.path`` points at it. A refresh followed by
+``maintain check`` makes drift in a fast-moving source a cheap loop.
+
+The order is the guarantee, and every refusal comes before any spend or write:
+
+1. The connector: ``motherduck``, or ``duckdb`` whose ``duckdb.path`` is this
+   mirror (the refresh loop). Anything else is a request this command cannot
+   serve.
+2. The destination: inside the repository, symlinks resolved, named
+   ``<database>.duckdb``.
+3. The token, before anything opens ``md:``.
+4. Ownership: a file at the destination is refreshed only when its in-file
+   manifest and the sidecar name the same mirror. Any other file is refused,
+   with no flag to override it, and so is a file another process holds open.
+5. The price, from free catalog metadata, behind the confirm handshake.
+6. The copy, into a partial file, table by table under the budget, then the
+   manifest, a checkpoint, and one ``os.replace``. A failure deletes the
+   partial file and leaves the previous mirror as it was.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import uuid
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from pydantic import Field
+
+from .. import envelope as env
+from .. import motherduck_pricing as pricing
+from ..results import BudgetExhaustedError, Result, to_envelope
+from . import writer
+from .plan import copy_statement, inventory, price
+
+#: How many times its estimate one copy may run before the watchdog stops it,
+#: where the ceiling leaves room for that.
+_COPY_HEADROOM = 4.0
+
+#: The file beside the mirror that names it, so a refresh can tell its own copy
+#: from any other file at the path.
+SIDECAR_SUFFIX = ".mirror.json"
+
+
+class MirrorResult(Result):
+    """What ``dex mirror`` copied, and what to run against it."""
+
+    path: str
+    database: str
+    schemas: list[str] = Field(default_factory=list)
+    mode: str = "created"
+    mirror_id: str = ""
+    refreshed_at: str = ""
+    previous_refreshed_at: str | None = None
+    tables: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    skipped: list[dict[str, str]] = Field(default_factory=list)
+    pii_columns: list[dict[str, str]] = Field(default_factory=list)
+    dropped_dev_relations: int = 0
+    next_steps: list[dict[str, str]] = Field(default_factory=list)
+
+    def data(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "database": self.database,
+            "schemas": self.schemas,
+            "mode": self.mode,
+            "mirror_id": self.mirror_id,
+            "refreshed_at": self.refreshed_at,
+            "previous_refreshed_at": self.previous_refreshed_at,
+            "tables": self.tables,
+            "object_count": len(self.tables),
+            "row_count": self.row_count,
+            "skipped": self.skipped,
+            "pii_columns": self.pii_columns,
+            "dropped_dev_relations": self.dropped_dev_relations,
+            "next_steps": self.next_steps,
+        }
+
+
+class _Pricing:
+    """What the cost handshake asks of an adapter, for a command that has none:
+    the gate, the connector's name and paradigm, and its own words for an
+    estimate."""
+
+    def __init__(self, gate: Any, target: Any) -> None:
+        self.cost_gate = gate
+        self.name = "motherduck"
+        self.paradigm = env.Paradigm.COMPUTE_TIME
+        self.estimate_quality = env.EstimateQuality.APPROXIMATE
+        self._target = target
+
+    def describe_estimate(
+        self, estimate: float, per_table: dict[str, float] | None = None
+    ) -> dict[str, object]:
+        data = pricing.describe(
+            pricing.Estimate(dict(per_table or {}), float(estimate)),
+            instance=self._target.instance,
+            compute_unit_price_usd=self._target.compute_unit_price_usd,
+        )
+        data["note"] = (
+            "a copy is download-bound: it is priced from the bytes it moves at "
+            f"{pricing.DOWNLOAD_BYTES_PER_SECOND // 1024} KiB/s plus "
+            f"{pricing.COPY_OVERHEAD_SECONDS:g}s per table, and settled from "
+            "measured wall time, which on a pulse instance runs well above the "
+            "compute MotherDuck bills"
+        )
+        return data
+
+
+def _now() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _resolve_root(engine: Any) -> Path:
+    from ..command_args import resolve_dex_root
+
+    start = Path(engine.repo_root or ".")
+    return (resolve_dex_root(start) or start).resolve()
+
+
+def _target(engine: Any, root: Path):
+    """The MotherDuck block this command mirrors, after the connector check."""
+
+    config = engine.config
+    connector = engine.connector or config.connector
+    target = config.motherduck
+    if engine.path:
+        raise writer.MirrorRequestError(
+            "--path does not apply to dex mirror: the mirror's location is "
+            "motherduck.mirror.path (default .dex/mirror/<database>.duckdb)"
+        )
+    if target is None:
+        raise writer.MirrorRequestError(
+            "dex mirror copies a MotherDuck database: add a motherduck block to "
+            ".dex/config.yml (motherduck: {database: <name>, schemas: [main]})"
+        )
+    if connector == "motherduck":
+        return target
+    if connector == "duckdb" and config.duckdb is not None:
+        configured = Path(config.duckdb.path)
+        configured = configured if configured.is_absolute() else root / configured
+        if configured.resolve() == (root / target.mirror_relative).resolve():
+            return target
+    raise writer.MirrorRequestError(
+        f"dex mirror refreshes a MotherDuck mirror, and the connector is "
+        f"'{connector}'. It runs under connector: motherduck, or under "
+        "connector: duckdb when duckdb.path is the mirror "
+        f"({target.mirror_relative})"
+    )
+
+
+def _destination(root: Path, target: Any) -> Path:
+    """The mirror's path, refused unless it resolves inside the repository."""
+
+    destination = (root / target.mirror_relative).resolve()
+    if not destination.is_relative_to(root):
+        raise writer.MirrorRequestError(
+            f"motherduck.mirror.path ({target.mirror_relative}) resolves outside "
+            "the repository; the mirror is written inside it, symlinks included"
+        )
+    if destination.name != f"{target.database}.duckdb":
+        raise writer.MirrorRequestError(
+            f"motherduck.mirror.path resolves to {destination.name}; it must be "
+            f"named {target.database}.duckdb so identifiers match the live database"
+        )
+    return destination
+
+
+def _sidecar(destination: Path) -> Path:
+    return destination.with_name(
+        destination.name.removesuffix(".duckdb") + SIDECAR_SUFFIX
+    )
+
+
+def _read_sidecar(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _prepare_directory(root: Path, destination: Path) -> bool:
+    """Create the mirror's folder, and in Dex's own ``.dex/mirror/`` a
+    ``.gitignore`` holding ``*`` before any partial file exists there, so even a
+    crash leaves nothing for git to pick up. The user's own ``.gitignore`` is
+    never edited. Returns whether the ignore file was written."""
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    ignore = destination.parent / ".gitignore"
+    if destination.parent != (root / ".dex" / "mirror").resolve() or ignore.exists():
+        return False
+    ignore.write_text("*\n", encoding="utf-8")
+    return True
+
+
+def _locked(exc: Exception) -> bool:
+    from ..transform.refactor_compare import dev_target_locked
+
+    return dev_target_locked(str(exc))
+
+
+def _ownership(
+    destination: Path, target: Any, rel: str
+) -> tuple[str | None, str | None, int]:
+    """The existing mirror's id and refresh time, and the dev relations a
+    refresh drops, or a refusal. ``(None, None, 0)`` where nothing is there."""
+
+    sidecar = _read_sidecar(_sidecar(destination))
+    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+        raise writer.MirrorGuardError(
+            f"{rel} is not a regular file; dex mirror writes only a file it created"
+        )
+    if not destination.exists():
+        return None, None, 0
+    try:
+        manifest, dev_count = writer.inspect(destination)
+    except writer.MirrorDependencyError:
+        raise
+    except Exception as exc:
+        if _locked(exc):
+            raise writer.MirrorGuardError(
+                f"{rel} is held open by another process (a dbt build, or another "
+                "dex command); close it and run dex mirror again"
+            ) from None
+        raise writer.MirrorGuardError(
+            f"{rel} exists and is not a mirror dex created; dex mirror never "
+            "replaces a file it does not own. Move it, or set motherduck.mirror.path"
+        ) from None
+    if (
+        manifest is None
+        or not sidecar
+        or sidecar.get("mirror_id") != manifest.get("mirror_id")
+        or manifest.get("source_database") != target.database
+    ):
+        raise writer.MirrorGuardError(
+            f"{rel} exists and is not a mirror dex created (its manifest and "
+            f"{_sidecar(destination).name} do not name the same mirror of "
+            f"{target.database}); dex mirror never replaces a file it does not own"
+        )
+    return str(manifest["mirror_id"]), manifest.get("refreshed_at"), dev_count
+
+
+def _narrowed(target: Any, scopes: list[str] | None) -> list[str]:
+    from ..connect import ScopeError, motherduck_scopes
+
+    narrowed = motherduck_scopes(target, scopes)
+    if not narrowed:
+        return list(target.schemas)
+    outside = [s for s in narrowed if target.schemas and s not in target.schemas]
+    if outside:
+        raise ScopeError(
+            f"scope {', '.join(repr(s) for s in outside)} is outside the committed "
+            f"allowlist (motherduck.schemas: {', '.join(target.schemas)}); --scope "
+            "narrows the configured scope, it never widens it"
+        )
+    return narrowed
+
+
+def _billed(seconds: float, instance: str) -> float:
+    """What one copy statement bills, from its measured wall time: on a pulse
+    instance at least one CU-second per query."""
+
+    if instance == "pulse":
+        return max(pricing.PULSE_STATEMENT_MINIMUM_SECONDS, seconds)
+    return seconds
+
+
+def _bill_tail(gate: Any, target: Any, tables: list[dict[str, Any]]) -> None:
+    """Settle what a wall-clock instance bills beyond the statements: the
+    cooldown tail after the last one, and the top-up to the one-minute
+    minimum. Stated as ledger lines of their own, as the estimate states them.
+    A pulse instance bills neither."""
+
+    if target.instance == "pulse":
+        return
+    spent = sum(float(t["seconds"]) for t in tables)
+    tail = float(pricing.cooldown_for(target.instance, target.cooldown_seconds))
+    if tail:
+        gate.record_billed(tail, job_id=pricing.COOLDOWN_LINE)
+    short = pricing.WALL_CLOCK_MINIMUM_SECONDS - (spent + tail)
+    if short > 0:
+        gate.record_billed(short, job_id=pricing.MINIMUM_LINE)
+
+
+def _pii_columns(engine: Any, identifiers: set[str]) -> list[dict[str, str]]:
+    try:
+        cache = engine.store.load_cache()
+    except Exception:
+        return []
+    if cache is None:
+        return []
+    wanted = {identifier.lower() for identifier in identifiers}
+    flagged: list[dict[str, str]] = []
+    for dataset in cache.datasets:
+        if dataset.identifier.lower() not in wanted:
+            continue
+        for column in dataset.columns:
+            if column.pii is not None:
+                category = column.pii.category
+                flagged.append(
+                    {
+                        "column": f"{dataset.identifier}.{column.name}",
+                        "category": str(getattr(category, "value", category)),
+                    }
+                )
+    return sorted(flagged, key=lambda entry: entry["column"])
+
+
+def _next_steps(
+    target: Any, connector: str, has_snapshot: bool
+) -> list[dict[str, str]]:
+    steps: list[dict[str, str]] = []
+    if connector != "duckdb":
+        steps.append(
+            {
+                "command": (
+                    "dex config set connector duckdb duckdb.path "
+                    f"{target.mirror_relative} --confirm"
+                ),
+                "shows": "every command then reads the mirror, locally and free; "
+                "dex mirror still refreshes it",
+            }
+        )
+    steps.append(
+        {
+            "command": "dex transform build --target dev",
+            "shows": f"dbt builds into {target.dev} inside the mirror, never on "
+            "MotherDuck; a refresh drops what it built, so rebuild after one",
+        }
+    )
+    if has_snapshot:
+        steps.append(
+            {
+                "command": "dex maintain check",
+                "shows": "what changed in the source since the last snapshot, read "
+                "from the refreshed mirror",
+            }
+        )
+    return steps
+
+
+def run_mirror(
+    engine: Any,
+    *,
+    attach_target: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> MirrorResult:
+    """Create or refresh the mirror. ``attach_target`` replaces ``md:<db>`` (a
+    test attaches a local file read-only in its place); ``environ`` replaces
+    the process environment for the token check."""
+
+    from ..command_args import billed_handshake, settled_spend, stamp_spend
+    from ..connect import new_cost_gate, require_motherduck_token
+
+    root = _resolve_root(engine)
+    target = _target(engine, root)
+    connector = engine.connector or engine.config.connector
+    destination = _destination(root, target)
+    rel = destination.relative_to(root).as_posix()
+    schemas = _narrowed(target, engine.scopes)
+
+    if attach_target is None:
+        require_motherduck_token(environ)
+        attach_target = f"md:{target.database}"
+
+    mirror_id, previous, dev_count = _ownership(destination, target, rel)
+    mode = "refreshed" if mirror_id else "created"
+    mirror_id = mirror_id or uuid.uuid4().hex
+
+    created_ignore = _prepare_directory(root, destination)
+    partial = writer.partial_path(destination)
+    gate = new_cost_gate(
+        "motherduck",
+        engine.config,
+        engine.store,
+        budget=engine.budget,
+        confirmed=engine.confirmed,
+        command="mirror",
+    )
+    gate.estimate_quality = env.EstimateQuality.APPROXIMATE
+    shim = _Pricing(gate, target)
+    connection = writer.open_partial(
+        partial, memory_limit=target.memory_limit, threads=target.threads
+    )
+    tables_out: list[dict[str, Any]] = []
+    try:
+        try:
+            writer.attach_source(connection, attach_target)
+        except Exception:
+            raise writer.MirrorRequestError(
+                f"could not attach MotherDuck database '{target.database}' "
+                "read-only; check that the token can read it (a share must first "
+                "be attached to the workspace under an alias)"
+            ) from None
+        found = inventory(connection, target.database, schemas)
+        missing = [s for s in schemas if s not in found.schemas_found]
+        estimate = price(
+            found.tables,
+            database=target.database,
+            instance=target.instance,
+            cooldown_seconds=target.cooldown_seconds,
+        )
+        billed_handshake("mirror", shim, estimate.total, per_table=dict(estimate.lines))
+
+        writer.ensure_schemas(connection, [t.schema for t in found.tables])
+        for table in found.tables:
+            identifier = table.identifier(target.database)
+            line = estimate.lines.get(identifier, 0.0)
+            # A copy's wall time is only estimated, and the watchdog's cap is
+            # bounded by what the command booked. Book headroom for each copy
+            # within the ceiling, so a copy slower than its line still finishes
+            # when the budget allows it; where the ceiling cannot hold the
+            # headroom, the line alone is booked.
+            if not gate.try_charge(line * _COPY_HEADROOM):
+                gate.charge(line)
+            cap = gate.statement_cap(unit="compute-second")
+            statement, select = copy_statement(table)
+            try:
+                seconds = writer.copy_table(connection, statement, cap)
+            except writer.MirrorInterruptedError as exc:
+                ran = float(getattr(exc, "seconds", 0.0))
+                gate.record_billed(ran, job_id=identifier, statement=select)
+                raise BudgetExhaustedError(
+                    f"copying {identifier} outran what this command booked "
+                    f"after {len(tables_out)} of {len(found.tables)} tables and "
+                    "was interrupted on the server; nothing was replaced. Raise "
+                    "--budget (and budget.ceiling where it binds) and run dex "
+                    "mirror again",
+                    spend=settled_spend(shim),
+                    cost=gate.cost(),
+                ) from None
+            except Exception as exc:
+                ran = float(getattr(exc, "seconds", 0.0))
+                gate.record_billed(ran, job_id=identifier, statement=select)
+                raise writer.MirrorRequestError(
+                    f"copying {identifier} failed ({type(exc).__name__}); nothing "
+                    "was replaced"
+                ) from None
+            gate.record_billed(
+                _billed(seconds, target.instance), job_id=identifier, statement=select
+            )
+            tables_out.append(
+                {
+                    "identifier": identifier,
+                    "row_count": writer.copied_rows(
+                        connection, table.schema, table.name
+                    ),
+                    "bytes": table.bytes,
+                    "seconds": round(seconds, 3),
+                }
+            )
+
+        _bill_tail(gate, target, tables_out)
+        refreshed_at = _now()
+        import duckdb
+
+        writer.write_manifest(
+            connection,
+            {
+                "mirror_id": mirror_id,
+                "source_database": target.database,
+                "schemas": json.dumps(sorted(found.schemas_found)),
+                "tables": json.dumps([t["identifier"] for t in tables_out]),
+                "row_count": sum(t["row_count"] or 0 for t in tables_out),
+                "refreshed_at": refreshed_at,
+                "duckdb_version": duckdb.__version__,
+            },
+        )
+        writer.finish(connection)
+        connection = None
+        writer.swap(partial, destination)
+    except BaseException:
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.close()
+        writer.discard(partial)
+        raise
+
+    sidecar_path = _sidecar(destination)
+    sidecar_path.write_text(
+        json.dumps(
+            {
+                "mirror_id": mirror_id,
+                "database": target.database,
+                "path": rel,
+                "schemas": sorted(found.schemas_found),
+                "refreshed_at": refreshed_at,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    identifiers = {t["identifier"] for t in tables_out}
+    pii = _pii_columns(engine, identifiers)
+    warnings: list[str] = []
+    notes: list[str] = [
+        "the source is MotherDuck's read-scaling replica where the token is a "
+        "read-scaling one, which can lag the primary by tens of seconds; "
+        "refreshed_at is when the copy ran, not a promise it matches the primary"
+    ]
+    if pii:
+        warnings.append(
+            f"{len(pii)} column(s) the .dex/ map flags as personal data were copied "
+            "as they are into the local mirror (data.pii_columns); the file is "
+            "ignored by git, and no value entered this envelope"
+        )
+    if missing:
+        warnings.append(
+            f"schema(s) {', '.join(missing)} in the allowlist hold no table or view "
+            f"in {target.database}"
+        )
+    if dev_count:
+        warnings.append(
+            f"the refresh dropped {dev_count} relation(s) built into the mirror "
+            "outside the copied schemas (dbt's dev builds); rebuild them with "
+            "dex transform build --target dev"
+        )
+    if created_ignore:
+        folder = destination.parent.relative_to(root).as_posix()
+        notes.append(f"wrote {folder}/.gitignore ('*'), so git never sees the copy")
+    try:
+        has_snapshot = engine.store.load_snapshot() is not None
+    except Exception:
+        has_snapshot = False
+    result = MirrorResult(
+        path=rel,
+        database=target.database,
+        schemas=sorted(found.schemas_found),
+        mode=mode,
+        mirror_id=mirror_id,
+        refreshed_at=refreshed_at,
+        previous_refreshed_at=previous,
+        tables=tables_out,
+        row_count=sum(t["row_count"] or 0 for t in tables_out),
+        skipped=found.skipped,
+        pii_columns=pii,
+        dropped_dev_relations=dev_count,
+        next_steps=_next_steps(target, connector, has_snapshot),
+        warnings=warnings,
+        notes=notes,
+    )
+    return stamp_spend(result, shim)
+
+
+def cmd_mirror(args: argparse.Namespace, engine: Any) -> env.Envelope:
+    return to_envelope(engine.mirror())

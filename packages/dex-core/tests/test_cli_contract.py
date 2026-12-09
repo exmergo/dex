@@ -69,6 +69,10 @@ def _all_commands() -> list[list[str]]:
             # not exist so the contract is exercised through its clean refusal
             # rather than by seeding a warehouse into the checkout.
             argvs.append([group, "missing-dex-fixture-dir/demo.duckdb"])
+        elif group == "mirror":
+            # The other verb that creates a file (#1793). With no config there it
+            # refuses before any token check, open or write.
+            argvs.append([group, "--repo-root", "missing-dex-fixture-dir"])
         else:
             argvs.append([group])
     return argvs
@@ -1091,6 +1095,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "command a library caller drives through DexEngine"
         ),
     },
+    ("mirror", None): {"method": "mirror", "args": {}},
     ("procedure", None): {
         "reason": (
             "package text, not an engine operation: a library caller reads "

@@ -48,6 +48,7 @@
               "cli/maintain",
               "cli/config",
               "cli/demo",
+              "cli/mirror",
               "cli/procedure",
               "cli/feedback"
             ]
@@ -62,6 +63,7 @@
               "connectors/redshift",
               "connectors/postgres",
               "connectors/clickhouse",
+              "connectors/motherduck",
               "connectors/trino"
             ]
           },

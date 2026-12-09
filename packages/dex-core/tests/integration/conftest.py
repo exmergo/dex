@@ -339,6 +339,14 @@ def _require_cloud_env(request):
             )
         pytest.importorskip("clickhouse_connect")
         return
+    if request.node.get_closest_marker("motherduck"):
+        if not os.environ.get("DEX_TEST_MOTHERDUCK_TOKEN"):
+            pytest.skip(
+                "MotherDuck integration disabled: set DEX_TEST_MOTHERDUCK_TOKEN "
+                "(a read-scaling token) and DEX_TEST_MOTHERDUCK_DATABASE"
+            )
+        pytest.importorskip("duckdb")
+        return
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
     if missing:
         pytest.skip(f"BigQuery integration disabled: set {', '.join(missing)}")
