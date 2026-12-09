@@ -9,13 +9,16 @@ as Dagster+ expects. An unset ``token_env`` sends no token.
 
 How it reads:
 
-- **Read-only, with a field allowlist.** The reader sends two queries and nothing
-  else: the newest runs (``runsOrError``) and the executions of those runs'
-  checks (``assetCheckExecutions``). Each names only a run's id, status, start
-  and end times, the asset keys it selected, the checks it planned or evaluated
-  (``Run.assetChecks``: an asset key and a check name each), and each check
-  execution's run id and status (:data:`FIELD_ALLOWLIST`). Never an event
-  message, error or stack text, run config or tag. :func:`check_query` holds
+- **Read-only, with a field allowlist.** The reader sends four queries and
+  nothing else: the newest runs (``runsOrError``), the executions of those runs'
+  checks (``assetCheckExecutions``), and, for each run's commit, the values of
+  two named tag keys (``runTagsOrError``) and which of the runs carry each
+  (``runIdsOrError``). They name only a run's id, status, start and end times,
+  the asset keys it selected, the checks it planned or evaluated
+  (``Run.assetChecks``: an asset key and a check name each), each check
+  execution's run id and status, and the two tag keys' values
+  (:data:`FIELD_ALLOWLIST`). Never an event message, error or stack text, run
+  config or any other tag. :func:`check_query` holds
   every query to the allowlist before it is sent, and refuses anything but one
   plain ``query`` operation, so a mutation, a fragment spread hiding fields or a
   directive never leaves.
@@ -31,10 +34,19 @@ How it reads:
   text from the instance (an error message, a page body) is kept or quoted.
 - **The token stays out.** It is a header on the request and nothing else: no
   result holds it, and no exception text reaches a result.
-- **Commit tags are named, not read here.** ``Run.tags`` takes no argument, so
-  asking for it returns every tag a run carries, which the allowlist forbids.
-  Reading only the named keys is #1732's; until then ``commits_read`` is
-  ``unchecked`` and says why.
+- **A commit comes from two named tag keys and no other tag** (#1732):
+  ``dagster/git-sha`` (Dagster+) and ``dex/git-sha`` (the Dex component's stamp),
+  in that precedence (:data:`COMMIT_TAG_KEYS`). ``Run.tags`` takes no argument,
+  so asking for it returns every tag a run carries, which the allowlist forbids.
+  The read is in two steps instead: the values those two keys hold across the
+  instance (``runTagsOrError(tagKeys: ...)``, at most
+  :data:`MAX_COMMIT_VALUES`), then, for each value that is a hexadecimal object
+  name, which of the read's runs carry it (``runIdsOrError`` filtered by run id
+  and tag, :data:`COMMITS_PER_REQUEST` values a request). A value that is no
+  commit is dropped unasked and never kept. A commit read that fails, or holds
+  more values than the bound, leaves every run's commit ``None`` and
+  ``commits_read`` ``unchecked`` with the reason, and the runs stand: a commit
+  is the run's context, not its history.
 
 Stdlib only (``urllib``, with certifi's CA bundle), so it imports on any install;
 nothing here imports Dagster.
@@ -49,7 +61,7 @@ import re
 import ssl
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -57,15 +69,20 @@ from typing import Any, cast
 from ..config import OrchestrationInstance
 from ..errors import DexError
 from ..readings import Count
+from .observations import normalize_commit
 
 __all__ = [
     "CHECKS_PER_REQUEST",
+    "COMMITS_PER_REQUEST",
+    "COMMIT_TAG_KEYS",
     "DEFAULT_RUNS",
     "FIELD_ALLOWLIST",
     "MAX_CHECKS",
+    "MAX_COMMIT_VALUES",
     "MAX_RUNS",
     "RUNS_QUERY",
     "SOURCE",
+    "TAGS_QUERY",
     "TOKEN_HEADER",
     "CheckOutcome",
     "DagsterRead",
@@ -79,6 +96,7 @@ __all__ = [
     "query_fields",
     "read_dagster_runs",
     "shipped_queries",
+    "tagged_runs_query",
 ]
 
 #: The source name a read carries.
@@ -93,6 +111,16 @@ MAX_RUNS = 2000
 #: request asks for (one aliased ``assetCheckExecutions`` field each).
 MAX_CHECKS = 500
 CHECKS_PER_REQUEST = 50
+
+#: The tag keys a run's commit is read from, in precedence: the commit Dagster+
+#: records for a deployment, then the one the Dex component stamps on a run it
+#: executes (:mod:`exmergo_dex_core.dagster.component`). No other tag is read.
+COMMIT_TAG_KEYS: tuple[str, ...] = ("dagster/git-sha", "dex/git-sha")
+
+#: The most distinct values those keys may hold across the instance for a
+#: commit read to run, and how many one request asks about.
+MAX_COMMIT_VALUES = 500
+COMMITS_PER_REQUEST = 50
 
 #: The header Dagster+ reads a user or agent token from.
 TOKEN_HEADER = "Dagster-Cloud-Api-Token"  # noqa: S105 (a header name)
@@ -121,10 +149,9 @@ TOKEN_REFUSED = "token_refused"  # noqa: S105 (a reason code)
 SCHEMA_UNRECOGNISED = "schema_unrecognised"
 #: The instance answered with its own error type rather than runs.
 INSTANCE_ERROR = "instance_error"
-#: No commit tag key was named, so no commit was read.
-NO_COMMIT_TAG_KEYS = "no_commit_tag_keys"
-#: Commit tag keys were named; reading them is #1732's.
-COMMIT_TAGS_DEFERRED = "commit_tags_deferred"
+#: The commit tag keys hold more values across the instance than one read asks
+#: about (:data:`MAX_COMMIT_VALUES`), so no commit was read rather than some.
+COMMIT_VALUES_CUT = "commit_values_cut"
 
 #: Dagster's run statuses and check execution statuses. An answer holding any
 #: other is outside the schema the reader knows.
@@ -169,6 +196,14 @@ FIELD_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset(
         ("assetCheckExecutions",),
         ("assetCheckExecutions", "runId"),
         ("assetCheckExecutions", "status"),
+        ("runTagsOrError",),
+        ("runTagsOrError", "__typename"),
+        ("runTagsOrError", "tags"),
+        ("runTagsOrError", "tags", "key"),
+        ("runTagsOrError", "tags", "values"),
+        ("runIdsOrError",),
+        ("runIdsOrError", "__typename"),
+        ("runIdsOrError", "results"),
     }
 )
 
@@ -211,11 +246,53 @@ def checks_query(count: int) -> str:
     return f"query DexDagsterChecks({variables}, $limit: Int!) {{\n{fields}\n}}\n"
 
 
-def shipped_queries() -> tuple[str, ...]:
-    """Every query text the reader sends, by shape: the runs query and a check
-    query of each size a batch can take."""
+#: The values the commit tag keys hold across the instance, ``$limit`` of them.
+#: The keys are a variable, always :data:`COMMIT_TAG_KEYS`.
+TAGS_QUERY = """\
+query DexDagsterCommitTags($keys: [String!]!, $limit: Int!) {
+  runTagsOrError(tagKeys: $keys, limit: $limit) {
+    __typename
+    ... on RunTags {
+      tags { key values }
+    }
+  }
+}
+"""
 
-    return (RUNS_QUERY, checks_query(1), checks_query(CHECKS_PER_REQUEST))
+
+def tagged_runs_query(count: int) -> str:
+    """Which of the runs ``$ids`` carry each of ``count`` tags, one aliased
+    field each (``t<i>``), the tag's key and value passed as variables
+    (``$k<i>``, ``$v<i>``)."""
+
+    if type(count) is not int or count < 1:
+        raise ValueError("a tagged-runs query asks about at least one tag")
+    variables = ", ".join(f"$k{i}: String!, $v{i}: String!" for i in range(count))
+    fields = "\n".join(
+        f"  t{i}: runIdsOrError(filter: {{runIds: $ids, tags: [{{key: $k{i}, "
+        f"value: $v{i}}}]}}, limit: $limit) {{ __typename ... on RunIds "
+        "{ results } }"
+        for i in range(count)
+    )
+    return (
+        f"query DexDagsterTaggedRuns($ids: [String], $limit: Int!, {variables}) "
+        f"{{\n{fields}\n}}\n"
+    )
+
+
+def shipped_queries() -> tuple[str, ...]:
+    """Every query text the reader sends, by shape: the runs query, a check
+    query and a tagged-runs query of each size a batch can take, and the tags
+    query."""
+
+    return (
+        RUNS_QUERY,
+        checks_query(1),
+        checks_query(CHECKS_PER_REQUEST),
+        TAGS_QUERY,
+        tagged_runs_query(1),
+        tagged_runs_query(COMMITS_PER_REQUEST),
+    )
 
 
 # --- the allowlist check -----------------------------------------------------------
@@ -466,6 +543,9 @@ class DagsterRun:
     ended_at: datetime | None
     asset_keys: tuple[str, ...] | None
     checks: tuple[CheckOutcome, ...]
+    #: The run's commit from :data:`COMMIT_TAG_KEYS`, lowercased, or ``None``
+    #: where it carries none or the commit read did not complete.
+    commit: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -475,6 +555,7 @@ class DagsterRun:
             "ended_at": _iso(self.ended_at),
             "asset_keys": None if self.asset_keys is None else list(self.asset_keys),
             "checks": [check.to_json() for check in self.checks],
+            "commit": self.commit,
         }
 
 
@@ -536,16 +617,6 @@ def _bound(runs: Any) -> int:
     if runs < 1:
         raise ValueError("runs is at least 1")
     return runs
-
-
-def _tag_keys(keys: Any) -> tuple[str, ...]:
-    if isinstance(keys, str) or not isinstance(keys, Iterable):
-        raise TypeError("commit_tag_keys is a sequence of tag keys")
-    found = tuple(keys)
-    for key in found:
-        if type(key) is not str or not key.strip():
-            raise ValueError("a commit tag key is a non-empty name")
-    return found
 
 
 def _headers(token: str | None) -> dict[str, str]:
@@ -718,6 +789,79 @@ def _read_checks(
     return found
 
 
+def _union(answer: Any, expected: str) -> dict[str, Any]:
+    """One union-typed answer, held to its expected branch."""
+
+    if not isinstance(answer, dict):
+        raise _Unread(SCHEMA_UNRECOGNISED)
+    typename = answer.get("__typename")
+    if typename in ("PythonError", "InvalidPipelineRunsFilterError"):
+        raise _Unread(INSTANCE_ERROR)
+    if typename != expected:
+        raise _Unread(SCHEMA_UNRECOGNISED)
+    return answer
+
+
+def _commit_values(session: _Session) -> list[tuple[str, str]] | None:
+    """Each (key, value) the commit tag keys hold that is a commit, in key
+    precedence; ``None`` where they hold more values than one read asks about."""
+
+    data = session.data(
+        TAGS_QUERY, {"keys": list(COMMIT_TAG_KEYS), "limit": MAX_COMMIT_VALUES + 1}
+    )
+    answer = _union(data.get("runTagsOrError"), "RunTags")
+    held: dict[str, list[str]] = {}
+    total = 0
+    for tag in _list(answer.get("tags")):
+        if not isinstance(tag, dict):
+            raise _Unread(SCHEMA_UNRECOGNISED)
+        key = tag.get("key")
+        values = tag.get("values")
+        # An instance answering for a key it was not asked about is not the
+        # Dagster the reader knows.
+        if key not in COMMIT_TAG_KEYS or key in held or not isinstance(values, list):
+            raise _Unread(SCHEMA_UNRECOGNISED)
+        if not all(type(value) is str for value in values):
+            raise _Unread(SCHEMA_UNRECOGNISED)
+        total += len(values)
+        # A value that is no commit is dropped here, unasked about and unkept.
+        held[key] = [value for value in values if normalize_commit(value)]
+    if total > MAX_COMMIT_VALUES:
+        return None
+    return [(key, value) for key in COMMIT_TAG_KEYS for value in held.get(key, [])]
+
+
+def _read_commits(session: _Session, run_ids: Sequence[str]) -> dict[str, str] | None:
+    """Each run's commit, by run id, from the first of :data:`COMMIT_TAG_KEYS`
+    it carries; ``None`` where the keys hold too many values to ask about."""
+
+    pairs = _commit_values(session)
+    if pairs is None:
+        return None
+    window = set(run_ids)
+    found: dict[str, dict[str, str]] = {}
+    for start in range(0, len(pairs), COMMITS_PER_REQUEST):
+        batch = pairs[start : start + COMMITS_PER_REQUEST]
+        variables: dict[str, Any] = {"ids": list(run_ids), "limit": len(run_ids)}
+        for i, (key, value) in enumerate(batch):
+            variables[f"k{i}"] = key
+            variables[f"v{i}"] = value
+        data = session.data(tagged_runs_query(len(batch)), variables)
+        for i, (key, value) in enumerate(batch):
+            answer = _union(data.get(f"t{i}"), "RunIds")
+            results = answer.get("results")
+            if not isinstance(results, list) or len(results) > len(run_ids):
+                raise _Unread(SCHEMA_UNRECOGNISED)
+            for run_id in results:
+                if _identifier(run_id) not in window:
+                    raise _Unread(SCHEMA_UNRECOGNISED)
+                found.setdefault(run_id, {})[key] = cast(str, normalize_commit(value))
+    return {
+        run_id: next(keys[key] for key in COMMIT_TAG_KEYS if key in keys)
+        for run_id, keys in found.items()
+    }
+
+
 def _asset_key(path: tuple[str, ...]) -> str:
     return "/".join(path)
 
@@ -726,7 +870,6 @@ def read_dagster_runs(
     instance: OrchestrationInstance,
     *,
     runs: int = DEFAULT_RUNS,
-    commit_tag_keys: Sequence[str] = (),
     transport: Transport | None = None,
     environ: Mapping[str, str] | None = None,
     timeout: float = TIMEOUT_SECONDS,
@@ -734,9 +877,8 @@ def read_dagster_runs(
     """Read the newest ``runs`` runs of the instance ``orchestration.instance``
     names, and the checks they selected.
 
-    ``runs`` past :data:`MAX_RUNS` is cut to it and the cut counted.
-    ``commit_tag_keys`` names the tags a run's commit is read from; reading them
-    is #1732's, so ``commits_read`` is ``unchecked`` either way. ``environ`` is
+    ``runs`` past :data:`MAX_RUNS` is cut to it and the cut counted. Each run's
+    commit is read from :data:`COMMIT_TAG_KEYS` alone. ``environ`` is
     where the token is read from (the process environment by default), and
     ``transport`` what sends each request (:func:`http_post` by default).
     """
@@ -744,8 +886,6 @@ def read_dagster_runs(
     requested = _bound(runs)
     bound = min(requested, MAX_RUNS)
     cut = Count(requested - bound)
-    keys = _tag_keys(commit_tag_keys)
-    commits_read = Count.unchecked(COMMIT_TAGS_DEFERRED if keys else NO_COMMIT_TAG_KEYS)
 
     def unread(code: str) -> DagsterRead:
         return DagsterRead(
@@ -757,7 +897,7 @@ def read_dagster_runs(
             cut=cut,
             checks_read=Count.unchecked(code),
             checks_cut=Count.unchecked(code),
-            commits_read=commits_read,
+            commits_read=Count.unchecked(code),
         )
 
     if instance.url is None:
@@ -781,6 +921,21 @@ def read_dagster_runs(
     except _Unread as unreadable:
         return unread(unreadable.code)
 
+    # The commit read stands apart: one that fails leaves the runs read.
+    commits: dict[str, str] = {}
+    commits_read = Count(0)
+    if raw:
+        try:
+            read = _read_commits(session, [run.run_id for run in raw])
+        except _Unread as unreadable:
+            commits_read = Count.unchecked(unreadable.code)
+        else:
+            if read is None:
+                commits_read = Count.unchecked(COMMIT_VALUES_CUT)
+            else:
+                commits = read
+                commits_read = Count(len(commits))
+
     asked_set = set(asked)
     read_runs = tuple(
         DagsterRun(
@@ -802,6 +957,7 @@ def read_dagster_runs(
                 )
                 for check in run.checks
             ),
+            commit=commits.get(run.run_id),
         )
         for run in raw
     )

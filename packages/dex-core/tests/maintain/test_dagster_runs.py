@@ -70,6 +70,7 @@ def _run(
 _CHECK_FIELD = re.compile(
     r"(e\d+): assetCheckExecutions\(assetKey: \$(k\d+), checkName: \$(c\d+)"
 )
+_TAGGED_FIELD = re.compile(r"(t\d+): runIdsOrError\(.*?key: \$(k\d+), value: \$(v\d+)")
 
 
 class FakeDagster:
@@ -85,8 +86,13 @@ class FakeDagster:
         body: bytes | None = None,
         runs_payload: Mapping[str, Any] | None = None,
         ignore_limit: bool = False,
+        tags: Mapping[str, Mapping[str, str]] | None = None,
+        tags_payload: Mapping[str, Any] | None = None,
     ) -> None:
         self.runs = list(runs)
+        #: Every tag each run carries, named and unnamed, as an instance holds them.
+        self.tags = {run: dict(held) for run, held in (tags or {}).items()}
+        self.tags_payload = tags_payload
         self.executions = dict(executions or {})
         self.status = status
         self.body = body
@@ -100,6 +106,35 @@ class FakeDagster:
 
     def answer(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         query, variables = payload["query"], payload.get("variables") or {}
+        if "runTagsOrError" in query:
+            if self.tags_payload is not None:
+                return {"data": {"runTagsOrError": self.tags_payload}}
+            # Dagster's answer: the distinct values of the keys asked for, across
+            # every run, ordered by key and value and cut at the limit.
+            pairs = sorted(
+                {
+                    (key, value)
+                    for held in self.tags.values()
+                    for key, value in held.items()
+                    if key in variables["keys"]
+                }
+            )[: variables["limit"]]
+            grouped: dict[str, list[str]] = {}
+            for key, value in pairs:
+                grouped.setdefault(key, []).append(value)
+            tags = [{"key": k, "values": v} for k, v in grouped.items()]
+            return {"data": {"runTagsOrError": {"__typename": "RunTags", "tags": tags}}}
+        if "runIdsOrError" in query:
+            data = {}
+            for alias, key, value in _TAGGED_FIELD.findall(query):
+                wanted = (variables[key], variables[value])
+                found = [
+                    run
+                    for run in variables["ids"]
+                    if self.tags.get(run, {}).get(wanted[0]) == wanted[1]
+                ]
+                data[alias] = {"__typename": "RunIds", "results": found}
+            return {"data": data}
         if "runsOrError" in query:
             if self.runs_payload is not None:
                 return {"data": {"runsOrError": self.runs_payload}}
@@ -245,6 +280,7 @@ def test_a_read_returns_each_run_with_its_named_fields_only():
                 "status": "FAILED",
             }
         ],
+        "commit": None,
     }
 
 
@@ -538,7 +574,8 @@ def test_check_executions_are_read_in_bounded_batches_and_a_cut_is_counted(
 def test_a_run_with_no_checks_sends_no_check_query():
     fake = FakeDagster([_run("r1")])
     read = _read(fake)
-    assert len(fake.sent) == 1
+    # The runs, then the commit tags: no check query.
+    assert not any("assetCheckExecutions" in q for q in fake.queries)
     assert read.checks_read == Count(0)
     assert read.checks_cut == Count(0)
 
@@ -555,13 +592,14 @@ def _inspect(sent: Sequence[str]) -> None:
 
 
 def test_every_query_the_reader_sends_is_inside_the_allowlist():
-    # Built to hold it: a read that exercises both queries.
+    # Built to hold it: a read that exercises all four queries.
     fake = FakeDagster(
         [_run("r1", checks=[(("a",), "c")])],
         {(("a",), "c"): [{"runId": "r1", "status": "SUCCEEDED"}]},
+        tags={"r1": {"dex/git-sha": "0123abcd"}},
     )
     _read(fake)
-    assert len(fake.queries) == 2
+    assert len(fake.queries) == 4
     _inspect(fake.queries)
     _inspect(shipped_queries())
     for query in shipped_queries():
@@ -639,19 +677,146 @@ def test_a_tampered_shipped_query_is_refused_before_anything_is_sent(monkeypatch
     assert fake.sent == []
 
 
-# --- commit tags: named, and read in #1732 -----------------------------------------
+# --- commits: two named tag keys, and nothing else (#1732) ------------------------
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
+#: A value no output may hold: it sits in a tag the reader never names.
+TAG_SECRET = "postgres://admin:hunter2@db.internal/prod"  # noqa: S105 (a stand-in)
 
 
-def test_no_commit_tag_is_requested_and_the_reading_says_why():
-    fake = FakeDagster([_run("r1")])
-    assert _read(fake).commits_read == Count.unchecked("no_commit_tag_keys")
-    named = _read(fake, commit_tag_keys=("dagster/git_commit_hash",))
-    assert named.commits_read == Count.unchecked("commit_tags_deferred")
+def test_a_run_tagged_with_a_git_sha_carries_its_commit_and_one_without_none():
+    fake = FakeDagster(
+        [_run("r2"), _run("r1")],
+        tags={"r2": {"dex/git-sha": SHA}, "r1": {"dagster/job": "nightly"}},
+    )
+    read = _read(fake)
+    commits = {run.run_id: run.commit for run in read.runs}
+    assert commits == {"r2": SHA, "r1": None}
+    assert read.commits_read == Count(1)
+    assert read.to_json()["runs"][0]["commit"] == SHA
+
+
+def test_the_dagster_plus_key_is_read_and_wins_over_the_component_stamp():
+    fake = FakeDagster(
+        [_run("r2"), _run("r1")],
+        tags={
+            "r2": {"dagster/git-sha": OTHER_SHA, "dex/git-sha": SHA},
+            "r1": {"dagster/git-sha": SHA.upper()},
+        },
+    )
+    commits = {run.run_id: run.commit for run in _read(fake).runs}
+    # Dagster+ records the deployed commit; a commit is lowercased.
+    assert commits == {"r2": OTHER_SHA, "r1": SHA}
+
+
+def test_only_the_two_named_keys_are_asked_for_and_no_other_tag_leaves_a_trace():
+    # Built to break it: the run carries a sentinel under a key nobody named.
+    fake = FakeDagster(
+        [_run("r1")],
+        tags={"r1": {"dex/git-sha": SHA, "dagster/run-config-secret": TAG_SECRET}},
+    )
+    read = _read(fake)
+    # Built to hold it: the named tag is read; the other is nowhere.
+    assert read.runs[0].commit == SHA
+    asked = [
+        r["body"]["variables"]["keys"]
+        for r in fake.sent
+        if "runTagsOrError" in r["body"]["query"]
+    ]
+    assert asked == [["dagster/git-sha", "dex/git-sha"]]
+    assert TAG_SECRET not in json.dumps(read.to_json()) + repr(read)
+    # No query names a run's tags field, which returns every tag.
     for query in fake.queries:
-        assert not any("tags" in path for path in query_fields(query))
+        assert ("runsOrError", "results", "tags") not in query_fields(query)
 
 
-@pytest.mark.parametrize("keys", ["dagster/git_commit_hash", ("",), (3,)])
-def test_commit_tag_keys_are_named_keys(keys):
-    with pytest.raises((TypeError, ValueError)):
-        _read(FakeDagster(), commit_tag_keys=keys)
+def test_a_named_tag_that_is_not_a_commit_is_dropped_without_a_trace():
+    fake = FakeDagster(
+        [_run("r1")], tags={"r1": {"dex/git-sha": "main; " + TAG_SECRET}}
+    )
+    read = _read(fake)
+    assert read.runs[0].commit is None
+    assert read.commits_read == Count(0)
+    assert TAG_SECRET not in json.dumps(read.to_json()) + repr(read)
+    # A value that is no commit is never asked about either.
+    assert not any("runIdsOrError" in q for q in fake.queries)
+
+
+def test_more_commit_values_than_the_bound_leave_commits_unchecked_not_partial(
+    monkeypatch,
+):
+    monkeypatch.setattr(reader, "MAX_COMMIT_VALUES", 2)
+    shas = [f"{i:040x}" for i in range(1, 4)]
+    fake = FakeDagster(
+        [_run("r1")],
+        tags={f"old{i}": {"dex/git-sha": sha} for i, sha in enumerate(shas)}
+        | {"r1": {"dex/git-sha": shas[0]}},
+    )
+    read = _read(fake)
+    assert read.reason_code is None
+    assert read.run_count == Count(1)
+    assert read.commits_read == Count.unchecked("commit_values_cut")
+    assert read.runs[0].commit is None
+
+
+def test_commit_values_are_asked_about_in_batches(monkeypatch):
+    monkeypatch.setattr(reader, "COMMITS_PER_REQUEST", 2)
+    shas = [f"{i:040x}" for i in range(1, 6)]
+    fake = FakeDagster(
+        [_run(f"r{i}") for i in range(5)],
+        tags={f"r{i}": {"dex/git-sha": sha} for i, sha in enumerate(shas)},
+    )
+    read = _read(fake)
+    assert {run.run_id: run.commit for run in read.runs} == {
+        f"r{i}": sha for i, sha in enumerate(shas)
+    }
+    assert read.commits_read == Count(5)
+    assert sum("runIdsOrError" in q for q in fake.queries) == 3
+
+
+@pytest.mark.parametrize(
+    "tags_payload",
+    [
+        {"__typename": "PythonError"},
+        {"__typename": "RunTags", "tags": [{"key": "dex/git-sha"}]},
+        {"__typename": "RunTags", "tags": [{"key": "other", "values": [SHA]}]},
+    ],
+)
+def test_a_commit_read_that_fails_leaves_the_runs_and_unchecks_the_commits(
+    tags_payload,
+):
+    fake = FakeDagster(
+        [_run("r1")], tags={"r1": {"dex/git-sha": SHA}}, tags_payload=tags_payload
+    )
+    read = _read(fake)
+    assert read.reason_code is None
+    assert read.run_count == Count(1)
+    assert read.runs[0].commit is None
+    assert read.commits_read.measured is False
+    assert read.commits_read.reason_code in {"instance_error", "schema_unrecognised"}
+
+
+@pytest.mark.parametrize("malformed", [{"runId": "r1"}, ["r1"], 7])
+def test_a_tagged_run_id_of_the_wrong_shape_unchecks_only_the_commits(malformed):
+    class Malformed(FakeDagster):
+        def answer(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+            answer = super().answer(payload)
+            if "runIdsOrError" in payload["query"]:
+                for field in answer["data"].values():
+                    field["results"] = [malformed]
+            return answer
+
+    fake = Malformed([_run("r1")], tags={"r1": {"dex/git-sha": SHA}})
+    read = _read(fake)
+    assert read.reason_code is None
+    assert read.run_count == Count(1)
+    assert read.runs[0].commit is None
+    assert read.commits_read.reason_code == "schema_unrecognised"
+
+
+def test_an_instance_with_no_run_asks_no_commit_question():
+    fake = FakeDagster([])
+    read = _read(fake)
+    assert read.commits_read == Count(0)
+    assert fake.queries and all("runTagsOrError" not in q for q in fake.queries)
