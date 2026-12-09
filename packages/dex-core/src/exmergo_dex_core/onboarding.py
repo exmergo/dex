@@ -609,7 +609,7 @@ def initialize(
         and not engine.confirmed
     ):
         result.diffs = [
-            file_diff(".dex/config.yml", _text(before), files[".dex/config.yml"])
+            file_diff(".dex/config.yml", _text(before), _text(files[".dex/config.yml"]))
         ]
         result.pending_confirmation = ConfirmationRequest(
             data={
@@ -1217,9 +1217,13 @@ def _write(root: Path, filename: str, content: str, result: SetupResult) -> None
     path = root / filename
     existing = _read(path)
     old = _text(existing) if existing is not None else None
-    if old == content:
+    # Compare and diff normalized: a CRLF config's new text keeps its CRLF
+    # (ConfigDocument splices the original), so comparing it against the
+    # normalized old text would report an update on every run.
+    new = _text(content)
+    if old == new:
         return
-    result.diffs.append(file_diff(filename, old, content))
+    result.diffs.append(file_diff(filename, old, new))
     if old is None:
         result.created.append(filename)
     else:
@@ -1230,9 +1234,9 @@ def _write(root: Path, filename: str, content: str, result: SetupResult) -> None
     elif existing is not None and "\r\n" in existing:
         # Write the file back with the line endings it already used, and keep text
         # mode from turning those into \r\r\n on Windows.
-        write_project_file(path, content.replace("\n", "\r\n"), newline="")
+        write_project_file(path, new.replace("\n", "\r\n"), newline="")
     else:
-        write_project_file(path, content)
+        write_project_file(path, new)
 
 
 def _verify(

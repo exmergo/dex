@@ -190,6 +190,21 @@ def test_repeat_leaves_a_crlf_document_alone(tmp_path, capsys):
     assert b"\r\r" not in agents.read_bytes()
 
 
+def test_repeat_leaves_a_crlf_config_alone(tmp_path, capsys):
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    config_path = tmp_path / ".dex/config.yml"
+    config_path.write_bytes(
+        config_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    )
+    before = config_path.read_bytes()
+    code, repeat = run(tmp_path, capsys)
+    assert code == 0, repeat
+    assert config_path.read_bytes() == before
+    assert ".dex/config.yml" not in repeat["data"]["updated"]
+    assert all(diff["path"] != ".dex/config.yml" for diff in repeat["diffs"])
+
+
 @pytest.mark.parametrize(
     "name,extra,project",
     [
