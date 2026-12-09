@@ -35,6 +35,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, TypeAdapter, ValidationError
 
 from ..envelope import Paradigm
+from ..errors import DexError
 from .observations import Value
 
 SCHEMA: Literal["dex.dagster.diagnosis"] = "dex.dagster.diagnosis"
@@ -235,12 +236,13 @@ class DiagnoseCodesResult(Value):
     not_diagnosed: tuple[Undiagnosed, ...] = ()
 
 
-class DiagnoseCodesError(Exception):
+class DiagnoseCodesError(DexError):
     """The reduced diagnosis did not run, as a code and nothing else.
 
     Raised outside any handler, so no exception it was translated from rides
     along as its context: a warehouse's words, a cast's failing value, never
-    reach a caller that writes the code somewhere.
+    reach a caller that writes the code somewhere. A :class:`DexError`, so a
+    library consumer catches it with every other refusal.
     """
 
     def __init__(self, code: str) -> None:

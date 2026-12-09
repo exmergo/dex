@@ -76,6 +76,7 @@ _EXPORTS = {
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
     "DagsterDependencyError": "dagster_dependency",
+    "DiagnoseCodesError": "maintain.diagnosis_codes",
     "Dataset": "cache",
     "DeclarationError": "transform.declarations",
     "DemoDependencyError": "demo",
@@ -219,6 +220,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .guards.query_firewall import QueryRefusedError
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
+    from .maintain.diagnosis_codes import DiagnoseCodesError
     from .maintain.elementary_layouts import ElementaryLayoutError
     from .maintain.elementary_refusals import ElementaryReadError
     from .maintain.incidents import FoldInputError
@@ -317,6 +319,7 @@ __all__ = [
     "DexConfig",
     "DexEngine",
     "DexError",
+    "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
     "ElementaryLayoutError",
