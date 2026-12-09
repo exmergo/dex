@@ -181,6 +181,27 @@ def test_catalog_allowlist_scopes_inventory(fake_databricks):
     assert all(o.identifier.startswith("shop.") for o in adapter.list_objects())
 
 
+def test_a_schema_the_listing_cannot_see_is_not_covered(fake_databricks, monkeypatch):
+    """#1661: a catalog-wide scope lists the schemas the principal can see, so a
+    schema it cannot see was never enumerated. The drop verdict needs the
+    enumeration, not the catalog the schema sits in."""
+
+    adapter = make_adapter(fake_databricks)
+    # "core" is the schema the listing read; "hidden" is one the principal
+    # cannot see, so the schema list the listing holds does not name it.
+    monkeypatch.setattr(adapter, "_schemas", lambda catalog: {"core"})
+
+    assert adapter.listing_covered("shop.core") is True
+    assert adapter.listing_covered("shop.hidden") is False
+
+    scoped = make_adapter(
+        fake_databricks,
+        target=DatabricksTarget(warehouse="fake-wh", catalogs=["shop.core"]),
+    )
+    assert scoped.listing_covered("shop.core") is True
+    assert scoped.listing_covered("shop.other") is False
+
+
 def test_columns_backfill_via_get_when_the_listing_omits_them(fake_databricks):
     # Shared/browse-only catalogs (samples) omit columns from tables.list;
     # the free per-table GET backfills them.
