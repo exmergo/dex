@@ -382,12 +382,50 @@ differences are named rather than absorbed:
   counted under `passes_unobserved` with a warning. dbt's default `!=0` is a
   pass as written.
 
+### Dagster's run history
+
+`exmergo_dex_core.maintain.dagster_incidents` (#1732) turns a read of Dagster's
+run history (`maintain.dagster_runs`, through its GraphQL API, read-only and
+held to a field allowlist: `references/orchestration.md`) into observations
+and a run history, under the source name `dagster`. It reads nothing itself.
+
+- **A check is a dbt test** where the component's graph file
+  (`dex_schedule.graph.json`, found under `orchestration.path`) names the
+  test's `unique_id` for it, else where exactly one test attached to the
+  asset's model carries the check's name, else, with no graph file, where
+  exactly one test in the manifest carries it. Any other check is counted
+  (`unmapped`, or `ambiguous` where several tests carry the name) and never
+  guessed. Two graph files under the folder are neither read, with a warning.
+- **A status is an outcome.** `SUCCEEDED` is good; `FAILED` and
+  `EXECUTION_FAILED` (the check errored, as dbt's `error`) are bad; `SKIPPED`
+  and `IN_PROGRESS` are unobserved. A check a run planned and never executed,
+  or one past the read's check bound, observes nothing.
+- **A run's commit is the orchestrator's.** It is read from the `dagster/git-sha`
+  and `dex/git-sha` tags alone and carried as the run's
+  `orchestrator_commit`, so its `commit_basis` is `orchestrator`; a run
+  carrying neither reads `unknown`. No other tag is asked for, so a value in
+  any other tag never reaches the read.
+- **Elementary first.** A Dagster run Elementary recorded (its
+  `dbt_invocations.job_run_id` under `orchestrator: dagster`, which the Dex
+  component sets for the dbt it runs) is that invocation: it takes the
+  invocation's id and place in the order, Elementary's row is the observation
+  for each test Elementary recorded in it (Dagster's is counted under
+  `superseded`), and the run's commit becomes the invocation's
+  `orchestrator_commit`, read where the invocation records no `git_sha`. A run
+  whose dbt steps ran apart is several invocations; it is placed as the newest.
+  A run Elementary did not record follows Elementary's window where it started
+  after the window's newest run, and is otherwise left out of the fold
+  (`unplaced`, with a warning).
+
 ### `dex maintain incidents`
 
-The command (`DexEngine.incidents`) reads both sources and folds them together,
-Elementary first: the fold's tie-break between two sources failing in the run
-that opens an incident is the order they are named in, and Elementary's tables
-hold the longer run history.
+The command (`DexEngine.incidents`) reads the three sources and folds them
+together, Elementary first: the fold's tie-break between two sources failing in
+the run that opens an incident is the order they are named in, and Elementary's
+tables hold the longer run history. Dagster's history is read over as many runs
+as `--invocations` asks for. dbt's run is placed among Elementary's runs and the
+Dagster runs placed after them, or among the Dagster runs alone where
+Elementary was not read.
 
 - **A bounded read.** Elementary's tables are read over the newest 20
   invocations, or `--invocations <n>` (at most 2000). A run count rather than a
@@ -418,8 +456,14 @@ hold the longer run history.
   never asked for at a lower price than it would spend), a statement the
   warehouse refused mid-read (`warehouse_refused`, its words masked, the price
   kept), or the reader's own
-  refusals. Each source answers alone, so dbt's run results are still read when
-  Elementary's tables are not. A confirmation, budget or ceiling refusal is the
+  refusals. Dagster with no `orchestration.instance.url` is `missing`
+  (`instance_unconfigured`); an instance that cannot be read is `refused` with
+  the reader's code (`token_missing`, `unreachable`, `token_refused`,
+  `schema_unrecognised`, `instance_error`). A caller's own source named
+  `dagster` (the diagnosis sensor's) stands in for the GraphQL read, which is
+  then reported `missing` with `superseded_by_extra` and not made. Each source
+  answers alone, so dbt's run results are still read when Elementary's tables
+  are not. A confirmation, budget or ceiling refusal is the
   command's, not a source's. An empty `incidents` list means no failure only
   where a source reads `read`.
 - **Read alone, dbt's run results never close an incident.** The next build

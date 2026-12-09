@@ -1,0 +1,613 @@
+"""Dagster's run history as an incident source (#1732).
+
+Two layers. :func:`~exmergo_dex_core.maintain.dagster_incidents.dagster_history`
+is fed :class:`~exmergo_dex_core.maintain.dagster_runs.DagsterRun` values
+directly: how a check becomes a dbt test, a status an outcome, and a run a place
+in the one invocation order beside Elementary's. Then ``maintain incidents``
+end to end, with the GraphQL transport answered by the reader's own scripted
+instance (``FakeDagster``), so the queries the reader sends are the shipped ones
+and the tags a run carries are the instance's, named and unnamed.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from maintain.test_dagster_runs import OTHER_SHA, SHA, TAG_SECRET, URL, FakeDagster
+from maintain.test_dagster_runs import _run as _graphql_run
+from maintain.test_incident_sources import (
+    OTHER,
+    TEST,
+    Result,
+    Run,
+    _data,
+    _engine,
+    _manifest,
+    _project,
+    _warehouse,
+)
+
+from exmergo_dex_core.config import (
+    DexConfig,
+    OrchestrationConfig,
+    OrchestrationInstance,
+)
+from exmergo_dex_core.maintain import dagster_runs
+from exmergo_dex_core.maintain.dagster_incidents import (
+    GRAPH_FILE,
+    OUTCOMES,
+    check_tests,
+    dagster_history,
+)
+from exmergo_dex_core.maintain.dagster_runs import CheckOutcome, DagsterRun
+from exmergo_dex_core.maintain.incidents import SourceHistory
+from exmergo_dex_core.maintain.observations import Observation, RunRef, Subject
+from exmergo_dex_core.results import to_envelope
+
+duckdb = pytest.importorskip("duckdb")
+
+TEST_NAME = "not_null_orders_id"
+OTHER_NAME = "not_null_customers_id"
+ORDERS = "shop/orders"
+
+
+def _named(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The incident tests' manifest, with the test names dagster-dbt names a
+    check by."""
+
+    manifest["nodes"][TEST]["name"] = TEST_NAME
+    manifest["nodes"][OTHER]["name"] = OTHER_NAME
+    return manifest
+
+
+def _check(
+    status: str | None, name: str = TEST_NAME, key: str = ORDERS
+) -> CheckOutcome:
+    return CheckOutcome(asset_key=key, check=name, status=status)
+
+
+def _drun(
+    run_id: str,
+    at: datetime,
+    *checks: CheckOutcome,
+    commit: str | None = None,
+) -> DagsterRun:
+    return DagsterRun(
+        run_id=run_id,
+        status="SUCCESS",
+        started_at=at,
+        ended_at=None,
+        asset_keys=(ORDERS,),
+        checks=checks,
+        commit=commit,
+    )
+
+
+T0 = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
+
+
+def _newest_first(*runs: DagsterRun) -> list[DagsterRun]:
+    """As ``runsOrError`` answers: newest first."""
+
+    return list(reversed(runs))
+
+
+# --- a check is a dbt test ----------------------------------------------------
+
+
+def test_a_check_name_one_test_carries_is_that_test():
+    found = check_tests(
+        _named(_manifest(elementary=False)), None, [(ORDERS, TEST_NAME)]
+    )
+
+    assert found.tests == {(ORDERS, TEST_NAME): TEST}
+    assert found.ambiguous == frozenset()
+
+
+def test_a_name_several_tests_carry_is_ambiguous_with_no_graph():
+    manifest = _named(_manifest(elementary=False))
+    manifest["nodes"][OTHER]["name"] = TEST_NAME
+
+    found = check_tests(manifest, None, [(ORDERS, TEST_NAME)])
+
+    assert found.tests == {}
+    assert found.ambiguous == {(ORDERS, TEST_NAME)}
+
+
+def test_the_graph_s_asset_model_settles_a_name_several_tests_carry():
+    # Held: the same two tests sharing a name, with the graph saying the check
+    # sits on the orders asset, whose model only one of them is attached to.
+    manifest = _named(_manifest(elementary=False))
+    manifest["nodes"][OTHER]["name"] = TEST_NAME
+    graph = {
+        "assets": [
+            {
+                "key": ORDERS,
+                "unique_id": "model.shop.orders",
+                "checks": [{"name": TEST_NAME, "blocking": True}],
+            }
+        ]
+    }
+
+    found = check_tests(manifest, graph, [(ORDERS, TEST_NAME)])
+
+    assert found.tests == {(ORDERS, TEST_NAME): TEST}
+
+
+def test_the_graph_s_test_id_is_read_before_any_name():
+    manifest = _named(_manifest(elementary=False))
+    graph = {
+        "assets": [
+            {
+                "key": ORDERS,
+                "unique_id": "model.shop.orders",
+                "checks": [{"name": "renamed_check", "unique_id": TEST}],
+            }
+        ]
+    }
+
+    found = check_tests(manifest, graph, [(ORDERS, "renamed_check")])
+
+    assert found.tests == {(ORDERS, "renamed_check"): TEST}
+
+
+def test_a_check_no_test_answers_is_left_unmapped():
+    found = check_tests(_named(_manifest(elementary=False)), None, [(ORDERS, "custom")])
+
+    assert found.tests == {}
+    assert found.ambiguous == frozenset()
+
+
+# --- a status is an outcome ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        ("SUCCEEDED", "good"),
+        ("FAILED", "bad"),
+        ("EXECUTION_FAILED", "bad"),
+        ("SKIPPED", "unobserved"),
+        ("IN_PROGRESS", "unobserved"),
+    ],
+)
+def test_each_execution_status_is_one_outcome(status: str, outcome: str):
+    assert OUTCOMES[status] == outcome
+    built = dagster_history(
+        [_drun("r1", T0, _check(status))],
+        manifest=_named(_manifest(elementary=False)),
+        claims={},
+    )
+    [observation] = built.observations
+    assert observation.outcome == outcome
+
+
+def test_a_planned_check_with_no_execution_and_one_past_the_bound_observe_nothing():
+    built = dagster_history(
+        [
+            _drun(
+                "r1",
+                T0,
+                _check(None),
+                CheckOutcome(ORDERS, OTHER_NAME, "FAILED", read=False),
+            )
+        ],
+        manifest=_named(_manifest(elementary=False)),
+        claims={},
+    )
+
+    assert built.observations == ()
+    assert [ref.run for ref in built.history.runs] == ["r1"]
+
+
+def test_runs_are_ordered_oldest_first_and_carry_their_commit():
+    built = dagster_history(
+        _newest_first(
+            _drun("r1", T0, _check("SUCCEEDED"), commit=SHA),
+            _drun("r2", T0 + timedelta(hours=1), _check("FAILED")),
+        ),
+        manifest=_named(_manifest(elementary=False)),
+        claims={TEST: "claim-1"},
+    )
+
+    assert [(ref.run, ref.sequence) for ref in built.history.runs] == [
+        ("r1", 1),
+        ("r2", 2),
+    ]
+    assert [ref.orchestrator_commit for ref in built.history.runs] == [SHA, None]
+    assert [ref.commit for ref in built.history.runs] == [None, None]
+    assert {o.subject for o in built.observations} == {
+        Subject(kind="claim", key="claim-1")
+    }
+    assert built.commits == 1
+
+
+# --- Elementary first ---------------------------------------------------------
+
+
+def _elementary(*runs: tuple[str, datetime]) -> SourceHistory:
+    return SourceHistory(
+        name="elementary",
+        runs=tuple(
+            RunRef(run=run, sequence=index, at=at)
+            for index, (run, at) in enumerate(runs, start=1)
+        ),
+    )
+
+
+def _recorded(run: str, sequence: int, outcome: str = "bad") -> Observation:
+    return Observation(
+        subject=Subject.of(TEST),
+        test=TEST,
+        outcome=outcome,  # type: ignore[arg-type]
+        source="elementary",
+        run=run,
+        sequence=sequence,
+    )
+
+
+def test_a_run_elementary_recorded_is_its_invocation_and_gives_it_its_commit():
+    elementary = _elementary(("inv-1", T0), ("inv-2", T0 + timedelta(hours=1)))
+    built = dagster_history(
+        _newest_first(
+            _drun("dg-2", T0 + timedelta(hours=1), _check("FAILED"), commit=SHA),
+        ),
+        manifest=_named(_manifest(elementary=False)),
+        claims={},
+        elementary=elementary,
+        elementary_observations=[_recorded("inv-2", 2)],
+        jobs={"dg-2": ("inv-2",)},
+    )
+
+    # Elementary's row is the observation; Dagster's is not counted twice.
+    assert built.observations == ()
+    assert built.superseded == 1
+    assert built.matched == 1
+    assert [(ref.run, ref.sequence) for ref in built.history.runs] == [("inv-2", 2)]
+    assert built.elementary is not None
+    assert [ref.orchestrator_commit for ref in built.elementary.runs] == [None, SHA]
+
+
+def test_a_test_elementary_did_not_record_in_that_run_is_dagster_s_observation():
+    built = dagster_history(
+        [_drun("dg-1", T0, _check("FAILED", OTHER_NAME))],
+        manifest=_named(_manifest(elementary=False)),
+        claims={},
+        elementary=_elementary(("inv-1", T0)),
+        elementary_observations=[_recorded("inv-1", 1)],
+        jobs={"dg-1": ("inv-1",)},
+    )
+
+    [observation] = built.observations
+    assert (observation.test, observation.run, observation.sequence) == (
+        OTHER,
+        "inv-1",
+        1,
+    )
+
+
+def test_a_run_whose_dbt_steps_ran_apart_is_placed_as_its_newest_invocation():
+    elementary = _elementary(("inv-1", T0), ("inv-2", T0 + timedelta(minutes=5)))
+    built = dagster_history(
+        [_drun("dg-1", T0, _check("FAILED", OTHER_NAME), commit=SHA)],
+        manifest=_named(_manifest(elementary=False)),
+        claims={},
+        elementary=elementary,
+        jobs={"dg-1": ("inv-1", "inv-2")},
+    )
+
+    assert [(ref.run, ref.sequence) for ref in built.history.runs] == [("inv-2", 2)]
+    assert built.elementary is not None
+    assert [ref.orchestrator_commit for ref in built.elementary.runs] == [SHA, SHA]
+
+
+def test_a_run_after_elementary_s_window_follows_it_and_one_within_is_unplaced():
+    elementary = _elementary(("inv-1", T0), ("inv-2", T0 + timedelta(hours=2)))
+    built = dagster_history(
+        _newest_first(
+            _drun("dg-within", T0 + timedelta(hours=1), _check("FAILED")),
+            _drun("dg-after", T0 + timedelta(hours=3), _check("FAILED")),
+        ),
+        manifest=_named(_manifest(elementary=False)),
+        claims={},
+        elementary=elementary,
+    )
+
+    assert built.unplaced == 1
+    assert [(ref.run, ref.sequence) for ref in built.history.runs] == [("dg-after", 3)]
+    assert [o.run for o in built.observations] == ["dg-after"]
+
+
+# --- maintain incidents, end to end ---------------------------------------------
+
+
+def _now_hourly(count: int) -> list[datetime]:
+    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    return [now - timedelta(hours=count - n) for n in range(count)]
+
+
+def _config(url: str | None = URL) -> DexConfig:
+    return DexConfig(
+        connector="duckdb",
+        orchestration=OrchestrationConfig(
+            vendor="dagster", instance=OrchestrationInstance(url=url)
+        ),
+    )
+
+
+def _named_project(tmp_path: Path, *, elementary: bool = False) -> Path:
+    root = _project(tmp_path / "project", elementary=elementary)
+    path = root / "target" / "manifest.json"
+    path.write_text(json.dumps(_named(json.loads(path.read_text()))))
+    return root
+
+
+def _instance(
+    statuses: Sequence[str],
+    *,
+    tags: Mapping[str, Mapping[str, str]] | None = None,
+    times: Sequence[datetime] | None = None,
+) -> FakeDagster:
+    """One run per status, oldest first, each checking the orders test."""
+
+    at = list(times) if times is not None else _now_hourly(len(statuses))
+    ids = [f"dg-{n}" for n in range(1, len(statuses) + 1)]
+    check = (("shop", "orders"), TEST_NAME)
+    runs = [
+        _graphql_run(run_id, start=moment.timestamp(), checks=[check])
+        for run_id, moment in zip(ids, at, strict=True)
+    ]
+    executions = [
+        {"runId": run_id, "status": status}
+        for run_id, status in zip(ids, statuses, strict=True)
+    ]
+    return FakeDagster(
+        list(reversed(runs)),
+        {(check[0], check[1]): list(reversed(executions))},
+        tags=tags,
+    )
+
+
+def _incidents(
+    root: Path,
+    fake: FakeDagster,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    config: DexConfig | None = None,
+    warehouse: Path | None = None,
+) -> dict[str, Any]:
+    monkeypatch.setattr(dagster_runs, "http_post", fake)
+    engine = _engine(root, warehouse, config=config or _config())
+    return _data(engine.incidents())
+
+
+def test_a_test_failing_in_two_consecutive_runs_is_one_incident_from_the_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    data = _incidents(root, _instance(["SUCCEEDED", "FAILED", "FAILED"]), monkeypatch)
+
+    [incident] = data["incidents"]
+    assert incident["opening_source"] == "dagster"
+    assert incident["state"] == "open"
+    assert incident["first_observed"]["run"] == "dg-2"
+    assert incident["last_observed"]["run"] == "dg-3"
+    # The onset is between the pass and the first failure.
+    assert incident["onset"]["after"]["run"] == "dg-1"
+    assert incident["onset"]["through"]["run"] == "dg-2"
+    assert data["sources"]["dagster"]["status"] == "read"
+    assert data["sources"]["dagster"]["placed"] == 3
+
+
+def test_the_same_runs_passing_open_no_incident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    data = _incidents(
+        root, _instance(["SUCCEEDED", "SUCCEEDED", "SUCCEEDED"]), monkeypatch
+    )
+
+    assert data["incidents"] == []
+    assert data["sources"]["dagster"]["status"] == "read"
+
+
+def test_no_instance_is_missing_never_an_empty_clean_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    fake = _instance(["FAILED"])
+    data = _incidents(root, fake, monkeypatch, config=_config(url=None))
+
+    dagster = data["sources"]["dagster"]
+    assert (dagster["status"], dagster["reason_code"]) == (
+        "missing",
+        "instance_unconfigured",
+    )
+    assert "runs" not in dagster
+    assert fake.sent == []
+
+
+def test_an_unreachable_instance_is_refused_and_the_other_sources_still_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    data = _incidents(root, FakeDagster(status=503), monkeypatch)
+
+    dagster = data["sources"]["dagster"]
+    assert (dagster["status"], dagster["reason_code"]) == ("refused", "unreachable")
+    assert data["sources"]["dbt_run_results"]["status"] == "missing"
+
+
+def _basis(incident: Mapping[str, Any]) -> tuple[str, str]:
+    through = incident["onset"]["through"]
+    return through["commit"], through["commit_basis"]
+
+
+def test_a_run_carrying_a_commit_tag_has_the_orchestrator_s_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    tags = {"dg-1": {"dex/git-sha": OTHER_SHA}, "dg-2": {"dex/git-sha": SHA}}
+    data = _incidents(root, _instance(["SUCCEEDED", "FAILED"], tags=tags), monkeypatch)
+
+    [incident] = data["incidents"]
+    assert _basis(incident) == (SHA, "orchestrator")
+    assert data["sources"]["dagster"]["commits"] == 2
+
+
+def test_a_run_carrying_no_commit_tag_has_an_unknown_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    data = _incidents(root, _instance(["SUCCEEDED", "FAILED"]), monkeypatch)
+
+    [incident] = data["incidents"]
+    assert _basis(incident) == ("unknown", "unknown")
+    assert data["sources"]["dagster"]["commits"] == 0
+
+
+def test_a_sentinel_in_an_unnamed_tag_leaves_no_trace_and_the_named_tag_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    tags = {
+        "dg-1": {"dex/git-sha": OTHER_SHA, "dagster/run_config": TAG_SECRET},
+        "dg-2": {"dex/git-sha": SHA, "owner": TAG_SECRET},
+    }
+    fake = _instance(["SUCCEEDED", "FAILED"], tags=tags)
+    data = _incidents(root, fake, monkeypatch)
+
+    [incident] = data["incidents"]
+    assert _basis(incident) == (SHA, "orchestrator")
+    assert TAG_SECRET not in json.dumps(data)
+    # Nothing asked for the unnamed keys either.
+    assert not any(TAG_SECRET in json.dumps(request) for request in fake.sent)
+
+
+# --- beside Elementary ----------------------------------------------------------
+
+
+def _executed_by_dagster(
+    path: Path, jobs: Mapping[str, str], *, commit: str | None = None
+) -> None:
+    """Record each invocation as the Dagster run that executed it, as the
+    package does from ``ORCHESTRATOR`` and ``JOB_RUN_ID``."""
+
+    con = duckdb.connect(str(path))
+    for invocation, run in jobs.items():
+        con.execute(
+            "UPDATE main_elementary.dbt_invocations SET orchestrator = 'dagster', "
+            "job_run_id = ?, git_sha = ? WHERE invocation_id = ?",
+            [run, commit, invocation],
+        )
+    con.close()
+
+
+def _elementary_and_dagster(
+    tmp_path: Path, statuses: Sequence[str]
+) -> tuple[Path, Path, list[datetime]]:
+    times = _now_hourly(len(statuses))
+    runs = [
+        Run(f"inv-{n}", moment.replace(tzinfo=None))
+        for n, moment in enumerate(times, start=1)
+    ]
+    results = [
+        Result(f"r-{run.id}", run.id, status="fail" if status == "FAILED" else "pass")
+        for run, status in zip(runs, statuses, strict=True)
+    ]
+    root = _named_project(tmp_path, elementary=True)
+    warehouse = _warehouse(tmp_path / "dev.duckdb", runs, results)
+    return root, warehouse, times
+
+
+def test_where_elementary_recorded_the_run_its_row_stands_and_dagster_gives_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    statuses = ["SUCCEEDED", "FAILED"]
+    root, warehouse, times = _elementary_and_dagster(tmp_path, statuses)
+    _executed_by_dagster(warehouse, {"inv-1": "dg-1", "inv-2": "dg-2"})
+    tags = {"dg-1": {"dex/git-sha": OTHER_SHA}, "dg-2": {"dex/git-sha": SHA}}
+    fake = _instance(statuses, tags=tags, times=times)
+
+    data = _incidents(root, fake, monkeypatch, warehouse=warehouse)
+
+    [incident] = data["incidents"]
+    assert incident["opening_source"] == "elementary"
+    assert incident["first_observed"]["run"] == "inv-2"
+    # Elementary's run records no git_sha here, so the orchestrator's stands.
+    assert _basis(incident) == (SHA, "orchestrator")
+    dagster = data["sources"]["dagster"]
+    assert (dagster["matched"], dagster["superseded"]) == (2, 2)
+    assert {o["source"] for o in incident["observations"]} == {"elementary"}
+
+
+def test_unmatched_runs_within_the_window_are_not_folded_and_say_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Broken: the same runs, with Elementary recording no job_run_id, so no
+    # Dagster run is placed and the commit is Elementary's git_sha.
+    statuses = ["SUCCEEDED", "FAILED"]
+    root, warehouse, times = _elementary_and_dagster(tmp_path, statuses)
+    tags = {"dg-2": {"dex/git-sha": SHA}}
+    # Each Dagster run started a minute before Elementary's invocation of it.
+    fake = _instance(
+        statuses, tags=tags, times=[t - timedelta(minutes=1) for t in times]
+    )
+
+    monkeypatch.setattr(dagster_runs, "http_post", fake)
+    envelope = to_envelope(_engine(root, warehouse, config=_config()).incidents())
+    data = envelope.data
+
+    [incident] = data["incidents"]
+    assert _basis(incident) == ("a" * 40, "git_sha")
+    dagster = data["sources"]["dagster"]
+    assert (dagster["matched"], dagster["unplaced"]) == (0, 2)
+    assert any("2 Dagster run(s)" in warning for warning in envelope.warnings)
+
+
+# --- the graph file -----------------------------------------------------------
+
+
+def test_the_graph_file_name_is_the_component_s():
+    pytest.importorskip("dagster")
+    from exmergo_dex_core.dagster.component import GRAPH_FILE as COMPONENT_GRAPH
+
+    assert GRAPH_FILE == COMPONENT_GRAPH
+
+
+def test_the_graph_file_under_the_orchestration_folder_maps_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    folder = root / "orchestration" / "defs"
+    folder.mkdir(parents=True)
+    (folder / GRAPH_FILE).write_text(
+        json.dumps(
+            {
+                "assets": [
+                    {
+                        "key": "shop/orders",
+                        "unique_id": "model.shop.orders",
+                        "checks": [{"name": "custom_check", "unique_id": TEST}],
+                    }
+                ]
+            }
+        )
+    )
+    check = (("shop", "orders"), "custom_check")
+    [moment] = _now_hourly(1)
+    fake = FakeDagster(
+        [_graphql_run("dg-1", start=moment.timestamp(), checks=[check])],
+        {check: [{"runId": "dg-1", "status": "FAILED"}]},
+    )
+
+    data = _incidents(root, fake, monkeypatch)
+
+    assert data["sources"]["dagster"]["graph"] == "read"
+    [incident] = data["incidents"]
+    assert incident["tests"] == [TEST]

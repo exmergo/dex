@@ -60,6 +60,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from ..engine import DexEngine
 
 __all__ = [
+    "COMMIT_TAG",
     "DEPLOYMENT",
     "DEV_BUILD",
     "GRAPH_FILE",
@@ -125,6 +127,17 @@ DEV_BUILD = "dev_build"
 #: The graph file the component writes beside ``dex_schedule.yml``.
 GRAPH_FILE = "dex_schedule.graph.json"
 GRAPH_VERSION = 1
+
+#: The run tag the component stamps with the commit it runs (#1732), one of the
+#: two the run-history reader reads (``dagster/git-sha`` is Dagster+'s).
+COMMIT_TAG = "dex/git-sha"
+#: Where Dagster+ puts the commit a deployment was built from.
+CLOUD_GIT_SHA_ENV = "DAGSTER_CLOUD_GIT_SHA"
+#: What dbt is told of the run executing it, so Elementary records the run as
+#: ``orchestrator: dagster`` and its id as ``job_run_id`` (#1732). Each is the
+#: first name Elementary reads for its field.
+ORCHESTRATOR_ENV = "ORCHESTRATOR"
+JOB_RUN_ID_ENV = "JOB_RUN_ID"
 
 _LOG = logging.getLogger(__name__)
 
@@ -492,6 +505,63 @@ class DexDbtProjectComponent(DbtProjectComponent):
             session_ceiling_cap=cap,
         )
 
+    # --- running dbt ------------------------------------------------------------------
+
+    def execute(self, context: dg.AssetExecutionContext, dbt: Any) -> Iterator:
+        """Run dbt as Dagster does, with the run's commit stamped on it and the
+        run named to dbt (#1732).
+
+        The run carries :data:`COMMIT_TAG` (where it does not already): the
+        commit Dagster+ built the deployment from, else the repository's
+        ``HEAD``, else none. dbt runs with ``ORCHESTRATOR=dagster`` and
+        ``JOB_RUN_ID=<run id>``, which Elementary records on the invocation, so
+        ``maintain incidents`` reads Elementary's row for the run and Dagster's
+        commit beside it.
+        """
+
+        self._stamp_commit(context)
+        with _job_environment(context.run_id):
+            yield from super().execute(context, dbt)
+
+    def _stamp_commit(self, context: dg.AssetExecutionContext) -> None:
+        if COMMIT_TAG in context.run.tags:
+            return
+        commit = self._commit()
+        if commit is None:
+            return
+        try:
+            context.instance.add_run_tags(context.run_id, {COMMIT_TAG: commit})
+        except Exception as error:
+            # The run's context, never its work: a refused tag leaves the run
+            # going, and the reader reads its commit as unknown.
+            _LOG.warning("the run's commit was not tagged (%s)", type(error).__name__)
+
+    def _commit(self) -> str | None:
+        """The commit this deployment runs, read once: Dagster+'s
+        ``DAGSTER_CLOUD_GIT_SHA``, else ``git rev-parse HEAD`` in the
+        repository, as a hexadecimal object name or nothing."""
+
+        from ..maintain.observations import normalize_commit
+
+        if hasattr(self, "_held_commit"):
+            return self._held_commit
+        commit = normalize_commit(os.environ.get(CLOUD_GIT_SHA_ENV))
+        if commit is None:
+            try:
+                done = subprocess.run(  # noqa: S603 (a fixed git argv)
+                    ["git", "-C", str(self._root), "rev-parse", "HEAD"],  # noqa: S607
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                done = None
+            if done is not None and done.returncode == 0:
+                commit = normalize_commit(done.stdout)
+        self._held_commit = commit
+        return commit
+
     # --- what the schedule applies -------------------------------------------------
 
     @property
@@ -680,8 +750,15 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 continue
             checks: dict[dg.AssetKey, list[dict[str, Any]]] = {}
             for check in assets_def.check_specs:
+                test = check.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
                 checks.setdefault(check.asset_key, []).append(
-                    {"name": check.name, "blocking": check.blocking}
+                    {
+                        "name": check.name,
+                        "blocking": check.blocking,
+                        # The dbt test the check runs, so the run-history
+                        # reader maps a check to its test by id (#1732).
+                        "unique_id": test if isinstance(test, str) else None,
+                    }
                 )
             for spec in assets_def.specs:
                 unique_id = spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
@@ -784,6 +861,25 @@ def _replace_whole(path: Path, text: str) -> None:
     except BaseException:
         Path(partial).unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def _job_environment(run_id: str) -> Iterator[None]:
+    """``ORCHESTRATOR`` and ``JOB_RUN_ID`` set for the dbt this step starts,
+    and restored after: dagster-dbt hands dbt a copy of the process's
+    environment when it starts it."""
+
+    held = {name: os.environ.get(name) for name in (ORCHESTRATOR_ENV, JOB_RUN_ID_ENV)}
+    os.environ[ORCHESTRATOR_ENV] = "dagster"
+    os.environ[JOB_RUN_ID_ENV] = run_id
+    try:
+        yield
+    finally:
+        for name, value in held.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _repository_root(project_dir: Path) -> Path:

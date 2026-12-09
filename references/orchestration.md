@@ -140,10 +140,25 @@ nothing else: no result holds it.
   answered with its own error type), `instance_unconfigured` and
   `token_missing`. Each leaves every count unchecked and no runs, and no text
   the instance sent is kept.
-- **Commit tags are named, not yet read.** `Run.tags` takes no argument, so
-  asking for it returns every tag a run carries, which the allowlist forbids.
-  Reading only named tag keys arrives with Dagster run history as an incident
-  source (#1732); until then `commits_read` is unchecked and says why.
+- **A commit comes from two named tag keys and no other tag** (#1732):
+  `dagster/git-sha` (Dagster+) and `dex/git-sha` (the Dex component's stamp),
+  in that precedence. `Run.tags` takes no argument, so asking for it returns
+  every tag a run carries, which the allowlist forbids. The read is in two
+  steps instead: the values those two keys hold across the instance
+  (`runTagsOrError(tagKeys: ...)`, at most 500), then, for each value that is a
+  hexadecimal object name, which of the read's runs carry it (`runIdsOrError`
+  filtered by run id and tag, 50 values a request). A value that is no commit
+  is dropped unasked. A commit read that fails, or holds more than 500 values,
+  leaves every run's commit unknown and `commits_read` unchecked with the
+  reason (`commit_values_cut` for the bound), and the runs stand.
+- **The component stamps the commit and names the run to dbt** (#1732). Each
+  step the Dex component runs tags its run `dex/git-sha` (where the run does
+  not carry it already) with `DAGSTER_CLOUD_GIT_SHA`, else the repository's
+  `HEAD`, else nothing, and runs dbt with `ORCHESTRATOR=dagster` and
+  `JOB_RUN_ID=<run id>`, so Elementary records the run on the invocation. The
+  graph file names the dbt test each check runs (`checks[].unique_id`).
+  `maintain incidents` reads the history as its third source
+  (`references/incidents.md`).
 
 ## The schedule file, `dex_schedule.yml`
 
