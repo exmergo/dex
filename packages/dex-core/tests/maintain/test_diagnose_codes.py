@@ -482,6 +482,29 @@ def test_an_undiagnosed_entry_carries_a_claim_with_a_space():
     assert entry.incident.id == dc.incident_id("claim", "orders uniqueness", "run-1")
 
 
+def test_an_incident_whose_run_no_identifier_carries_is_listed(tmp_path: Path):
+    root, warehouse, _ = _project(tmp_path, duplicated=True)
+    taken = _source("good", "bad")
+    runs = tuple(
+        r.model_copy(update={"run": r.run.replace("-", " ")})
+        for r in taken.history.runs
+    )
+    observations = tuple(
+        o.model_copy(update={"run": o.run.replace("-", " ")})
+        for o in taken.observations
+    )
+    spaced = ExtraSource(
+        "dagster", observations, SourceHistory(name="dagster", runs=runs)
+    )
+
+    result = _engine(root, warehouse).diagnose_codes(extra=[spaced], exclusive=True)
+
+    assert result.diagnoses == ()
+    [listed] = result.not_diagnosed
+    assert listed.reason == "unrepresentable"
+    assert listed.subject == TEST
+
+
 def test_the_full_diagnosis_rebuilds_from_the_same_history(tmp_path: Path):
     root, warehouse, _ = _project(tmp_path, duplicated=True)
     engine = DexEngine(connector="duckdb", path=str(warehouse), repo_root=str(root))

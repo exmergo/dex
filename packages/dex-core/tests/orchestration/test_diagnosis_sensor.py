@@ -179,6 +179,19 @@ def story(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Story]:
         _load_twice(fixture)
         told.runs["again_twice"] = _run(definitions, instance, [STAGED], None)
         told.ticks["new"] = _tick(definitions, instance, told.ticks["flap"].cursor)
+        # A failure that closes before the sensor reads it: two passes close
+        # the open incident, a failure opens another, and two more passes
+        # close that one too before the next tick.
+        _dedupe(fixture)
+        _run(definitions, instance, [STAGED], None)
+        _run(definitions, instance, [STAGED], None)
+        _tick(definitions, instance, told.ticks["new"].cursor)
+        _load_twice(fixture)
+        told.runs["brief"] = _run(definitions, instance, [STAGED], None)
+        _dedupe(fixture)
+        _run(definitions, instance, [STAGED], None)
+        _run(definitions, instance, [STAGED], None)
+        told.ticks["closed"] = _tick(definitions, instance, None)
         yield told
 
 
@@ -291,7 +304,7 @@ def test_the_written_entries_are_one_per_incident(story: Story):
         for r in records
         if METADATA_KEY in r.asset_observation.metadata
     ]
-    assert len(ids) == len(set(ids)) == 2
+    assert len(ids) == len(set(ids)) == 3
 
 
 def test_a_run_that_failed_with_no_failed_check_writes_nothing(story: Story):
@@ -481,6 +494,15 @@ def test_a_reader_that_takes_event_messages_turns_the_canary_red(
     assert CAST_SENTINEL in _leaks(canary).get("logs", [])
 
 
+def test_an_incident_that_closed_before_the_tick_still_gets_an_entry(story: Story):
+    [entry] = _entries(story.ticks["closed"])
+
+    assert entry["status"] == "not_diagnosed"
+    assert entry["reason"] == "not_open"
+    assert entry["incident"]["first_run"] == story.runs["brief"].run_id
+    assert entry["verdict"] is None
+
+
 # --- the sensor's name ------------------------------------------------------------
 
 
@@ -492,6 +514,12 @@ def test_the_sensor_is_named_after_its_dbt_project(story: Story):
 def test_two_projects_name_two_sensors():
     from exmergo_dex_core.dagster.sensor import SENSOR_NAME, sensor_name
 
+    assert sensor_name("analytics") == "dex_diagnose_analytics"
     assert sensor_name("analytics") != sensor_name("finance")
-    assert sensor_name("Shop-Analytics") == "dex_diagnose_shop_analytics"
+    assert sensor_name("shop") != sensor_name("shop_")
+    assert sensor_name("Shop") != sensor_name("shop")
+    odd = sensor_name("shop-analytics")
+    assert odd.startswith("dex_diagnose_shop_analytics_")
+    assert odd != sensor_name("shop_analytics")
+    assert odd == sensor_name("shop-analytics")
     assert sensor_name(None) == SENSOR_NAME

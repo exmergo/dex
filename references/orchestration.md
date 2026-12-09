@@ -276,8 +276,9 @@ one.
 When a dbt test fails in a Dagster run, the cause is on the asset's page by the
 time someone looks. The component registers one sensor beside the assets,
 `dex_diagnose_<dbt project>` (the dbt project's name, so two components in
-one code location keep two sensors, each with its own cursor), running by
-default. For each dbt test's check a finished run
+one code location keep two sensors, each with its own cursor; a name Dagster
+would refuse is normalized and given a digest of the name as written), running
+by default. For each dbt test's check a finished run
 evaluated as failed, it diagnoses the incident the failure belongs to and
 writes the answer into Dagster, and nowhere else, as one `dex_diagnosis`
 metadata entry of an asset observation on the check's asset.
@@ -310,7 +311,9 @@ only after two consecutive passes, so a test that flaps stays one incident.
 Before diagnosing, the sensor looks for that incident's id in its cursor and
 in the asset's recent `dex_diagnosis` entries, so a second tick, a later run
 where the test still fails, or a reset cursor writes nothing more. A failure
-after the incident closed is a new incident. A failure older than the 50 evaluations read can be
+after the incident closed is a new incident. An incident that opened and closed
+between two ticks (the test failed, then passed twice before the sensor read
+it) still gets one entry, `not_diagnosed` with `not_open`. A failure older than the 50 evaluations read can be
 keyed anew once its first failing run leaves that window. An entry recorded
 `unchecked` (no committed ceiling, an unreadable ledger) is not retried once
 the cause is fixed: committing a ceiling applies to the next incident.
@@ -351,7 +354,7 @@ same history the sensor read (`extra=[...]`, `exclusive=True`), in full mode.
 |---|---|
 | `schema`, `version` | `dex.dagster.diagnosis`, `1` |
 | `incident` | `id` (64 hex characters, stable for one incident), `subject_kind` (`claim` or `unique_id`), `subject`, `tests` (the test `unique_id`s), `first_run` |
-| `status` | `diagnosed`; `unchecked` (nothing was diagnosed, and `reason` says why: `no_committed_budget`, `ledger_unreachable`, `spend_lock_timeout`, `over_ceiling`); `not_diagnosed` (the read found nothing to diagnose: `not_open`, `no_onset`, `not_found`); `refused` (any other refusal, as a code) |
+| `status` | `diagnosed`; `unchecked` (nothing was diagnosed, and `reason` says why: `no_committed_budget`, `ledger_unreachable`, `spend_lock_timeout`, `over_ceiling`); `not_diagnosed` (nothing to diagnose: `not_open`, `no_onset`, `not_found`, `unrepresentable` for a run id no identifier carries); `refused` (any other refusal, as a code) |
 | `reason` | the code behind a status other than `diagnosed` |
 | `verdict` | `cause`, `several` or `no_cause`, as `maintain diagnose` answers |
 | `causes`, `ruled_out`, `not_checked` | each candidate's `owner` (`loader`, `seed`, `project`, `package`, `schedule`), `kind` (`duplicate_load`, `source_retyped`, `source_arrived_late`, `project_change`, `seed_edited`, `package_upgraded`, `built_before_parent`, `parent_build_failed`), `status`, `check` (`grain_axis`, `schema_axis`, `verify`, `package_lock`, `seed_hash`, `build_order`, `capture_time`, `onset_commits`), `finding`, `reason`, `relation`, `columns` |

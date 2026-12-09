@@ -34,6 +34,7 @@ than its own ``dex_diagnosis`` entries), log a value, or start a run.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -146,8 +147,15 @@ def sensor_name(project: str | None) -> str:
     same on every load so Dagster keeps its cursor, and apart from another
     component's in the same code location."""
 
-    part = re.sub(r"[^a-z0-9_]+", "_", (project or "").lower()).strip("_")
-    return f"{SENSOR_NAME}_{part}" if part else SENSOR_NAME
+    if not project:
+        return SENSOR_NAME
+    if re.fullmatch(r"[A-Za-z0-9_]+", project):
+        return f"{SENSOR_NAME}_{project}"
+    # A name Dagster would refuse: normalized, with a digest of the name as
+    # written, so two projects never share a sensor.
+    part = re.sub(r"[^A-Za-z0-9_]+", "_", project)
+    digest = hashlib.sha256(project.encode("utf-8")).hexdigest()[:8]
+    return f"{SENSOR_NAME}_{part}_{digest}"
 
 
 def diagnosis_sensor(
@@ -191,13 +199,13 @@ def tick(
                 runs.append(run)
         if found.cursor:
             setattr(cursor, name, found.cursor)
-    keys: list[dg.AssetCheckKey] = []
+    failed: dict[dg.AssetCheckKey, list[str]] = {}
     for run in runs:
         for key in reader.failed_checks(instance, run):
-            if key in diagnoser.targets and key not in keys:
-                keys.append(key)
+            if key in diagnoser.targets:
+                failed.setdefault(key, []).append(run)
     diagnosed = list(cursor.diagnosed)
-    events = list(_diagnose(instance, keys, diagnoser, diagnosed))
+    events = list(_diagnose(instance, failed, diagnoser, diagnosed))
     cursor.diagnosed = tuple(diagnosed)
     if not events:
         return dg.SensorResult(
@@ -208,37 +216,52 @@ def tick(
 
 def _diagnose(
     instance: dg.DagsterInstance,
-    keys: Sequence[dg.AssetCheckKey],
+    failed: Mapping[dg.AssetCheckKey, Sequence[str]],
     diagnoser: Diagnoser,
     diagnosed: list[str],
 ) -> Iterable[dg.AssetObservation]:
-    """One observation per failed check whose incident is new."""
+    """One observation per incident a failed check belongs to, written once.
 
-    for key in keys:
+    An incident still open is diagnosed. One that closed before the sensor read
+    it (the test failed and then passed twice between ticks) is recorded as
+    ``not_diagnosed`` with ``not_open``, so the failure still leaves an entry.
+    """
+
+    for key, runs in failed.items():
         target = diagnoser.targets[key]
         source = reader.source({target: reader.evaluations(instance, key)})
-        first_run = _open_incident(target, source)
-        if first_run is None:
-            continue
-        subject = target.subject
-        incident = dc.incident_id(subject.kind, subject.key, first_run)
-        if incident in diagnosed or incident in _written(instance, key.asset_key):
-            continue
-        entry = _entry(diagnoser, target, source, first_run)
-        if entry is None:
-            continue
-        diagnosed.append(entry.incident.id)
-        if entry.incident.id != incident:
-            diagnosed.append(incident)
-        yield dg.AssetObservation(
-            asset_key=key.asset_key,
-            metadata={METADATA_KEY: dg.MetadataValue.json(entry.metadata())},
-        )
+        written: set[str] | None = None
+        for first_run, is_open in _incidents_of(target, source, runs):
+            subject = target.subject
+            incident = dc.incident_id(subject.kind, subject.key, first_run)
+            if incident in diagnosed:
+                continue
+            if written is None:
+                written = _written(instance, key.asset_key)
+            if incident in written:
+                continue
+            if is_open:
+                entry = _entry(diagnoser, target, source, first_run)
+            else:
+                entry = _undiagnosed(
+                    diagnoser, target, first_run, dc.Status.NOT_DIAGNOSED, "not_open"
+                )
+            if entry is None:
+                continue
+            diagnosed.append(entry.incident.id)
+            if entry.incident.id != incident:
+                diagnosed.append(incident)
+            yield dg.AssetObservation(
+                asset_key=key.asset_key,
+                metadata={METADATA_KEY: dg.MetadataValue.json(entry.metadata())},
+            )
 
 
-def _open_incident(target: reader.CheckTarget, source: ExtraSource) -> str | None:
-    """The first failing run of the test's open incident, by the lifecycle rule
-    the diagnosis folds with, or ``None`` with no incident open.
+def _incidents_of(
+    target: reader.CheckTarget, source: ExtraSource, runs: Sequence[str]
+) -> list[tuple[str, bool]]:
+    """Each incident one of ``runs`` failed in: its first failing run, and
+    whether it is still open, by the lifecycle rule the diagnosis folds with.
 
     Folded here rather than read off the history by a rule of the sensor's own:
     an incident closes only after consecutive passes, so a test that flaps
@@ -252,14 +275,50 @@ def _open_incident(target: reader.CheckTarget, source: ExtraSource) -> str | Non
         current_subjects=[target.subject],
         now=datetime.now(UTC),
     )
+    wanted = set(runs)
+    found: list[tuple[str, bool]] = []
     for incident in fold.incidents:
-        if (
-            incident.subject == target.subject
-            and incident.state == "open"
-            and incident.onset is not None
-        ):
-            return incident.onset.through.run
-    return None
+        if incident.subject != target.subject:
+            continue
+        failing = [o.run for o in incident.observations if o.outcome == "bad"]
+        if not wanted.intersection(failing):
+            continue
+        first = incident.onset.through.run if incident.onset else failing[0]
+        found.append((first, incident.state == "open" and incident.onset is not None))
+    return found
+
+
+def _spend(engine: DexEngine) -> dc.SpendCodes:
+    from ..storage import lock_scope_of
+
+    scope = lock_scope_of(engine.store)
+    return dc.SpendCodes(
+        paradigm=engine.paradigm,
+        lock_scope=scope.value if scope is not None else "unknown",
+    )
+
+
+def _undiagnosed(
+    diagnoser: Diagnoser,
+    target: reader.CheckTarget,
+    first_run: str,
+    status: dc.Status,
+    reason: str,
+    spend: dc.SpendCodes | None = None,
+) -> dc.DiagnosisCodes | None:
+    subject = target.subject
+    try:
+        return dc.undiagnosed(
+            subject_kind=subject.kind,
+            subject=subject.key,
+            test=target.test,
+            first_run=first_run,
+            status=status,
+            reason=reason,
+            spend=spend if spend is not None else _spend(diagnoser.engine()),
+        )
+    except ValueError:
+        return None
 
 
 def _entry(
@@ -270,29 +329,12 @@ def _entry(
 ) -> dc.DiagnosisCodes | None:
     """The ``dex_diagnosis`` entry for one failed check's incident."""
 
-    from ..storage import lock_scope_of
-
     subject = target.subject
     engine = diagnoser.engine()
-    scope = lock_scope_of(engine.store)
-    spend = dc.SpendCodes(
-        paradigm=engine.paradigm,
-        lock_scope=scope.value if scope is not None else "unknown",
-    )
+    spend = _spend(engine)
 
     def undiagnosed(status: dc.Status, reason: str) -> dc.DiagnosisCodes | None:
-        try:
-            return dc.undiagnosed(
-                subject_kind=subject.kind,
-                subject=subject.key,
-                test=target.test,
-                first_run=first_run,
-                status=status,
-                reason=reason,
-                spend=spend,
-            )
-        except ValueError:
-            return None
+        return _undiagnosed(diagnoser, target, first_run, status, reason, spend)
 
     code: str | None = None
     result: dc.DiagnoseCodesResult | None = None

@@ -363,6 +363,7 @@ def diagnose_codes(
         lock_scope=scope.value if scope is not None else "unknown",
     )
     reduced: list[dc.DiagnosisCodes] = []
+    unrepresentable: list[dc.Undiagnosed] = []
     for raw in result.diagnoses:
         tests = raw.get("tests") or ()
         kind: Literal["claim", "unique_id"] = (
@@ -371,7 +372,15 @@ def diagnose_codes(
         try:
             reduced.append(dc.reduce(raw, subject_kind=kind, spend=spend))
         except ValueError:
-            continue
+            # A run id no identifier carries (a caller's own source may spell
+            # one with a space): listed, never dropped.
+            subject = raw.get("subject")
+            if isinstance(subject, str) and subject:
+                unrepresentable.append(
+                    dc.Undiagnosed(
+                        subject=dc.subject_ref(subject), reason="unrepresentable"
+                    )
+                )
     skipped = [
         dc.Undiagnosed(subject=dc.subject_ref(subject), reason=reason)
         for entry in result.not_diagnosed
@@ -380,7 +389,7 @@ def diagnose_codes(
         and (reason := dc.as_code(entry.get("reason"))) is not None
     ]
     return dc.DiagnoseCodesResult(
-        diagnoses=tuple(reduced), not_diagnosed=tuple(skipped)
+        diagnoses=tuple(reduced), not_diagnosed=(*skipped, *unrepresentable)
     )
 
 
