@@ -104,7 +104,12 @@ def setup_envelope(result: SetupResult) -> env.Envelope:
 
 
 def _read(path: Path) -> str | None:
-    return path.read_bytes().decode("utf-8") if path.is_file() else None
+    if not path.is_file():
+        return None
+    # Normalize line endings: a CRLF document has to compare equal to the LF text we
+    # build, or every run rewrites it, and on Windows text mode turns the \r\n we
+    # read back into \r\r\n.
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
 
 
 def _relative(root: Path, path: Path) -> str:

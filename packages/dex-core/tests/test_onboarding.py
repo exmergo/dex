@@ -7,7 +7,7 @@ import json
 import pytest
 import yaml
 
-from exmergo_dex_core import DexEngine, procedure
+from exmergo_dex_core import DexEngine, onboarding, procedure
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.onboarding import setup_envelope
 from exmergo_dex_core.onboarding_docs import ENTERPRISE, README_BEGIN, README_END
@@ -138,6 +138,24 @@ def test_complete_demo_and_repeat_preserve_authored_content(tmp_path, capsys):
         tmp_path / "dex_demo.duckdb"
     ).stat().st_mtime_ns == warehouse_stat.st_mtime_ns
     assert repeat["data"]["created"] == []
+
+
+def test_read_normalizes_line_endings(tmp_path):
+    path = tmp_path / "AGENTS.md"
+    path.write_bytes(b"# Notes\r\n\r\nHand written line.\r\n")
+    assert onboarding._read(path) == "# Notes\n\nHand written line.\n"
+
+
+def test_repeat_leaves_a_crlf_document_alone(tmp_path, capsys):
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    agents = tmp_path / "AGENTS.md"
+    agents.write_bytes(agents.read_bytes().replace(b"\n", b"\r\n"))
+    before = agents.read_bytes()
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+    assert agents.read_bytes() == before
+    assert b"\r\r" not in agents.read_bytes()
 
 
 @pytest.mark.parametrize(
