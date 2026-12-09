@@ -64,11 +64,12 @@ name: Integration
 #   protected cube-cloud-integration environment, with a one-hour token minted
 #   per run from the deployment's API secret; the deployment's warehouse is an
 #   in-memory DuckDB it builds itself, so it reaches nothing.
-#   MotherDuck: a read-scaling token as the secret DEX_TEST_MOTHERDUCK_TOKEN and
-#   the database to read as the variable DEX_TEST_MOTHERDUCK_DATABASE, both on
-#   the protected motherduck-integration environment, then the repository
-#   variable DEX_MOTHERDUCK_CI set to "true" to switch the job on. The token is
-#   read-only on MotherDuck's side, and a run bills a few compute-seconds.
+#   MotherDuck: scripts/setup_motherduck_ci.sh (a read-scaling token as the
+#   secret DEX_TEST_MOTHERDUCK_TOKEN and the database to read as the variable
+#   DEX_TEST_MOTHERDUCK_DATABASE, both on the protected motherduck-integration
+#   environment, then the repository variable DEX_MOTHERDUCK_CI set to "true"
+#   to switch the job on). The token is read-only on MotherDuck's side, and a
+#   run bills a few compute-seconds.
 #   Trino: no setup for the exhaustive suite. It runs against a container pair
 #   started by scripts/setup_trino_dev.sh (Trino plus the Postgres database its
 #   keyless Iceberg catalog keeps table pointers in): free, keyless, and
@@ -95,6 +96,7 @@ on:
       - "scripts/cube_cloud/**"
       - "scripts/setup_cube_cloud_ci.sh"
       - "scripts/setup_trino_iceberg_ci.sh"
+      - "scripts/setup_motherduck_ci.sh"
       - ".github/workflows/integration.yml"
   schedule:
     - cron: "17 5 * * 1"
@@ -919,7 +921,7 @@ jobs:
       - name: Require the protected MotherDuck configuration
         run: |
           test -n "$DEX_TEST_MOTHERDUCK_DATABASE" || {
-            echo "::error::DEX_TEST_MOTHERDUCK_DATABASE is missing from the motherduck-integration environment; see CONTRIBUTING.md"
+            echo "::error::DEX_TEST_MOTHERDUCK_DATABASE is missing from the motherduck-integration environment; run scripts/setup_motherduck_ci.sh"
             exit 1
           }
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -934,7 +936,7 @@ jobs:
         run: |
           # Without it the suite skips itself green; refuse instead.
           if [ -z "$DEX_TEST_MOTHERDUCK_TOKEN" ]; then
-            echo "::error::DEX_TEST_MOTHERDUCK_TOKEN is missing from the motherduck-integration environment; see CONTRIBUTING.md"
+            echo "::error::DEX_TEST_MOTHERDUCK_TOKEN is missing from the motherduck-integration environment; re-run scripts/setup_motherduck_ci.sh"
             exit 1
           fi
           uv run pytest tests/integration -q --tb=line -m motherduck

@@ -342,4 +342,4 @@ unless `DEX_TEST_MOTHERDUCK_TOKEN` (a read-scaling token) is set, with
 `DEX_TEST_MOTHERDUCK_DATABASE` naming a small database. They bill a few
 compute-seconds on a `pulse` instance. The `motherduck` job of the integration
 workflow runs them once the repository variable `DEX_MOTHERDUCK_CI` is set;
-`CONTRIBUTING.md` has the one-time setup.
+`scripts/setup_motherduck_ci.sh` does the one-time setup (`CONTRIBUTING.md`).

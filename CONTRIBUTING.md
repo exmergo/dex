@@ -475,16 +475,25 @@ DEX_TEST_MOTHERDUCK_DATABASE=<a small database> \
 - A database created moments ago may not be on the read-scaling replica yet.
   Run `CREATE SNAPSHOT OF <database>` with a regular token after seeding it.
 
-In CI the `motherduck` job of `integration.yml` is off until it is set up once:
+In CI the `motherduck` job of `integration.yml` is off until it is set up once,
+with `scripts/setup_motherduck_ci.sh`:
 
-1. Create the `motherduck-integration` environment, restricted to `main`.
-2. Add the read-scaling token to it as the secret `DEX_TEST_MOTHERDUCK_TOKEN`,
-   and the database as the variable `DEX_TEST_MOTHERDUCK_DATABASE`
-   (`DEX_TEST_MOTHERDUCK_SCHEMA` too, where it is not `main`).
-3. Set the repository variable `DEX_MOTHERDUCK_CI` to `true`.
+```bash
+scripts/setup_motherduck_ci.sh --token-file <file holding the token> --database <name>
+```
 
-Until step 3 the job is skipped. After it, a missing token fails the job rather
-than letting the suite skip itself green.
+It needs `gh` authenticated with admin on the repository, and `uv`. It checks
+that the token opens the database read-only and that the schema (`--schema`,
+default `main`) holds a table, creates the `motherduck-integration` environment
+restricted to `main`, stores the token as its secret
+`DEX_TEST_MOTHERDUCK_TOKEN` and the database and schema as its variables, and
+sets the repository variable `DEX_MOTHERDUCK_CI` to `true` last. The token is
+read from the file and never printed. Run it again with a new file to rotate
+the token, and with `--off` to switch the job off again.
+
+Until the switch is on the job is skipped. After it, a missing token fails the
+job rather than letting the suite skip itself green. The workflow runs on pushes
+to `main`, weekly, and on manual dispatch, not on pull requests.
 
 ## Live Trino integration tests
 
