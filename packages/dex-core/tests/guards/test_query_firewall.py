@@ -557,6 +557,91 @@ def test_recursive_cte_anchor_through_the_body_with_keeps_taint(
     assert "not profiled" in _refusal(unprofiled, cache).lower()
 
 
+def test_recursive_with_reading_a_later_sibling_is_refused(cache: DexCache):
+    """Under WITH RECURSIVE a CTE may read a sibling defined after it. CTEs are
+    resolved in order here, so ``a`` would read the outer ``chain`` and miss
+    the inner one's NAME. The forward reference is refused instead, while
+    ``FROM chain c`` still binds to the outer recursive CTE."""
+
+    sql = """
+    WITH RECURSIVE chain(x, n) AS (
+      SELECT CAST(ID AS TEXT), 0 FROM RAW_LISTINGS
+      UNION ALL
+      SELECT s.x, c.n + 1
+      FROM chain c
+      CROSS JOIN (
+        WITH RECURSIVE
+          a AS (SELECT x FROM chain),
+          chain(x) AS (SELECT NAME FROM RAW_HOSTS)
+        SELECT x FROM a
+      ) s
+      WHERE c.n < 1
+    )
+    SELECT x FROM chain
+    """
+    with pytest.raises(QueryRefusedError) as excinfo:
+        inspect_query(sql, cache, LIMITS, dialect="postgres")
+    assert "defined later" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH RECURSIVE a AS (SELECT x FROM b), b(x) AS (SELECT NAME FROM RAW_HOSTS) "
+        "SELECT x FROM a",
+        # The later sibling shadows a cached table of the same name.
+        "WITH RECURSIVE a AS (SELECT ID FROM RAW_LISTINGS), "
+        "RAW_LISTINGS(ID) AS (SELECT NAME FROM RAW_HOSTS) SELECT ID FROM a",
+    ],
+)
+def test_forward_sibling_reference_under_with_recursive_is_refused(
+    sql: str, cache: DexCache
+):
+    assert "defined later" in _refusal(sql, cache)
+
+
+def test_earlier_sibling_reference_under_with_recursive_is_allowed(
+    cache: DexCache,
+):
+    sql = """
+    WITH RECURSIVE base AS (SELECT ID FROM RAW_LISTINGS),
+      chain(id) AS (
+        SELECT ID FROM base
+        UNION ALL
+        SELECT c.id FROM chain c WHERE FALSE
+      )
+    SELECT id FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
+def _nested_recursive(levels: int, leaf: str) -> str:
+    query = leaf
+    for i in range(1, levels + 1):
+        query = (
+            f"WITH RECURSIVE c{i}(id) AS (({query}) "  # noqa: S608
+            f"UNION ALL SELECT id FROM c{i} WHERE FALSE) SELECT id FROM c{i}"
+        )
+    return query
+
+
+def test_shallow_nested_recursive_ctes_are_inspected(cache: DexCache):
+    clear = _nested_recursive(3, "SELECT ID AS id FROM RAW_LISTINGS")
+    tainted = _nested_recursive(3, "SELECT NAME AS id FROM RAW_HOSTS")
+    assert inspect_query(clear, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+    assert "PII-flagged" in _refusal(tainted, cache)
+
+
+def test_deeply_nested_recursive_ctes_are_refused_not_inspected_forever(
+    cache: DexCache,
+):
+    """Each evaluation of an outer recursive CTE evaluates the nested ones
+    again, so the work doubles per level. Past a budget the query is refused."""
+
+    sql = _nested_recursive(28, "SELECT ID AS id FROM RAW_LISTINGS")
+    assert "too deeply" in _refusal(sql, cache)
+
+
 # --- refused: value-carrying paths from flagged columns -------------------------
 
 

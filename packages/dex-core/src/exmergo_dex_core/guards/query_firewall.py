@@ -40,6 +40,7 @@ trusted to agent frugality) and records which cache tables the query touches.
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -915,6 +916,59 @@ def _aliased_source(node: exp.Table, source: _Source) -> _Source:
     return {name: set(everything) for name in (*names, *outputs)}
 
 
+#: How many times one statement may evaluate a recursive CTE's anchor or body.
+#: Each evaluation of an outer recursive CTE evaluates the ones nested in it
+#: again, so nesting multiplies the work; past this the query is refused
+#: rather than inspected for an unbounded time.
+_RECURSIVE_EVALUATION_BUDGET = 1000
+
+_recursive_evaluations: ContextVar[list[int] | None] = ContextVar(
+    "_recursive_evaluations", default=None
+)
+
+
+def _spend_recursive_evaluation() -> None:
+    counter = _recursive_evaluations.get()
+    if counter is None:
+        return
+    counter[0] += 1
+    if counter[0] > _RECURSIVE_EVALUATION_BUDGET:
+        raise QueryRefusedError(
+            "the query nests recursive CTEs too deeply to inspect; flatten the "
+            "nesting or split the query"
+        )
+
+
+def _refuse_forward_cte_references(ctes: list[exp.CTE]) -> None:
+    """Refuse a CTE that names a sibling defined later in the same WITH RECURSIVE.
+
+    Under ``WITH RECURSIVE`` a CTE may read a later sibling (PostgreSQL allows
+    it), but CTEs here are resolved in order, so such a reference would bind
+    to an outer CTE or a cached table of the same name and miss the sibling's
+    taint. It is refused instead of guessed at.
+    """
+
+    if not ctes:
+        return
+    parent = ctes[0].parent
+    if not isinstance(parent, exp.With) or not parent.args.get("recursive"):
+        return
+    for index, cte in enumerate(ctes):
+        own = cte.alias_or_name.lower()
+        later = {c.alias_or_name.lower() for c in ctes[index + 1 :]} - {own}
+        for table in cte.this.find_all(exp.Table):
+            name = (table.name or "").lower()
+            if (
+                name in later
+                and not (table.catalog or table.db)
+                and not _shadowed_by_inner_cte(table, cte, name)
+            ):
+                raise QueryRefusedError(
+                    f"CTE '{cte.alias_or_name}' reads '{table.name}', which is "
+                    "defined later in the same WITH RECURSIVE; define it first"
+                )
+
+
 def _recursive_cte_seed(
     cte: exp.CTE,
     env: dict[str, _Source],
@@ -1029,6 +1083,7 @@ def _register_ctes(
     """
 
     local_env = dict(env)
+    _refuse_forward_cte_references(node.ctes)
     for cte in node.ctes:
         name = cte.alias_or_name.lower()
         if _cte_is_recursive(cte):
@@ -1038,20 +1093,28 @@ def _register_ctes(
             # body until no column's taint grows: a recursive member can move a
             # value from one column to another on each iteration, so one pass
             # can miss taint that reaches a column only on a later row.
-            seed = _recursive_cte_seed(cte, local_env, known, tables, dialect)
-            while True:
-                local_env[name] = seed
-                outputs = _declared_columns(
-                    cte,
-                    _query_outputs(cte.this, local_env, known, tables, dialect),
-                )
-                grown = {
-                    column: seed.get(column, set()) | taint
-                    for column, taint in outputs.items()
-                }
-                if grown == seed:
-                    break
-                seed = grown
+            counter = _recursive_evaluations.get()
+            token = _recursive_evaluations.set([0]) if counter is None else None
+            try:
+                _spend_recursive_evaluation()
+                seed = _recursive_cte_seed(cte, local_env, known, tables, dialect)
+                while True:
+                    _spend_recursive_evaluation()
+                    local_env[name] = seed
+                    outputs = _declared_columns(
+                        cte,
+                        _query_outputs(cte.this, local_env, known, tables, dialect),
+                    )
+                    grown = {
+                        column: seed.get(column, set()) | taint
+                        for column, taint in outputs.items()
+                    }
+                    if grown == seed:
+                        break
+                    seed = grown
+            finally:
+                if token is not None:
+                    _recursive_evaluations.reset(token)
             local_env[name] = grown
             continue
         local_env[name] = _declared_columns(
