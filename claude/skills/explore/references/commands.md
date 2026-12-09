@@ -22,7 +22,10 @@ found the way every command finds it, by walking up to the git root.
   keys, or `environment` when `DBT_SL_HOST` or `DBT_SL_ENV_ID` overrides the
   file), the `line` it is written on, and `as_written` when the file's spelling
   was normalized. A key naming a block (`budget`) returns its settings. A value
-  under a credential-like name is `withheld`.
+  under a credential-like name is `withheld`, except a setting that names an
+  environment variable (`orchestration.instance.token_env`), whose value the
+  schema holds to a name and refuses, without repeating it, where it reads as a
+  token.
 - `config set <key> <value> [<key> <value>...]` edits the file in place, so its
   comments, key order and blank lines survive. Without `--confirm` it returns
   `needs_confirmation` with the diff and writes nothing; show the user the diff,
@@ -82,6 +85,21 @@ Dex itself misbehaves (an error with `reason: internal`, which also carries
 `data.report`, or an envelope that contradicts the docs), not for a defect in
 the user's data or project. Draft the issue and ask the person before filing:
 an issue is public.
+
+## `mirror [--scope <schema>] [--budget N --confirm]`
+
+Copies the allowlisted tables of the configured MotherDuck database into a local
+DuckDB file Dex owns, `.dex/mirror/<database>.duckdb`. Run it under `connector:
+motherduck`, or under `connector: duckdb` once `duckdb.path` is the mirror, to
+refresh. Under `connector: motherduck` the file is where every `transform`
+command and every `--target dev` read runs, so write it before the first plan
+or build. Unconfirmed it returns `needs_confirmation` with a line per table;
+confirmed, `data.mode` is `created` or `refreshed`. Relay `data.skipped` (views
+are not copied), `data.pii_columns` (flagged columns copied as they are into the
+local file), and `data.dropped_dev_relations` (what dbt had built there, which
+the refresh dropped; rebuild them). A file at the path that Dex did not create
+is refused with `reason: guard`, and no flag overrides that: never move or
+delete it to get past the refusal without asking. Refused in values-free mode.
 
 ## `explore profile <objects>`
 
