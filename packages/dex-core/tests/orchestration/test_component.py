@@ -1034,9 +1034,10 @@ def test_attributes_chained_past_the_depth_bound_are_refused_before_any_walk(
 
 def _dbt_targets_of_a_run(definitions, monkeypatch) -> list:
     """The target of each dbt resource a run of ``stg_orders`` hands the
-    component, read where dbt would be called with it."""
+    component, read where dbt would be called with it: beneath the
+    component's own ``execute``, which runs as it does in a deployment."""
 
-    from exmergo_dex_core.dagster import DexDbtProjectComponent
+    from dagster_dbt import DbtProjectComponent
 
     from .harness import materialize
 
@@ -1046,7 +1047,7 @@ def _dbt_targets_of_a_run(definitions, monkeypatch) -> list:
         seen.append(dbt.target)
         yield from ()
 
-    monkeypatch.setattr(DexDbtProjectComponent, "execute", execute)
+    monkeypatch.setattr(DbtProjectComponent, "execute", execute)
     materialize(definitions, ["stg_orders"])
     return seen
 
