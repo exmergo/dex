@@ -534,13 +534,25 @@ class TrinoAdapter:
     def listing_covered(self, namespace: str) -> bool:
         """Whether the resolved scopes this command's listing read covered
         ``namespace`` — ``in_scope``'s pairing under warehouse spelling, not
-        its fold (#1661)."""
+        its fold (#1661).
+
+        A catalog-wide scope lists the schemas the identity can see, so a
+        schema it cannot see was never enumerated: coverage follows the
+        listing, not the catalog the schema sits in (#1661).
+        """
 
         token = namespace.strip()
         catalog, _, schema = token.partition(".")
-        return any(
-            c == catalog and (s is None or s == schema) for c, s in self._scopes()
-        )
+        for c, s in self._scopes():
+            if c != catalog:
+                continue
+            if s is not None:
+                if s == schema:
+                    return True
+            elif schema.lower() in self._schemas(c):
+                # The catalog-wide listing enumerated this schema.
+                return True
+        return False
 
     def _resolve_scopes(self) -> list[tuple[str, str | None]]:
         if not self.target.catalogs:

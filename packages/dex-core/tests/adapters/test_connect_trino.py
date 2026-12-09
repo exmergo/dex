@@ -804,6 +804,22 @@ def test_a_schema_scope_narrows_to_one_schema(fake_trino_connection):
     }
 
 
+def test_a_schema_the_listing_cannot_see_is_not_covered(
+    fake_trino_connection, monkeypatch
+):
+    """#1661: a catalog-wide scope lists the schemas the identity can see, so a
+    schema it cannot see was never enumerated. The drop verdict needs the
+    enumeration, not the catalog the schema sits in."""
+
+    adapter = make_adapter(fake_trino_connection)
+    # "shop" is the schema the listing read; "hidden" is one the identity
+    # cannot see, so the schema list the listing holds does not name it.
+    monkeypatch.setattr(adapter, "_schemas", lambda catalog: {"shop"})
+
+    assert adapter.listing_covered("memory.shop") is True
+    assert adapter.listing_covered("memory.hidden") is False
+
+
 def test_a_nonexistent_catalog_scope_is_refused_and_names_what_exists(
     fake_trino_connection,
 ):

@@ -469,9 +469,12 @@ def _listing_covered(
     """
 
     if "." not in identifier:
-        # A bare identifier has no namespace to scope; the spellings the
-        # listing holds already decide whether it is there.
-        return True
+        # A bare identifier carries no namespace, so nothing says where it may
+        # live: a cache written by an older dex holds one for a relation this
+        # listing's scope never read, and the spellings the listing holds
+        # cannot place it. Without coverage evidence the entry stays (#1661):
+        # absence of evidence is never a drop.
+        return False
     namespace = identifier.rpartition(".")[0]
     covered = getattr(adapter, "listing_covered", None)
     if covered is not None:

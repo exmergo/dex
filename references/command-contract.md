@@ -2712,7 +2712,11 @@ nothing. A catalog that cannot be read at all leaves the `listing` half
 evidence never drops a baseline entry. Neither does a cached relation whose
 own namespace lies outside the connection's committed scope: the listing never
 looked for it, so it is kept, the same rule
-[#984](https://github.com/exmergo/dex/issues/984)'s carry-forward follows.
+[#984](https://github.com/exmergo/dex/issues/984)'s carry-forward follows. A
+namespace the listing did not enumerate is kept for the same reason: coverage
+asks what the listing read, not what the scope allowed it to read, so a schema
+the listing's own schema list does not name was never enumerated. A cached name
+that carries no namespace at all has nothing to place and is kept too.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which

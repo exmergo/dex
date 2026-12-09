@@ -127,6 +127,22 @@ def test_database_allowlist_scopes_inventory(fake_sf_connection):
     assert all(o.identifier.startswith("SHOP.") for o in adapter.list_objects())
 
 
+def test_a_schema_the_listing_cannot_see_is_not_covered(
+    fake_sf_connection, monkeypatch
+):
+    """#1661: a database-wide scope lists the schemas the role can see, so a
+    schema it cannot see was never enumerated. The drop verdict needs the
+    enumeration, not the database the schema sits in."""
+
+    adapter = make_adapter(fake_sf_connection)
+    # "PUBLIC" is the schema the listing read; "HIDDEN" is one the role cannot
+    # see, so the schema list the listing holds does not name it.
+    monkeypatch.setattr(adapter, "_schemas", lambda database: {"PUBLIC"})
+
+    assert adapter.listing_covered("SHOP.PUBLIC") is True
+    assert adapter.listing_covered("SHOP.HIDDEN") is False
+
+
 def test_a_database_scope_never_inventories_information_schema(fake_sf_connection):
     # SHOW ... IN DATABASE lists the database's INFORMATION_SCHEMA views beside
     # its own objects; profiling them would scan Snowflake's catalog as data.

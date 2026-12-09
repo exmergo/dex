@@ -715,6 +715,22 @@ def test_a_namespace_the_listing_never_enumerated_keeps_its_entry():
     assert [s.identifier for s in check.stale] == ["proj.ds.t"]
 
 
+def test_a_bare_identifier_keeps_its_entry():
+    """A cache written by an older dex holds a bare name, which carries no
+    namespace: nothing says where the relation may live, so a listing whose
+    scope never read it settles nothing (#1661)."""
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"proj.ds"}
+
+    pinned, check = _pinned(["customers"], Adapter(), ["proj.ds.other"])
+
+    assert pinned == {"customers"}
+    assert check.dropped == 0
+    assert check.stale == []
+
+
 def test_an_enumerated_namespace_holding_nothing_still_drops():
     """A namespace the listing read and found empty is coverage (#1661)."""
 
