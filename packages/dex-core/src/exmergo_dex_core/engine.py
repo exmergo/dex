@@ -99,6 +99,8 @@ if TYPE_CHECKING:
         SemanticValuesResult,
     )
     from .graph_check import GraphCheckResult
+    from .maintain.diagnosis_codes import DiagnoseCodesResult
+    from .maintain.incident_sources import ExtraSource
     from .maintain.results import (
         CoverageResult,
         DiagnoseResult,
@@ -1597,6 +1599,33 @@ class DexEngine:
 
         return diagnose.diagnose(self, objects, invocations=invocations)
 
+    def diagnose_codes(
+        self,
+        objects: list[str] | None = None,
+        *,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> DiagnoseCodesResult:
+        """:meth:`diagnose`, reduced to codes, counts and manifest identifiers
+        (#1730): the ``dex_diagnosis`` entries the Dagster diagnosis sensor
+        writes, versioned as ``dex.dagster.diagnosis`` 1.
+
+        The one way to diagnose on an engine pinned to values-free mode, where
+        :meth:`diagnose` is refused. ``extra`` folds sources the caller read
+        itself (the sensor's Dagster check history), alone with ``exclusive``;
+        ``manifest`` is the manifest the caller holds. On a billed connector it
+        runs only with a committed ``budget.ceiling``. A refusal is a
+        :class:`~.maintain.diagnosis_codes.DiagnoseCodesError` carrying a code
+        and nothing else.
+        """
+
+        from .maintain import diagnose
+
+        return diagnose.diagnose_codes(
+            self, objects, extra=extra, exclusive=exclusive, manifest=manifest
+        )
+
     # --- transform --------------------------------------------------------
     #
     # Every method here needs `repo_root`: the dbt project is the source of
@@ -2228,6 +2257,10 @@ _VALUES_FREE_METHODS = frozenset(
         "query_across",
         "semantic_list",
         "coverage",
+        # Returns codes, counts and manifest identifiers by its type alone
+        # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
+        # `values_free.reduced_scope`; the command itself stays refused.
+        "diagnose_codes",
         # The engine's own plumbing.
         "resolve_result_mode",
         "connection_provenance",

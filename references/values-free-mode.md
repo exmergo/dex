@@ -65,6 +65,18 @@ cluster's centroid is one row's values), `explore semantic values` and
 and `demo`. On the library, every `DexEngine` method outside the reviewed set
 raises `ValuesFreeError` with that code.
 
+One library entry diagnoses in the mode: `DexEngine.diagnose_codes`, which the
+Dagster diagnosis sensor calls (`references/orchestration.md`). It runs
+`maintain diagnose` and the incident read inside it, which are admitted for the
+length of that call only, through a scope no CLI path opens and that a thread
+the call did not start is not inside. Its result is a type whose every string
+field is an enum, a code or a manifest identifier (`dex.dagster.diagnosis`),
+and a refusal is an exception carrying a code and no context. Every other rule
+of the mode still holds inside the call, keyed off the engine's pinned mode:
+what a profile writes to the cache, what the ledger records, what an error
+says. `maintain diagnose` and `maintain incidents` stay refused on the CLI and
+as `DexEngine.diagnose` and `DexEngine.incidents`.
+
 ## What `profile` keeps and withholds
 
 Kept: row counts, `null_fraction`, `distinct_count` and `distinct_count_exact`,

@@ -4,10 +4,11 @@ Dex authors a dbt project and checks it, and an orchestrator runs it in
 production. This document is where that layer is described for readers of the
 repository. Dex never runs production.
 
-So far this is configuration and the Dagster component: `dex config` validates
-and edits the block below, and the component applies a schedule file in a
-Dagster project (see "The Dex dbt component" below). No command reads the block
-yet. Deriving the schedule file from declarations, authoring the orchestration
+So far this is configuration, the Dagster component and its diagnosis sensor:
+`dex config` validates and edits the block below, the component applies a
+schedule file in a Dagster project (see "The Dex dbt component" below), and its
+sensor writes each failing dbt test's cause onto the test's asset (see "The
+diagnosis sensor"). No command reads the block yet. Deriving the schedule file from declarations, authoring the orchestration
 project, and reading the orchestrator's run history back are still to come;
 until then, setting `vendor: dagster` or a schedule changes what the skill
 wrappers install and nothing else.
@@ -269,3 +270,91 @@ build` does) and is selected only in-process by Dex's own build; no attribute,
 environment variable or flag selects it. The component finds the repository's
 `.dex/config.yml` at or above the dbt project, and refuses to load without
 one.
+
+## The diagnosis sensor
+
+When a dbt test fails in a Dagster run, the cause is on the asset's page by the
+time someone looks. The component registers one sensor beside the assets,
+`dex_diagnose`, running by default. For each dbt test's check a finished run
+evaluated as failed, it diagnoses the incident the failure belongs to and
+writes the answer into Dagster, and nowhere else, as one `dex_diagnosis`
+metadata entry of an asset observation on the check's asset.
+
+**What it watches.** Runs that finished, failed or succeeded, since a run that
+succeeds can still carry a failed `warn` check. It reads each run's check
+evaluations for their asset, check name and outcome. A run that failed with no
+failed check, a model that did not build, contributes nothing: its tests did
+not run, which is not a test failure to diagnose.
+
+**Where the incident comes from.** The failing check's own history in the
+Dagster instance, its last 50 evaluations, each a pass or a failure in a run.
+That history is the only incident source the diagnosis reads (`dagster`), so
+Elementary's tables and dbt's run results are reported `missing` with
+`superseded_by_extra`, and the incident read spends nothing. The last pass
+before the failure bounds the break; with no pass in what the instance holds,
+the break begins before it (`after_run: unknown`).
+
+**How it diagnoses.** With `DexEngine.diagnose_codes`, on the component's
+values-free engine: `maintain diagnose`'s checks, run as the command runs them,
+with only their reduction to codes leaving the call. `maintain diagnose`
+itself stays refused in values-free mode. The engine's connection is closed
+after each diagnosis, so the process holds no warehouse file and no spend
+reservation between runs.
+
+**One diagnosis per incident.** An incident is the test's subject (its claim,
+else its `unique_id`) and the first run of its current failure, folded by the
+lifecycle rule every incident follows (`references/incidents.md`): it closes
+only after two consecutive passes, so a test that flaps stays one incident.
+Before diagnosing, the sensor looks for that incident's id in its cursor and
+in the asset's recent `dex_diagnosis` entries, so a second tick, a later run
+where the test still fails, or a reset cursor writes nothing more. A failure
+after the incident closed is a new incident. A failure older than the 50 evaluations read can be
+keyed anew once its first failing run leaves that window. An entry recorded
+`unchecked` (no committed ceiling, an unreadable ledger) is not retried once
+the cause is fixed: committing a ceiling applies to the next incident.
+
+**Spend.**
+
+| Connector | Diagnosis |
+|---|---|
+| bills nothing (DuckDB) | runs |
+| billed, `budget.ceiling` committed | runs within the ceiling; checks the ceiling leaves no room for are recorded as the offer (`spend.offered: true`, each such candidate `scan_offered`) |
+| billed, no committed `budget.ceiling` | does not run: `status: unchecked`, `reason: no_committed_budget`, nothing spent |
+| billed, the ledger unreadable | `unchecked`, `ledger_unreachable` |
+
+The diagnosis runs confirmed, since nobody is present to confirm in a sensor,
+and only the committed per-command ceiling admits spend: a per-call budget is
+never read. The cumulative ceiling binds as far as the store's spend lock
+reaches, which every entry records as `spend.lock_scope` and which never
+blocks a diagnosis.
+
+**What it never does:** read an event's message, description or metadata
+(other than its own `dex_diagnosis` entries), log a value, or start a run.
+
+### `dex_diagnosis`, version 1
+
+The entry is `dex.dagster.diagnosis` version 1, published as the JSON schema
+`exmergo_dex_core/schemas/dagster-diagnosis.v1.json` and loaded with
+`exmergo_dex_core.maintain.diagnosis_codes.schema()`. Every string field is an
+enum, a code (a lower-case token) or an identifier (a dbt `unique_id`, a
+relation, a column, a package or a run id, in a charset with no space and no
+quote). It holds no envelope and no free text: `maintain diagnose` rebuilds the
+full report, with every candidate's detail and evidence, on demand.
+
+| Field | Holds |
+|---|---|
+| `schema`, `version` | `dex.dagster.diagnosis`, `1` |
+| `incident` | `id` (64 hex characters, stable for one incident), `subject_kind` (`claim` or `unique_id`), `subject`, `tests` (the test `unique_id`s), `first_run` |
+| `status` | `diagnosed`; `unchecked` (nothing was diagnosed, and `reason` says why: `no_committed_budget`, `ledger_unreachable`, `spend_lock_timeout`, `over_ceiling`); `not_diagnosed` (the read found nothing to diagnose: `not_open`, `no_onset`, `not_found`); `refused` (any other refusal, as a code) |
+| `reason` | the code behind a status other than `diagnosed` |
+| `verdict` | `cause`, `several` or `no_cause`, as `maintain diagnose` answers |
+| `causes`, `ruled_out`, `not_checked` | each candidate's `owner` (`loader`, `seed`, `project`, `package`, `schedule`), `kind` (`duplicate_load`, `source_retyped`, `source_arrived_late`, `project_change`, `seed_edited`, `package_upgraded`, `built_before_parent`, `parent_build_failed`), `status`, `check` (`grain_axis`, `schema_axis`, `verify`, `package_lock`, `seed_hash`, `build_order`, `capture_time`, `onset_commits`), `finding`, `reason`, `relation`, `columns` |
+| `next_steps` | each repair step's `code` (`keep_one_row_per_key`, `profile_retyped_relation`, `verify_changed_models`, `repair_seed`, `pin_packages`, `order_parent_before_child`, `reread_after_late_rows`) and the `relation`, `model`, `parent`, `models` and `packages` it names |
+| `after_run`, `through_run` | the last run that observed the test passing (`unknown` where none precedes the failure) and the first that observed it failing |
+| `unobserved_runs`, `missed_runs` | the runs in the range that recorded nothing, counted |
+| `elided` | relations, columns and step identifiers left out because they are not identifiers (a quoted name with a space) |
+| `spend` | `paradigm`, `offered`, `lock_scope` |
+
+A candidate whose kind, check, finding or reason the projection cannot place
+keeps its place with `reason: unmapped`, never with the text it could not
+place. A new field or code is a new version.

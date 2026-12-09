@@ -152,6 +152,27 @@ def incidents(
 
 
 @dataclass(frozen=True)
+class ExtraSource:
+    """A source a library caller read itself and hands the fold, under its own
+    name: the observations it made and the runs it holds.
+
+    The Dagster diagnosis sensor (#1730) builds one from a check's evaluations
+    in the Dagster instance. Each observation's subject is re-keyed by the
+    manifest's claims, as every other source's is, so a claim-keyed test is the
+    same subject whichever source saw it.
+    """
+
+    name: str
+    observations: tuple[Observation, ...]
+    history: SourceHistory
+
+
+#: Why Elementary and dbt's run results were not read when a caller's own
+#: source was folded alone (``exclusive``).
+SUPERSEDED = "superseded_by_extra"
+
+
+@dataclass(frozen=True)
 class IncidentRead:
     """What one read of the sources returns: the command's result, and for a
     caller that goes on from it (``maintain diagnose``, #1475) the fold itself,
@@ -173,20 +194,36 @@ def read(
     invocations: int | None = None,
     history: CommitHistory | None = None,
     command: str = COMMAND,
+    extra: Sequence[ExtraSource] = (),
+    exclusive: bool = False,
+    manifest: Mapping[str, Any] | None = None,
 ) -> IncidentRead:
     """The read :func:`incidents` reports, with the fold kept.
 
     ``history`` is handed to the fold, so each incident's ``onset`` carries
     the commits it spans (#1467). ``command`` names the caller on the cost
     gate's ask, so a confirmation names the command that asked.
+
+    ``extra`` folds sources the caller read itself beside the two this module
+    reads; with ``exclusive`` they are folded alone, and Elementary and dbt's
+    run results are reported ``missing`` with :data:`SUPERSEDED`, read not at
+    all, so the read spends nothing. ``manifest`` is the manifest the caller
+    already holds (a Dagster component's, whose dbt runs leave none in the
+    project's target path), used in place of the newest one on disk.
     """
+
+    if exclusive and not extra:
+        raise ValueError("an exclusive read needs at least one extra source")
 
     window_size = check_invocations(invocations)
     warnings: list[str] = []
     notes: list[str] = []
     steps: list[dict[str, str]] = []
 
-    project_dir, manifest, why = _project(engine)
+    project_dir, on_disk, why = _project(engine)
+    if manifest is not None and project_dir is not None:
+        on_disk = dict(manifest)
+    manifest = on_disk
     if project_dir is None or manifest is None:
         code = "no_project" if project_dir is None else "no_manifest"
         if project_dir is not None:
@@ -204,7 +241,7 @@ def read(
             project_dir=project_dir,
         )
 
-    claims, over_long = _bounded_claims(manifest)
+    claims, over_long = bounded_claims(manifest)
     if over_long:
         warnings.append(
             f"{over_long} test claim(s) are longer than {_MAX_KEY_CHARS} "
@@ -217,17 +254,31 @@ def read(
             "selects no test"
         )
 
-    elementary = _elementary(
-        engine, project_dir, manifest, claims, window_size, steps, command
-    )
-    priced: dict[str, Any] | None = elementary.extra.pop("_price", None)
-    opened = elementary.extra.pop("_adapter", None)
-    warnings.extend(elementary.extra.pop("_warnings", []))
-    dbt = _dbt(project_dir, manifest, claims, elementary.history, steps, notes)
-    warnings.extend(dbt.extra.pop("_warnings", []))
-    held_at: int | None = dbt.extra.pop("_held_note_at", None)
+    if exclusive:
+        names = ", ".join(source.name for source in extra)
+        elementary = _Source(
+            "missing", SUPERSEDED, f"the caller's own source ({names}) was read alone"
+        )
+        dbt = _Source(
+            "missing", SUPERSEDED, f"the caller's own source ({names}) was read alone"
+        )
+        priced = None
+        opened = None
+        held_at = None
+    else:
+        elementary = _elementary(
+            engine, project_dir, manifest, claims, window_size, steps, command
+        )
+        priced = elementary.extra.pop("_price", None)
+        opened = elementary.extra.pop("_adapter", None)
+        warnings.extend(elementary.extra.pop("_warnings", []))
+        dbt = _dbt(project_dir, manifest, claims, elementary.history, steps, notes)
+        warnings.extend(dbt.extra.pop("_warnings", []))
+        held_at = dbt.extra.pop("_held_note_at", None)
 
+    added = [_rekeyed(source, claims) for source in extra]
     read = [source for source in (elementary, dbt) if source.history is not None]
+    read.extend(added)
     observations = [
         observation
         for source in read
@@ -278,9 +329,17 @@ def read(
             name: schedule.model_dump(mode="json")
             for name, schedule in fold.schedules.items()
         },
-        window=_window(window_size, elementary.history, dbt),
+        window=_window(
+            window_size,
+            elementary.history,
+            added[0] if exclusive and len(added) == 1 else dbt,
+        ),
         price=_price_report(priced),
-        sources={ELEMENTARY: elementary.report(), DBT_RUN_RESULTS: dbt.report()},
+        sources={
+            ELEMENTARY: elementary.report(),
+            DBT_RUN_RESULTS: dbt.report(),
+            **{source.extra["name"]: source.report() for source in added},
+        },
         scope=None
         if selected is None
         else {"objects": _names(objects), "tests": len(selected)},
@@ -302,6 +361,24 @@ def read(
         manifest=manifest,
         project_dir=project_dir,
         left_by_failed_parent=left,
+    )
+
+
+def _rekeyed(source: ExtraSource, claims: Mapping[str, str]) -> _Source:
+    """``source`` as the fold takes it, each subject keyed by the test's claim
+    where the manifest gives it one."""
+
+    if source.name in SOURCES:
+        raise ValueError(f"an extra source may not be named {source.name}")
+    observations = tuple(
+        o.model_copy(update={"subject": Subject.of(o.test, claims.get(o.test))})
+        for o in source.observations
+    )
+    return _Source(
+        "read",
+        extra={"name": source.name, "runs": len(source.history.runs)},
+        observations=observations,
+        history=source.history,
     )
 
 
@@ -361,7 +438,7 @@ def _left_by_failed_parent(
 _MAX_KEY_CHARS = 512
 
 
-def _bounded_claims(manifest: Mapping[str, Any]) -> tuple[dict[str, str], int]:
+def bounded_claims(manifest: Mapping[str, Any]) -> tuple[dict[str, str], int]:
     """The manifest's claims, less those too long to key a subject, and how many
     were dropped: both readers and the current subjects read this one map, so a
     test is keyed alike everywhere (by its ``unique_id`` where its claim is
@@ -1147,7 +1224,10 @@ __all__ = [
     "DEFAULT_INVOCATIONS",
     "MAX_INVOCATIONS",
     "SOURCES",
+    "SUPERSEDED",
+    "ExtraSource",
     "IncidentRead",
+    "bounded_claims",
     "check_invocations",
     "incidents",
     "read",

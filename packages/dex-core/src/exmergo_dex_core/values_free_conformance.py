@@ -1532,6 +1532,119 @@ class ValuesFreeContract:
         assert roles[model] == "edited"
         assert roles["metric.shop.paid"] == "reached"
 
+    def test_diagnose_codes_names_codes_and_never_a_value(
+        self, warehouse: Path, tmp_path: Path
+    ) -> None:
+        """``DexEngine.diagnose_codes`` over a failing test on the sentinel table
+        (#1730), the one way to diagnose on an engine pinned to the mode.
+
+        A ``unique`` test on ``customers.tier`` fails, since every tier repeats;
+        the incident comes from the caller's own source, as the Dagster sensor
+        hands it, so no Elementary table is needed. The diagnosis reads the
+        source relation itself, and its result, serialized as Dagster gets it,
+        carries no sentinel. ``maintain diagnose`` itself stays refused.
+        """
+
+        from datetime import UTC
+
+        from .maintain.incident_sources import ExtraSource
+        from .maintain.incidents import SourceHistory
+        from .maintain.observations import Observation, RunRef, Subject
+
+        root = tmp_path / "repo"
+        (root / "target").mkdir(parents=True)
+        (root / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        model = "model.shop.stg_customers"
+        test = "test.shop.unique_stg_customers_tier.0a1b2c"
+        source = "source.shop.raw.customers"
+        manifest = {
+            "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
+            "nodes": {
+                model: {
+                    "unique_id": model,
+                    "resource_type": "model",
+                    "package_name": "shop",
+                    "name": "stg_customers",
+                    "database": "sentinel",
+                    "schema": "main",
+                    "config": {"enabled": True},
+                    "depends_on": {"nodes": [source]},
+                },
+                test: {
+                    "unique_id": test,
+                    "resource_type": "test",
+                    "package_name": "shop",
+                    "name": "unique_stg_customers_tier",
+                    "column_name": "tier",
+                    "config": {"enabled": True, "severity": "ERROR"},
+                    "test_metadata": {
+                        "name": "unique",
+                        "kwargs": {"column_name": "tier"},
+                    },
+                    "depends_on": {"nodes": [model]},
+                    "attached_node": model,
+                },
+            },
+            "sources": {
+                source: {
+                    "unique_id": source,
+                    "resource_type": "source",
+                    "package_name": "shop",
+                    "source_name": "raw",
+                    "name": SENTINEL_TABLE,
+                    "identifier": SENTINEL_TABLE,
+                    "database": "sentinel",
+                    "schema": "main",
+                }
+            },
+            "macros": {},
+            "disabled": {},
+        }
+        (root / "target" / "manifest.json").write_text(json.dumps(manifest))
+        now = datetime.now(UTC).replace(microsecond=0)
+        runs = (
+            RunRef(run="run-1", sequence=1, at=now - timedelta(hours=2)),
+            RunRef(run="run-2", sequence=2, at=now - timedelta(hours=1)),
+        )
+        observations = tuple(
+            Observation(
+                subject=Subject.of(test),
+                test=test,
+                outcome=outcome,  # type: ignore[arg-type]
+                source="dagster",
+                run=run.run,
+                sequence=run.sequence,
+                at=run.at,
+            )
+            for run, outcome in zip(runs, ("good", "bad"), strict=True)
+        )
+        store = RecordingStore()
+        engine = DexEngine(
+            connector="duckdb",
+            path=str(warehouse),
+            config=DexConfig(connector="duckdb"),
+            store=store,
+            repo_root=str(root),
+            result_mode=ResultMode.VALUES_FREE.value,
+        )
+
+        result = engine.diagnose_codes(
+            extra=[
+                ExtraSource(
+                    "dagster", observations, SourceHistory(name="dagster", runs=runs)
+                )
+            ],
+            exclusive=True,
+        )
+
+        [diagnosis] = result.diagnoses
+        assert [c.kind for c in diagnosis.causes] == ["duplicate_load"]
+        self.assert_no_sentinel(result.model_dump(mode="json", by_alias=True))
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+        with pytest.raises(ValuesFreeError) as refused:
+            engine.diagnose()
+        assert refused.value.code is ValuesFreeCode.COMMAND_NOT_VALUES_FREE
+
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).
 
