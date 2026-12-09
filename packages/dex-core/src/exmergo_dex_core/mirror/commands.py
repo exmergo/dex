@@ -206,7 +206,9 @@ def _prepare_directory(root: Path, destination: Path) -> bool:
     return True
 
 
-def _require_ignored(root: Path, destination: Path, rel: str, partial: Path) -> bool:
+def _require_ignored(
+    root: Path, destination: Path, rel: str, partial: Path, staged: Path
+) -> bool:
     """Every file the mirror writes (the copy, its partial file and that file's
     write-ahead log, the sidecar and its staged copy, the lock) must be ignored
     by git and none may be tracked, so data can never be staged. Checked for the
@@ -237,7 +239,7 @@ def _require_ignored(root: Path, destination: Path, rel: str, partial: Path) -> 
         partial,
         partial.with_name(partial.name + ".wal"),
         sidecar,
-        sidecar.with_name(f".{sidecar.name}.0000abcd"),
+        staged,
         destination.with_name(f".{stem}.lock"),
     ]
     folder = destination.parent.relative_to(root).as_posix()
@@ -263,7 +265,18 @@ def _require_ignored(root: Path, destination: Path, rel: str, partial: Path) -> 
     return True
 
 
-def _write_sidecar(destination: Path, record: dict[str, Any]) -> None:
+def _staged_sidecar(destination: Path) -> Path:
+    """Where the ownership record is staged before its rename: one name per
+    run, generated before the git check so the file checked is the file
+    written."""
+
+    sidecar = _sidecar(destination)
+    return sidecar.with_name(f".{sidecar.name}.{uuid.uuid4().hex[:8]}")
+
+
+def _write_sidecar(
+    destination: Path, record: dict[str, Any], staged: Path | None = None
+) -> None:
     """Write the ownership record atomically, never through a symlink."""
 
     sidecar = _sidecar(destination)
@@ -272,7 +285,12 @@ def _write_sidecar(destination: Path, record: dict[str, Any]) -> None:
             f"{sidecar.name} is a symlink; dex mirror writes its ownership record "
             "only as a regular file of its own"
         )
-    staged = sidecar.with_name(f".{sidecar.name}.{uuid.uuid4().hex[:8]}")
+    staged = staged or _staged_sidecar(destination)
+    if staged.is_symlink():
+        raise writer.MirrorGuardError(
+            f"{staged.name} is a symlink; dex mirror stages its ownership record "
+            "only as a regular file of its own"
+        )
     try:
         staged.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         staged.replace(sidecar)
@@ -451,6 +469,7 @@ def _copy_and_publish(
     attach_target: str,
     mirror_id: str,
     partial: Path,
+    staged: Path,
 ) -> tuple[Any, list[dict[str, Any]], str, _Pricing]:
     """Copy into a partial file under the budget, then publish: the sidecar
     first (so a published database always has its ownership record), then the
@@ -618,10 +637,10 @@ def _copy_and_publish(
         # copy that was not installed.
         first = not destination.exists()
         if first:
-            _write_sidecar(destination, record)
+            _write_sidecar(destination, record, staged)
         writer.swap(partial, destination)
         if not first:
-            _write_sidecar(destination, record)
+            _write_sidecar(destination, record, staged)
     except BaseException:
         # Every step here is best effort and independent, so a cleanup that
         # fails (a partial file the OS will not delete) can neither skip the
@@ -669,7 +688,8 @@ def run_mirror(
 
     created_ignore = _prepare_directory(root, destination)
     partial = writer.partial_path(destination)
-    git_checked = _require_ignored(root, destination, rel, partial)
+    staged = _staged_sidecar(destination)
+    git_checked = _require_ignored(root, destination, rel, partial, staged)
     with writer.exclusive(destination):
         mirror_id, previous, dev_count = _ownership(destination, target, rel)
         mode = "refreshed" if mirror_id else "created"
@@ -684,6 +704,7 @@ def run_mirror(
             attach_target=attach_target,
             mirror_id=mirror_id,
             partial=partial,
+            staged=staged,
         )
     found, tables_out, refreshed_at, shim = published
     missing = [s for s in schemas if s.lower() not in found.schemas_present]

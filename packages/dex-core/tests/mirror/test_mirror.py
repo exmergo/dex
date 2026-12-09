@@ -548,7 +548,7 @@ def test_a_failed_sidecar_write_leaves_a_retry_that_works(
 
     repo = _repo(tmp_path)
 
-    def broken(destination, record):
+    def broken(destination, record, staged=None):
         raise OSError("disk full")
 
     monkeypatch.setattr(commands, "_write_sidecar", broken)
@@ -771,13 +771,20 @@ def test_a_values_free_refusal_on_a_reused_engine_reports_no_earlier_spend(
     engine = _engine(repo, result_mode="values_free")
 
     class _Gate:
+        from exmergo_dex_core.envelope import Paradigm
+
+        paradigm = Paradigm.COMPUTE_TIME
         settled = False
 
         def settle(self):
             self.settled = True
 
         def spend_summary(self):
-            return {"seconds_billed": 7.0, "settled": True}
+            return {
+                "seconds_billed": 7.0,
+                "settled": True,
+                "unknown_settlement": False,
+            }
 
     class _HeldAdapter:
         """What an earlier billed command leaves on the engine."""
@@ -790,8 +797,12 @@ def test_a_values_free_refusal_on_a_reused_engine_reports_no_earlier_spend(
 
     held = _HeldAdapter()
     engine._adapter_instance = held
+    # Read through the held adapter's gate first, then through the engine's
+    # own record: both are visible before the refusal.
+    assert engine.settled_spend()["seconds_billed"] == 7.0
     engine._last_spend = {"seconds_billed": 9.0, "settled": True}
-    assert engine.settled_spend() is not None, "the earlier spend is visible first"
+    assert engine.settled_spend()["seconds_billed"] == 9.0
+    held.cost_gate.settled = False
     with pytest.raises(Exception, match="values-free"):
         engine.mirror(attach_target=str(source))
     assert held.cost_gate.settled and held.closed
@@ -827,3 +838,26 @@ def test_a_failing_cleanup_still_settles_and_keeps_the_error(
         engine.mirror(attach_target=str(source))
     spend = engine.settled_spend()
     assert spend is not None and spend["settled"]
+
+
+def test_the_staged_sidecar_checked_is_the_one_written(tmp_path, source, monkeypatch):
+    from exmergo_dex_core.mirror import commands
+
+    repo = _repo(tmp_path)
+    checked: list[Path] = []
+    written: list[Path] = []
+    real_check = commands._require_ignored
+    real_write = commands._write_sidecar
+
+    def check(root, destination, rel, partial, staged):
+        checked.append(staged)
+        return real_check(root, destination, rel, partial, staged)
+
+    def write(destination, record, staged=None):
+        written.append(staged)
+        return real_write(destination, record, staged)
+
+    monkeypatch.setattr(commands, "_require_ignored", check)
+    monkeypatch.setattr(commands, "_write_sidecar", write)
+    _engine(repo).mirror(attach_target=str(source))
+    assert written and checked == written[:1]
