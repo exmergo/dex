@@ -713,8 +713,8 @@ def run_mirror(
         )
     if dev_count:
         warnings.append(
-            f"the refresh dropped {dev_count} relation(s) built into the mirror "
-            "outside the copied schemas (dbt's dev builds); rebuild them with "
+            f"the refresh dropped {dev_count} relation(s) the mirror had not "
+            "copied (dbt's dev builds); rebuild them with "
             "dex transform build --target dev"
         )
     if created_ignore:
