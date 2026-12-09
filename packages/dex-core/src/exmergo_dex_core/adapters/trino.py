@@ -438,6 +438,12 @@ class TrinoAdapter:
         if self._inventory_loaded:
             return
         for catalog, schema in self._scopes():
+            if schema is None:
+                # ``listing_covered`` answers from the schema list this same
+                # read saw (#1661): bound beside the listing it bounds, so a
+                # schema that only becomes visible afterward is never marked
+                # enumerated by this listing.
+                self._schemas(catalog)
             where = "table_schema <> 'information_schema'"
             if schema:
                 where += f" AND table_schema = '{_escape_literal(schema)}'"
