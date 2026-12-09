@@ -853,7 +853,7 @@ def _read_commits(session: _Session, run_ids: Sequence[str]) -> dict[str, str] |
             if not isinstance(results, list) or len(results) > len(run_ids):
                 raise _Unread(SCHEMA_UNRECOGNISED)
             for run_id in results:
-                if run_id not in window:
+                if _identifier(run_id) not in window:
                     raise _Unread(SCHEMA_UNRECOGNISED)
                 found.setdefault(run_id, {})[key] = cast(str, normalize_commit(value))
     return {

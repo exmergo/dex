@@ -85,12 +85,16 @@ class CheckTests:
     ambiguous: frozenset[tuple[str, str]]
 
 
+def _is_test(node: Any) -> bool:
+    return isinstance(node, Mapping) and node.get("resource_type") == "test"
+
+
 def _tests(manifest: Mapping[str, Any]) -> dict[str, list[tuple[str, Any]]]:
     """The manifest's test nodes, by name: each one's ``unique_id`` and node."""
 
     by_name: dict[str, list[tuple[str, Any]]] = {}
     for uid, node in (manifest.get("nodes") or {}).items():
-        if not isinstance(node, Mapping) or node.get("resource_type") != "test":
+        if not _is_test(node):
             continue
         name = node.get("name")
         if isinstance(name, str):
@@ -142,7 +146,7 @@ def check_tests(
                 if isinstance(check, Mapping) and check.get("name") == name:
                     uid = check.get("unique_id")
                     named = uid if isinstance(uid, str) else None
-        if named is not None and isinstance(nodes.get(named), Mapping):
+        if named is not None and _is_test(nodes.get(named)):
             tests[pair] = named
             continue
         if graph is not None and model is None:
@@ -227,7 +231,11 @@ def dagster_history(
     by_invocation: dict[str, RunRef] = {}
     if elementary is not None:
         by_invocation = {ref.run: ref for ref in elementary.runs}
-    recorded = {(o.run, o.test) for o in elementary_observations}
+    # Only a measured outcome stands for Dagster's: an Elementary row read as
+    # unobserved (a 0.16.4 pass that cannot tell) leaves Dagster's execution.
+    recorded = {
+        (o.run, o.test) for o in elementary_observations if o.outcome != "unobserved"
+    }
     executed_by: dict[str, list[str]] = {}
     for dagster, invocations in (jobs or {}).items():
         known = [

@@ -56,6 +56,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import yaml
+
 from .. import command_args
 from ..errors import RequestError
 from ..transform.elementary_schema import Located, allowlist_command, entries
@@ -296,18 +298,27 @@ def read(
                 "the caller's own Dagster read stands in its place",
             )
         else:
-            dagster = _dagster(engine, manifest, claims, window_size, elementary, jobs)
+            dagster = _dagster(
+                engine, project_dir, manifest, claims, window_size, elementary, jobs
+            )
         warnings.extend(dagster.extra.pop("_warnings", []))
         # Each Elementary run a Dagster run executed, carrying its commit.
         recommitted = dagster.extra.pop("_elementary", None)
         if recommitted is not None:
             elementary.history = recommitted
         dbt = _dbt(project_dir, manifest, claims, elementary.history, steps, notes)
-        _interleave(elementary.history, dagster, dbt)
         warnings.extend(dbt.extra.pop("_warnings", []))
         held_at = dbt.extra.pop("_held_note_at", None)
 
     added = [_rekeyed(source, claims) for source in extra]
+    if not exclusive:
+        # A caller's own sources, dbt's run and Dagster's runs after
+        # Elementary's window share one order (#1732).
+        _interleave(
+            elementary.history,
+            [dagster, dbt, *added],
+            {1: dbt.extra.pop("_started", None)},
+        )
     read = [
         source for source in (elementary, dbt, dagster) if source.history is not None
     ]
@@ -1232,6 +1243,7 @@ def _graph_shape(graph: Mapping[str, Any]) -> bool:
 
 def _dagster(
     engine: DexEngine,
+    project_dir: Path,
     manifest: Mapping[str, Any],
     claims: Mapping[str, str],
     window_size: int,
@@ -1274,6 +1286,14 @@ def _dagster(
         elementary_observations=elementary.observations,
         jobs=jobs,
     )
+    overridden = _run_identity_vars(project_dir)
+    if overridden:
+        warned.append(
+            f"dbt_project.yml sets vars {', '.join(overridden)}, which Elementary "
+            "reads before the ORCHESTRATOR and JOB_RUN_ID the Dex component sets, "
+            "so Elementary may not record which Dagster run executed each "
+            "invocation: such a run is placed by its start alone"
+        )
     if built.unplaced:
         warned.append(
             f"{built.unplaced} Dagster run(s) started within Elementary's window "
@@ -1304,25 +1324,58 @@ def _dagster(
     )
 
 
-def _interleave(
-    elementary: SourceHistory | None, dagster: _Source, dbt: _Source
-) -> None:
-    """Number the runs placed after Elementary's window by when they started,
-    dbt's and Dagster's together, so neither leaves the other out of the order.
+def _run_identity_vars(project_dir: Path) -> list[str]:
+    """The vars in ``dbt_project.yml`` that stand in for the run identity the
+    Dex component hands Elementary (``ORCHESTRATOR=dagster``, ``JOB_RUN_ID``).
 
-    Each source places its runs after Elementary's newest on its own; where both
-    did, their numbers would collide. Runs Elementary holds keep their place.
-    With no Elementary read, every run is after it.
+    Elementary resolves ``orchestrator`` and ``job_run_id`` from dbt's vars
+    before the environment, the package's own ``vars.elementary`` scope first.
+    A value that reads the same environment variable, or ``orchestrator:
+    dagster``, does not stand in for it.
     """
 
-    started = dbt.extra.pop("_started", None)
-    if dagster.history is None or dbt.history is None:
-        return
+    try:
+        raw = yaml.safe_load((project_dir / "dbt_project.yml").read_text("utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return []
+    declared = raw.get("vars") if isinstance(raw, Mapping) else None
+    if not isinstance(declared, Mapping):
+        return []
+    scoped = declared.get("elementary")
+    found: list[str] = []
+    for name, env in (("orchestrator", "ORCHESTRATOR"), ("job_run_id", "JOB_RUN_ID")):
+        if isinstance(scoped, Mapping) and name in scoped:
+            value = scoped[name]
+        elif name in declared:
+            value = declared[name]
+        else:
+            continue
+        text = str(value) if value is not None else ""
+        if env in text or (name == "orchestrator" and text.strip() == "dagster"):
+            continue
+        found.append(name)
+    return found
+
+
+def _interleave(
+    elementary: SourceHistory | None,
+    sources: Sequence[_Source],
+    started: Mapping[int, datetime | None] | None = None,
+) -> None:
+    """Number the runs placed after Elementary's window by when they started,
+    every source's together, so none leaves another out of the order.
+
+    Each source places its runs after Elementary's newest on its own (dbt's,
+    Dagster's, a caller's own), so where two did, their numbers would collide.
+    Runs Elementary holds keep their place; with no Elementary read, every run
+    is after it. Each source keeps its own order: a run is never put before an
+    earlier run of its own source, so two runs of one source that started at
+    the same moment stay as that source ordered them. ``started`` gives, by a
+    source's position, the start to use for all of its runs (dbt's, whose
+    ``at`` is its end).
+    """
+
     newest = elementary.runs[-1].sequence if elementary and elementary.runs else 0
-    dbt_after = [ref for ref in dbt.history.runs if ref.sequence > newest]
-    dagster_after = [ref for ref in dagster.history.runs if ref.sequence > newest]
-    if not dbt_after or not dagster_after:
-        return
     last = datetime.max.replace(tzinfo=UTC)
 
     def moment(value: datetime | None) -> datetime:
@@ -1330,27 +1383,48 @@ def _interleave(
             return last
         return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
-    entries = sorted(
-        [(moment(ref.at), 0, ref.run) for ref in dagster_after]
-        + [(moment(started), 1, ref.run) for ref in dbt_after]
-    )
-    places = {run: newest + n for n, (_, _, run) in enumerate(entries, start=1)}
-    for source in (dagster, dbt):
+    queues: list[list[tuple[datetime, str]]] = []
+    for position, source in enumerate(sources):
+        runs = source.history.runs if source.history is not None else ()
+        after = sorted(
+            (ref for ref in runs if ref.sequence > newest), key=lambda r: r.sequence
+        )
+        given = (started or {}).get(position)
+        queues.append(
+            [
+                (moment(given if position in (started or {}) else ref.at), ref.run)
+                for ref in after
+            ]
+        )
+    if sum(1 for queue in queues if queue) < 2:
+        return
+    places: list[dict[str, int]] = [{} for _ in sources]
+    heads = [0] * len(queues)
+    sequence = newest
+    while True:
+        ready = [p for p, queue in enumerate(queues) if heads[p] < len(queue)]
+        if not ready:
+            break
+        chosen = min(ready, key=lambda p: (queues[p][heads[p]][0], p))
+        sequence += 1
+        places[chosen][queues[chosen][heads[chosen]][1]] = sequence
+        heads[chosen] += 1
+    for source, place in zip(sources, places, strict=True):
         history = source.history
-        if history is None:
+        if history is None or not place:
             continue
         source.history = history.model_copy(
             update={
                 "runs": tuple(
-                    ref.model_copy(update={"sequence": places[ref.run]})
-                    if ref.run in places
+                    ref.model_copy(update={"sequence": place[ref.run]})
+                    if ref.run in place
                     else ref
                     for ref in history.runs
                 )
             }
         )
         source.observations = tuple(
-            o.model_copy(update={"sequence": places[o.run]}) if o.run in places else o
+            o.model_copy(update={"sequence": place[o.run]}) if o.run in place else o
             for o in source.observations
         )
 

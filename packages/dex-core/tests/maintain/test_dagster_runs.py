@@ -797,6 +797,24 @@ def test_a_commit_read_that_fails_leaves_the_runs_and_unchecks_the_commits(
     assert read.commits_read.reason_code in {"instance_error", "schema_unrecognised"}
 
 
+@pytest.mark.parametrize("malformed", [{"runId": "r1"}, ["r1"], 7])
+def test_a_tagged_run_id_of_the_wrong_shape_unchecks_only_the_commits(malformed):
+    class Malformed(FakeDagster):
+        def answer(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+            answer = super().answer(payload)
+            if "runIdsOrError" in payload["query"]:
+                for field in answer["data"].values():
+                    field["results"] = [malformed]
+            return answer
+
+    fake = Malformed([_run("r1")], tags={"r1": {"dex/git-sha": SHA}})
+    read = _read(fake)
+    assert read.reason_code is None
+    assert read.run_count == Count(1)
+    assert read.runs[0].commit is None
+    assert read.commits_read.reason_code == "schema_unrecognised"
+
+
 def test_an_instance_with_no_run_asks_no_commit_question():
     fake = FakeDagster([])
     read = _read(fake)

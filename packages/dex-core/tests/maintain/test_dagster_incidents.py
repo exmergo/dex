@@ -46,6 +46,7 @@ from exmergo_dex_core.maintain.dagster_incidents import (
     dagster_history,
 )
 from exmergo_dex_core.maintain.dagster_runs import CheckOutcome, DagsterRun
+from exmergo_dex_core.maintain.incident_sources import _interleave, _Source
 from exmergo_dex_core.maintain.incidents import SourceHistory
 from exmergo_dex_core.maintain.observations import Observation, RunRef, Subject
 from exmergo_dex_core.results import to_envelope
@@ -169,6 +170,25 @@ def test_a_check_on_an_asset_the_graph_does_not_place_is_left_unmapped():
     assert found.ambiguous == frozenset()
 
 
+def test_a_graph_check_id_naming_no_test_falls_back_to_the_attached_name():
+    # Held: a stale graph naming the model as the check's test does not make
+    # the model an incident's test; the test attached to it by name does.
+    manifest = _named(_manifest(elementary=False))
+    graph = {
+        "assets": [
+            {
+                "key": ORDERS,
+                "unique_id": "model.shop.orders",
+                "checks": [{"name": TEST_NAME, "unique_id": "model.shop.orders"}],
+            }
+        ]
+    }
+
+    found = check_tests(manifest, graph, [(ORDERS, TEST_NAME)])
+
+    assert found.tests == {(ORDERS, TEST_NAME): TEST}
+
+
 def test_a_check_no_test_answers_is_left_unmapped():
     found = check_tests(_named(_manifest(elementary=False)), None, [(ORDERS, "custom")])
 
@@ -284,6 +304,23 @@ def test_a_run_elementary_recorded_is_its_invocation_and_gives_it_its_commit():
     assert [(ref.run, ref.sequence) for ref in built.history.runs] == [("inv-2", 2)]
     assert built.elementary is not None
     assert [ref.orchestrator_commit for ref in built.elementary.runs] == [None, SHA]
+
+
+def test_an_elementary_row_that_observes_nothing_leaves_dagster_s_failure():
+    # Broken before: a 0.16.4 pass Dex reads as unobserved still superseded
+    # Dagster's FAILED execution, so no failure reached the fold.
+    built = dagster_history(
+        [_drun("dg-1", T0, _check("FAILED"))],
+        manifest=_named(_manifest(elementary=False)),
+        claims={},
+        elementary=_elementary(("inv-1", T0)),
+        elementary_observations=[_recorded("inv-1", 1, "unobserved")],
+        jobs={"dg-1": ("inv-1",)},
+    )
+
+    [observation] = built.observations
+    assert (observation.outcome, observation.run) == ("bad", "inv-1")
+    assert built.superseded == 0
 
 
 def test_a_test_elementary_did_not_record_in_that_run_is_dagster_s_observation():
@@ -701,3 +738,94 @@ def test_a_dbt_run_after_elementary_s_window_and_before_a_dagster_run_is_kept(
     assert incident["first_observed"]["run"] == "dbt-after"
     assert incident["last_observed"]["run"] == "dg-1"
     assert incident["onset"]["after"]["run"] == "inv-2"
+
+
+def _placed(name: str, *runs: tuple[str, int, datetime]) -> _Source:
+    return _Source(
+        "read",
+        history=SourceHistory(
+            name=name,
+            runs=tuple(RunRef(run=r, sequence=n, at=at) for r, n, at in runs),
+        ),
+        observations=tuple(
+            Observation(
+                subject=Subject.of(TEST),
+                test=TEST,
+                outcome="bad",
+                source=name,
+                run=r,
+                sequence=n,
+            )
+            for r, n, _ in runs
+        ),
+    )
+
+
+def _sequences(source: _Source) -> dict[str, int]:
+    assert source.history is not None
+    by_run = {ref.run: ref.sequence for ref in source.history.runs}
+    assert {o.run: o.sequence for o in source.observations} == by_run
+    return by_run
+
+
+def test_dagster_runs_that_started_together_keep_dagster_s_order_beside_dbt():
+    # Broken before: a tie on the start was broken by run id, putting the
+    # later "a" before "z" and losing the pass before the failure.
+    dagster = _placed("dagster", ("z", 1, T0), ("a", 2, T0))
+    dbt = _placed("dbt_run_results", ("dbt-1", 1, T0))
+
+    _interleave(None, [dagster, dbt], {1: T0 + timedelta(hours=1)})
+
+    assert _sequences(dagster) == {"z": 1, "a": 2}
+    assert _sequences(dbt) == {"dbt-1": 3}
+
+
+def test_a_caller_s_source_shares_the_order_with_dagster_s_runs():
+    # Broken before: a caller's "ci" run and Dagster's first run both held
+    # sequence 1, which the fold refuses.
+    dagster = _placed("dagster", ("dg-1", 1, T0), ("dg-2", 2, T0 + timedelta(hours=2)))
+    dbt = _Source("missing")
+    ci = _placed("ci", ("ci-1", 1, T0 + timedelta(hours=1)))
+
+    _interleave(None, [dagster, dbt, ci], {1: None})
+
+    assert _sequences(dagster) == {"dg-1": 1, "dg-2": 3}
+    assert _sequences(ci) == {"ci-1": 2}
+
+
+def test_runs_elementary_holds_keep_their_place():
+    elementary = _elementary(("inv-1", T0))
+    dagster = _placed("dagster", ("inv-1", 1, T0), ("dg-2", 2, T0 + timedelta(hours=2)))
+    ci = _placed("ci", ("ci-1", 2, T0 + timedelta(hours=1)))
+
+    _interleave(elementary, [dagster, ci])
+
+    assert _sequences(dagster) == {"inv-1": 1, "dg-2": 3}
+    assert _sequences(ci) == {"ci-1": 2}
+
+
+@pytest.mark.parametrize(
+    ("block", "named"),
+    [
+        ("vars:\n  orchestrator: github\n", "orchestrator"),
+        ("vars:\n  elementary:\n    job_run_id: fixed\n", "job_run_id"),
+        ("vars:\n  orchestrator: dagster\n", None),
+        ("vars:\n  job_run_id: \"{{ env_var('JOB_RUN_ID') }}\"\n", None),
+    ],
+)
+def test_vars_that_stand_in_for_the_run_identity_are_warned_about(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: str, named: str | None
+):
+    root = _named_project(tmp_path)
+    project = root / "dbt_project.yml"
+    project.write_text(project.read_text() + block)
+
+    monkeypatch.setattr(dagster_runs, "http_post", _instance(["FAILED"]))
+    envelope = to_envelope(_engine(root, None, config=_config()).incidents())
+
+    warned = [w for w in envelope.warnings if "dbt_project.yml sets vars" in w]
+    if named is None:
+        assert warned == []
+    else:
+        [warning] = warned
+        assert named in warning

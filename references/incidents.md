@@ -402,8 +402,10 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   or one past the read's check bound, observes nothing.
 - **A run's commit is the orchestrator's.** It is read from the `dagster/git-sha`
   and `dex/git-sha` tags alone and carried as the run's
-  `orchestrator_commit`, so its `commit_basis` is `orchestrator`; a run
-  carrying neither reads `unknown`. No other tag is asked for, so a value in
+  `orchestrator_commit`, so a run Dagster alone placed has `commit_basis:
+  orchestrator`, and one carrying neither tag `unknown`. A run Elementary
+  recorded takes the invocation's `git_sha` where it records one
+  (`commit_basis: git_sha`), whatever the tags say. No other tag is asked for, so a value in
   any other tag never reaches the read. The tags are read in a second step,
   so where that step fails, or the instance holds more than 500 values of
   the two tags, every run's commit is `unknown`, tagged ones included, and
@@ -413,9 +415,14 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   `dbt_invocations.job_run_id` under `orchestrator: dagster`, which the Dex
   component sets for the dbt it runs) is that invocation: it takes the
   invocation's id and place in the order, Elementary's row is the observation
-  for each test Elementary recorded in it (Dagster's is counted under
-  `superseded`), and the run's commit becomes the invocation's
-  `orchestrator_commit`, read where the invocation records no `git_sha`. A run
+  for each test Elementary measured in it (Dagster's is counted under
+  `superseded`; a row Elementary wrote that observes nothing, such as a
+  0.16.4 pass it cannot tell, leaves Dagster's standing), and the run's commit becomes the invocation's
+  `orchestrator_commit`, read where the invocation records no `git_sha`.
+  Elementary reads `orchestrator` and `job_run_id` from dbt's vars before the
+  environment, so where `dbt_project.yml` sets either to anything but the run
+  identity the component hands it, the match can fail: a warning names the
+  var, and the run is then placed by its start alone. A run
   whose dbt steps ran apart is several invocations; it is placed as the newest.
   A run Elementary did not record follows Elementary's window where it started
   after the window's newest run, and is otherwise left out of the fold
@@ -427,9 +434,10 @@ The command (`DexEngine.incidents`) reads the three sources and folds them
 together, Elementary first: the fold's tie-break between two sources failing in
 the run that opens an incident is the order they are named in, and Elementary's
 tables hold the longer run history. Dagster's history is read over as many runs
-as `--invocations` asks for. dbt's run is placed among Elementary's runs; where
-it and Dagster runs both follow Elementary's window (or Elementary was not
-read), they are numbered together by when each started.
+as `--invocations` asks for. dbt's run is placed among Elementary's runs. The
+runs that follow Elementary's window (every run, where Elementary was not
+read), dbt's, Dagster's and those of a source the caller hands the read, are
+numbered together by when each started, each source keeping its own order.
 
 - **A bounded read.** Elementary's tables are read over the newest 20
   invocations, or `--invocations <n>` (at most 2000). A run count rather than a
