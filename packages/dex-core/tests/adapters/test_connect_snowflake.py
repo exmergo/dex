@@ -143,6 +143,61 @@ def test_a_schema_the_listing_cannot_see_is_not_covered(
     assert adapter.listing_covered("SHOP.HIDDEN") is False
 
 
+def test_a_visible_uppercase_schema_does_not_cover_a_hidden_lowercase_one(
+    fake_sf_connection, monkeypatch
+):
+    """#1661: Snowflake keeps a quoted identifier's case, so ``"public"`` and
+    ``PUBLIC`` are two schemas. A role that can see only the uppercase one
+    never enumerated the lowercase one, so the coverage verdict must not fold
+    the two together: a cached relation in the hidden schema keeps its entry
+    (the warehouse still holds it), while the visible schema stays covered
+    and a relation gone from it is still eligible for removal."""
+
+    adapter = make_adapter(fake_sf_connection)
+    # The role sees "PUBLIC"; the quoted lowercase "public" is hidden.
+    monkeypatch.setattr(adapter, "_schemas", lambda database: {"PUBLIC"})
+
+    assert adapter.listing_covered("SHOP.PUBLIC") is True
+    assert adapter.listing_covered("SHOP.public") is False
+
+
+def test_coverage_is_the_schema_list_the_listing_itself_read(fake_sf_connection):
+    """#1661: a database-wide listing's coverage is the schema list that read
+    saw, not a later enumeration. A schema granted after the listing ran was
+    never enumerated by it, so a cached relation there keeps its entry even
+    though a fresh SHOW SCHEMAS would now name the schema."""
+
+    adapter = make_adapter(fake_sf_connection)
+    adapter.list_objects()
+    # The schema becomes visible only after the listing read SHOP's schemas.
+    fake_sf_connection.empty_schemas.add("SHOP.LATEGRANT")
+
+    assert adapter.listing_covered("SHOP.LATEGRANT") is False
+    assert adapter.listing_covered("SHOP.PUBLIC") is True
+
+
+def test_schemas_answer_with_the_warehouses_own_spelling(fake_sf_connection):
+    """#1661: ``_schemas`` answers with the names SHOW SCHEMAS returned, case
+    intact — a quoted ``"public"`` and an unquoted PUBLIC are two schemas, and
+    folding them together is how a hidden one used to borrow the visible one's
+    coverage."""
+    from fakes.snowflake import FakeSnowflakeTable
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="public",
+            name="QUOTED",
+            columns=[("ID", "FIXED", True)],
+        )
+    )
+    adapter = make_adapter(fake_sf_connection)
+
+    assert adapter._schemas("SHOP") == {"PUBLIC", "public"}
+    assert adapter.listing_covered("SHOP.public") is True
+    assert adapter.listing_covered("SHOP.Public") is False
+
+
 def test_a_database_scope_never_inventories_information_schema(fake_sf_connection):
     # SHOW ... IN DATABASE lists the database's INFORMATION_SCHEMA views beside
     # its own objects; profiling them would scan Snowflake's catalog as data.
