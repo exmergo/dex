@@ -133,6 +133,7 @@ _EXPORTS = {
     "PlanNotFoundError": "transform.plans",
     "PrerequisiteError": "errors",
     "ProjectError": "errors",
+    "QueryNotAllowedError": "maintain.dagster_runs",
     "QueryRefusedError": "guards.query_firewall",
     "Relationship": "cache",
     "RepoRootRequiredError": "errors",
@@ -233,6 +234,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .guards.query_firewall import QueryRefusedError
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
+    from .maintain.dagster_runs import QueryNotAllowedError
     from .maintain.diagnosis_codes import DiagnoseCodesError
     from .maintain.elementary_layouts import ElementaryLayoutError
     from .maintain.elementary_refusals import ElementaryReadError
@@ -381,6 +383,7 @@ __all__ = [
     "PlanNotFoundError",
     "PrerequisiteError",
     "ProjectError",
+    "QueryNotAllowedError",
     "QueryRefusedError",
     "Relationship",
     "RepairRefusedError",

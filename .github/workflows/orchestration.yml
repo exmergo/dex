@@ -19,6 +19,8 @@ name: Orchestration
 #   - transform/classify.py, which the hostile-input tests (#1743) exercise;
 #   - demo/: the warehouse and dbt project the fixture is built from;
 #   - config.py, which reads the orchestration block the fixture writes;
+#   - maintain/dagster_runs.py, the run-history reader (#1731), and readings.py,
+#     the typed counts it returns, which the fixture's served instance proves;
 #   - the fixture, its tests, this workflow, and the dependency pins (a Dagster
 #     or dbt bump lands in pyproject.toml and uv.lock).
 # Each later item adds its own module here (the diagnosis sensor's reduced
@@ -39,6 +41,8 @@ on:
       - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
       - "packages/dex-core/src/exmergo_dex_core/demo/**"
       - "packages/dex-core/src/exmergo_dex_core/config.py"
+      - "packages/dex-core/src/exmergo_dex_core/maintain/dagster_runs.py"
+      - "packages/dex-core/src/exmergo_dex_core/readings.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/diagnose.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/diagnose_kinds.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/diagnosis_codes.py"

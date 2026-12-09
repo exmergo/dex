@@ -133,6 +133,11 @@ INTERNAL_REFUSALS = {
     # Caught before a caller sees it: `maintain incidents` reports a read it
     # could not price as the `unpriced` refusal of `sources.elementary` (#1472).
     "_UnpricedError",
+    # Caught before a caller sees it: the Dagster run-history reader turns each
+    # into the read's `reason_code` (`unreachable`, or the code it carries), with
+    # every count unchecked (#1731).
+    "TransportUnreachable",
+    "_Unread",
     # Connector-specific connection failures. A host catches the ConnectorError
     # family instead of importing eight names, one per warehouse it does not use.
     "BigQueryConnectionError",

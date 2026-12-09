@@ -99,6 +99,8 @@ def test_only_classify_runs_the_job_and_only_an_unrelated_module_does_not():
         "packages/dex-core/tests/test_orchestration_templates.py",
         f"{SRC}/demo/project.py",
         f"{SRC}/config.py",
+        f"{SRC}/maintain/dagster_runs.py",
+        f"{SRC}/readings.py",
         f"{SRC}/maintain/diagnose.py",
         f"{SRC}/maintain/diagnose_kinds.py",
         f"{SRC}/maintain/diagnosis_codes.py",

@@ -1316,7 +1316,10 @@ def _write(root: Path, filename: str, content: str, result: SetupResult) -> None
         path.parent.mkdir(parents=True, exist_ok=True)
         ConfigDocument(content, repo_root=root).write(path)
     else:
-        write_project_file(path, content)
+        # Written as read: `_read` keeps the file's bytes, so a text-mode write
+        # would turn each kept CRLF into CR CR LF on Windows, a blank line
+        # more on every run.
+        write_project_file(path, content, newline="")
 
 
 def _verify(
