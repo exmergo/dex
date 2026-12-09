@@ -7,17 +7,18 @@ the instance size the token runs on. Dex reads one database per project,
 read-only, and never writes to MotherDuck: dbt builds into a local copy that
 `dex mirror` keeps.
 
-Two things are available today:
+Each command runs in one of two places, and the envelope's `connection` says
+which:
 
-- **Live catalog reads.** `connect test` and `explore inventory` read the
-  catalog (tables, views, columns, row counts and sizes), which MotherDuck
-  serves from synced metadata and does not bill.
-- **`dex mirror`.** It copies the allowlisted tables into a local DuckDB file
-  Dex owns. Pointing `duckdb.path` at that file runs every other command
-  locally and free.
-
-Anything that reads rows on MotherDuck itself (a profile, a query) is refused
-by name for now, and the refusal points at `dex mirror`.
+- **On MotherDuck, live and priced.** `connect test`, and by default every
+  `explore` and `maintain` command. The catalog (tables, views, columns, row
+  counts and sizes) is free. Anything that reads rows (a profile, a query, a
+  join or grain check) asks for confirmation with an estimate, runs inside the
+  budget, and is settled in the spend ledger.
+- **On the local mirror, free.** Every `transform` command but `init`, the
+  `semantic` authoring commands, and any command given `--target dev`. dbt
+  never builds on MotherDuck: it builds into a copy of the database that
+  `dex mirror` writes. See [Where a command runs](#where-a-command-runs).
 
 ## Authentication: a token in the environment, nothing else
 
@@ -58,6 +59,7 @@ motherduck:
   instance: pulse          # pulse | standard | jumbo | mega | giga
   cooldown_seconds: null   # the billed cooldown, where it differs from the default
   compute_unit_price_usd: null
+  read_from: live          # live | mirror: where explore and maintain read
   mirror: {path: .dex/mirror/my_db.duckdb}   # the default
 budget:
   ceiling: 600
@@ -76,6 +78,10 @@ The validation rules:
   other size it ranges from 60 to 86400.
 - `mirror.path` is relative to the repository root, resolves inside it
   (symlinks included), and is named `<database>.duckdb`.
+- `read_from` is `live` or `mirror`. It moves `explore` and `maintain` only;
+  dbt runs on the mirror under either.
+- `dev` is a schema of its own. `transform init` refuses one that is also in
+  `schemas`, since a refresh of the mirror would replace it.
 
 `--path` is refused for this connector.
 
@@ -90,6 +96,48 @@ for one command. It never widens the allowlist, and naming another database is
 refused. Inventory always filters to the configured database, and it hides
 MotherDuck's `md_information_schema` and Dex's own `_dex_mirror` schema.
 
+`--scope` narrows a billed read, so it is refused by name on a command that
+runs on the mirror, which is free and holds only the allowlisted schemas.
+
+## Where a command runs
+
+| Command | Runs on |
+|---|---|
+| `connect test`, `mirror` | MotherDuck |
+| `explore ...`, `maintain ...` | MotherDuck, or the mirror under `read_from: mirror` |
+| any command with `--target dev` | the mirror |
+| `transform init` | neither: it writes the profile |
+| every other `transform ...`, `semantic ...` | the mirror |
+
+A command that runs on the mirror sees the project through the DuckDB
+connector: its envelope reports `connection.connector: duckdb`, the mirror's
+path, `mirror_of: <database>` and `cost.paradigm: free_local`. Nothing is
+written to `.dex/config.yml`, which keeps saying `connector: motherduck`.
+
+- **One cache.** The mirror's file is named after the database, so a table has
+  the same three-part name in both places. A profile taken on either side
+  serves the other, and switching between them replaces nothing. A profile
+  taken on the mirror is dated by the mirror's last refresh, not by the clock,
+  since that is how old its data is: once the mirror is older than
+  `profile_freshness_hours`, a live profile takes its own rather than reusing
+  it.
+- **The dev schema is only in the mirror.** A live query that names a relation
+  in `motherduck.dev` is refused naming `--target dev`, which reads it from the
+  mirror. `maintain snapshot` leaves those relations out of the baseline and
+  says how many, so a later live `maintain check` does not report dbt's own
+  models as dropped tables.
+- **Before the mirror exists**, a command that needs it (a plan, a build, a
+  compare, a test, anything with `--target dev`) refuses with
+  `reason: prerequisite`, naming `dex mirror`. Repository-only commands
+  (`transform plans`, `references`, `export`, semantic authoring) run without
+  one.
+- **`read_from: mirror`** sends `explore` and `maintain` to the mirror too, for
+  free offline work. What they read is as old as the last `dex mirror`, and
+  views are not in it, since the mirror copies tables only.
+- **A library caller** applies the same rule with
+  `connect.served_from_mirror(config, group, subcommand, target_dev=...)` and
+  `DexEngine.serve_from_mirror()`.
+
 ## Shares
 
 A read-scaling token cannot `ATTACH` a share. Attach it to the workspace once,
@@ -100,8 +148,11 @@ ATTACH 'md:_share/<name>/<uuid>' AS my_share;
 ```
 
 The attachment persists in the workspace. Then set `database: my_share`. The
-read-scaling token reads it like an owned database, and `dex mirror` copies it
-the same way. Dex itself never runs `ATTACH` against the workspace.
+read-scaling token reads it like an owned database: inventory, a priced profile
+and a priced query all run against the alias, and `dex mirror` copies it the
+same way. Dex itself never runs `ATTACH` against the workspace. The replica can
+take a moment to see a share that was just attached; a command run in that
+window fails to open it and succeeds on the next try.
 
 ## Cost model
 
@@ -115,14 +166,46 @@ the same way. Dex itself never runs `ATTACH` against the workspace.
 
 An estimate is in compute-seconds:
 
-- On `pulse`, each statement is priced separately, at least one second each,
-  with no cooldown line.
-- On every other size, the statements are summed, the cooldown is added as a
-  line of its own, and the command is topped up to the one-minute minimum as
-  another line. The idle tail is always stated, never hidden.
+- **A statement** is priced from the compressed bytes of the tables it reads,
+  at 200 MiB per second, and never under one second. A view stores nothing, so
+  it is priced from the tables its definition reads.
+- **A profile** is one such statement per 50 columns of each table.
+- On `pulse` that is the whole estimate: each statement bills at least one
+  CU-second, and there is no cooldown.
+- On every other size, the instance stays up, billed, for its cooldown after
+  the command's last statement. That tail belongs to the command, so it is
+  added once, as a line of its own in the ask, and settled as the ledger line
+  `(instance cooldown)`, on a failed command too. A command that scanned
+  nothing owes none. The cooldown is at least 60 seconds, so the one-minute
+  minimum is always covered by it.
+
+Dex counts one cooldown per command. Two commands inside one cooldown window
+share an instance that is already up, so the ledger errs high there; a
+read-scaling token cannot read the usage views that would show it.
 
 The dollar translation uses `compute_unit_price_usd` when it is set, and the
-us-east-1 list price for the size otherwise.
+us-east-1 list price for the size otherwise. `data.spend` carries it as
+`usd_billed`.
+
+**The budget binds on the server.** Each statement is charged against the
+confirmed budget before it runs. A watchdog interrupts it when the budget runs
+out, which cancels the work on MotherDuck, and the refusal says how long it
+ran. The watchdog's cap is what the command booked, so a statement books up to
+four times its estimate where the ceiling has room: a join priced at its
+one-second floor is given four seconds, and only what it ran for is billed. A
+statement that needs longer than that is refused rather than left to run; raise
+`--budget` where the ceiling is what bound it, or narrow the statement.
+
+A profile's follow-up scans (an exact distinct count for a near-unique column,
+composite-key probes, value domains) are not in the estimate. They run only
+while the confirmed ceiling has room, each at least one second on `pulse`, and
+a scan the ceiling cannot cover is skipped with a note on the dataset. A
+profile can therefore settle above its estimate and never above its ceiling.
+
+Spend is settled from measured wall time, floored at one second per statement
+on `pulse`. That is the time the client waited, which is at or above what the
+instance executed. A read-scaling token cannot read MotherDuck's usage views,
+so `estimate_quality` is `approximate`.
 
 The catalog reads (`duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`,
 `pragma_storage_info`) never appear as billed instance queries, so inventory and
@@ -130,10 +213,10 @@ The catalog reads (`duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`,
 block size, which is exact for a large table and high for a small one. Its row
 count is `estimated_size`, which is exact until rows are deleted: MotherDuck
 keeps counting deleted rows until the table is compacted, so inventory can read
-high after a delete. The mirror reports the rows it actually copied.
-
-`estimate_quality` is `approximate`. A read-scaling token cannot read
-MotherDuck's usage views, so spend is settled from measured wall time.
+high after a delete. A profile's own scan counts the rows, and that exact count
+replaces the estimate in the profile. A view has no catalog count at all: a
+profile gives it one, and a command that reads only metadata (`maintain volume`)
+names it as not compared.
 
 ## The mirror
 
@@ -145,29 +228,45 @@ The file's name makes `current_database()` the source database's name, so the
 copy's three-part identifiers match the live ones. That makes it:
 
 - **the dbt dev target.** dbt builds inside the mirror, locally and free, into
-  the schema its dev output names (set it to `motherduck.dev`; see below), and
-  never writes to MotherDuck.
-- **a free, offline copy.** After
-  `dex config set connector duckdb duckdb.path .dex/mirror/<database>.duckdb --confirm`,
-  every command reads it like any local DuckDB file. `dex mirror` still
-  refreshes it from that config.
+  `motherduck.dev`, and never writes to MotherDuck.
+- **a free, offline copy** for `explore` and `maintain`, under
+  `motherduck.read_from: mirror`.
 
-**Pointing dbt at the mirror.** `dex mirror` does not write a dbt profile, and
-`transform init --connector motherduck` is not available yet. Set it up once:
+**Pointing dbt at the mirror.** `transform init <name>` under
+`connector: motherduck` writes the project with one dev output:
 
-1. Point Dex at the mirror:
-   `dex config set connector duckdb duckdb.path .dex/mirror/<database>.duckdb --confirm`.
-   The dev-target preflight refuses a DuckDB profile while the connector is
-   `motherduck`.
-2. Give the dbt project a `type: duckdb` dev output whose `path` is the same
-   file, and set its `schema` to the dev schema you want (for example
-   `dbt_dev`). `transform init --connector duckdb` writes the output with the
-   path but no schema, so dbt builds into `main`. A profile's `path` resolves
-   from the dbt project's folder, unlike `duckdb.path`, which resolves from the
-   repository root: from `shop/`, it is `../.dex/mirror/<database>.duckdb`.
+```yaml
+<name>:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ../.dex/mirror/<database>.duckdb   # relative to the dbt project
+      schema: dbt_dev                          # motherduck.dev
+```
 
-`motherduck.dev` names the dev schema, but nothing renders it into the profile
-yet.
+It needs `motherduck.database` in `.dex/config.yml` first
+(`dex config set connector motherduck motherduck.database <name> --confirm`),
+takes no `--path`, and names no `md:` target and no token. Then run
+`dex mirror`, and build with `transform build --target dev`.
+
+The dev-target preflight holds the profile to the config on every build and
+compile:
+
+- the output's `path` has to be the mirror, and its `schema` `motherduck.dev`;
+- an output whose `path` starts with `md:` or `motherduck:` is refused by name,
+  whatever the target is called, so a hand-edited profile gives dbt no route to
+  MotherDuck;
+- a mirror that does not exist yet is refused naming `dex mirror`, since dbt
+  would otherwise create an empty file there that `dex mirror` then refuses to
+  replace.
+
+A prod target is refused as on every connector (`dbt_prod_target`), and Dex
+withholds the token from every dbt process it starts.
+
+An existing project keeps working the older way too: with
+`connector: duckdb` and `duckdb.path` set to the mirror, every command reads the
+file as a plain local DuckDB, and `dex mirror` still refreshes it.
 
 How a run goes:
 
@@ -240,4 +339,7 @@ The unit tests stand a local DuckDB file in for `md:<database>`, through the
 adapter's injectable connect and the mirror's injectable attach target, so they
 need no network. The live tests carry the `motherduck` marker and are skipped
 unless `DEX_TEST_MOTHERDUCK_TOKEN` (a read-scaling token) is set, with
-`DEX_TEST_MOTHERDUCK_DATABASE` naming a small database.
+`DEX_TEST_MOTHERDUCK_DATABASE` naming a small database. They bill a few
+compute-seconds on a `pulse` instance. The `motherduck` job of the integration
+workflow runs them once the repository variable `DEX_MOTHERDUCK_CI` is set;
+`scripts/setup_motherduck_ci.sh` does the one-time setup (`CONTRIBUTING.md`).

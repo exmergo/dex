@@ -1525,6 +1525,11 @@ def test_a_scope_flag_cannot_widen_the_committed_allowlist():
             config_mod.ClickHouseTarget(databases=["app"]),
         ),
         ("trino", "catalogs", config_mod.TrinoTarget(catalogs=["lake"])),
+        (
+            "motherduck",
+            "schemas",
+            config_mod.MotherDuckTarget(database="shopdb", schemas=["main"]),
+        ),
     ):
         narrowed = narrow_target(target, connector, [getattr(target, field)[0]])
         assert getattr(narrowed, field) == getattr(target, field)

@@ -124,6 +124,11 @@ EXCLUDED: dict[str, str] = {
         "SLayer has a Trino dialect, but no golden of the SQL it renders for "
         "Trino has been read yet, so dex cannot vouch that its numbers are right"
     ),
+    "motherduck": (
+        "MotherDuck speaks DuckDB's dialect, but no golden of the SQL SLayer "
+        "renders has been run on MotherDuck yet, so dex cannot vouch that its "
+        "numbers are right there"
+    ),
 }
 
 

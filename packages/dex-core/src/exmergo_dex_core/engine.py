@@ -476,6 +476,10 @@ class DexEngine:
                 connection=self.connection,
             )
             adapter = self._adapter_instance
+            if getattr(self, "_mirror_of", None):
+                # The mirror holds the data as of its last refresh; a profile
+                # taken on it is dated so (explore/profile.py).
+                adapter.data_as_of = self._mirror_as_of
         else:
             adapter = self._adapter_instance
             outgoing = command_args.cost_gate(adapter)
@@ -749,7 +753,7 @@ class DexEngine:
                 # A MotherDuck spelling is refused before it opens (#822); shown
                 # as typed rather than resolved into a local path it never was.
                 path = str(Path(path).resolve())
-            return compact(path=path)
+            return compact(path=path, mirror_of=getattr(self, "_mirror_of", None))
         if connector == "bigquery":
             return compact(
                 project=getattr(adapter, "project", None)
@@ -1126,6 +1130,61 @@ class DexEngine:
         self._last_spend = None
         require_allowed(self.result_mode, "mirror")
         return run_mirror(self, attach_target=attach_target)
+
+    def serve_from_mirror(self, *, required: bool = True) -> None:
+        """Switch this engine onto the local mirror of the configured MotherDuck
+        database (#822), for a command that must not run on MotherDuck: dbt
+        builds there, and so does every read of the dev target.
+
+        The config becomes :func:`connect.mirror_view`, a DuckDB view of the
+        same project, so the build, compare and verify code runs unchanged and
+        free. ``--scope`` is refused by name rather than dropped: it narrows a
+        billed read, and the mirror is a local file holding only the
+        allowlisted schemas. With ``required``, a mirror that has not been
+        written yet is refused naming `dex mirror`, before dbt can create an
+        empty file in its place.
+        """
+
+        from .errors import PrerequisiteError, RequestError
+
+        target = self.config.motherduck
+        if target is None:
+            return
+        if self.scopes:
+            raise RequestError(
+                "--scope does not apply here: this command runs on the local "
+                f"mirror of MotherDuck database '{target.database}' "
+                f"({target.mirror_relative}), which is free and holds only the "
+                "allowlisted schemas. Drop --scope"
+            )
+        if self.path is not None:
+            raise RequestError(
+                "--path does not apply to the motherduck connector; the mirror "
+                "is motherduck.mirror.path in .dex/config.yml"
+            )
+        path = connect.mirror_path(self.config, self.repo_root or ".")
+        if required and (path is None or not path.is_file()):
+            raise PrerequisiteError(
+                f"this command runs on the local mirror of MotherDuck database "
+                f"'{target.database}' ({target.mirror_relative}), which does not "
+                "exist yet. Run `dex mirror` to see what the copy costs, then "
+                "`dex mirror --confirm` to write it. dbt never builds on "
+                "MotherDuck"
+            )
+        self.close()
+        self._last_spend = None
+        refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
+        view = connect.mirror_view(self.config)
+        self.config = view
+        self._declared = view
+        self.connector = None
+        self._mirror_of = target.database
+        # One cache for both reads of the same database: the mirror's profiles
+        # are the live database's, under the same identifiers.
+        from .storage.mirror_view import mirror_cache_view
+
+        self._mirror_as_of = refreshed_at
+        self.store = mirror_cache_view(self.store, live="motherduck")
 
     # --- explore --------------------------------------------------------------
     #

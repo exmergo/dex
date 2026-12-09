@@ -701,6 +701,71 @@ def mirror_path(config: DexConfig, repo_root: str | Path) -> Path | None:
     return Path(repo_root) / config.motherduck.mirror_relative
 
 
+#: The transform subcommands that run dbt against the dev target or read it.
+#: Without a mirror file there is nothing for them to run on, and letting dbt
+#: create an empty one would leave a file `dex mirror` refuses to replace.
+_MIRROR_REQUIRED = frozenset({"plan", "build", "compare", "test", "repair"})
+
+
+def served_from_mirror(
+    config: DexConfig,
+    group: str | None,
+    subcommand: str | None,
+    *,
+    target_dev: bool = False,
+) -> bool:
+    """Whether a command under ``connector: motherduck`` runs on the local
+    mirror instead of MotherDuck (#822).
+
+    dbt never builds on MotherDuck, so everything that authors, builds or reads
+    the dev target does: every ``transform`` subcommand but ``init`` (which
+    writes the profile that points there), the ``semantic`` authoring group,
+    and any command given ``--target dev``. ``explore`` and ``maintain`` read
+    MotherDuck live unless ``motherduck.read_from`` is ``mirror``. ``connect
+    test`` and ``mirror`` always speak to MotherDuck itself.
+    """
+
+    if config.connector != "motherduck" or config.motherduck is None:
+        return False
+    if group == "transform":
+        return subcommand != "init"
+    if group == "semantic":
+        return True
+    if group in {"explore", "maintain"}:
+        return target_dev or config.motherduck.read_from == "mirror"
+    return False
+
+
+def mirror_required(group: str | None, subcommand: str | None) -> bool:
+    """Whether a mirror-served command cannot run before `dex mirror` has
+    written the file: everything that reads rows or runs dbt on it. A
+    repository-only command (a plan export, a reference lookup, semantic
+    authoring) needs no file."""
+
+    if group == "transform":
+        return subcommand in _MIRROR_REQUIRED
+    return group in {"explore", "maintain"}
+
+
+def mirror_view(config: DexConfig) -> DexConfig:
+    """The config as a mirror-served command sees it: the DuckDB connector on
+    the mirror file. The ``motherduck`` block stays, since `dex mirror` and the
+    dev-target preflight read it. Nothing is written to ``.dex/config.yml``."""
+
+    from .config import DuckDBTarget
+
+    if config.motherduck is None:
+        raise ConfigurationError(
+            "there is no motherduck block in .dex/config.yml to mirror"
+        )
+    return config.model_copy(
+        update={
+            "connector": "duckdb",
+            "duckdb": DuckDBTarget(path=config.motherduck.mirror_relative),
+        }
+    )
+
+
 def mirror_refreshed_at(config: DexConfig, repo_root: str | Path) -> str | None:
     """When the installed mirror was last refreshed, from its sidecar, or None.
     The sidecar is rewritten only after a refresh is installed, so it describes
@@ -910,10 +975,10 @@ def dev_target_scope(connector: str, target) -> str | None:
 
     if target is None:
         return None
-    if connector == "motherduck":
-        # dbt builds into the local mirror, never on MotherDuck (#1793), so
-        # there is no dev namespace on the warehouse this connector reads.
-        return None
+    # MotherDuck's dev schema lives in the local mirror, never on MotherDuck
+    # (#1793). It is still named here, so a live read of a dev relation is
+    # refused naming `--target dev`, which is served from the mirror (#822);
+    # under that view the connector is duckdb, whose dev target is the file.
     if connector != "duckdb" and getattr(target, "dev", None):
         return target.dev
     if connector == "bigquery":

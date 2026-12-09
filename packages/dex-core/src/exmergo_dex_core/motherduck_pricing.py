@@ -1,6 +1,6 @@
 """What a MotherDuck instance bills, and what a command against it will cost.
 
-Shared by the MotherDuck adapter (live catalog reads, #822) and ``dex mirror``
+Shared by the MotherDuck adapter (live, billed reads, #822) and ``dex mirror``
 (#1793), and deliberately import-light: the mirror's writer and its tests read
 this module without pulling a connector in.
 
@@ -126,6 +126,68 @@ def cooldown_for(instance: str, cooldown_seconds: int | None) -> int:
     if cooldown_seconds is not None:
         return int(cooldown_seconds)
     return DEFAULT_COOLDOWN_SECONDS[instance]
+
+
+def scan_rate(instance: str) -> float:
+    """Bytes one second of compute scans on this size."""
+
+    return PULSE_SCAN_BYTES_PER_SECOND if instance == "pulse" else SCAN_BYTES_PER_SECOND
+
+
+def statement_seconds(scan_bytes: float | None, instance: str) -> float:
+    """The estimate for one live statement that scans this many bytes: the
+    bytes over the size's scan rate, never under one second (a Pulse query's
+    one CU-second minimum, and a round trip's worth on a wall-clock size).
+    Nothing the command owes beyond its statements is in it: the cooldown is
+    quoted once per command, by the handshake."""
+
+    return max(
+        PULSE_STATEMENT_MINIMUM_SECONDS, float(scan_bytes or 0) / scan_rate(instance)
+    )
+
+
+def billed(seconds: float, instance: str) -> float:
+    """What one statement bills, from its measured wall time: on a pulse
+    instance at least one CU-second per query."""
+
+    if instance == "pulse":
+        return max(PULSE_STATEMENT_MINIMUM_SECONDS, seconds)
+    return seconds
+
+
+def tail_seconds(instance: str, cooldown_seconds: int | None) -> float:
+    """What a wall-clock instance bills after a command's last statement at the
+    least: its cooldown. Pulse has none."""
+
+    return float(cooldown_for(instance, cooldown_seconds))
+
+
+def minimum_top_up(instance: str, spent: float, tail: float) -> float:
+    """What tops a wall-clock command up to the one-minute minimum, given the
+    statement seconds and the tail it already bills. Zero on pulse."""
+
+    if instance == "pulse":
+        return 0.0
+    return max(0.0, WALL_CLOCK_MINIMUM_SECONDS - (spent + tail))
+
+
+def bill_tail(
+    gate: object, instance: str, cooldown_seconds: int | None, spent: float
+) -> float:
+    """Settle what a wall-clock instance bills beyond a command's statements,
+    as ledger lines of their own: the cooldown tail after the last one, and the
+    top-up to the one-minute minimum. Returns what it booked. A pulse instance
+    bills neither."""
+
+    if instance == "pulse":
+        return 0.0
+    tail = tail_seconds(instance, cooldown_seconds)
+    if tail:
+        gate.record_billed(tail, job_id=COOLDOWN_LINE)  # type: ignore[attr-defined]
+    short = minimum_top_up(instance, spent, tail)
+    if short > 0:
+        gate.record_billed(short, job_id=MINIMUM_LINE)  # type: ignore[attr-defined]
+    return tail + short
 
 
 @dataclass(frozen=True)

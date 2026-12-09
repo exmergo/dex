@@ -1448,6 +1448,21 @@ class CostGate:
             self._note_calibrated_admission(needed)
         self._estimated = needed
 
+    def release_charge(self, estimate: float) -> None:
+        """Give back part of what :meth:`charge` accumulated, for headroom a
+        statement booked and did not need.
+
+        An adapter whose cap is a client-side watchdog books more than a
+        statement's estimate so the watchdog does not stop honest work at the
+        estimate itself. That headroom belongs to the one statement: left in the
+        running total, the next statement of the same confirmed command would
+        find the ceiling already taken by time nothing spent. Only the running
+        estimate moves. The reservation stays where it was until the command
+        settles, and what was billed is never touched.
+        """
+
+        self._estimated = max(0.0, self._estimated - max(float(estimate), 0.0))
+
     def try_charge(self, estimate: float) -> bool:
         """Non-raising :meth:`charge` for optional spend (e.g. distinct-count
         escalation): False when the remaining budget cannot cover it."""
@@ -1459,7 +1474,12 @@ class CostGate:
         return True
 
     def statement_cap(
-        self, *, unit: str, minimum: int = 1, reserve: float = 0.0
+        self,
+        *,
+        unit: str,
+        minimum: int = 1,
+        reserve: float = 0.0,
+        reserve_in_booking: bool = False,
     ) -> int | None:
         """The server-side cap to hand the warehouse for the next statement, in
         the paradigm's unit (bytes for ``maximum_bytes_billed``, seconds for a
@@ -1491,10 +1511,18 @@ class CostGate:
         Snowflake bills a resumed warehouse's 60-second minimum and its idle
         tail until auto-suspend, and a statement allowed to run to the ceiling
         would leave the tail over it.
+
+        ``reserve_in_booking`` says the caller booked that reserve on top of the
+        statement's own allowance, so it comes off the booking as well. Without
+        it a statement could run into the part of the reservation held for the
+        overhead, and the command would settle past what it reserved of the
+        day's headroom.
         """
 
         floor = max(minimum, 1)
-        remaining = self._remaining_for_statement(reserve)
+        remaining = self._remaining_for_statement(
+            reserve, reserve_in_booking=reserve_in_booking
+        )
         if remaining is not None and remaining < floor:
             raise OverCeilingError(
                 _cap_shortfall(remaining, floor, unit, reserve),
@@ -1502,7 +1530,9 @@ class CostGate:
             )
         return remaining
 
-    def _remaining_for_statement(self, reserve: float = 0.0) -> int | None:
+    def _remaining_for_statement(
+        self, reserve: float = 0.0, *, reserve_in_booking: bool = False
+    ) -> int | None:
         """What remains of the effective ceiling after everything already
         charged, as the integer every connector's cap setting takes: ``None``
         when nothing bounds the statement, 0 when the budget is exhausted, and
@@ -1546,6 +1576,8 @@ class CostGate:
             return 0
         if self._reserved:
             booked = self._reserved - self._billed
+            if reserve_in_booking:
+                booked -= reserve
             remaining = booked if remaining is None else min(remaining, booked)
         if remaining is None:
             return None

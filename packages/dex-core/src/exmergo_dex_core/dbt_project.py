@@ -1813,6 +1813,7 @@ _GENERIC_TYPE_ALIASES: dict[str, str] = {
 _CONNECTOR_TYPE_ALIASES: dict[str, dict[str, str]] = {
     "bigquery": _BIGQUERY_TYPE_ALIASES,
     "duckdb": _DUCKDB_TYPE_ALIASES,
+    "motherduck": _DUCKDB_TYPE_ALIASES,
     "postgres": _POSTGRES_TYPE_ALIASES,
     "redshift": _POSTGRES_TYPE_ALIASES,
     "snowflake": _SNOWFLAKE_TYPE_ALIASES,

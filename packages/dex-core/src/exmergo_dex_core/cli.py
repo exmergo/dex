@@ -1930,6 +1930,29 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
+    """Under ``connector: motherduck``, switch the engine onto the local mirror
+    for the commands that never run on MotherDuck (#822): dbt, and any read of
+    the dev target. Applied once, before dispatch."""
+
+    from . import connect
+
+    if (engine.connector or engine.config.connector) != "motherduck":
+        return
+    group = getattr(args, "group", None)
+    subcommand = getattr(args, "subcommand", None)
+    if connect.served_from_mirror(
+        engine.config,
+        group,
+        subcommand,
+        # Any dbt target names the dev side: a prod-looking one is refused by
+        # name further in, and nothing dbt builds is ever on MotherDuck.
+        target_dev=getattr(args, "target", None) is not None
+        or bool(getattr(args, "mutate", False)),
+    ):
+        engine.serve_from_mirror(required=connect.mirror_required(group, subcommand))
+
+
 def dispatch(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     """Route one parsed command to its handler and return exactly one envelope.
 
@@ -2385,6 +2408,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_ceiling_cap=session_cap,
             )
             try:
+                _serve_from_mirror(args, engine)
                 envelope = dispatch(args, engine)
             finally:
                 # Unlike an adapter, the paradigm survives a connection that could

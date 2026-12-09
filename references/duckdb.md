@@ -180,7 +180,8 @@ never a stray file at the caller's shell cwd. If that dev DuckDB file does not y
 exist and the project reads from `sources`, build refuses with an actionable
 message rather than letting dbt create an empty database: seed the dev target first
 (copy the shared source warehouse, or point the dev `path:` at an existing file;
-for a MotherDuck source, `dex mirror` makes that copy). A
+for a MotherDuck source, `dex mirror` makes that copy, and the refusal names it
+instead, whether or not the project declares sources). A
 source-less project is allowed to create its dev database on first build, with a
 warning.
 

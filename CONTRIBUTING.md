@@ -451,6 +451,50 @@ so a continuity check reporting no gap has the window function wrong. Both
 failures are silent by nature: they produce a clean result rather than an
 error.
 
+## Live MotherDuck integration tests
+
+The `motherduck` marker runs against a real MotherDuck database: the catalog, a
+priced profile and query settled in the ledger, a refused write, and a mirror
+created and refreshed. The suite is skipped unless `DEX_TEST_MOTHERDUCK_TOKEN`
+is set.
+
+```bash
+cd packages/dex-core
+uv sync --extra motherduck --extra dev
+DEX_TEST_MOTHERDUCK_TOKEN="<a read-scaling token>" \
+DEX_TEST_MOTHERDUCK_DATABASE=<a small database> \
+  uv run pytest tests/integration -q -m motherduck
+```
+
+- **Use a read-scaling token.** MotherDuck enforces it as read-only, and it runs
+  on a `pulse` instance, which bills per query. A run costs a few
+  compute-seconds.
+- `DEX_TEST_MOTHERDUCK_DATABASE` defaults to `dex_ci`, and
+  `DEX_TEST_MOTHERDUCK_SCHEMA` to `main`. The schema needs at least one table;
+  keep it small, since the mirror test copies it twice.
+- A database created moments ago may not be on the read-scaling replica yet.
+  Run `CREATE SNAPSHOT OF <database>` with a regular token after seeding it.
+
+In CI the `motherduck` job of `integration.yml` is off until it is set up once,
+with `scripts/setup_motherduck_ci.sh`:
+
+```bash
+scripts/setup_motherduck_ci.sh --token-file <file holding the token> --database <name>
+```
+
+It needs `gh` authenticated with admin on the repository, and `uv`. It checks
+that the token opens the database read-only and that the schema (`--schema`,
+default `main`) holds a table, creates the `motherduck-integration` environment
+restricted to `main`, stores the token as its secret
+`DEX_TEST_MOTHERDUCK_TOKEN` and the database and schema as its variables, and
+sets the repository variable `DEX_MOTHERDUCK_CI` to `true` last. The token is
+read from the file and never printed. Run it again with a new file to rotate
+the token, and with `--off` to switch the job off again.
+
+Until the switch is on the job is skipped. After it, a missing token fails the
+job rather than letting the suite skip itself green. The workflow runs on pushes
+to `main`, weekly, and on manual dispatch, not on pull requests.
+
 ## Live Trino integration tests
 
 The Trino suite lives in the same directory: connection discovery and the
