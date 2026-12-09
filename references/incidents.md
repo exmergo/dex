@@ -393,13 +393,18 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   (`dex_schedule.graph.json`, found under `orchestration.path`) names the
   test's `unique_id` for it, else where exactly one test attached to the
   asset's model carries the check's name, else, with no graph file, where
-  exactly one test in the manifest carries it. Any other check is counted
+  exactly one test in the manifest carries it. With a graph file, a check on
+  an asset it does not place (another code location's, on a shared instance)
+  maps to no test, and a graph `unique_id` that names no test is passed over
+  for the attached name. Any other check is counted
   (`unmapped`, or `ambiguous` where several tests carry the name) and never
   guessed. Two graph files under the folder are neither read, with a warning.
 - **A status is an outcome.** `SUCCEEDED` is good; `FAILED` and
   `EXECUTION_FAILED` (the check errored, as dbt's `error`) are bad; `SKIPPED`
   and `IN_PROGRESS` are unobserved. A check a run planned and never executed,
-  or one past the read's check bound, observes nothing.
+  or one past the read's check bound (500 distinct checks, the rest counted
+  under `data.sources.dagster.checks_cut`), observes nothing, though the
+  source still reads `read`.
 - **A run's commit is the orchestrator's.** It is read from the `dagster/git-sha`
   and `dex/git-sha` tags alone and carried as the run's
   `orchestrator_commit`, so a run Dagster alone placed has `commit_basis:

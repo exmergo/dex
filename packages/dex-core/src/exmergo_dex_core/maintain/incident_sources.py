@@ -1370,9 +1370,11 @@ def _interleave(
     Runs Elementary holds keep their place; with no Elementary read, every run
     is after it. Each source keeps its own order: a run is never put before an
     earlier run of its own source, so two runs of one source that started at
-    the same moment stay as that source ordered them. ``started`` gives, by a
-    source's position, the start to use for all of its runs (dbt's, whose
-    ``at`` is its end).
+    the same moment stay as that source ordered them. A run two sources name
+    (one run id) takes one place, at the earliest start either gives it, so
+    the fold sees one sequence for it. Where the sources' orders disagree, the
+    earliest start decides. ``started`` gives, by a source's position, the
+    start to use for all of its runs (dbt's, whose ``at`` is its end).
     """
 
     newest = elementary.runs[-1].sequence if elementary and elementary.runs else 0
@@ -1398,33 +1400,43 @@ def _interleave(
         )
     if sum(1 for queue in queues if queue) < 2:
         return
-    places: list[dict[str, int]] = [{} for _ in sources]
-    heads = [0] * len(queues)
-    sequence = newest
-    while True:
-        ready = [p for p, queue in enumerate(queues) if heads[p] < len(queue)]
-        if not ready:
-            break
-        chosen = min(ready, key=lambda p: (queues[p][heads[p]][0], p))
-        sequence += 1
-        places[chosen][queues[chosen][heads[chosen]][1]] = sequence
-        heads[chosen] += 1
-    for source, place in zip(sources, places, strict=True):
+    # Each distinct run once: its earliest start, the first source naming it
+    # breaking a tie, and the run before it in each source's own order.
+    rank: dict[str, tuple[datetime, int]] = {}
+    before: dict[str, set[str]] = {}
+    for position, queue in enumerate(queues):
+        for index, (at, run) in enumerate(queue):
+            rank[run] = min(rank.get(run, (at, position)), (at, position))
+            waits = before.setdefault(run, set())
+            if index:
+                waits.add(queue[index - 1][1])
+    order: list[str] = []
+    placed: set[str] = set()
+    while len(order) < len(rank):
+        left = [run for run in rank if run not in placed]
+        ready = [run for run in left if before[run] <= placed] or left
+        chosen = min(ready, key=lambda run: rank[run])
+        order.append(chosen)
+        placed.add(chosen)
+    place = {run: newest + n for n, run in enumerate(order, start=1)}
+    for source in sources:
         history = source.history
-        if history is None or not place:
+        if history is None:
             continue
         source.history = history.model_copy(
             update={
                 "runs": tuple(
                     ref.model_copy(update={"sequence": place[ref.run]})
-                    if ref.run in place
+                    if ref.run in place and ref.sequence > newest
                     else ref
                     for ref in history.runs
                 )
             }
         )
         source.observations = tuple(
-            o.model_copy(update={"sequence": place[o.run]}) if o.run in place else o
+            o.model_copy(update={"sequence": place[o.run]})
+            if o.run in place and o.sequence > newest
+            else o
             for o in source.observations
         )
 

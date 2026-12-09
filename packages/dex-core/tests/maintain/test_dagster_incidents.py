@@ -793,6 +793,24 @@ def test_a_caller_s_source_shares_the_order_with_dagster_s_runs():
     assert _sequences(ci) == {"ci-1": 2}
 
 
+def test_a_run_two_sources_name_takes_one_place_at_its_earliest_start():
+    # Broken before: dbt's run and a caller's record of the same run were
+    # numbered apart, giving one run id two sequences, which the fold refuses.
+    dagster = _placed("dagster", ("dg-1", 1, T0 + timedelta(minutes=30)))
+    dbt = _placed("dbt_run_results", ("shared", 1, T0 + timedelta(hours=5)))
+    ci = _placed(
+        "ci",
+        ("shared", 1, T0 + timedelta(hours=1)),
+        ("ci-2", 2, T0 + timedelta(hours=2)),
+    )
+
+    _interleave(None, [dagster, dbt, ci], {1: T0})
+
+    assert _sequences(dagster) == {"dg-1": 2}
+    assert _sequences(dbt) == {"shared": 1}
+    assert _sequences(ci) == {"shared": 1, "ci-2": 3}
+
+
 def test_runs_elementary_holds_keep_their_place():
     elementary = _elementary(("inv-1", T0))
     dagster = _placed("dagster", ("inv-1", 1, T0), ("dg-2", 2, T0 + timedelta(hours=2)))
