@@ -1402,6 +1402,12 @@ duckdb = [
 metric-views = [
     { name = "sqlglot" },
 ]
+motherduck = [
+    { name = "dbt-duckdb" },
+    { name = "duckdb" },
+    { name = "sqlglot" },
+    { name = "urllib3" },
+]
 ossie = [
     { name = "jsonschema" },
 ]
@@ -1492,6 +1498,7 @@ requires-dist = [
     { name = "dbt-databricks", marker = "extra == 'databricks'", specifier = ">=1.12" },
     { name = "dbt-duckdb", marker = "extra == 'all'", specifier = ">=1.11" },
     { name = "dbt-duckdb", marker = "extra == 'duckdb'", specifier = ">=1.11" },
+    { name = "dbt-duckdb", marker = "extra == 'motherduck'", specifier = ">=1.11" },
     { name = "dbt-duckdb", marker = "extra == 'values-free-conformance'", specifier = ">=1.11" },
     { name = "dbt-postgres", marker = "extra == 'all'", specifier = ">=1.11" },
     { name = "dbt-postgres", marker = "extra == 'postgres'", specifier = ">=1.11" },
@@ -1501,8 +1508,10 @@ requires-dist = [
     { name = "dbt-snowflake", marker = "extra == 'snowflake'", specifier = ">=1.12" },
     { name = "dbt-trino", marker = "extra == 'all'", specifier = ">=1.10" },
     { name = "dbt-trino", marker = "extra == 'trino'", specifier = ">=1.10" },
+    { name = "duckdb", marker = "extra == 'all'", specifier = ">=1.5,<2.1" },
     { name = "duckdb", marker = "extra == 'all'", specifier = ">=1.5,<3" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.5,<3" },
+    { name = "duckdb", marker = "extra == 'motherduck'", specifier = ">=1.5,<2.1" },
     { name = "duckdb", marker = "extra == 'values-free-conformance'", specifier = ">=1.5,<3" },
     { name = "google-cloud-bigquery", marker = "extra == 'all'", specifier = ">=3" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3" },
@@ -1540,6 +1549,7 @@ requires-dist = [
     { name = "sqlglot", marker = "extra == 'dev'", specifier = ">=28.6,<31" },
     { name = "sqlglot", marker = "extra == 'duckdb'", specifier = ">=28.6,<31" },
     { name = "sqlglot", marker = "extra == 'metric-views'", specifier = ">=28.6,<31" },
+    { name = "sqlglot", marker = "extra == 'motherduck'", specifier = ">=28.6,<31" },
     { name = "sqlglot", marker = "extra == 'postgres'", specifier = ">=28.6,<31" },
     { name = "sqlglot", marker = "extra == 'redshift'", specifier = ">=28.6,<31" },
     { name = "sqlglot", marker = "extra == 'semantic'", specifier = ">=28.6,<31" },
@@ -1559,13 +1569,14 @@ requires-dist = [
     { name = "urllib3", marker = "extra == 'clickhouse'", specifier = ">=2.8.0" },
     { name = "urllib3", marker = "extra == 'databricks'", specifier = ">=2.8.0" },
     { name = "urllib3", marker = "extra == 'duckdb'", specifier = ">=2.8.0" },
+    { name = "urllib3", marker = "extra == 'motherduck'", specifier = ">=2.8.0" },
     { name = "urllib3", marker = "extra == 'postgres'", specifier = ">=2.8.0" },
     { name = "urllib3", marker = "extra == 'redshift'", specifier = ">=2.8.0" },
     { name = "urllib3", marker = "extra == 'snowflake'", specifier = ">=2.8.0" },
     { name = "urllib3", marker = "extra == 'trino'", specifier = ">=2.8.0" },
     { name = "urllib3", marker = "extra == 'values-free-conformance'", specifier = ">=2.8.0" },
 ]
-provides-extras = ["all", "bigquery", "clickhouse", "cluster", "cube", "dagster", "databricks", "dev", "duckdb", "metric-views", "ossie", "postgres", "project-conformance", "redshift", "semantic", "semantic-api", "semantic-conformance", "semantic-views", "slayer", "snowflake", "sql", "storage-conformance", "trino", "values-free-conformance"]
+provides-extras = ["all", "bigquery", "clickhouse", "cluster", "cube", "dagster", "databricks", "dev", "duckdb", "metric-views", "motherduck", "ossie", "postgres", "project-conformance", "redshift", "semantic", "semantic-api", "semantic-conformance", "semantic-views", "slayer", "snowflake", "sql", "storage-conformance", "trino", "values-free-conformance"]
 
 [[package]]
 name = "faker"

@@ -689,6 +689,7 @@ class DexEngine:
             ),
             "clickhouse": lambda t: bool(t and (t.host or t.database)),
             "trino": lambda t: bool(t and t.host),
+            "motherduck": lambda t: bool(t and t.database),
         }
         target = getattr(self.config, connector, None)
         if configured.get(connector, lambda _t: False)(target):
@@ -742,7 +743,11 @@ class DexEngine:
                     if raw.is_absolute() or self.repo_root is None
                     else Path(self.repo_root) / raw
                 )
-            if path is not None:
+            if path is not None and not str(path).strip().lower().startswith(
+                ("md:", "motherduck:")
+            ):
+                # A MotherDuck spelling is refused before it opens (#822); shown
+                # as typed rather than resolved into a local path it never was.
                 path = str(Path(path).resolve())
             return compact(path=path)
         if connector == "bigquery":
@@ -793,6 +798,14 @@ class DexEngine:
                 host=getattr(adapter, "host", None)
                 or getattr(configured, "host", None),
                 catalogs=shown(self.scopes or getattr(configured, "catalogs", None)),
+            )
+        if connector == "motherduck":
+            # The database and schemas only, never the md: connection string,
+            # which is where a token would sit if one were ever put there.
+            return compact(
+                database=getattr(configured, "database", None),
+                schemas=shown(self.scopes or getattr(configured, "schemas", None)),
+                instance=getattr(configured, "instance", None),
             )
         return {}
 
@@ -1094,6 +1107,25 @@ class DexEngine:
             )
 
         return call_withholding(mode, run)
+
+    def mirror(self, *, attach_target: str | None = None) -> Any:
+        """Create or refresh the local DuckDB mirror of the configured
+        MotherDuck database (#1793). Priced and confirmed like any billed
+        command; refused in values-free mode, which it was not reviewed for.
+        ``attach_target`` replaces ``md:<database>`` and exists for tests."""
+
+        from .mirror.commands import run_mirror
+        from .values_free import require_allowed
+
+        # A held connection may be reading the mirror this replaces; closing it
+        # first lets the rename land (Windows refuses a file held open) and the
+        # next command reopen the refreshed file rather than the old one. Done
+        # before any refusal, so neither a refusal nor a failure here can report
+        # an earlier command's spend as its own.
+        self.close()
+        self._last_spend = None
+        require_allowed(self.result_mode, "mirror")
+        return run_mirror(self, attach_target=attach_target)
 
     # --- explore --------------------------------------------------------------
     #
@@ -2298,6 +2330,11 @@ def _refused_in_values_free(name: str, method: Any) -> Any:
     @functools.wraps(method)
     def guarded(self: DexEngine, *args: Any, **kwargs: Any) -> Any:
         if self.result_mode is ResultMode.VALUES_FREE:
+            # A refused call spends nothing, so it must not report an earlier
+            # command's spend as its own on a reused engine: settle and drop
+            # what the last command held first.
+            self.close()
+            self._last_spend = None
             raise ValuesFreeError(
                 ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=f"DexEngine.{name}"
             )

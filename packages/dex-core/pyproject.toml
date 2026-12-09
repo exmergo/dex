@@ -158,6 +158,17 @@ duckdb = [
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
 ]
+# MotherDuck (#822): the duckdb client and its MotherDuck extension, which the
+# client downloads on the first `md:` open. Capped below 2.1 because MotherDuck
+# supports a bounded window of client releases (1.4.0 to 2.0.1 when this was
+# written), and an unsupported client fails at connect. dbt-duckdb builds into
+# the local mirror `dex mirror` writes (#1793), never on MotherDuck.
+motherduck = [
+  "duckdb>=1.5,<2.1",
+  "dbt-duckdb>=1.11",
+  "urllib3>=2.8.0",
+  "exmergo-dex-core[sql]",
+]
 # 3.17 is the floor for workload-identity auth (the keyless CI path). Like
 # [duckdb], the extra carries the dbt adapter so transform can build against a
 # Snowflake dev target with one install.
@@ -405,7 +416,7 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
 # scikit-learn); the light default and the [duckdb] on-ramp are unchanged.
 all = [
-  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
+  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
 # Contributor tooling, plus the optional libraries the suite exercises directly
 # (the clustering tests need scikit-learn, the firewall tests need the dialect
@@ -468,6 +479,7 @@ markers = [
   "postgres: PostgreSQL-specific integration tests",
   "redshift: Redshift-specific integration tests",
   "clickhouse: ClickHouse-specific integration tests",
+  "motherduck: MotherDuck-specific integration tests",
   "clickhouse_cloud: narrow ClickHouse Cloud integration tests (protected credentials required)",
   "trino: Trino-specific integration tests (the keyless local container)",
   "trino_iceberg: narrow Trino integration tests against the Glue and S3 Iceberg catalog (protected credentials required)",
