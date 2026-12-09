@@ -51,6 +51,7 @@ from ..dbt_project import load as load_project
 from ..envelope import Cost, EstimateQuality, Paradigm, redact
 from ..errors import DexError, PrerequisiteError
 from ..guards.cost_guard import UPTIME_LINE, preflight
+from ..manifest_paths import posix
 from ..value_mask import mask_values
 from .artifact_runtime import (
     DEFAULT_ARTIFACT_POLICY,
@@ -1900,6 +1901,27 @@ def _is_templated(value: Any) -> bool:
     return isinstance(value, str) and ("{{" in value or "{%" in value)
 
 
+def _link_directory(place: Path, real: Path) -> None:
+    """Make ``place`` resolve to the directory ``real``.
+
+    A symbolic link where the platform makes one. Windows refuses one to a
+    process without the symlink privilege unless Developer Mode is on (WinError
+    1314), so there it falls back to a directory junction, which needs no
+    privilege and resolves the same path. Removing the copy removes the junction
+    and leaves the package it points to: ``shutil.rmtree`` does not descend into
+    a junction (Python 3.8 and later).
+    """
+
+    try:
+        place.symlink_to(real, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi  # Windows only, and only reached there
+
+        _winapi.CreateJunction(str(real), str(place))
+
+
 def _keep_local_packages_reachable(shadow: Path, project: Path) -> bool:
     """Make each relative ``local:`` package resolve from the copy. True if the
     lockfile had to go.
@@ -1932,7 +1954,7 @@ def _keep_local_packages_reachable(shadow: Path, project: Path) -> bool:
                 continue
             if place.is_relative_to(boundary):
                 place.parent.mkdir(parents=True, exist_ok=True)
-                place.symlink_to(real, target_is_directory=True)
+                _link_directory(place, real)
             else:
                 entry["local"] = str(real)
                 changed = True
@@ -2003,7 +2025,15 @@ def _compare_installed(project: Path, shadow: Path) -> dict[str, Any]:
 
     installed = packages_dir(project)
     fresh = packages_dir(shadow)
-    linked = _linked_packages(installed, fresh)
+    # dbt links a `local:` package where the platform makes a link and copies it
+    # where it does not (Windows without the symlink privilege), and a copy looks
+    # like any installed package: the lockfile says which ones are local.
+    local = {
+        str(entry["name"])
+        for entry in _locked_packages(shadow)
+        if entry["source"] == "local" and entry["name"]
+    }
+    linked = sorted(set(_linked_packages(installed, fresh)) | local)
     if not installed.is_dir():
         return {
             "compared": False,
@@ -2885,7 +2915,10 @@ def _failed_node(completed: subprocess.CompletedProcess) -> tuple[str, str] | No
         tail = mask_values(clean[found.end() :])
         rest = [part.strip() for part in tail.splitlines() if part.strip()]
         reason = rest[0] if rest else found.group(0)
-        return found.group(1).strip(), redact(mask_values(reason))[:300]
+        # dbt names the file with the platform's separator (``models\x.sql`` on
+        # Windows); the manifest's ``original_file_path`` it is matched to, and
+        # the ``path:`` selector it is excluded by, both read POSIX.
+        return posix(found.group(1).strip()), redact(mask_values(reason))[:300]
     return None
 
 
