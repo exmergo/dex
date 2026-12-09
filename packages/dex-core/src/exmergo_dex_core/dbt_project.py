@@ -638,7 +638,7 @@ def _load_profiles(project_dir: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def write_project_file(path: Path, content: str) -> None:
+def write_project_file(path: Path, content: str, newline: str | None = None) -> None:
     """Write one file into a dbt project, creating its parent directories.
 
     ``profiles.yml`` is written owner-only (0600) whatever the umask says. What
@@ -654,12 +654,12 @@ def write_project_file(path: Path, content: str) -> None:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.name != PROFILES_FILE:
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline=newline)
         return
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     if hasattr(os, "fchmod"):
         os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
         handle.write(content)
 
 
