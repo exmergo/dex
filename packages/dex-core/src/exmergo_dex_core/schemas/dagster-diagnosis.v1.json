@@ -1,0 +1,448 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/exmergo/dex/schemas/dagster-diagnosis.v1.json",
+  "$defs": {
+    "CandidateCodes": {
+      "additionalProperties": false,
+      "description": "One candidate cause: who owns it, what it is, and what its check said.",
+      "properties": {
+        "owner": {
+          "$ref": "#/$defs/Owner"
+        },
+        "kind": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Kind",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/CandidateStatus"
+        },
+        "check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "finding": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relation"
+        },
+        "columns": {
+          "default": [],
+          "items": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+            "type": "string"
+          },
+          "title": "Columns",
+          "type": "array"
+        }
+      },
+      "required": [
+        "owner",
+        "kind",
+        "status"
+      ],
+      "title": "CandidateCodes",
+      "type": "object"
+    },
+    "CandidateStatus": {
+      "enum": [
+        "confirmed",
+        "ruled_out",
+        "not_checked"
+      ],
+      "title": "CandidateStatus",
+      "type": "string"
+    },
+    "CheckCode": {
+      "description": "The existing check that answered a candidate, as a code.\n\n``maintain diagnose`` names each check in words (``maintain check: grain\naxis``); :data:`CHECKS` maps each spelling to one of these.",
+      "enum": [
+        "grain_axis",
+        "schema_axis",
+        "verify",
+        "package_lock",
+        "seed_hash",
+        "build_order",
+        "capture_time",
+        "onset_commits"
+      ],
+      "title": "CheckCode",
+      "type": "string"
+    },
+    "IncidentRef": {
+      "additionalProperties": false,
+      "description": "Which incident the entry is about.\n\n``id`` is stable for one incident: a hash of the subject (the test's claim,\nelse its ``unique_id``) and the first run that observed it failing, so a\nlater run where the test still fails is the same incident and a failure\nafter a pass is a new one.",
+      "properties": {
+        "id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "subject_kind": {
+          "enum": [
+            "claim",
+            "unique_id"
+          ],
+          "title": "Subject Kind",
+          "type": "string"
+        },
+        "subject": {
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+          "title": "Subject",
+          "type": "string"
+        },
+        "tests": {
+          "default": [],
+          "items": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+            "type": "string"
+          },
+          "title": "Tests",
+          "type": "array"
+        },
+        "first_run": {
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+          "title": "First Run",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "subject_kind",
+        "subject",
+        "first_run"
+      ],
+      "title": "IncidentRef",
+      "type": "object"
+    },
+    "Owner": {
+      "description": "Who owns a cause, as :data:`~.diagnosis.Owner` names it.",
+      "enum": [
+        "loader",
+        "seed",
+        "project",
+        "package",
+        "schedule"
+      ],
+      "title": "Owner",
+      "type": "string"
+    },
+    "Paradigm": {
+      "description": "Cost paradigm of the active connector. DuckDB is free/local.\n\n``FREE_LOCAL`` is DuckDB's own paradigm and never a stand-in for \"not\napplicable\": it is a positive claim that the connector in play bills\nnothing. A command with no connector to describe reports no paradigm at all\n(``Cost.paradigm is None``) rather than borrowing this one.",
+      "enum": [
+        "free_local",
+        "bytes_scanned",
+        "compute_time",
+        "db_load",
+        "hosted"
+      ],
+      "title": "Paradigm",
+      "type": "string"
+    },
+    "SpendCodes": {
+      "additionalProperties": false,
+      "description": "How the diagnosis ran against the cost guard.\n\n``offered`` is true where some checks did not fit the per-command ceiling\nand were left as the offer (their candidates read ``scan_offered``).\n``lock_scope`` is how far the store's spend lock reaches, so how far the\ncumulative ceiling bound this run (#1727); recorded, never a reason to\nblock.",
+      "properties": {
+        "paradigm": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Paradigm"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "offered": {
+          "default": false,
+          "title": "Offered",
+          "type": "boolean"
+        },
+        "lock_scope": {
+          "default": "unknown",
+          "enum": [
+            "none",
+            "process",
+            "host",
+            "shared",
+            "unknown"
+          ],
+          "title": "Lock Scope",
+          "type": "string"
+        }
+      },
+      "title": "SpendCodes",
+      "type": "object"
+    },
+    "Status": {
+      "description": "Whether the entry carries a diagnosis.\n\n``diagnosed``: the incident was diagnosed (its ``verdict`` says how far).\n``unchecked``: nothing was diagnosed, and ``reason`` says why (no committed\nbudget, an unreadable ledger). ``not_diagnosed``: the incident read found\nnothing to diagnose for this failure (``reason``: ``not_open``,\n``no_onset``, ``not_found``). ``refused``: the diagnosis was refused\n(``reason``: a cost or a configuration refusal, as a code).",
+      "enum": [
+        "diagnosed",
+        "unchecked",
+        "not_diagnosed",
+        "refused"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "StepCodes": {
+      "additionalProperties": false,
+      "description": "One repair step, as a code and the identifiers it names. The command a\nperson would run is rebuilt by ``maintain diagnose``.",
+      "properties": {
+        "code": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Code",
+          "type": "string"
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relation"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent"
+        },
+        "models": {
+          "default": [],
+          "items": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+            "type": "string"
+          },
+          "title": "Models",
+          "type": "array"
+        },
+        "packages": {
+          "default": [],
+          "items": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+            "type": "string"
+          },
+          "title": "Packages",
+          "type": "array"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "title": "StepCodes",
+      "type": "object"
+    },
+    "Verdict": {
+      "enum": [
+        "cause",
+        "several",
+        "no_cause"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "One diagnosis the Dagster diagnosis sensor writes onto a failing dbt test's asset. Codes, counts and manifest identifiers only: no warehouse value, no free text.",
+  "properties": {
+    "schema": {
+      "const": "dex.dagster.diagnosis",
+      "default": "dex.dagster.diagnosis",
+      "title": "Schema",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "incident": {
+      "$ref": "#/$defs/IncidentRef"
+    },
+    "status": {
+      "$ref": "#/$defs/Status"
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Reason"
+    },
+    "verdict": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Verdict"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "causes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/CandidateCodes"
+      },
+      "title": "Causes",
+      "type": "array"
+    },
+    "ruled_out": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/CandidateCodes"
+      },
+      "title": "Ruled Out",
+      "type": "array"
+    },
+    "not_checked": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/CandidateCodes"
+      },
+      "title": "Not Checked",
+      "type": "array"
+    },
+    "next_steps": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/StepCodes"
+      },
+      "title": "Next Steps",
+      "type": "array"
+    },
+    "after_run": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "After Run"
+    },
+    "through_run": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Through Run"
+    },
+    "unobserved_runs": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Unobserved Runs",
+      "type": "integer"
+    },
+    "missed_runs": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Missed Runs",
+      "type": "integer"
+    },
+    "elided": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Elided",
+      "type": "integer"
+    },
+    "spend": {
+      "$ref": "#/$defs/SpendCodes"
+    }
+  },
+  "required": [
+    "incident",
+    "status",
+    "spend"
+  ],
+  "title": "dex_diagnosis, dex.dagster.diagnosis version 1",
+  "type": "object"
+}

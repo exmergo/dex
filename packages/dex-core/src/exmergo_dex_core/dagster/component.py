@@ -43,11 +43,13 @@ import and no connection.
 What it never does: derive anything at load, call a Dex write verb, or read a
 value. It reads the manifest dbt wrote and the two files it is pointed at.
 
-Two load modes. ``deployment``, for every ``dg``, daemon or code-server load,
-refuses when the dbt target is the dev target Dex builds into, so a production
-deployment cannot write into Dex's dev namespace. ``dev_build`` requires that
-target, and only Dex's own build selects it, in-process
-(:func:`_dev_build_load`): no attribute, environment variable or flag does.
+Beside the assets it registers one sensor, ``dex_diagnose_<dbt project>``
+(:mod:`.sensor`, #1730), running by default: each failing dbt test's incident
+is diagnosed with the engine's values-free
+:meth:`~exmergo_dex_core.engine.DexEngine.diagnose_codes` and its cause written
+onto the check's asset as a ``dex_diagnosis`` entry of codes and identifiers.
+That is the one Dex read the process makes, and only its reduction to codes
+leaves it.
 """
 
 # No `from __future__ import annotations`: Dagster reads the dataclass fields'
@@ -99,6 +101,8 @@ from ..session_cap import (
     parse_session_ceiling_cap,
 )
 from ..values_free import ResultMode
+from .reader import CheckTarget
+from .sensor import Diagnoser, diagnosis_sensor, sensor_name
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -615,7 +619,44 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self._applied = self._apply(manifest, project)
         definitions = super().build_defs_from_state(context, state_path)
         self._write_graph(definitions, manifest, project)
-        return definitions
+        diagnoser = Diagnoser(
+            engine=self._diagnosis_engine,
+            manifest=manifest,
+            targets=_check_targets(definitions, manifest),
+        )
+        name = sensor_name((manifest.get("metadata") or {}).get("project_name"))
+        return dg.Definitions.merge(
+            definitions,
+            dg.Definitions(sensors=[diagnosis_sensor(diagnoser, name=name)]),
+        )
+
+    def _diagnosis_engine(self) -> "DexEngine":
+        """The engine the diagnosis sensor diagnoses with.
+
+        The component's own engine on a connector that bills nothing. On a billed
+        one, the same engine confirmed, built once: nobody is present to confirm
+        in a sensor, and ``diagnose_codes`` admits spend only under the committed
+        ``budget.ceiling``, refusing with ``no_committed_budget`` before any read
+        where there is none.
+        """
+
+        from ..engine import DexEngine
+        from ..envelope import Paradigm
+
+        if self.engine.paradigm in (None, Paradigm.FREE_LOCAL):
+            return self.engine
+        held = getattr(self, "_confirmed_engine", None)
+        if held is None:
+            held = DexEngine(
+                config=self._config,
+                store=self.engine.store,
+                repo_root=self._root,
+                result_mode=ResultMode.VALUES_FREE,
+                session_ceiling_cap=self.session_ceiling_cap,
+                confirmed=True,
+            )
+            self._confirmed_engine = held
+        return held
 
     # --- the graph file ---------------------------------------------------------------
 
@@ -762,6 +803,45 @@ def _dev_targets(config: DexConfig) -> set[str]:
     """The targets Dex builds into: ``dev``, and ``dbt_target`` where set."""
 
     return {"dev", *([config.dbt_target] if config.dbt_target else [])}
+
+
+def _check_targets(
+    definitions: dg.Definitions, manifest: Mapping[str, Any]
+) -> dict[dg.AssetCheckKey, CheckTarget]:
+    """Each dbt test's check, by key: the test's ``unique_id`` from the check
+    spec's own metadata, the tested model's selector name, and the claim Dex
+    rendered on the test, if any."""
+
+    from ..maintain.incident_sources import bounded_claims
+
+    nodes = manifest.get("nodes", {})
+    # The claims as the incident read keys subjects by them, so the incident the
+    # sensor looks for before diagnosing is the one the diagnosis names.
+    claims, _over_long = bounded_claims(manifest)
+    models: dict[dg.AssetKey, str] = {}
+    for assets_def in definitions.assets or ():
+        if not isinstance(assets_def, dg.AssetsDefinition):
+            continue
+        for spec in assets_def.specs:
+            unique_id = spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
+            node = nodes.get(unique_id) if isinstance(unique_id, str) else None
+            if isinstance(node, Mapping) and isinstance(node.get("name"), str):
+                models[spec.key] = node["name"]
+    targets: dict[dg.AssetCheckKey, CheckTarget] = {}
+    for assets_def in definitions.assets or ():
+        if not isinstance(assets_def, dg.AssetsDefinition):
+            continue
+        for check in assets_def.check_specs:
+            test = check.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
+            if not isinstance(test, str) or test not in nodes:
+                continue
+            targets[check.key] = CheckTarget(
+                key=check.key,
+                test=test,
+                model=models.get(check.asset_key),
+                claim=claims.get(test) or None,
+            )
+    return targets
 
 
 def _check_mode(mode: str, target: str, config: DexConfig) -> None:

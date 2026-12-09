@@ -55,7 +55,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from .. import command_args
 from ..cache import Dataset
@@ -97,11 +97,16 @@ def diagnose(
     objects: list[str] | None = None,
     *,
     invocations: int | None = None,
+    extra: Sequence[incident_sources.ExtraSource] = (),
+    exclusive: bool = False,
+    manifest: Mapping[str, Any] | None = None,
 ) -> DiagnoseResult:
     """Each open incident on the selected models' tests, diagnosed to a cause.
 
     ``objects`` and ``invocations`` select and bound the incident read exactly
-    as ``maintain incidents`` takes them.
+    as ``maintain incidents`` takes them. ``extra``, ``exclusive`` and
+    ``manifest`` are a library caller's own source and manifest, handed to the
+    incident read (:func:`~.incident_sources.read`).
     """
 
     require_allowed(engine.result_mode, COMMAND)
@@ -112,6 +117,9 @@ def diagnose(
         invocations=invocations,
         history=history,
         command=COMMAND,
+        extra=extra,
+        exclusive=exclusive,
+        manifest=manifest,
     )
     read = got.result
     warnings = list(read.warnings)
@@ -260,6 +268,146 @@ def diagnose(
     else:
         result.spend = read.spend
     return result
+
+
+#: Each cost refusal, as the code a reduced diagnosis carries. Ordered: a
+#: subclass before the class it refines.
+_REFUSALS: tuple[tuple[str, str], ...] = (
+    ("SessionCeilingDecisionRequiredError", "session_ceiling_undecided"),
+    ("ConfirmationRequiredError", "not_confirmed"),
+    ("CeilingRequiredError", "no_committed_budget"),
+    ("OverCeilingError", "over_ceiling"),
+    ("SpendLockTimeoutError", "spend_lock_timeout"),
+    ("LedgerUnreadableError", "ledger_unreachable"),
+)
+
+
+def diagnose_codes(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    extra: Sequence[incident_sources.ExtraSource] = (),
+    exclusive: bool = False,
+    manifest: Mapping[str, Any] | None = None,
+) -> Any:
+    """:func:`diagnose`, reduced to codes, counts and manifest identifiers
+    (:mod:`.diagnosis_codes`, #1730).
+
+    Admitted in values-free mode, where :func:`diagnose` is refused: the
+    command runs inside :func:`~exmergo_dex_core.values_free.reduced_scope`,
+    and only its reduction leaves this function. Every other rule of the mode
+    (what a profile writes to the cache, what the ledger records, what an error
+    says) still holds, keyed off the engine's pinned mode.
+
+    On a billed connector it runs only with a committed ``budget.ceiling``, the
+    per-command ceiling the warehouse enforces; without one it raises
+    ``no_committed_budget`` before anything is read. Any refusal or error is a
+    :class:`~.diagnosis_codes.DiagnoseCodesError` carrying a code alone.
+
+    The engine's held connection is closed when it returns, its spend settled.
+    """
+
+    from ..envelope import Paradigm
+    from ..storage import lock_scope_of
+    from ..values_free import reduced_scope
+    from . import diagnosis_codes as dc
+
+    paradigm = engine.paradigm
+    scope = lock_scope_of(engine.store)
+    billed = paradigm is not None and paradigm is not Paradigm.FREE_LOCAL
+    committed = engine.config.budget.ceiling
+    code: str | None = None
+    result: DiagnoseResult | None = None
+    held_budget = engine.budget
+    try:
+        try:
+            # The committed ceiling admits spend, never a per-call budget alone:
+            # nobody is present to choose one. A host's own budget still binds
+            # where it is the lower of the two.
+            if billed and committed is None:
+                code = "no_committed_budget"
+            else:
+                if billed and committed is not None:
+                    engine.budget = (
+                        committed
+                        if held_budget is None
+                        else min(held_budget, committed)
+                    )
+                with reduced_scope("diagnose_codes"):
+                    result = diagnose(
+                        engine,
+                        objects,
+                        extra=extra,
+                        exclusive=exclusive,
+                        manifest=manifest,
+                    )
+        finally:
+            engine.budget = held_budget
+            # One call, one connection: settle the gate and let the warehouse
+            # go, so a long-lived caller (a Dagster process) holds no spend
+            # reservation and no file lock between diagnoses. A DuckDB file
+            # held open here is one the next dbt build cannot write.
+            engine.close()
+    except Exception as exc:
+        code = _refusal_code(exc)
+    if code is not None or result is None:
+        raise dc.DiagnoseCodesError(code or "unexpected_error")
+    checks = (result.price or {}).get("checks") or {}
+    spend = dc.SpendCodes(
+        paradigm=paradigm,
+        offered=bool(
+            checks.get("offered")
+            or checks.get("schedule_offered")
+            or checks.get("arrival_offered")
+        ),
+        lock_scope=scope.value if scope is not None else "unknown",
+    )
+    reduced: list[dc.DiagnosisCodes] = []
+    unrepresentable: list[dc.Undiagnosed] = []
+    for raw in result.diagnoses:
+        tests = raw.get("tests") or ()
+        kind: Literal["claim", "unique_id"] = (
+            "unique_id" if raw.get("subject") in tests else "claim"
+        )
+        try:
+            reduced.append(dc.reduce(raw, subject_kind=kind, spend=spend))
+        except ValueError:
+            # A run id no identifier carries (a caller's own source may spell
+            # one with a space): listed, never dropped.
+            subject = raw.get("subject")
+            if isinstance(subject, str) and subject:
+                unrepresentable.append(
+                    dc.Undiagnosed(
+                        subject=dc.subject_ref(subject), reason="unrepresentable"
+                    )
+                )
+    skipped = [
+        dc.Undiagnosed(subject=dc.subject_ref(subject), reason=reason)
+        for entry in result.not_diagnosed
+        if isinstance(subject := entry.get("subject"), str)
+        and subject
+        and (reason := dc.as_code(entry.get("reason"))) is not None
+    ]
+    return dc.DiagnoseCodesResult(
+        diagnoses=tuple(reduced), not_diagnosed=(*skipped, *unrepresentable)
+    )
+
+
+def _refusal_code(exc: BaseException) -> str:
+    """The code a refusal or error is carried as, by its class alone."""
+
+    from ..errors import DexError
+    from ..values_free import ValuesFreeError
+
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    for name, code in _REFUSALS:
+        if name in names:
+            return code
+    if isinstance(exc, ValuesFreeError):
+        return "values_free_refused"
+    if isinstance(exc, DexError):
+        return "refused"
+    return "unexpected_error"
 
 
 def _parent_failed(finding: Any) -> diag.Candidate:
@@ -1147,6 +1295,9 @@ def _repair_step(held: _Planned) -> dict[str, str]:
     model = held.spec.model.split(".")[-1]
     members = ", ".join(held.spec.columns)
     return {
+        "code": "keep_one_row_per_key",
+        "relation": held.identifier,
+        "model": model,
         "command": (
             f'dex transform plan "keep one row per ({members}) from '
             f'{held.identifier} in {model}" --edits-file <edits.json>'
@@ -1160,4 +1311,4 @@ def _repair_step(held: _Planned) -> dict[str, str]:
     }
 
 
-__all__ = ["COMMAND", "GRAIN_CHECK", "diagnose"]
+__all__ = ["COMMAND", "GRAIN_CHECK", "diagnose", "diagnose_codes"]
