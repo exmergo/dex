@@ -158,8 +158,11 @@ def stale_semantic_files(project: Path | str) -> list[str]:
 # The ref()/source() call shapes as they appear in model SQL, schema YAML test
 # arguments, and semantic-model `model:` fields. Shared by every reader that
 # traces a dbt-level name, so they can never disagree on what counts as a ref.
+# A ref's first positional argument is the package when a second one follows
+# (dbt's `ref('package', 'model')`); group 1 is always the model, never the
+# package, and groups 2/3 carry the optional `v=`/`version=` label.
 REF_PATTERN = re.compile(
-    r"ref\(\s*['\"]([^'\"]+)['\"]"
+    r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]"
     r"(?:\s*,\s*(?:v|version)\s*=\s*(?:['\"]([^'\"]+)['\"]|([^\s,)]+)))?"
 )
 SOURCE_PATTERN = re.compile(r"source\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]")
@@ -2020,7 +2023,9 @@ def _parse_relation_ref(
     When the ref carries ``v=`` / ``version=``, the version label
     (``dim_teams.v2``) is returned. A bare ``ref('x')`` resolves through
     ``vmap`` to the version an unversioned ``ref()`` would read
-    (``latest_version``), matching the manifest reader (#1125).
+    (``latest_version``), matching the manifest reader (#1125). A two-argument
+    ``ref('package', 'model')`` resolves to the model, never the package
+    (#1789); the package is only a namespace, not a referable name.
     """
 
     if not isinstance(value, str):
