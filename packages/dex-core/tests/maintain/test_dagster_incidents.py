@@ -29,6 +29,7 @@ from maintain.test_incident_sources import (
     _engine,
     _manifest,
     _project,
+    _run_results,
     _warehouse,
 )
 
@@ -154,6 +155,18 @@ def test_the_graph_s_test_id_is_read_before_any_name():
     found = check_tests(manifest, graph, [(ORDERS, "renamed_check")])
 
     assert found.tests == {(ORDERS, "renamed_check"): TEST}
+
+
+def test_a_check_on_an_asset_the_graph_does_not_place_is_left_unmapped():
+    # Held: with a graph, a check on another code location's asset is no test
+    # of ours, even where one test of the manifest carries its name.
+    manifest = _named(_manifest(elementary=False))
+    graph = {"assets": [{"key": "shop/customers", "unique_id": "model.shop.c"}]}
+
+    found = check_tests(manifest, graph, [(ORDERS, TEST_NAME)])
+
+    assert found.tests == {}
+    assert found.ambiguous == frozenset()
 
 
 def test_a_check_no_test_answers_is_left_unmapped():
@@ -611,3 +624,80 @@ def test_the_graph_file_under_the_orchestration_folder_maps_the_check(
     assert data["sources"]["dagster"]["graph"] == "read"
     [incident] = data["incidents"]
     assert incident["tests"] == [TEST]
+
+
+@pytest.mark.parametrize(
+    "graph",
+    [
+        {"assets": {"key": "shop/orders"}},
+        {"assets": [{"key": "shop/orders", "checks": {"name": TEST_NAME}}]},
+    ],
+)
+def test_a_graph_file_of_the_wrong_shape_is_unreadable_and_the_read_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graph: dict[str, Any]
+):
+    root = _named_project(tmp_path)
+    folder = root / "orchestration" / "defs"
+    folder.mkdir(parents=True)
+    (folder / GRAPH_FILE).write_text(json.dumps(graph))
+
+    data = _incidents(root, _instance(["SUCCEEDED", "FAILED"]), monkeypatch)
+
+    assert data["sources"]["dagster"]["graph"] == "unreadable"
+    [incident] = data["incidents"]
+    assert incident["tests"] == [TEST]
+
+
+# --- dbt's run among Dagster's ------------------------------------------------
+
+
+def test_a_dbt_run_between_dagster_runs_takes_its_place_by_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # No Elementary: dbt's run started between two Dagster runs, so it is
+    # neither dropped nor numbered against the newest of them.
+    root = _named_project(tmp_path)
+    first, between, last = _now_hourly(3)
+    _run_results(
+        root,
+        {TEST: "fail"},
+        invocation="dbt-between",
+        at=between + timedelta(minutes=5),
+        started=between,
+    )
+    fake = _instance(["SUCCEEDED", "FAILED"], times=[first, last])
+
+    data = _incidents(root, fake, monkeypatch)
+
+    assert data["sources"]["dbt_run_results"]["folded"] is True
+    [incident] = data["incidents"]
+    assert incident["first_observed"]["run"] == "dbt-between"
+    assert incident["last_observed"]["run"] == "dg-2"
+    assert incident["onset"]["after"]["run"] == "dg-1"
+
+
+def test_a_dbt_run_after_elementary_s_window_and_before_a_dagster_run_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Broken before: the newest Dagster run counted as the window's end, so
+    # dbt's run, started before it, was left out of the fold.
+    root, warehouse, times = _elementary_and_dagster(
+        tmp_path, ["SUCCEEDED", "SUCCEEDED"]
+    )
+    newest = times[-1]
+    _run_results(
+        root,
+        {TEST: "fail"},
+        invocation="dbt-after",
+        at=newest + timedelta(minutes=25),
+        started=newest + timedelta(minutes=20),
+    )
+    fake = _instance(["FAILED"], times=[newest + timedelta(minutes=40)])
+
+    data = _incidents(root, fake, monkeypatch, warehouse=warehouse)
+
+    assert data["sources"]["dbt_run_results"]["placed"] == "after_window"
+    [incident] = data["incidents"]
+    assert incident["first_observed"]["run"] == "dbt-after"
+    assert incident["last_observed"]["run"] == "dg-1"
+    assert incident["onset"]["after"]["run"] == "inv-2"

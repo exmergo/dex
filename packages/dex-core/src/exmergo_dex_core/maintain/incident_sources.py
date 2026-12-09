@@ -302,14 +302,8 @@ def read(
         recommitted = dagster.extra.pop("_elementary", None)
         if recommitted is not None:
             elementary.history = recommitted
-        dbt = _dbt(
-            project_dir,
-            manifest,
-            claims,
-            _order_base(elementary.history, dagster.history),
-            steps,
-            notes,
-        )
+        dbt = _dbt(project_dir, manifest, claims, elementary.history, steps, notes)
+        _interleave(elementary.history, dagster, dbt)
         warnings.extend(dbt.extra.pop("_warnings", []))
         held_at = dbt.extra.pop("_held_note_at", None)
 
@@ -1115,6 +1109,7 @@ def _dbt(
     started = parse_time(str((found.run or {}).get("invocation_started_at") or ""))
     sequence, placed_as = _place(found.history, started, elementary)
     extra["placed"] = placed_as
+    extra["_started"] = started
     if sequence is None:
         extra["folded"] = False
         notes.extend(found.notes)
@@ -1214,9 +1209,25 @@ def _graph(root: Path, folder: str) -> tuple[dict[str, Any] | None, str]:
     loaded: Any = None
     with contextlib.suppress(OSError, ValueError):
         loaded = json.loads(found[0].read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict):
+    if not isinstance(loaded, dict) or not _graph_shape(loaded):
         return None, "unreadable"
     return loaded, "read"
+
+
+def _graph_shape(graph: Mapping[str, Any]) -> bool:
+    """Whether ``assets`` and each asset's ``checks`` are lists where present."""
+
+    assets = graph.get("assets")
+    if assets is None:
+        return True
+    if not isinstance(assets, list):
+        return False
+    return all(
+        not isinstance(asset, Mapping)
+        or asset.get("checks") is None
+        or isinstance(asset.get("checks"), list)
+        for asset in assets
+    )
 
 
 def _dagster(
@@ -1293,21 +1304,55 @@ def _dagster(
     )
 
 
-def _order_base(
-    elementary: SourceHistory | None, dagster: SourceHistory | None
-) -> SourceHistory | None:
-    """The runs dbt's one run is placed among: Elementary's, with the Dagster
-    runs placed after them; Dagster's alone where Elementary was not read."""
+def _interleave(
+    elementary: SourceHistory | None, dagster: _Source, dbt: _Source
+) -> None:
+    """Number the runs placed after Elementary's window by when they started,
+    dbt's and Dagster's together, so neither leaves the other out of the order.
 
-    if dagster is None or not dagster.runs:
-        return elementary
-    held = {ref.run: ref for ref in (elementary.runs if elementary else ())}
-    for ref in dagster.runs:
-        held.setdefault(ref.run, ref)
-    return SourceHistory(
-        name=(elementary or dagster).name,
-        runs=tuple(sorted(held.values(), key=lambda ref: ref.sequence)),
+    Each source places its runs after Elementary's newest on its own; where both
+    did, their numbers would collide. Runs Elementary holds keep their place.
+    With no Elementary read, every run is after it.
+    """
+
+    started = dbt.extra.pop("_started", None)
+    if dagster.history is None or dbt.history is None:
+        return
+    newest = elementary.runs[-1].sequence if elementary and elementary.runs else 0
+    dbt_after = [ref for ref in dbt.history.runs if ref.sequence > newest]
+    dagster_after = [ref for ref in dagster.history.runs if ref.sequence > newest]
+    if not dbt_after or not dagster_after:
+        return
+    last = datetime.max.replace(tzinfo=UTC)
+
+    def moment(value: datetime | None) -> datetime:
+        if value is None:
+            return last
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+    entries = sorted(
+        [(moment(ref.at), 0, ref.run) for ref in dagster_after]
+        + [(moment(started), 1, ref.run) for ref in dbt_after]
     )
+    places = {run: newest + n for n, (_, _, run) in enumerate(entries, start=1)}
+    for source in (dagster, dbt):
+        history = source.history
+        if history is None:
+            continue
+        source.history = history.model_copy(
+            update={
+                "runs": tuple(
+                    ref.model_copy(update={"sequence": places[ref.run]})
+                    if ref.run in places
+                    else ref
+                    for ref in history.runs
+                )
+            }
+        )
+        source.observations = tuple(
+            o.model_copy(update={"sequence": places[o.run]}) if o.run in places else o
+            for o in source.observations
+        )
 
 
 def _only_dbt_reports(count: int) -> str:

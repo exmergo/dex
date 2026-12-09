@@ -115,6 +115,8 @@ def check_tests(
 
     ``graph`` is the component's graph file as loaded, or ``None`` where none was
     found: then only a check name that one test of the manifest carries maps.
+    With a graph, a check on an asset the graph does not place on a model of
+    this project maps to nothing.
     """
 
     nodes = manifest.get("nodes") or {}
@@ -142,6 +144,10 @@ def check_tests(
                     named = uid if isinstance(uid, str) else None
         if named is not None and isinstance(nodes.get(named), Mapping):
             tests[pair] = named
+            continue
+        if graph is not None and model is None:
+            # The graph does not place the asset in this project: a check of
+            # another code location on a shared instance is no test of ours.
             continue
         candidates = by_name.get(name, [])
         if model is not None:

@@ -404,7 +404,11 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   and `dex/git-sha` tags alone and carried as the run's
   `orchestrator_commit`, so its `commit_basis` is `orchestrator`; a run
   carrying neither reads `unknown`. No other tag is asked for, so a value in
-  any other tag never reaches the read.
+  any other tag never reaches the read. The tags are read in a second step,
+  so where that step fails, or the instance holds more than 500 values of
+  the two tags, every run's commit is `unknown`, tagged ones included, and
+  `commits_read` is unchecked with its reason (`commit_values_cut` for the
+  bound): see `references/orchestration.md`.
 - **Elementary first.** A Dagster run Elementary recorded (its
   `dbt_invocations.job_run_id` under `orchestrator: dagster`, which the Dex
   component sets for the dbt it runs) is that invocation: it takes the
@@ -423,9 +427,9 @@ The command (`DexEngine.incidents`) reads the three sources and folds them
 together, Elementary first: the fold's tie-break between two sources failing in
 the run that opens an incident is the order they are named in, and Elementary's
 tables hold the longer run history. Dagster's history is read over as many runs
-as `--invocations` asks for. dbt's run is placed among Elementary's runs and the
-Dagster runs placed after them, or among the Dagster runs alone where
-Elementary was not read.
+as `--invocations` asks for. dbt's run is placed among Elementary's runs; where
+it and Dagster runs both follow Elementary's window (or Elementary was not
+read), they are numbered together by when each started.
 
 - **A bounded read.** Elementary's tables are read over the newest 20
   invocations, or `--invocations <n>` (at most 2000). A run count rather than a
