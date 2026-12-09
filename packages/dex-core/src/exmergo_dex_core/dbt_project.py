@@ -638,7 +638,7 @@ def _load_profiles(project_dir: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def write_project_file(path: Path, content: str, newline: str | None = None) -> None:
+def write_project_file(path: Path, content: str, *, newline: str | None = None) -> None:
     """Write one file into a dbt project, creating its parent directories.
 
     ``profiles.yml`` is written owner-only (0600) whatever the umask says. What

@@ -1236,7 +1236,10 @@ def _write(root: Path, filename: str, content: str, result: SetupResult) -> None
         # mode from turning those into \r\r\n on Windows.
         write_project_file(path, new.replace("\n", "\r\n"), newline="")
     else:
-        write_project_file(path, new)
+        # Written as read: `_read` keeps the file's bytes, so a text-mode write
+        # would turn each kept CRLF into CR CR LF on Windows, a blank line
+        # more on every run.
+        write_project_file(path, content, newline="")
 
 
 def _verify(
