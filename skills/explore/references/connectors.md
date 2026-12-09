@@ -23,9 +23,9 @@ matching block in `.dex/config.yml`:
 MotherDuck reads only its free catalog live (inventory, columns, row counts,
 sizes); a profile or a query is refused naming `dex mirror`, which copies the
 allowlisted tables into `.dex/mirror/<database>.duckdb` after the usual
-`needs_confirmation`. Then `dex config set connector duckdb duckdb.path
-.dex/mirror/<database>.duckdb --confirm` runs every command on the copy, locally
-and free, and `dex mirror` refreshes it from that config. Never point the duckdb
+`needs_confirmation`. Then
+`dex config set connector duckdb duckdb.path .dex/mirror/<database>.duckdb --confirm`
+runs every command on the copy, locally and free, and `dex mirror` refreshes it from that config. Never point the duckdb
 connector at `md:`: it is refused, because it would bypass the cost guard.
 
 The allowlist is a committed cost boundary: nothing outside it is read.
