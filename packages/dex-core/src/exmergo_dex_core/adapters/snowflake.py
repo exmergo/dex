@@ -1319,12 +1319,27 @@ class SnowflakeAdapter:
         """Whether the resolved scopes this command's listing read covered
         ``namespace`` — the same prefix containment ``in_scope`` answers for
         the committed allowlist, but exact: quoted identifiers keep case on
-        Snowflake, so a coverage verdict cannot fold (#1661)."""
+        Snowflake, so a coverage verdict cannot fold (#1661).
+
+        A database-wide scope lists the schemas the role can see, so a schema
+        it cannot see was never enumerated: coverage follows the listing, not
+        the database the schema sits in (#1661).
+        """
 
         entry = namespace.strip()
-        return any(
-            entry == scope or entry.startswith(scope + ".") for scope in self._scopes()
-        )
+        for scope in self._scopes():
+            if entry == scope:
+                return True
+            if not entry.startswith(scope + "."):
+                continue
+            if "." in scope:
+                # An explicit schema scope covers exactly that schema.
+                return True
+            database, _, schema = entry.partition(".")
+            if schema.upper() in self._schemas(database):
+                # The database-wide listing enumerated this schema.
+                return True
+        return False
 
     def _resolve_scopes(self) -> list[str]:
         committed = self.target.databases
