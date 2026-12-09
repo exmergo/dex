@@ -769,9 +769,33 @@ def test_a_values_free_refusal_on_a_reused_engine_reports_no_earlier_spend(
 ):
     repo = _repo(tmp_path)
     engine = _engine(repo, result_mode="values_free")
+
+    class _Gate:
+        settled = False
+
+        def settle(self):
+            self.settled = True
+
+        def spend_summary(self):
+            return {"seconds_billed": 7.0, "settled": True}
+
+    class _HeldAdapter:
+        """What an earlier billed command leaves on the engine."""
+
+        cost_gate = _Gate()
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    held = _HeldAdapter()
+    engine._adapter_instance = held
     engine._last_spend = {"seconds_billed": 9.0, "settled": True}
+    assert engine.settled_spend() is not None, "the earlier spend is visible first"
     with pytest.raises(Exception, match="values-free"):
         engine.mirror(attach_target=str(source))
+    assert held.cost_gate.settled and held.closed
+    assert engine._adapter_instance is None
     assert engine.settled_spend() is None
 
 
