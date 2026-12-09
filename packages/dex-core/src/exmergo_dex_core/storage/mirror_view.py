@@ -40,15 +40,15 @@ def mirror_cache_view(store: Any, *, live: str, local: str = "duckdb") -> Any:
     history, the mutation records) and the caller's own object is untouched.
     """
 
-    base = type(store)
+    base: Any = type(store)
 
-    class _MirrorCacheView(base):  # type: ignore[misc, valid-type]
+    class _MirrorCacheView(base):  # type: ignore[misc]
         def load_cache(self) -> DexCache | None:
             return _relabel(base.load_cache(self), live, local)
 
         def save_cache(self, cache: DexCache, *, now: datetime | None = None) -> str:
-            relabelled = _relabel(cache, local, live)
-            locator = base.save_cache(self, relabelled, now=now)
+            relabelled = _relabel(cache, local, live) or cache
+            locator: str = base.save_cache(self, relabelled, now=now)
             if relabelled is not cache:
                 # A save stamps the cache it was handed; carry the stamp back
                 # onto the caller's object, which it goes on reading.
@@ -58,6 +58,6 @@ def mirror_cache_view(store: Any, *, live: str, local: str = "duckdb") -> Any:
 
     _MirrorCacheView.__name__ = base.__name__
     _MirrorCacheView.__qualname__ = base.__qualname__
-    view = base.__new__(_MirrorCacheView)
+    view = object.__new__(_MirrorCacheView)
     view.__dict__ = store.__dict__
     return view
