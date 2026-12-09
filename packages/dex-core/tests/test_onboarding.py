@@ -150,7 +150,7 @@ def test_repeat_leaves_a_crlf_document_alone(tmp_path, capsys):
     code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
     assert code == 0, result
     agents = tmp_path / "AGENTS.md"
-    agents.write_bytes(agents.read_bytes().replace(b"\n", b"\r\n"))
+    agents.write_bytes(agents.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
     before = agents.read_bytes()
     code, result = run(tmp_path, capsys)
     assert code == 0, result
