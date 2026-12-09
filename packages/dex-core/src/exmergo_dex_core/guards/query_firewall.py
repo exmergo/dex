@@ -869,7 +869,14 @@ def _declared_columns(cte: exp.CTE, outputs: _Outputs) -> _Outputs:
     """
 
     alias = cte.args.get("alias")
-    columns = alias.args.get("columns") if alias is not None else None
+    return _rename_columns(
+        alias.args.get("columns") if alias is not None else None, outputs
+    )
+
+
+def _rename_columns(columns: list | None, outputs: _Outputs) -> _Outputs:
+    """``outputs`` renamed by position to a declared ``columns`` list, if any."""
+
     if not columns:
         return outputs
     names = [identifier.name.lower() for identifier in columns]
@@ -883,6 +890,29 @@ def _declared_columns(cte: exp.CTE, outputs: _Outputs) -> _Outputs:
     for name, taint in zip(names, taints, strict=True):
         renamed[name] = renamed.get(name, set()) | taint
     return renamed
+
+
+def _aliased_source(node: exp.Table, source: _Source) -> _Source:
+    """``source`` under the column alias list on a table reference, if any.
+
+    ``FROM t AS r(b, a)`` renames ``t``'s columns by position, so ``r.b`` holds
+    what ``t``'s first column holds. A CTE's outputs are in order and take the
+    rule of :func:`_declared_columns`. A cached table's columns are not known to
+    be in the table's own order (the profile keeps no ordinal), so a position
+    cannot be trusted there: every name, new or old, carries every column's
+    taint, which keeps a PII column held under whatever it is renamed to.
+    """
+
+    alias = node.args.get("alias")
+    columns = alias.args.get("columns") if alias is not None else None
+    if not columns:
+        return source
+    if not isinstance(source, Dataset):
+        return _rename_columns(columns, source)
+    outputs = {c.name.lower(): _column_taint(source, c.name) for c in source.columns}
+    everything = set().union(*outputs.values())
+    names = [identifier.name.lower() for identifier in columns]
+    return {name: set(everything) for name in (*names, *outputs)}
 
 
 def _recursive_cte_seed(
@@ -1175,9 +1205,12 @@ def _resolve_sources(
         if isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier):
             dotted = ".".join(p for p in (node.catalog, node.db, node.name) if p)
             if node.name.lower() in env and not (node.catalog or node.db):
-                sources[alias] = env[node.name.lower()]  # a CTE shadows tables
+                # a CTE shadows tables
+                sources[alias] = _aliased_source(node, env[node.name.lower()])
                 continue
-            sources[alias] = _resolve_dataset(dotted, known, tables)
+            sources[alias] = _aliased_source(
+                node, _resolve_dataset(dotted, known, tables)
+            )
         elif isinstance(node, exp.Subquery):
             merged = env | sources
             sources[alias] = _query_outputs(node.this, merged, known, tables, dialect)

@@ -358,6 +358,82 @@ def test_ordinary_cte_declared_columns_rename_by_position(cache: DexCache):
     assert inspect_query(sql.format(column="b"), cache, LIMITS).sql
 
 
+def test_recursive_reference_applies_its_column_alias_list(cache: DexCache):
+    """`chain AS c(b, a, n)` renames the CTE's columns by position, so `c.a`
+    holds `chain.b`, which holds NAME, and PII reaches `a` on the next pass."""
+
+    sql = """
+    WITH RECURSIVE chain(a, b, n) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b, 0 AS n FROM RAW_HOSTS
+      UNION ALL
+      SELECT c.a, c.b, c.n + 1 FROM chain AS c(b, a, n) WHERE c.n < 1
+    )
+    SELECT {column} FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert "PII-flagged" in _refusal(sql.format(column="b"), cache)
+    assert inspect_query(sql.format(column="n"), cache, LIMITS).sql
+
+
+def test_recursive_reference_with_an_identity_alias_list_keeps_clean_columns(
+    cache: DexCache,
+):
+    """An alias list that keeps the order moves no taint, so `a` stays clear."""
+
+    sql = """
+    WITH RECURSIVE chain(a, b) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+      UNION ALL
+      SELECT c.a, c.b FROM chain AS c(a, b) WHERE FALSE
+    )
+    SELECT a FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_HOSTS"]
+
+
+def test_cte_reference_applies_its_column_alias_list(cache: DexCache):
+    """`FROM t AS r(b, a)` names t's columns by position, so `r.a` holds `t.b`."""
+
+    sql = """
+    WITH t(a, b) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+    )
+    SELECT r.{column} FROM t AS r(b, a)
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert inspect_query(sql.format(column="b"), cache, LIMITS).sql
+
+
+def test_cte_reference_alias_list_of_a_different_length_is_conservative(
+    cache: DexCache,
+):
+    """A list that does not match the CTE's width cannot be paired by position,
+    so every column carries every taint."""
+
+    sql = """
+    WITH t(a, b) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+    )
+    SELECT r.x FROM t AS r(x)
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_table_reference_alias_list_keeps_pii_held_under_any_name(cache: DexCache):
+    """The cache does not record a table's column order, so a reordered list on
+    a table cannot be paired by position: each name, new or old, stays held."""
+
+    for column in ("name", "id"):
+        sql = "SELECT t.{column} FROM RAW_HOSTS AS t(name, id)"
+        assert "PII-flagged" in _refusal(sql.format(column=column), cache)
+    assert "PII-flagged" in _refusal("SELECT NAME FROM RAW_HOSTS AS t(id, name)", cache)
+
+
+def test_table_reference_alias_list_on_a_cleared_table_is_allowed(cache: DexCache):
+    inspected = inspect_query("SELECT t.a FROM RAW_LISTINGS AS t(a, b)", cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+
+
 def test_inner_cte_shadowing_the_recursive_name_is_not_a_self_reference(
     cache: DexCache,
 ):
