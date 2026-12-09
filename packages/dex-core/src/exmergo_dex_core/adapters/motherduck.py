@@ -153,8 +153,8 @@ class MotherDuckAdapter(DuckDBAdapter):
         params: list[str] = [self.target.database, *pricing.HIDDEN_SCHEMAS]
         schemas = self._schemas()
         if schemas:
-            clause += f" AND schema_name IN ({', '.join('?' for _ in schemas)})"
-            params.extend(schemas)
+            clause += f" AND lower(schema_name) IN ({', '.join('?' for _ in schemas)})"
+            params.extend(schema.lower() for schema in schemas)
         return clause, params
 
     # --- catalog -----------------------------------------------------------

@@ -654,6 +654,111 @@ def test_a_custom_path_git_does_not_ignore_is_refused(tmp_path, source):
         _engine(repo).mirror(attach_target=str(source))
     assert not (repo / "data" / f"{DATABASE}.duckdb").exists()
     (repo / ".gitignore").write_text(
-        f"data/{DATABASE}.duckdb\ndata/.{DATABASE}.*\ndata/{DATABASE}.mirror.json\n"
+        f"data/{DATABASE}.duckdb*\ndata/.{DATABASE}.*\ndata/{DATABASE}.mirror.json\n"
     )
     assert _engine(repo).mirror(attach_target=str(source)).data()["mode"] == "created"
+
+
+def _git_repo(tmp_path: Path, **kwargs) -> Path:
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    repo = _repo(tmp_path, **kwargs)
+    (repo / ".git").rmdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)  # noqa: S603, S607
+    return repo
+
+
+def test_a_default_folder_whose_own_gitignore_does_not_cover_it_is_refused(
+    tmp_path, source
+):
+    repo = _git_repo(tmp_path)
+    folder = repo / ".dex" / "mirror"
+    folder.mkdir(parents=True)
+    (folder / ".gitignore").write_text("other.duckdb\n")
+    with pytest.raises(writer.MirrorRequestError, match="not ignored by git"):
+        _engine(repo).mirror(attach_target=str(source))
+    assert (folder / ".gitignore").read_text() == "other.duckdb\n"
+
+
+def test_a_tracked_mirror_is_refused_even_when_ignored(tmp_path, source):
+    import subprocess
+
+    repo = _git_repo(tmp_path)
+    _engine(repo).mirror(attach_target=str(source))
+    tracked = ["git", "-C", str(repo), "add", "-f", f".dex/mirror/{DATABASE}.duckdb"]
+    subprocess.run(tracked, check=True)  # noqa: S603
+    with pytest.raises(writer.MirrorRequestError, match="tracked by git"):
+        _engine(repo).mirror(attach_target=str(source))
+
+
+def test_a_nested_project_is_checked_against_the_enclosing_worktree(tmp_path, source):
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    subprocess.run(["git", "init", "-q", str(outer)], check=True)  # noqa: S603, S607
+    repo = _repo(outer)
+    (repo / ".git").rmdir()
+    config = repo / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text().replace(
+            "  schemas: [shop]\n",
+            f"  schemas: [shop]\n  mirror: {{path: data/{DATABASE}.duckdb}}\n",
+        )
+    )
+    with pytest.raises(writer.MirrorRequestError, match="not ignored by git"):
+        _engine(repo).mirror(attach_target=str(source))
+
+
+def test_scope_matches_schemas_whatever_their_case(tmp_path, source):
+    repo = _repo(tmp_path)
+    data = _engine(repo, scopes=["SHOP"]).mirror(attach_target=str(source)).data()
+    assert data["object_count"] == 2
+
+
+def test_an_empty_schema_in_scope_is_not_a_typo(tmp_path, source):
+    connection = duckdb.connect(str(source))
+    connection.execute("CREATE SCHEMA empty")
+    connection.close()
+    repo = _repo(tmp_path)
+    config = repo / ".dex" / "config.yml"
+    config.write_text(config.read_text().replace("[shop]", "[shop, empty]"))
+    result = _engine(repo, scopes=["empty"]).mirror(attach_target=str(source))
+    assert result.data()["object_count"] == 0
+    assert any("hold no table" in note for note in result.notes)
+
+
+def test_a_lock_symlink_is_refused(tmp_path, source):
+    repo = _repo(tmp_path)
+    folder = repo / ".dex" / "mirror"
+    folder.mkdir(parents=True)
+    outside = tmp_path / "planted.lock"
+    (folder / f".{DATABASE}.lock").symlink_to(outside)
+    with pytest.raises(writer.MirrorGuardError, match="symlink"):
+        _engine(repo).mirror(attach_target=str(source))
+    assert not outside.exists()
+
+
+def test_a_failure_after_a_copy_reports_its_spend(tmp_path, source, monkeypatch):
+    repo = _repo(tmp_path)
+    real = writer.copy_table
+    calls = []
+
+    def second_fails(connection, statement, cap_seconds):
+        calls.append(statement)
+        if len(calls) == 2:
+            raise RuntimeError("network")
+        return real(connection, statement, cap_seconds)
+
+    monkeypatch.setattr(writer, "copy_table", second_fails)
+    engine = _engine(repo)
+    with pytest.raises(writer.MirrorRequestError):
+        engine.mirror(attach_target=str(source))
+    spend = engine.settled_spend()
+    assert spend is not None and spend["seconds_billed"] >= 1.0

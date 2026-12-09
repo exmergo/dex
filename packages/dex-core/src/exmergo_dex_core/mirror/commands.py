@@ -207,41 +207,59 @@ def _prepare_directory(root: Path, destination: Path) -> bool:
 
 
 def _require_ignored(root: Path, destination: Path, rel: str) -> None:
-    """A mirror outside Dex's own ``.dex/mirror/`` (whose ``.gitignore`` Dex
-    writes) must already be ignored by git, so the copy, its partial files and
-    its sidecar can never be staged. Dex never edits the user's ignore rules,
-    so it refuses and names the rule to add. Outside a git work tree there is
-    nothing to stage, and nothing to check."""
+    """Every file the mirror writes (the copy, its partial file and that file's
+    write-ahead log, the sidecar and its staged copy, the lock) must be ignored
+    by git and none may be tracked, so data can never be staged. Checked for the
+    default ``.dex/mirror/`` too, where Dex writes a ``.gitignore`` of ``*`` only
+    when none exists. Dex never edits the user's ignore rules, so it refuses and
+    names the rule to add. Outside a git work tree there is nothing to stage."""
 
-    if destination.parent == (root / ".dex" / "mirror").resolve():
-        return
     import shutil
     import subprocess
 
     git = shutil.which("git")
-    if git is None or not (root / ".git").exists():
+    if git is None:
+        return
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [git, "-C", str(root), *args], capture_output=True, text=True, check=False
+        )
+
+    inside = run("rev-parse", "--is-inside-work-tree")
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
         return
     stem = destination.name.removesuffix(".duckdb")
+    partial = writer.partial_path(destination)
+    sidecar = _sidecar(destination)
     probes = [
         destination,
-        destination.with_name(f".{stem}.partial-0.duckdb"),
-        destination.with_name(stem + SIDECAR_SUFFIX),
+        destination.with_name(destination.name + ".wal"),
+        partial,
+        partial.with_name(partial.name + ".wal"),
+        sidecar,
+        sidecar.with_name(f".{sidecar.name}.0000abcd"),
+        destination.with_name(f".{stem}.lock"),
     ]
+    folder = destination.parent.relative_to(root).as_posix()
+    rules = (
+        f"`{folder}/{stem}.duckdb*`, `{folder}/{stem}{SIDECAR_SUFFIX}` and "
+        f"`{folder}/.{stem}.*`"
+    )
     for probe in probes:
-        ignored = subprocess.run(  # noqa: S603
-            [git, "-C", str(root), "check-ignore", "-q", "--no-index", str(probe)],
-            capture_output=True,
-            check=False,
-        )
-        if ignored.returncode != 0:
-            folder = destination.parent.relative_to(root).as_posix()
+        if run("check-ignore", "-q", "--no-index", str(probe)).returncode != 0:
             raise writer.MirrorRequestError(
-                f"motherduck.mirror.path ({rel}) is not ignored by git, so the "
-                "copy, its partial files and its sidecar could be committed with "
-                "the data in them. Add an ignore rule for them (for example "
-                f"`{folder}/{stem}.duckdb`, `{folder}/.{stem}.partial-*` and "
-                f"`{folder}/{stem}{SIDECAR_SUFFIX}`), or keep the default under "
-                ".dex/mirror/, which dex ignores itself"
+                f"{probe.relative_to(root).as_posix()}, a file dex mirror writes "
+                f"for {rel}, is not ignored by git, so it could be committed with "
+                f"the data in it. Add ignore rules for {rules}, or keep the default "
+                "under .dex/mirror/ with its own .gitignore of '*'"
+            )
+    for tracked in (destination, sidecar):
+        if run("ls-files", "--error-unmatch", str(tracked)).returncode == 0:
+            raise writer.MirrorRequestError(
+                f"{tracked.relative_to(root).as_posix()} is tracked by git, so a "
+                "refresh would put copied data into a tracked file whatever the "
+                "ignore rules say. Untrack it (git rm --cached) and run again"
             )
 
 
@@ -320,7 +338,8 @@ def _narrowed(target: Any, scopes: list[str] | None) -> list[str]:
     narrowed = motherduck_scopes(target, scopes)
     if not narrowed:
         return list(target.schemas)
-    outside = [s for s in narrowed if target.schemas and s not in target.schemas]
+    allowed = {s.lower() for s in target.schemas}
+    outside = [s for s in narrowed if allowed and s.lower() not in allowed]
     if outside:
         raise ScopeError(
             f"scope {', '.join(repr(s) for s in outside)} is outside the committed "
@@ -466,12 +485,12 @@ def _copy_and_publish(
                 "be attached to the workspace under an alias)"
             ) from None
         found = inventory(connection, target.database, schemas)
-        missing = [s for s in schemas if s not in found.schemas_found]
+        missing = [s for s in schemas if s.lower() not in found.schemas_present]
         if explicit and missing:
             raise writer.MirrorRequestError(
                 f"--scope {', '.join(missing)} names no schema of {target.database} "
                 "this token can see; nothing was copied or replaced. Schemas found: "
-                f"{', '.join(sorted(found.schemas_found)) or 'none'}"
+                f"{', '.join(sorted(found.schemas_present.values())) or 'none'}"
             )
         estimate = price(
             found.tables,
@@ -489,6 +508,7 @@ def _copy_and_publish(
             estimate.lines.get(t.identifier(target.database), 0.0) for t in found.tables
         ]
         charged = 0.0
+        billed = 0.0
         for index, table in enumerate(found.tables):
             identifier = table.identifier(target.database)
             line = lines[index]
@@ -504,7 +524,12 @@ def _copy_and_publish(
                 gate.charge(line)
                 extra = 0.0
             charged += line + extra
-            cap = gate.statement_cap(unit="compute-second", reserve=tail)
+            cap: float | None = gate.statement_cap(unit="compute-second", reserve=tail)
+            if cap is not None and ceiling is not None:
+                # The gate hands servers whole seconds, rounded up; a client
+                # watchdog can honour the fraction, so it never runs past what
+                # the ceiling leaves after the tail.
+                cap = min(cap, max(0.001, ceiling - billed - tail))
             statement, select = copy_statement(table, local)
             billed_started = True
             try:
@@ -536,6 +561,7 @@ def _copy_and_publish(
             gate.record_billed(
                 _billed(seconds, target.instance), job_id=identifier, statement=select
             )
+            billed += _billed(seconds, target.instance)
             tables_out.append(
                 {
                     "identifier": identifier,
@@ -578,17 +604,24 @@ def _copy_and_publish(
                         "nothing was replaced. Run dex mirror again once it closes"
                     ) from None
                 raise
-        _write_sidecar(
-            destination,
-            {
-                "mirror_id": mirror_id,
-                "database": target.database,
-                "path": rel,
-                "schemas": sorted(found.schemas_found),
-                "refreshed_at": refreshed_at,
-            },
-        )
+        record = {
+            "mirror_id": mirror_id,
+            "database": target.database,
+            "path": rel,
+            "schemas": sorted(found.schemas_found),
+            "refreshed_at": refreshed_at,
+        }
+        # On creation the ownership record goes first, so a published database
+        # always has one and a failed write leaves a retry that works. On a
+        # refresh the record already names this mirror, and it is rewritten only
+        # once the new copy is in place, so its refreshed_at never describes a
+        # copy that was not installed.
+        first = not destination.exists()
+        if first:
+            _write_sidecar(destination, record)
         writer.swap(partial, destination)
+        if not first:
+            _write_sidecar(destination, record)
     except BaseException:
         if connection is not None:
             with contextlib.suppress(Exception):
@@ -598,6 +631,9 @@ def _copy_and_publish(
             _bill_tail(gate, target, sum(float(t["seconds"]) for t in tables_out))
         with contextlib.suppress(Exception):
             gate.settle()
+            # The engine has no adapter gate to read this from, so the error
+            # envelope would otherwise report no spend for work that billed.
+            engine._last_spend = gate.spend_summary()
         raise
     return found, tables_out, refreshed_at, shim
 
@@ -643,7 +679,13 @@ def run_mirror(
             mirror_id=mirror_id,
         )
     found, tables_out, refreshed_at, shim = published
-    missing = [s for s in schemas if s not in found.schemas_found]
+    missing = [s for s in schemas if s.lower() not in found.schemas_present]
+    empty = [
+        s
+        for s in schemas
+        if s.lower() in found.schemas_present
+        and s.lower() not in {f.lower() for f in found.schemas_found}
+    ]
 
     identifiers = {t["identifier"] for t in tables_out}
     pii = _pii_columns(engine, identifiers)
@@ -661,8 +703,13 @@ def run_mirror(
         )
     if missing:
         warnings.append(
-            f"schema(s) {', '.join(missing)} in the allowlist hold no table or view "
-            f"in {target.database}"
+            f"schema(s) {', '.join(missing)} in the allowlist are not in "
+            f"{target.database} as this token sees it"
+        )
+    if empty:
+        notes.append(
+            f"schema(s) {', '.join(empty)} exist in {target.database} and hold no "
+            "table to copy"
         )
     if dev_count:
         warnings.append(

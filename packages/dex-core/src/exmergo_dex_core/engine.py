@@ -1120,6 +1120,7 @@ class DexEngine:
         # first lets the rename land (Windows refuses a file held open) and the
         # next command reopen the refreshed file rather than the old one.
         self.close()
+        self._last_spend = None
         return run_mirror(self, attach_target=attach_target)
 
     # --- explore --------------------------------------------------------------

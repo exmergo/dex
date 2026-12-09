@@ -51,6 +51,9 @@ class MirrorInventory:
     tables: list[MirrorTable] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)
     schemas_found: set[str] = field(default_factory=set)
+    #: Every schema of the source this token can see, tables or not, by the
+    #: spelling the catalog keeps, keyed lowercase.
+    schemas_present: dict[str, str] = field(default_factory=dict)
 
 
 def _quote(name: str) -> str:
@@ -66,10 +69,15 @@ def inventory(connection: Any, database: str, schemas: list[str]) -> MirrorInven
         f"({', '.join('?' for _ in hidden)})"
     )
     params: list[Any] = [SOURCE_ALIAS, *hidden]
-    if schemas:
-        where += f" AND schema_name IN ({', '.join('?' for _ in schemas)})"
-        params += schemas
     result = MirrorInventory()
+    for (name,) in connection.execute(
+        "SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?",
+        [SOURCE_ALIAS],
+    ).fetchall():
+        result.schemas_present[str(name).lower()] = str(name)
+    if schemas:
+        where += f" AND lower(schema_name) IN ({', '.join('?' for _ in schemas)})"
+        params += [schema.lower() for schema in schemas]
     rows = connection.execute(
         "SELECT schema_name, table_name, estimated_size, column_count "  # noqa: S608
         f"FROM duckdb_tables() WHERE {where} ORDER BY schema_name, table_name",

@@ -702,10 +702,12 @@ def mirror_path(config: DexConfig, repo_root: str | Path) -> Path | None:
 
 
 def mirror_refreshed_at(config: DexConfig, repo_root: str | Path) -> str | None:
-    """When the mirror was last refreshed, from its sidecar, or None."""
+    """When the installed mirror was last refreshed, from its sidecar, or None.
+    The sidecar is rewritten only after a refresh is installed, so it describes
+    the file in place; with no file in place there is nothing to report."""
 
     path = mirror_path(config, repo_root)
-    if path is None:
+    if path is None or not path.is_file():
         return None
     sidecar = path.with_name(path.name.removesuffix(".duckdb") + ".mirror.json")
     try:

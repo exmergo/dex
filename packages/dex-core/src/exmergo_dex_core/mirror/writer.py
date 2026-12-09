@@ -138,23 +138,36 @@ def ensure_schemas(connection: Any, catalog: str, schemas: Iterable[str]) -> Non
 def exclusive(destination: Path) -> Iterator[None]:
     """Hold an exclusive lock for one mirror, so two ``dex mirror`` runs never
     interleave their ownership checks and publication. A second run refuses
-    rather than waits: it would only copy the same data again."""
+    rather than waits: it would only copy the same data again. The lock file is
+    opened without following a symlink, and the lock is the store's own
+    cross-platform one (``flock`` on POSIX, ``msvcrt`` on Windows)."""
+
+    from ..storage.filesystem import _lock_descriptor, _unlock_descriptor
 
     lock = destination.with_name(f".{destination.name.removesuffix('.duckdb')}.lock")
-    handle = lock.open("a+")
+    if lock.is_symlink():
+        raise MirrorGuardError(
+            f"{lock.name} is a symlink; dex mirror locks only a regular file of its own"
+        )
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     try:
-        try:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except ImportError:  # Windows: no advisory lock; the rename still guards
-            pass
-        except OSError:
+        descriptor = os.open(lock, flags, 0o644)
+    except OSError:
+        raise MirrorGuardError(
+            f"could not open {lock.name} to lock the mirror; nothing was copied"
+        ) from None
+    handle = os.fdopen(descriptor, "r+")
+    try:
+        if not _lock_descriptor(handle):
             raise MirrorGuardError(
                 f"another dex mirror of {destination.name} is running; let it "
                 "finish, then run this again if it is still needed"
-            ) from None
-        yield
+            )
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                _unlock_descriptor(handle)
     finally:
         handle.close()
 
