@@ -61,6 +61,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -141,6 +142,11 @@ JOB_RUN_ID_ENV = "JOB_RUN_ID"
 
 _LOG = logging.getLogger(__name__)
 
+#: The cached properties ``DbtProjectComponent`` builds from ``project``: its
+#: project manager and the project it returns. A run's dbt resource and the
+#: definitions are built from the first.
+_PROJECT_CACHES = ("_project_manager", "dbt_project")
+
 #: The environment variable that pins values-free mode for every Dex call.
 RESULT_MODE_ENV = "DEX_RESULT_MODE"
 
@@ -198,7 +204,7 @@ _REFUSALS = {
         "attribute `{where}` reads an environment variable this component does "
         "not allow: a template reads a DEX_ or DBT_ variable that is not "
         "credential-like, and a credential is read where it is used, never "
-        "through defs.yaml"
+        "through {file}"
     ),
     "env_attribute": (
         "attribute `{where}` reads an environment variable; a template may read "
@@ -206,70 +212,86 @@ _REFUSALS = {
         "paths"
     ),
     "file_key": (
-        "defs.yaml holds `{where}`; the Dex component takes `type` and "
+        "{file} holds `{where}`; the Dex component takes `type` and "
         "`attributes` only, so nothing applies a condition, a policy or a "
         "template variable beside dex_schedule.yml"
     ),
     "alias_cycle": (
-        "defs.yaml has a value that contains itself through a YAML alias; a "
+        "{file} has a value that contains itself through a YAML alias; a "
         "component file is a tree"
     ),
     "too_large": (
-        "defs.yaml expands, through YAML aliases, to more than "
+        "{file} expands, through YAML aliases, to more than "
         f"{MAX_EXPANDED_VALUES} values in `{{where}}`; a component file is far "
         "smaller"
     ),
     "too_deep": (
-        f"defs.yaml nests deeper than {MAX_NESTING_DEPTH} levels in "
+        f"{{file}} nests deeper than {MAX_NESTING_DEPTH} levels in "
         "`{where}`, aliases followed; a component file is far shallower"
     ),
 }
 
+#: The name a refusal gives the component file where none was read.
+_DEFAULT_COMPONENT_FILE = "defs.yaml"
 
-def _refuse(problem: TemplateProblem) -> None:
+
+def _refuse(problem: TemplateProblem, file: str = _DEFAULT_COMPONENT_FILE) -> None:
     raise DexComponentError(
         _REFUSALS[problem.code].format(
-            where=problem.where, attributes=", ".join(ENV_TEMPLATE_ATTRIBUTES)
+            where=problem.where,
+            attributes=", ".join(ENV_TEMPLATE_ATTRIBUTES),
+            file=file,
         )
     )
 
 
-def _component_file(context: Any) -> list[dict[str, Any]]:
-    """The documents of the ``defs.yaml`` the component is loaded from, or none
-    where it is constructed some other way."""
+def _component_file(context: Any) -> tuple[str, list[dict[str, Any]]]:
+    """The name and documents of the component file the component is loaded
+    from, or none where it is constructed some other way.
+
+    The file is the one Dagster loads, found by Dagster's own lookup: it
+    reads ``defs.yaml``, ``defs.yml`` or the deprecated ``component.yaml``,
+    whichever it finds first, so a refusal here reads the same file.
+    """
+
+    from dagster.components.core.defs_module import find_defs_or_component_yaml
 
     try:
         path = Path(context.path)
     except Exception:  # a load with no component file behind it
-        return []
+        return _DEFAULT_COMPONENT_FILE, []
     if path.is_dir():
-        path = path / "defs.yaml"
+        found = find_defs_or_component_yaml(path)
+        if found is None:
+            return _DEFAULT_COMPONENT_FILE, []
+        path = found
     if not path.is_file():
-        return []
+        return _DEFAULT_COMPONENT_FILE, []
     try:
         documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
     except (OSError, yaml.YAMLError):
-        return []  # Dagster reads the same file, and refuses it in its own words
-    return [d for d in documents if isinstance(d, dict)]
+        # Dagster reads the same file, and refuses it in its own words.
+        return path.name, []
+    return path.name, [d for d in documents if isinstance(d, dict)]
 
 
-def _refuse_component_file(documents: list[dict[str, Any]]) -> None:
+def _refuse_component_file(documents: list[dict[str, Any]], file: str) -> None:
     """Refuse the first thing the shared rule refuses in the component file:
     a ``post_processing`` or ``template_vars_module``, then a template."""
 
     for document in documents:
         for problem in component_file_problems(document, first=True):
-            _refuse(problem)
+            _refuse(problem, file)
 
 
-def _refuse_templates(attributes: Any) -> None:
-    """Every template in ``defs.yaml``'s attributes is one the shared rule
-    allows. Checked before Dagster renders anything, and no refusal repeats the
-    text it refused."""
+def _refuse_templates(attributes: Any, file: str) -> None:
+    """Every template in the component file's attributes is one the shared
+    rule allows. Checked before Dagster renders anything, and no refusal
+    repeats the text it refused."""
 
     raw = attributes.model_dump() if hasattr(attributes, "model_dump") else attributes
     for problem in attribute_problems(raw, first=True):
-        _refuse(problem)
+        _refuse(problem, file)
 
 
 # --- the store -----------------------------------------------------------------------
@@ -289,9 +311,39 @@ def _store_options(store: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         raise DexComponentError(
             "attribute `store` names its backend: {backend: <name>, ...}"
         )
+    if not _BACKEND_NAME.fullmatch(backend.strip()):
+        raise DexComponentError(
+            "attribute `store.backend` is a backend's name (a shipped or "
+            "registered name, or module:attribute); what is written there is not "
+            "one, and may carry a credential, so it is not repeated. Set a "
+            "connection string in the environment and name the variable with an "
+            "option ending in _env"
+        )
     options = {str(k): v for k, v in store.items() if k != "backend"}
     _refuse_store_credentials(options, "store")
     return backend.strip(), options
+
+
+#: A backend's name as the store resolver reads one: a shipped or registered
+#: name, or ``module:attribute``. A connection string is none of these.
+_BACKEND_NAME = re.compile(r"[A-Za-z0-9_.\-]+(?::[A-Za-z_][A-Za-z0-9_.]*)?")
+
+
+def _known_backend(backend: str) -> bool:
+    """Whether a refusal may name ``backend``: a backend dex ships, one an
+    installed package registers, or a ``module:attribute`` whose module
+    imported. Anything else may be a credential written as a name."""
+
+    from importlib.metadata import entry_points
+
+    from ..storage.resolver import ENTRY_POINT_GROUP, SHIPPED
+
+    if backend in SHIPPED:
+        return True
+    module, colon, _ = backend.partition(":")
+    if colon:
+        return module in sys.modules
+    return any(e.name == backend for e in entry_points(group=ENTRY_POINT_GROUP))
 
 
 #: Text that reads as a connection string, which carries its credential: a URL
@@ -409,8 +461,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> "DexDbtProjectComponent":
         # The whole component file, not only the attributes Dagster hands over:
         # `post_processing` is resolved by Dagster itself, with the same scope.
-        _refuse_component_file(_component_file(context))
-        _refuse_templates(attributes)
+        file, documents = _component_file(context)
+        _refuse_component_file(documents, file)
+        _refuse_templates(attributes, file)
         component = super().load(attributes, context)
         component._prepare(load_mode())
         return component
@@ -454,6 +507,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self._root = root
         self._mode = mode
         self.project = DbtProjectArgsManager(replace(manager.args, target=target))
+        # DbtProjectComponent builds its project manager, and the project that
+        # manager returns, from `project` the first time either is read, and
+        # caches both; Dagster reads the manager before this runs, for the
+        # state key. The definitions and every run take the project from that
+        # cache, so it is dropped here and rebuilt from the project carrying
+        # the target checked above.
+        for cached in _PROJECT_CACHES:
+            self.__dict__.pop(cached, None)
         self.engine = self._build_engine(config, root, mode)
 
     def _build_engine(self, config: DexConfig, root: Path, mode: str) -> "DexEngine":
@@ -487,8 +548,12 @@ class DexDbtProjectComponent(DbtProjectComponent):
             # A backend's own message may repeat an option it was handed. Raised
             # outside the handler, so the error does not even sit behind this one
             # as its context, where anything walking the chain would print it.
+            # The backend is named only where it is known to be one: the
+            # repository's cache.backend is not checked as the attribute is,
+            # and `user:secret` reads as module:attribute.
+            named = f" '{backend}'" if _known_backend(backend) else ""
             raise DexComponentError(
-                f"the store backend '{backend}' refused to build ({refused}); its "
+                f"the store backend{named} refused to build ({refused}); its "
                 "message is withheld, since it may repeat an option. Build it with "
                 "the same options outside Dagster to read it"
             )
@@ -588,9 +653,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
     def _source_key(
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
     ) -> dg.AssetKey:
-        return DbtProjectComponent.get_asset_spec(
-            self, manifest, unique_id, project
-        ).key
+        """A source's key as the models' dependencies carry it: through the
+        component's translator, so a ``translation`` that changes keys (a
+        ``key_prefix``) changes this one too."""
+
+        return self.translator.get_asset_spec(manifest, unique_id, project).key
 
     def _apply(
         self, manifest: Mapping[str, Any], project: DbtProject | None
@@ -660,6 +727,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
     ) -> dg.AssetSpec:
         spec = super().get_asset_spec(manifest, unique_id, project)
+        if unique_id in manifest.get("sources", {}):
+            # No entry applies anything to a source, and the schedule's own
+            # source keys are read through here (_source_key), so a source never
+            # reaches the entries.
+            return spec
         found = self._applied_for(manifest, project).get(unique_id)
         if found is None:
             return spec
