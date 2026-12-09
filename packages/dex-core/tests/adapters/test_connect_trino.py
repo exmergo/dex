@@ -820,6 +820,23 @@ def test_a_schema_the_listing_cannot_see_is_not_covered(
     assert adapter.listing_covered("memory.hidden") is False
 
 
+def test_coverage_is_the_schema_list_the_listing_itself_read(
+    fake_trino_connection,
+):
+    """#1661: a catalog-wide listing's coverage is the schema list that read
+    saw, not a later enumeration. A schema granted after the listing ran was
+    never enumerated by it, so a cached relation there keeps its entry even
+    though a fresh schemata read would now name the schema."""
+
+    adapter = make_adapter(fake_trino_connection)
+    adapter.list_objects()
+    # The schema becomes visible only after the listing read memory's schemas.
+    fake_trino_connection.empty_schemas.setdefault("memory", []).append("lategrant")
+
+    assert adapter.listing_covered("memory.lategrant") is False
+    assert adapter.listing_covered("memory.shop") is True
+
+
 def test_a_nonexistent_catalog_scope_is_refused_and_names_what_exists(
     fake_trino_connection,
 ):
