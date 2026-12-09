@@ -76,6 +76,7 @@ _EXPORTS = {
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
     "DagsterDependencyError": "dagster_dependency",
+    "DiagnoseCodesError": "maintain.diagnosis_codes",
     "Dataset": "cache",
     "DeclarationError": "transform.declarations",
     "DemoDependencyError": "demo",
@@ -85,6 +86,7 @@ _EXPORTS = {
     "DexCache": "cache",
     "DexConfig": "config",
     "DexEngine": "engine",
+    "DexComponentError": "orchestration_templates",
     "DexError": "errors",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
@@ -131,6 +133,7 @@ _EXPORTS = {
     "UndeclaredPopulationChangeError": "errors",
     "Result": "results",
     "ScaffoldError": "transform.scaffold",
+    "ScheduleFileError": "orchestration_schedule",
     "ScaffoldPrerequisiteError": "transform.scaffold",
     "ScopeError": "connect",
     "SlayerDependencyError": "slayer.dependency",
@@ -219,6 +222,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
     from .maintain.dagster_runs import QueryNotAllowedError
+    from .maintain.diagnosis_codes import DiagnoseCodesError
     from .maintain.elementary_layouts import ElementaryLayoutError
     from .maintain.elementary_refusals import ElementaryReadError
     from .maintain.incidents import FoldInputError
@@ -226,6 +230,8 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .metric_views.dependency import MetricViewDependencyError
     from .metric_views.ossie_bridge import ConversionError
     from .onboarding import SetupResult
+    from .orchestration_schedule import ScheduleFileError
+    from .orchestration_templates import DexComponentError
     from .ossie.loader import OssieDependencyError
     from .results import (
         BudgetExhaustedError,
@@ -311,9 +317,11 @@ __all__ = [
     "DemoPathError",
     "DemoTargetExistsError",
     "DexCache",
+    "DexComponentError",
     "DexConfig",
     "DexEngine",
     "DexError",
+    "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
     "ElementaryLayoutError",
@@ -357,6 +365,7 @@ __all__ = [
     "ResultMode",
     "ScaffoldError",
     "ScaffoldPrerequisiteError",
+    "ScheduleFileError",
     "ScopeError",
     "SemanticBackendError",
     "SemanticLayerError",

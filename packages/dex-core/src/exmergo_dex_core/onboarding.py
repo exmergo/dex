@@ -23,6 +23,7 @@ from .dbt_project import (
     discover_projects,
     resolve_target,
     target_identifiers,
+    target_names,
     write_project_file,
 )
 from .diffs import file_diff
@@ -69,6 +70,10 @@ class SetupResult(Result):
     # The Elementary package on the selected project (#1464): what it declares
     # and installs, and what init did about it. None with no dbt project.
     elementary: dict[str, Any] | None = None
+    # dbt_prod_target read off the profile's output names (#1658): `proposed`
+    # with the command that sets it, or `unresolved` listing the candidates.
+    # None where it is already set or no output looks like production.
+    prod_target: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
         return self.model_dump(
@@ -653,6 +658,7 @@ def initialize(
         }
     ]
     if result.project_dir is not None:
+        _prod_target(config, root, result)
         _elementary(
             engine,
             config,
@@ -715,6 +721,90 @@ def initialize(
     else:
         _write(root, "README.md", readme, result)
     return result
+
+
+PROD_TARGET_COMMENT = (
+    "The dbt target production runs use. dex never builds on it: every guarded "
+    "dbt call refuses it by name, and dex reads it to name the schemas "
+    "production builds in."
+)
+
+
+def _prod_target(config: DexConfig, root: Path, result: SetupResult) -> None:
+    """Propose ``dbt_prod_target`` from the profile's output names (#1658).
+
+    Only the names are read, never an output's fields, so no credential in the
+    profile reaches the envelope. A name looks like production when
+    ``transform build`` refuses it as one. With exactly one such output beside
+    the dev target, the proposal is the ``dex config set ... --comment`` that
+    sets it, which writes only on ``--confirm``; with several, each is listed
+    and none chosen. Both are non-blocking, and nothing is said where
+    ``dbt_prod_target`` is already set.
+    """
+
+    from shlex import quote
+
+    from .transform.build import _PROD_TARGET_NAMES
+
+    if config.dbt_prod_target or result.project_dir is None:
+        return
+    dev = (config.dbt_target or "dev").lower()
+    candidates = sorted(
+        name
+        for name in target_names(root / result.project_dir)
+        if name.lower() in _PROD_TARGET_NAMES and name.lower() != dev
+    )
+    if not candidates:
+        return
+    if len(candidates) > 1:
+        command = "dex config set dbt_prod_target '<the production target name>'"
+        result.prod_target = {
+            "status": "unresolved",
+            "reason_code": "several_candidates",
+            "candidates": candidates,
+            "command": command,
+        }
+        result.missing_inputs.append(
+            {
+                "name": "dbt_prod_target",
+                "blocking": False,
+                "choices": candidates,
+                "detail": (
+                    "the profile has several outputs that look like production "
+                    f"({', '.join(candidates)}); name the one production runs use"
+                ),
+                "command": command,
+            }
+        )
+        return
+    (name,) = candidates
+    command = (
+        f"dex config set dbt_prod_target {quote(name)} "
+        f"--comment {quote(PROD_TARGET_COMMENT)}"
+    )
+    result.prod_target = {"status": "proposed", "target": name, "command": command}
+    result.missing_inputs.append(
+        {
+            "name": "dbt_prod_target",
+            "blocking": False,
+            "detail": (
+                f"the profile output {name} looks like production; naming it "
+                "dbt_prod_target lets dex refuse it by name and read production's "
+                "schemas from it"
+            ),
+            "command": command,
+        }
+    )
+    result.next_steps.append(
+        {
+            "command": command,
+            "purpose": (
+                "propose dbt_prod_target as a diff to .dex/config.yml, with a "
+                "comment saying why it is there; nothing is written until the same "
+                "command runs again with --confirm"
+            ),
+        }
+    )
 
 
 def _elementary(
@@ -884,30 +974,40 @@ def _elementary_allowlist(
         planned_schema=install.SCHEMA if planned else None,
     )
     if isinstance(found, schema.Unresolved):
+        ask = found.ask
+        prod_target = result.prod_target or {}
+        proposed = prod_target.get("status") == "proposed"
+        naming = found.reason_code in (schema.PROD_UNSET, schema.PROD_TARGET_UNSET)
+        if proposed and naming:
+            # The dbt_prod_target init proposes (#1658) names production's
+            # profile output, which settles this too: one ask, not two.
+            ask = prod_target["command"]
         report["allowlist"] = {
             "status": "unresolved",
             "reason_code": found.reason_code,
             "field": f"{connector}.{field}",
             "detail": found.detail,
-            "command": found.ask,
+            "command": ask,
         }
         purpose = (
             "the schema the Elementary package writes in production is not known: "
             f"{found.detail}; dex maintain incidents reads the package's tables "
             f"only where {connector}.{field} reaches that schema"
         )
+        if proposed and naming:
+            purpose += "; confirm the proposed dbt_prod_target, then run dex init again"
         result.missing_inputs.append(
             {
                 "name": "elementary_schema",
                 "blocking": False,
                 "detail": purpose,
-                "command": found.ask,
+                "command": ask,
             }
         )
-        if found.ask:
+        if ask and ask not in [step["command"] for step in result.next_steps]:
             result.next_steps.append(
                 {
-                    "command": found.ask,
+                    "command": ask,
                     "purpose": (
                         "commit what production is named, then run dex init again "
                         "to get the allowlist entry"

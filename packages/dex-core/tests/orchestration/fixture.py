@@ -29,6 +29,18 @@ It needs no network and no credentials, by construction:
 | ``incremental`` | ``fct_shipments``, incremental with a ``{{ this }}`` watermark |
 | ``failing_test`` | the same unique test at ``error`` severity |
 | ``broken_defs`` | a ``defs.yaml`` with a misspelled ``project`` attribute |
+| ``scheduled`` | the Dex component, a ``dex_schedule.yml`` and a ``prod`` target |
+| ``scheduled_error`` | ``scheduled``, with the unique test at ``error`` severity |
+| ``dev_target`` | the Dex component pointed at Dex's dev target |
+| ``versioned`` | ``scheduled``, plus a versioned ``dim_customers`` and its consumer |
+
+The four ``scheduled`` variants load
+:class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
+dbt project, with ``order_item_lines`` reading ``stg_order_items`` so a blocking
+check has a child. ``prod`` is the deployment's target: the same warehouse as
+``dev``, under another name, since a deployment refuses to load on the dev
+target. ``dex_schedule.yml`` observes ``shipments`` and leaves ``orders``,
+which has no ``loaded_at_field``, unobserved.
 
 ``clean`` exists so a whole-project build succeeds: ``stg_order_items``' unique
 test fails on the demo's double-loaded batch, and ``failing_test`` is the same
@@ -84,6 +96,16 @@ SHIPMENTS_YML = "models/staging/stg_shipments.yml"
 SOURCES_YML = "models/staging/_sources.yml"
 DUPLICATED_KEY_TEST = "unique_stg_order_items_order_item_id"
 INCREMENTAL_MODEL = "fct_shipments"
+
+#: The Dex component's variants (#1720): its schedule file, at the Dagster
+#: project's root; the deployment's dbt target; the child of
+#: ``stg_order_items``; and the versioned model and its consumer.
+SCHEDULE = "dex_schedule.yml"
+GRAPH = "dex_schedule.graph.json"
+DEPLOY_TARGET = "prod"
+CHILD_MODEL = "order_item_lines"
+VERSIONED_MODEL = "dim_customers"
+VERSIONED_CONSUMER = "customer_count"
 
 #: How a rendered file can read the environment. A variant whose files do needs
 #: something set where it runs, which the fixture's CI job never has.
@@ -142,6 +164,12 @@ class OrchestrationFixture:
         ``orchestration.path``, as every later item reads it."""
 
         return self.root / self.config.orchestration.path
+
+    @property
+    def schedule(self) -> Path:
+        """The Dex component's ``dex_schedule.yml``, where a variant has one."""
+
+        return self.orchestration_dir / SCHEDULE
 
     @property
     def defs_yaml(self) -> Path:
@@ -373,6 +401,122 @@ def _broken_defs(dbt: Files, orchestration: Files) -> None:
     orchestration[path] = _dump(document)
 
 
+#: The Dex component's schedule file, at the Dagster project's root.
+SCHEDULE_TEXT = """\
+version: 1
+entries:
+  - model: stg_orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: Europe/Rome
+    evidence: {kind: default}
+  - model: stg_shipments
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: Europe/Rome
+    freshness:
+      kind: materialized_by
+      deadline_cron: "0 7 * * *"
+      lower_bound_delta: 2h
+    evidence: {kind: declaration, field: freshness.deadline, basis: business}
+  - model: stg_order_items
+    trigger: downstream
+    freshness:
+      kind: materialized_within
+      fail_window: 1d
+      warn_window: 12h
+    evidence: {kind: consumer}
+  - model: order_item_lines
+    trigger: on_cron
+    cron: "30 6 * * *"
+    tz: Europe/Rome
+    evidence: {kind: default}
+  - source: shop.shipments
+    trigger: observation
+    probe: {rung: metadata, column: loaded_at}
+    evidence: {kind: declaration, field: loaded_at_field}
+"""
+
+_VERSIONED_ENTRIES = """\
+  - model: dim_customers
+    trigger: downstream
+    evidence: {kind: consumer}
+  - model: customer_count
+    trigger: on_cron
+    cron: "0 6 * * *"
+    tz: UTC
+    evidence: {kind: default}
+"""
+
+
+def _dex_component(
+    dbt: Files, orchestration: Files, *, target: str = DEPLOY_TARGET
+) -> None:
+    """Swap the stock dbt component for the Dex one, with its schedule file, a
+    ``prod`` output beside ``dev``, and a child of ``stg_order_items``."""
+
+    profiles = yaml.safe_load(dbt["profiles.yml"])
+    for profile in profiles.values():
+        profile["outputs"][DEPLOY_TARGET] = dict(profile["outputs"]["dev"])
+    dbt["profiles.yml"] = _dump(profiles)
+    dbt[f"models/marts/{CHILD_MODEL}.sql"] = (
+        "select order_item_id, quantity\nfrom {{ ref('stg_order_items') }}\n"
+    )
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    project = document["attributes"]["project"]
+    project.pop("target")
+    document["type"] = "exmergo_dex_core.dagster.DexDbtProjectComponent"
+    document["attributes"] = {
+        "project": project,
+        "schedule": "{{ context.project_root }}/" + SCHEDULE,
+        "target": target,
+        "dbt_executable": document["attributes"]["dbt_executable"],
+    }
+    orchestration[path] = _dump(document)
+    orchestration[SCHEDULE] = SCHEDULE_TEXT
+
+
+def _scheduled(dbt: Files, orchestration: Files) -> None:
+    _dex_component(dbt, orchestration)
+
+
+def _scheduled_error(dbt: Files, orchestration: Files) -> None:
+    _dex_component(dbt, orchestration)
+    _set_key_test_severity(dbt, DUPLICATED_KEY_TEST, "error")
+
+
+def _dev_target(dbt: Files, orchestration: Files) -> None:
+    _dex_component(dbt, orchestration, target="dev")
+
+
+def _versioned(dbt: Files, orchestration: Files) -> None:
+    _dex_component(dbt, orchestration)
+    dbt[f"models/marts/{VERSIONED_MODEL}_v1.sql"] = (
+        "select distinct customer_id\nfrom {{ ref('stg_orders') }}\n"
+    )
+    dbt[f"models/marts/{VERSIONED_MODEL}_v2.sql"] = (
+        "select customer_id, count(*) as orders\nfrom {{ ref('stg_orders') }}\n"
+        "group by customer_id\n"
+    )
+    dbt[f"models/marts/{VERSIONED_MODEL}.yml"] = "version: 2\n\n" + _dump(
+        {
+            "models": [
+                {
+                    "name": VERSIONED_MODEL,
+                    "latest_version": 2,
+                    "columns": [{"name": "customer_id"}],
+                    "versions": [{"v": 1}, {"v": 2}],
+                }
+            ]
+        }
+    )
+    dbt[f"models/marts/{VERSIONED_CONSUMER}.sql"] = (
+        f"select count(*) as customers\nfrom {{{{ ref('{VERSIONED_MODEL}') }}}}\n"
+    )
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + _VERSIONED_ENTRIES
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -385,6 +529,14 @@ VARIANTS: tuple[Variant, ...] = (
     Variant("incremental", "fct_shipments, incremental on loaded_at", _incremental),
     Variant("failing_test", "an error-severity test the data fails", _failing_test),
     Variant("broken_defs", "a defs.yaml loading refuses", _broken_defs),
+    Variant("scheduled", "the Dex component applying dex_schedule.yml", _scheduled),
+    Variant(
+        "scheduled_error",
+        "the Dex component, an error-severity test the data fails",
+        _scheduled_error,
+    ),
+    Variant("dev_target", "the Dex component on Dex's dev target", _dev_target),
+    Variant("versioned", "the Dex component over a versioned model", _versioned),
 )
 
 NAMES: tuple[str, ...] = tuple(v.name for v in VARIANTS)

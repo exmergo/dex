@@ -13,7 +13,9 @@ name: Orchestration
 # On a pull request it runs only when the change touches what the fixture
 # exercises:
 #   - exmergo_dex_core/dagster/ and dagster_dependency.py: the Dagster runtime,
-#     where the dbt component (#1720) lands;
+#     where the dbt component (#1720) lives, and orchestration_schedule.py,
+#     the dex_schedule.yml reader it applies, and orchestration_templates.py,
+#     the defs.yaml rule it shares with transform classify;
 #   - transform/classify.py, which the hostile-input tests (#1743) exercise;
 #   - demo/: the warehouse and dbt project the fixture is built from;
 #   - config.py, which reads the orchestration block the fixture writes;
@@ -21,8 +23,9 @@ name: Orchestration
 #     the typed counts it returns, which the fixture's served instance proves;
 #   - the fixture, its tests, this workflow, and the dependency pins (a Dagster
 #     or dbt bump lands in pyproject.toml and uv.lock).
-# Each later item adds its own module here, and tests/test_orchestration_ci.py
-# holds the list.
+# Each later item adds its own module here (the diagnosis sensor's reduced
+# diagnosis and the incident read it hands its source to, #1730; the run-history
+# reader, #1731), and tests/test_orchestration_ci.py holds the list.
 #
 # A path filter leaves commits on main that never ran this job, so release.yml
 # also calls it, unconditionally, before anything is published.
@@ -32,11 +35,20 @@ on:
     paths:
       - "packages/dex-core/src/exmergo_dex_core/dagster/**"
       - "packages/dex-core/src/exmergo_dex_core/dagster_dependency.py"
+      - "packages/dex-core/src/exmergo_dex_core/orchestration_schedule.py"
+      - "packages/dex-core/src/exmergo_dex_core/orchestration_templates.py"
+      - "packages/dex-core/tests/test_orchestration_templates.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
       - "packages/dex-core/src/exmergo_dex_core/demo/**"
       - "packages/dex-core/src/exmergo_dex_core/config.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/dagster_runs.py"
       - "packages/dex-core/src/exmergo_dex_core/readings.py"
+      - "packages/dex-core/src/exmergo_dex_core/maintain/diagnose.py"
+      - "packages/dex-core/src/exmergo_dex_core/maintain/diagnose_kinds.py"
+      - "packages/dex-core/src/exmergo_dex_core/maintain/diagnosis_codes.py"
+      - "packages/dex-core/src/exmergo_dex_core/maintain/incident_sources.py"
+      - "packages/dex-core/src/exmergo_dex_core/values_free.py"
+      - "packages/dex-core/src/exmergo_dex_core/schemas/dagster-diagnosis.v1.json"
       - "packages/dex-core/tests/orchestration/**"
       - "packages/dex-core/tests/test_orchestration_ci.py"
       - "packages/dex-core/pyproject.toml"

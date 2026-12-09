@@ -47,7 +47,9 @@ aggregate over a single row is that row's value.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import TypeVar
 
@@ -127,6 +129,41 @@ ALLOWED_COMMANDS = frozenset(
         "feedback",
     }
 )
+
+# Commands no caller may run in the mode, but one library entry runs on its way to
+# a reduced result: `DexEngine.diagnose_codes` (#1730) runs `maintain diagnose`
+# and the incident read inside it, and returns only codes, counts and manifest
+# identifiers (`maintain.diagnosis_codes`), never the command's payload. They are
+# admitted only inside `reduced_scope`, which no CLI path opens.
+INTERNAL_COMMANDS = frozenset({"maintain diagnose", "maintain incidents"})
+
+_REDUCED: ContextVar[str | None] = ContextVar("dex_values_free_reduced", default=None)
+
+
+@contextmanager
+def reduced_scope(entry: str) -> Iterator[None]:
+    """Admit :data:`INTERNAL_COMMANDS` in the mode for the length of ``entry``.
+
+    For a library entry whose own result is reduced to codes by construction.
+    Only the command gate opens: every other rule of the mode (what a profile
+    writes to the cache, what the ledger records, what an error says, the
+    statement shapes ``explore query`` accepts) still keys off the engine's
+    pinned mode. A context variable, so a thread that did not open the scope is
+    not inside it.
+    """
+
+    token = _REDUCED.set(entry)
+    try:
+        yield
+    finally:
+        _REDUCED.reset(token)
+
+
+def in_reduced_scope() -> str | None:
+    """The library entry whose reduced scope is open here, or ``None``."""
+
+    return _REDUCED.get()
+
 
 # Keys `.dex/config.yml` might be expected to carry and never will: the mode is the
 # caller's to select, and the file is one an agent may have written. A file that
@@ -316,8 +353,11 @@ def parse_result_mode(value: str | ResultMode | None) -> ResultMode | None:
 def require_allowed(mode: ResultMode, command: str) -> None:
     """Refuse ``command`` in the mode unless it was reviewed for it."""
 
-    if mode is ResultMode.VALUES_FREE and command not in ALLOWED_COMMANDS:
-        raise ValuesFreeError(ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=command)
+    if mode is not ResultMode.VALUES_FREE or command in ALLOWED_COMMANDS:
+        return
+    if command in INTERNAL_COMMANDS and _REDUCED.get() is not None:
+        return
+    raise ValuesFreeError(ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=command)
 
 
 def withhold_values(dataset: Dataset) -> Dataset:

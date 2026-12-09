@@ -284,6 +284,17 @@ run history (a `SourceHistory`: its runs and the oldest point it still holds).
 An adapter opens and closes no incident: `fold_incidents` does that, by the one
 rule above, whichever source the observations came from.
 
+### A caller's own source
+
+A library caller can hand the read a source it read itself
+(`incident_sources.ExtraSource`: a name, its observations and its runs), folded
+by the same rule beside the two below, or alone (`exclusive`), when Elementary
+and dbt's run results are reported `missing` with `superseded_by_extra` and are
+not read. Each observation's subject is keyed by the test's claim, as every
+source's is. The Dagster diagnosis sensor hands one named `dagster`: the
+failing check's evaluations in the Dagster instance, each a pass or a failure
+in a run, read from typed fields only (`references/orchestration.md`).
+
 ### dbt run results
 
 `exmergo_dex_core.maintain.run_results_incidents` reads the test results in the
