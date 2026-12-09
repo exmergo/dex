@@ -294,7 +294,9 @@ a value from the warehouse.
 it is `AUTH`, `CONN`, `CONNECTION`, `DSN`, `KEY`, `PASS`, `PWD`, `URI` or
 `URL`, and it contains none of `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`,
 `CREDENTIAL`, `API_KEY` and the like. A compound part is not read as its
-words: `DBT_KEYFILE_JSON` and `DBT_CREDS` pass. Any other template (another
+words, so a credential's variable named that way passes this check: keep
+credentials out of these templates, and read them where they are used. Any
+other template (another
 variable, a variable anywhere else, such as a `translation` description that
 Dagster's UI would show, a block, a filter, the deprecated
 `{{ project_root }}`) refuses to load, without repeating it. That is how a
@@ -313,13 +315,14 @@ lower of the committed `budget.session_ceiling` and any cap the host already
 pinned, on the store `store` names (`backend` and the backend's non-secret
 options; the repository's `cache.backend` where it is left out). A secret is
 named by an option ending in `_env`, which holds a variable's name and is read
-where the backend runs; a `backend` that is not a name (a connection string
-written there), a connection string (a URL, or libpq's
-`password=` form) or a credential-like option name, at any depth of the options,
-is refused without being repeated, and a backend that refuses to build is named only
-where it is known to be one (shipped, registered, or a `module:attribute` whose
-module imported), with its message withheld, since it may repeat an option. The engine is the
-component's `engine` attribute, and a Dex call made in the code location goes
+where the backend runs. A `backend` that is not a name (a connection string
+written there), a connection string (a URL, or libpq's `password=` form) or a
+credential-like option name, at any depth of the options, is refused without
+being repeated, and so is a backend this install cannot select (no shipped or
+registered backend, or `module:attribute` that resolves, has the name), since a
+credential such as `user:secret` reads as a name. A backend that resolves and
+then refuses to build is named, with its message withheld, since it may repeat
+an option. The engine is the component's `engine` attribute, and a Dex call made in the code location goes
 through it. In a `deployment` load the component also sets
 `DEX_RESULT_MODE=values_free` and `DEX_SESSION_CEILING_CAP` for the process.
 Only the `dex` CLI reads those two variables: a `dex` command the process runs
@@ -340,7 +343,11 @@ build` does) and is selected only in-process by Dex's own build; no attribute,
 environment variable or flag selects it. In either mode the target checked is
 the one dbt runs on: the definitions and each run's dbt resource are built
 from the project carrying it, so dbt is passed `--target` and never falls
-back to the profile's default or to `DBT_TARGET`. The component finds the repository's
+back to the profile's default or to `DBT_TARGET`. That includes the
+`dbt parse` Dagster runs when it prepares the project's state (a `dg` refresh,
+`dagster dev`): the environment that prepares it must be able to render that
+target's profile, and a macro that reads `target.name`, such as
+`generate_schema_name`, sees the checked target there too. The component finds the repository's
 `.dex/config.yml` at or above the dbt project, and refuses to load without
 one.
 

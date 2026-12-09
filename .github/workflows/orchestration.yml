@@ -16,7 +16,8 @@ name: Orchestration
 #     where the dbt component (#1720) lives, and orchestration_schedule.py,
 #     the dex_schedule.yml reader it applies, and orchestration_templates.py,
 #     the defs.yaml rule it shares with transform classify, whose own
-#     tests this job runs too, and the modules those two read: cron.py,
+#     tests this job runs too, and some of the modules these three import,
+#     chosen by hand rather than every import: cron.py,
 #     semantic_declarations.py, project_definitions.py, envelope.py,
 #     node_ids.py, model_versions.py and errors.py;
 #   - transform/classify.py, which the hostile-input tests (#1743) exercise;

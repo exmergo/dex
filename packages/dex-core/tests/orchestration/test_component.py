@@ -1103,12 +1103,16 @@ def test_a_key_prefix_reaches_the_sources_the_trigger_ignores(built, tmp_path):
         assert run() == [1, 1, 1]
 
 
-def test_a_credential_that_reads_as_a_backends_name_is_not_repeated(built, tmp_path):
-    # `user:secret` reads as module:attribute, and passes the name check.
+@pytest.mark.parametrize("user", ["admin", "dagster"])
+def test_a_credential_that_reads_as_a_backends_name_is_not_repeated(
+    built, tmp_path, user
+):
+    # `user:secret` reads as module:attribute, and passes the name check; with
+    # `dagster` as the user, the module even imports.
     fixture = _copy(built("scheduled"), tmp_path)
-    _set_attributes(fixture, store={"backend": "admin:Hunter2notreal"})
+    _set_attributes(fixture, store={"backend": f"{user}:Hunter2notreal"})
     refused = _refusal(fixture)
-    assert "refused to build" in refused
+    assert "is not one this install can select" in refused
     assert "Hunter2notreal" not in refused
 
 
@@ -1119,5 +1123,22 @@ def test_a_connection_string_as_the_repositorys_backend_is_not_repeated(
     _set_attributes(fixture, store=None)
     _with_config(fixture, cache={"backend": "postgresql://user:pw@host/db"})
     refused = _refusal(fixture)
-    assert "refused to build" in refused
+    assert "is not one this install can select" in refused
     assert "pw@host" not in refused
+
+
+@pytest.mark.parametrize("hide", [False, True])
+def test_the_component_file_is_found_in_dagsters_order(tmp_path, monkeypatch, hide):
+    from exmergo_dex_core.dagster.component import _find_component_file
+
+    if hide:
+        # A Dagster that has moved its internal lookup: the fallback reads the
+        # same file.
+        monkeypatch.setitem(sys.modules, "dagster.components.core.defs_module", None)
+    assert _find_component_file(tmp_path) is None
+    (tmp_path / "component.yaml").write_text("type: x\n", encoding="utf-8")
+    assert _find_component_file(tmp_path).name == "component.yaml"
+    (tmp_path / "defs.yml").write_text("type: x\n", encoding="utf-8")
+    assert _find_component_file(tmp_path).name == "defs.yml"
+    (tmp_path / "defs.yaml").write_text("type: x\n", encoding="utf-8")
+    assert _find_component_file(tmp_path).name == "defs.yaml"

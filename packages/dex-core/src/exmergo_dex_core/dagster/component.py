@@ -61,7 +61,6 @@ import math
 import os
 import re
 import subprocess
-import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -254,14 +253,12 @@ def _component_file(context: Any) -> tuple[str, list[dict[str, Any]]]:
     whichever it finds first, so a refusal here reads the same file.
     """
 
-    from dagster.components.core.defs_module import find_defs_or_component_yaml
-
     try:
         path = Path(context.path)
     except Exception:  # a load with no component file behind it
         return _DEFAULT_COMPONENT_FILE, []
     if path.is_dir():
-        found = find_defs_or_component_yaml(path)
+        found = _find_component_file(path)
         if found is None:
             return _DEFAULT_COMPONENT_FILE, []
         path = found
@@ -273,6 +270,25 @@ def _component_file(context: Any) -> tuple[str, list[dict[str, Any]]]:
         # Dagster reads the same file, and refuses it in its own words.
         return path.name, []
     return path.name, [d for d in documents if isinstance(d, dict)]
+
+
+#: The names Dagster reads a component file by, in the order it looks.
+_COMPONENT_FILE_NAMES = ("defs.yaml", "defs.yml", "component.yaml")
+
+
+def _find_component_file(folder: Path) -> Path | None:
+    """The component file Dagster loads from ``folder``: through Dagster's own
+    lookup where this Dagster has it, else the first of the names it reads,
+    in its order."""
+
+    try:
+        from dagster.components.core.defs_module import find_defs_or_component_yaml
+    except ImportError:  # an internal module a later Dagster may move
+        for name in _COMPONENT_FILE_NAMES:
+            if (folder / name).exists():
+                return folder / name
+        return None
+    return find_defs_or_component_yaml(folder)
 
 
 def _refuse_component_file(documents: list[dict[str, Any]], file: str) -> None:
@@ -327,23 +343,6 @@ def _store_options(store: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
 #: A backend's name as the store resolver reads one: a shipped or registered
 #: name, or ``module:attribute``. A connection string is none of these.
 _BACKEND_NAME = re.compile(r"[A-Za-z0-9_.\-]+(?::[A-Za-z_][A-Za-z0-9_.]*)?")
-
-
-def _known_backend(backend: str) -> bool:
-    """Whether a refusal may name ``backend``: a backend dex ships, one an
-    installed package registers, or a ``module:attribute`` whose module
-    imported. Anything else may be a credential written as a name."""
-
-    from importlib.metadata import entry_points
-
-    from ..storage.resolver import ENTRY_POINT_GROUP, SHIPPED
-
-    if backend in SHIPPED:
-        return True
-    module, colon, _ = backend.partition(":")
-    if colon:
-        return module in sys.modules
-    return any(e.name == backend for e in entry_points(group=ENTRY_POINT_GROUP))
 
 
 #: Text that reads as a connection string, which carries its credential: a URL
@@ -531,12 +530,29 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         from ..engine import DexEngine
         from ..storage.base import StoreContext
-        from ..storage.resolver import build_store
+        from ..storage.resolver import build_store, resolve_store_factory
 
         if self.store is None:
             backend, options = config.cache.backend, dict(config.cache.options)
         else:
             backend, options = _store_options(self.store)
+        # Resolved first, so a refusal names the backend only once the name is
+        # known to select one: the repository's cache.backend is not checked as
+        # the attribute is, and a credential such as `user:secret` reads as
+        # module:attribute, `user` being any module that imports.
+        unresolved: str | None = None
+        try:
+            resolve_store_factory(backend)
+        except Exception as error:
+            unresolved = type(error).__name__
+        if unresolved is not None:
+            raise DexComponentError(
+                "the store backend is not one this install can select (no shipped "
+                "or registered backend, or module:attribute that resolves, has "
+                f"that name; {unresolved}); the name is not repeated, since a "
+                "credential may be written there. Check `store.backend`, or the "
+                "repository's cache.backend where it is left out"
+            )
         refused: str | None = None
         try:
             store = build_store(
@@ -548,12 +564,8 @@ class DexDbtProjectComponent(DbtProjectComponent):
             # A backend's own message may repeat an option it was handed. Raised
             # outside the handler, so the error does not even sit behind this one
             # as its context, where anything walking the chain would print it.
-            # The backend is named only where it is known to be one: the
-            # repository's cache.backend is not checked as the attribute is,
-            # and `user:secret` reads as module:attribute.
-            named = f" '{backend}'" if _known_backend(backend) else ""
             raise DexComponentError(
-                f"the store backend{named} refused to build ({refused}); its "
+                f"the store backend '{backend}' refused to build ({refused}); its "
                 "message is withheld, since it may repeat an option. Build it with "
                 "the same options outside Dagster to read it"
             )
