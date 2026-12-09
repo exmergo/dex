@@ -432,3 +432,26 @@ def test_a_preflight_on_the_unswitched_config_reads_the_same_view(project, capsy
     (repo / MIRROR).unlink()
     with pytest.raises(dev_target.DevTargetError, match="dex mirror"):
         dev_target.check(repo / "analytics", "dev", config, repo)
+
+
+def test_a_profile_taken_on_the_mirror_is_dated_by_the_mirrors_refresh(project, capsys):
+    """The mirror holds the data as it was at its last refresh, so a profile of
+    it is that old however recently it ran: a live command judges its
+    freshness, and the value-shape evidence behind a PII flag, by that date."""
+
+    repo, _live = project
+    sidecar = repo / ".dex" / "mirror" / f"{DATABASE}.mirror.json"
+    record = json.loads(sidecar.read_text())
+    record["refreshed_at"] = "2020-01-01T00:00:00+00:00"
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+
+    out = _cli(capsys, "explore", "profile", "shop.orders", "--target", "dev")
+    assert out["status"] == "ok", out["errors"]
+    stored = json.loads((repo / ".dex" / "cache.json").read_text())
+    (dataset,) = stored["datasets"]
+    assert dataset["profiled_at"] == "2020-01-01T00:00:00+00:00"
+
+    # Too old for the live side to reuse: it asks to take its own.
+    ask = _cli(capsys, "explore", "profile", "shop.orders")
+    assert ask["status"] == "needs_confirmation"
+    assert f"{DATABASE}.shop.orders" in ask["data"]["per_table_seconds"]

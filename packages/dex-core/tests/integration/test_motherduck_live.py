@@ -25,8 +25,10 @@ pytestmark = [pytest.mark.integration, pytest.mark.motherduck]
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     token = os.environ["DEX_TEST_MOTHERDUCK_TOKEN"]
     monkeypatch.setenv("MOTHERDUCK_TOKEN", token)
-    database = os.environ.get("DEX_TEST_MOTHERDUCK_DATABASE", "dex_ci")
-    schema = os.environ.get("DEX_TEST_MOTHERDUCK_SCHEMA", "main")
+    database = os.environ.get("DEX_TEST_MOTHERDUCK_DATABASE") or "dex_ci"
+    # Set but empty (an unset CI variable) means the default too: an empty
+    # allowlist would read every schema.
+    schema = os.environ.get("DEX_TEST_MOTHERDUCK_SCHEMA") or "main"
     root = tmp_path / "repo"
     (root / ".dex").mkdir(parents=True)
     (root / ".git").mkdir()

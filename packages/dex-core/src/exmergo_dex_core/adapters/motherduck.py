@@ -285,17 +285,28 @@ class MotherDuckAdapter(DuckDBAdapter):
 
         gate = self._gate()
         uptime = self.warehouse_uptime
+        headroom = 0.0
         if not charged:
             share = uptime.share() if uptime is not None else 0.0
-            # As much headroom as the ceiling has room for, largest first.
-            if not any(
-                gate.try_charge(estimate * factor + share) for factor in _HEADROOM_STEPS
-            ):
+            # As much headroom as the ceiling has room for, largest first. It
+            # is this statement's alone, and is given back once it has run, so
+            # the next statement of the command finds its own estimate free.
+            for factor in _HEADROOM_STEPS:
+                if gate.try_charge(estimate * factor + share):
+                    headroom = estimate * (factor - 1.0)
+                    break
+            else:
                 gate.charge(estimate + share)
             if uptime is not None:
                 uptime.charged()
         reserve = uptime.pending() if uptime is not None else 0.0
-        cap = gate.statement_cap(unit=_UNIT, reserve=reserve)
+        try:
+            cap = gate.statement_cap(
+                unit=_UNIT, reserve=reserve, reserve_in_booking=True
+            )
+        except BaseException:
+            gate.release_charge(headroom)
+            raise
         limit: float | None = float(cap) if cap is not None else None
         budget_bound = limit is not None
         if timeout_seconds is not None and (limit is None or timeout_seconds < limit):
@@ -313,13 +324,12 @@ class MotherDuckAdapter(DuckDBAdapter):
             watchdog.start()
         try:
             cursor = self._conn.execute(sql, params or [])
-            rows = (
+            return (
                 cursor.fetchall()
                 if fetch_rows is None
                 else cursor.fetchmany(fetch_rows)
             )
         except Exception as exc:
-            self._settle_statement(time.monotonic() - started, sql)
             if expired.is_set():
                 if budget_bound:
                     raise OverCeilingError(
@@ -338,10 +348,12 @@ class MotherDuckAdapter(DuckDBAdapter):
                 raise
             raise refusal from exc
         finally:
+            # On every way out, the caller's own interrupt included: the
+            # instance ran the statement for this long whatever ended it.
             if watchdog is not None:
                 watchdog.cancel()
-        self._settle_statement(time.monotonic() - started, sql)
-        return rows
+            gate.release_charge(headroom)
+            self._settle_statement(time.monotonic() - started, sql)
 
     def _settle_statement(self, elapsed: float, sql: str) -> None:
         self._gate().record_billed(

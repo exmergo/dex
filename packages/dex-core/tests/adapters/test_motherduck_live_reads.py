@@ -326,6 +326,66 @@ def test_a_statement_books_headroom_past_its_estimate_where_the_ceiling_allows(
     assert gate.spend_summary()["seconds_billed"] == 1.0
 
 
+def test_headroom_is_given_back_so_a_budget_equal_to_the_estimate_suffices(
+    warehouse,
+):
+    """Two scans quoted at one second each fit a budget of two: the first
+    books both as headroom, runs, and hands the unused second back."""
+
+    adapter, recorder, entries = _adapter(warehouse, ceiling=2.0)
+    _aggregates(adapter, ORDERS)
+    _aggregates(adapter, f"{DATABASE}.shop.customers")
+    assert len(recorder.scans()) == 2 and len(_settled(entries)) == 2
+    assert adapter.cost_gate.cost().estimate == 2.0
+
+
+def test_the_callers_own_interrupt_still_settles_the_statement(warehouse):
+    adapter, _, entries = _adapter(warehouse, instance="standard")
+
+    class _Interrupted:
+        description = None
+
+        def execute(self, sql, params=None):
+            raise KeyboardInterrupt
+
+        def interrupt(self):
+            pass
+
+    adapter.list_objects()  # the catalog is read before the statement runs
+    real, adapter._conn = adapter._conn, _Interrupted()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            adapter.run_query(
+                f"SELECT count(*) FROM {ORDERS}", max_rows=1, timeout_seconds=5
+            )
+    finally:
+        adapter._conn = real
+    adapter.cost_gate.settle()
+    jobs = [e.get("job_id") for e in _settled(entries)]
+    assert len(jobs) == 2 and pricing.COOLDOWN_LINE in jobs
+
+
+def test_the_cooldown_is_held_out_of_the_booking_as_well_as_the_ceiling():
+    """A statement may not run into the part of the reservation its command
+    booked for the cooldown."""
+
+    gate = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        connector="motherduck",
+        command="explore query",
+        ceiling=None,
+        confirmed=True,
+        session_ceiling=100.0,
+        session_spent=0.0,
+    )
+    gate._reserved = 64.0
+    assert gate.statement_cap(unit="compute-second", reserve=60.0) == 40
+    assert (
+        gate.statement_cap(unit="compute-second", reserve=60.0, reserve_in_booking=True)
+        == 4
+    )
+
+
 def test_the_callers_timeout_binds_when_it_is_tighter(warehouse):
     adapter, _, entries = _adapter(warehouse)
     with pytest.raises(TimeoutError, match="interrupted"):

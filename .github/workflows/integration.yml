@@ -912,7 +912,8 @@ jobs:
         working-directory: packages/dex-core
     env:
       DEX_TEST_MOTHERDUCK_DATABASE: ${{ vars.DEX_TEST_MOTHERDUCK_DATABASE }}
-      DEX_TEST_MOTHERDUCK_SCHEMA: ${{ vars.DEX_TEST_MOTHERDUCK_SCHEMA }}
+      # An unset variable arrives as an empty string; keep the suite on main.
+      DEX_TEST_MOTHERDUCK_SCHEMA: ${{ vars.DEX_TEST_MOTHERDUCK_SCHEMA || 'main' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the protected MotherDuck configuration

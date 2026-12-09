@@ -116,7 +116,11 @@ written to `.dex/config.yml`, which keeps saying `connector: motherduck`.
 
 - **One cache.** The mirror's file is named after the database, so a table has
   the same three-part name in both places. A profile taken on either side
-  serves the other, and switching between them replaces nothing.
+  serves the other, and switching between them replaces nothing. A profile
+  taken on the mirror is dated by the mirror's last refresh, not by the clock,
+  since that is how old its data is: once the mirror is older than
+  `profile_freshness_hours`, a live profile takes its own rather than reusing
+  it.
 - **The dev schema is only in the mirror.** A live query that names a relation
   in `motherduck.dev` is refused naming `--target dev`, which reads it from the
   mirror. `maintain snapshot` leaves those relations out of the baseline and

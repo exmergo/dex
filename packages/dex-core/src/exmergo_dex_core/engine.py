@@ -1169,6 +1169,7 @@ class DexEngine:
             )
         self.close()
         self._last_spend = None
+        refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
         view = connect.mirror_view(self.config)
         self.config = view
         self._declared = view
@@ -1178,7 +1179,9 @@ class DexEngine:
         # are the live database's, under the same identifiers.
         from .storage.mirror_view import mirror_cache_view
 
-        self.store = mirror_cache_view(self.store, live="motherduck")
+        self.store = mirror_cache_view(
+            self.store, live="motherduck", as_of=refreshed_at
+        )
 
     # --- explore --------------------------------------------------------------
     #
