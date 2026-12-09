@@ -684,7 +684,9 @@ changelog fragment saying so.
 with a minimal Dagster Components project beside it, at
 `demo_project/orchestration/`, whose one component is `dagster_dbt`'s dbt project
 component. `tests/orchestration/harness.py` loads its definitions and
-materializes a selection of assets on an ephemeral Dagster instance, in-process.
+materializes a selection of assets on an ephemeral Dagster instance, in-process,
+or on a kept instance that `dagster-webserver` serves over GraphQL, which is what
+the run-history reader reads back.
 The Orchestration work is proved on it. It comes in variants that later work
 needs: a freshness deadline, a capture-basis lag, dbt source freshness on a
 source with a `loaded_at_field`, an incremental model, a failing error-severity
@@ -714,8 +716,9 @@ In CI they run in the `Orchestration` workflow
 (`.github/workflows/orchestration.yml`), with `DEX_TEST_ORCHESTRATION=1` on the
 test step and `scripts/check_no_skips.py` over its JUnit report. On a pull
 request it runs only when the change touches what the fixture exercises: the
-Dagster runtime, `transform/classify.py`, the demo, the config, the fixture
-itself, or the dependency pins. `tests/test_orchestration_ci.py` holds that list.
+Dagster runtime, `transform/classify.py`, the demo, the config, the run-history
+reader (`maintain/dagster_runs.py`) and its typed readings (`readings.py`), the
+fixture itself, or the dependency pins. `tests/test_orchestration_ci.py` holds that list.
 When you add a module the fixture exercises, add it to both. The release
 workflow calls the same job unconditionally before publishing, because a path
 filter leaves commits on `main` that never ran it.

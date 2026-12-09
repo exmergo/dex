@@ -4,9 +4,11 @@ Dex authors a dbt project and checks it, and an orchestrator runs it in
 production. This document is where that layer is described for readers of the
 repository. Dex never runs production.
 
-So far this is configuration only: `dex config` validates and edits the block
-below, and no command reads it yet. Authoring the orchestration project from
-it, and reading the orchestrator's run history back, are still to come; until
+So far this is configuration and one library reader: `dex config` validates
+and edits the block below, and the run-history reader
+([below](#reading-dagsters-run-history)) reads the instance it names, but no
+command calls it yet. Authoring the orchestration project from the block, and
+`maintain` reading run history as an incident source, are still to come; until
 then, setting `vendor: dagster` or a schedule changes what the skill wrappers
 install and nothing else.
 
@@ -98,3 +100,44 @@ An unknown key under `orchestration:` rides every envelope's `warnings` with
 the key it was probably meant to be, as anywhere else in the file. `dex config
 get|set|unset|validate` cover the block through the same in-place editor as
 every other setting.
+
+## Reading Dagster's run history
+
+`exmergo_dex_core.maintain.dagster_runs.read_dagster_runs` reads the newest runs
+of the instance `orchestration.instance.url` names, through Dagster's GraphQL
+API. Open-source Dagster and Dagster+ serve the same schema; only the endpoint
+and the token differ. Where `orchestration.instance.token_env` is set, the token
+is read from that variable when the read runs and sent in the
+`Dagster-Cloud-Api-Token` header, as Dagster+ expects; an unset `token_env`
+sends none, and a `token_env` naming a variable that is unset or empty sends
+nothing at all (`token_missing`). The token is a header on the request and
+nothing else: no result holds it.
+
+- **Read-only, with a field allowlist.** Two queries, and nothing else: the
+  runs (`runsOrError`) and the executions of their checks
+  (`assetCheckExecutions`). They name a run's id, status, start and end times,
+  the asset keys it selected, the checks it planned or evaluated (an asset key
+  and a check name each), and each check execution's run id and status. Never
+  an event message, error or stack text, run config or tag. Every query is
+  held to the allowlist before it is sent, and anything but one plain `query`
+  is refused, so no mutation can leave.
+- **Bounded by a run count**, never a time window, as the Elementary read is:
+  20 runs by default, at most 2,000. Asking for more is cut to 2,000 and the
+  cut is counted. The checks whose executions are read are bounded the same
+  way (500), and counted when cut.
+- **Typed readings.** Counts are `Count` and shares `Ratio`
+  (`exmergo_dex_core.readings`). A measured count serializes as a bare integer
+  and an unmeasured one as `{"status": "unchecked", "reason_code": "<code>"}`;
+  a measured ratio as `{"numerator": n, "denominator": d}`. Neither can be
+  built from `None`.
+- **A failed read is a reason, never an empty history.** `unreachable` (nothing
+  answered, or a gateway error in front of the instance), `token_refused`
+  (HTTP 401 or 403), `schema_unrecognised` (an answer outside the schema the
+  reader knows, GraphQL's own errors included), `instance_error` (Dagster
+  answered with its own error type), `instance_unconfigured` and
+  `token_missing`. Each leaves every count unchecked and no runs, and no text
+  the instance sent is kept.
+- **Commit tags are named, not yet read.** `Run.tags` takes no argument, so
+  asking for it returns every tag a run carries, which the allowlist forbids.
+  Reading only named tag keys arrives with Dagster run history as an incident
+  source (#1732); until then `commits_read` is unchecked and says why.

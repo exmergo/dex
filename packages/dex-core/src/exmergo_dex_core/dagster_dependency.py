@@ -27,15 +27,18 @@ __all__ = [
 ]
 
 #: The distributions the `[dagster]` extra installs, each with the top-level
-#: module it imports as. All four, because each is reached by a different part of
+#: module it imports as. All five, because each is reached by a different part of
 #: the integration (the definitions, the dbt assets, the `dg` project tooling,
-#: the run-status queries), and an install holding only some of them is one that
-#: was not resolved from the extra and fails at whichever part it lacks.
+#: the run-status queries, and the webserver that serves an instance's GraphQL
+#: API to `dg dev` and to the run-history reader's fixture), and an install
+#: holding only some of them is one that was not resolved from the extra and
+#: fails at whichever part it lacks.
 DAGSTER_DISTRIBUTIONS: dict[str, str] = {
     "dagster": "dagster",
     "dagster-dbt": "dagster_dbt",
     "dagster-dg-cli": "dagster_dg_cli",
     "dagster-graphql": "dagster_graphql",
+    "dagster-webserver": "dagster_webserver",
 }
 
 _INSTALL = 'pip install "exmergo-dex-core[dagster]"'
