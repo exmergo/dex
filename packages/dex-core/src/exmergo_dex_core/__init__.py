@@ -58,7 +58,6 @@ _EXPORTS = {
     "MirrorInterruptedError": "mirror.writer",
     "MirrorRequestError": "mirror.writer",
     "MotherDuckConnectionError": "adapters.motherduck",
-    "MotherDuckLiveReadError": "adapters.motherduck",
     "MotherDuckTokenMissingError": "connect",
     "SetupResult": "onboarding",
     "BaselineUnreadableError": "maintain.commands",
@@ -172,7 +171,6 @@ _EXPORTS = {
 if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .adapters.motherduck import (
         MotherDuckConnectionError,
-        MotherDuckLiveReadError,
     )
     from .cache import ColumnProfile, Dataset, DexCache, Relationship
     from .config import DexConfig
@@ -369,7 +367,6 @@ __all__ = [
     "MissingPackagesError",
     "ModelVersionError",
     "MotherDuckConnectionError",
-    "MotherDuckLiveReadError",
     "MotherDuckTokenMissingError",
     "NoBaselineError",
     "NoConnectorSelectedError",

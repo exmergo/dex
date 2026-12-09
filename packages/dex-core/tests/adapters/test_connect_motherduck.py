@@ -1,5 +1,6 @@
-"""The MotherDuck connector, stage 1 (#822): config, the token rule, the free
-catalog, pricing, and the `md:` path refusal under the duckdb connector.
+"""The MotherDuck connector (#822): config, the token rule, the free catalog,
+pricing, and the `md:` path refusal under the duckdb connector. The billed
+reads are in `test_motherduck_live_reads.py`.
 
 A local DuckDB file named like the database stands in for `md:<database>`
 through the adapter's injectable connect, so nothing here needs a network.
@@ -135,17 +136,20 @@ def test_row_counts_come_from_metadata_with_no_count_star(warehouse):
     assert not any("count(*)" in s.lower() for s in recorder.statements)
 
 
-def test_scans_are_refused_and_name_the_mirror(warehouse):
-    adapter, _ = _adapter(warehouse)
+def test_an_adapter_with_no_cost_gate_reads_the_catalog_and_scans_nothing(warehouse):
+    """The gate is what makes a billed scan admissible; without one the free
+    catalog still answers and no row is read."""
+
+    adapter, recorder = _adapter(warehouse)
     for call in (
         lambda: adapter.run_query("SELECT 1", max_rows=1, timeout_seconds=1),
         lambda: adapter.exact_distinct_counts(f"{DATABASE}.shop.orders", ["id"]),
         lambda: adapter.describe_query("SELECT 1"),
     ):
-        with pytest.raises(md_adapter.MotherDuckLiveReadError) as raised:
+        with pytest.raises(Exception) as raised:
             call()
-        assert "dex mirror" in str(raised.value)
-        assert reason_for(raised.value) is Reason.PREREQUISITE
+        assert reason_for(raised.value) is Reason.GUARD
+    assert not any("shop" in s and "duckdb_" not in s for s in recorder.statements)
 
 
 def test_capabilities_report_the_instance_and_the_mirror(warehouse):
@@ -155,6 +159,7 @@ def test_capabilities_report_the_instance_and_the_mirror(warehouse):
     assert caps["read_only"] is True and caps["session_read_only"] is True
     assert caps["paradigm"] == "compute_time"
     assert caps["instance"] == "standard" and caps["cooldown_seconds"] == 60
+    assert caps["live_reads"] == "priced"
     assert "60 seconds plus a 60-second cooldown" in caps["warnings"][0]
     pulse, _ = _adapter(warehouse)
     assert "warnings" not in pulse.capabilities()

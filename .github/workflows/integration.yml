@@ -64,6 +64,11 @@ name: Integration
 #   protected cube-cloud-integration environment, with a one-hour token minted
 #   per run from the deployment's API secret; the deployment's warehouse is an
 #   in-memory DuckDB it builds itself, so it reaches nothing.
+#   MotherDuck: a read-scaling token as the secret DEX_TEST_MOTHERDUCK_TOKEN and
+#   the database to read as the variable DEX_TEST_MOTHERDUCK_DATABASE, both on
+#   the protected motherduck-integration environment, then the repository
+#   variable DEX_MOTHERDUCK_CI set to "true" to switch the job on. The token is
+#   read-only on MotherDuck's side, and a run bills a few compute-seconds.
 #   Trino: no setup for the exhaustive suite. It runs against a container pair
 #   started by scripts/setup_trino_dev.sh (Trino plus the Postgres database its
 #   keyless Iceberg catalog keeps table pointers in): free, keyless, and
@@ -889,6 +894,49 @@ jobs:
           unset CUBE_CLOUD_API_SECRET
           export CUBE_API_TOKEN
           uv run pytest tests/integration/test_cube_cloud.py -q --tb=line -m cube_cloud
+
+  motherduck:
+    # Live MotherDuck (#822, #1793) with a read-scaling token on a pulse
+    # instance: the catalog, a priced profile and query settled in the ledger, a
+    # refused write, and a mirror created and refreshed. A run bills a few
+    # compute-seconds. Off until the repository variable DEX_MOTHERDUCK_CI is
+    # "true", so the job stays out of the way before the protected environment
+    # and its token exist; once it is on, a missing token fails the job rather
+    # than letting the suite skip itself green.
+    if: github.repository == 'exmergo/dex' && vars.DEX_MOTHERDUCK_CI == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: motherduck-integration
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    env:
+      DEX_TEST_MOTHERDUCK_DATABASE: ${{ vars.DEX_TEST_MOTHERDUCK_DATABASE }}
+      DEX_TEST_MOTHERDUCK_SCHEMA: ${{ vars.DEX_TEST_MOTHERDUCK_SCHEMA }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the protected MotherDuck configuration
+        run: |
+          test -n "$DEX_TEST_MOTHERDUCK_DATABASE" || {
+            echo "::error::DEX_TEST_MOTHERDUCK_DATABASE is missing from the motherduck-integration environment; see CONTRIBUTING.md"
+            exit 1
+          }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (motherduck + dev extras)
+        run: uv sync --extra motherduck --extra dev
+      - name: Live MotherDuck integration suite
+        env:
+          DEX_TEST_MOTHERDUCK_TOKEN: ${{ secrets.DEX_TEST_MOTHERDUCK_TOKEN }}
+        run: |
+          # Without it the suite skips itself green; refuse instead.
+          if [ -z "$DEX_TEST_MOTHERDUCK_TOKEN" ]; then
+            echo "::error::DEX_TEST_MOTHERDUCK_TOKEN is missing from the motherduck-integration environment; see CONTRIBUTING.md"
+            exit 1
+          fi
+          uv run pytest tests/integration -q --tb=line -m motherduck
 
   clickhouse:
     # No repository gate and no environment: the target is a container this job

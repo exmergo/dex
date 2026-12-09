@@ -451,6 +451,41 @@ so a continuity check reporting no gap has the window function wrong. Both
 failures are silent by nature: they produce a clean result rather than an
 error.
 
+## Live MotherDuck integration tests
+
+The `motherduck` marker runs against a real MotherDuck database: the catalog, a
+priced profile and query settled in the ledger, a refused write, and a mirror
+created and refreshed. The suite is skipped unless `DEX_TEST_MOTHERDUCK_TOKEN`
+is set.
+
+```bash
+cd packages/dex-core
+uv sync --extra motherduck --extra dev
+DEX_TEST_MOTHERDUCK_TOKEN="<a read-scaling token>" \
+DEX_TEST_MOTHERDUCK_DATABASE=<a small database> \
+  uv run pytest tests/integration -q -m motherduck
+```
+
+- **Use a read-scaling token.** MotherDuck enforces it as read-only, and it runs
+  on a `pulse` instance, which bills per query. A run costs a few
+  compute-seconds.
+- `DEX_TEST_MOTHERDUCK_DATABASE` defaults to `dex_ci`, and
+  `DEX_TEST_MOTHERDUCK_SCHEMA` to `main`. The schema needs at least one table;
+  keep it small, since the mirror test copies it twice.
+- A database created moments ago may not be on the read-scaling replica yet.
+  Run `CREATE SNAPSHOT OF <database>` with a regular token after seeding it.
+
+In CI the `motherduck` job of `integration.yml` is off until it is set up once:
+
+1. Create the `motherduck-integration` environment, restricted to `main`.
+2. Add the read-scaling token to it as the secret `DEX_TEST_MOTHERDUCK_TOKEN`,
+   and the database as the variable `DEX_TEST_MOTHERDUCK_DATABASE`
+   (`DEX_TEST_MOTHERDUCK_SCHEMA` too, where it is not `main`).
+3. Set the repository variable `DEX_MOTHERDUCK_CI` to `true`.
+
+Until step 3 the job is skipped. After it, a missing token fails the job rather
+than letting the suite skip itself green.
+
 ## Live Trino integration tests
 
 The Trino suite lives in the same directory: connection discovery and the

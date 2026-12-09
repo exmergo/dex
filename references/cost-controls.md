@@ -105,7 +105,7 @@ bills nothing; `null` means no connector was resolved.
 | Postgres | `db_load` | database-seconds | [`postgres.md`](postgres.md) |
 | ClickHouse | `db_load`, or `compute_time` on Cloud | database-seconds | [`clickhouse.md`](clickhouse.md) |
 | Trino | `db_load` (self-hosted; Galaxy is refused) | cluster-seconds | [`trino.md`](trino.md) |
-| MotherDuck | `compute_time` | compute-seconds (per query on `pulse`, wall clock plus cooldown otherwise) | [`motherduck.md`](motherduck.md) |
+| MotherDuck | `compute_time` | compute-seconds (per statement on `pulse`; the statements plus one cooldown per command otherwise). dbt builds run free on the local mirror | [`motherduck.md`](motherduck.md) |
 | DuckDB | `free_local` | nothing to confirm | [`duckdb.md`](duckdb.md) |
 | dbt Cloud Semantic Layer | `hosted` | no ceiling possible | see below |
 
