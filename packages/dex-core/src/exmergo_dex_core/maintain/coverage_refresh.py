@@ -207,6 +207,65 @@ def _named(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return entries[:NAME_CAP]
 
 
+def _downstream_data_tests(
+    manifest: dict[str, Any],
+    unique_id: str,
+    own_ids: set[str],
+    mutation_mod,
+    descendants_fn,
+) -> set[str]:
+    """Non-excluded downstream data test IDs that read an eligible mutant."""
+    closure = mutation_mod.downstream_closure(manifest, unique_id)
+    eligible = set(closure.eligible)
+    if not eligible:
+        return set()
+    stale = descendants_fn(manifest, unique_id) - eligible
+    nodes = manifest.get("nodes") or {}
+    found: set[str] = set()
+    for uid, test in nodes.items():
+        if test.get("resource_type") != "test" or uid in own_ids:
+            continue
+        reads = set((test.get("depends_on") or {}).get("nodes") or [])
+        if reads & eligible and not (reads & stale):
+            found.add(uid)
+    return found
+
+
+def _tests_skip_reason(
+    candidate: Candidate,
+    manifest: dict[str, Any],
+    paradigm,
+    monitoring_ids: frozenset[str],
+    *,
+    free_local,
+    attached_fn,
+    mutation_mod,
+    descendants_fn,
+) -> str | None:
+    """Free test-scope skips decided from the manifest before planning."""
+    if not candidate.own_tests and paradigm is not free_local:
+        # Only downstream tests read it, and routing a mutant through them
+        # is opt-in where it bills, so the run would refuse it as having no
+        # tests and hold a slot on every refresh.
+        return "downstream_only"
+    if not monitoring_ids:
+        return None
+    nodes = manifest.get("nodes") or {}
+    node = {**(nodes.get(candidate.unique_id) or {}), "unique_id": candidate.unique_id}
+    own_ids = set(attached_fn(manifest, node))
+    downstream_ids = (
+        _downstream_data_tests(
+            manifest, candidate.unique_id, own_ids, mutation_mod, descendants_fn
+        )
+        if paradigm is free_local
+        else set()
+    )
+    in_scope = own_ids | downstream_ids
+    if in_scope and in_scope <= monitoring_ids:
+        return "elementary_monitoring_only"
+    return None
+
+
 def refresh(
     engine,
     manifest: dict[str, Any],
@@ -225,10 +284,16 @@ def refresh(
 
     from .. import command_args
     from ..connect import paradigm_for
+    from ..dbt_tests import attached_tests
     from ..envelope import Cost, Paradigm
+    from ..transform import elementary as elementary_mod
     from ..transform import mutation as mutation_mod
     from ..transform.build import assert_dev_target
-    from ..transform.commands import _refresh_session_total, test_mutations
+    from ..transform.commands import (
+        _descendants,
+        _refresh_session_total,
+        test_mutations,
+    )
 
     if limit is not None and limit > REFRESH_CAP:
         raise ValueError(
@@ -248,19 +313,22 @@ def refresh(
     paradigm = paradigm_for(connector, effective)
 
     nodes = manifest.get("nodes") or {}
+    monitoring_ids = frozenset(elementary_mod._monitoring_test_nodes(manifest))
     skipped: list[dict[str, Any]] = []
     eligible: list[Candidate] = []
     for candidate in order(candidates, manifest, selector):
         reason = skip_reason(nodes.get(candidate.unique_id) or {})
-        if (
-            reason is None
-            and not candidate.own_tests
-            and paradigm is not Paradigm.FREE_LOCAL
-        ):
-            # Only downstream tests read it, and routing a mutant through them
-            # is opt-in where it bills, so the run would refuse it as having no
-            # tests and hold a slot on every refresh.
-            reason = "downstream_only"
+        if reason is None:
+            reason = _tests_skip_reason(
+                candidate,
+                manifest,
+                paradigm,
+                monitoring_ids,
+                free_local=Paradigm.FREE_LOCAL,
+                attached_fn=attached_tests,
+                mutation_mod=mutation_mod,
+                descendants_fn=_descendants,
+            )
         if reason is not None:
             skipped.append({"model": candidate.label, "reason_code": reason})
         else:
@@ -476,6 +544,7 @@ def _reason_code(message: str) -> str:
 
     text = message.lower()
     table = (
+        ("is an elementary monitoring test", "elementary_monitoring_only"),
         ("has no tests", "no_tests"),
         ("no sql dex knows how to plant", "no_mutable_sql"),
         ("passes against the unmutated model", "baseline_not_passing"),
