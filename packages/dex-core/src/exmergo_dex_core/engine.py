@@ -1116,6 +1116,10 @@ class DexEngine:
         from .values_free import require_allowed
 
         require_allowed(self.result_mode, "mirror")
+        # A held connection may be reading the mirror this replaces; closing it
+        # first lets the rename land (Windows refuses a file held open) and the
+        # next command reopen the refreshed file rather than the old one.
+        self.close()
         return run_mirror(self, attach_target=attach_target)
 
     # --- explore --------------------------------------------------------------

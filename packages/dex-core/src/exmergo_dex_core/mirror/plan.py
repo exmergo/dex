@@ -114,11 +114,13 @@ def _storage_bytes(connection: Any, schema: str, name: str) -> int | None:
     return int(row[0]) * pricing.BLOCK_SIZE_BYTES
 
 
-def copy_statement(table: MirrorTable) -> tuple[str, str]:
+def copy_statement(table: MirrorTable, local: str) -> tuple[str, str]:
     """The copy for one table, and the SELECT inside it, checked SELECT-only.
 
-    The SELECT reads the attached source by quoted catalog identifiers; nothing
-    in it comes from anywhere but the catalog.
+    Both sides are fully qualified: the SELECT reads the attached source by
+    quoted catalog identifiers, and the new table is created in the local file's
+    own catalog, so a source schema that shares a name with the source alias
+    cannot make either side ambiguous.
     """
 
     select = (
@@ -126,10 +128,8 @@ def copy_statement(table: MirrorTable) -> tuple[str, str]:
         f"{_quote(table.name)}"
     )
     assert_select_only(select, dialect="duckdb")
-    return (
-        f"CREATE TABLE {_quote(table.schema)}.{_quote(table.name)} AS {select}",
-        select,
-    )
+    created = ".".join(_quote(part) for part in (local, table.schema, table.name))
+    return f"CREATE TABLE {created} AS {select}", select
 
 
 def price(

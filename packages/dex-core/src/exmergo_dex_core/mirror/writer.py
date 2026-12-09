@@ -24,7 +24,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -122,9 +122,41 @@ def attach_source(connection: Any, target: str) -> None:
             connection.execute(f"REFRESH DATABASE {SOURCE_ALIAS}")
 
 
-def ensure_schemas(connection: Any, schemas: Iterable[str]) -> None:
+def local_catalog(connection: Any) -> str:
+    """The partial file's own catalog name, to qualify everything created in it."""
+
+    return str(connection.execute("SELECT current_database()").fetchone()[0])
+
+
+def ensure_schemas(connection: Any, catalog: str, schemas: Iterable[str]) -> None:
     for schema in sorted(set(schemas)):
-        connection.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(schema)}")
+        qualified = f"{_quote_ident(catalog)}.{_quote_ident(schema)}"
+        connection.execute(f"CREATE SCHEMA IF NOT EXISTS {qualified}")
+
+
+@contextlib.contextmanager
+def exclusive(destination: Path) -> Iterator[None]:
+    """Hold an exclusive lock for one mirror, so two ``dex mirror`` runs never
+    interleave their ownership checks and publication. A second run refuses
+    rather than waits: it would only copy the same data again."""
+
+    lock = destination.with_name(f".{destination.name.removesuffix('.duckdb')}.lock")
+    handle = lock.open("a+")
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:  # Windows: no advisory lock; the rename still guards
+            pass
+        except OSError:
+            raise MirrorGuardError(
+                f"another dex mirror of {destination.name} is running; let it "
+                "finish, then run this again if it is still needed"
+            ) from None
+        yield
+    finally:
+        handle.close()
 
 
 def copy_table(connection: Any, statement: str, cap_seconds: float | None) -> float:
@@ -164,12 +196,13 @@ def copy_table(connection: Any, statement: str, cap_seconds: float | None) -> fl
     return time.monotonic() - started
 
 
-def copied_rows(connection: Any, schema: str, name: str) -> int:
+def copied_rows(connection: Any, catalog: str, schema: str, name: str) -> int:
     """The rows a finished copy holds, counted in the local file, for free.
     The source's ``estimated_size`` is not this: on MotherDuck it still counts
     deleted rows until the table is compacted."""
 
-    sql = f"SELECT count(*) FROM {_quote_ident(schema)}.{_quote_ident(name)}"  # noqa: S608
+    qualified = ".".join(_quote_ident(part) for part in (catalog, schema, name))
+    sql = f"SELECT count(*) FROM {qualified}"  # noqa: S608
     return int(connection.execute(sql).fetchone()[0])
 
 
@@ -220,10 +253,9 @@ def swap(partial: Path, destination: Path) -> None:
 def inspect(path: Path) -> tuple[dict[str, Any] | None, int]:
     """Read an existing mirror read-only: its manifest (None where the file
     holds none, which makes it a file Dex does not own) and how many relations
-    it holds outside the schemas the mirror copied and its own bookkeeping:
-    what dbt built there (the dev schema, the ones dbt derives from it, or any
-    other schema a profile sent it to), all of which a refresh drops. A file
-    another process holds open raises DuckDB's own lock error to the caller."""
+    it holds that the mirror did not copy: what dbt built there, in any schema,
+    all of which a refresh drops. A file another process holds open raises
+    DuckDB's own lock error to the caller."""
 
     import json
 
@@ -232,7 +264,7 @@ def inspect(path: Path) -> tuple[dict[str, Any] | None, int]:
     try:
         try:
             row = connection.execute(
-                "SELECT mirror_id, source_database, refreshed_at, schemas "  # noqa: S608
+                "SELECT mirror_id, source_database, refreshed_at, tables "  # noqa: S608
                 f"FROM {MANIFEST_TABLE}"
             ).fetchone()
         except duckdb.Error:
@@ -245,21 +277,24 @@ def inspect(path: Path) -> tuple[dict[str, Any] | None, int]:
             "refreshed_at": row[2],
         }
         try:
-            copied = [str(schema) for schema in json.loads(row[3] or "[]")]
+            copied = {
+                ".".join(str(identifier).split(".")[1:]).lower()
+                for identifier in json.loads(row[3] or "[]")
+            }
         except (TypeError, ValueError):
-            copied = []
-        kept = [*copied, MANIFEST_SCHEMA]
-        marks = ", ".join("?" for _ in kept)
-        (built,) = connection.execute(
-            f"""
-            SELECT count(*) FROM (
-                SELECT schema_name FROM duckdb_tables() WHERE NOT internal
-                UNION ALL
-                SELECT schema_name FROM duckdb_views() WHERE NOT internal
-            ) WHERE schema_name NOT IN ({marks})
-            """,  # noqa: S608
-            kept,
-        ).fetchone()
-        return manifest, int(built)
+            copied = set()
+        relations = connection.execute(
+            """
+            SELECT schema_name, table_name FROM duckdb_tables() WHERE NOT internal
+            UNION ALL
+            SELECT schema_name, view_name FROM duckdb_views() WHERE NOT internal
+            """
+        ).fetchall()
+        built = sum(
+            1
+            for schema, name in relations
+            if schema != MANIFEST_SCHEMA and f"{schema}.{name}".lower() not in copied
+        )
+        return manifest, built
     finally:
         connection.close()

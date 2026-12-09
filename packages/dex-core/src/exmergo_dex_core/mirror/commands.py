@@ -206,6 +206,62 @@ def _prepare_directory(root: Path, destination: Path) -> bool:
     return True
 
 
+def _require_ignored(root: Path, destination: Path, rel: str) -> None:
+    """A mirror outside Dex's own ``.dex/mirror/`` (whose ``.gitignore`` Dex
+    writes) must already be ignored by git, so the copy, its partial files and
+    its sidecar can never be staged. Dex never edits the user's ignore rules,
+    so it refuses and names the rule to add. Outside a git work tree there is
+    nothing to stage, and nothing to check."""
+
+    if destination.parent == (root / ".dex" / "mirror").resolve():
+        return
+    import shutil
+    import subprocess
+
+    git = shutil.which("git")
+    if git is None or not (root / ".git").exists():
+        return
+    stem = destination.name.removesuffix(".duckdb")
+    probes = [
+        destination,
+        destination.with_name(f".{stem}.partial-0.duckdb"),
+        destination.with_name(stem + SIDECAR_SUFFIX),
+    ]
+    for probe in probes:
+        ignored = subprocess.run(  # noqa: S603
+            [git, "-C", str(root), "check-ignore", "-q", "--no-index", str(probe)],
+            capture_output=True,
+            check=False,
+        )
+        if ignored.returncode != 0:
+            folder = destination.parent.relative_to(root).as_posix()
+            raise writer.MirrorRequestError(
+                f"motherduck.mirror.path ({rel}) is not ignored by git, so the "
+                "copy, its partial files and its sidecar could be committed with "
+                "the data in them. Add an ignore rule for them (for example "
+                f"`{folder}/{stem}.duckdb`, `{folder}/.{stem}.partial-*` and "
+                f"`{folder}/{stem}{SIDECAR_SUFFIX}`), or keep the default under "
+                ".dex/mirror/, which dex ignores itself"
+            )
+
+
+def _write_sidecar(destination: Path, record: dict[str, Any]) -> None:
+    """Write the ownership record atomically, never through a symlink."""
+
+    sidecar = _sidecar(destination)
+    if sidecar.is_symlink():
+        raise writer.MirrorGuardError(
+            f"{sidecar.name} is a symlink; dex mirror writes its ownership record "
+            "only as a regular file of its own"
+        )
+    staged = sidecar.with_name(f".{sidecar.name}.{uuid.uuid4().hex[:8]}")
+    try:
+        staged.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        staged.replace(sidecar)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def _locked(exc: Exception) -> bool:
     from ..transform.refactor_compare import dev_target_locked
 
@@ -218,6 +274,11 @@ def _ownership(
     """The existing mirror's id and refresh time, and the dev relations a
     refresh drops, or a refusal. ``(None, None, 0)`` where nothing is there."""
 
+    if _sidecar(destination).is_symlink():
+        raise writer.MirrorGuardError(
+            f"{_sidecar(destination).name} is a symlink; dex mirror writes its "
+            "ownership record only as a regular file of its own"
+        )
     sidecar = _read_sidecar(_sidecar(destination))
     if destination.is_symlink() or (destination.exists() and not destination.is_file()):
         raise writer.MirrorGuardError(
@@ -278,16 +339,24 @@ def _billed(seconds: float, instance: str) -> float:
     return seconds
 
 
-def _bill_tail(gate: Any, target: Any, tables: list[dict[str, Any]]) -> None:
+def _tail_seconds(target: Any) -> float:
+    """What a wall-clock instance bills after the statements at the least: its
+    cooldown. Held out of every copy's cap. Pulse has none."""
+
+    if target.instance == "pulse":
+        return 0.0
+    return float(pricing.cooldown_for(target.instance, target.cooldown_seconds))
+
+
+def _bill_tail(gate: Any, target: Any, spent: float) -> None:
     """Settle what a wall-clock instance bills beyond the statements: the
     cooldown tail after the last one, and the top-up to the one-minute
-    minimum. Stated as ledger lines of their own, as the estimate states them.
-    A pulse instance bills neither."""
+    minimum. Stated as ledger lines of their own, as the estimate states them,
+    on success and on failure alike. A pulse instance bills neither."""
 
     if target.instance == "pulse":
         return
-    spent = sum(float(t["seconds"]) for t in tables)
-    tail = float(pricing.cooldown_for(target.instance, target.cooldown_seconds))
+    tail = _tail_seconds(target)
     if tail:
         gate.record_billed(tail, job_id=pricing.COOLDOWN_LINE)
     short = pricing.WALL_CLOCK_MINIMUM_SECONDS - (spent + tail)
@@ -352,35 +421,25 @@ def _next_steps(
     return steps
 
 
-def run_mirror(
+def _copy_and_publish(
     engine: Any,
+    target: Any,
     *,
-    attach_target: str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> MirrorResult:
-    """Create or refresh the mirror. ``attach_target`` replaces ``md:<db>`` (a
-    test attaches a local file read-only in its place); ``environ`` replaces
-    the process environment for the token check."""
+    destination: Path,
+    rel: str,
+    schemas: list[str],
+    explicit: bool,
+    attach_target: str,
+    mirror_id: str,
+) -> tuple[Any, list[dict[str, Any]], str, _Pricing]:
+    """Copy into a partial file under the budget, then publish: the sidecar
+    first (so a published database always has its ownership record), then the
+    database in one rename. Settles the gate on every exit, the instance's
+    cooldown and minimum included once any billed work has started."""
 
-    from ..command_args import billed_handshake, settled_spend, stamp_spend
-    from ..connect import new_cost_gate, require_motherduck_token
+    from ..command_args import billed_handshake, settled_spend
+    from ..connect import new_cost_gate
 
-    root = _resolve_root(engine)
-    target = _target(engine, root)
-    connector = engine.connector or engine.config.connector
-    destination = _destination(root, target)
-    rel = destination.relative_to(root).as_posix()
-    schemas = _narrowed(target, engine.scopes)
-
-    if attach_target is None:
-        require_motherduck_token(environ)
-        attach_target = f"md:{target.database}"
-
-    mirror_id, previous, dev_count = _ownership(destination, target, rel)
-    mode = "refreshed" if mirror_id else "created"
-    mirror_id = mirror_id or uuid.uuid4().hex
-
-    created_ignore = _prepare_directory(root, destination)
     partial = writer.partial_path(destination)
     gate = new_cost_gate(
         "motherduck",
@@ -396,6 +455,7 @@ def run_mirror(
         partial, memory_limit=target.memory_limit, threads=target.threads
     )
     tables_out: list[dict[str, Any]] = []
+    billed_started = False
     try:
         try:
             writer.attach_source(connection, attach_target)
@@ -407,6 +467,12 @@ def run_mirror(
             ) from None
         found = inventory(connection, target.database, schemas)
         missing = [s for s in schemas if s not in found.schemas_found]
+        if explicit and missing:
+            raise writer.MirrorRequestError(
+                f"--scope {', '.join(missing)} names no schema of {target.database} "
+                "this token can see; nothing was copied or replaced. Schemas found: "
+                f"{', '.join(sorted(found.schemas_found)) or 'none'}"
+            )
         estimate = price(
             found.tables,
             database=target.database,
@@ -415,24 +481,41 @@ def run_mirror(
         )
         billed_handshake("mirror", shim, estimate.total, per_table=dict(estimate.lines))
 
-        writer.ensure_schemas(connection, [t.schema for t in found.tables])
-        for table in found.tables:
+        local = writer.local_catalog(connection)
+        writer.ensure_schemas(connection, local, [t.schema for t in found.tables])
+        tail = _tail_seconds(target)
+        ceiling = gate.effective_ceiling()
+        lines = [
+            estimate.lines.get(t.identifier(target.database), 0.0) for t in found.tables
+        ]
+        charged = 0.0
+        for index, table in enumerate(found.tables):
             identifier = table.identifier(target.database)
-            line = estimate.lines.get(identifier, 0.0)
-            # A copy's wall time is only estimated, and the watchdog's cap is
-            # bounded by what the command booked. Book headroom for each copy
-            # within the ceiling, so a copy slower than its line still finishes
-            # when the budget allows it; where the ceiling cannot hold the
-            # headroom, the line alone is booked.
-            if not gate.try_charge(line * _COPY_HEADROOM):
+            line = lines[index]
+            # The watchdog's cap is bounded by what the command booked, so a
+            # copy slower than its line is given headroom, but only what the
+            # ceiling can spare after every remaining table's line and the
+            # instance's tail, so no later table is starved of its own.
+            extra = line * (_COPY_HEADROOM - 1)
+            if ceiling is not None:
+                spare = ceiling - charged - sum(lines[index:]) - tail
+                extra = max(0.0, min(extra, spare))
+            if not (extra and gate.try_charge(line + extra)):
                 gate.charge(line)
-            cap = gate.statement_cap(unit="compute-second")
-            statement, select = copy_statement(table)
+                extra = 0.0
+            charged += line + extra
+            cap = gate.statement_cap(unit="compute-second", reserve=tail)
+            statement, select = copy_statement(table, local)
+            billed_started = True
             try:
                 seconds = writer.copy_table(connection, statement, cap)
             except writer.MirrorInterruptedError as exc:
                 ran = float(getattr(exc, "seconds", 0.0))
                 gate.record_billed(ran, job_id=identifier, statement=select)
+                _bill_tail(
+                    gate, target, ran + sum(float(t["seconds"]) for t in tables_out)
+                )
+                billed_started = False
                 raise BudgetExhaustedError(
                     f"copying {identifier} outran what this command booked "
                     f"after {len(tables_out)} of {len(found.tables)} tables and "
@@ -445,6 +528,7 @@ def run_mirror(
             except Exception as exc:
                 ran = float(getattr(exc, "seconds", 0.0))
                 gate.record_billed(ran, job_id=identifier, statement=select)
+                tables_out.append({"identifier": identifier, "seconds": ran})
                 raise writer.MirrorRequestError(
                     f"copying {identifier} failed ({type(exc).__name__}); nothing "
                     "was replaced"
@@ -456,14 +540,15 @@ def run_mirror(
                 {
                     "identifier": identifier,
                     "row_count": writer.copied_rows(
-                        connection, table.schema, table.name
+                        connection, local, table.schema, table.name
                     ),
                     "bytes": table.bytes,
                     "seconds": round(seconds, 3),
                 }
             )
 
-        _bill_tail(gate, target, tables_out)
+        _bill_tail(gate, target, sum(float(t["seconds"]) for t in tables_out))
+        billed_started = False
         refreshed_at = _now()
         import duckdb
 
@@ -481,17 +566,20 @@ def run_mirror(
         )
         writer.finish(connection)
         connection = None
-        writer.swap(partial, destination)
-    except BaseException:
-        if connection is not None:
-            with contextlib.suppress(Exception):
-                connection.close()
-        writer.discard(partial)
-        raise
-
-    sidecar_path = _sidecar(destination)
-    sidecar_path.write_text(
-        json.dumps(
+        # A writer that opened the destination after the ownership check
+        # (a dbt build) would lose what it builds to the swap: look again.
+        if destination.exists():
+            try:
+                writer.inspect(destination)
+            except Exception as exc:
+                if _locked(exc):
+                    raise writer.MirrorGuardError(
+                        f"{rel} was opened by another process during the copy; "
+                        "nothing was replaced. Run dex mirror again once it closes"
+                    ) from None
+                raise
+        _write_sidecar(
+            destination,
             {
                 "mirror_id": mirror_id,
                 "database": target.database,
@@ -499,11 +587,63 @@ def run_mirror(
                 "schemas": sorted(found.schemas_found),
                 "refreshed_at": refreshed_at,
             },
-            indent=2,
         )
-        + "\n",
-        encoding="utf-8",
-    )
+        writer.swap(partial, destination)
+    except BaseException:
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.close()
+        writer.discard(partial)
+        if billed_started:
+            _bill_tail(gate, target, sum(float(t["seconds"]) for t in tables_out))
+        with contextlib.suppress(Exception):
+            gate.settle()
+        raise
+    return found, tables_out, refreshed_at, shim
+
+
+def run_mirror(
+    engine: Any,
+    *,
+    attach_target: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> MirrorResult:
+    """Create or refresh the mirror. ``attach_target`` replaces ``md:<db>`` (a
+    test attaches a local file read-only in its place); ``environ`` replaces
+    the process environment for the token check."""
+
+    from ..command_args import stamp_spend
+    from ..connect import require_motherduck_token
+
+    root = _resolve_root(engine)
+    target = _target(engine, root)
+    connector = engine.connector or engine.config.connector
+    destination = _destination(root, target)
+    rel = destination.relative_to(root).as_posix()
+    schemas = _narrowed(target, engine.scopes)
+
+    if attach_target is None:
+        require_motherduck_token(environ)
+        attach_target = f"md:{target.database}"
+
+    created_ignore = _prepare_directory(root, destination)
+    _require_ignored(root, destination, rel)
+    with writer.exclusive(destination):
+        mirror_id, previous, dev_count = _ownership(destination, target, rel)
+        mode = "refreshed" if mirror_id else "created"
+        mirror_id = mirror_id or uuid.uuid4().hex
+        published = _copy_and_publish(
+            engine,
+            target,
+            destination=destination,
+            rel=rel,
+            schemas=schemas,
+            explicit=bool(engine.scopes),
+            attach_target=attach_target,
+            mirror_id=mirror_id,
+        )
+    found, tables_out, refreshed_at, shim = published
+    missing = [s for s in schemas if s not in found.schemas_found]
 
     identifiers = {t["identifier"] for t in tables_out}
     pii = _pii_columns(engine, identifiers)

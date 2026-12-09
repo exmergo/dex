@@ -75,6 +75,13 @@ def _engine(repo: Path, **overrides) -> DexEngine:
     return DexEngine.from_repo(repo, **overrides)
 
 
+def _listing(repo: Path) -> list[str]:
+    """The mirror folder's files, less the lock that serializes runs."""
+
+    folder = repo / ".dex" / "mirror"
+    return sorted(p.name for p in folder.iterdir() if not p.name.endswith(".lock"))
+
+
 def _mirror(repo: Path) -> Path:
     return repo / ".dex" / "mirror" / f"{DATABASE}.duckdb"
 
@@ -91,9 +98,7 @@ def test_unconfirmed_it_asks_and_writes_nothing(tmp_path, source):
     }
     assert not _mirror(repo).exists()
     # Only the ignore file Dex writes before any partial copy can exist.
-    assert sorted(p.name for p in (repo / ".dex" / "mirror").iterdir()) == [
-        ".gitignore"
-    ]
+    assert _listing(repo) == [".gitignore"]
 
 
 def test_confirmed_it_creates_the_mirror_and_reports_it(tmp_path, source):
@@ -149,7 +154,7 @@ def test_confirmed_it_creates_the_mirror_and_reports_it(tmp_path, source):
     )
     assert (repo / ".dex" / "mirror" / ".gitignore").read_text() == "*\n"
     # No partial file and no write-ahead log is left beside it.
-    assert sorted(p.name for p in (repo / ".dex" / "mirror").iterdir()) == [
+    assert _listing(repo) == [
         ".gitignore",
         f"{DATABASE}.duckdb",
         f"{DATABASE}.mirror.json",
@@ -332,8 +337,7 @@ def test_running_out_of_budget_interrupts_and_cleans_up(tmp_path, source, monkey
         _engine(repo, budget=5).mirror(attach_target=str(source))
     assert raised.value.spend is not None
     assert not _mirror(repo).exists()
-    leftovers = [p.name for p in (repo / ".dex" / "mirror").iterdir()]
-    assert leftovers == [".gitignore"], "the partial file and its .wal are deleted"
+    assert _listing(repo) == [".gitignore"], "the partial file and .wal are deleted"
 
 
 def test_the_watchdog_interrupts_a_running_copy(tmp_path):
@@ -495,3 +499,161 @@ def test_two_refreshes_in_one_process_each_copy_afresh(tmp_path, source):
     _source(source.parent, rows=90)
     assert engine.mirror(attach_target=str(source)).data()["row_count"] == 110
     assert engine.mirror(attach_target=str(source)).data()["mode"] == "refreshed"
+
+
+def test_an_explicit_scope_naming_no_schema_replaces_nothing(tmp_path, source):
+    repo = _repo(tmp_path)
+    config = repo / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text().replace("  schemas: [shop]\n", "  schemas: []\n")
+    )
+    _engine(repo).mirror(attach_target=str(source))
+    before = _mirror(repo).read_bytes()
+    with pytest.raises(writer.MirrorRequestError, match="names no schema"):
+        _engine(repo, scopes=["typo"]).mirror(attach_target=str(source))
+    assert _mirror(repo).read_bytes() == before
+
+
+def test_a_source_schema_named_like_the_alias_copies(tmp_path):
+    directory = tmp_path / "source"
+    directory.mkdir()
+    path = directory / f"{DATABASE}.duckdb"
+    connection = duckdb.connect(str(path))
+    connection.execute("CREATE SCHEMA dex_source")
+    connection.execute("CREATE TABLE dex_source.t AS SELECT 1 AS x")
+    connection.close()
+    repo = _repo(tmp_path)
+    config = repo / ".dex" / "config.yml"
+    config.write_text(config.read_text().replace("[shop]", "[dex_source]"))
+    data = _engine(repo).mirror(attach_target=str(path)).data()
+    assert data["row_count"] == 1
+
+
+def test_a_sidecar_symlink_is_refused(tmp_path, source):
+    repo = _repo(tmp_path)
+    outside = tmp_path / "victim.json"
+    outside.write_text("keep")
+    folder = repo / ".dex" / "mirror"
+    folder.mkdir(parents=True)
+    (folder / f"{DATABASE}.mirror.json").symlink_to(outside)
+    with pytest.raises(writer.MirrorGuardError, match="symlink"):
+        _engine(repo).mirror(attach_target=str(source))
+    assert outside.read_text() == "keep"
+
+
+def test_a_failed_sidecar_write_leaves_a_retry_that_works(
+    tmp_path, source, monkeypatch
+):
+    from exmergo_dex_core.mirror import commands
+
+    repo = _repo(tmp_path)
+
+    def broken(destination, record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(commands, "_write_sidecar", broken)
+    with pytest.raises(OSError):
+        _engine(repo).mirror(attach_target=str(source))
+    assert not _mirror(repo).exists(), "no database is published without its record"
+    monkeypatch.undo()
+    assert _engine(repo).mirror(attach_target=str(source)).data()["mode"] == "created"
+
+
+def test_a_relation_added_inside_a_copied_schema_is_counted(tmp_path, source):
+    repo = _repo(tmp_path)
+    _engine(repo).mirror(attach_target=str(source))
+    built = duckdb.connect(str(_mirror(repo)))
+    built.execute("CREATE TABLE shop.extra AS SELECT 1 AS id")
+    built.execute("CHECKPOINT")
+    built.close()
+    assert (
+        _engine(repo).mirror(attach_target=str(source)).data()["dropped_dev_relations"]
+        == 1
+    )
+
+
+def test_headroom_never_starves_a_later_table(tmp_path, source, monkeypatch):
+    """Each copy's headroom is bounded so every remaining line still fits."""
+
+    repo = _repo(tmp_path)
+    estimate = _engine(repo, confirmed=False)
+    with pytest.raises(ConfirmationRequiredError) as raised:
+        estimate.mirror(attach_target=str(source))
+    total = raised.value.request.data["estimated_seconds"]
+    result = _engine(repo, budget=total + 0.5).mirror(attach_target=str(source))
+    assert result.data()["object_count"] == 2
+
+
+def test_a_wall_clock_tail_is_settled_when_a_copy_is_interrupted(
+    tmp_path, source, monkeypatch
+):
+    repo = _repo(tmp_path)
+    config = repo / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text().replace(
+            "  schemas: [shop]\n", "  schemas: [shop]\n  instance: standard\n"
+        )
+    )
+
+    def slow_copy(connection, statement, cap_seconds):
+        error = writer.MirrorInterruptedError("interrupted")
+        error.seconds = 1.0
+        raise error
+
+    monkeypatch.setattr(writer, "copy_table", slow_copy)
+    with pytest.raises(BudgetExhaustedError):
+        _engine(repo, budget=100).mirror(attach_target=str(source))
+    rows = [
+        json.loads(x) for x in (repo / ".dex" / "spend.jsonl").read_text().splitlines()
+    ]
+    jobs = [r["job_id"] for r in rows if r["entry"] == "settlement"]
+    assert jobs.count("(instance cooldown)") == 1
+
+
+def test_a_concurrent_mirror_run_is_refused(tmp_path, source):
+    repo = _repo(tmp_path)
+    folder = repo / ".dex" / "mirror"
+    folder.mkdir(parents=True)
+    with writer.exclusive(folder / f"{DATABASE}.duckdb"):
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; from pathlib import Path; "
+            "from exmergo_dex_core.mirror import writer\n"
+            "try:\n"
+            "    with writer.exclusive(Path(sys.argv[1])): print('got')\n"
+            "except writer.MirrorGuardError: print('refused')"
+        )
+        out = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", code, str(folder / f"{DATABASE}.duckdb")],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    assert out == "refused"
+
+
+def test_a_custom_path_git_does_not_ignore_is_refused(tmp_path, source):
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    repo = _repo(tmp_path)
+    (repo / ".git").rmdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)  # noqa: S603, S607
+    config = repo / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text().replace(
+            "  schemas: [shop]\n",
+            f"  schemas: [shop]\n  mirror: {{path: data/{DATABASE}.duckdb}}\n",
+        )
+    )
+    with pytest.raises(writer.MirrorRequestError, match="not ignored by git"):
+        _engine(repo).mirror(attach_target=str(source))
+    assert not (repo / "data" / f"{DATABASE}.duckdb").exists()
+    (repo / ".gitignore").write_text(
+        f"data/{DATABASE}.duckdb\ndata/.{DATABASE}.*\ndata/{DATABASE}.mirror.json\n"
+    )
+    assert _engine(repo).mirror(attach_target=str(source)).data()["mode"] == "created"

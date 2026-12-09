@@ -151,6 +151,23 @@ copy's three-part identifiers match the live ones. That makes it:
   every command reads it like any local DuckDB file. `dex mirror` still
   refreshes it from that config.
 
+**Pointing dbt at the mirror.** `dex mirror` does not write a dbt profile, and
+`transform init --connector motherduck` is not available yet. Set it up once:
+
+1. Point Dex at the mirror:
+   `dex config set connector duckdb duckdb.path .dex/mirror/<database>.duckdb --confirm`.
+   The dev-target preflight refuses a DuckDB profile while the connector is
+   `motherduck`.
+2. Give the dbt project a `type: duckdb` dev output whose `path` is the same
+   file, and set its `schema` to the dev schema you want (for example
+   `dbt_dev`). `transform init --connector duckdb` writes the output with the
+   path but no schema, so dbt builds into `main`. A profile's `path` resolves
+   from the dbt project's folder, unlike `duckdb.path`, which resolves from the
+   repository root: from `shop/`, it is `../.dex/mirror/<database>.duckdb`.
+
+`motherduck.dev` names the dev schema, but nothing renders it into the profile
+yet.
+
 How a run goes:
 
 - **Unconfirmed**, it returns `needs_confirmation` with a line per table.
@@ -169,7 +186,12 @@ The safeguards:
   only when complete. A failure or a budget overrun deletes the partial file
   and its `.wal`, and the previous mirror stays as it was.
 - **Git.** The mirror writes `.dex/mirror/.gitignore` containing `*` before any
-  copy exists. It never edits your own `.gitignore`.
+  copy exists. It never edits your own `.gitignore`. A `motherduck.mirror.path`
+  outside `.dex/mirror/` is refused unless git already ignores the file, its
+  partial copies (`.<database>.partial-*`) and its sidecar.
+- **One run at a time.** A lock beside the file refuses a second `dex mirror` of
+  the same database while one runs. Just before the swap, the file is checked
+  again for a writer that opened it during the copy.
 - **The dev schema.** A refresh replaces the file, which drops what dbt built.
   `data.dropped_dev_relations` counts those relations, and a warning names the
   rebuild.

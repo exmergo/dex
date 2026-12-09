@@ -221,7 +221,29 @@ class MotherDuckAdapter(DuckDBAdapter):
                 return str(rows[0][0])
         return None
 
+    def _check_scope_exists(self) -> None:
+        """A ``--scope`` entry that names no schema of the database is refused,
+        never read as an empty answer. A committed allowlist entry is the
+        project's own, and may name an empty or future schema."""
+
+        if self.scope_origin != "--scope" or not self._schemas():
+            return
+        rows = self._catalog(
+            "SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?",
+            [self.target.database],
+        )
+        present = {str(name).lower() for (name,) in rows}
+        missing = [s for s in self._schemas() if s.lower() not in present]
+        if missing:
+            from ..connect import ScopeError
+
+            raise ScopeError(
+                f"--scope {', '.join(missing)} names no schema of "
+                f"{self.target.database}; schemas: {', '.join(sorted(present))}"
+            )
+
     def list_objects(self, *, include_views: bool = True) -> list[ObjectMeta]:
+        self._check_scope_exists()
         clause, params = self._schema_filter()
         sql = f"""
             SELECT database_name, schema_name, table_name,

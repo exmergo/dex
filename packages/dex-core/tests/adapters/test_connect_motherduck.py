@@ -327,3 +327,16 @@ def test_dbt_children_never_inherit_a_motherduck_token(monkeypatch):
     monkeypatch.setenv("motherduck_token", "b")
     env = _child_environ()
     assert "MOTHERDUCK_TOKEN" not in env and "motherduck_token" not in env
+
+
+def test_a_scope_naming_no_schema_is_refused(tmp_path, warehouse, monkeypatch):
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", "x")
+    monkeypatch.setattr(md_adapter, "_default_connect", _Recorder(warehouse).connect)
+    adapter = open_adapter(
+        config=_config(schemas=[]),
+        repo_root=tmp_path,
+        store=FilesystemStore(tmp_path),
+        scopes=["typo"],
+    )
+    with pytest.raises(ScopeError, match="names no schema"):
+        adapter.list_objects()
