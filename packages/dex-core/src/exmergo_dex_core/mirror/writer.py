@@ -134,6 +134,32 @@ def ensure_schemas(connection: Any, catalog: str, schemas: Iterable[str]) -> Non
         connection.execute(f"CREATE SCHEMA IF NOT EXISTS {qualified}")
 
 
+def _open_no_follow(folder: Path, name: str) -> int:
+    """Open (creating) ``name`` inside ``folder`` without following a symlink at
+    either: on POSIX the folder is opened once without following a link and the
+    file is opened relative to that handle with ``O_NOFOLLOW``, so neither a
+    swapped folder nor a planted link can redirect the write. Windows has
+    neither flag, and creating a symlink there needs a privilege; the caller's
+    symlink check is what holds there."""
+
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY"):
+            folder_fd = os.open(
+                folder, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+            )
+            try:
+                return os.open(name, flags, 0o644, dir_fd=folder_fd)
+            finally:
+                os.close(folder_fd)
+        return os.open(folder / name, flags, 0o644)
+    except OSError:
+        raise MirrorGuardError(
+            f"could not open {name} to lock the mirror without following a "
+            "symlink; nothing was copied"
+        ) from None
+
+
 @contextlib.contextmanager
 def exclusive(destination: Path) -> Iterator[None]:
     """Hold an exclusive lock for one mirror, so two ``dex mirror`` runs never
@@ -144,18 +170,13 @@ def exclusive(destination: Path) -> Iterator[None]:
 
     from ..storage.filesystem import _lock_descriptor, _unlock_descriptor
 
-    lock = destination.with_name(f".{destination.name.removesuffix('.duckdb')}.lock")
+    name = f".{destination.name.removesuffix('.duckdb')}.lock"
+    lock = destination.with_name(name)
     if lock.is_symlink():
         raise MirrorGuardError(
-            f"{lock.name} is a symlink; dex mirror locks only a regular file of its own"
+            f"{name} is a symlink; dex mirror locks only a regular file of its own"
         )
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(lock, flags, 0o644)
-    except OSError:
-        raise MirrorGuardError(
-            f"could not open {lock.name} to lock the mirror; nothing was copied"
-        ) from None
+    descriptor = _open_no_follow(destination.parent, name)
     handle = os.fdopen(descriptor, "r+")
     try:
         if not _lock_descriptor(handle):

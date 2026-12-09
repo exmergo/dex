@@ -206,8 +206,9 @@ the diff before writing; the profile still has to be changed to match.
   database, which is fine for model-only builds.
 - MotherDuck: dbt never builds on MotherDuck.
   `dex mirror --confirm --budget <seconds>` copies the source tables into `.dex/mirror/<database>.duckdb`, and
-  that file is the dev target: dbt builds into `motherduck.dev` inside it,
-  locally and free. A refresh replaces the file and drops what dbt built
+  that file is the dev target, built locally and free. The dev output's
+  `schema` decides where dbt builds in it: set it to the value of
+  `motherduck.dev` to build there (without one, dbt builds into `main`). A refresh replaces the file and drops what dbt built
   (`data.dropped_dev_relations`), so build again after one. Nothing renders
   the dbt profile for it yet: switch Dex with
   `dex config set connector duckdb duckdb.path .dex/mirror/<database>.duckdb --confirm`

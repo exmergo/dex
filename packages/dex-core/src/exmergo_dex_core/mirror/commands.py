@@ -206,7 +206,7 @@ def _prepare_directory(root: Path, destination: Path) -> bool:
     return True
 
 
-def _require_ignored(root: Path, destination: Path, rel: str) -> None:
+def _require_ignored(root: Path, destination: Path, rel: str, partial: Path) -> bool:
     """Every file the mirror writes (the copy, its partial file and that file's
     write-ahead log, the sidecar and its staged copy, the lock) must be ignored
     by git and none may be tracked, so data can never be staged. Checked for the
@@ -219,7 +219,7 @@ def _require_ignored(root: Path, destination: Path, rel: str) -> None:
 
     git = shutil.which("git")
     if git is None:
-        return
+        return False
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(  # noqa: S603
@@ -228,9 +228,8 @@ def _require_ignored(root: Path, destination: Path, rel: str) -> None:
 
     inside = run("rev-parse", "--is-inside-work-tree")
     if inside.returncode != 0 or inside.stdout.strip() != "true":
-        return
+        return True
     stem = destination.name.removesuffix(".duckdb")
-    partial = writer.partial_path(destination)
     sidecar = _sidecar(destination)
     probes = [
         destination,
@@ -261,6 +260,7 @@ def _require_ignored(root: Path, destination: Path, rel: str) -> None:
                 "refresh would put copied data into a tracked file whatever the "
                 "ignore rules say. Untrack it (git rm --cached) and run again"
             )
+    return True
 
 
 def _write_sidecar(destination: Path, record: dict[str, Any]) -> None:
@@ -450,6 +450,7 @@ def _copy_and_publish(
     explicit: bool,
     attach_target: str,
     mirror_id: str,
+    partial: Path,
 ) -> tuple[Any, list[dict[str, Any]], str, _Pricing]:
     """Copy into a partial file under the budget, then publish: the sidecar
     first (so a published database always has its ownership record), then the
@@ -459,7 +460,6 @@ def _copy_and_publish(
     from ..command_args import billed_handshake, settled_spend
     from ..connect import new_cost_gate
 
-    partial = writer.partial_path(destination)
     gate = new_cost_gate(
         "motherduck",
         engine.config,
@@ -623,12 +623,17 @@ def _copy_and_publish(
         if not first:
             _write_sidecar(destination, record)
     except BaseException:
+        # Every step here is best effort and independent, so a cleanup that
+        # fails (a partial file the OS will not delete) can neither skip the
+        # settlement nor replace the error that brought us here.
         if connection is not None:
             with contextlib.suppress(Exception):
                 connection.close()
-        writer.discard(partial)
+        with contextlib.suppress(Exception):
+            writer.discard(partial)
         if billed_started:
-            _bill_tail(gate, target, sum(float(t["seconds"]) for t in tables_out))
+            with contextlib.suppress(Exception):
+                _bill_tail(gate, target, sum(float(t["seconds"]) for t in tables_out))
         with contextlib.suppress(Exception):
             gate.settle()
             # The engine has no adapter gate to read this from, so the error
@@ -663,7 +668,8 @@ def run_mirror(
         attach_target = f"md:{target.database}"
 
     created_ignore = _prepare_directory(root, destination)
-    _require_ignored(root, destination, rel)
+    partial = writer.partial_path(destination)
+    git_checked = _require_ignored(root, destination, rel, partial)
     with writer.exclusive(destination):
         mirror_id, previous, dev_count = _ownership(destination, target, rel)
         mode = "refreshed" if mirror_id else "created"
@@ -677,6 +683,7 @@ def run_mirror(
             explicit=bool(engine.scopes),
             attach_target=attach_target,
             mirror_id=mirror_id,
+            partial=partial,
         )
     found, tables_out, refreshed_at, shim = published
     missing = [s for s in schemas if s.lower() not in found.schemas_present]
@@ -698,8 +705,14 @@ def run_mirror(
     if pii:
         warnings.append(
             f"{len(pii)} column(s) the .dex/ map flags as personal data were copied "
-            "as they are into the local mirror (data.pii_columns); the file is "
-            "ignored by git, and no value entered this envelope"
+            "as they are into the local mirror (data.pii_columns); "
+            + (
+                "git ignores the file"
+                if git_checked
+                else "git was not found, so whether it ignores the file was not "
+                "checked: keep it out of version control"
+            )
+            + ", and no value entered this envelope"
         )
     if missing:
         warnings.append(

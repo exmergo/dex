@@ -144,8 +144,9 @@ listed under `data.skipped`.
 The file's name makes `current_database()` the source database's name, so the
 copy's three-part identifiers match the live ones. That makes it:
 
-- **the dbt dev target.** dbt builds into `motherduck.dev` inside the mirror,
-  locally and free, and never writes to MotherDuck.
+- **the dbt dev target.** dbt builds inside the mirror, locally and free, into
+  the schema its dev output names (set it to `motherduck.dev`; see below), and
+  never writes to MotherDuck.
 - **a free, offline copy.** After
   `dex config set connector duckdb duckdb.path .dex/mirror/<database>.duckdb --confirm`,
   every command reads it like any local DuckDB file. `dex mirror` still

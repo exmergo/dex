@@ -1115,12 +1115,14 @@ class DexEngine:
         from .mirror.commands import run_mirror
         from .values_free import require_allowed
 
-        require_allowed(self.result_mode, "mirror")
         # A held connection may be reading the mirror this replaces; closing it
         # first lets the rename land (Windows refuses a file held open) and the
-        # next command reopen the refreshed file rather than the old one.
+        # next command reopen the refreshed file rather than the old one. Done
+        # before any refusal, so neither a refusal nor a failure here can report
+        # an earlier command's spend as its own.
         self.close()
         self._last_spend = None
+        require_allowed(self.result_mode, "mirror")
         return run_mirror(self, attach_target=attach_target)
 
     # --- explore --------------------------------------------------------------
@@ -2280,6 +2282,11 @@ def _refused_in_values_free(name: str, method: Any) -> Any:
     @functools.wraps(method)
     def guarded(self: DexEngine, *args: Any, **kwargs: Any) -> Any:
         if self.result_mode is ResultMode.VALUES_FREE:
+            # A refused call spends nothing, so it must not report an earlier
+            # command's spend as its own on a reused engine: settle and drop
+            # what the last command held first.
+            self.close()
+            self._last_spend = None
             raise ValuesFreeError(
                 ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=f"DexEngine.{name}"
             )

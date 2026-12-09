@@ -762,3 +762,44 @@ def test_a_failure_after_a_copy_reports_its_spend(tmp_path, source, monkeypatch)
         engine.mirror(attach_target=str(source))
     spend = engine.settled_spend()
     assert spend is not None and spend["seconds_billed"] >= 1.0
+
+
+def test_a_values_free_refusal_on_a_reused_engine_reports_no_earlier_spend(
+    tmp_path, source
+):
+    repo = _repo(tmp_path)
+    engine = _engine(repo, result_mode="values_free")
+    engine._last_spend = {"seconds_billed": 9.0, "settled": True}
+    with pytest.raises(Exception, match="values-free"):
+        engine.mirror(attach_target=str(source))
+    assert engine.settled_spend() is None
+
+
+def test_a_failing_cleanup_still_settles_and_keeps_the_error(
+    tmp_path, source, monkeypatch
+):
+    repo = _repo(tmp_path)
+    real = writer.copy_table
+    calls = []
+
+    def second_fails(connection, statement, cap_seconds):
+        calls.append(statement)
+        if len(calls) == 2:
+            raise RuntimeError("network")
+        return real(connection, statement, cap_seconds)
+
+    real_discard = writer.discard
+
+    def stuck(path):
+        # The cleanup after the failure, not the one before the partial opens.
+        if calls:
+            raise PermissionError("in use")
+        real_discard(path)
+
+    monkeypatch.setattr(writer, "copy_table", second_fails)
+    monkeypatch.setattr(writer, "discard", stuck)
+    engine = _engine(repo)
+    with pytest.raises(writer.MirrorRequestError, match="failed"):
+        engine.mirror(attach_target=str(source))
+    spend = engine.settled_spend()
+    assert spend is not None and spend["settled"]
