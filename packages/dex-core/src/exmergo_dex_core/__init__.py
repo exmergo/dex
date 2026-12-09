@@ -52,6 +52,14 @@ from typing import TYPE_CHECKING
 # subprocess per command, so keeping package import to almost nothing is free
 # latency on every invocation.
 _EXPORTS = {
+    "MirrorDependencyError": "mirror.writer",
+    "MirrorError": "mirror.writer",
+    "MirrorGuardError": "mirror.writer",
+    "MirrorInterruptedError": "mirror.writer",
+    "MirrorRequestError": "mirror.writer",
+    "MotherDuckConnectionError": "adapters.motherduck",
+    "MotherDuckLiveReadError": "adapters.motherduck",
+    "MotherDuckTokenMissingError": "connect",
     "SetupResult": "onboarding",
     "BaselineUnreadableError": "maintain.commands",
     "BudgetExhaustedError": "results",
@@ -162,12 +170,17 @@ _EXPORTS = {
 }
 
 if TYPE_CHECKING:  # what a type checker and an IDE see; never run
+    from .adapters.motherduck import (
+        MotherDuckConnectionError,
+        MotherDuckLiveReadError,
+    )
     from .cache import ColumnProfile, Dataset, DexCache, Relationship
     from .config import DexConfig
     from .config_document import ConfigEditError, InvalidConfigError
     from .connect import (
         ConnectionSource,
         CredentialDiscoveryError,
+        MotherDuckTokenMissingError,
         ScopeError,
         SemanticSource,
     )
@@ -229,6 +242,13 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .maintain.snapshot import Snapshot
     from .metric_views.dependency import MetricViewDependencyError
     from .metric_views.ossie_bridge import ConversionError
+    from .mirror.writer import (
+        MirrorDependencyError,
+        MirrorError,
+        MirrorGuardError,
+        MirrorInterruptedError,
+        MirrorRequestError,
+    )
     from .onboarding import SetupResult
     from .orchestration_schedule import ScheduleFileError
     from .orchestration_templates import DexComponentError
@@ -341,8 +361,16 @@ __all__ = [
     "MemoryStore",
     "MermaidDiagram",
     "MetricViewDependencyError",
+    "MirrorDependencyError",
+    "MirrorError",
+    "MirrorGuardError",
+    "MirrorInterruptedError",
+    "MirrorRequestError",
     "MissingPackagesError",
     "ModelVersionError",
+    "MotherDuckConnectionError",
+    "MotherDuckLiveReadError",
+    "MotherDuckTokenMissingError",
     "NoBaselineError",
     "NoConnectorSelectedError",
     "OssieDependencyError",

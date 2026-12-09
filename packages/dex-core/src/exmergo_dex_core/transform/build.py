@@ -823,6 +823,11 @@ _CHILD_ENV_WITHHELD = (
     "DEX_TEST_CH_CLOUD_API_SECRET",
     # The hosted Semantic Layer token belongs to dex's own GraphQL client.
     "DBT_SL_TOKEN",
+    # MotherDuck tokens (#822): dbt builds into the local mirror and never
+    # reaches MotherDuck, so no dbt child, and no package macro, may hold one.
+    "MOTHERDUCK_TOKEN",
+    "motherduck_token",
+    "DEX_TEST_MOTHERDUCK_TOKEN",
     # Source-forge and agent-host tokens.
     "GITHUB_TOKEN",
     "GH_TOKEN",

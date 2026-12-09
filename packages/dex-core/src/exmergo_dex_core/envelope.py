@@ -417,12 +417,22 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         WarehouseQueryError,
     )
     from .guards.dialect import DialectDependencyError
+    from .mirror.writer import (
+        MirrorDependencyError,
+        MirrorGuardError,
+        MirrorInterruptedError,
+        MirrorRequestError,
+    )
     from .slayer.dependency import SlayerDependencyError
 
     overrides: list[tuple[type[BaseException], Reason]] = [
         (DemoTargetExistsError, Reason.GUARD),
         (DemoDependencyError, Reason.PREREQUISITE),
         (DemoPathError, Reason.REQUEST),
+        (MirrorGuardError, Reason.GUARD),
+        (MirrorDependencyError, Reason.PREREQUISITE),
+        (MirrorInterruptedError, Reason.GUARD),
+        (MirrorRequestError, Reason.REQUEST),
         (DialectDependencyError, Reason.PREREQUISITE),
         (SlayerDependencyError, Reason.PREREQUISITE),
         (DagsterDependencyError, Reason.PREREQUISITE),
@@ -472,6 +482,10 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         (DemoTargetExistsError, Reason.GUARD),
         (DemoDependencyError, Reason.PREREQUISITE),
         (DemoPathError, Reason.REQUEST),
+        (MirrorGuardError, Reason.GUARD),
+        (MirrorDependencyError, Reason.PREREQUISITE),
+        (MirrorInterruptedError, Reason.GUARD),
+        (MirrorRequestError, Reason.REQUEST),
         (SemanticQueryRefusedError, Reason.GUARD),  # policy, not backend failure
         (ClusterDependencyError, Reason.PREREQUISITE),  # install the extra, retry
         (DialectDependencyError, Reason.PREREQUISITE),
@@ -631,6 +645,11 @@ _QUERY_SECRET = re.compile(
 )
 
 
+# A JSON Web Token anywhere in a message (MotherDuck's tokens are JWTs, #822):
+# three base64url parts, the first of which always opens with `eyJ` (`{"`).
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")
+
+
 # Re-exported for callers that build messages and want to avoid leaking secrets
 # into error/warning strings (e.g. a DSN that embeds a password). `emit` also
 # runs it over every error and warning, so a missed call site prints nothing.
@@ -646,6 +665,7 @@ def redact(text: str) -> str:
     text = _BEARER.sub(r"\1***", text)
     text = _QUERY_SECRET.sub(r"\1***", text)
     text = _KEY_VALUE.sub(r"\1\2***", text)
+    text = _JWT.sub("***", text)
     return text
 
 

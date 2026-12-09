@@ -276,14 +276,16 @@ def test_heterogeneous_key_note_carries_no_raw_value(tmp_path: Path):
     assert "a join or filter written for one shape" in notes
 
 
-# `dex demo` is the one verb that creates a data file, so the read-only rule has
-# to hold around it in a way a reader can check rather than take on trust. Two
-# tests do that: the generator is structurally sealed off from the connector, and
-# the file it produces is opened read-only like any other the moment it exists.
+# `dex demo` and `dex mirror` are the two verbs that create a data file, so the
+# read-only rule has to hold around them in a way a reader can check rather than
+# take on trust. The writers are structurally sealed off from the connector, and
+# the files they produce are opened read-only like any other the moment they
+# exist.
 
 
-def test_the_demo_generator_is_the_only_writable_duckdb_open():
-    """No writable DuckDB connection exists in the engine outside the generator.
+def test_the_demo_and_mirror_writers_are_the_only_writable_duckdb_opens():
+    """No writable DuckDB connection exists in the engine outside the two
+    writers: the demo generator and the mirror writer (#1793).
 
     Asserted over the source rather than at runtime because the claim is about
     what the code can do, not about what one path happened to do: a future
@@ -295,35 +297,41 @@ def test_the_demo_generator_is_the_only_writable_duckdb_open():
     import exmergo_dex_core
 
     package_root = Path(exmergo_dex_core.__file__).parent
-    generator = package_root / "demo" / "warehouse.py"
+    writers = {
+        package_root / "demo" / "warehouse.py",
+        package_root / "mirror" / "writer.py",
+    }
     openers = [
         path
         for path in package_root.rglob("*.py")
         if "duckdb.connect(" in path.read_text(encoding="utf-8")
     ]
-    assert generator in openers, "the generator is the one that writes"
+    for writer in writers:
+        assert writer in openers, f"{writer.name} is one of the two that write"
     for path in openers:
-        if path == generator:
+        if path in writers:
             continue
         source = path.read_text(encoding="utf-8")
         assert "read_only=True" in source, f"{path} opens DuckDB without read_only"
         assert "read_only=False" not in source, f"{path} opens DuckDB writable"
 
-    # And the generator imports neither the adapter nor the guards, so the
-    # read-only open and the SELECT-only guard have no branch it could take.
-    # Read off the import statements rather than the file text, so the prose
-    # explaining the separation cannot be mistaken for a violation of it.
+    # And neither writer imports the adapters or the guards, so the read-only
+    # open and the SELECT-only guard have no branch they could take. Read off
+    # the import statements rather than the file text, so the prose explaining
+    # the separation cannot be mistaken for a violation of it.
     import ast
 
-    imported: set[str] = set()
-    for node in ast.walk(ast.parse(generator.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            imported.add(node.module or "")
-    assert not any("adapters" in name or "guards" in name for name in imported), (
-        f"the generator must stay off the connector path: {sorted(imported)}"
-    )
+    for writer in writers:
+        imported: set[str] = set()
+        for node in ast.walk(ast.parse(writer.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(node.module or "")
+        assert not any(
+            "adapters" in name or "guards" in name or "connect" in name
+            for name in imported
+        ), f"{writer} must stay off the connector path: {sorted(imported)}"
 
 
 def test_a_generated_demo_warehouse_is_opened_read_only(tmp_path: Path):

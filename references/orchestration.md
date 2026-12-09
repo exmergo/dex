@@ -9,7 +9,7 @@ and one library reader: `dex config` validates and edits the block below, the
 component applies a schedule file in a Dagster project (see "The Dex dbt
 component" below), its sensor writes each failing dbt test's cause onto the
 test's asset (see "The diagnosis sensor"), and the run-history reader
-([below](#reading-dagsters-run-history)) reads the instance the block names,
+(see "Reading Dagster's run history") reads the instance the block names,
 though no command calls it yet. Deriving the schedule file from declarations,
 authoring the orchestration project, and `maintain` reading run history as an
 incident source are still to come; until then, setting `vendor: dagster` or a

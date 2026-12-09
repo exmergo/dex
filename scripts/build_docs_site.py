@@ -216,6 +216,17 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "motherduck.md",
+        "connectors/motherduck",
+        PageMeta(
+            "MotherDuck connector",
+            "Connect dex to MotherDuck with a read-scaling token: free catalog "
+            "reads, compute-seconds priced per instance size, and a free local "
+            "mirror copy.",
+            "MotherDuck",
+        ),
+    ),
+    ReferencePage(
         "trino.md",
         "connectors/trino",
         PageMeta(
@@ -517,6 +528,12 @@ GENERATED_PAGES: dict[str, PageMeta] = {
         "realistic data quality problems, no credentials or network, to try every "
         "dex command on.",
         "demo",
+    ),
+    "cli/mirror": PageMeta(
+        "dex mirror",
+        "Reference for dex mirror: copy a MotherDuck database into a local "
+        "DuckDB file dex owns: the free dbt dev target and an offline copy to explore.",
+        "mirror",
     ),
     "cli/procedure": PageMeta(
         "dex procedure",
