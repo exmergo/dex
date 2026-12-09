@@ -255,9 +255,22 @@ class MotherDuckAdapter(DuckDBAdapter):
         """Optional spend inside the confirmed budget: charged, with the
         command's cooldown where no statement has charged it yet, or declined."""
 
+        gate = self._gate()
         uptime = self.warehouse_uptime
         share = uptime.share() if uptime is not None else 0.0
-        if not self._gate().try_charge(estimate + share):
+        if not gate.try_charge(estimate + share):
+            return False
+        # The estimates fit, but an earlier statement may have run past its
+        # own: with under a second of measured budget left the statement could
+        # not be capped, so it is declined here rather than refused mid-profile.
+        try:
+            gate.statement_cap(
+                unit=_UNIT,
+                reserve=uptime.pending() if uptime is not None else 0.0,
+                reserve_in_booking=True,
+            )
+        except OverCeilingError:
+            gate.release_charge(estimate + share)
             return False
         if uptime is not None:
             uptime.charged()

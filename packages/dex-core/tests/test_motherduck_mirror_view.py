@@ -450,8 +450,33 @@ def test_a_profile_taken_on_the_mirror_is_dated_by_the_mirrors_refresh(project, 
     stored = json.loads((repo / ".dex" / "cache.json").read_text())
     (dataset,) = stored["datasets"]
     assert dataset["profiled_at"] == "2020-01-01T00:00:00+00:00"
+    # The envelope reports the same date the cache holds.
+    assert "2020-01-01" in json.dumps(out["data"]["datasets"][0])
 
     # Too old for the live side to reuse: it asks to take its own.
     ask = _cli(capsys, "explore", "profile", "shop.orders")
     assert ask["status"] == "needs_confirmation"
     assert f"{DATABASE}.shop.orders" in ask["data"]["per_table_seconds"]
+
+
+def test_a_mirror_profile_never_replaces_newer_live_evidence(project, capsys):
+    """A live profile taken after the mirror's last refresh is the newer
+    evidence: a forced re-profile on the mirror does not overwrite it."""
+
+    repo, _live = project
+    sidecar = repo / ".dex" / "mirror" / f"{DATABASE}.mirror.json"
+    record = json.loads(sidecar.read_text())
+    record["refreshed_at"] = "2020-01-01T00:00:00+00:00"
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+
+    live = _cli(capsys, "explore", "profile", "shop.orders", "--confirm")
+    assert live["status"] == "ok", live["errors"]
+    cache = repo / ".dex" / "cache.json"
+    (before,) = json.loads(cache.read_text())["datasets"]
+
+    out = _cli(
+        capsys, "explore", "profile", "shop.orders", "--target", "dev", "--refresh"
+    )
+    assert out["status"] == "ok", out["errors"]
+    (after,) = json.loads(cache.read_text())["datasets"]
+    assert after["profiled_at"] == before["profiled_at"]

@@ -13,12 +13,8 @@ translation at the cache's edge: a cache stored for the live connector is read
 as the local one's, and written back as the live one's. On disk there is one
 cache, attributed to the connector the project configured.
 
-A profile taken on the mirror describes the data as it was when the mirror was
-last refreshed, not as it is now. So a profile this command took is stamped
-with the mirror's refresh time rather than the clock's: a live command then
-judges its age by the data's, and takes its own once the mirror is older than
-the project's freshness window, instead of trusting value-shape evidence (a
-PII flag's confidence included) from a copy that may be weeks old.
+A profile taken on the mirror is dated by the mirror's last refresh, where the
+profile is made (``explore/profile.py``), so nothing here touches a date.
 """
 
 from __future__ import annotations
@@ -39,58 +35,22 @@ def _relabel(cache: DexCache | None, was: str, becomes: str) -> DexCache | None:
     )
 
 
-def _as_of(cache: DexCache, loaded: dict[str, str | None], as_of: str) -> DexCache:
-    """``cache`` with every profile this command took dated ``as_of`` where the
-    clock put it later. A profile carried over from the load keeps its date."""
-
-    try:
-        limit = datetime.fromisoformat(as_of)
-    except ValueError:
-        return cache
-    datasets = []
-    changed = False
-    for dataset in cache.datasets:
-        stamp = dataset.profiled_at
-        taken_now = stamp is not None and loaded.get(dataset.identifier) != stamp
-        if taken_now and stamp is not None:
-            try:
-                later = datetime.fromisoformat(stamp) > limit
-            except (ValueError, TypeError):
-                later = False
-            if later:
-                dataset = dataset.model_copy(update={"profiled_at": as_of})
-                changed = True
-        datasets.append(dataset)
-    return cache.model_copy(update={"datasets": datasets}) if changed else cache
-
-
-def mirror_cache_view(
-    store: Any, *, live: str, local: str = "duckdb", as_of: str | None = None
-) -> Any:
+def mirror_cache_view(store: Any, *, live: str, local: str = "duckdb") -> Any:
     """``store``, reading the ``live`` connector's cache as ``local``'s.
 
-    ``as_of`` is when the mirror was last refreshed: the date a profile taken
-    through this view is stored under. The view is an instance of a subclass of
-    the store's own class sharing its state, so it satisfies every protocol the
-    store does (the spend lock, the history, the mutation records) and the
-    caller's own object is untouched.
+    The view is an instance of a subclass of the store's own class sharing its
+    state, so it satisfies every protocol the store does (the spend lock, the
+    history, the mutation records) and the caller's own object is untouched.
     """
 
     base: Any = type(store)
-    loaded: dict[str, str | None] = {}
 
     class _MirrorCacheView(base):  # type: ignore[misc]
         def load_cache(self) -> DexCache | None:
-            cache: DexCache | None = base.load_cache(self)
-            if cache is not None:
-                loaded.clear()
-                loaded.update({d.identifier: d.profiled_at for d in cache.datasets})
-            return _relabel(cache, live, local)
+            return _relabel(base.load_cache(self), live, local)
 
         def save_cache(self, cache: DexCache, *, now: datetime | None = None) -> str:
             relabelled = _relabel(cache, local, live) or cache
-            if as_of is not None:
-                relabelled = _as_of(relabelled, loaded, as_of)
             locator: str = base.save_cache(self, relabelled, now=now)
             if relabelled is not cache:
                 # A save stamps the cache it was handed; carry the stamp back

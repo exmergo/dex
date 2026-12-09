@@ -465,6 +465,20 @@ def test_an_escalation_the_budget_cannot_cover_is_skipped_and_noted(warehouse):
     assert "escalation skipped" in notes and "value-domain probe skipped" in notes
 
 
+def test_an_escalation_is_skipped_when_the_measured_budget_is_spent(warehouse):
+    """An earlier statement that ran past its estimate leaves the estimates
+    fitting and the budget gone: the optional scan is declined, not refused
+    halfway through a profile."""
+
+    adapter, recorder, _ = _adapter(warehouse, ceiling=4.0)
+    _aggregates(adapter)
+    adapter.cost_gate.record_billed(2.6)
+    assert adapter.exact_distinct_counts(ORDERS, ["customer_id"]) == {}
+    assert adapter.value_domain_counts(ORDERS, ["status"], limit=5) == {}
+    assert len(recorder.scans()) == 1
+    assert "skipped" in " ".join(adapter.table_notes(ORDERS))
+
+
 # --- through the CLI --------------------------------------------------------
 
 

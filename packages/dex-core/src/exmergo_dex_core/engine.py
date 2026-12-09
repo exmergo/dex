@@ -476,6 +476,10 @@ class DexEngine:
                 connection=self.connection,
             )
             adapter = self._adapter_instance
+            if getattr(self, "_mirror_of", None):
+                # The mirror holds the data as of its last refresh; a profile
+                # taken on it is dated so (explore/profile.py).
+                adapter.data_as_of = self._mirror_as_of
         else:
             adapter = self._adapter_instance
             outgoing = command_args.cost_gate(adapter)
@@ -1179,9 +1183,8 @@ class DexEngine:
         # are the live database's, under the same identifiers.
         from .storage.mirror_view import mirror_cache_view
 
-        self.store = mirror_cache_view(
-            self.store, live="motherduck", as_of=refreshed_at
-        )
+        self._mirror_as_of = refreshed_at
+        self.store = mirror_cache_view(self.store, live="motherduck")
 
     # --- explore --------------------------------------------------------------
     #
