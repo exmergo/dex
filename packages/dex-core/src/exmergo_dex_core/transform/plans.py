@@ -83,6 +83,12 @@ class EditKind(str, Enum):
     # profiles carries a secret-guard so no credential enters the plan diff.
     PROJECT_YML = "project_yml"
     PROFILES_YML = "profiles_yml"
+    # A file of an orchestration project that `transform orchestration eject`
+    # writes or removes (#1751): the component's defs.yaml, the Python module
+    # replacing it, and the eject marker. Admitted only on that route's own edit
+    # target, whose surface is exactly those files, so no other route authors
+    # Python in an orchestration project.
+    ORCHESTRATION_EJECT = "orchestration_eject"
 
 
 class PlanEdit(Edit):
@@ -454,12 +460,15 @@ def plan(
 
     if not edits:
         raise PlanError("a plan needs at least one edit")
-    if edit_target not in {"project", "semantic"}:
+    if edit_target not in {"project", "semantic", "orchestration"}:
         raise PlanError(f"unknown edit target '{edit_target}'")
-    if (edit_target == "semantic") != (semantic_layer is not None):
+    # An orchestration eject (#1751) is a document target too: its surface is
+    # the exact files it names, pinned, diffed and applied as a semantic
+    # document's are.
+    if (edit_target != "project") != (semantic_layer is not None):
         raise PlanError(
-            "semantic plans need a semantic-layer edit target, and project "
-            "plans may not carry one"
+            "semantic and orchestration plans need a document edit target, and "
+            "project plans may not carry one"
         )
 
     # A format that does not place is not routed through this seam at all: it goes
@@ -562,7 +571,10 @@ def plan(
             # allow. Agreement there is the format's own, expressed through what
             # `edit_path` places and what `write_edits` accepts.
             contained_key(edit.path, surface)
-            if edit.op is EditOp.UPSERT and edit.kind is not EditKind.SEMANTIC_DOCUMENT:
+            if edit.op is EditOp.UPSERT and edit.kind not in (
+                EditKind.SEMANTIC_DOCUMENT,
+                EditKind.ORCHESTRATION_EJECT,
+            ):
                 from .validate import validate_edit
 
                 # The seed gate reads the cache and the reviewed overrides on
@@ -733,11 +745,14 @@ def apply(
     stored = store.load_plan(plan_id)
     project = Path(repo_root) / stored.project_dir
     preimages = _model_preimages(stored, project)
-    if stored.edit_target == "semantic":
+    if stored.edit_target in ("semantic", "orchestration"):
         if semantic_layer is None:
             raise PlanError(
                 "this plan targets a semantic layer, but the configured layer "
                 "does not provide a semantic-document write surface"
+                if stored.edit_target == "semantic"
+                else "this plan targets an orchestration project, and no "
+                "orchestration write surface was given"
             )
         surface = list(semantic_layer.semantic_editing_surface())
         for edit in stored.edits:

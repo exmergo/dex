@@ -5606,7 +5606,7 @@ def _population_gate(
 
     from .scope_gate import accepted_key, undeclared_population_changes
 
-    if stored.edit_target == "semantic":
+    if stored.edit_target != "project":
         return None
     pending = undeclared_population_changes(stored.change_scope)
     acceptance = stored.population_acceptance
@@ -5663,7 +5663,7 @@ def _refresh_baseline_ready(engine: DexEngine, store: Store, stored: Any) -> Non
     """
 
     models = getattr(stored, "refactor_models", None) or {}
-    if not models or stored.edit_target == "semantic":
+    if not models or stored.edit_target != "project":
         return
     with contextlib.suppress(Exception):
         # Here, not at the top: it loads the SQL parser, which a semantic-layer
@@ -5703,6 +5703,12 @@ def _apply_stored(
         candidate = engine.semantic_catalog_source()
         if isinstance(candidate, SemanticEditTarget):
             semantic_layer = candidate
+    elif stored.edit_target == "orchestration":
+        # An eject (#1751): its surface is the files it named, under the
+        # orchestration project it recorded.
+        from .orchestration_eject import target_for
+
+        semantic_layer = target_for(engine, stored)
     outcome: PlanApplyResult = plans_mod.apply(
         plan_id,
         repo_root,
@@ -5713,7 +5719,7 @@ def _apply_stored(
         # it. `None` here is a format declining the write tier, and falls back to
         # dbt's writer, which is where every plan went before the seam.
         project_format=(
-            None if stored.edit_target == "semantic" else engine.editable_project()
+            None if stored.edit_target != "project" else engine.editable_project()
         ),
         semantic_layer=semantic_layer,
     )
@@ -5753,7 +5759,7 @@ def _apply_stored(
         notes=_comparison_notes(comparison),
         decisions=(
             None
-            if stored.edit_target == "semantic"
+            if stored.edit_target != "project"
             else [
                 *(
                     _project_decisions(
