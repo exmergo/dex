@@ -346,6 +346,14 @@ def plan(
     else:
         scaffold_notes = []
 
+    # The orchestration project's files ride the same plan, but no dbt step
+    # reads them, the toggle and the declarations included: a schedule is YAML
+    # a dbt reader would take for a properties file (`models: 5`). They are
+    # admitted, pinned and stored by `plans.plan` against the orchestration
+    # surface alone (#1721).
+    orchestration_edits = [e for e in edits if e.kind is EditKind.ORCHESTRATION_YML]
+    edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+
     toggle_stated = _parse_toggle(engine, edits, toggle)
 
     (
@@ -359,18 +367,13 @@ def plan(
     ) = _declare(engine, edits, declarations)
     edits = declared
 
-    if not edits:
+    if not edits and not orchestration_edits:
         raise ValueError(
             "transform plan needs content: pass --edits-file <path|-> with the "
             "authored edits or declarations, or --scaffold <table> for a staging "
             "skeleton"
         )
 
-    # The orchestration project's files ride the same plan, but no dbt step
-    # below reads them: they are admitted, pinned and stored by `plans.plan`
-    # against the orchestration surface alone (#1721).
-    orchestration_edits = [e for e in edits if e.kind is EditKind.ORCHESTRATION_YML]
-    edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
     orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
         engine, orchestration_edits
     )
