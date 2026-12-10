@@ -640,6 +640,43 @@ def test_a_schedule_changed_only_in_line_endings_applies_as_every_kind_does(repo
     assert (repo / SCHEDULE).read_text(encoding="utf-8") == CHANGED
 
 
+def test_a_planned_delete_of_a_file_already_gone_writes_nothing_and_asks_nothing(
+    repo,
+):
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    plan_id = _plan(repo, _edit(SCHEDULE, None, EditOp.DELETE)).plan_id
+    (repo / SCHEDULE).unlink()
+    result = _apply(repo, plan_id)
+    assert result.written == []
+    assert result.conflicts == []
+
+
+def test_a_schedule_already_holding_the_planned_content_writes_nothing_and_asks_nothing(
+    repo,
+):
+    plan_id = _planned_schedule(repo)
+    (repo / SCHEDULE).write_bytes(CHANGED.encode("utf-8"))
+    result = _apply(repo, plan_id)
+    assert result.written == []
+    assert result.conflicts == []
+
+
+def test_a_delete_of_a_file_that_is_not_there_is_refused_at_plan(repo):
+    with pytest.raises(PlanError, match="nothing to delete"):
+        _plan(repo, _edit(SCHEDULE, None, EditOp.DELETE))
+
+
+def test_a_schedule_on_disk_that_is_not_text_refuses_the_plan(repo):
+    (repo / SCHEDULE).write_bytes(b"version: 1\n# \xff\xfe\n")
+    with pytest.raises(PlanError, match="is not UTF-8 text"):
+        _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT))
+
+
+def test_a_schedule_on_disk_that_is_text_plans(repo):
+    (repo / SCHEDULE).write_bytes(b"version: 1\n# text\n")
+    assert _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT)).paths == [SCHEDULE]
+
+
 def test_a_schedule_replaced_by_a_link_after_planning_is_refused(repo, tmp_path):
     plan_id = _planned_schedule(repo)
     outside = tmp_path / "outside.yml"
