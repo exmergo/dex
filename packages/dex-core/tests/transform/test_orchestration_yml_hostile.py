@@ -937,15 +937,63 @@ def test_a_toggle_compiles_the_dbt_project_without_the_schedule(
     (``models``, beside the dbt project), the schedule's path read from the copy's
     root is a model properties file holding ``models: 5``, which dbt cannot
     parse; the copy holds the dbt project's edits only, wherever the schedule
-    sits."""
+    sits. The analysis also reads the dbt project as the plan leaves it, which
+    never holds the schedule either."""
 
+    from exmergo_dex_core.transform.build import ShadowRun
+
+    written: list[str] = []
+    original = ShadowRun.write
+
+    def spy(self, rel_path: str, text: str) -> None:
+        written.append(rel_path)
+        original(self, rel_path, text)
+
+    monkeypatch.setattr(ShadowRun, "write", spy)
     path = f"{_orchestration_at(repo, where)}/dex_schedule.yml"
     envelope = _cli_plan(repo, monkeypatch, capsys, _toggle_payload(repo, path))
     assert envelope["status"] == "ok", envelope
     assert path in envelope["data"]["paths"]
+    # The copy took the model edit, at each proposed value, and never the schedule.
+    assert written == ["models/staging/fees.sql"] * 2, written
     toggle = envelope["data"]["toggle"]
-    assert toggle["verdict"]
+    assert "analysis_failed" not in toggle, toggle
+    # Both branches compiled: a branch dbt could not compile leaves every record
+    # unchecked (compile_unavailable) or contradicted (branch_compile_failed),
+    # and names the failure among the limits.
+    assert not any("compile" in limit for limit in toggle["limits"]), toggle
+    assert "compile_unavailable" not in json.dumps(toggle)
     assert "compile_failed" not in json.dumps(toggle)
+    assert toggle["limits"] == [] and toggle["completeness"] == "complete", toggle
+    # The judgement ran on what dbt compiled: fees still outputs the governed
+    # column with the flag off.
+    (fees,) = (r for r in toggle["models"] if r["model"] == "fees")
+    assert fees["finding"] == "governed_column_present_when_off", fees
+    assert fees["branches"]["off"] == ["fee"], fees
+
+
+def test_the_dbt_project_as_a_plan_leaves_it_never_holds_an_orchestration_file(
+    repo,
+):
+    """Rename, remove, retirement and the toggle read the dbt project as the
+    plan leaves it. An orchestration path is read from the repository root, so
+    one spelled like a file of the dbt project is not that file: an upsert adds
+    nothing to the project and a delete takes nothing out of it."""
+
+    from exmergo_dex_core.dbt_project import load as load_project
+    from exmergo_dex_core.transform.propagate import _project_after_edits
+
+    view = load_project(repo / "analytics")
+    kept = next(path for path in view.files if path.endswith(".yml"))
+    after = _project_after_edits(
+        view,
+        [
+            _edit("models/dex_schedule.yml", DBT_SHAPED_SCHEDULE),
+            _edit(kept, None, EditOp.DELETE),
+        ],
+    )
+    assert "models/dex_schedule.yml" not in after.files
+    assert after.files[kept].content == view.files[kept].content
 
 
 # --- each refusal says which rule refused ---------------------------------------------
