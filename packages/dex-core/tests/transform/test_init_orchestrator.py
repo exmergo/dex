@@ -1390,3 +1390,185 @@ def test_a_blank_name_is_the_flag_alone_and_gets_its_hint(tmp_path, capsys):
     command = envelope["data"]["orchestration"]["config"]["command"]
     assert command in envelope["data"]["next"]
     assert "transform plan --scaffold" not in envelope["data"]["next"]
+
+
+# --- what the folder already holds ----------------------------------------------------
+
+
+def test_a_folder_with_both_project_files_is_read_from_its_dg_toml(tmp_path, capsys):
+    """dg ignores pyproject.toml's [tool.dg] where a dg.toml is present."""
+
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path, as_dg_toml=True)
+    (tmp_path / "orchestration/pyproject.toml").write_text(
+        '[project]\nname = "pipelines"\n', encoding="utf-8"
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert envelope["data"]["created"] == [
+        "orchestration/src/pipelines/defs/analytics/defs.yaml"
+    ]
+
+
+def test_adoption_reads_a_dotted_root_module_as_nested_folders(tmp_path, capsys):
+    _dbt_project(tmp_path, config=_adopting())
+    base = tmp_path / "orchestration"
+    base.mkdir()
+    (base / "pyproject.toml").write_text(
+        '[tool.dg]\ndirectory_type = "project"\n\n[tool.dg.project]\n'
+        'root_module = "company.pipelines"\n',
+        encoding="utf-8",
+    )
+    (base / "src/company/pipelines/definitions").mkdir(parents=True)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert envelope["data"]["created"] == [
+        "orchestration/src/company/pipelines/definitions/analytics/defs.yaml"
+    ]
+
+
+def test_another_python_project_is_refused_as_that_before_it_is_committed(
+    tmp_path, capsys
+):
+    _dbt_project(tmp_path)
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "orchestration/pyproject.toml").write_text(
+        "[project]\nname = 'plain'\n", encoding="utf-8"
+    )
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "is not a dg project" in envelope["errors"][0]
+    assert "already exists" not in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+
+
+def test_dex_init_says_a_folder_holding_another_project_is_occupied(tmp_path, capsys):
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "orchestration/pyproject.toml").write_text(
+        "[project]\nname = 'plain'\n", encoding="utf-8"
+    )
+    envelope = _dex_init(tmp_path, capsys)
+    offer = envelope["data"]["orchestration"]
+    assert offer["offer"] == "not_offered"
+    assert offer["reason_code"] == "occupied"
+    assert "is not a dg project" in offer["detail"]
+    commands = [s["command"] for s in envelope["data"]["next_steps"]]
+    assert "dex transform init --orchestrator dagster" not in commands
+
+
+# --- a library caller's own config -------------------------------------------------
+
+
+def test_the_flag_alone_reads_the_config_the_engine_was_given(tmp_path):
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.config import DexConfig
+
+    _dbt_project(tmp_path)
+    given = DexConfig.model_validate(
+        {
+            "connector": "duckdb",
+            "duckdb": {"path": "w.duckdb"},
+            "dbt_project_dir": "analytics",
+            "dbt_prod_target": "prod",
+            "orchestration": {"path": "pipelines"},
+        }
+    )
+    with DexEngine(config=given, repo_root=tmp_path) as engine:
+        result = engine.init_project("", orchestrator="dagster")
+    assert result.orchestration["path"] == "pipelines"
+    assert not (tmp_path / "orchestration").exists()
+    defs = yaml.safe_load(
+        (tmp_path / "pipelines/src/analytics/defs/analytics/defs.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert defs["attributes"]["target"] == "prod"
+
+
+# --- a write that stops part way ----------------------------------------------------
+
+
+def _dirs(root: Path) -> set[str]:
+    return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_dir()}
+
+
+def _fails_on_call(monkeypatch, number: int, exc: BaseException) -> None:
+    """Make the dbt project's ``number``-th file write raise ``exc``."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    real = init_mod.write_project_file
+    calls = {"n": 0}
+
+    def write(path, content, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == number:
+            raise exc
+        real(path, content, **kwargs)
+
+    monkeypatch.setattr(init_mod, "write_project_file", write)
+
+
+def test_a_dbt_write_that_fails_part_way_leaves_the_repository_as_it_was(
+    tmp_path, capsys, no_warehouse, monkeypatch
+):
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(
+        "# ours\nconnector: duckdb\nduckdb:\n  path: w.duckdb\n", encoding="utf-8"
+    )
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    _fails_on_call(monkeypatch, 3, OSError(28, "No space left on device"))
+    rc, _ = _init(
+        tmp_path,
+        capsys,
+        "analytics",
+        "--connector",
+        "duckdb",
+        "--path",
+        "w.duckdb",
+        "--orchestrator",
+        "dagster",
+    )
+    assert rc != 0
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+def test_an_interrupted_plain_init_takes_its_files_back(tmp_path, monkeypatch):
+    from exmergo_dex_core.transform import init as init_mod
+
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    _fails_on_call(monkeypatch, 2, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+def test_an_interrupted_orchestration_write_takes_its_files_back(tmp_path):
+    from exmergo_dex_core.config import load_config
+
+    _dbt_project(tmp_path)
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    scaffold = scaffold_mod.prepare(
+        tmp_path,
+        load_config(tmp_path),
+        dbt_project_dir="analytics",
+        dbt_name="analytics",
+        connector="duckdb",
+    )
+
+    class Interrupted(dict):
+        def items(self):
+            first = next(iter(dict.items(self)))
+            yield first
+            raise KeyboardInterrupt
+
+    scaffold.files = Interrupted(scaffold.files)
+    with pytest.raises(KeyboardInterrupt):
+        scaffold_mod.write(tmp_path, scaffold)
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders

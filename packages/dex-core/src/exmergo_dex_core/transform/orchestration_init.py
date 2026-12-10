@@ -9,8 +9,8 @@ and as create diffs:
   dev`` loads, and ``defs/__init__.py``;
 - ``<path>/src/<package>/defs/<component>/defs.yaml``, the Dex component over
   the dbt project;
-- ``<path>/dex_schedule.yml``, a schedule with no entries, which ``transform
-  plan`` fills from the declarations.
+- ``<path>/dex_schedule.yml``, a schedule with no entries, which a person fills
+  in: deriving it from the declarations is still to come.
 
 ``<path>`` is ``orchestration.path`` (``orchestration`` unless the committed
 config names another folder). Nothing here writes ``.dex/config.yml``: the
@@ -64,8 +64,10 @@ ORCHESTRATORS = ("dagster",)
 #: component folder holding any of them is not this command's to write.
 COMPONENT_FILES = ("defs.yaml", "defs.yml", "component.yaml")
 
-#: The files that make a folder a ``dg`` project.
-PROJECT_FILES = ("pyproject.toml", "dg.toml")
+#: The files that make a folder a ``dg`` project, in the order ``dg`` reads
+#: them: where a folder holds a ``dg.toml``, ``dg`` ignores the ``[tool.dg]`` of
+#: its ``pyproject.toml``.
+PROJECT_FILES = ("dg.toml", "pyproject.toml")
 
 #: Where a scaffolded package's name is taken when the dbt project's name gives
 #: nothing usable.
@@ -99,8 +101,8 @@ CODE_LOCATION_MODULES = frozenset(
 
 #: The schedule file the scaffold writes: version 1, nothing scheduled yet.
 EMPTY_SCHEDULE = (
-    "# Written by dex transform init. `dex transform plan` derives the entries\n"
-    "# from the dbt project's declarations; a person may edit them.\n"
+    "# Written by dex transform init, with nothing scheduled. Add the entries\n"
+    "# by hand: Dex does not derive them from the declarations yet.\n"
     "version: 1\n"
     "entries: []\n"
     "jobs: []\n"
@@ -393,13 +395,36 @@ def _dg_project(root: Path, path: str, name: str) -> dict[str, Any]:
     ):
         raise RequestError(
             f"{path}/{name} is not a dg project (no `directory_type = "
-            '"project"` with a `root_module`); adoption adds a component to '
-            "a Dagster Components project"
+            '"project"` with a `root_module`), and transform init neither '
+            "scaffolds over it nor adopts it, since adoption adds a component "
+            "to a Dagster Components project; name another folder as "
+            "orchestration.path"
         )
     return {
         "root_module": project["root_module"],
         "defs_module": project.get("defs_module"),
     }
+
+
+def project_file(root: Path, path: str) -> str | None:
+    """The file that makes ``path`` a project, the one ``dg`` would read, or
+    ``None`` where it holds neither."""
+
+    return next(
+        (name for name in PROJECT_FILES if (Path(root) / path / name).is_file()),
+        None,
+    )
+
+
+def is_dg_project(root: Path, path: str, name: str) -> bool:
+    """Whether ``path/name`` is a ``dg`` project's file, which adoption takes,
+    rather than another Python project's."""
+
+    try:
+        _dg_project(Path(root), path, name)
+    except RequestError:
+        return False
+    return True
 
 
 def _defs_folder(root: Path, path: str, project: dict[str, Any]) -> str:
@@ -415,7 +440,7 @@ def _defs_folder(root: Path, path: str, project: dict[str, Any]) -> str:
     if not project["defs_module"] and not (
         (root / folder).exists() or (root / f"{folder}.py").exists()
     ):
-        alternative = f"{base}/{root_module}/definitions"
+        alternative = f"{base}/{root_module.replace('.', '/')}/definitions"
         if (root / alternative).exists() or (root / f"{alternative}.py").exists():
             folder = alternative
     if (root / f"{folder}.py").exists():
@@ -467,9 +492,7 @@ def prepare(
     component = package
     target = _target(config)
     project_rel = _relative_posix(root / path, root / dbt_project_dir)
-    marker = next(
-        (name for name in PROJECT_FILES if (root / path / name).is_file()), None
-    )
+    marker = project_file(root, path)
     scaffold = OrchestrationScaffold(
         path=path,
         mode="scaffold",
@@ -482,6 +505,9 @@ def prepare(
         ),
     )
     if marker is not None:
+        # A project file that is not a dg project's is refused as that, committed
+        # or not: it is not a Dagster project to adopt.
+        existing = _dg_project(root, path, marker)
         if "orchestration.path" not in written:
             raise RequestError(
                 f"a Dagster project already exists at {path} ({path}/{marker}), and "
@@ -491,7 +517,6 @@ def prepare(
                 "`dex transform init --orchestrator dagster` again, which writes "
                 "the component's defs.yaml and nothing else"
             )
-        existing = _dg_project(root, path, marker)
         scaffold.mode = "adopt"
         scaffold.package = existing["root_module"]
         folder = f"{_defs_folder(root, path, existing)}/{component}"
@@ -506,7 +531,7 @@ def prepare(
                 f"{path}/{SCHEDULE_FILE} does not exist, and the Dex component "
                 "refuses to load until it does; adoption writes the component's "
                 "defs.yaml and nothing else, so create the schedule file (it may "
-                "hold `version: 1` and no entries) or let transform plan derive it"
+                "hold `version: 1` and no entries)"
             )
         else:
             scaffold.schedule = "kept"
@@ -586,7 +611,8 @@ def _anchored_config(root: Path) -> bool:
 
 def write(root: Path, scaffold: OrchestrationScaffold) -> tuple[list[Path], list[Path]]:
     """Write every file the scaffold creates, LF line endings, or none: a write
-    that fails part way removes the files and folders it made before raising.
+    that fails or is interrupted part way removes the files and folders it made
+    before raising.
 
     Returns the files and folders it made, so a caller whose own write fails
     afterwards can take them back with :func:`rollback`."""
@@ -608,8 +634,12 @@ def write(root: Path, scaffold: OrchestrationScaffold) -> tuple[list[Path], list
             with destination.open("x", encoding="utf-8", newline="\n") as handle:
                 made_files.append(destination)
                 handle.write(text)
-    except OSError as exc:
+    except BaseException as exc:
+        # An interruption (Ctrl-C) takes the files back too, and is raised as
+        # it came; only a failure of the file system becomes a refusal.
         rollback(made_files, made_dirs)
+        if not isinstance(exc, OSError):
+            raise
         raise RequestError(
             f"the orchestration project could not be written ({type(exc).__name__}"
             f"{': a path is too long' if _too_long(exc) else ''}); nothing of it "

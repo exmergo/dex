@@ -324,7 +324,7 @@ def _init_orchestration(
     """``transform init --orchestrator dagster`` with no name: the orchestration
     project alone, around the dbt project the repository already has."""
 
-    from ..config import DexConfig, load_config
+    from ..config import DexConfig
     from ..dbt_project import PROJECT_FILE, DbtProjectError
     from . import init as init_mod
     from . import orchestration_init as orchestration_mod
@@ -345,7 +345,9 @@ def _init_orchestration(
             "orchestration project around the repository's dbt project, and "
             f"dbt_project_dir names a folder with no {PROJECT_FILE}"
         )
-    config = load_config(root) or DexConfig()
+    # The engine's own config, as for the dbt project it found: a config the
+    # caller supplied is never supplemented from disk.
+    config = engine.config if engine.has_declared_config else DexConfig()
     if connector and connector not in init_mod.VALID_CONNECTORS:
         raise RequestError(
             f"unknown connector '{connector}'; valid connectors: "
@@ -397,7 +399,10 @@ def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             f"review the created files, then propose the orchestration settings "
             f"with `{command}`, which writes them only once run with --confirm"
             if command
-            else "review the created files; transform plan fills dex_schedule.yml"
+            else (
+                "review the created files, then add the entries to "
+                "dex_schedule.yml by hand"
+            )
         )
     else:
         hint = (

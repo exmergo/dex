@@ -127,7 +127,7 @@ config names another folder):
 | `pyproject.toml` | a `dg` project (`[tool.dg] directory_type = "project"`) naming its package as `root_module`, and one dependency, `exmergo-dex-core[dagster,<connector>]`, pinned to the running release (unpinned, with a warning, on a development build, and without the connector's extra, with a warning, where none is committed) |
 | `src/<package>/__init__.py`, `definitions.py`, `defs/__init__.py` | the module `dg dev` loads, which loads the `defs/` folder |
 | `src/<package>/defs/<package>/defs.yaml` | the Dex component: `project` is the dbt project's folder relative to `{{ context.project_root }}`, `schedule` is `{{ context.project_root }}/dex_schedule.yml`, and `target` is the committed `dbt_prod_target`, or `{{ env.DBT_TARGET }}` where none is committed |
-| `dex_schedule.yml` | version 1 with no entries, which `transform plan` fills from the declarations |
+| `dex_schedule.yml` | version 1 with no entries; a person adds them by hand, since deriving them from the declarations is still to come |
 
 `<package>` is the dbt project's name made a Python package: folded to ASCII,
 lower case, with anything an identifier cannot hold replaced by `_`. A name that
@@ -149,22 +149,28 @@ component's folder (`defs.yaml`, `defs.yml` or `component.yaml`) is a refusal,
 naming it. Each path is checked to stay inside the repository, links followed,
 before anything is written: a folder that leads outside it, to its root, or
 into `.dex/` or `.git/` is refused. A write that fails part way (a path too long
-for the file system, a folder that is a file) removes what it wrote. With a
+for the file system, a folder that is a file), or is interrupted, removes what
+it wrote. With a
 name, the dbt project is rendered and checked first too, so a refusal of the
 orchestration project writes neither, and the orchestration project is written
 first, so a write that fails there leaves the dbt project and `.dex/config.yml`
-unwritten too, and one that fails in the dbt project takes the orchestration
-project back.
+unwritten too, and one that fails or is interrupted in the dbt project removes
+the dbt files it made, puts back a `.dex/config.yml` it replaced, and takes the
+orchestration project back. A plain `transform init`, with no
+`--orchestrator`, takes its own write back the same way.
 
 **Adopting an existing `dg` project.** Where `orchestration.path` already holds
-a `pyproject.toml` or `dg.toml`, the scaffold is refused, naming the adoption
-route: commit that folder as `orchestration.path` (`dex config set
-orchestration.path <folder>`), then run the command again. With the folder
-committed, the project is adopted: the component's `defs.yaml` is the one file
-written, in the folder `dg` loads components from (`src/` where the project has
-one, the `defs_module` it names, else `<root_module>.defs`, or
-`<root_module>.definitions` where only that exists). A project file that is not
-a `dg` project's, and a defs module that is a file, are refused. Adoption does
+a `dg` project, its `dg.toml`, or a `pyproject.toml` with a `[tool.dg]` table,
+the scaffold is refused, naming the adoption route: commit that folder as
+`orchestration.path` (`dex config set orchestration.path <folder>`), then run
+the command again. A folder holding both files is read from its `dg.toml`, as
+`dg` reads it. With the folder committed, the project is adopted: the
+component's `defs.yaml` is the one file written, in the folder `dg` loads
+components from (`src/` where the project has one, the `defs_module` it names,
+else `<root_module>.defs`, or `<root_module>.definitions` where only that
+exists, a dotted `root_module` read as nested folders). A project file that is
+not a `dg` project's (another Python project's `pyproject.toml`) is refused as
+that, committed or not, and so is a defs module that is a file. Adoption does
 not write `dex_schedule.yml`; where it is absent, a warning says the component
 refuses to load until it exists.
 
@@ -179,7 +185,9 @@ or alias, which `dex config set` does not edit, no command is proposed:
 `dex init` lists the same command as an optional next step, under
 `data.orchestration` (`offer: listed`), beside the Elementary install, and
 writes none of it; where `orchestration.path` already holds a Dagster project
-it offers nothing (`offer: not_offered`, `reason_code: present`).
+it offers nothing (`offer: not_offered`, `reason_code: present`), nor where it
+holds another Python project's `pyproject.toml`, which the command would refuse
+(`reason_code: occupied`).
 
 ## Reading Dagster's run history
 

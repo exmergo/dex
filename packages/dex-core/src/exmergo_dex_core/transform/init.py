@@ -20,6 +20,7 @@ shipped connector renders.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from collections.abc import Callable
@@ -301,15 +302,45 @@ def init_project(
 
 def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
     """Write the files :func:`prepare_project` rendered, the config through the
-    in-place editor."""
+    in-place editor, or none: a write that fails or is interrupted part way puts
+    back each file it replaced, removes each file and folder it made, and
+    raises as it came."""
 
-    for rel, content in scaffold.files.items():
-        destination = Path(repo_root) / rel
-        if rel == f"{DEX_DIR}/{CONFIG_FILE}":
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            ConfigDocument(content, repo_root=Path(repo_root)).write(destination)
-        else:
-            write_project_file(destination, content)
+    root = Path(repo_root)
+    replaced: list[tuple[Path, bytes | None]] = []
+    made_dirs: list[Path] = []
+    try:
+        for rel, content in scaffold.files.items():
+            destination = root / rel
+            missing = []
+            parent = destination.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for directory in reversed(missing):
+                directory.mkdir()
+                made_dirs.append(directory)
+            replaced.append(
+                (
+                    destination,
+                    destination.read_bytes() if destination.is_file() else None,
+                )
+            )
+            if rel == f"{DEX_DIR}/{CONFIG_FILE}":
+                ConfigDocument(content, repo_root=root).write(destination)
+            else:
+                write_project_file(destination, content)
+    except BaseException:
+        for destination, previous in reversed(replaced):
+            with contextlib.suppress(OSError):
+                if previous is None:
+                    destination.unlink(missing_ok=True)
+                else:
+                    destination.write_bytes(previous)
+        for directory in reversed(made_dirs):
+            with contextlib.suppress(OSError):
+                directory.rmdir()
+        raise
 
 
 # Attributes init writes back onto an existing connector block. A model

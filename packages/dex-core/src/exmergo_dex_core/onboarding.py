@@ -819,21 +819,30 @@ def _orchestration_offer(config: DexConfig, root: Path, result: SetupResult) -> 
 
     Listed as the command that writes it, which is the only way it is written:
     init never scaffolds it on the project's behalf. Nothing is offered where
-    ``orchestration.path`` already holds a Dagster project.
+    ``orchestration.path`` already holds a Dagster project (``present``), or
+    another Python project, which the command neither scaffolds over nor adopts
+    (``occupied``).
     """
 
-    from .transform.orchestration_init import PROJECT_FILES
+    from .transform.orchestration_init import is_dg_project, project_file
 
     path = config.orchestration.path
-    present = next(
-        (name for name in PROJECT_FILES if (root / path / name).is_file()), None
-    )
+    present = project_file(root, path)
     if present is not None:
+        dagster = is_dg_project(root, path, present)
         result.orchestration = {
             "offer": "not_offered",
-            "reason_code": "present",
+            "reason_code": "present" if dagster else "occupied",
             "path": path,
-            "detail": f"{path}/{present} is already a Dagster project",
+            "detail": (
+                f"{path}/{present} is already a Dagster project"
+                if dagster
+                else (
+                    f"{path}/{present} is not a dg project, and transform init "
+                    "writes no orchestration project over it; name another "
+                    "folder as orchestration.path"
+                )
+            ),
         }
         return
     result.orchestration = {

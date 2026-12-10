@@ -13,7 +13,14 @@ again, and the component's `defs.yaml` is the one file written. A component
 file already in the component's folder is refused, and a file of a partial
 earlier scaffold is kept and named under `data.orchestration.found`. It writes
 no config: `orchestration.vendor` and `orchestration.path` are proposed as one
-`dex config set` under `data.orchestration.config.command`.
+`dex config set` under `data.orchestration.config.command`. The schedule
+is empty and is filled in by hand: deriving it from the declarations is still
+to come.
+
+Nothing is half written either. A write that fails or is interrupted part way
+removes what it made, and puts back a `.dex/config.yml` it replaced; that
+holds for a plain `transform init` too, which used to leave the files written
+before the failure, so that running it again was refused.
 
 The component names the committed `dbt_prod_target` as its dbt target, or
 `{{ env.DBT_TARGET }}` where none is committed, so a deployment sets
