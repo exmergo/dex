@@ -185,10 +185,17 @@ class ScheduleTranslator(DagsterDbtTranslator):
     """
 
     def __init__(
-        self, schedule: ScheduleFile, *, group_by_folder: bool = False
+        self,
+        schedule: ScheduleFile,
+        *,
+        group_by_folder: bool = False,
+        code_references: bool = True,
     ) -> None:
-        # Code references on, as the Dex component (a dbt component) has them.
-        super().__init__(DagsterDbtTranslatorSettings(enable_code_references=True))
+        # Code references on unless turned off, as the Dex component (a dbt
+        # component) has them: each names the model's file in the repository.
+        super().__init__(
+            DagsterDbtTranslatorSettings(enable_code_references=code_references)
+        )
         self.schedule = schedule
         self.ownership = Ownership(group_by_folder=group_by_folder)
         self._applied: dict[str, tuple[Any, Any]] | None = None

@@ -98,6 +98,7 @@ _ATTRIBUTES = (
     "exclude",
     "selector",
     "group_by_folder",
+    "translation_settings",
 )
 #: ``project``'s keys the eject passes to ``DbtProject``, as the component
 #: passes them: only ``project_dir`` is resolved from the component's folder.
@@ -522,6 +523,7 @@ class _Rendering:
     dbt_executable: str | None
     selection: list[tuple[str, str]]
     group_by_folder: bool
+    code_references: bool
     reads: list[str]  # environment variables the module reads
     notes: list[str]
 
@@ -671,6 +673,21 @@ def _render_attributes(
             "cannot write as the same Python",
             "unsupported_attribute",
         )
+    code_references = True
+    settings = attributes.get("translation_settings")
+    if settings is not None:
+        if (
+            not isinstance(settings, Mapping)
+            or set(settings) - {"enable_code_references"}
+            or not isinstance(settings.get("enable_code_references", True), bool)
+        ):
+            raise EjectError(
+                "attribute `translation_settings` sets more than "
+                "`enable_code_references: true|false`, which the eject cannot "
+                "write as the same Python",
+                "unsupported_attribute",
+            )
+        code_references = settings.get("enable_code_references", True)
     if attributes.get("store") is not None:
         notes.append(
             "`store` is not carried: the module makes no Dex call, so it opens no "
@@ -684,6 +701,7 @@ def _render_attributes(
         dbt_executable=executable_expression,
         selection=selection,
         group_by_folder=group_by_folder,
+        code_references=code_references,
         reads=sorted(set(reads)),
         notes=notes,
     )
@@ -750,7 +768,9 @@ A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
 """
 
 '''
-    grouping = ", group_by_folder=True" if rendering.group_by_folder else ""
+    grouping = (", group_by_folder=True" if rendering.group_by_folder else "") + (
+        "" if rendering.code_references else ", code_references=False"
+    )
     wiring = f"""
 
 # this component, written by the eject
