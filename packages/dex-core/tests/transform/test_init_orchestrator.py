@@ -180,6 +180,8 @@ def test_a_new_project_and_its_orchestration_in_one_command(
     )
     (requirement,) = pyproject["project"]["dependencies"]
     assert requirement.startswith("exmergo-dex-core[dagster,duckdb]")
+    command = envelope["data"]["orchestration"]["config"]["command"]
+    assert command and command in envelope["data"]["next"]
 
 
 def test_a_name_on_an_existing_project_is_refused_and_writes_nothing(
@@ -410,6 +412,19 @@ def test_adoption_refuses_a_project_file_that_is_not_a_dg_project(tmp_path, caps
     assert rc != 0
     assert "is not a dg project" in envelope["errors"][0]
     assert _tree(tmp_path) == before
+
+
+def test_adoption_refuses_a_dg_workspace(tmp_path, capsys):
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path)
+    pyproject = tmp_path / "orchestration/pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text("utf-8").replace('"project"', '"workspace"'),
+        encoding="utf-8",
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "is not a dg project" in envelope["errors"][0]
 
 
 def test_adoption_refuses_a_project_file_that_is_not_toml(tmp_path, capsys):
