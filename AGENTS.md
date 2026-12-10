@@ -602,11 +602,18 @@ SELECT that must return no rows, or a generic test definition, which is a
 paths that dbt compiles and never runs, held to the same read-only SELECT
 anyway), `project_yml` (the project-root `dbt_project.yml`), `profiles_yml`
 (the project-root `profiles.yml`, secret-guarded so a credential never enters the
-diff: reference secrets via `{{ env_var('NAME') }}`), or `semantic_document` (one
+diff: reference secrets via `{{ env_var('NAME') }}`), `semantic_document` (one
 whole native semantic-layer document, the kind `semantic ossie`, `semantic
-slayer`, `semantic cube`, `semantic databricks` and `semantic snowflake` imply and the
-one kind that is not a dbt artifact: it is confined to the exact paths the
-semantic axis declares rather than to a dbt path family). Each kind is confined
+slayer`, `semantic cube`, `semantic databricks` and `semantic snowflake` imply: it
+is not a dbt artifact, and is confined to the exact paths the semantic axis
+declares rather than to a dbt path family), or `orchestration_yml` (#1721: the
+orchestration project's `dex_schedule.yml` and a component's `defs.yaml` under
+`src/<name>/defs/`, confined to `orchestration.path` and written from the
+repository root; any other path, a Python file, a path through a symbolic link,
+a folder Windows reads as a device or cannot hold, and a `{{` in
+`dex_schedule.yml` are refused, `transform classify` reads every document of a
+`defs.yaml` by the component's own allowlist, and with `orchestration.vendor`
+unset the kind is refused). Each kind is confined
 to its own path family, and `schema_yml` is accepted beside a snapshot, a seed, a
 test or an analysis as well as beside a model. A singular test and an analysis
 build no relation and nothing can `ref()` either, so neither is a node: neither

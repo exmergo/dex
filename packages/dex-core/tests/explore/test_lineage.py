@@ -493,6 +493,48 @@ def test_a_macro_edit_reaches_every_node_and_says_the_reach_is_unbounded():
     assert set(overlay.roles.values()) == {"reached"}
 
 
+def test_an_orchestration_delete_reaches_no_node():
+    """A file of the orchestration project (#1721), its path read from the
+    repository root: deleting one, even at a path spelled like a model's, edits
+    no node and leaves the reach bounded."""
+
+    manifest = _manifest()
+    graph = read_graph(manifest)
+    schedule = _edit(
+        "models/staging/stg_customers.sql", kind="orchestration_yml", op="delete"
+    )
+    overlay = plan_overlay(
+        graph,
+        manifest,
+        plan_id="p1",
+        edits=[_edit("models/staging/stg_orders.sql"), schedule],
+        stored=_plan(),
+        project_dir=None,
+    )
+    assert overlay.bounded is True
+    assert overlay.reason_codes == []
+    assert overlay.roles["model.shop.stg_orders"] == "edited"
+    assert overlay.roles["model.shop.stg_customers"] == "outside"
+
+
+def test_an_orchestration_delete_adds_no_reason_to_an_unbounded_reach():
+    manifest = _manifest()
+    graph = read_graph(manifest)
+    schedule = _edit(
+        "orchestration/dex_schedule.yml", kind="orchestration_yml", op="delete"
+    )
+    overlay = plan_overlay(
+        graph,
+        manifest,
+        plan_id="p1",
+        edits=[_edit("macros/cents.sql", kind="macro_sql"), schedule],
+        stored=_plan(),
+        project_dir=None,
+    )
+    assert overlay.bounded is False
+    assert overlay.reason_codes == ["macro_edit"]
+
+
 def test_a_created_model_the_manifest_does_not_hold_is_unplaced():
     manifest = _manifest()
     graph = read_graph(manifest)
