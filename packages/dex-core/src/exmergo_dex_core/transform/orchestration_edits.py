@@ -56,6 +56,22 @@ _DEFS_YAML = re.compile(
 )
 
 
+#: The names Windows reserves for devices, with or without an extension
+#: (``CON``, ``nul``, ``com1.d``), in any case.
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{port}{n}" for port in ("COM", "LPT") for n in range(10)}
+)
+
+
+def _windows_cannot_hold(part: str) -> bool:
+    """Whether Windows reads the path segment ``part`` as something other
+    than a folder or file of that name: a device, or a name ending in a dot,
+    which it drops."""
+
+    return part.endswith(".") or part.split(".", 1)[0].upper() in _WINDOWS_DEVICES
+
+
 @dataclass(frozen=True)
 class CurrentFile:
     """A file as it reads on disk, in the shape the planner pins against."""
@@ -103,6 +119,19 @@ class OrchestrationSurface:
                 f"'{rel_path}' is not a file an orchestration_yml edit writes: it "
                 f"writes {self.path}/{SCHEDULE_FILE} and a defs.yaml under "
                 f"{self.path}/src/<name>/defs/, and no other file, Python included"
+            )
+        unportable = next(
+            (part for part in parts[len(prefix) :] if _windows_cannot_hold(part)),
+            None,
+        )
+        if unportable is not None:
+            # Refused on every platform: a plan applies in any checkout, and a
+            # folder named for a device, or ending in a dot, is not a folder
+            # on Windows (`CON` is the console, `y.` is `y`).
+            raise PlanError(
+                f"'{rel_path}' holds '{unportable}', a name Windows reserves for "
+                "a device or cannot hold as written; an orchestration_yml edit's "
+                "path names the same file on every platform"
             )
         lexical = self.base.joinpath(*parts[len(prefix) :])
         base = self.base.resolve()

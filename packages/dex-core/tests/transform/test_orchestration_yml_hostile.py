@@ -17,7 +17,6 @@ import pytest
 import yaml
 
 from exmergo_dex_core import DexEngine
-from exmergo_dex_core.cli import main
 from exmergo_dex_core.edits import EditOp
 from exmergo_dex_core.transform.classify import ArtifactClass, classify_content
 from exmergo_dex_core.transform.orchestration_edits import (
@@ -212,8 +211,12 @@ READ_AS_DAGSTER_READS = {
         f"base: &b\n  type: evil.Class\n<<: *b\ntype: {DEX}\nattributes: {{}}\n"
     ),
     # 11. two `type:` keys: the last is the one read
-    "duplicate_type_last_arbitrary": f"type: {DEX}\ntype: evil.Class\nattributes: {{}}\n",
-    "duplicate_type_last_allowed": f"type: evil.Class\ntype: {DEX}\nattributes: {{}}\n",
+    "duplicate_type_last_arbitrary": (
+        f"type: {DEX}\ntype: evil.Class\nattributes: {{}}\n"
+    ),
+    "duplicate_type_last_allowed": (
+        f"type: evil.Class\ntype: {DEX}\nattributes: {{}}\n"
+    ),
     # 12. flow style
     "flow_arbitrary": "{type: evil.Class, attributes: {}}\n",
     "flow_allowed": f"{{type: {DEX}, attributes: {{}}}}\n",
@@ -254,15 +257,15 @@ def test_classify_reads_the_type_dagsters_loader_reads(case):
     )
     assert _class(content) is expected
     # Each case is in the dictionary for a reason: both verdicts are covered.
-    assert {
-        _class(c) for c in READ_AS_DAGSTER_READS.values()
-    } >= {ArtifactClass.DECLARATIVE, ArtifactClass.EXECUTABLE}
+    assert {_class(c) for c in READ_AS_DAGSTER_READS.values()} >= {
+        ArtifactClass.DECLARATIVE,
+        ArtifactClass.EXECUTABLE,
+    }
 
 
 def test_a_template_in_a_second_document_is_executable():
-    content = (
-        f"type: {DEX}\nattributes: {{}}\n---\n"
-        + _component('  target: "{{ some_function() }}"\n')
+    content = f"type: {DEX}\nattributes: {{}}\n---\n" + _component(
+        '  target: "{{ some_function() }}"\n'
     )
     classified = classify_content(content, path=DEFS)
     assert classified.artifact_class is ArtifactClass.EXECUTABLE
@@ -270,9 +273,8 @@ def test_a_template_in_a_second_document_is_executable():
 
 
 def test_an_allowed_template_in_a_second_document_stays_declarative():
-    content = (
-        f"type: {DEX}\nattributes: {{}}\n---\n"
-        + _component('  target: "{{ env.DBT_TARGET }}"\n')
+    content = f"type: {DEX}\nattributes: {{}}\n---\n" + _component(
+        '  target: "{{ env.DBT_TARGET }}"\n'
     )
     assert _class(content) is ArtifactClass.DECLARATIVE
 
@@ -412,8 +414,8 @@ def test_a_template_in_a_key_is_not_rendered_by_dagster_and_reads_declarative():
 @pytest.mark.parametrize(
     "where",
     [
-        "entries:\n  - model: \"{{ x }}\"\n",
-        "\"{{ x }}\": 1\nentries: []\n",
+        'entries:\n  - model: "{{ x }}"\n',
+        '"{{ x }}": 1\nentries: []\n',
         "# {{ x }}\nentries: []\n",
     ],
     ids=["value", "key", "comment"],
@@ -425,3 +427,157 @@ def test_a_template_anywhere_in_the_schedule_refuses_the_plan(surface, where):
 
 def test_the_schedule_without_one_plans(surface):
     admit_orchestration_edit(_edit(SCHEDULE, SCHEDULE_TEXT), surface)
+
+
+# --- the edit's target path ---------------------------------------------------------
+
+
+#: Paths each refused by the shape or segment rules, on every platform.
+REFUSED_PATHS = {
+    # 1. `..` that leaves, and a path that leaves and re-enters; `.` and `//`
+    "dot_dot_out": f"{ORCH}/src/x/defs/y/../../../../analytics/dbt_project.yml",
+    "leaves_and_reenters": f"{ORCH}/../{ORCH}/dex_schedule.yml",
+    "dot_dot_within": f"{ORCH}/src/x/defs/../defs/y/defs.yaml",
+    "dot_segment": f"{ORCH}/./dex_schedule.yml",
+    "empty_segment": f"{ORCH}//dex_schedule.yml",
+    # 2. absolute, drive letters, UNC and the extended-length prefix
+    "posix_absolute": f"/{SCHEDULE}",
+    "drive_forward": f"C:/{SCHEDULE}",
+    "drive_backslash": "c:\\orchestration\\dex_schedule.yml",
+    "drive_relative": f"C:{SCHEDULE}",
+    "unc": "\\\\server\\share\\orchestration\\dex_schedule.yml",
+    "unc_forward": f"//server/share/{SCHEDULE}",
+    "extended_length": "\\\\?\\C:\\orchestration\\dex_schedule.yml",
+    # 4. the root or a segment in another case than configured
+    "root_case": "Orchestration/dex_schedule.yml",
+    "defs_case": f"{ORCH}/src/x/DEFS/y/defs.yaml",
+    "file_case": f"{ORCH}/src/x/defs/y/DEFS.YAML",
+    # 5. other spellings Dagster's loader reads, and two it does not
+    "defs_yml": f"{ORCH}/src/x/defs/y/defs.yml",
+    "component_yaml": f"{ORCH}/src/x/defs/y/component.yaml",
+    "component_yml": f"{ORCH}/src/x/defs/y/component.yml",
+    "capital_defs": f"{ORCH}/src/x/defs/y/Defs.yaml",
+    "upper_suffix": f"{ORCH}/src/x/defs/y/defs.YAML",
+    "schedule_yaml": f"{ORCH}/dex_schedule.yaml",
+    # 6. Windows path forms
+    "backslashes": f"{ORCH}\\src\\x\\defs\\y\\defs.yaml",
+    "trailing_dot": f"{ORCH}/src/x/defs/y/defs.yaml.",
+    "trailing_space": f"{ORCH}/src/x/defs/y/defs.yaml ",
+    "alternate_data_stream": f"{ORCH}/src/x/defs/y/defs.yaml:x",
+    "short_name": f"{ORCH}/src/x/defs/LONGNA~1/defs.yaml",
+    "folder_trailing_dot": f"{ORCH}/src/x/defs/y./defs.yaml",
+    "device_con": f"{ORCH}/src/x/defs/CON/defs.yaml",
+    "device_nul_lower": f"{ORCH}/src/x/defs/nul/defs.yaml",
+    "device_with_extension": f"{ORCH}/src/x/defs/com1.d/defs.yaml",
+    "device_as_package": f"{ORCH}/src/AUX/defs/defs.yaml",
+    # 7. Python in the path
+    "assets_py": f"{ORCH}/src/x/defs/y/assets.py",
+    "init_py": f"{ORCH}/src/x/defs/y/__init__.py",
+    "defs_py": f"{ORCH}/src/x/defs/y/defs.py",
+    "defs_pyc": f"{ORCH}/src/x/defs/y/defs.pyc",
+    "pycache": f"{ORCH}/src/x/defs/y/__pycache__/defs.cpython-314.pyc",
+    # 8. the schedule anywhere but the orchestration project's root
+    "schedule_below_root": f"{ORCH}/src/x/dex_schedule.yml",
+    "schedule_in_defs": f"{ORCH}/src/x/defs/y/dex_schedule.yml",
+    "schedule_in_dbt": "analytics/dex_schedule.yml",
+}
+
+#: Paths built to hold: each is admitted.
+ADMITTED_PATHS = {
+    "schedule": SCHEDULE,
+    "defs_yaml": DEFS,
+    "defs_yaml_at_defs_root": f"{ORCH}/src/x/defs/defs.yaml",
+    "deep_defs_yaml": f"{ORCH}/src/x/defs/a/b-c/d.e/defs.yaml",
+    "device_lookalike": f"{ORCH}/src/x/defs/console/defs.yaml",
+    "port_lookalike": f"{ORCH}/src/x/defs/com10/defs.yaml",
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_PATHS))
+def test_a_hostile_path_is_refused_naming_it(surface, case):
+    path = REFUSED_PATHS[case]
+    with pytest.raises(PlanError) as refused:
+        admit_orchestration_edit(_edit(path, SCHEDULE_TEXT), surface)
+    assert path in str(refused.value)
+
+
+@pytest.mark.parametrize("case", sorted(ADMITTED_PATHS))
+def test_a_path_the_kind_writes_is_admitted(surface, case):
+    path = ADMITTED_PATHS[case]
+    content = SCHEDULE_TEXT if path == SCHEDULE else DEX_DEFS
+    admit_orchestration_edit(_edit(path, content), surface)
+
+
+def test_a_device_named_folder_is_refused_by_the_planner_and_writes_nothing(repo):
+    with pytest.raises(PlanError, match="reserves for a device"):
+        _plan(repo, _edit(f"{ORCH}/src/x/defs/CON/defs.yaml", DEX_DEFS))
+    assert not (repo / ORCH / "src").exists()
+
+
+def test_the_same_content_in_a_lookalike_folder_plans(repo):
+    path = f"{ORCH}/src/x/defs/console/defs.yaml"
+    assert _plan(repo, _edit(path, DEX_DEFS)).paths == [path]
+
+
+def _case_insensitive(folder: Path) -> bool:
+    probe = folder / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (folder / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
+def test_a_folder_spelled_in_another_case_than_on_disk_never_writes_into_it(
+    surface,
+):
+    """4. On a disk that ignores case, ``Y`` would write into ``y``: refused.
+    On one that keeps it, ``Y`` is a folder of its own, and ``y`` is
+    untouched."""
+
+    other = f"{ORCH}/src/x/defs/Y/defs.yaml"
+    if _case_insensitive(surface.base):
+        with pytest.raises(PlanError, match="does not resolve to its own path"):
+            surface.contained(other)
+    else:
+        assert surface.contained(other) == surface.base / "src/x/defs/Y/defs.yaml"
+    assert surface.contained(DEFS) == surface.base / "src/x/defs/y/defs.yaml"
+
+
+def _symlink(link: Path, target: Path, *, directory: bool) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError:
+        if os.name != "nt":
+            raise
+        if not directory:
+            pytest.skip("a file link needs the symlink privilege on Windows")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+def test_a_folder_under_defs_linking_out_is_refused(surface, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink(surface.base / "src/x/defs/z", outside, directory=True)
+    with pytest.raises(PlanError, match="does not resolve to its own path"):
+        admit_orchestration_edit(
+            _edit(f"{ORCH}/src/x/defs/z/defs.yaml", DEX_DEFS), surface
+        )
+    # The real folder beside it holds.
+    admit_orchestration_edit(_edit(DEFS, DEX_DEFS), surface)
+
+
+def test_a_defs_yaml_that_is_itself_a_link_out_is_refused(surface, tmp_path):
+    outside = tmp_path / "outside.yaml"
+    outside.write_text(DEX_DEFS, encoding="utf-8")
+    _symlink(surface.base / "src/x/defs/y/defs.yaml", outside, directory=False)
+    with pytest.raises(PlanError, match="does not resolve to its own path"):
+        admit_orchestration_edit(_edit(DEFS, DEX_DEFS), surface)
+    assert outside.read_text(encoding="utf-8") == DEX_DEFS
+
+
+def test_a_real_defs_yaml_in_the_same_place_is_admitted(surface):
+    (surface.base / "src/x/defs/y/defs.yaml").write_text(DEX_DEFS, encoding="utf-8")
+    admit_orchestration_edit(_edit(DEFS, DEX_DEFS.replace("dev", "prod")), surface)
