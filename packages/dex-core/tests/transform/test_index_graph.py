@@ -350,3 +350,52 @@ def test_a_metric_input_is_placed_under_its_own_metric(tmp_path: Path):
     assert [text[hit.line - 1].strip() for hit in inputs] == [
         "type_params: {numerator: revenue, denominator: orders}"
     ]
+
+
+def test_an_entry_is_placed_whatever_order_its_sections_are_in(tmp_path: Path):
+    """`metrics:` written before `semantic_models:` still places each `orders`
+    on its own entry's line."""
+
+    swapped = (
+        "version: 2\n"
+        "metrics:\n"
+        "  - name: orders\n    label: Orders\n    type: simple\n"
+        "    type_params: {measure: order_count}\n"
+        "semantic_models:\n"
+        "  - name: orders\n    model: ref('fct_orders')\n"
+        "    measures:\n      - {name: order_count, agg: count, expr: order_id}\n"
+    )
+    index = _index(_project(tmp_path, **{"models/semantic.yml": swapped}))
+
+    model = index.references_to("orders", "semantic_model")[0]
+    metric = [
+        hit
+        for hit in index.references_to("orders", "metric")[0]
+        if hit.form == "definition"
+    ]
+    assert [hit.line for hit in model] == [8]
+    assert [hit.line for hit in metric] == [3]
+    measures = index.references_to("order_count", "measure")[0]
+    assert {(hit.form, hit.line) for hit in measures} == {
+        ("metric_input_measure", 6),
+        ("semantic_definition", 11),
+    }
+
+
+def test_a_narrow_kind_filter_reads_a_yaml_snapshot_as_a_snapshot(tmp_path: Path):
+    root = _project(
+        tmp_path,
+        **{
+            "snapshots/snapshots.yml": (
+                "snapshots:\n  - name: orders_history\n"
+                "    relation: ref('stg_orders')\n"
+                "    config: {unique_key: id, strategy: check, check_cols: all}\n"
+            )
+        },
+    )
+    index = _index(root)
+
+    assert index.graph_kind("orders_history") == "snapshot"
+    assert "orders_history" in index.descendants_of("stg_orders", kinds=BUILT_KINDS)
+    assert "orders_history" not in index.descendants_of("stg_orders", kinds=("model",))
+    assert "orders_history" in index.descendants_of("stg_orders", kinds=("snapshot",))

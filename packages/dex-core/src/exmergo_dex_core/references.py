@@ -726,8 +726,10 @@ class ReferenceIndex:
     ) -> set[str]:
         """``nodes`` narrowed to those of ``kinds``, with ``keep`` always in.
 
-        A node the index read no definition of (a package's model the scan
-        could not see, a versioned model's base name) counts as one dbt builds,
+        Each node is judged by :meth:`graph_kind`, so a snapshot declared only
+        in YAML is a snapshot. A node the index read no definition of (a
+        package's model the scan could not see, a versioned model's base name)
+        counts as one dbt builds,
         so asking for :data:`BUILT_KINDS` drops only sources, semantic models and
         metrics, and answers exactly as the walk did before they were nodes.
         """
@@ -738,7 +740,7 @@ class ReferenceIndex:
         built = bool(wanted & set(BUILT_KINDS))
         out = set()
         for node in nodes:
-            kind = self._graph_kinds.get(node) or self._node_kinds.get(node)
+            kind = self.graph_kind(node)
             if node in keep or (kind in wanted if kind is not None else built):
                 out.add(node)
         return out
@@ -1580,6 +1582,7 @@ class ReferenceIndex:
         # semantic model and a metric both called `orders`) is handed out in
         # document order rather than at its first occurrence every time.
         trackers: dict[str, _ScalarLines] = {}
+        ordinals: dict[tuple[str, str], int] = defaultdict(int)
         for kind, entry, raw_path in semantic_yaml_entries(view):
             path = f"{prefix}{raw_path}"
             lines = trackers.get(raw_path)
@@ -1587,12 +1590,15 @@ class ReferenceIndex:
                 lines = trackers[raw_path] = _ScalarLines(
                     view.files[raw_path].content, self.limits, path
                 )
+            section = "semantic_models" if kind == "semantic_model" else "metrics"
+            at = lines.entry(section, ordinals[(raw_path, section)])
+            ordinals[(raw_path, section)] += 1
             if kind == "semantic_model":
                 self._scan_semantic_model(
-                    entry, path, lines, node_kinds, package=package
+                    entry, path, lines, node_kinds, package=package, at=at
                 )
             else:
-                self._scan_metric(entry, path, lines, package=package)
+                self._scan_metric(entry, path, lines, package=package, at=at)
 
     def _record_snapshot_relation(
         self,
@@ -1954,6 +1960,7 @@ class ReferenceIndex:
         node_kinds: dict[str, str],
         *,
         package: str | None,
+        at: int | None = None,
     ) -> None:
         target = _relation_from(entry.get("model"))
         name = entry.get("name")
@@ -1978,7 +1985,7 @@ class ReferenceIndex:
             self._record(
                 Reference(
                     path=path,
-                    line=lines.take(name),
+                    line=at if at is not None else lines.take(name),
                     form="definition",
                     kind="semantic_model",
                     name=name,
@@ -2031,7 +2038,7 @@ class ReferenceIndex:
                 self._record(
                     Reference(
                         path=path,
-                        line=lines.take(name),
+                        line=lines.after(name, at) if at else lines.take(name),
                         form=form,
                         kind=kind,
                         name=name,
@@ -2065,13 +2072,14 @@ class ReferenceIndex:
         lines: _ScalarLines,
         *,
         package: str | None,
+        at: int | None = None,
     ) -> None:
         name = entry.get("name")
         definition = None
         if isinstance(name, str):
             definition = Reference(
                 path=path,
-                line=lines.take(name),
+                line=at if at is not None else lines.take(name),
                 form="definition",
                 kind="metric",
                 name=name,
@@ -2246,12 +2254,35 @@ class _ScalarLines:
         self._pending: dict[str, deque[int]] = defaultdict(deque)
         self._all: dict[str, list[int]] = defaultdict(list)
         self._keys: dict[str, int] = {}
+        #: Section key (``metrics``) -> the line of each named entry's ``name``,
+        #: in list order: where an entry sits, whatever order the sections are.
+        self._entries: dict[str, list[int]] = defaultdict(list)
         try:
             root = yaml.compose(content)
         except yaml.YAMLError:
             limits.append(f"{path}: positions unavailable, the YAML did not compose")
             return
         self._walk(root, is_key=False)
+        if isinstance(root, yaml.MappingNode):
+            for key, value in root.value:
+                if not isinstance(value, yaml.SequenceNode):
+                    continue
+                for item in value.value:
+                    named = (
+                        [
+                            v
+                            for k, v in item.value
+                            if isinstance(k, yaml.ScalarNode) and k.value == "name"
+                        ]
+                        if isinstance(item, yaml.MappingNode)
+                        else []
+                    )
+                    if (
+                        named
+                        and isinstance(named[0], yaml.ScalarNode)
+                        and named[0].value
+                    ):
+                        self._entries[key.value].append(named[0].start_mark.line + 1)
 
     def _walk(self, node: Any, *, is_key: bool) -> None:
         if node is None:
@@ -2279,6 +2310,13 @@ class _ScalarLines:
         if queue:
             return queue.popleft()
         return self.peek(value)
+
+    def entry(self, section: str, ordinal: int) -> int | None:
+        """The line of the ``ordinal``-th named entry of top-level list
+        ``section``, or ``None`` where the file has no such entry."""
+
+        found = self._entries.get(section, [])
+        return found[ordinal] if 0 <= ordinal < len(found) else None
 
     def after(self, value: str, line: int) -> int:
         """The first line at or below ``line`` carrying ``value``: where an

@@ -513,8 +513,8 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
                 }
             )
     if semantic:
-        for child, kind, name, where in index.undeclared_metric_inputs():
-            if where.package is not None:
+        for child, kind, name, site in index.undeclared_metric_inputs():
+            if site.package is not None:
                 continue
             side.unresolved.append(
                 {
@@ -522,7 +522,7 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
                     "parent": name,
                     "child": child,
                     "reason_code": "undeclared_input",
-                    "where": f"{where.path}:{where.line}",
+                    "where": f"{site.path}:{site.line}",
                     "input_kind": kind,
                 }
             )
