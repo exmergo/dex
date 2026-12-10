@@ -1,0 +1,352 @@
+"""Sources, seeds, snapshots, semantic models and metrics as index nodes (#1711).
+
+The reference index's walks used to follow ``ref()`` only, so nothing reached a
+source above a model or a metric below one. Each kind is now a node with its
+kind and an id from :mod:`exmergo_dex_core.node_ids`, and each read dbt's
+``depends_on.nodes`` states is an edge.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from exmergo_dex_core.dbt_project import load
+from exmergo_dex_core.references import BUILT_KINDS, ReferenceIndex
+
+PROJECT = 'name: shop\nversion: "1.0.0"\nprofile: shop\n'
+
+SEMANTIC = """\
+version: 2
+semantic_models:
+  - name: orders
+    model: ref('fct_orders')
+    defaults: {agg_time_dimension: ordered_at}
+    entities:
+      - {name: order, type: primary, expr: order_id}
+      - {name: customer, type: foreign, expr: customer_id}
+    dimensions:
+      - {name: ordered_at, type: time, type_params: {time_granularity: day}}
+    measures:
+      - {name: order_total, agg: sum, expr: amount}
+      - {name: order_count, agg: count, expr: order_id, create_metric: true}
+metrics:
+  - name: revenue
+    label: Revenue
+    type: simple
+    type_params: {measure: order_total}
+  - name: orders
+    label: Orders
+    type: simple
+    type_params: {measure: {name: order_count}}
+  - name: average_order_value
+    label: AOV
+    type: ratio
+    type_params: {numerator: revenue, denominator: orders}
+  - name: revenue_doubled
+    label: Revenue x2
+    type: derived
+    type_params:
+      expr: revenue * 2
+      metrics: [{name: revenue}]
+"""
+
+
+def _write(root: Path, files: dict[str, str]) -> Path:
+    for relative, text in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+def _project(tmp_path: Path, **overrides: str | None) -> Path:
+    files: dict[str, str | None] = {
+        "dbt_project.yml": PROJECT,
+        "models/stg_orders.sql": "select * from {{ source('raw', 'orders') }}\n",
+        "models/fct_orders.sql": "select * from {{ ref('stg_orders') }}\n",
+        "models/unread.sql": "select * from {{ ref('stg_orders') }}\n",
+        "models/semantic.yml": SEMANTIC,
+    }
+    files.update(overrides)
+    return _write(tmp_path / "shop", {k: v for k, v in files.items() if v is not None})
+
+
+def _index(root: Path) -> ReferenceIndex:
+    return ReferenceIndex(load(root))
+
+
+def test_a_walk_up_reaches_the_source_a_model_reads(tmp_path: Path):
+    index = _index(_project(tmp_path))
+
+    assert "raw.orders" in index.ancestors_of("fct_orders")
+    assert index.graph_kind("raw.orders") == "source"
+
+    gone = _index(
+        _project(
+            tmp_path / "again",
+            **{"models/stg_orders.sql": "select 1 as order_id\n"},
+        )
+    )
+    assert "raw.orders" not in gone.ancestors_of("fct_orders")
+
+
+def test_a_walk_down_reaches_the_semantic_model_and_its_metrics(tmp_path: Path):
+    index = _index(_project(tmp_path))
+
+    below = index.descendants_of("fct_orders")
+    assert {
+        "semantic_model:orders",
+        "metric:revenue",
+        "metric:orders",
+        "metric:order_count",
+        "metric:average_order_value",
+        "metric:revenue_doubled",
+    } <= below
+    # The semantic model, the metric and the model all named `orders` stay
+    # apart: the kind is part of the id.
+    assert index.graph_kind("semantic_model:orders") == "semantic_model"
+    assert index.graph_kind("metric:orders") == "metric"
+
+    unread = index.descendants_of("unread")
+    assert unread == {"unread"}
+
+
+def test_each_metric_edge_is_the_one_dbt_states(tmp_path: Path):
+    index = _index(_project(tmp_path))
+
+    edges = {(parent, child, kind) for parent, child, kind, _ in index.semantic_edges()}
+    assert edges == {
+        ("fct_orders", "semantic_model:orders", "semantic_model"),
+        # A simple metric reads the semantic model that owns its measure.
+        ("semantic_model:orders", "metric:revenue", "metric_input"),
+        ("semantic_model:orders", "metric:orders", "metric_input"),
+        # A measure with `create_metric: true` is a metric of its own.
+        ("semantic_model:orders", "metric:order_count", "metric_input"),
+        # Ratio and derived metrics read metrics.
+        ("metric:revenue", "metric:average_order_value", "metric_input"),
+        ("metric:orders", "metric:average_order_value", "metric_input"),
+        ("metric:revenue", "metric:revenue_doubled", "metric_input"),
+    }
+    assert index.parents_of("metric:average_order_value") == {
+        "metric:revenue",
+        "metric:orders",
+    }
+
+
+def test_every_node_carries_its_kind(tmp_path: Path):
+    root = _project(
+        tmp_path,
+        **{
+            "seeds/country_codes.csv": "code\nit\n",
+            "snapshots/orders_snapshot.sql": (
+                "{% snapshot orders_snapshot %}\n"
+                "{{ config(unique_key='id', strategy='check', check_cols='all') }}\n"
+                "select * from {{ source('raw', 'orders') }}\n{% endsnapshot %}\n"
+            ),
+        },
+    )
+    index = _index(root)
+
+    assert {
+        node: index.graph_kind(node)
+        for node in (
+            "raw.orders",
+            "stg_orders",
+            "country_codes",
+            "orders_snapshot",
+            "semantic_model:orders",
+            "metric:revenue",
+        )
+    } == {
+        "raw.orders": "source",
+        "stg_orders": "model",
+        "country_codes": "seed",
+        "orders_snapshot": "snapshot",
+        "semantic_model:orders": "semantic_model",
+        "metric:revenue": "metric",
+    }
+    assert "raw.orders" in index.parents_of("orders_snapshot")
+
+
+def test_the_built_kinds_answer_as_the_ref_graph_did(tmp_path: Path):
+    index = _index(_project(tmp_path))
+
+    assert index.ancestors_of("fct_orders", kinds=BUILT_KINDS) == {
+        "fct_orders",
+        "stg_orders",
+    }
+    assert index.descendants_of("stg_orders", kinds=BUILT_KINDS) == {
+        "stg_orders",
+        "fct_orders",
+        "unread",
+    }
+    assert index.descendants_of("fct_orders", kinds=("metric",)) == {
+        "fct_orders",
+        "metric:revenue",
+        "metric:orders",
+        "metric:order_count",
+        "metric:average_order_value",
+        "metric:revenue_doubled",
+    }
+
+
+def test_a_source_read_outside_a_node_is_no_edge(tmp_path: Path):
+    """A ``source()`` in a macro, a test or an analysis reads nothing for a
+    node of the graph."""
+
+    index = _index(
+        _project(
+            tmp_path,
+            **{
+                "macros/raw.sql": (
+                    "{% macro raw_orders() %}{{ source('raw', 'orders') }}"
+                    "{% endmacro %}\n"
+                ),
+                "tests/assert_raw.sql": (
+                    "select * from {{ source('raw', 'orders') }} where false\n"
+                ),
+            },
+        )
+    )
+
+    assert index.descendants_of("raw.orders") == {
+        "raw.orders",
+        "stg_orders",
+        "fct_orders",
+        "unread",
+        "semantic_model:orders",
+        "metric:revenue",
+        "metric:orders",
+        "metric:order_count",
+        "metric:average_order_value",
+        "metric:revenue_doubled",
+    }
+
+
+def test_a_semantic_model_on_a_version_lands_on_that_version(tmp_path: Path):
+    root = _project(
+        tmp_path,
+        **{
+            "models/dim_customers_v1.sql": "select 1 as customer_id\n",
+            "models/dim_customers_v2.sql": "select 1 as customer_id\n",
+            "models/schema.yml": (
+                "version: 2\nmodels:\n  - name: dim_customers\n"
+                "    latest_version: 2\n    versions:\n      - v: 1\n      - v: 2\n"
+            ),
+            "models/customers.yml": (
+                "version: 2\nsemantic_models:\n  - name: customers\n"
+                "    model: ref('dim_customers')\n"
+                "    entities: [{name: customer, type: primary, expr: customer_id}]\n"
+                "  - name: legacy_customers\n"
+                "    model: ref('dim_customers', v=1)\n"
+                "    entities: [{name: legacy, type: primary, expr: customer_id}]\n"
+            ),
+        },
+    )
+    index = _index(root)
+
+    edges = {(parent, child) for parent, child, _, _ in index.semantic_edges()}
+    assert ("dim_customers.v2", "semantic_model:customers") in edges
+    assert ("dim_customers.v1", "semantic_model:legacy_customers") in edges
+    assert "semantic_model:customers" in index.column_lineage({"dim_customers_v2"})
+    assert "semantic_model:customers" not in index.column_lineage(
+        {"dim_customers_v2"}, kinds=BUILT_KINDS
+    )
+
+
+def test_an_input_nothing_declares_is_unresolved_not_guessed(tmp_path: Path):
+    broken = SEMANTIC + (
+        "  - name: ghost_total\n    label: Ghost\n    type: simple\n"
+        "    type_params: {measure: ghost_measure}\n"
+        "  - name: ghost_ratio\n    label: Ghost ratio\n    type: ratio\n"
+        "    type_params: {numerator: revenue, denominator: ghost_metric}\n"
+    )
+    index = _index(_project(tmp_path, **{"models/semantic.yml": broken}))
+
+    assert index.parents_of("metric:ghost_total") == set()
+    assert index.parents_of("metric:ghost_ratio") == {"metric:revenue"}
+    assert [
+        (metric, kind, name)
+        for metric, kind, name, _ in index.undeclared_metric_inputs()
+    ] == [
+        ("metric:ghost_total", "measure", "ghost_measure"),
+        ("metric:ghost_ratio", "metric", "ghost_metric"),
+    ]
+    # A name nothing declares is a finding, not an unread reference: a plan's
+    # grounding reports it as missing and stays complete.
+    assert index.indeterminate_for("measure") == []
+    assert index.indeterminate_for("metric") == []
+
+
+def test_a_metric_type_dex_does_not_read_is_unresolved(tmp_path: Path):
+    odd = SEMANTIC + (
+        "  - name: future_metric\n    label: Future\n    type: something_new\n"
+        "    type_params: {}\n"
+    )
+    index = _index(_project(tmp_path, **{"models/semantic.yml": odd}))
+
+    assert index.parents_of("metric:future_metric") == set()
+    assert [
+        (reference.owner, reference.note)
+        for reference in index.indeterminate_for("metric")
+    ] == [
+        (
+            "metric:future_metric",
+            "dex reads no input of metric 'future_metric' (type 'something_new')",
+        )
+    ]
+
+
+def test_a_disabled_semantic_model_is_no_node(tmp_path: Path):
+    disabled = SEMANTIC.replace(
+        "  - name: orders\n    model: ref('fct_orders')\n",
+        "  - name: orders\n    model: ref('fct_orders')\n"
+        "    config: {enabled: false}\n",
+        1,
+    )
+    index = _index(_project(tmp_path, **{"models/semantic.yml": disabled}))
+
+    assert index.graph_kind("semantic_model:orders") is None
+    assert "semantic_model:orders" not in index.descendants_of("fct_orders")
+
+
+def test_a_semantic_model_is_a_kind_references_reports(tmp_path: Path):
+    index = _index(_project(tmp_path))
+
+    assert index.kinds_of("orders") == ["semantic_model", "metric"]
+    hits, _ = index.references_to("orders", "semantic_model")
+    assert [(hit.path, hit.form) for hit in hits] == [
+        ("models/semantic.yml", "definition")
+    ]
+
+
+def test_a_name_shared_across_entries_is_placed_on_its_own_line(tmp_path: Path):
+    """A semantic model and a metric both called ``orders`` in one file are
+    each reported where they are written."""
+
+    index = _index(_project(tmp_path))
+
+    model = index.references_to("orders", "semantic_model")[0]
+    metric = [
+        hit
+        for hit in index.references_to("orders", "metric")[0]
+        if hit.form == "definition"
+    ]
+    text = (tmp_path / "shop/models/semantic.yml").read_text().splitlines()
+    assert [hit.line for hit in model] == [3]
+    assert text[metric[0].line - 1] == "  - name: orders"
+    assert metric[0].line > 3
+
+
+def test_a_metric_input_is_placed_under_its_own_metric(tmp_path: Path):
+    index = _index(_project(tmp_path))
+    text = (tmp_path / "shop/models/semantic.yml").read_text().splitlines()
+
+    inputs = [
+        hit
+        for hit in index.references_to("orders", "metric")[0]
+        if hit.form == "metric_input_metric"
+    ]
+    assert [text[hit.line - 1].strip() for hit in inputs] == [
+        "type_params: {numerator: revenue, denominator: orders}"
+    ]

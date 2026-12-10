@@ -411,8 +411,10 @@ Where each name is used across model SQL, `schema.yml`, `dbt_project.yml`,
 macros, semantic YAML, seed headers, and installed packages. Repo-only and free.
 
 - `--kind` narrows to `model`, `source`, `seed`, `snapshot`, `macro`, `var`,
-  `column`, `metric`, `entity`, `dimension`, or `measure`. Leave it off when
-  unsure what the project calls the thing; the answer will say.
+  `column`, `semantic_model`, `metric`, `entity`, `dimension`, or `measure`.
+  Leave it off when unsure what the project calls the thing; the answer will
+  say. A semantic model and a metric may share a name (`orders` is often
+  both), and each is reported under its own kind.
 - `data.completeness` is `complete` only when every reason to doubt the answer is
   ruled out; `data.limits` names each remaining one, and `data.indeterminate`
   lists the call sites Dex could not resolve (for example
@@ -465,10 +467,19 @@ no connection and runs no dbt.
   model (often `config(enabled=var(...))`, which the index cannot evaluate).
   `reason: child_unresolved_in_index` pairs with an `indeterminate_ref` entry,
   such as a `ref(var('x'))`.
-- `data.nodes`: models, seeds and snapshots one side builds and the other lacks,
-  and under `kind_differs` an id the two build as different kinds.
+- Against the manifest, the semantic layer is compared too: each semantic model
+  (`semantic_model:<name>`) and metric (`metric:<name>`) is a node, and each edge
+  into one (a semantic model's `model:`, a simple, cumulative or conversion
+  metric's measures through the semantic model that owns them, a ratio or
+  derived metric's input metrics) is an edge. A graph file holds no semantic
+  node, so against one those edges are counted in `out_of_scope`.
+- `data.nodes`: models, seeds, snapshots, semantic models and metrics one side
+  lists and the other lacks, and under `kind_differs` an id the two list as
+  different kinds.
 - `data.unresolved[]`: an endpoint that names no node. `bare_name` is a versioned
   model's base name, which the check never reads as the latest version.
+  `undeclared_input` is a metric input (measure or metric) nothing declares;
+  `unread_metric_type` is a metric whose type Dex does not read inputs for.
 - `data.contracted`: ephemeral models taken out of the index's graph, because the
   graph file (like dagster-dbt's asset graph) does not list them.
 - Capped at 100 entries per list; `--full` lifts the cap.

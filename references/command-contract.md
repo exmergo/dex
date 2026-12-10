@@ -467,7 +467,10 @@ dex transform references <name>   -> where each name is used: model SQL, schema.
                                      data.limits names the rest. Capped, with every elision in notes;
                                      --full lifts the caps. --usage adds, for each model.column, how
                                      other models filter, branch on or aggregate it, grouped and
-                                     counted (a bare column name is refused)
+                                     counted (a bare column name is refused). --kind takes
+                                     semantic_model too: the index holds sources, seeds, snapshots,
+                                     semantic models and metrics as nodes with their kinds, and each
+                                     source(), semantic model model: and metric input as an edge (#1711)
 dex transform graph-check         -> the reference index compared with the graph that runs (#1714): the
   [--graph-file <f>] [--full]        manifest on disk (depends_on), or a dex.project_graph file an
                                      orchestrator wrote. Each edge on one side only under
@@ -475,8 +478,12 @@ dex transform graph-check         -> the reference index compared with the graph
                                      where known), each built node one side lacks under data.nodes,
                                      and each endpoint naming no node under data.unresolved
                                      (bare_name, unknown_version, not_a_node, unread_version_pin,
-                                     indeterminate_ref, source_id_form). data.status is agree only when
-                                     all three are empty. Against a graph file, ephemeral models it
+                                     indeterminate_ref, source_id_form, undeclared_input,
+                                     unread_metric_type). data.status is agree only when all three are
+                                     empty. Against the manifest, semantic models (semantic_model:<n>)
+                                     and metrics (metric:<n>) are nodes and their edges are compared
+                                     (#1711); a graph file holds none, so against one those edges count
+                                     as out of scope. Against a graph file, ephemeral models it
                                      does not list are contracted (data.contracted). Identifiers, codes
                                      and counts only; capped at 100 per list, --full lifts. No manifest
                                      is a refusal naming dbt parse. Repo-only and free on every
