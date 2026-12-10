@@ -470,8 +470,8 @@ def test_a_partial_scaffold_with_a_component_file_is_refused(tmp_path, capsys):
     [
         ("analytics", "analytics", None),
         ("my-Shop.v2", "my_shop_v2", "respelled"),
-        ("Café_Data", "cafe_data", "respelled"),
-        ("数据", "orchestration", "empty"),
+        ("Caf" + chr(0xE9) + "_Data", "cafe_data", "respelled"),
+        (chr(0x6570) + chr(0x636E), "orchestration", "empty"),
         ("1shop", "orchestration_1shop", "leading_digit"),
         ("class", "class_orchestration", "keyword"),
         ("import", "import_orchestration", "keyword"),
@@ -568,7 +568,7 @@ def test_settings_the_config_already_writes_are_surfaced_and_not_proposed(
 
 
 _CRLF_BOM_CONFIG = (
-    "﻿connector: duckdb\r\n"
+    chr(0xFEFF) + "connector: duckdb\r\n"
     "duckdb:\r\n"
     "  path: w.duckdb\r\n"
     "dbt_project_dir: analytics\r\n"
@@ -596,7 +596,7 @@ def test_a_crlf_bom_config_is_left_as_it_is_and_the_proposal_keeps_its_bytes(
     rc, confirmed = _run(["--repo-root", str(tmp_path), *argv, "--confirm"], capsys)
     assert rc == 0, confirmed
     taken = (tmp_path / ".dex/config.yml").read_bytes().decode("utf-8")
-    assert taken.startswith("﻿")
+    assert taken.startswith(chr(0xFEFF))
     assert "\n" not in taken.replace("\r\n", "")
     assert taken.startswith(text[: text.index("orchestration:")])
     from exmergo_dex_core.config import load_config
@@ -640,6 +640,45 @@ def test_an_anchored_config_gets_the_keys_to_add_by_hand_and_no_command(
         capsys,
     )
     assert rc != 0 and "anchor or alias" in refused["errors"][0]
+
+
+# --- orchestration.vendor where the skill wrapper receives it -------------------
+
+
+def _wrapper():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_dex_skill_wrapper_1722",
+        PACKAGE_ROOT.parents[1] / "skills" / "transform" / "scripts" / "run.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("taken", [False, True])
+def test_the_proposed_vendor_selects_the_dagster_extra_once_taken(
+    tmp_path, capsys, monkeypatch, taken
+):
+    """Until the proposal is taken the wrappers install no Dagster; once it is,
+    every command in the project resolves the `[dagster]` extra."""
+
+    (tmp_path / ".git").mkdir()
+    _dbt_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    if taken:
+        argv = shlex.split(envelope["data"]["orchestration"]["config"]["command"])
+        rc, confirmed = _run(
+            ["--repo-root", str(tmp_path), *argv[1:], "--confirm"], capsys
+        )
+        assert rc == 0, confirmed
+    monkeypatch.chdir(tmp_path / "orchestration")
+    wrapper = _wrapper()
+    extras = wrapper._extras(["transform", "build"])
+    assert ("dagster" in extras) is taken
+    assert extras[0] == "duckdb"
 
 
 # --- dex init's offer (hostile 10) ----------------------------------------------------
@@ -1037,7 +1076,9 @@ def test_an_orchestration_path_that_is_a_file_is_refused(tmp_path, capsys):
     assert "orchestration is a file" in envelope["errors"][0]
 
 
-@pytest.mark.parametrize("repo", ["with spaces", "nön-äscii 数据"])
+@pytest.mark.parametrize(
+    "repo", ["with spaces", "n" + chr(0xF6) + "n-" + chr(0xE4) + "scii " + chr(0x6570)]
+)
 def test_a_repository_at_an_awkward_path_scaffolds(tmp_path, capsys, repo):
     root = tmp_path / repo
     _dbt_project(root)

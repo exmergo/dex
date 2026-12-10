@@ -209,6 +209,7 @@ def test_a_dbt_project_at_a_path_with_spaces_loads_after_the_repository_moves(
     project, so the repository loads wherever it is checked out."""
 
     first = tmp_path / "first"
+    first.mkdir()
     _repo(first, dbt_dir="dbt project", prod=True)
     _scaffold(first, capsys)
     moved = tmp_path / "moved here"

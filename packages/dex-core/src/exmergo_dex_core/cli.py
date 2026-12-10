@@ -1404,8 +1404,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=None,
                         metavar="NAME",
                         help=(
-                            "also scaffold an orchestration project (dagster); "
-                            "with no name, around the existing dbt project"
+                            "also scaffold a Dagster project; with no name, "
+                            "around the existing dbt project"
                         ),
                     )
                 if group == "transform" and name == "plan":

@@ -1,0 +1,21 @@
+**`dex transform init --orchestrator dagster` writes a Dagster code location
+around the dbt project.** One command writes a Dagster Components project under
+`orchestration.path` (`orchestration` by default), as create diffs: a `dg`
+`pyproject.toml` depending on `exmergo-dex-core[dagster,<connector>]`, the
+package `dg dev` loads, the Dex dbt component's `defs.yaml` over the dbt
+project, and an empty `dex_schedule.yml`. With a name and `--connector` it
+writes the dbt project too; the flag alone writes the orchestration project
+around the dbt project the repository already has.
+
+It never overwrites. An existing Dagster project at the path is refused,
+naming the adoption route: commit its folder as `orchestration.path` and run it
+again, and the component's `defs.yaml` is the one file written. A component
+file already in the component's folder is refused, and a file of a partial
+earlier scaffold is kept and named under `data.orchestration.found`. It writes
+no config: `orchestration.vendor` and `orchestration.path` are proposed as one
+`dex config set` under `data.orchestration.config.command`.
+
+The component names the committed `dbt_prod_target` as its dbt target, or
+`{{ env.DBT_TARGET }}` where none is committed, so a deployment sets
+`DBT_TARGET`. `dex init` now lists the command as an optional next step
+(`data.orchestration`) and writes none of it.

@@ -5,13 +5,15 @@ production. This document is where that layer is described for readers of the
 repository. Dex never runs production.
 
 So far this is configuration, the Dagster component and its diagnosis sensor,
-and one library reader: `dex config` validates and edits the block below, the
-component applies a schedule file in a Dagster project (see "The Dex dbt
-component" below), its sensor writes each failing dbt test's cause onto the
-test's asset (see "The diagnosis sensor"), and the run-history reader
-(see "Reading Dagster's run history") reads the instance the block names,
-though no command calls it yet. Deriving the schedule file from declarations,
-authoring the orchestration project, and `maintain` reading run history as an
+the scaffold that writes the orchestration project, and one library reader:
+`dex config` validates and edits the block below, `transform init
+--orchestrator dagster` writes a Dagster project around the dbt project (see
+"Scaffolding the orchestration project" below), the component applies a
+schedule file in it (see "The Dex dbt component"), its sensor writes each
+failing dbt test's cause onto the test's asset (see "The diagnosis sensor"),
+and the run-history reader (see "Reading Dagster's run history") reads the
+instance the block names, though no command calls it yet. Deriving the
+schedule file from declarations and `maintain` reading run history as an
 incident source are still to come; until then, setting `vendor: dagster` or a
 schedule changes what the skill wrappers install and nothing else.
 
@@ -103,6 +105,75 @@ An unknown key under `orchestration:` rides every envelope's `warnings` with
 the key it was probably meant to be, as anywhere else in the file. `dex config
 get|set|unset|validate` cover the block through the same in-place editor as
 every other setting.
+
+## Scaffolding the orchestration project
+
+`dex transform init --orchestrator dagster` writes a Dagster Components
+project beside the dbt project, as create diffs (#1722). With a name
+(`transform init <name> --connector <c> --orchestrator dagster`) it writes the
+dbt project and the orchestration project in one command; with the flag alone
+it writes the orchestration project around the dbt project the repository
+already has, and is refused where there is none. Only `dagster` is accepted,
+spelled exactly; any other value, an empty one included, is refused naming it.
+
+It writes under `orchestration.path` (`orchestration` unless the committed
+config names another folder):
+
+| File | What it holds |
+|---|---|
+| `pyproject.toml` | a `dg` project (`[tool.dg] directory_type = "project"`) naming its package as `root_module`, and one dependency, `exmergo-dex-core[dagster,<connector>]`, pinned to the running release (unpinned, with a warning, on a development build, and without the connector's extra, with a warning, where none is committed) |
+| `src/<package>/__init__.py`, `definitions.py`, `defs/__init__.py` | the module `dg dev` loads, which loads the `defs/` folder |
+| `src/<package>/defs/<package>/defs.yaml` | the Dex component: `project` is the dbt project's folder relative to `{{ context.project_root }}`, `schedule` is `{{ context.project_root }}/dex_schedule.yml`, and `target` is the committed `dbt_prod_target`, or `{{ env.DBT_TARGET }}` where none is committed |
+| `dex_schedule.yml` | version 1 with no entries, which `transform plan` fills from the declarations |
+
+`<package>` is the dbt project's name made a Python package: folded to ASCII,
+lower case, with anything an identifier cannot hold replaced by `_`. A name that
+starts with a digit is prefixed `orchestration_`; a keyword, or a name that
+would shadow a module the code location imports (the standard library's,
+Dagster's, dbt's, PyYAML's, Dex's own, or any installed distribution's), takes
+the suffix `_orchestration`; a name with nothing left is `orchestration`.
+`data.orchestration.package_renamed` says why a name changed.
+
+The component file is one document, with no tag and no anchor, naming
+`exmergo_dex_core.dagster.DexDbtProjectComponent` and only the templates the
+component admits (see "Templates" below). Every file is written with LF line
+endings, and every path in one with forward slashes, on Windows too.
+
+**Nothing is overwritten, and nothing is half written.** A file of the scaffold
+already on disk (a partial earlier scaffold) is kept as it is and named under
+`data.orchestration.found`. A component file Dagster would read in the
+component's folder (`defs.yaml`, `defs.yml` or `component.yaml`) is a refusal,
+naming it. Each path is checked to stay inside the repository, links followed,
+before anything is written: a folder that leads outside it, to its root, or
+into `.dex/` or `.git/` is refused. A write that fails part way (a path too long
+for the file system, a folder that is a file) removes what it wrote. With a
+name, the dbt project is rendered and checked first too, so a refusal of the
+orchestration project writes neither.
+
+**Adopting an existing `dg` project.** Where `orchestration.path` already holds
+a `pyproject.toml` or `dg.toml`, the scaffold is refused, naming the adoption
+route: commit that folder as `orchestration.path` (`dex config set
+orchestration.path <folder>`), then run the command again. With the folder
+committed, the project is adopted: the component's `defs.yaml` is the one file
+written, in the folder `dg` loads components from (`src/` where the project has
+one, the `defs_module` it names, else `<root_module>.defs`, or
+`<root_module>.definitions` where only that exists). A project file that is not
+a `dg` project's, and a defs module that is a file, are refused. Adoption does
+not write `dex_schedule.yml`; where it is absent, a warning says the component
+refuses to load until it exists.
+
+**What it proposes.** `.dex/config.yml` is never written. The
+`orchestration.vendor` and `orchestration.path` the project needs are proposed
+as one `dex config set` under `data.orchestration.config.command`, which
+writes only once run with `--confirm`. A key the file already writes is shown
+under `written` and left out of the proposal. Where the file holds a YAML anchor
+or alias, which `dex config set` does not edit, no command is proposed:
+`by_hand` is true and a warning names the keys to add.
+
+`dex init` lists the same command as an optional next step, under
+`data.orchestration` (`offer: listed`), beside the Elementary install, and
+writes none of it; where `orchestration.path` already holds a Dagster project
+it offers nothing (`offer: not_offered`, `reason_code: present`).
 
 ## Reading Dagster's run history
 
