@@ -130,7 +130,7 @@ config names another folder):
 | `pyproject.toml` | a `dg` project (`[tool.dg] directory_type = "project"`) naming its package as `root_module`, and one dependency, `exmergo-dex-core[dagster,<connector>]`, pinned to the running release (unpinned, with a warning, on a development build, and without the connector's extra, with a warning, where none is committed) |
 | `src/<package>/__init__.py`, `definitions.py`, `defs/__init__.py` | the module `dg dev` loads, which loads the `defs/` folder |
 | `src/<package>/defs/<package>/defs.yaml` | the Dex component: `project` is the dbt project's folder relative to `{{ context.project_root }}`, `schedule` is `{{ context.project_root }}/dex_schedule.yml`, and `target` is the committed `dbt_prod_target`, or `{{ env.DBT_TARGET }}` where none is committed |
-| `dex_schedule.yml` | version 1 with no entries; a person adds them by hand, since deriving them from the declarations is still to come |
+| `dex_schedule.yml` | version 1 with no entries; a person adds them, by hand or as a plan's `orchestration_yml` edit (see "Orchestration edits" below), since deriving them from the declarations is still to come |
 
 `<package>` is the dbt project's name made a Python package: folded to ASCII,
 lower case, with anything an identifier cannot hold replaced by `_`. A name that
