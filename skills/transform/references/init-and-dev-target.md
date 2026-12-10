@@ -127,8 +127,9 @@ Writes a Dagster Components project around the dbt project, under
 `pyproject.toml`, the package `dg dev` loads, the Dex component's `defs.yaml`
 over the dbt project, and an empty `dex_schedule.yml`. With a name it writes
 both projects in one command; on a repository that already has a dbt project,
-run the flag alone, `transform init --orchestrator dagster`. Only `dagster` is
-accepted.
+run the flag alone, `transform init --orchestrator dagster`, which refuses
+`--layered-schemas` and `--in-place` (they shape a new dbt project) and an
+unknown `--connector`. Only `dagster` is accepted.
 
 It never overwrites. An existing `dg` project at the path is refused, naming
 the adoption route: commit its folder as `orchestration.path` and run the

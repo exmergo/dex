@@ -253,16 +253,19 @@ def _inside(root: Path, rel: str) -> Path:
 
     resolved_root = root.resolve()
     target = (root / rel).resolve()
+    # Named by its cause: a link where the path as written stays inside.
+    written = Path(os.path.normpath(resolved_root / rel))
+    how = " through a symbolic link" if written != target else ""
     if target == resolved_root or resolved_root not in target.parents:
         raise RequestError(
-            f"{rel} leads outside the repository through a symbolic link; the "
-            "orchestration project is written inside the repository only"
+            f"{rel} leads outside the repository{how}; the orchestration "
+            "project is written inside the repository only"
         )
     first = target.relative_to(resolved_root).parts[0].casefold()
     if first in (DEX_DIR.casefold(), ".git"):
         raise RequestError(
-            f"{rel} leads inside {first}/ through a symbolic link, which holds "
-            "dex's or git's own state; name a folder of the repository's own"
+            f"{rel} leads inside {first}/{how}, which holds dex's or git's "
+            "own state; name a folder of the repository's own"
         )
     return target
 
@@ -581,9 +584,12 @@ def _anchored_config(root: Path) -> bool:
     return uses_anchors_or_aliases(location.read_bytes().decode("utf-8", "replace"))
 
 
-def write(root: Path, scaffold: OrchestrationScaffold) -> None:
+def write(root: Path, scaffold: OrchestrationScaffold) -> tuple[list[Path], list[Path]]:
     """Write every file the scaffold creates, LF line endings, or none: a write
-    that fails part way removes the files and folders it made before raising."""
+    that fails part way removes the files and folders it made before raising.
+
+    Returns the files and folders it made, so a caller whose own write fails
+    afterwards can take them back with :func:`rollback`."""
 
     root = Path(root)
     made_files: list[Path] = []
@@ -609,6 +615,7 @@ def write(root: Path, scaffold: OrchestrationScaffold) -> None:
             f"{': a path is too long' if _too_long(exc) else ''}); nothing of it "
             "was kept"
         ) from exc
+    return made_files, made_dirs
 
 
 def rollback(files: list[Path], directories: list[Path]) -> None:

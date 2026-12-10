@@ -1133,7 +1133,7 @@ def test_an_orchestration_folder_linked_out_of_the_repository_is_refused(
     _symlink(repo / "orchestration", outside)
     rc, envelope = _init(repo, capsys, "--orchestrator", "dagster")
     assert rc != 0
-    assert "outside the repository" in envelope["errors"][0]
+    assert "outside the repository through a symbolic link" in envelope["errors"][0]
     assert not list(outside.iterdir())
 
 
@@ -1143,7 +1143,7 @@ def test_an_orchestration_folder_linked_into_dex_state_is_refused(tmp_path, caps
     _symlink(tmp_path / "orchestration", tmp_path / ".dex" / "inner")
     rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
     assert rc != 0
-    assert "inside .dex/" in envelope["errors"][0]
+    assert "inside .dex/ through a symbolic link" in envelope["errors"][0]
     assert not list((tmp_path / ".dex" / "inner").iterdir())
 
 
@@ -1251,3 +1251,142 @@ def test_a_path_too_long_is_named():
         windows = OSError(2, "The system cannot find the path specified")
         windows.winerror = code
         assert scaffold_mod._too_long(windows)
+
+
+def test_a_refusal_names_a_link_only_where_one_is_followed(tmp_path):
+    """The path as written leaves the repository: no link is involved, so the
+    refusal does not blame one (the linked cases above say it does)."""
+
+    from exmergo_dex_core.errors import RequestError
+
+    with pytest.raises(RequestError) as caught:
+        scaffold_mod._inside(tmp_path, "../elsewhere/defs.yaml")
+    assert "outside the repository" in str(caught.value)
+    assert "symbolic link" not in str(caught.value)
+
+
+# --- with a name, the dbt project and the orchestration project are one write ---------
+
+
+def test_with_a_name_a_failed_orchestration_write_keeps_the_dbt_project_unwritten(
+    tmp_path, capsys, no_warehouse
+):
+    """The orchestration write fails at its fourth file (`defs` is a file): the
+    dbt project and `.dex/config.yml` are not written either. The holding case
+    is `test_a_new_project_and_its_orchestration_in_one_command`."""
+
+    blocker = tmp_path / "orchestration/src/analytics/defs"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("", encoding="utf-8")
+    before = _tree(tmp_path)
+    rc, envelope = _init(
+        tmp_path,
+        capsys,
+        "analytics",
+        "--connector",
+        "duckdb",
+        "--path",
+        "w.duckdb",
+        "--orchestrator",
+        "dagster",
+    )
+    assert rc != 0
+    assert "nothing of it was kept" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+    assert not (tmp_path / "analytics").exists()
+    assert not (tmp_path / ".dex").exists()
+
+
+def test_a_dbt_project_write_that_fails_takes_the_orchestration_project_back(
+    tmp_path, capsys, no_warehouse, monkeypatch
+):
+    from exmergo_dex_core.transform import init as init_mod
+
+    def fails(repo_root, scaffold):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(init_mod, "write_scaffold", fails)
+    rc, _ = _init(
+        tmp_path,
+        capsys,
+        "analytics",
+        "--connector",
+        "duckdb",
+        "--path",
+        "w.duckdb",
+        "--orchestrator",
+        "dagster",
+    )
+    assert rc != 0
+    assert not (tmp_path / "orchestration").exists()
+
+
+# --- with the flag alone, the flags that do nothing are refused -----------------------
+
+
+@pytest.mark.parametrize("connector", ["bogus", "DuckDB"])
+def test_the_flag_alone_refuses_a_connector_that_is_not_one(
+    tmp_path, capsys, connector
+):
+    _dbt_project(tmp_path)
+    before = _tree(tmp_path)
+    rc, envelope = _init(
+        tmp_path, capsys, "--connector", connector, "--orchestrator", "dagster"
+    )
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    assert f"unknown connector '{connector}'" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+
+
+def test_the_flag_alone_takes_a_connector_named_on_the_command(tmp_path, capsys):
+    _dbt_project(tmp_path, config="dbt_project_dir: analytics\n")
+    rc, envelope = _init(
+        tmp_path, capsys, "--connector", "postgres", "--orchestrator", "dagster"
+    )
+    assert rc == 0, envelope
+    assert envelope["data"]["connector_source"] == "flag"
+    pyproject = (tmp_path / "orchestration/pyproject.toml").read_text("utf-8")
+    assert '"exmergo-dex-core[dagster,postgres]' in pyproject
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--layered-schemas"], ["--in-place"], ["--layered-schemas", "--in-place"]],
+)
+def test_the_flag_alone_refuses_the_flags_that_shape_a_new_dbt_project(
+    tmp_path, capsys, flags
+):
+    """The holding case is
+    `test_the_flag_alone_scaffolds_around_the_existing_dbt_project`."""
+
+    _dbt_project(tmp_path)
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster", *flags)
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    assert all(flag in envelope["errors"][0] for flag in flags)
+    assert "pass a name" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+
+
+def test_the_flag_alone_with_two_dbt_projects_says_so(tmp_path, capsys):
+    for folder in ("one", "two"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "dbt_project.yml").write_text(
+            f"name: {folder}\nprofile: {folder}\n", encoding="utf-8"
+        )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "multiple dbt projects" in envelope["errors"][0]
+    assert not (tmp_path / "orchestration").exists()
+
+
+def test_a_blank_name_is_the_flag_alone_and_gets_its_hint(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "  ", "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert envelope["data"]["created"] == list(SCAFFOLD)
+    command = envelope["data"]["orchestration"]["config"]["command"]
+    assert command in envelope["data"]["next"]
+    assert "transform plan --scaffold" not in envelope["data"]["next"]

@@ -113,8 +113,11 @@ project beside the dbt project, as create diffs (#1722). With a name
 (`transform init <name> --connector <c> --orchestrator dagster`) it writes the
 dbt project and the orchestration project in one command; with the flag alone
 it writes the orchestration project around the dbt project the repository
-already has, and is refused where there is none. Only `dagster` is accepted,
-spelled exactly; any other value, an empty one included, is refused naming it.
+already has, and is refused where there is none, or where discovery finds more
+than one (the refusal says which). The flag alone refuses `--layered-schemas`
+and `--in-place`, which shape a new dbt project, and a `--connector` that is not
+one Dex supports. Only `dagster` is accepted, spelled exactly; any other value,
+an empty one included, is refused naming it.
 
 It writes under `orchestration.path` (`orchestration` unless the committed
 config names another folder):
@@ -148,7 +151,10 @@ before anything is written: a folder that leads outside it, to its root, or
 into `.dex/` or `.git/` is refused. A write that fails part way (a path too long
 for the file system, a folder that is a file) removes what it wrote. With a
 name, the dbt project is rendered and checked first too, so a refusal of the
-orchestration project writes neither.
+orchestration project writes neither, and the orchestration project is written
+first, so a write that fails there leaves the dbt project and `.dex/config.yml`
+unwritten too, and one that fails in the dbt project takes the orchestration
+project back.
 
 **Adopting an existing `dg` project.** Where `orchestration.path` already holds
 a `pyproject.toml` or `dg.toml`, the scaffold is refused, naming the adoption

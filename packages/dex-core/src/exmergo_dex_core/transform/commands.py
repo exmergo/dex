@@ -221,6 +221,20 @@ def init_project(
 
         orchestration_mod.check_orchestrator(orchestrator)
         if not (name or "").strip():
+            if layered_schemas or in_place:
+                raise RequestError(
+                    "transform init --orchestrator dagster with no name writes "
+                    "the orchestration project alone, and "
+                    + " and ".join(
+                        flag
+                        for flag, given in (
+                            ("--layered-schemas", layered_schemas),
+                            ("--in-place", in_place),
+                        )
+                        if given
+                    )
+                    + " shape a new dbt project; pass a name to create one"
+                )
             return _init_orchestration(engine, Path(repo_root), connector)
     source = "flag"
     if not connector:
@@ -246,7 +260,10 @@ def init_project(
         )
     else:
         # Both rendered before either is written, so a refusal of the
-        # orchestration project leaves the repository as it was.
+        # orchestration project leaves the repository as it was. The
+        # orchestration project is written first, all or nothing, so a write
+        # that fails there leaves the dbt project and the config unwritten,
+        # and it is taken back where the dbt project's own write then fails.
         scaffold = init_mod.prepare_project(
             name,
             connector,
@@ -264,8 +281,12 @@ def init_project(
             connector=connector,
             version=orchestration_mod.released_version(),
         )
-        init_mod.write_scaffold(repo_root, scaffold)
-        orchestration_mod.write(Path(repo_root), orchestration)
+        made = orchestration_mod.write(Path(repo_root), orchestration)
+        try:
+            init_mod.write_scaffold(repo_root, scaffold)
+        except BaseException:
+            orchestration_mod.rollback(*made)
+            raise
         result = scaffold.result
 
     # The renderers persisted the resolved dev namespaces into .dex/config.yml,
@@ -305,6 +326,7 @@ def _init_orchestration(
 
     from ..config import DexConfig, load_config
     from ..dbt_project import PROJECT_FILE, DbtProjectError
+    from . import init as init_mod
     from . import orchestration_init as orchestration_mod
 
     root = repo_root.resolve()
@@ -313,8 +335,8 @@ def _init_orchestration(
     except DbtProjectError as exc:
         raise RequestError(
             "transform init --orchestrator dagster with no name scaffolds an "
-            "orchestration project around the repository's dbt project, and none "
-            "was found; to create both, pass a name and a connector (`transform "
+            "orchestration project around the repository's dbt project, and "
+            f"{exc}; to create both, pass a name and a connector (`transform "
             "init <name> --connector <c> --orchestrator dagster`)"
         ) from exc
     if not (project / PROJECT_FILE).is_file():
@@ -324,6 +346,11 @@ def _init_orchestration(
             f"dbt_project_dir names a folder with no {PROJECT_FILE}"
         )
     config = load_config(root) or DexConfig()
+    if connector and connector not in init_mod.VALID_CONNECTORS:
+        raise RequestError(
+            f"unknown connector '{connector}'; valid connectors: "
+            + ", ".join(init_mod.VALID_CONNECTORS)
+        )
     source = "flag" if connector else ""
     if not connector and "connector" in config.model_fields_set:
         connector, source = config.connector, "config"
@@ -365,7 +392,7 @@ def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     except ValueError as exc:
         return env.error_for(exc)
     command = (result.orchestration or {}).get("config", {}).get("command")
-    if orchestrator is not None and not (getattr(args, "argument", None) or ""):
+    if orchestrator is not None and not (getattr(args, "argument", None) or "").strip():
         hint = (
             f"review the created files, then propose the orchestration settings "
             f"with `{command}`, which writes them only once run with --confirm"

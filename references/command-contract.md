@@ -1617,7 +1617,8 @@ default, or a filter or operator after it is refused. A key naming a location
   package `dg dev` loads, the Dex component's `defs.yaml` over the dbt project,
   and an empty `dex_schedule.yml`. With no name it writes that project alone,
   around the dbt project the repository already has, and is refused where there
-  is none. Only `dagster` is accepted. It never overwrites: an existing `dg`
+  is none, and with `--layered-schemas`, `--in-place` or an unknown
+  `--connector`. Only `dagster` is accepted. It never overwrites: an existing `dg`
   project at the path is refused naming the adoption route, and is adopted (the
   component's `defs.yaml` is the one file written) once the config commits its
   folder as `orchestration.path`; a component file already in the component's
