@@ -126,7 +126,11 @@ class Ownership:
             props.get("config") or {}
         ).get("group"):
             return None
-        fqn = props.get("fqn") or []
+        # The fqn is the project, the folders, the name and, on a versioned
+        # model, the version (`v2`): only a folder names a group.
+        fqn = list(props.get("fqn") or [])
+        if props.get("version") is not None and fqn:
+            fqn = fqn[:-1]
         if len(fqn) < 3:
             return None
         folder = str(fqn[1])

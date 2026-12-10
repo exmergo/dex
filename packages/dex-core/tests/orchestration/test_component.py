@@ -1181,6 +1181,29 @@ def test_with_group_by_folder_each_model_is_grouped_by_its_folder(loaded):
     assert specs["stg_shipments"].group_name == "shipping"
 
 
+@pytest.mark.parametrize(
+    ("fqn", "version", "group"),
+    [
+        # A versioned model at the top of models/: the name and the version are
+        # not folders, so no group is set.
+        (["analytics", "dim_customers", "v1"], 1, None),
+        (["analytics", "marts", "dim_customers", "v2"], 2, "marts"),
+        (["analytics", "marts", "dim_customers"], None, "marts"),
+        (["analytics", "dim_customers"], None, None),
+    ],
+)
+def test_a_version_is_never_read_as_a_folder(fqn, version, group):
+    from exmergo_dex_core.dagster.ejected import Ownership
+
+    props = {
+        "unique_id": "model.analytics.dim_customers",
+        "resource_type": "model",
+        "fqn": fqn,
+        "version": version,
+    }
+    assert Ownership(group_by_folder=True).group(props) == group
+
+
 def test_without_group_by_folder_the_groups_are_dagster_dbts(loaded):
     _, definitions = loaded("scheduled")
     groups = {spec.group_name for spec in _specs(definitions).values()}
