@@ -10,10 +10,13 @@ component applies a schedule file in a Dagster project (see "The Dex dbt
 component" below), its sensor writes each failing dbt test's cause onto the
 test's asset (see "The diagnosis sensor"), and the run-history reader
 (see "Reading Dagster's run history") reads the instance the block names,
-though no command calls it yet. Deriving the schedule file from declarations,
-authoring the orchestration project, and `maintain` reading run history as an
-incident source are still to come; until then, setting `vendor: dagster` or a
-schedule changes what the skill wrappers install and nothing else.
+though no command calls it yet. A plan can write the orchestration project's
+files, as edits of kind `orchestration_yml` (see "Orchestration edits"
+below). Deriving the schedule file from declarations, and `maintain` reading
+run history as an incident source, are still to come. Setting
+`vendor: dagster` turns that edit kind on; beyond it, the setting and a
+schedule in the block change what the skill wrappers install and nothing
+else.
 
 ## The `orchestration:` block
 
@@ -438,18 +441,29 @@ diffs, hash pinning, stale-file protection and portability.
   root, and a `defs.yaml` under `src/<name>/defs/`, at any depth there. Any
   other path, any Python file, a path that reaches its file through a
   symbolic link (or a Windows junction), and a folder Windows reads as a
-  device or cannot hold (`CON`, `nul`, `com1.d`, a name ending in a dot) are
+  device or cannot hold (`CON`, `nul`, `com1.d`, a name ending in a dot),
+  anywhere in the path, `orchestration.path`'s own folders included, are
   refused on every platform, so a plan names the same file in every checkout,
   and with `orchestration.vendor` unset the kind is refused, naming the
-  setting.
+  setting. A folder where the file goes, or a file where a folder on the way
+  goes, is refused where the plan is made and again where it is applied.
 - **What.** Each file is YAML whose documents are mappings. `dex_schedule.yml`
   is a generated declaration nothing renders, so a `{{` anywhere in it refuses
-  the plan, naming the line, as the schedule reader refuses to load it.
+  the plan, naming the line, as the schedule reader refuses to load it, and
+  that holds where the file on disk already reads the same. A document whose
+  YAML aliases or merge keys expand it past 10000 values, or that nests deeper
+  than 100 levels, is refused before PyYAML builds it. A store whose options
+  hold a credential, by the rule the Dex component refuses to load it by, is
+  refused on either side of the diff (the proposed content, or the file on
+  disk, there when planning and when applying), naming the option and never
+  its value; a store that names an `*_env` variable is shown as any file is.
 - **Classify.** `transform classify` reads a component file (a mapping with a
-  `type` and `attributes`) by allowlist, not by detection, and reads every
-  document of a file that holds several, as Dagster's loader does, each as a
-  component of its own; the verdict is the strongest any document reaches. A
-  `type` other than
+  `type`; `attributes` is optional) by allowlist, not by detection, and reads
+  every document of a file that holds several, as Dagster's loader does, each
+  as a component of its own; the verdict is the strongest any document
+  reaches, and a document it cannot walk (an empty one, a scalar, one past the
+  bounds above) leaves the verdict `unknown` unless another document settles
+  it. A `type` other than
   `exmergo_dex_core.dagster.DexDbtProjectComponent` or
   `dagster_dbt.DbtProjectComponent` is `executable`, and so is a top-level
   `post_processing` or `template_vars_module`, and any template the Dex
@@ -459,11 +473,18 @@ diffs, hash pinning, stale-file protection and portability.
   `^DBT_[A-Z0-9_]+$` and has no credential-like part. The rule is
   `exmergo_dex_core.orchestration_templates`, the one the Dex component refuses
   to load by, so the two cannot disagree. The rest of the file is read as any
-  YAML is: a hook inside it is still executable. A schedule file is
-  `declarative`.
+  YAML is: a hook inside it is still executable. An ordinary schedule file
+  reads `declarative`; the verdict is read from the content, never the file
+  name, so a schedule that also holds another signal (a hook key) reads by it.
 - **Apply.** `transform apply` and `apply --plan-file` write orchestration files
   under the orchestration project the applying checkout's configuration names,
   re-checked there, a file under one of that checkout's dbt paths (as the plan
   leaves them) refused, as the planner refuses it. A file edited since planning
   is a conflict, and a conflict on
   either side of a plan that also edits the dbt project writes neither side.
+  A plan holding more than one `dbt_project.yml` edit beside orchestration
+  files is refused, so the dbt paths they are held to are the ones the plan
+  leaves; the compiled manifest is never read for them. The orchestration
+  files are written beside their paths (and a deleted one moved aside) before
+  the dbt project is written, and moved into place after it, so a folder that
+  refuses the write refuses the plan with nothing written on either side.
