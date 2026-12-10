@@ -372,7 +372,7 @@ def apply_document(
     """
 
     from ..dbt_project import load, write_edits
-    from .plans import assert_kind_placement
+    from .plans import assert_kind_placement, refuse_orchestration_in_dbt_paths
 
     plan = verify_plan_document(document, expect_digest=expect_digest)
     # A document exported on Windows before `project_dir` was recorded with
@@ -402,6 +402,9 @@ def apply_document(
     from ..dbt_project import path_family
     from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
+    # An orchestration file is held to this checkout's dbt paths, which it may
+    # not overlap, rather than placed by them (#1721).
+    refuse_orchestration_in_dbt_paths(edits, edits, orchestration, project, view)
     for portable in plan.edits:
         if portable.kind is EditKind.ORCHESTRATION_YML:
             # Contained by this checkout's orchestration surface instead, as

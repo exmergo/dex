@@ -778,3 +778,341 @@ def test_the_document_as_exported_applies_where_it_applies(repo, tmp_path):
         )
     assert result.written == [SCHEDULE]
     assert (second / SCHEDULE).read_text(encoding="utf-8") == SCHEDULE_TEXT
+
+
+# --- the dbt project's paths, re-checked where a plan is applied --------------------
+
+
+def _orchestration_at(repo: Path, path: str) -> str:
+    """Point orchestration.path at ``path`` (from the repository root)."""
+
+    (repo / path).mkdir(parents=True, exist_ok=True)
+    document = yaml.safe_load((repo / ".dex/config.yml").read_text(encoding="utf-8"))
+    document["orchestration"]["path"] = path
+    (repo / ".dex/config.yml").write_text(yaml.safe_dump(document), encoding="utf-8")
+    return path
+
+
+def _set_model_paths(project: Path, model_paths: list[str]) -> None:
+    config = project / "dbt_project.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document["model-paths"] = model_paths
+    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+def test_a_plan_whose_schedule_dbt_now_reads_is_refused_at_apply(repo):
+    """Planned beside the dbt paths; then the dbt project's own paths were moved
+    over it. Apply re-checks them, and writes nothing."""
+
+    inside = _orchestration_at(repo, "analytics/orch")
+    plan_id = _plan(repo, _edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT)).plan_id
+    _set_model_paths(repo / "analytics", ["models", "orch"])
+    with pytest.raises(PlanError, match=r"inside the dbt project's model paths"):
+        _apply(repo, plan_id)
+    assert not (repo / inside / "dex_schedule.yml").exists()
+
+
+def test_the_same_plan_with_the_dbt_paths_where_they_were_applies(repo):
+    inside = _orchestration_at(repo, "analytics/orch")
+    plan_id = _plan(repo, _edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT)).plan_id
+    assert _apply(repo, plan_id).written == [f"{inside}/dex_schedule.yml"]
+
+
+def test_a_document_is_held_to_the_dbt_paths_of_the_checkout_that_applies_it(
+    repo, tmp_path
+):
+    from exmergo_dex_core.transform.portable import plan_digest
+
+    inside = _orchestration_at(repo, "analytics/orch")
+    with DexEngine.from_repo(str(repo)) as engine:
+        plan_id = engine.plan(
+            "o", edits=[_edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT)]
+        ).plan_id
+        document = engine.export_plan(plan_id).plan
+    second = _checkout(repo, tmp_path)
+    shutil.copytree(repo / inside, second / inside, dirs_exist_ok=True)
+    _set_model_paths(second / "analytics", ["models", "orch"])
+    with (
+        DexEngine.from_repo(str(second)) as engine,
+        pytest.raises(PlanError, match=r"inside the dbt project's model paths"),
+    ):
+        engine.apply_plan_document(document, expect_digest=plan_digest(document))
+    assert not (second / inside / "dex_schedule.yml").exists()
+
+
+def _model_paths_edit(repo: Path, model_paths: object) -> PlanEdit:
+    document = yaml.safe_load(
+        (repo / "analytics/dbt_project.yml").read_text(encoding="utf-8")
+    )
+    document["model-paths"] = model_paths
+    return PlanEdit(
+        path="dbt_project.yml",
+        new_content=yaml.safe_dump(document, sort_keys=False),
+        kind=EditKind.PROJECT_YML,
+    )
+
+
+def test_an_unparsed_plan_moving_a_dbt_path_over_the_schedule_as_text_is_refused(
+    repo,
+):
+    """``--no-parse`` stores a plan dbt never reads, so a ``model-paths`` written
+    as one string (which dbt's parse would refuse) reaches the overlap check,
+    which reads it as the one path it names."""
+
+    inside = _orchestration_at(repo, "analytics/orch")
+    with (
+        DexEngine.from_repo(str(repo)) as engine,
+        pytest.raises(PlanError, match=r"model paths \(orch\)"),
+    ):
+        engine.plan(
+            "o",
+            edits=[
+                _model_paths_edit(repo, "orch"),
+                _edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT),
+            ],
+            no_parse=True,
+        )
+
+
+def test_an_unparsed_plan_keeping_it_apart_as_text_plans(repo):
+    inside = _orchestration_at(repo, "analytics/orch")
+    with DexEngine.from_repo(str(repo)) as engine:
+        planned = engine.plan(
+            "o",
+            edits=[
+                _model_paths_edit(repo, "models"),
+                _edit(f"{inside}/dex_schedule.yml", SCHEDULE_TEXT),
+            ],
+            no_parse=True,
+        )
+    assert f"{inside}/dex_schedule.yml" in planned.paths
+
+
+def _toggle_payload(repo: Path, schedule_path: str) -> dict:
+    (repo / "analytics/models/staging/fees.sql").write_text(
+        "select {% if var('fee_flag', true) %}1{% else %}0{% endif %} as fee\n",
+        encoding="utf-8",
+    )
+    return {
+        "edits": [
+            {
+                "path": "models/staging/fees.sql",
+                "kind": "model_sql",
+                "content": (
+                    "select {% if var('fee_flag', true) %}2{% else %}0{% endif %}"
+                    " as fee\n"
+                ),
+            },
+            {
+                "path": schedule_path,
+                "kind": "orchestration_yml",
+                "content": DBT_SHAPED_SCHEDULE,
+            },
+        ],
+        "toggle": {
+            "variable": "fee_flag",
+            "on_value": True,
+            "off_value": False,
+            "columns": ["fee"],
+        },
+    }
+
+
+def _cli_plan(repo: Path, monkeypatch, capsys, payload: dict) -> dict:
+    path = repo / "payload.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.chdir(repo)
+    main(["transform", "plan", "orchestration", "--edits-file", str(path)])
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(
+    "where", ["models", ORCH], ids=["spelled_like_a_dbt_path", "beside"]
+)
+def test_a_toggle_compiles_the_dbt_project_without_the_schedule(
+    repo, monkeypatch, capsys, where
+):
+    """The toggle check compiles every model in a copy of the dbt project with
+    the plan's edits written in. With orchestration.path spelled like a dbt path
+    (``models``, beside the dbt project), the schedule's path read from the copy's
+    root is a model properties file holding ``models: 5``, which dbt cannot
+    parse; the copy holds the dbt project's edits only, wherever the schedule
+    sits."""
+
+    path = f"{_orchestration_at(repo, where)}/dex_schedule.yml"
+    envelope = _cli_plan(repo, monkeypatch, capsys, _toggle_payload(repo, path))
+    assert envelope["status"] == "ok", envelope
+    assert path in envelope["data"]["paths"]
+    toggle = envelope["data"]["toggle"]
+    assert toggle["verdict"]
+    assert "compile_failed" not in json.dumps(toggle)
+
+
+# --- each refusal says which rule refused ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{ORCH}\\dex_schedule.yml",
+        f"/{SCHEDULE}",
+        "\\\\server\\share\\orchestration\\dex_schedule.yml",
+    ],
+    ids=["backslash", "posix_absolute", "unc"],
+)
+def test_a_backslash_or_absolute_path_is_refused_as_such(surface, path):
+    with pytest.raises(PlanError, match="from the repository root with forward"):
+        surface.contained(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{ORCH}/../{ORCH}/dex_schedule.yml",
+        f"{ORCH}/./dex_schedule.yml",
+        f"{ORCH}//dex_schedule.yml",
+        f"{ORCH}/src/x/defs/../defs/y/defs.yaml",
+    ],
+    ids=["dot_dot", "dot", "empty", "dot_dot_within"],
+)
+def test_a_dot_or_empty_segment_is_refused_as_such(surface, path):
+    with pytest.raises(PlanError, match=r"holds no '\.', '\.\.' or empty segment"):
+        surface.contained(path)
+
+
+def test_the_same_paths_written_plainly_are_admitted(surface):
+    assert surface.contained(SCHEDULE) == surface.base / "dex_schedule.yml"
+    assert surface.contained(DEFS) == surface.base / "src/x/defs/y/defs.yaml"
+
+
+# --- each document is a mapping -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["- a\n- b\n", "just text\n", "", f"type: {DEX}\n---\n- a\n"],
+    ids=["list", "scalar", "empty", "second_document_a_list"],
+)
+def test_a_document_that_is_not_a_mapping_refuses_the_plan(surface, content):
+    with pytest.raises(PlanError, match="each document is a YAML mapping"):
+        admit_orchestration_edit(_edit(DEFS, content), surface)
+
+
+def test_every_document_a_mapping_plans(surface):
+    admit_orchestration_edit(
+        _edit(DEFS, f"type: {DEX}\nattributes: {{}}\n---\ntype: {DBT}\n"), surface
+    )
+
+
+# --- the dbt readers never read an orchestration file ---------------------------------
+
+
+def test_a_model_delete_beside_a_schedule_holding_a_models_key_plans(repo):
+    """The deletion guard reads the project as the plan leaves it; the
+    schedule is not part of it, whatever keys it holds."""
+
+    model = PlanEdit(
+        path="models/staging/stg_customers.sql",
+        new_content=None,
+        op=EditOp.DELETE,
+        kind=EditKind.MODEL_SQL,
+    )
+    planned = _plan(repo, model, _edit(SCHEDULE, DBT_SHAPED_SCHEDULE))
+    assert sorted(planned.paths) == sorted([model.path, SCHEDULE])
+
+
+def test_the_model_delete_alone_plans(repo):
+    model = PlanEdit(
+        path="models/staging/stg_customers.sql",
+        new_content=None,
+        op=EditOp.DELETE,
+        kind=EditKind.MODEL_SQL,
+    )
+    assert _plan(repo, model).paths == [model.path]
+
+
+def test_build_drift_never_reads_an_orchestration_file(dbt_project_dir):
+    from exmergo_dex_core.transform.evidence import plan_drift
+
+    assert plan_drift([_edit(SCHEDULE, SCHEDULE_TEXT)], dbt_project_dir) == []
+
+
+def test_build_drift_still_reads_a_model_changed_since(dbt_project_dir):
+    from exmergo_dex_core.transform.evidence import plan_drift
+
+    model = PlanEdit(
+        path="models/staging/stg_customers.sql",
+        new_content="select 9 as customer_id\n",
+        kind=EditKind.MODEL_SQL,
+    )
+    assert [d.path for d in plan_drift([model], dbt_project_dir)] == [model.path]
+
+
+def test_plans_apply_without_a_format_writes_through_the_surface(repo):
+    """``plans.apply`` with no ``project_format`` is dbt's own writer, the
+    route a library caller takes; it writes orchestration files through the
+    surface it is given, and refuses them without one."""
+
+    from exmergo_dex_core.transform import plans as plans_mod
+    from exmergo_dex_core.transform.orchestration_edits import orchestration_surface
+
+    plan_id = _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT)).plan_id
+    with DexEngine.from_repo(str(repo)) as engine:
+        store = engine.require_full_store("applying a plan")
+        with pytest.raises(PlanError, match="orchestration is off here"):
+            plans_mod.apply(plan_id, repo, store=store)
+        assert not (repo / SCHEDULE).exists()
+        result = plans_mod.apply(
+            plan_id,
+            repo,
+            store=store,
+            orchestration=orchestration_surface(engine.config, repo),
+        )
+    assert result.written == [SCHEDULE]
+
+
+#: A schedule whose YAML reads as dbt model properties, with a test naming a
+#: model nothing defines. Admitted (a mapping); never read as dbt's.
+PROPERTIES_SHAPED_SCHEDULE = """\
+version: 1
+entries: []
+models:
+  - name: stg_customers
+    columns:
+      - name: customer_id
+        tests:
+          - relationships:
+              to: ref('ghost_model')
+              field: customer_id
+"""
+
+
+def test_grounding_never_reads_a_schedule_spelled_like_a_dbt_file(repo):
+    """With orchestration.path spelled like a dbt path (``models``, at the
+    repository root, beside the dbt project), the schedule's path read from
+    the dbt project's root would be a model properties file. Grounding reads
+    the dbt project's files only."""
+
+    where = _orchestration_at(repo, "models")
+    plan_id = _plan(
+        repo, _edit(f"{where}/dex_schedule.yml", PROPERTIES_SHAPED_SCHEDULE)
+    ).plan_id
+    with DexEngine.from_repo(str(repo)) as engine:
+        grounded = engine.ground(plan_id)
+    assert "ghost_model" not in json.dumps(grounded.model_dump(mode="json"))
+
+
+def test_grounding_reads_the_same_yaml_as_a_dbt_properties_file(repo):
+    properties = PlanEdit(
+        path="models/staging/ghost.yml",
+        new_content=PROPERTIES_SHAPED_SCHEDULE.replace(
+            "version: 1\nentries: []\n", "version: 2\n"
+        ),
+        kind=EditKind.SCHEMA_YML,
+    )
+    with DexEngine.from_repo(str(repo)) as engine:
+        # Unparsed: dbt would refuse the second entry for stg_customers, and
+        # this case is about what grounding reads, not what dbt accepts.
+        plan_id = engine.plan("o", edits=[properties], no_parse=True).plan_id
+        grounded = engine.ground(plan_id)
+    assert "ghost_model" in json.dumps(grounded.model_dump(mode="json"))

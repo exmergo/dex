@@ -454,6 +454,41 @@ def _proposed_path_families(
     return view.path_families()
 
 
+def refuse_orchestration_in_dbt_paths(
+    checked: list[PlanEdit],
+    edits: list[PlanEdit],
+    orchestration: Any,
+    project: Path,
+    view: Any,
+) -> None:
+    """Refuse an ``orchestration_yml`` edit in ``checked`` whose file sits under
+    one of the dbt project's path families, as ``edits`` leave them (#1721).
+
+    dbt reads any YAML under its paths (a model path's YAML is model
+    properties), so a file there would be two projects' at once. Checked where a
+    plan is made and again where it is applied, against the applying
+    checkout's own dbt project, since a stored plan or a plan document is never
+    trusted for where its files may go. ``orchestration`` None is the writer's
+    to refuse."""
+
+    ours = [e for e in checked if e.kind is EditKind.ORCHESTRATION_YML]
+    if not ours or orchestration is None:
+        return
+    families = _proposed_path_families(view, edits)
+    for edit in ours:
+        target = orchestration.contained(edit.path).resolve()
+        for family, configured_paths in families:
+            for configured in configured_paths:
+                under = (project / configured).resolve()
+                if target == under or under in target.parents:
+                    raise PlanError(
+                        f"{edit.path} is inside the dbt project's {family} "
+                        f"paths ({configured}), which dbt reads; "
+                        "orchestration.path must not overlap the dbt project's "
+                        "paths"
+                    )
+
+
 def plan(
     intent: str,
     edits: list[PlanEdit],
@@ -641,23 +676,12 @@ def plan(
                     "edit per file"
                 )
             orchestration_paths.add(edit.path.casefold())
-            target = orchestration.contained(edit.path).resolve()
             if dbt_shaped:
-                # dbt reads any YAML under its paths (a model path's YAML is
-                # model properties), so a file under orchestration.path that
-                # is also under one would be two projects' at once. The paths
-                # are the ones the plan leaves, read from a dbt_project.yml
-                # it writes.
-                for family, configured_paths in _proposed_path_families(view, edits):
-                    for configured in configured_paths:
-                        under = (project / configured).resolve()
-                        if target == under or under in target.parents:
-                            raise PlanError(
-                                f"{edit.path} is inside the dbt project's "
-                                f"{family} paths ({configured}), which dbt "
-                                "reads; orchestration.path must not overlap "
-                                "the dbt project's paths"
-                            )
+                # The paths are the ones the plan leaves, read from a
+                # dbt_project.yml it writes.
+                refuse_orchestration_in_dbt_paths(
+                    [edit], edits, orchestration, project, view
+                )
             found = orchestration.read(edit.path)
             if edit.op is EditOp.DELETE and found is None:
                 raise PlanError(
@@ -880,6 +904,22 @@ def apply(
     stored = store.load_plan(plan_id)
     project = Path(repo_root) / stored.project_dir
     preimages = _model_preimages(stored, project)
+    if (
+        stored.edit_target != "semantic"
+        and any(e.kind is EditKind.ORCHESTRATION_YML for e in stored.edits)
+        and (project / "dbt_project.yml").is_file()
+    ):
+        # Re-checked where the plan is applied: the dbt project's paths may
+        # have moved over orchestration.path since the plan was made.
+        from ..dbt_project import load as load_dbt_project
+
+        refuse_orchestration_in_dbt_paths(
+            list(stored.edits),
+            list(stored.edits),
+            orchestration,
+            project,
+            load_dbt_project(project),
+        )
     if stored.edit_target == "semantic":
         if semantic_layer is None:
             raise PlanError(
