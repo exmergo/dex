@@ -463,5 +463,7 @@ diffs, hash pinning, stale-file protection and portability.
   `declarative`.
 - **Apply.** `transform apply` and `apply --plan-file` write orchestration files
   under the orchestration project the applying checkout's configuration names,
-  re-checked there. A file edited since planning is a conflict, and a conflict on
+  re-checked there, a file under one of that checkout's dbt paths (as the plan
+  leaves them) refused, as the planner refuses it. A file edited since planning
+  is a conflict, and a conflict on
   either side of a plan that also edits the dbt project writes neither side.
