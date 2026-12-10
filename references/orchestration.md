@@ -436,14 +436,20 @@ diffs, hash pinning, stale-file protection and portability.
   `orchestration/dex_schedule.yml` for the default `path`. The kind writes two
   shapes of file, both YAML: `dex_schedule.yml` at the orchestration project's
   root, and a `defs.yaml` under `src/<name>/defs/`, at any depth there. Any
-  other path, any Python file, and a path that reaches its file through a
-  symbolic link (or a Windows junction) are refused, and with
-  `orchestration.vendor` unset the kind is refused, naming the setting.
+  other path, any Python file, a path that reaches its file through a
+  symbolic link (or a Windows junction), and a folder Windows reads as a
+  device or cannot hold (`CON`, `nul`, `com1.d`, a name ending in a dot) are
+  refused on every platform, so a plan names the same file in every checkout,
+  and with `orchestration.vendor` unset the kind is refused, naming the
+  setting.
 - **What.** Each file is YAML whose documents are mappings. `dex_schedule.yml`
   is a generated declaration nothing renders, so a `{{` anywhere in it refuses
   the plan, naming the line, as the schedule reader refuses to load it.
 - **Classify.** `transform classify` reads a component file (a mapping with a
-  `type` and `attributes`) by allowlist, not by detection. A `type` other than
+  `type` and `attributes`) by allowlist, not by detection, and reads every
+  document of a file that holds several, as Dagster's loader does, each as a
+  component of its own; the verdict is the strongest any document reaches. A
+  `type` other than
   `exmergo_dex_core.dagster.DexDbtProjectComponent` or
   `dagster_dbt.DbtProjectComponent` is `executable`, and so is a top-level
   `post_processing` or `template_vars_module`, and any template the Dex

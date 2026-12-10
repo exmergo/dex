@@ -610,7 +610,8 @@ declares rather than to a dbt path family), or `orchestration_yml` (#1721: the
 orchestration project's `dex_schedule.yml` and a component's `defs.yaml` under
 `src/<name>/defs/`, confined to `orchestration.path` and written from the
 repository root; any other path, a Python file, a path through a symbolic link,
-and a `{{` in `dex_schedule.yml` are refused, `transform classify` reads a
+a folder Windows reads as a device or cannot hold, and a `{{` in
+`dex_schedule.yml` are refused, `transform classify` reads every document of a
 `defs.yaml` by the component's own allowlist, and with `orchestration.vendor`
 unset the kind is refused). Each kind is confined
 to its own path family, and `schema_yml` is accepted beside a snapshot, a seed, a
