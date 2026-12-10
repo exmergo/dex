@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 import yaml
 
 from exmergo_dex_core import DexEngine
+from exmergo_dex_core.cli import main
 from exmergo_dex_core.edits import EditOp
 from exmergo_dex_core.transform.classify import ArtifactClass, classify_content
 from exmergo_dex_core.transform.orchestration_edits import (
@@ -581,3 +583,132 @@ def test_a_defs_yaml_that_is_itself_a_link_out_is_refused(surface, tmp_path):
 def test_a_real_defs_yaml_in_the_same_place_is_admitted(surface):
     (surface.base / "src/x/defs/y/defs.yaml").write_text(DEX_DEFS, encoding="utf-8")
     admit_orchestration_edit(_edit(DEFS, DEX_DEFS.replace("dev", "prod")), surface)
+
+
+# --- stale-file protection ----------------------------------------------------------
+# 19. The file after planning. Edited by hand: the existing
+# test_editing_the_schedule_by_hand_after_planning_needs_confirmation, beside
+# test_an_untouched_schedule_applies (test_orchestration_yml.py).
+
+CHANGED = SCHEDULE_TEXT.replace("0 5", "0 6")
+
+
+def _planned_schedule(repo: Path) -> str:
+    (repo / SCHEDULE).write_bytes(SCHEDULE_TEXT.encode("utf-8"))
+    return _plan(repo, _edit(SCHEDULE, CHANGED)).plan_id
+
+
+def _cli_apply(repo: Path, plan_id: str, monkeypatch, capsys) -> dict:
+    monkeypatch.chdir(repo)
+    main(["transform", "apply", plan_id])
+    return json.loads(capsys.readouterr().out)
+
+
+def test_a_schedule_deleted_after_planning_needs_confirmation(
+    repo, monkeypatch, capsys
+):
+    plan_id = _planned_schedule(repo)
+    (repo / SCHEDULE).unlink()
+    envelope = _cli_apply(repo, plan_id, monkeypatch, capsys)
+    assert envelope["status"] == "needs_confirmation"
+    assert not (repo / SCHEDULE).exists()
+
+
+def test_a_schedule_edited_and_reverted_to_the_same_bytes_applies(repo):
+    plan_id = _planned_schedule(repo)
+    (repo / SCHEDULE).write_bytes(b"version: 2\n")
+    (repo / SCHEDULE).write_bytes(SCHEDULE_TEXT.encode("utf-8"))
+    assert _apply(repo, plan_id).written == [SCHEDULE]
+    assert (repo / SCHEDULE).read_text(encoding="utf-8") == CHANGED
+
+
+def test_a_schedule_only_touched_applies(repo):
+    plan_id = _planned_schedule(repo)
+    later = (repo / SCHEDULE).stat().st_mtime + 3600
+    os.utime(repo / SCHEDULE, (later, later))
+    assert _apply(repo, plan_id).written == [SCHEDULE]
+
+
+def test_a_schedule_changed_only_in_line_endings_applies_as_every_kind_does(repo):
+    """Every kind pins the file as text read with universal newlines (the
+    shared reader and ``content_hash``), so a change of line endings alone is
+    no change of content, here as for a model. The new content is written."""
+
+    plan_id = _planned_schedule(repo)
+    (repo / SCHEDULE).write_bytes(SCHEDULE_TEXT.replace("\n", "\r\n").encode())
+    assert _apply(repo, plan_id).written == [SCHEDULE]
+    assert (repo / SCHEDULE).read_text(encoding="utf-8") == CHANGED
+
+
+def test_a_schedule_replaced_by_a_link_after_planning_is_refused(repo, tmp_path):
+    plan_id = _planned_schedule(repo)
+    outside = tmp_path / "outside.yml"
+    outside.write_text(SCHEDULE_TEXT, encoding="utf-8")
+    (repo / SCHEDULE).unlink()
+    _symlink(repo / SCHEDULE, outside, directory=False)
+    with pytest.raises(PlanError, match="does not resolve to its own path"):
+        _apply(repo, plan_id)
+    assert outside.read_text(encoding="utf-8") == SCHEDULE_TEXT
+
+
+# --- portability: a plan document is re-checked where it applies --------------------
+# 20. The document travels as written; its paths are checked again in the
+# checkout that applies it, never trusted from the file. A hand-edited path
+# here is re-signed, so the path rule, not the digest, is what refuses it.
+
+
+def _exported_schedule(repo: Path) -> dict:
+    with DexEngine.from_repo(str(repo)) as engine:
+        plan_id = engine.plan("o", edits=[_edit(SCHEDULE, SCHEDULE_TEXT)]).plan_id
+        exported = engine.export_plan(plan_id).plan
+    return exported if isinstance(exported, dict) else exported.model_dump(mode="json")
+
+
+def _checkout(repo: Path, tmp_path: Path) -> Path:
+    target = tmp_path / "second"
+    shutil.copytree(repo / "analytics", target / "analytics")
+    shutil.copytree(repo / ORCH, target / ORCH)
+    (target / ".dex").mkdir(parents=True)
+    shutil.copy(repo / ".dex" / "config.yml", target / ".dex" / "config.yml")
+    return target
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "orchestration\\dex_schedule.yml",
+        "Orchestration/dex_schedule.yml",
+        f"{ORCH}/../analytics/dbt_project.yml",
+        f"{ORCH}/src/x/defs/CON/defs.yaml",
+        f"/{SCHEDULE}",
+    ],
+    ids=["windows_separators", "case", "dot_dot_out", "device", "absolute"],
+)
+def test_a_document_hand_edited_to_another_path_is_refused_where_it_applies(
+    repo, tmp_path, path
+):
+    from exmergo_dex_core.transform.portable import plan_digest
+
+    document = _exported_schedule(repo)
+    document["edits"][0]["path"] = path
+    document["digest"] = plan_digest(document)
+    second = _checkout(repo, tmp_path)
+    dbt_project = (second / "analytics/dbt_project.yml").read_bytes()
+    with DexEngine.from_repo(str(second)) as engine, pytest.raises(PlanError):
+        engine.apply_plan_document(document, expect_digest=document["digest"])
+    assert (second / "analytics/dbt_project.yml").read_bytes() == dbt_project
+    assert not (second / SCHEDULE).exists()
+
+
+def test_the_document_as_exported_applies_where_it_applies(repo, tmp_path):
+    from exmergo_dex_core.transform.portable import plan_digest
+
+    document = _exported_schedule(repo)
+    assert document["edits"][0]["path"] == SCHEDULE  # forward slashes, as planned
+    second = _checkout(repo, tmp_path)
+    with DexEngine.from_repo(str(second)) as engine:
+        result = engine.apply_plan_document(
+            document, expect_digest=plan_digest(document)
+        )
+    assert result.written == [SCHEDULE]
+    assert (second / SCHEDULE).read_text(encoding="utf-8") == SCHEDULE_TEXT
