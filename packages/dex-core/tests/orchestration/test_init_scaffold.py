@@ -90,6 +90,18 @@ def _repo(root: Path, *, dbt_dir: str = "demo_project/dbt", prod: bool) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _an_agent_session(monkeypatch):
+    """The scaffold is run as an agent runs it, in full mode. A `deployment`
+    load earlier in this process (another module's shared definitions) leaves
+    `DEX_RESULT_MODE` and `DEX_SESSION_CEILING_CAP` set for the process, as a
+    Dagster process would, and `transform init` is refused in values-free
+    mode. This module's own loads set them again, and conftest puts them back."""
+
+    monkeypatch.delenv("DEX_RESULT_MODE", raising=False)
+    monkeypatch.delenv("DEX_SESSION_CEILING_CAP", raising=False)
+
+
 def _cli(root: Path, capsys, *argv: str) -> dict:
     code = main(["--repo-root", str(root), *argv])
     envelope = json.loads(capsys.readouterr().out)

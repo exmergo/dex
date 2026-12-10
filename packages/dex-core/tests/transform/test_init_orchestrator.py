@@ -124,6 +124,22 @@ def test_the_flag_alone_scaffolds_around_the_existing_dbt_project(tmp_path, caps
     assert '"exmergo-dex-core[dagster,duckdb]' in pyproject
 
 
+@pytest.mark.parametrize("orchestrator", [None, "dagster"])
+def test_a_library_caller_scaffolds_through_the_engine(tmp_path, orchestrator):
+    from exmergo_dex_core import DexEngine
+
+    _dbt_project(tmp_path)
+    with DexEngine(repo_root=tmp_path) as engine:
+        if orchestrator is None:
+            with pytest.raises(Exception, match="transform init needs"):
+                engine.init_project("", orchestrator=orchestrator)
+            assert not (tmp_path / "orchestration").exists()
+            return
+        result = engine.init_project("", orchestrator=orchestrator)
+    assert result.orchestration["created"] == list(SCAFFOLD)
+    assert all((tmp_path / rel).is_file() for rel in SCAFFOLD)
+
+
 def test_the_flag_alone_with_no_dbt_project_is_refused(tmp_path, capsys):
     rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
     assert rc != 0

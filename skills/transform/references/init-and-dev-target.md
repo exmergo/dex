@@ -138,8 +138,7 @@ It writes no config either: relay `data.orchestration.config.command`, the
 writes only once run with `--confirm`, and every warning (an unpinned engine,
 no committed connector, no `dbt_prod_target`, so the target is read from
 `DBT_TARGET`). `dex init` lists the same command as an optional next step and
-writes none of it; scaffold only when the user asks for orchestration. Full
-contract: `references/orchestration.md` in the repository.
+writes none of it; scaffold only when the user asks for orchestration.
 
 ### The namespace warning
 
