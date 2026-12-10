@@ -201,22 +201,26 @@ jobs:
 |---|---|
 | `model` or `source` | What the entry is for: a model as dbt names it, one version of a versioned model by its label (`dim_customers.v2`, and the bare name for the version an unversioned `ref()` resolves to), a source as `<source name>.<table name>`. |
 | `trigger` | `on_cron`, `downstream` or `none` for a model; `observation` or `none` for a source. |
-| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. |
-| `freshness` | `kind: materialized_by` with `deadline_cron` and `lower_bound_delta`, or `kind: materialized_within` with `fail_window`, an optional `warn_window`, and an optional `margin` (shown, applied to nothing). Durations are the declarations' grammar (`2h`). |
+| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone, both required. A model's `none` entry may name a `tz` too, the zone its freshness policy is read in. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. |
+| `freshness` | A model's only: `kind: materialized_by` with `deadline_cron` and `lower_bound_delta`, or `kind: materialized_within` with `fail_window`, an optional `warn_window`, and an optional `margin` (shown, applied to nothing). Durations are the declarations' grammar (`2h`). |
 | `probe` | An `observation` source's probe: `rung` (`metadata`, `pruned` or `scan`) and the `column` it reads, which `pruned` and `scan` need. |
 | `evidence` | Where the entry came from: `declaration` (with its `field`, and a `basis` of `business` or `capture`), `default` or `consumer`. |
 | `not_carried` | Declaration fields the entry could not carry. |
 | `partitions` | Left out or null in this release. |
 | `jobs` | Scheduled jobs, each a `name`, `cron`, `tz` and dbt `select`ion. Read and checked; what runs them is still to come. |
 
-The file refuses to load, naming the entry, on: a `version` other than `1`; a
+The file refuses to load, naming the entry (or the line, for a refusal made
+before any entry is read: a key written twice, a `{{`), on: a `version` other
+than `1`, checked before any other key; a
 `trigger`, freshness `kind`, probe `rung` or evidence `kind` this version does
 not read; a key it does not read; a key written twice; two entries for one
 model or source; `materialized_by` without `deadline_cron` or
 `lower_bound_delta`, or with no entry `tz` to read the deadline in; a `tz` (or
-`timezone`) anywhere inside `freshness`; `on_cron` without `cron` or `tz`; a
+`timezone`) anywhere inside `freshness`; `freshness` on a source entry, since
+the component defines no asset for a dbt source to carry a policy; `on_cron`
+without `cron` or `tz`; a
 `cron` on any other trigger; a `tz` on a `downstream` or `observation` entry; a
-zone that is not an IANA name; `observation` without a `probe`, or a `probe` on
+zone that is not an IANA name; a `tz` on a source entry; `observation` without a `probe`, or a `probe` on
 anything else; a value for `partitions`; and any `{{` in the file, comments
 included, since nothing renders it. Only structure refuses: whether a trigger
 reaches its window is judged at plan and at verify.
@@ -254,7 +258,9 @@ What it applies to each model an entry names:
   reading it. An observed source stays in the condition, so its consumer still
   waits for new data. Every unobserved source is ignored, not only the model's
   own parents, because a `downstream` parent evaluates this condition against
-  its own parents.
+  its own parents. A source's key is read through the component's translator,
+  as the models' dependencies are, so a `translation` that changes keys (a
+  `key_prefix`) changes the ignored keys alike.
 - `downstream`: `AutomationCondition.any_downstream_conditions()` (beta in
   Dagster; the `[dagster]` extra pins its floor). `none`: no condition. A model
   with no entry keeps the stock component's spec.
@@ -287,13 +293,19 @@ a value from the warehouse.
 
 **Templates.** The attributes may hold `{{ context.project_root }}`, and, in
 `target`, `project` or `schedule` only, `{{ env.NAME }}` where `NAME` is a
-`DEX_` or `DBT_` variable that is not credential-like (no part of it reads as a
-password, token, key, DSN, URL or connection). Any other template (another
+`DEX_` or `DBT_` variable that is not credential-like: no `_`-separated part of
+it is `AUTH`, `CONN`, `CONNECTION`, `DSN`, `KEY`, `PASS`, `PWD`, `URI` or
+`URL`, and it contains none of `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`,
+`CREDENTIAL`, `API_KEY` and the like. A compound part is not read as its
+words, so a credential's variable named that way passes this check: keep
+credentials out of these templates, and read them where they are used. Any
+other template (another
 variable, a variable anywhere else, such as a `translation` description that
 Dagster's UI would show, a block, a filter, the deprecated
 `{{ project_root }}`) refuses to load, without repeating it. That is how a
 deployment sets its own dbt target without its own `defs.yaml`. The component
-file holds `type` and `attributes` only: `post_processing` and
+file, whichever of `defs.yaml`, `defs.yml` or the deprecated `component.yaml`
+Dagster loads, holds `type` and `attributes` only: `post_processing` and
 `template_vars_module` refuse to load, since either could apply a condition or a
 template variable beside the schedule. Dagster imports a `template_vars_module`
 before the component is asked to load, so the refusal stops the code location
@@ -306,11 +318,14 @@ lower of the committed `budget.session_ceiling` and any cap the host already
 pinned, on the store `store` names (`backend` and the backend's non-secret
 options; the repository's `cache.backend` where it is left out). A secret is
 named by an option ending in `_env`, which holds a variable's name and is read
-where the backend runs; a connection string (a URL, or libpq's
-`password=` form) or a credential-like option name, at any depth of the options,
-is refused without being repeated, and a backend that refuses to build is named
-with its message withheld, since it may repeat an option. The engine is the
-component's `engine` attribute, and a Dex call made in the code location goes
+where the backend runs. A `backend` that is not a name (a connection string
+written there), a connection string (a URL, or libpq's `password=` form) or a
+credential-like option name, at any depth of the options, is refused without
+being repeated, and so is a backend this install cannot select (no shipped or
+registered backend, or `module:attribute` that resolves, has the name), since a
+credential such as `user:secret` reads as a name. A backend that resolves and
+then refuses to build is named, with its message withheld, since it may repeat
+an option. The engine is the component's `engine` attribute, and a Dex call made in the code location goes
 through it. In a `deployment` load the component also sets
 `DEX_RESULT_MODE=values_free` and `DEX_SESSION_CEILING_CAP` for the process.
 Only the `dex` CLI reads those two variables: a `dex` command the process runs
@@ -328,7 +343,14 @@ or `dbt_target`), so a production deployment cannot write into Dex's dev
 namespace, and refuses a load that names no target, since a profile's default
 may be that dev target. `dev_build` requires the dev target (as `transform
 build` does) and is selected only in-process by Dex's own build; no attribute,
-environment variable or flag selects it. The component finds the repository's
+environment variable or flag selects it. In either mode the target checked is
+the one dbt runs on: the definitions and each run's dbt resource are built
+from the project carrying it, so dbt is passed `--target` and never falls
+back to the profile's default or to `DBT_TARGET`. That includes the
+`dbt parse` Dagster runs when it prepares the project's state (a `dg` refresh,
+`dagster dev`): the environment that prepares it must be able to render that
+target's profile, and a macro that reads `target.name`, such as
+`generate_schema_name`, sees the checked target there too. The component finds the repository's
 `.dex/config.yml` at or above the dbt project, and refuses to load without
 one.
 
@@ -452,11 +474,14 @@ diffs, hash pinning, stale-file protection and portability.
   the plan, naming the line, as the schedule reader refuses to load it, and
   that holds where the file on disk already reads the same. A document whose
   YAML aliases or merge keys expand it past 10000 values, or that nests deeper
-  than 100 levels, is refused before PyYAML builds it. A store whose options
-  hold a credential, by the rule the Dex component refuses to load it by, is
-  refused on either side of the diff (the proposed content, or the file on
-  disk, there when planning and when applying), naming the option and never
-  its value; a store that names an `*_env` variable is shown as any file is.
+  than 100 levels, is refused before PyYAML builds it. A store whose backend
+  is not a backend's name, or whose options hold a credential, by the rule the
+  Dex component refuses to load it by, is refused on either side of the diff
+  (the proposed content, or the file on disk, there when planning and when
+  applying), naming the option and never its value; a store that names an
+  `*_env` variable is shown as any file is. A backend shaped like
+  `module:attribute` is shown: the component resolves it before it repeats
+  it, and a plan imports nothing to resolve one.
 - **Classify.** `transform classify` reads a component file (a mapping with a
   `type`; `attributes` is optional) by allowlist, not by detection, and reads
   every document of a file that holds several, as Dagster's loader does, each

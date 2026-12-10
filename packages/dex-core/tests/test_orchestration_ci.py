@@ -99,6 +99,13 @@ def test_only_classify_runs_the_job_and_only_an_unrelated_module_does_not():
         f"{SRC}/transform/orchestration_edits.py",
         "packages/dex-core/tests/test_orchestration_templates.py",
         "packages/dex-core/tests/orchestration/test_orchestration_edits.py",
+        f"{SRC}/cron.py",
+        f"{SRC}/semantic_declarations.py",
+        f"{SRC}/envelope.py",
+        f"{SRC}/node_ids.py",
+        f"{SRC}/project_definitions.py",
+        f"{SRC}/model_versions.py",
+        f"{SRC}/errors.py",
         f"{SRC}/demo/project.py",
         f"{SRC}/config.py",
         f"{SRC}/maintain/dagster_runs.py",
@@ -183,6 +190,9 @@ def test_the_job_sets_the_variable_on_its_test_step_and_fails_any_skip():
     assert step["env"] == {"DEX_TEST_ORCHESTRATION": "1"}
     run = step["run"]
     assert "tests/orchestration" in run
+    # The shared defs.yaml rule's own tests: the filter takes a change to
+    # them, so the job runs them.
+    assert "tests/test_orchestration_templates.py" in run
     junit = re.search(r'--junitxml "([^"]+)"', run).group(1)
     assert f'check_no_skips.py "{junit}"' in run
 

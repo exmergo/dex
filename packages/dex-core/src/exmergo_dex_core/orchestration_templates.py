@@ -58,6 +58,7 @@ __all__ = [
     "credential_name",
     "expansion_problem",
     "load_documents",
+    "store_backend_problem",
     "store_credential_problem",
     "store_options_problem",
     "without_allowed_templates",
@@ -346,9 +347,32 @@ def store_credential_problem(value: Any, where: str) -> str | None:
     return None
 
 
+#: A backend's name as the store resolver reads one: a shipped or registered
+#: name, or ``module:attribute``. A connection string is none of these.
+_BACKEND_NAME = re.compile(r"[A-Za-z0-9_.\-]+(?::[A-Za-z_][A-Za-z0-9_.]*)?")
+
+
+def store_backend_problem(backend: str) -> str | None:
+    """Why a store's ``backend`` is not a backend's name, without repeating
+    it, or None. What is written there may be a connection string, and with
+    it a credential."""
+
+    if _BACKEND_NAME.fullmatch(backend.strip()):
+        return None
+    return (
+        "attribute `store.backend` is a backend's name (a shipped or "
+        "registered name, or module:attribute); what is written there is not "
+        "one, and may carry a credential, so it is not repeated. Set a "
+        "connection string in the environment and name the variable with an "
+        "option ending in _env"
+    )
+
+
 def store_options_problem(document: Any) -> str | None:
-    """:func:`store_credential_problem` over the options of the store a
-    component file's ``attributes`` name, where it names one."""
+    """The Dex component's store rule over the store a component file's
+    ``attributes`` name, where it names one: its ``backend``
+    (:func:`store_backend_problem`), then its options
+    (:func:`store_credential_problem`)."""
 
     if not isinstance(document, Mapping):
         return None
@@ -358,6 +382,11 @@ def store_options_problem(document: Any) -> str | None:
     store = attributes.get("store")
     if not isinstance(store, Mapping):
         return None
+    backend = store.get("backend")
+    if isinstance(backend, str) and backend.strip():
+        problem = store_backend_problem(backend)
+        if problem is not None:
+            return problem
     options = {str(k): v for k, v in store.items() if k != "backend"}
     return store_credential_problem(options, "store")
 

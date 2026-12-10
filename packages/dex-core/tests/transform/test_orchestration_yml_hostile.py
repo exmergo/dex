@@ -1559,6 +1559,17 @@ def test_a_credential_proposed_refuses_the_plan_without_repeating_it(repo):
     assert SECRET not in str(refused.value)
 
 
+def test_a_connection_string_as_the_backend_refuses_the_plan_without_repeating_it(
+    repo,
+):
+    (repo / DEFS).parent.mkdir(parents=True)
+    leaked = DEX_DEFS + f"  store:\n    backend: postgres://u:{SECRET}@h/db\n"
+    (repo / DEFS).write_text(leaked, encoding="utf-8")
+    with pytest.raises(PlanError, match=r"store\.backend") as refused:
+        _plan(repo, _edit(DEFS, DEX_DEFS))
+    assert SECRET not in str(refused.value)
+
+
 def test_a_store_naming_its_variable_plans_and_shows_its_diff(repo):
     planned = _plan(repo, _edit(DEFS, _defs_with_store("password_env: DEX_STORE_PW")))
     assert planned.paths == [DEFS]
