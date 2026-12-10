@@ -2038,7 +2038,7 @@ class ReferenceIndex:
                 self._record(
                     Reference(
                         path=path,
-                        line=lines.after(name, at) if at else lines.take(name),
+                        line=lines.after(name, at + 1) if at else lines.take(name),
                         form=form,
                         kind=kind,
                         name=name,
@@ -2265,24 +2265,12 @@ class _ScalarLines:
         self._walk(root, is_key=False)
         if isinstance(root, yaml.MappingNode):
             for key, value in root.value:
-                if not isinstance(value, yaml.SequenceNode):
-                    continue
-                for item in value.value:
-                    named = (
-                        [
-                            v
-                            for k, v in item.value
-                            if isinstance(k, yaml.ScalarNode) and k.value == "name"
-                        ]
-                        if isinstance(item, yaml.MappingNode)
-                        else []
-                    )
-                    if (
-                        named
-                        and isinstance(named[0], yaml.ScalarNode)
-                        and named[0].value
-                    ):
-                        self._entries[key.value].append(named[0].start_mark.line + 1)
+                if isinstance(value, yaml.SequenceNode):
+                    self._entries[key.value] = [
+                        line
+                        for item in value.value
+                        if (line := _entry_line(item)) is not None
+                    ]
 
     def _walk(self, node: Any, *, is_key: bool) -> None:
         if node is None:
@@ -2388,6 +2376,28 @@ def _tests_of(entry: dict[str, Any]) -> list[Any]:
     """
 
     return [test for key in ("tests", "data_tests") for test in (entry.get(key) or [])]
+
+
+def _entry_line(item: Any) -> int | None:
+    """Where one list entry of a YAML file sits, for the entries
+    ``semantic_yaml_entries`` keeps: the line of its ``name``, or the entry's
+    own first line where the name comes through a merge key (``<<: *base``),
+    which the parsed entry carries and the node does not. ``None`` for an entry
+    with no name, which the parse drops too."""
+
+    if not isinstance(item, yaml.MappingNode):
+        return None
+    for key, value in item.value:
+        if not isinstance(key, yaml.ScalarNode):
+            continue
+        if key.value == "name" and isinstance(value, yaml.ScalarNode) and value.value:
+            return value.start_mark.line + 1
+    if any(
+        isinstance(key, yaml.ScalarNode) and key.tag == "tag:yaml.org,2002:merge"
+        for key, _ in item.value
+    ):
+        return item.start_mark.line + 1
+    return None
 
 
 def _dicts(value: Any) -> list[dict[str, Any]]:

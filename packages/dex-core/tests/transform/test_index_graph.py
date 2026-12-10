@@ -399,3 +399,57 @@ def test_a_narrow_kind_filter_reads_a_yaml_snapshot_as_a_snapshot(tmp_path: Path
     assert "orders_history" in index.descendants_of("stg_orders", kinds=BUILT_KINDS)
     assert "orders_history" not in index.descendants_of("stg_orders", kinds=("model",))
     assert "orders_history" in index.descendants_of("stg_orders", kinds=("snapshot",))
+
+
+def test_a_member_named_like_its_semantic_model_sits_on_its_own_line(
+    tmp_path: Path,
+):
+    semantic = (
+        "version: 2\n"
+        "semantic_models:\n"
+        "  - name: orders\n"
+        "    model: ref('fct_orders')\n"
+        "    entities:\n"
+        "      - name: orders\n"
+        "        type: primary\n"
+        "        expr: order_id\n"
+    )
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    assert [hit.line for hit in index.references_to("orders", "semantic_model")[0]] == [
+        3
+    ]
+    assert [hit.line for hit in index.references_to("orders", "entity")[0]] == [6]
+
+
+def test_an_entry_named_through_a_merge_key_keeps_its_place(tmp_path: Path):
+    semantic = (
+        "version: 2\n"
+        "x-base: &base\n"
+        "  name: revenue\n"
+        "  label: Revenue\n"
+        "  type: simple\n"
+        "metrics:\n"
+        "  - <<: *base\n"
+        "    type_params: {measure: order_total}\n"
+        "  - name: orders\n"
+        "    label: Orders\n"
+        "    type: simple\n"
+        "    type_params: {measure: order_count}\n"
+        "semantic_models:\n"
+        "  - name: orders\n"
+        "    model: ref('fct_orders')\n"
+        "    measures:\n"
+        "      - {name: order_total, agg: sum, expr: amount}\n"
+        "      - {name: order_count, agg: count, expr: order_id}\n"
+    )
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    definitions = {
+        hit.name: hit.line
+        for name in ("revenue", "orders")
+        for hit in index.references_to(name, "metric")[0]
+        if hit.form == "definition"
+    }
+    assert definitions == {"revenue": 7, "orders": 9}
+    assert "metric:revenue" in index.descendants_of("fct_orders")
