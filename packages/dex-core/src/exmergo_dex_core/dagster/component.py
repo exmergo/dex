@@ -197,19 +197,30 @@ def pool_policy(op_pool: str | None, config: DexConfig) -> PoolPolicy:
     return PoolPolicy(name, limit, name_from, limit_from)
 
 
-# A process-wide semaphore per pool, for an instance whose storage holds no
-# pool limits (an ephemeral instance, which lives in one process): there the
-# runs that could overlap are this process's own.
-_PROCESS_POOLS: dict[tuple[str, int], threading.BoundedSemaphore] = {}
+# One process-wide semaphore per pool name, for an instance whose storage
+# holds no pool limits (an ephemeral instance, which lives in one process):
+# there the runs that could overlap are this process's own.
+_PROCESS_POOLS: dict[str, tuple[int, threading.BoundedSemaphore]] = {}
 _PROCESS_POOLS_GUARD = threading.Lock()
 
 
 def _process_pool(name: str, limit: int) -> threading.BoundedSemaphore:
+    """The process's semaphore for the pool ``name``, shared by every
+    component naming it. Two components naming one pool with different limits
+    are refused rather than given two semaphores, which would let both run."""
+
     with _PROCESS_POOLS_GUARD:
-        key = (name, limit)
-        if key not in _PROCESS_POOLS:
-            _PROCESS_POOLS[key] = threading.BoundedSemaphore(limit)
-        return _PROCESS_POOLS[key]
+        held = _PROCESS_POOLS.setdefault(
+            name, (limit, threading.BoundedSemaphore(limit))
+        )
+    if held[0] != limit:
+        raise DexPoolError(
+            f"the pool '{name}' is held to {held[0]} dbt run"
+            f"{'s' if held[0] != 1 else ''} at once in this process and this "
+            f"component requires {limit}; dbt was not started. Give the two "
+            "components one limit, or pools of their own"
+        )
+    return held[1]
 
 
 #: The environment variable that pins values-free mode for every Dex call.

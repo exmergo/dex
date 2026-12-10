@@ -128,11 +128,14 @@ def _concurrently(work) -> list:
         except BaseException as error:  # pragma: no cover - reported below
             errors.append(error)
 
-    threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in range(2)]
     for thread in threads:
         thread.start()
+    deadline = time.monotonic() + 600
     for thread in threads:
-        thread.join(timeout=600)
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    stalled = [index for index, thread in enumerate(threads) if thread.is_alive()]
+    assert not stalled, f"workers still running after 600 s: {stalled}"
     assert not errors, errors
     return results
 
@@ -247,6 +250,16 @@ def test_an_instance_without_the_limit_refuses_before_dbt_starts(tmp_path, pools
     assert "dagster instance concurrency set dex/duckdb 1" in failure
     assert "a DuckDB file takes one writer" in failure
     assert MODEL not in _built_relations(fixture)
+
+
+def test_one_pool_name_with_two_limits_in_one_process_is_refused():
+    from exmergo_dex_core.dagster import DexPoolError
+    from exmergo_dex_core.dagster.component import _process_pool
+
+    first = _process_pool("dex/test-conflict", 1)
+    assert _process_pool("dex/test-conflict", 1) is first
+    with pytest.raises(DexPoolError, match="held to 1 dbt run at once"):
+        _process_pool("dex/test-conflict", 2)
 
 
 def test_an_ephemeral_instance_serializes_its_own_runs(tmp_path, monkeypatch):

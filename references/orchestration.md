@@ -38,7 +38,7 @@ orchestration:
     minimum_interval: 15m
   pool:
     name: dex/warehouse
-    limit: 4
+    limit: 1
 ```
 
 | Key | Default | What it is |
