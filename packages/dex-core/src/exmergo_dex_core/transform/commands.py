@@ -346,6 +346,14 @@ def plan(
     else:
         scaffold_notes = []
 
+    # The orchestration project's files ride the same plan, but no dbt step
+    # reads them, the toggle and the declarations included: a schedule is YAML
+    # a dbt reader would take for a properties file (`models: 5`). They are
+    # admitted, pinned and stored by `plans.plan` against the orchestration
+    # surface alone (#1721).
+    orchestration_edits = [e for e in edits if e.kind is EditKind.ORCHESTRATION_YML]
+    edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+
     toggle_stated = _parse_toggle(engine, edits, toggle)
 
     (
@@ -359,15 +367,21 @@ def plan(
     ) = _declare(engine, edits, declarations)
     edits = declared
 
-    if not edits:
+    if not edits and not orchestration_edits:
         raise ValueError(
             "transform plan needs content: pass --edits-file <path|-> with the "
             "authored edits or declarations, or --scaffold <table> for a staging "
             "skeleton"
         )
 
-    edits, unchanged_notes = _skip_unchanged(engine, edits, declarations)
-    if not edits:
+    orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
+        engine, orchestration_edits
+    )
+    edits, unchanged_notes = (
+        _skip_unchanged(engine, edits, declarations) if edits else ([], [])
+    )
+    unchanged_notes = unchanged_notes + orchestration_unchanged
+    if not edits and not orchestration_edits:
         # Every edit, a rendered declaration included, is already the tree:
         # nothing would change, so no plan is stored and `plan_id` is null, as
         # `transform declare` answers the same no-op.
@@ -376,6 +390,25 @@ def plan(
             notes=["every edit matches the tree, so no plan was stored"],
             warnings=unchanged_notes + scaffold_notes + declaration_notes,
         )
+    if not edits:
+        # Orchestration files alone: no dbt model, test or parse is involved.
+        if toggle_stated is not None:
+            # A toggle contract is checked by compiling the dbt models; with
+            # no dbt edit left there is nothing for it to hold, and storing
+            # the plan without it would discard a contract the caller stated.
+            raise ValueError(
+                "a toggle contract holds the dbt project's models, and every "
+                "dbt edit in this payload is already the tree, leaving only "
+                "orchestration files; plan the orchestration files without "
+                "the toggle, or include the model edits the toggle governs"
+            )
+        result = _make_plan(
+            engine, intent, [], no_parse=no_parse, orchestration=orchestration_edits
+        )
+        result.warnings = (
+            unchanged_notes + scaffold_notes + declaration_notes + result.warnings
+        )
+        return result
 
     from . import model_versions as versions_mod
 
@@ -515,7 +548,9 @@ def plan(
                     _confirm_versions(version_report, parse_result, view.project_name)
                 )
 
-    result = _make_plan(engine, intent, edits, no_parse=no_parse)
+    result = _make_plan(
+        engine, intent, edits, no_parse=no_parse, orchestration=orchestration_edits
+    )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
     result.warnings.extend(declaration_notes)
@@ -5716,6 +5751,7 @@ def _apply_stored(
             None if stored.edit_target == "semantic" else engine.editable_project()
         ),
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -6043,8 +6079,21 @@ def _export_stored(
     repo_root = Path(engine.require_repo_root("exporting a plan"))
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
+    surface = _orchestration_surface(engine, repo_root)
+    orchestration = {
+        edit.path for edit in stored.edits if edit.kind is EditKind.ORCHESTRATION_YML
+    }
 
     def read_existing(rel_path: str) -> str | None:
+        if rel_path in orchestration:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes, as classify reads it (#1721).
+            if surface is None:
+                return None
+            with contextlib.suppress(DexError, OSError):
+                found = surface.read(rel_path)
+                return None if found is None else found.content
+            return None
         candidate = project / rel_path
         if not candidate.is_file():
             return None
@@ -6099,6 +6148,7 @@ def apply_document(
         expect_digest=expect_digest,
         confirmed=engine.confirmed,
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -6303,10 +6353,18 @@ def _classify_stored(
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
     classifications = []
+    surface = _orchestration_surface(engine, repo_root)
     for edit in stored.edits:
         existing = None
         candidate = project / edit.path
-        if edit.op is EditOp.DELETE and candidate.is_file():
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes (#1721).
+            if edit.op is EditOp.DELETE and surface is not None:
+                with contextlib.suppress(DexError, OSError):
+                    found = surface.read(edit.path)
+                    existing = None if found is None else found.content
+        elif edit.op is EditOp.DELETE and candidate.is_file():
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 existing = candidate.read_text(encoding="utf-8")
         classifications.append(classify_edit(edit, existing_content=existing))
@@ -8567,8 +8625,56 @@ def _failure_message(prefix: str, messages: list[str]) -> str:
     return f"{prefix}: {messages[0]}" if messages else prefix
 
 
+def _orchestration_surface(engine: DexEngine, repo_root: Any) -> Any:
+    """Where an `orchestration_yml` edit may write, or None with
+    orchestration off (#1721)."""
+
+    from .orchestration_edits import orchestration_surface
+
+    return orchestration_surface(engine.config, repo_root)
+
+
+def _skip_unchanged_orchestration(
+    engine: DexEngine, edits: list[PlanEdit]
+) -> tuple[list[PlanEdit], list[str]]:
+    """Leave out an orchestration upsert whose content is already the file,
+    as `_skip_unchanged` does for the dbt project's (#1415)."""
+
+    if not edits:
+        return [], []
+    surface = _orchestration_surface(
+        engine, engine.require_repo_root("planning an orchestration edit")
+    )
+    if surface is None:
+        return edits, []  # `plans.plan` refuses them, naming the setting
+    from .orchestration_edits import admit_orchestration_edit
+
+    kept: list[PlanEdit] = []
+    same: list[str] = []
+    for edit in edits:
+        # Admitted first: content the kind refuses (a `{{` in the schedule) is
+        # refused even where the file on disk already holds it.
+        admit_orchestration_edit(edit, surface)
+        found = surface.read(edit.path)
+        if (
+            edit.op is EditOp.UPSERT
+            and found is not None
+            and found.content == edit.new_content
+        ):
+            same.append(edit.path)
+        else:
+            kept.append(edit)
+    notes = [f"left out, already the file on disk: {', '.join(same)}"] if same else []
+    return kept, notes
+
+
 def _make_plan(
-    engine: DexEngine, intent: str, edits: list[PlanEdit], *, no_parse: bool = False
+    engine: DexEngine,
+    intent: str,
+    edits: list[PlanEdit],
+    *,
+    no_parse: bool = False,
+    orchestration: list[PlanEdit] | None = None,
 ) -> PlanResult:
     from ..adapters import get_dialect
     from ..adapters.project import PlacingProject, placement_gap
@@ -8637,7 +8743,7 @@ def _make_plan(
     try:
         stored, diffs, warnings = plans_mod.plan(
             intent,
-            edits,
+            [*edits, *(orchestration or [])],
             None if places else engine.project_dir(),
             repo_root,
             store=engine.require_full_store("storing a semantic plan"),
@@ -8659,6 +8765,7 @@ def _make_plan(
             # tier is `None` and validates against dbt's surface as before.
             project_format=editable,
             compiled_models=compiled_models,
+            orchestration=_orchestration_surface(engine, repo_root),
         )
     except DexError as exc:
         # A format with a placement gap fell back to dbt's project and dbt's

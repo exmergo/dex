@@ -1225,8 +1225,10 @@ what each field renders into:
 `kind` is one of `model_sql`, `schema_yml`, `semantic_yml` (optional on
 `semantic define|update`, which imply `semantic_yml`), `packages_yml`,
 `macro_sql`, `snapshot_sql`, `seed_csv`, `test_sql`, `analysis_sql`,
-`project_yml`, `profiles_yml`, or `semantic_document` (optional on `semantic
-ossie define|update|plan`). Each edit also has an `op`:
+`project_yml`, `profiles_yml`, `semantic_document` (optional on `semantic
+ossie define|update|plan`), or `orchestration_yml` (`dex_schedule.yml` and a
+component's `defs.yaml` under `orchestration.path`, its path written from the
+repository root; see `references/orchestration.md`). Each edit also has an `op`:
 `upsert` (create or update, the default, carrying `content`) or `delete` (remove
 the file, no `content`). A delete is a reviewable diff pinned to the file's hash
 like any other edit, and it is guarded: the plan is refused if any surviving file

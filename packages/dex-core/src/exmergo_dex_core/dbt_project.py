@@ -723,43 +723,15 @@ def write_edits(
         current = (
             target_path.read_text(encoding="utf-8") if target_path.is_file() else None
         )
-        current_hash = content_hash(current) if current is not None else None
-
-        if edit.op is EditOp.DELETE and current is None:
-            # Already gone (e.g. a re-run): a no-op, not a conflict.
+        action = stage_action(edit, current, case_renames)
+        if action is None:
             continue
-        if (
-            edit.op is EditOp.UPSERT
-            and current is not None
-            and current == edit.new_content
-            and _casefold_path(edit.path) not in case_renames
-        ):
-            # Already applied (e.g. a re-run): a no-op, not a conflict. A
-            # case-only rename's create looks identical on a case-insensitive
-            # filesystem, so that pair is not skipped here.
-            continue
-        pair = case_renames.get(_casefold_path(edit.path))
-        is_rename_create = (
-            pair is not None
-            and edit.op is EditOp.UPSERT
-            and edit.old_content_hash is None
-            and current_hash in (None, pair[0].old_content_hash)
-        )
-        if (
-            edit.op is EditOp.UPSERT
-            and current is not None
-            and current == edit.new_content
-            and not is_rename_create
-        ):
-            continue
-        if current_hash != edit.old_content_hash and not is_rename_create:
-            # A case-only rename's create resolves to the file being renamed on a
-            # case-insensitive filesystem; that is not a human conflict (#981).
+        if action == "conflict":
             conflicts.append(
                 Conflict(
                     path=edit.path,
                     expected_sha256=edit.old_content_hash,
-                    found_sha256=current_hash,
+                    found_sha256=content_hash(current) if current is not None else None,
                 )
             )
         # A delete renders as a diff against /dev/null (new is None).
@@ -799,6 +771,51 @@ def write_edits(
             write_project_file(target_path, edit.new_content)
         written.append(edit.path)
     return ApplyResult(written=written, diffs=diffs, conflicts=conflicts)
+
+
+def stage_action(
+    edit: Edit,
+    current: str | None,
+    case_renames: dict[str, tuple[Edit, Edit]],
+) -> str | None:
+    """What :func:`write_edits` does with ``edit`` against ``current``, the
+    file as it reads now: None to leave it out, ``"conflict"`` where a human
+    changed the file since planning, ``"write"`` otherwise. Read-only, so a
+    caller that reports conflicts without writing reports these.
+
+    A delete of a file already gone, and an upsert already on disk, are left
+    out (a re-run). A case-only rename's create (``case_renames``, from
+    :func:`case_only_renames`) resolves to the file being renamed on a
+    case-insensitive filesystem; that is neither applied nor a conflict
+    (#981)."""
+
+    current_hash = content_hash(current) if current is not None else None
+    if edit.op is EditOp.DELETE and current is None:
+        return None
+    pair = case_renames.get(_casefold_path(edit.path))
+    is_rename_create = (
+        pair is not None
+        and edit.op is EditOp.UPSERT
+        and edit.old_content_hash is None
+        and current_hash in (None, pair[0].old_content_hash)
+    )
+    if (
+        edit.op is EditOp.UPSERT
+        and current is not None
+        and current == edit.new_content
+        and not is_rename_create
+    ):
+        return None
+    if current_hash != edit.old_content_hash and not is_rename_create:
+        return "conflict"
+    return "write"
+
+
+def case_only_renames(edits: list[Edit]) -> dict[str, tuple[Edit, Edit]]:
+    """The case-only renames among ``edits``, as :func:`stage_action` reads
+    them."""
+
+    return _case_only_renames(edits)
 
 
 def _casefold_path(path: str) -> str:

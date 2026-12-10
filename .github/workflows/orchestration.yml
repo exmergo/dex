@@ -20,7 +20,9 @@ name: Orchestration
 #     chosen by hand rather than every import: cron.py,
 #     semantic_declarations.py, project_definitions.py, envelope.py,
 #     node_ids.py, model_versions.py and errors.py;
-#   - transform/classify.py, which the hostile-input tests (#1743) exercise;
+#   - transform/classify.py, which the hostile-input tests (#1743) exercise,
+#     and transform/orchestration_edits.py, the orchestration_yml edit kind
+#     whose files the fixture loads (#1721);
 #   - demo/: the warehouse and dbt project the fixture is built from;
 #   - config.py, which reads the orchestration block the fixture writes;
 #   - maintain/dagster_runs.py, the run-history reader (#1731), and readings.py,
@@ -52,6 +54,7 @@ on:
       - "packages/dex-core/src/exmergo_dex_core/model_versions.py"
       - "packages/dex-core/src/exmergo_dex_core/errors.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
+      - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_edits.py"
       - "packages/dex-core/src/exmergo_dex_core/demo/**"
       - "packages/dex-core/src/exmergo_dex_core/config.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/dagster_runs.py"

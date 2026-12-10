@@ -158,6 +158,9 @@ def _plan_relation(
 def _reaches_any_node(edit: PlanEdit) -> bool:
     """Whether an edit can change a node its own path or entry does not name."""
 
+    if edit.kind is EditKind.ORCHESTRATION_YML:
+        # Not the dbt project's file (#1721): it changes no node.
+        return False
     if edit.kind in PREREQUISITE_GLOBAL_KINDS or edit.op is EditOp.DELETE:
         return True
     if edit.kind is not EditKind.SCHEMA_YML:
