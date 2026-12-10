@@ -471,6 +471,33 @@ def compile_models(
         raise
 
 
+def _stop(child: subprocess.Popen) -> None:
+    """Stop the worker, and the interpreter it runs in where that is another
+    process.
+
+    On Windows a virtual environment's ``python.exe`` is a launcher that runs the
+    real interpreter as its own child, so killing the process ``Popen`` holds
+    leaves the worker running: it keeps ``dbt.log`` open in the copy dex is about
+    to delete, and the delete fails (WinError 32), turning a compile-time refusal
+    into an internal error. ``taskkill /T`` ends the tree, asked while the launcher
+    it walks from still exists. Elsewhere the two are one process.
+    """
+
+    if child.poll() is not None:
+        return
+    if os.name == "nt":
+        taskkill = Path(
+            os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "taskkill.exe"
+        )
+        subprocess.run(  # noqa: S603 (a fixed system executable, no shell)
+            [str(taskkill), "/F", "/T", "/PID", str(child.pid)],
+            capture_output=True,
+            check=False,
+        )
+    if child.poll() is None:
+        child.kill()
+
+
 def _worker(
     project: Path, spec: Path, broker: CompileQueries
 ) -> tuple[dict, list[str]]:
@@ -493,7 +520,7 @@ def _worker(
             text=True,
         ) as child,
     ):
-        timer = threading.Timer(TIMEOUT_SECONDS, child.kill)
+        timer = threading.Timer(TIMEOUT_SECONDS, _stop, args=(child,))
         timer.start()
         reply = {}
         try:
@@ -517,7 +544,7 @@ def _worker(
         finally:
             timer.cancel()
             if child.poll() is None:
-                child.kill()
+                _stop(child)
                 child.wait()
         logs.seek(0)
         output = logs.read()

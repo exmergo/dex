@@ -137,10 +137,14 @@ COMMAND_SURFACE: dict[str, list[str]] = {
     # and a file that cannot build one is exactly when these are needed.
     "config": ["get", "validate", "set", "unset"],
     # demo: the on-ramp. No subcommands, because there is exactly one thing to
-    # do and it is the first command a new user runs. It is also the only verb
-    # that creates a data file, which is why it lives on its own path (see
-    # `demo/warehouse.py`) rather than anywhere near a connector.
+    # do and it is the first command a new user runs. With `mirror`, it is one
+    # of the two verbs that create a data file, which is why it lives on its own
+    # path (see `demo/warehouse.py`) rather than anywhere near a connector.
     "demo": [],
+    # mirror: a Dex-owned local DuckDB copy of a MotherDuck database (#1793).
+    # No subcommands. With demo, the only verb that creates a data file, and it
+    # writes through `mirror/writer.py`, off the connector path like demo's.
+    "mirror": [],
     # procedure: the agent procedure (#502), the one text every SKILL.md and
     # AGENTS.md carries between markers. No subcommands, and routed in `main`
     # before an engine is built, like `config`: an agent with only the package,
@@ -302,6 +306,8 @@ _GROUP_HELP: dict[str, str] = {
     "config": "read, check and change .dex/config.yml, as reviewable diffs",
     "demo": "create a seeded local DuckDB warehouse to try dex against "
     "(no credentials, no network)",
+    "mirror": "copy a MotherDuck database into a local DuckDB file dex owns "
+    "(priced, confirmed; refresh by running it again)",
     "procedure": "print the agent procedure, or the block to paste into "
     "CLAUDE.md / AGENTS.md (no connection)",
     "feedback": "report a bug or suggest an improvement: the environment to "
@@ -1924,6 +1930,29 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
+    """Under ``connector: motherduck``, switch the engine onto the local mirror
+    for the commands that never run on MotherDuck (#822): dbt, and any read of
+    the dev target. Applied once, before dispatch."""
+
+    from . import connect
+
+    if (engine.connector or engine.config.connector) != "motherduck":
+        return
+    group = getattr(args, "group", None)
+    subcommand = getattr(args, "subcommand", None)
+    if connect.served_from_mirror(
+        engine.config,
+        group,
+        subcommand,
+        # Any dbt target names the dev side: a prod-looking one is refused by
+        # name further in, and nothing dbt builds is ever on MotherDuck.
+        target_dev=getattr(args, "target", None) is not None
+        or bool(getattr(args, "mutate", False)),
+    ):
+        engine.serve_from_mirror(required=connect.mirror_required(group, subcommand))
+
+
 def dispatch(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     """Route one parsed command to its handler and return exactly one envelope.
 
@@ -2009,6 +2038,11 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .demo.commands import cmd_demo
 
         return cmd_demo(args, engine)
+
+    if args.group == "mirror":
+        from .mirror.commands import cmd_mirror
+
+        return cmd_mirror(args, engine)
 
     if args.group == "connect" and args.subcommand == "test":
         from .results import to_envelope
@@ -2374,6 +2408,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_ceiling_cap=session_cap,
             )
             try:
+                _serve_from_mirror(args, engine)
                 envelope = dispatch(args, engine)
             finally:
                 # Unlike an adapter, the paradigm survives a connection that could

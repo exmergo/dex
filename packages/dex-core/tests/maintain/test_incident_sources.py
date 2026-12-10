@@ -1078,6 +1078,7 @@ def test_no_manifest_is_reported_for_every_source(tmp_path: Path):
     assert {name: s["reason_code"] for name, s in data["sources"].items()} == {
         "elementary": "no_manifest",
         "dbt_run_results": "no_manifest",
+        "dagster": "no_manifest",
     }
     assert data["incidents"] == []
 
@@ -1090,8 +1091,8 @@ def test_no_run_results_is_missing_rather_than_an_empty_history(tmp_path: Path):
     assert (dbt["status"], dbt["reason_code"]) == ("missing", "no_run_results")
 
 
-def test_the_command_lists_both_sources_in_their_precedence():
-    assert incident_sources.SOURCES == ("elementary", "dbt_run_results")
+def test_the_command_lists_its_sources_in_their_precedence():
+    assert incident_sources.SOURCES == ("elementary", "dbt_run_results", "dagster")
 
 
 # --- an installed package that holds nothing to read --------------------------------

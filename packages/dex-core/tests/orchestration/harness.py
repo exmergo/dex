@@ -10,6 +10,10 @@ Three steps, each the one a later item asserts on:
   reads back what was materialized and every asset check evaluation.
 - :func:`row_count` and :func:`query` read the warehouse read-only, to check a
   materialization against the rows.
+- :func:`persistent_instance` and :func:`serve_instance` keep a run history and
+  serve it over Dagster's GraphQL API (``dagster-webserver``), for the run-history
+  reader (#1731): :func:`materialize` writes into the one, and the other is what
+  ``orchestration.instance.url`` names.
 
 Nothing here imports Dagster at module level, so the offline tests in this
 folder collect on an install without the ``[dagster]`` extra.
@@ -19,10 +23,17 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import os
+import socket
+import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .fixture import ROOT_MODULE, OrchestrationFixture
@@ -49,6 +60,7 @@ class CheckEvaluation:
 class Materialization:
     """What one in-process run did."""
 
+    run_id: str
     success: bool
     materialized: tuple[str, ...]
     checks: tuple[CheckEvaluation, ...]
@@ -122,8 +134,14 @@ def asset_names(definitions: dg.Definitions) -> set[str]:
     return {key.to_user_string() for key in definitions.resolve_all_asset_keys()}
 
 
-def materialize(definitions: dg.Definitions, select: Sequence[str]) -> Materialization:
-    """Materialize the assets named in ``select`` on an ephemeral instance.
+def materialize(
+    definitions: dg.Definitions,
+    select: Sequence[str],
+    instance: dg.DagsterInstance | None = None,
+) -> Materialization:
+    """Materialize the assets named in ``select``, on ``instance`` where one is
+    given (a :func:`persistent_instance`, whose history is kept), else on an
+    ephemeral instance.
 
     A failing step does not raise: the run's ``success`` says so, and the checks
     say which test failed.
@@ -131,32 +149,128 @@ def materialize(definitions: dg.Definitions, select: Sequence[str]) -> Materiali
 
     import dagster as dg
 
+    if instance is None:
+        with dg.DagsterInstance.ephemeral() as ephemeral:
+            return materialize(definitions, select, ephemeral)
     job = definitions.resolve_implicit_global_asset_job_def()
-    with dg.DagsterInstance.ephemeral() as instance:
-        result = job.execute_in_process(
-            instance=instance,
-            asset_selection=[dg.AssetKey.from_user_string(name) for name in select],
-            raise_on_error=False,
+    result = job.execute_in_process(
+        instance=instance,
+        asset_selection=[dg.AssetKey.from_user_string(name) for name in select],
+        raise_on_error=False,
+    )
+    return Materialization(
+        run_id=result.run_id,
+        success=result.success,
+        materialized=tuple(
+            sorted(
+                event.asset_key.to_user_string()
+                for event in result.get_asset_materialization_events()
+                if event.asset_key is not None
+            )
+        ),
+        checks=tuple(
+            CheckEvaluation(
+                asset=evaluation.asset_key.to_user_string(),
+                check=evaluation.check_name,
+                passed=evaluation.passed,
+                severity=evaluation.severity.value,
+            )
+            for evaluation in result.get_asset_check_evaluations()
+        ),
+    )
+
+
+@contextmanager
+def persistent_instance(home: Path) -> Iterator[dg.DagsterInstance]:
+    """A Dagster instance whose run history is kept under ``home``: the same
+    storage a ``dagster-webserver`` started with ``DAGSTER_HOME=home`` reads."""
+
+    import dagster as dg
+
+    home.mkdir(parents=True, exist_ok=True)
+    with dg.DagsterInstance.local_temp(tempdir=str(home)) as instance:
+        yield instance
+
+
+#: How long ``dagster-webserver`` has to answer before the harness gives up.
+SERVE_TIMEOUT_SECONDS = 120.0
+
+
+@dataclass
+class ServedInstance:
+    """A ``dagster-webserver`` serving one instance's history on localhost."""
+
+    url: str
+    process: subprocess.Popen[bytes]
+    log: Path
+
+    def stop(self) -> None:
+        """Stop the server, so its URL names an instance that is not running."""
+
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=30)
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _answers(base: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{base}/server_info", timeout=2) as response:  # noqa: S310
+            return response.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+@contextmanager
+def serve_instance(home: Path) -> Iterator[ServedInstance]:
+    """Serve the instance kept under ``home`` over GraphQL, with no code
+    location (``--empty-workspace``): run history lives in the instance's
+    storage, not in a workspace. Stopped on exit."""
+
+    from exmergo_dex_core.dagster_dependency import ensure_available
+
+    ensure_available()
+    home.mkdir(parents=True, exist_ok=True)
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    log = home / "webserver.log"
+    with log.open("wb") as sink:
+        process = subprocess.Popen(  # noqa: S603
+            [
+                sys.executable,
+                "-m",
+                "dagster_webserver",
+                "--empty-workspace",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(port),
+            ],
+            cwd=home,
+            env={**os.environ, "DAGSTER_HOME": str(home)},
+            stdout=sink,
+            stderr=subprocess.STDOUT,
         )
-        return Materialization(
-            success=result.success,
-            materialized=tuple(
-                sorted(
-                    event.asset_key.to_user_string()
-                    for event in result.get_asset_materialization_events()
-                    if event.asset_key is not None
-                )
-            ),
-            checks=tuple(
-                CheckEvaluation(
-                    asset=evaluation.asset_key.to_user_string(),
-                    check=evaluation.check_name,
-                    passed=evaluation.passed,
-                    severity=evaluation.severity.value,
-                )
-                for evaluation in result.get_asset_check_evaluations()
-            ),
-        )
+    served = ServedInstance(url=f"{base}/graphql", process=process, log=log)
+    try:
+        deadline = time.monotonic() + SERVE_TIMEOUT_SECONDS
+        while not _answers(base):
+            if process.poll() is not None or time.monotonic() > deadline:
+                tail = log.read_text(encoding="utf-8", errors="replace")[-2000:]
+                raise FixtureLoadError(f"dagster-webserver did not start: {tail}")
+            time.sleep(0.5)
+        yield served
+    finally:
+        served.stop()
 
 
 def query(fixture: OrchestrationFixture, sql: str) -> list[tuple[Any, ...]]:

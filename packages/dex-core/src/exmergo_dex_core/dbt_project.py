@@ -158,8 +158,11 @@ def stale_semantic_files(project: Path | str) -> list[str]:
 # The ref()/source() call shapes as they appear in model SQL, schema YAML test
 # arguments, and semantic-model `model:` fields. Shared by every reader that
 # traces a dbt-level name, so they can never disagree on what counts as a ref.
+# A ref's first positional argument is the package when a second one follows
+# (dbt's `ref('package', 'model')`); group 1 is always the model, never the
+# package, and groups 2/3 carry the optional `v=`/`version=` label.
 REF_PATTERN = re.compile(
-    r"ref\(\s*['\"]([^'\"]+)['\"]"
+    r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]"
     r"(?:\s*,\s*(?:v|version)\s*=\s*(?:['\"]([^'\"]+)['\"]|([^\s,)]+)))?"
 )
 SOURCE_PATTERN = re.compile(r"source\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]")
@@ -512,6 +515,25 @@ def target_identifiers(
     }
 
 
+def target_names(project_dir: Path | str) -> list[str]:
+    """The output names the project's profile declares, and nothing else.
+
+    Only the names leave this module, never an output's fields, so the list is
+    envelope-safe as :func:`target_identifiers` is. ``dex init`` reads it to
+    propose ``dbt_prod_target`` (#1658). An unreadable profile yields ``[]``.
+    """
+
+    project = Path(project_dir)
+    try:
+        view_profile = load(project).profile_name
+        profiles = _load_profiles(project)
+    except (DbtProjectError, yaml.YAMLError):
+        return []
+    profile = profiles.get(view_profile)
+    outputs = profile.get("outputs") if isinstance(profile, dict) else None
+    return [str(name) for name in outputs] if isinstance(outputs, dict) else []
+
+
 def target_role(project_dir: Path | str, target: str | None = None) -> str | None:
     """The role a profiles.yml target authenticates as, for a privilege preflight.
 
@@ -638,7 +660,7 @@ def _load_profiles(project_dir: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def write_project_file(path: Path, content: str) -> None:
+def write_project_file(path: Path, content: str, *, newline: str | None = None) -> None:
     """Write one file into a dbt project, creating its parent directories.
 
     ``profiles.yml`` is written owner-only (0600) whatever the umask says. What
@@ -650,16 +672,19 @@ def write_project_file(path: Path, content: str) -> None:
     tightened the same way. Windows governs access through ACLs rather than mode
     bits, so there the call changes nothing that matters, and before Python 3.13
     ``fchmod`` does not exist on it at all.
+
+    ``newline`` is :func:`open`'s: ``""`` writes ``content``'s line endings as
+    they are, for a caller that read the file as bytes and splices into it.
     """
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.name != PROFILES_FILE:
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline=newline)
         return
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     if hasattr(os, "fchmod"):
         os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
         handle.write(content)
 
 
@@ -1791,6 +1816,7 @@ _GENERIC_TYPE_ALIASES: dict[str, str] = {
 _CONNECTOR_TYPE_ALIASES: dict[str, dict[str, str]] = {
     "bigquery": _BIGQUERY_TYPE_ALIASES,
     "duckdb": _DUCKDB_TYPE_ALIASES,
+    "motherduck": _DUCKDB_TYPE_ALIASES,
     "postgres": _POSTGRES_TYPE_ALIASES,
     "redshift": _POSTGRES_TYPE_ALIASES,
     "snowflake": _SNOWFLAKE_TYPE_ALIASES,
@@ -1997,7 +2023,9 @@ def _parse_relation_ref(
     When the ref carries ``v=`` / ``version=``, the version label
     (``dim_teams.v2``) is returned. A bare ``ref('x')`` resolves through
     ``vmap`` to the version an unversioned ``ref()`` would read
-    (``latest_version``), matching the manifest reader (#1125).
+    (``latest_version``), matching the manifest reader (#1125). A two-argument
+    ``ref('package', 'model')`` resolves to the model, never the package
+    (#1789); the package is only a namespace, not a referable name.
     """
 
     if not isinstance(value, str):

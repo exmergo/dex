@@ -1287,8 +1287,17 @@ def _upstream_seeds(
 #: What DuckDB says when dbt cannot take the file's write lock because another
 #: connection holds it: ``Could not set lock on file "<path>": Conflicting lock is
 #: held in <executable> (PID <n>) by user <name>``. Both halves are matched, so a
-#: release that rewords one still classifies.
-_LOCK_CONFLICT_MARKERS = ("could not set lock on file", "conflicting lock")
+#: release that rewords one still classifies. On Windows the operating system
+#: refuses the open itself, and DuckDB says ``Cannot open file "<path>": The
+#: process cannot access the file because it is being used by another process.
+#: File is already open in <executable> (PID <n>)``, of which dbt keeps only the
+#: first line, the operating system's sharing violation.
+_LOCK_CONFLICT_MARKERS = (
+    "could not set lock on file",
+    "conflicting lock",
+    "being used by another process",
+    "file is already open in",
+)
 
 #: Fixed text: the warehouse's own message names the path, the executable and the
 #: PID holding the lock, none of which belongs in a result.

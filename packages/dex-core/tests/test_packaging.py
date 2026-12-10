@@ -379,6 +379,7 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
         # The Dagster runtime, the package that may import it, and the beta API
         # the floors are pinned for (#1718).
         "import dagster, dagster_dbt, dagster_dg_cli, dagster_graphql;"
+        "import dagster_webserver;"
         "import exmergo_dex_core.dagster;"
         "assert callable(dagster.AutomationCondition.any_downstream_conditions);"
         "print('every capability imported')",
@@ -2006,7 +2007,13 @@ def _every_extra_but_dagster() -> list[str]:
     return sorted(set(extras) - {"all", "dev", "dagster"})
 
 
-DAGSTER_DISTRIBUTIONS = ("dagster", "dagster-dbt", "dagster-dg-cli", "dagster-graphql")
+DAGSTER_DISTRIBUTIONS = (
+    "dagster",
+    "dagster-dbt",
+    "dagster-dg-cli",
+    "dagster-graphql",
+    "dagster-webserver",
+)
 
 
 def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: str):

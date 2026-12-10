@@ -27,6 +27,7 @@ _DIALECTS = {
     "redshift": "redshift",
     "clickhouse": "clickhouse",
     "trino": "trino",
+    "motherduck": "duckdb",
 }
 
 
@@ -69,6 +70,10 @@ def _adapter_class(connector: str):
         from .trino import TrinoAdapter
 
         return TrinoAdapter
+    if connector == "motherduck":
+        from .motherduck import MotherDuckAdapter
+
+        return MotherDuckAdapter
     raise ValueError(f"unknown connector '{connector}'")
 
 
@@ -211,6 +216,7 @@ _RELATION_RULES: dict[str, _RelationRule] = {
     "redshift": _RelationRule(parts=3, fold="lower"),
     "clickhouse": _RelationRule(parts=2, fold=None),
     "trino": _RelationRule(parts=3, fold="lower"),
+    "motherduck": _RelationRule(parts=3, fold=None),
 }
 
 # An unquoted identifier part, anchored. Deliberately narrow: a leading letter or

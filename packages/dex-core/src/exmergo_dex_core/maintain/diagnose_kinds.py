@@ -791,6 +791,8 @@ def _arrival_unread_all(planned: ArrivalPlan, reason: str, detail: str) -> None:
 def _retype_step(candidate: diag.Candidate) -> dict[str, str]:
     column = candidate.columns[0] if candidate.columns else "the column"
     return {
+        "code": "profile_retyped_relation",
+        "relation": candidate.relation or "",
         "command": f"dex explore profile {candidate.relation}",
         "purpose": (
             f"the loader retyped {column} on {candidate.relation}: profile it "
@@ -804,6 +806,8 @@ def _retype_step(candidate: diag.Candidate) -> dict[str, str]:
 def _project_step(candidate: diag.Candidate) -> dict[str, str]:
     models = " ".join(candidate.evidence.get("models") or [])
     return {
+        "code": "verify_changed_models",
+        "models": models,
         "command": f"dex maintain verify {models}".strip(),
         "purpose": (
             "read the defects verify reports on the changed model in full, then "
@@ -816,6 +820,8 @@ def _project_step(candidate: diag.Candidate) -> dict[str, str]:
 def _seed_step(candidate: diag.Candidate) -> dict[str, str]:
     path = candidate.evidence.get("path") or candidate.relation
     return {
+        "code": "repair_seed",
+        "relation": candidate.relation or "",
         "command": f'dex transform plan "repair seed {candidate.relation}" '
         "--edits-file <edits.json>",
         "purpose": (
@@ -828,6 +834,8 @@ def _seed_step(candidate: diag.Candidate) -> dict[str, str]:
 def _package_step(candidate: diag.Candidate) -> dict[str, str]:
     packages = ", ".join(candidate.evidence.get("packages") or [])
     return {
+        "code": "pin_packages",
+        "packages": " ".join(candidate.evidence.get("packages") or []),
         "command": f'dex transform plan "pin {packages} to the version the last '
         'passing run used" --edits-file <edits.json>',
         "purpose": (
@@ -842,6 +850,9 @@ def _schedule_step(candidate: diag.Candidate) -> dict[str, str]:
     parent = candidate.evidence.get("parent")
     child = candidate.evidence.get("child")
     return {
+        "code": "order_parent_before_child",
+        "model": str(child or ""),
+        "parent": str(parent or ""),
         "command": f"dex maintain incidents {child}",
         "purpose": (
             f"the schedule built {parent} after {child}: order the jobs so "
@@ -863,6 +874,9 @@ def _arrival_step(candidate: diag.Candidate, work: KindWork) -> dict[str, str]:
         else candidate.relation
     )
     return {
+        "code": "reread_after_late_rows",
+        "relation": candidate.relation or "",
+        "model": str(model or ""),
         "command": f"dex maintain incidents {model}",
         "purpose": (
             f"the loader delivered {late} row(s) of {candidate.relation} after the "

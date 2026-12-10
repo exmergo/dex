@@ -606,6 +606,55 @@ def _check_pinned_profiles(
     return check
 
 
+def _without_mirror_dev(engine: DexEngine, cache: Any) -> tuple[Any, int]:
+    """The cache without what dbt built into a MotherDuck mirror's dev schema
+    (#822), and how many relations that held back.
+
+    Under ``connector: motherduck`` a live read and a mirror-served one share
+    one cache, and ``--target dev`` profiles the models dbt built in the
+    mirror. Those exist nowhere on MotherDuck, so a baseline that pinned them
+    would have the next live ``maintain check`` report each as a dropped table.
+    A dev schema the source allowlist names is a source like any other.
+    """
+
+    target = getattr(engine.config, "motherduck", None)
+    if target is None or not target.dev:
+        return cache, 0
+    live = (engine.connector or engine.config.connector) == "motherduck"
+    if not live and getattr(engine, "_mirror_of", None) is None:
+        return cache, 0
+    dev = target.dev.lower()
+    sources = {schema.lower() for schema in target.schemas}
+    if dev in sources:
+        return cache, 0
+
+    def built(identifier: str) -> bool:
+        parts = identifier.lower().split(".")
+        if len(parts) < 2:
+            return False
+        schema = parts[-2]
+        if schema in sources:
+            return False
+        return schema == dev or schema.startswith(dev + "_")
+
+    dropped = {d.identifier for d in cache.datasets if built(d.identifier)}
+    if not dropped:
+        return cache, 0
+    return (
+        cache.model_copy(
+            update={
+                "datasets": [d for d in cache.datasets if d.identifier not in dropped],
+                "relationships": [
+                    r
+                    for r in cache.relationships
+                    if r.from_dataset not in dropped and r.to_dataset not in dropped
+                ],
+            }
+        ),
+        len(dropped),
+    )
+
+
 def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
@@ -654,6 +703,14 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             usable = False
 
         if usable and cache is not None:
+            cache, held_back = _without_mirror_dev(engine, cache)
+            if held_back:
+                warnings.append(
+                    f"{held_back} relation(s) dbt built into the local mirror's "
+                    "dev schema were left out of the baseline: they are this "
+                    "project's own models, not source tables, and they are not "
+                    "on MotherDuck"
+                )
             warehouse = snapshot_mod.warehouse_from_cache(cache)
             connector = cache.provenance.connector or requested
             warehouse_from = "cache"

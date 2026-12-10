@@ -8,6 +8,7 @@ so ``dbt parse`` runs once for each.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,24 @@ def pytest_collection_modifyitems(
     ours = [item for item in items if Path(item.path).resolve().is_relative_to(HERE)]
     if ours:
         refuse_collected(ours)
+
+
+#: What a ``deployment`` load of the Dex component pins for its process (#1720).
+_PINNED = ("DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP")
+
+
+@pytest.fixture(autouse=True)
+def _unpin_the_process():
+    """Put back what a ``deployment`` load pinned, so values-free mode set for a
+    Dagster process never leaks into the rest of the suite."""
+
+    before = {name: os.environ.get(name) for name in _PINNED}
+    yield
+    for name, value in before.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 @pytest.fixture(scope="module")

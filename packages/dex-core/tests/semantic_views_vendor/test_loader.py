@@ -68,7 +68,9 @@ def test_a_recursive_alias_is_refused_rather_than_walked(tmp_path: Path) -> None
     assert error.rule == "malformed" and "no end" in error.message
 
 
-def test_an_absolute_path_and_an_escape_are_refused(tmp_path: Path) -> None:
+def test_an_absolute_path_and_an_escape_are_refused(
+    tmp_path: Path, symlinks: None
+) -> None:
     """Confinement is checked on the resolved path."""
     outside = tmp_path.parent / "outside.yaml"
     outside.write_text("name: x\n", encoding="utf-8")
