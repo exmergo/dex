@@ -661,6 +661,35 @@ def test_a_schedule_already_holding_the_planned_content_writes_nothing_and_asks_
     assert result.conflicts == []
 
 
+MART = "select 1 as id\n"
+
+
+def _mixed(repo: Path) -> str:
+    model = PlanEdit(
+        path="models/staging/mart.sql", new_content=MART, kind=EditKind.MODEL_SQL
+    )
+    return _plan(repo, model, _edit(SCHEDULE, SCHEDULE_TEXT)).plan_id
+
+
+def test_a_model_already_as_planned_is_not_listed_beside_a_schedule_conflict(repo):
+    plan_id = _mixed(repo)
+    (repo / "analytics/models/staging/mart.sql").write_text(MART, encoding="utf-8")
+    (repo / SCHEDULE).write_text("version: 1\n", encoding="utf-8")
+    result = _apply(repo, plan_id)
+    assert result.written == []
+    assert [c["path"] for c in result.conflicts] == [SCHEDULE]
+
+
+def test_a_model_edited_by_hand_is_listed_beside_it(repo):
+    plan_id = _mixed(repo)
+    (repo / "analytics/models/staging/mart.sql").write_text("select 2\n")
+    (repo / SCHEDULE).write_text("version: 1\n", encoding="utf-8")
+    result = _apply(repo, plan_id)
+    assert sorted(c["path"] for c in result.conflicts) == sorted(
+        ["models/staging/mart.sql", SCHEDULE]
+    )
+
+
 def test_a_delete_of_a_file_that_is_not_there_is_refused_at_plan(repo):
     with pytest.raises(PlanError, match="nothing to delete"):
         _plan(repo, _edit(SCHEDULE, None, EditOp.DELETE))
