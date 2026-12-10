@@ -59,7 +59,6 @@ import json
 import logging
 import math
 import os
-import re
 import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -78,7 +77,7 @@ from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
-from ..config import CONFIG_FILE, DEX_DIR, DexConfig, is_env_name, load_config
+from ..config import CONFIG_FILE, DEX_DIR, DexConfig, load_config
 from ..errors import DexError
 from ..orchestration_schedule import (
     SCHEDULE_FILE,
@@ -94,7 +93,7 @@ from ..orchestration_templates import (
     TemplateProblem,
     attribute_problems,
     component_file_problems,
-    credential_name,
+    store_credential_problem,
 )
 from ..session_cap import (
     SESSION_CEILING_CAP_ENV,
@@ -294,46 +293,13 @@ def _store_options(store: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     return backend.strip(), options
 
 
-#: Text that reads as a connection string, which carries its credential: a URL
-#: with a scheme, or libpq's keyword form.
-_CONNECTION_TEXT = re.compile(r"://|\b(?:password|passwd|pwd)\s*=", re.IGNORECASE)
-
-
 def _refuse_store_credentials(value: Any, where: str) -> None:
-    """Refuse a credential anywhere in the store's options, nested mappings and
-    lists included, without repeating it. An option ending in ``_env`` holds a
-    variable's name; any other option whose name reads as a credential's, or
-    whose text reads as a connection string, is refused."""
+    """Refuse a credential anywhere in the store's options, by the rule a plan
+    also holds an orchestration file to before showing it in a diff (#1721)."""
 
-    if isinstance(value, Mapping):
-        for key, sub in value.items():
-            name = str(key)
-            at = f"{where}.{name}"
-            if name.endswith("_env"):
-                if not is_env_name(sub):
-                    raise DexComponentError(
-                        f"attribute `{at}` names an environment variable, in upper "
-                        "case, digits and underscores; what is written there is "
-                        "not one, and may be a credential, so set it in the "
-                        "environment and name the variable here"
-                    )
-                continue
-            if credential_name(name):
-                raise DexComponentError(
-                    f"attribute `{at}` reads as a credential; a store's secret is "
-                    "read from the environment where it is used: name the variable "
-                    "with an option ending in _env"
-                )
-            _refuse_store_credentials(sub, at)
-    elif isinstance(value, (list, tuple)):
-        for index, sub in enumerate(value):
-            _refuse_store_credentials(sub, f"{where}[{index}]")
-    elif isinstance(value, str) and _CONNECTION_TEXT.search(value):
-        raise DexComponentError(
-            f"attribute `{where}` reads as a connection string, which may carry a "
-            "credential; name the variable that holds it with an option ending in "
-            "_env"
-        )
+    problem = store_credential_problem(value, where)
+    if problem is not None:
+        raise DexComponentError(problem)
 
 
 # --- the component -------------------------------------------------------------------

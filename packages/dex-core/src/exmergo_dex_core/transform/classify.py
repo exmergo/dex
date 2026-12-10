@@ -535,51 +535,51 @@ def classify_content(
     if _PYTHON_MODEL.search(content):
         signals.append(ArtifactSignal(signal="python_model", where="content"))
 
-    documents: list[Any] = []
+    from ..orchestration_templates import load_documents
+
+    loaded: list[tuple[Any, Any]] = []
     try:
-        documents = [yaml.safe_load(content)]
+        # Every document: Dagster's loader reads each document of a component
+        # file as a component of its own (#1721), so the verdict is the
+        # strongest any of them reaches. Bounded before anything is built, so
+        # a chain of merge keys or a deep nest costs no more than the check.
+        loaded = load_documents(content)
         parsed = True
-    except yaml.composer.ComposerError:
-        # More than one document (`---`). Dagster's loader reads every document
-        # of a component file as a component of its own (#1721), so each is
-        # read here, and the verdict is the strongest any of them reaches.
-        try:
-            documents = list(yaml.safe_load_all(content))
-            parsed = True
-        except yaml.YAMLError:
-            parsed = False
     except yaml.YAMLError:
         parsed = False
 
-    if parsed and documents and all(isinstance(d, (dict, list)) for d in documents):
-        from ..orchestration_templates import expansion_problem
-
-        several = len(documents) > 1
-        for index, document in enumerate(documents):
-            unbounded = expansion_problem(document)
+    if parsed and any(
+        isinstance(document, (dict, list)) or unbounded is not None
+        for document, unbounded in loaded
+    ):
+        several = len(loaded) > 1
+        # A document dex cannot walk (an empty one, a scalar, one past the
+        # expansion bounds) leaves the verdict unknown unless another document
+        # settles it: what was read is still read, and what was not is not
+        # called declarative.
+        default = ArtifactClass.DECLARATIVE
+        for index, (document, unbounded) in enumerate(loaded):
+            where = f"document {index + 1}" if several else "content"
             if unbounded is not None:
-                # Read no further: a few doubled aliases nested a few dozen
-                # deep expand to billions of values, and walking them is the
-                # attack.
+                # This document is not walked: a few doubled aliases nested a
+                # few dozen deep expand to billions of values, and walking them
+                # is the attack. The documents after it still are.
                 signal = (
                     "component_template"
                     if _is_component_file(document)
                     else "alias_expansion"
                 )
                 signals.append(
-                    ArtifactSignal(
-                        signal=signal,
-                        where=f"document {index + 1}" if several else "content",
-                        detail=unbounded.code,
-                    )
+                    ArtifactSignal(signal=signal, where=where, detail=unbounded.code)
                 )
-                return _verdict(
-                    path, signals, basis, parsed=True, default=ArtifactClass.UNKNOWN
-                )
+                default = ArtifactClass.UNKNOWN
+                continue
             found: list[ArtifactSignal] = []
             if _is_component_file(document):
                 _component_signals(document, found)
             else:
+                if not isinstance(document, (dict, list)):
+                    default = ArtifactClass.UNKNOWN
                 _document_signals(document, found)
                 _walk_yaml(document, "", found)
             signals.extend(
@@ -588,9 +588,7 @@ def classify_content(
                 else s
                 for s in found
             )
-        return _verdict(
-            path, signals, basis, parsed=True, default=ArtifactClass.DECLARATIVE
-        )
+        return _verdict(path, signals, basis, parsed=True, default=default)
 
     # Not a declaration. Everything below reads the raw text, because a YAML
     # scalar and a parse failure are the same situation here: whatever this is,

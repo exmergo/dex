@@ -8647,9 +8647,14 @@ def _skip_unchanged_orchestration(
     )
     if surface is None:
         return edits, []  # `plans.plan` refuses them, naming the setting
+    from .orchestration_edits import admit_orchestration_edit
+
     kept: list[PlanEdit] = []
     same: list[str] = []
     for edit in edits:
+        # Admitted first: content the kind refuses (a `{{` in the schedule) is
+        # refused even where the file on disk already holds it.
+        admit_orchestration_edit(edit, surface)
         found = surface.read(edit.path)
         if (
             edit.op is EditOp.UPSERT

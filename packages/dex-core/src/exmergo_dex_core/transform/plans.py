@@ -426,8 +426,20 @@ def _proposed_path_families(
     """The dbt project's path families as the plan leaves them: read from the
     ``dbt_project.yml`` the plan writes, where it writes one, and otherwise
     the project's own. A proposed file that is not a YAML mapping is the
-    ``project_yml`` edit's to refuse; until then the project's paths stand."""
+    ``project_yml`` edit's to refuse; until then the project's paths stand.
 
+    A plan with more than one ``project_yml`` edit is refused: the writer
+    applies them in order, so the paths it leaves are the last one's, and
+    reading another would hold the orchestration files to paths the project
+    never has."""
+
+    projects = [e for e in edits if e.kind is EditKind.PROJECT_YML]
+    if len(projects) > 1:
+        raise PlanError(
+            f"the plan holds {len(projects)} edits of dbt_project.yml; one edit "
+            "per file, so the paths an orchestration file is held to are the "
+            "ones the plan leaves"
+        )
     for edit in edits:
         if edit.kind is not EditKind.PROJECT_YML or edit.op is not EditOp.UPSERT:
             continue
@@ -655,12 +667,21 @@ def plan(
                 raise PlanError(
                     f"{edit.path} and {other} are the same file; one edit per file"
                 )
+        if dbt_shaped:
+            # Once for the plan: the paths are the ones the plan leaves, read
+            # from a dbt_project.yml it writes.
+            refuse_orchestration_in_dbt_paths(
+                edits, edits, orchestration, project, view
+            )
 
     for edit in edits:
         if edit.kind is EditKind.ORCHESTRATION_YML:
             # Beside the dbt project, not in it: pinned against the file on
             # disk under orchestration.path, never against the project view.
-            from .orchestration_edits import admit_orchestration_edit
+            from .orchestration_edits import (
+                admit_orchestration_edit,
+                refuse_shown_credentials,
+            )
 
             if edit_target != "project":
                 raise PlanError(
@@ -676,13 +697,12 @@ def plan(
                     "edit per file"
                 )
             orchestration_paths.add(edit.path.casefold())
-            if dbt_shaped:
-                # The paths are the ones the plan leaves, read from a
-                # dbt_project.yml it writes.
-                refuse_orchestration_in_dbt_paths(
-                    [edit], edits, orchestration, project, view
-                )
             found = orchestration.read(edit.path)
+            # The removed side of the diff below: a credential a person wrote
+            # into the file on disk never reaches it.
+            refuse_shown_credentials(
+                edit.path, found.content if found else None, "the file on disk"
+            )
             if edit.op is EditOp.DELETE and found is None:
                 raise PlanError(
                     f"nothing to delete at '{edit.path}': the orchestration "
@@ -918,7 +938,9 @@ def apply(
             list(stored.edits),
             orchestration,
             project,
-            load_dbt_project(project),
+            # The paths come from dbt_project.yml; a corrupt compiled manifest
+            # is no reason to refuse the schedule.
+            load_dbt_project(project, read_manifest=False),
         )
     if stored.edit_target == "semantic":
         if semantic_layer is None:
@@ -960,7 +982,9 @@ def apply(
         # The orchestration project is not the format's: its edits are
         # contained by the orchestration surface, and the format writes the rest.
         theirs = [e for e in stored.edits if e.kind is not EditKind.ORCHESTRATION_YML]
-        if isinstance(project_format, PlacingProject):
+        # Nothing to contain where the plan holds orchestration files alone, and
+        # reading the surface would read the compiled manifest for nothing.
+        if theirs and isinstance(project_format, PlacingProject):
             surface = list(project_format.editing_surface())
             for edit in theirs:
                 contained_key(edit.path, surface)

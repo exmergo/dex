@@ -1216,3 +1216,392 @@ def test_grounding_reads_the_same_yaml_as_a_dbt_properties_file(repo):
         plan_id = engine.plan("o", edits=[properties], no_parse=True).plan_id
         grounded = engine.ground(plan_id)
     assert "ghost_model" in json.dumps(grounded.model_dump(mode="json"))
+
+
+# --- classify: every document read on its own ----------------------------------------
+
+
+def test_a_component_beside_an_empty_document_is_executable():
+    assert _class("type: hostile.Component\n---\n") is ArtifactClass.EXECUTABLE
+
+
+def test_an_allowed_component_beside_an_empty_document_stays_unknown():
+    # The empty document is read as nothing, so it is not called declarative.
+    assert _class(DEX_DEFS + "---\n") is ArtifactClass.UNKNOWN
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["bomb_first", "bomb_second"])
+def test_a_component_beside_a_document_past_the_bound_is_executable(first):
+    bomb, component = "a: &a [*a]\n", "type: hostile.Component\n"
+    content = (bomb + "---\n" + component) if first else (component + "---\n" + bomb)
+    classified = classify_content(content, path=DEFS)
+    assert classified.artifact_class is ArtifactClass.EXECUTABLE
+    assert {s.signal for s in classified.signals} >= {
+        "alias_expansion",
+        "component_type",
+    }
+
+
+def test_an_allowed_component_beside_a_document_past_the_bound_is_unknown():
+    assert _class("a: &a [*a]\n---\n" + DEX_DEFS) is ArtifactClass.UNKNOWN
+
+
+# --- YAML bounded before anything is built -------------------------------------------
+
+
+def _merge_chain(levels: int) -> str:
+    """Each mapping merges the one before it twice: a short file whose merged
+    pairs double at every level while PyYAML builds it."""
+
+    lines = ["l0: &l0 {a: 1, b: 2}"]
+    lines += [
+        f"l{i}: &l{i} {{<<: [*l{i - 1}, *l{i - 1}], k{i}: 1}}"
+        for i in range(1, levels + 1)
+    ]
+    return "\n".join(lines) + "\n"
+
+
+class _Built(Exception):  # noqa: N818 - a signal, not an error
+    """Raised where PyYAML starts building a merged mapping."""
+
+
+def _outcome(call) -> object:
+    """What ``call`` returns or raises, read without letting a failure's
+    traceback reach the report: its frames hold the YAML nodes, whose repr is
+    exponential in the very chain under test, so a report would hang."""
+
+    try:
+        return call()
+    except (_Built, PlanError, RecursionError) as raised:
+        return raised
+
+
+def test_a_chain_of_merges_is_refused_before_it_is_built(surface, monkeypatch):
+    def refuse(self, node):  # pragma: no cover - reached only by the defect
+        raise _Built
+
+    monkeypatch.setattr(yaml.constructor.SafeConstructor, "flatten_mapping", refuse)
+    admitted = _outcome(
+        lambda: admit_orchestration_edit(_edit(DEFS, _merge_chain(40)), surface)
+    )
+    classified = _outcome(lambda: _class(_merge_chain(40)))
+    assert type(admitted) is PlanError
+    assert "past 10000 values" in str(admitted)
+    assert classified is not ArtifactClass.DECLARATIVE
+    assert isinstance(classified, ArtifactClass)
+
+
+def test_a_short_chain_of_merges_plans(surface):
+    admit_orchestration_edit(_edit(DEFS, _merge_chain(2)), surface)
+
+
+def _nested(levels: int) -> str:
+    return "a: " + "[" * levels + "]" * levels + "\n"
+
+
+def test_nesting_past_the_parser_stack_is_refused_as_too_deep(surface):
+    admitted = _outcome(
+        lambda: admit_orchestration_edit(_edit(DEFS, _nested(5000)), surface)
+    )
+    classified = _outcome(lambda: _class(_nested(5000)))
+    assert type(admitted) is PlanError
+    assert "nests deeper than 100 levels" in str(admitted)
+    assert classified is ArtifactClass.UNKNOWN
+
+
+def test_nesting_within_the_bound_plans(surface):
+    admit_orchestration_edit(_edit(DEFS, _nested(50)), surface)
+
+
+# --- admission before a schedule is left out as unchanged ----------------------------
+
+TEMPLATED_SCHEDULE = 'version: 1\nnote: "{{ x }}"\nentries: []\n'
+
+
+def test_a_schedule_already_holding_a_template_is_refused_when_submitted(repo):
+    (repo / SCHEDULE).write_text(TEMPLATED_SCHEDULE, encoding="utf-8")
+    with pytest.raises(PlanError, match="holds '\\{\\{'"):
+        _plan(repo, _edit(SCHEDULE, TEMPLATED_SCHEDULE))
+
+
+def test_a_valid_schedule_already_on_disk_stores_no_plan(repo):
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    assert not _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT)).plan_id
+
+
+# --- orchestration.path's own segments -----------------------------------------------
+
+
+def test_a_root_windows_cannot_hold_is_refused(tmp_path):
+    rooted = OrchestrationSurface(repo_root=tmp_path, path="orch.")
+    with pytest.raises(PlanError, match=r"'orch\.'"):
+        rooted.contained("orch./dex_schedule.yml")
+
+
+def test_a_root_windows_holds_is_admitted(tmp_path):
+    rooted = OrchestrationSurface(repo_root=tmp_path, path="orch")
+    assert rooted.contained("orch/dex_schedule.yml").name == "dex_schedule.yml"
+
+
+# --- a destination that is not a file ------------------------------------------------
+
+
+def test_a_folder_where_the_schedule_goes_is_refused_at_plan(repo):
+    (repo / SCHEDULE).mkdir()
+    with pytest.raises(PlanError, match="is not a file"):
+        _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT))
+
+
+def test_a_file_where_a_folder_on_the_way_goes_is_refused_at_plan(repo):
+    (repo / ORCH / "src").mkdir()
+    (repo / ORCH / "src" / "x").write_text("not a folder\n", encoding="utf-8")
+    with pytest.raises(PlanError, match="needs the folder 'src/x'"):
+        _plan(repo, _edit(DEFS, DEX_DEFS))
+
+
+def test_a_folder_put_there_after_planning_refuses_with_nothing_written(repo):
+    plan_id = _mixed(repo)
+    (repo / SCHEDULE).mkdir()
+    with pytest.raises(PlanError, match="is not a file"):
+        _apply(repo, plan_id)
+    assert not (repo / "analytics/models/staging/mart.sql").exists()
+
+
+def test_the_same_mixed_plan_with_nothing_in_the_way_applies(repo):
+    plan_id = _mixed(repo)
+    assert sorted(_apply(repo, plan_id).written) == sorted(
+        ["models/staging/mart.sql", SCHEDULE]
+    )
+
+
+# --- staged writes: a failure writes neither side ------------------------------------
+
+
+def test_a_schedule_that_cannot_be_written_leaves_the_model_unwritten(
+    repo, monkeypatch
+):
+    from exmergo_dex_core.transform import orchestration_edits
+
+    plan_id = _mixed(repo)
+
+    def refuse(path, content, **_):
+        raise PermissionError(f"cannot write {path.name}")
+
+    monkeypatch.setattr(orchestration_edits, "write_project_file", refuse)
+    with pytest.raises(PermissionError):
+        _apply(repo, plan_id)
+    assert not (repo / "analytics/models/staging/mart.sql").exists()
+    assert list((repo / ORCH).iterdir()) == []
+
+
+def test_a_model_conflict_leaves_no_staged_schedule_behind(repo):
+    plan_id = _mixed(repo)
+    (repo / "analytics/models/staging/mart.sql").write_text("select 2\n")
+    result = _apply(repo, plan_id)
+    assert result.written == []
+    assert [c["path"] for c in result.conflicts] == ["models/staging/mart.sql"]
+    assert list((repo / ORCH).iterdir()) == []
+
+
+def test_a_staged_delete_is_put_back_when_the_dbt_write_fails(repo, monkeypatch):
+    from exmergo_dex_core import dbt_project
+
+    (repo / SCHEDULE).write_text(SCHEDULE_TEXT, encoding="utf-8")
+    model = PlanEdit(
+        path="models/staging/mart.sql", new_content=MART, kind=EditKind.MODEL_SQL
+    )
+    plan_id = _plan(repo, model, _edit(SCHEDULE, None, EditOp.DELETE)).plan_id
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dbt_project, "write_edits", fail)
+    with pytest.raises(OSError, match="disk full"):
+        _apply(repo, plan_id)
+    assert (repo / SCHEDULE).read_text(encoding="utf-8") == SCHEDULE_TEXT
+    assert [p.name for p in (repo / ORCH).iterdir()] == ["dex_schedule.yml"]
+
+
+# --- the conflicts a stale schedule lists beside the dbt side's ----------------------
+
+
+def _rename_pair(project: Path) -> list[PlanEdit]:
+    from exmergo_dex_core.edits import content_hash
+
+    old = "select 1 as id\n"
+    (project / "models/staging/Mart.sql").write_text(old, encoding="utf-8")
+    return [
+        PlanEdit(
+            path="models/staging/Mart.sql",
+            op=EditOp.DELETE,
+            kind=EditKind.MODEL_SQL,
+            old_content_hash=content_hash(old),
+        ),
+        PlanEdit(
+            path="models/staging/mart.sql",
+            new_content="select 2 as id\n",
+            kind=EditKind.MODEL_SQL,
+        ),
+    ]
+
+
+def _case_insensitive_paths(monkeypatch, project: Path) -> None:
+    """Resolve the new spelling to the file on disk, as a case-insensitive
+    disk does, whatever disk the test runs on."""
+
+    from exmergo_dex_core import dbt_project
+
+    real = dbt_project.contained_path
+
+    def resolve(root, rel_path, view):
+        if rel_path == "models/staging/mart.sql":
+            return project / "models/staging/Mart.sql"
+        return real(root, rel_path, view)
+
+    monkeypatch.setattr(dbt_project, "contained_path", resolve)
+
+
+def test_a_case_only_rename_is_no_conflict_beside_a_stale_schedule(
+    dbt_project_dir, monkeypatch
+):
+    from exmergo_dex_core.transform.orchestration_edits import dbt_conflicts
+
+    edits = _rename_pair(dbt_project_dir)
+    _case_insensitive_paths(monkeypatch, dbt_project_dir)
+    assert dbt_conflicts(edits, dbt_project_dir).conflicts == []
+
+
+def test_the_renamed_file_edited_by_hand_is_listed_as_the_writer_lists_it(
+    dbt_project_dir, monkeypatch
+):
+    from exmergo_dex_core.dbt_project import write_edits
+    from exmergo_dex_core.transform.orchestration_edits import dbt_conflicts
+
+    edits = _rename_pair(dbt_project_dir)
+    (dbt_project_dir / "models/staging/Mart.sql").write_text("select 9\n")
+    _case_insensitive_paths(monkeypatch, dbt_project_dir)
+    found = [c.path for c in dbt_conflicts(edits, dbt_project_dir).conflicts]
+    written = write_edits(edits, dbt_project_dir, confirmed=False)
+    assert written.written == []
+    assert "models/staging/Mart.sql" in found
+    assert found == [c.path for c in written.conflicts]
+
+
+# --- one dbt_project.yml edit, so the paths read are the ones the plan leaves --------
+
+
+def _project_edit(repo: Path, note: str) -> PlanEdit:
+    text = (repo / "analytics/dbt_project.yml").read_text(encoding="utf-8")
+    return PlanEdit(
+        path="dbt_project.yml",
+        new_content=text + f"# {note}\n",
+        kind=EditKind.PROJECT_YML,
+    )
+
+
+def test_two_dbt_project_edits_beside_a_schedule_are_refused(repo):
+    with pytest.raises(PlanError, match=r"2 edits of dbt_project\.yml"):
+        _plan(
+            repo,
+            _project_edit(repo, "a"),
+            _project_edit(repo, "b"),
+            _edit(SCHEDULE, SCHEDULE_TEXT),
+        )
+
+
+def test_one_dbt_project_edit_beside_a_schedule_plans(repo):
+    planned = _plan(repo, _project_edit(repo, "a"), _edit(SCHEDULE, SCHEDULE_TEXT))
+    assert sorted(planned.paths) == sorted(["dbt_project.yml", SCHEDULE])
+
+
+def test_the_dbt_paths_are_read_once_for_the_plan(repo, monkeypatch):
+    from exmergo_dex_core.transform import plans as plans_mod
+
+    calls: list[int] = []
+    real = plans_mod._proposed_path_families
+
+    def counted(view, edits):
+        calls.append(1)
+        return real(view, edits)
+
+    monkeypatch.setattr(plans_mod, "_proposed_path_families", counted)
+    other = f"{ORCH}/src/x/defs/z/defs.yaml"
+    _plan(
+        repo,
+        _edit(SCHEDULE, SCHEDULE_TEXT),
+        _edit(DEFS, DEX_DEFS),
+        _edit(other, DEX_DEFS),
+    )
+    assert len(calls) == 1
+
+
+# --- a credential in a store never reaches a diff ------------------------------------
+
+SECRET = "hunter2-not-a-real-one"  # noqa: S105 - a planted value, never real
+
+
+def _defs_with_store(option: str) -> str:
+    return DEX_DEFS + f"  store:\n    backend: postgres\n    {option}\n"
+
+
+def test_a_credential_on_disk_refuses_the_plan_without_repeating_it(repo):
+    (repo / DEFS).parent.mkdir(parents=True)
+    (repo / DEFS).write_text(_defs_with_store(f"password: {SECRET}"), encoding="utf-8")
+    with pytest.raises(PlanError, match=r"store\.password") as refused:
+        _plan(repo, _edit(DEFS, DEX_DEFS))
+    assert SECRET not in str(refused.value)
+
+
+def test_a_credential_proposed_refuses_the_plan_without_repeating_it(repo):
+    content = _defs_with_store(f"endpoint: postgres://u:{SECRET}@h/db")
+    with pytest.raises(PlanError, match="connection string") as refused:
+        _plan(repo, _edit(DEFS, content))
+    assert SECRET not in str(refused.value)
+
+
+def test_a_store_naming_its_variable_plans_and_shows_its_diff(repo):
+    planned = _plan(repo, _edit(DEFS, _defs_with_store("password_env: DEX_STORE_PW")))
+    assert planned.paths == [DEFS]
+    assert "DEX_STORE_PW" in json.dumps(planned.diffs)
+
+
+def test_a_credential_written_after_planning_refuses_the_apply(repo):
+    (repo / DEFS).parent.mkdir(parents=True)
+    (repo / DEFS).write_text(DEX_DEFS, encoding="utf-8")
+    plan_id = _plan(repo, _edit(DEFS, DEX_DEFS.replace("analytics", "dbt"))).plan_id
+    leaked = _defs_with_store(f"token: {SECRET}")
+    (repo / DEFS).write_text(leaked, encoding="utf-8")
+    with pytest.raises(PlanError, match=r"store\.token") as refused:
+        _apply(repo, plan_id)
+    assert SECRET not in str(refused.value)
+    assert (repo / DEFS).read_text(encoding="utf-8") == leaked
+
+
+# --- the compiled manifest is not read to place a schedule ---------------------------
+
+
+def _corrupt_manifest(project: Path) -> None:
+    from exmergo_dex_core.dbt_project import manifest_file
+
+    manifest = manifest_file(project)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("{ not json", encoding="utf-8")
+
+
+def test_a_corrupt_manifest_does_not_stop_a_schedule_applying(repo):
+    plan_id = _plan(repo, _edit(SCHEDULE, SCHEDULE_TEXT)).plan_id
+    _corrupt_manifest(repo / "analytics")
+    assert _apply(repo, plan_id).written == [SCHEDULE]
+
+
+def test_a_corrupt_manifest_does_not_stop_a_schedule_document_applying(repo, tmp_path):
+    from exmergo_dex_core.transform.portable import plan_digest
+
+    document = _exported_schedule(repo)
+    second = _checkout(repo, tmp_path)
+    _corrupt_manifest(second / "analytics")
+    with DexEngine.from_repo(str(second)) as engine:
+        result = engine.apply_plan_document(
+            document, expect_digest=plan_digest(document)
+        )
+    assert result.written == [SCHEDULE]

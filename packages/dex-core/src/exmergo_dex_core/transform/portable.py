@@ -398,7 +398,9 @@ def apply_document(
             f"no dbt project at '{project}': this plan was authored against "
             f"'{plan.project_dir}' and this checkout does not have it"
         )
-    view = load(project)
+    # The source files alone: no placement or overlap check reads the compiled
+    # manifest, so a corrupt one refuses nothing here.
+    view = load(project, read_manifest=False)
     from ..dbt_project import path_family
     from .orchestration_edits import dbt_conflicts, write_with_orchestration
 

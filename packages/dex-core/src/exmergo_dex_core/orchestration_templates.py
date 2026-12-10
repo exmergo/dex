@@ -38,6 +38,8 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import yaml
+
 from .config import is_env_name
 from .envelope import secret_like
 from .errors import DexError
@@ -55,6 +57,9 @@ __all__ = [
     "component_file_problems",
     "credential_name",
     "expansion_problem",
+    "load_documents",
+    "store_credential_problem",
+    "store_options_problem",
     "without_allowed_templates",
 ]
 
@@ -194,6 +199,167 @@ def expansion_problem(value: Any, where: str = "") -> TemplateProblem | None:
         # walk itself stops at MAX_NESTING_DEPTH.
         counted = "too_deep"
     return TemplateProblem(where, counted) if isinstance(counted, str) else None
+
+
+def _node_problem(root: Any) -> str | None:
+    """:func:`expansion_problem` over a composed YAML node tree, before anything
+    is constructed from it.
+
+    A merge key (``<<: [*a, *a]``) is copied pair by pair while PyYAML builds
+    the mapping, so a short file of chained merges costs exponential work to
+    construct, before the built value can be measured. Counted here on the
+    nodes, a merged mapping counts as the nodes it merges, so the count is never
+    below what construction would build, and the walk is linear in the distinct
+    nodes, as :func:`expansion_problem` is."""
+
+    sizes: dict[int, tuple[int, int]] = {}
+    open_: set[int] = set()
+
+    def size(node: Any, level: int) -> tuple[int, int] | str:
+        if isinstance(node, yaml.MappingNode):
+            children = [value for _key, value in node.value]
+        elif isinstance(node, yaml.SequenceNode):
+            children = list(node.value)
+        else:
+            return 1, 0
+        key = id(node)
+        if key in sizes:
+            total, height = sizes[key]
+            if level + height - 1 > MAX_NESTING_DEPTH:
+                return "too_deep"
+            return total, height
+        if key in open_:
+            return "alias_cycle"
+        if level > MAX_NESTING_DEPTH:
+            return "too_deep"
+        open_.add(key)
+        total, height = 1, 1
+        for child in children:
+            counted = size(child, level + 1)
+            if isinstance(counted, str):
+                return counted
+            total += counted[0]
+            height = max(height, counted[1] + 1)
+            if total > MAX_EXPANDED_VALUES:
+                return "too_large"
+        open_.discard(key)
+        sizes[key] = (total, height)
+        return total, height
+
+    try:
+        counted = size(root, 1)
+    except RecursionError:
+        counted = "too_deep"
+    return counted if isinstance(counted, str) else None
+
+
+def load_documents(text: str) -> list[tuple[Any, TemplateProblem | None]]:
+    """Every YAML document of ``text``, each with the expansion problem that
+    stops it, or None.
+
+    A document is constructed only where its node tree is within
+    :data:`MAX_EXPANDED_VALUES` and :data:`MAX_NESTING_DEPTH`, so neither a
+    chain of merge keys nor a deep nest costs more than the check; a document
+    that is not is returned beside its problem as its top-level keys alone (each
+    None), or None where it is no mapping. Nesting deep enough to
+    exhaust the parser's own stack is ``too_deep`` for the whole text, since no
+    document of it could be read. The built value is held to
+    :func:`expansion_problem` too. Raises ``yaml.YAMLError`` where ``text`` is
+    not YAML."""
+
+    try:
+        nodes = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
+    except RecursionError:
+        return [(None, TemplateProblem("", "too_deep"))]
+    documents: list[tuple[Any, TemplateProblem | None]] = []
+    for node in nodes:
+        code = _node_problem(node)
+        if code is not None:
+            # Not built: only its top-level keys stand in for it, every value
+            # None, so a reader can still tell a component file by its `type`.
+            keys = (
+                {
+                    key.value: None
+                    for key, _value in node.value
+                    if isinstance(key, yaml.ScalarNode)
+                }
+                if isinstance(node, yaml.MappingNode)
+                else None
+            )
+            documents.append((keys, TemplateProblem("", code)))
+            continue
+        loader = yaml.SafeLoader("")
+        try:
+            value = loader.construct_document(node)
+        finally:
+            loader.dispose()
+        documents.append((value, expansion_problem(value)))
+    return documents
+
+
+#: Text that reads as a connection string, which carries its credential: a URL
+#: with a scheme, or libpq's keyword form.
+_CONNECTION_TEXT = re.compile(r"://|\b(?:password|passwd|pwd)\s*=", re.IGNORECASE)
+
+
+def store_credential_problem(value: Any, where: str) -> str | None:
+    """Why a store's options hold a credential, without repeating it, or None:
+    nested mappings and lists included. An option ending in ``_env`` holds a
+    variable's name; any other option whose name reads as a credential's, or
+    whose text reads as a connection string, is a problem. The Dex component
+    refuses to load a store this finds a problem in, and a plan refuses to show
+    one in a diff (#1721)."""
+
+    if isinstance(value, Mapping):
+        for key, sub in value.items():
+            name = str(key)
+            at = f"{where}.{name}"
+            if name.endswith("_env"):
+                if not is_env_name(sub):
+                    return (
+                        f"attribute `{at}` names an environment variable, in upper "
+                        "case, digits and underscores; what is written there is "
+                        "not one, and may be a credential, so set it in the "
+                        "environment and name the variable here"
+                    )
+                continue
+            if credential_name(name):
+                return (
+                    f"attribute `{at}` reads as a credential; a store's secret is "
+                    "read from the environment where it is used: name the variable "
+                    "with an option ending in _env"
+                )
+            found = store_credential_problem(sub, at)
+            if found is not None:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for index, sub in enumerate(value):
+            found = store_credential_problem(sub, f"{where}[{index}]")
+            if found is not None:
+                return found
+    elif isinstance(value, str) and _CONNECTION_TEXT.search(value):
+        return (
+            f"attribute `{where}` reads as a connection string, which may carry a "
+            "credential; name the variable that holds it with an option ending in "
+            "_env"
+        )
+    return None
+
+
+def store_options_problem(document: Any) -> str | None:
+    """:func:`store_credential_problem` over the options of the store a
+    component file's ``attributes`` name, where it names one."""
+
+    if not isinstance(document, Mapping):
+        return None
+    attributes = document.get("attributes")
+    if not isinstance(attributes, Mapping):
+        return None
+    store = attributes.get("store")
+    if not isinstance(store, Mapping):
+        return None
+    options = {str(k): v for k, v in store.items() if k != "backend"}
+    return store_credential_problem(options, "store")
 
 
 def _strings(value: Any, path: str) -> Iterator[tuple[str, str]]:

@@ -27,7 +27,10 @@ component refuses to load what that rule refuses.
 
 from __future__ import annotations
 
+import contextlib
 import re
+import secrets
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -120,10 +123,9 @@ class OrchestrationSurface:
                 f"writes {self.path}/{SCHEDULE_FILE} and a defs.yaml under "
                 f"{self.path}/src/<name>/defs/, and no other file, Python included"
             )
-        unportable = next(
-            (part for part in parts[len(prefix) :] if _windows_cannot_hold(part)),
-            None,
-        )
+        # Every segment, orchestration.path's own included: a configured root
+        # spelled `orch.` names another folder on Windows too.
+        unportable = next((part for part in parts if _windows_cannot_hold(part)), None)
         if unportable is not None:
             # Refused on every platform: a plan applies in any checkout, and a
             # folder named for a device, or ending in a dot, is not a folder
@@ -169,10 +171,35 @@ class OrchestrationSurface:
         return lexical
 
     def read(self, rel_path: str) -> CurrentFile | None:
-        """``rel_path``'s current content, or None where there is no file."""
+        """``rel_path``'s current content, or None where there is nothing at
+        it. Something there that is not a file, or a file where a folder on
+        the way should be, is refused: a write would fail there, after the
+        rest of the plan was written."""
 
         target = self.contained(rel_path)
         if not target.is_file():
+            base = self.base
+            blocked = next(
+                (
+                    at
+                    for at in (target, *target.parents)
+                    if (at == base or base in at.parents)
+                    and at.exists()
+                    and not (at.is_dir() if at != target else at.is_file())
+                ),
+                None,
+            )
+            if blocked is not None:
+                where = (
+                    "is not a file"
+                    if blocked == target
+                    else f"needs the folder '{blocked.relative_to(base).as_posix()}', "
+                    "which is not a folder"
+                )
+                raise PlanError(
+                    f"'{rel_path}' {where}; an orchestration_yml edit writes a file "
+                    "at its own path"
+                )
             return None
         try:
             content = target.read_text(encoding="utf-8")
@@ -221,33 +248,64 @@ def admit_orchestration_edit(edit: Any, surface: OrchestrationSurface | None) ->
                     f"{edit.path}: line {number} holds '{{{{'; the schedule file is "
                     "a declaration nothing renders, so it holds no template"
                 )
+    from ..orchestration_templates import (
+        MAX_EXPANDED_VALUES,
+        MAX_NESTING_DEPTH,
+        load_documents,
+    )
+
     try:
-        documents = list(yaml.safe_load_all(edit.new_content))
+        # Bounded before anything is built: a chain of merge keys costs
+        # exponential work to construct, and a deep nest exhausts the parser.
+        loaded = load_documents(edit.new_content)
     except yaml.YAMLError as error:
         mark = getattr(error, "problem_mark", None)
         where = f"line {mark.line + 1}: " if mark is not None else ""
         raise PlanError(f"{edit.path}: {where}not YAML") from None
-    if not documents or not all(isinstance(d, dict) for d in documents):
-        raise PlanError(f"{edit.path}: each document is a YAML mapping")
-    from ..orchestration_templates import (
-        MAX_EXPANDED_VALUES,
-        MAX_NESTING_DEPTH,
-        expansion_problem,
-    )
-
     reasons = {
         "alias_cycle": "a value contains itself through a YAML alias",
         "too_large": f"YAML aliases expand it past {MAX_EXPANDED_VALUES} values",
         "too_deep": f"it nests deeper than {MAX_NESTING_DEPTH} levels",
     }
-    for document in documents:
-        unbounded = expansion_problem(document)
+    for _document, unbounded in loaded:
         if unbounded is not None:
             # Dagster's own parse of a defs.yaml expands every alias before
             # any component code runs, so the plan is where Dex can refuse.
             raise PlanError(
                 f"{edit.path}: {reasons[unbounded.code]}; an orchestration "
                 "file is a tree, and far smaller"
+            )
+    documents = [document for document, _ in loaded]
+    if not documents or not all(isinstance(d, dict) for d in documents):
+        raise PlanError(f"{edit.path}: each document is a YAML mapping")
+    refuse_shown_credentials(edit.path, edit.new_content, "the proposed content")
+
+
+def refuse_shown_credentials(rel_path: str, content: str | None, side: str) -> None:
+    """Refuse an orchestration file whose store options hold a credential
+    before either side of it reaches a diff, naming where and never what (#1721).
+
+    The rule is the one the Dex component refuses to load by
+    (:func:`~exmergo_dex_core.orchestration_templates.store_credential_problem`),
+    so a store that reads its secret from an ``*_env`` variable is shown as
+    usual. ``side`` says which side holds it. Text that is not YAML, or whose
+    YAML is past the expansion bounds, holds no store this can read, and
+    planning refuses the proposed side of it on its own."""
+
+    if content is None:
+        return
+    from ..orchestration_templates import load_documents, store_options_problem
+
+    try:
+        loaded = load_documents(content)
+    except yaml.YAMLError:
+        return
+    for document, _unbounded in loaded:
+        problem = store_options_problem(document)
+        if problem is not None:
+            raise PlanError(
+                f"{rel_path}: {side} holds a credential: {problem}. Nothing "
+                "showing it enters the plan's diff"
             )
 
 
@@ -269,6 +327,14 @@ def write_with_orchestration(
     reads, without writing, the conflicts and diffs it would report: an
     unconfirmed conflict here lists both sides', so a confirmation never
     covers a conflict nobody was shown.
+
+    Neither side shows a file whose store options hold a credential: the file
+    as it reads now is held to the rule the plan held it to.
+
+    The orchestration files are written beside their paths, and deleted ones
+    moved aside, before ``write_rest`` writes anything, and moved into place
+    after it: a folder that refuses the write refuses the whole plan with
+    nothing written, and a conflict ``write_rest`` reports undoes the staging.
     """
 
     ours = [e for e in edits if getattr(e, "kind", None) is EditKind.ORCHESTRATION_YML]
@@ -299,6 +365,9 @@ def write_with_orchestration(
                     found_sha256=found_hash,
                 )
             )
+        # The file as it reads now may have gained a credential since the plan
+        # was made, and this diff shows it.
+        refuse_shown_credentials(edit.path, current, "the file on disk")
         diffs.append(file_diff(edit.path, current, edit.new_content))
         staged.append((target, edit))
 
@@ -309,20 +378,26 @@ def write_with_orchestration(
             diffs=[*theirs.diffs, *diffs],
             conflicts=[*theirs.conflicts, *conflicts],
         )
-    result = write_rest(rest) if rest else ApplyResult()
+    # Staged on disk before the other side writes anything: each new content
+    # written beside its file, each deleted file moved aside. A folder that
+    # cannot be written, or a file in a folder's place, fails here, with the
+    # dbt project untouched; what remains after the dbt write is a rename in a
+    # folder already written to.
+    prepared = _prepare(staged)
+    try:
+        result = write_rest(rest) if rest else ApplyResult()
+    except BaseException:
+        prepared.undo()
+        raise
     if result.conflicts and not result.written:
+        prepared.undo()
         return ApplyResult(
             written=[],
             diffs=[*result.diffs, *diffs],
             conflicts=[*result.conflicts, *conflicts],
         )
     written = list(result.written)
-    for target, edit in staged:
-        if edit.op is EditOp.DELETE:
-            target.unlink(missing_ok=True)
-        else:
-            write_project_file(target, edit.new_content)
-        written.append(edit.path)
+    written.extend(prepared.commit())
     return ApplyResult(
         written=written,
         diffs=[*result.diffs, *diffs],
@@ -337,14 +412,23 @@ def dbt_conflicts(edits: list[Any], project: Path) -> ApplyResult:
     already gone left out. Nothing is returned for a path the dbt project
     does not contain, which ``write_edits`` refuses on its own."""
 
-    from ..dbt_project import DbtProjectError, contained_path, load
+    from ..dbt_project import (
+        DbtProjectError,
+        case_only_renames,
+        contained_path,
+        load,
+        stage_action,
+    )
 
     if not edits:
         return ApplyResult()
     try:
-        view = load(project)
+        view = load(project, read_manifest=False)
     except DbtProjectError:
         return ApplyResult()
+    # The writer's own rule, case-only renames included: their create reads the
+    # renamed file on a case-insensitive disk, which is no conflict (#981).
+    renames = case_only_renames(edits)
     conflicts: list[Conflict] = []
     diffs: list[dict[str, Any]] = []
     for edit in edits:
@@ -353,12 +437,8 @@ def dbt_conflicts(edits: list[Any], project: Path) -> ApplyResult:
         except DbtProjectError:
             continue
         current = target.read_text(encoding="utf-8") if target.is_file() else None
-        if edit.op is EditOp.DELETE and current is None:
-            continue
-        if edit.op is EditOp.UPSERT and current == edit.new_content:
-            continue
-        found = None if current is None else content_hash(current)
-        if found != edit.old_content_hash:
+        if stage_action(edit, current, renames) == "conflict":
+            found = None if current is None else content_hash(current)
             conflicts.append(
                 Conflict(
                     path=edit.path,
@@ -368,3 +448,81 @@ def dbt_conflicts(edits: list[Any], project: Path) -> ApplyResult:
             )
             diffs.append(file_diff(edit.path, current, edit.new_content))
     return ApplyResult(conflicts=conflicts, diffs=diffs)
+
+
+@dataclass
+class _Prepared:
+    """Orchestration writes staged on disk, to commit once the rest of the
+    plan is written, or to undo where it is not."""
+
+    #: (target, edit, aside): an upsert's new content written at ``aside``, or
+    #: a deleted file moved to ``aside``.
+    files: list[tuple[Path, Any, Path]]
+    #: The folders made for them, outermost first.
+    folders: list[Path]
+
+    def undo(self) -> None:
+        """Put every staged file back as it was, best effort."""
+
+        for target, edit, aside in reversed(self.files):
+            with contextlib.suppress(OSError):
+                if edit.op is EditOp.DELETE:
+                    aside.replace(target)
+                else:
+                    aside.unlink(missing_ok=True)
+        for folder in reversed(self.folders):
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+        self.files, self.folders = [], []
+
+    def commit(self) -> list[str]:
+        """Move each staged file into place; the paths written."""
+
+        written: list[str] = []
+        for index, (target, edit, aside) in enumerate(self.files):
+            if edit.op is EditOp.DELETE:
+                # Moved aside already: the file is gone from its path.
+                with contextlib.suppress(OSError):
+                    aside.unlink(missing_ok=True)
+            else:
+                try:
+                    aside.replace(target)
+                except OSError:
+                    _Prepared(files=self.files[index:], folders=[]).undo()
+                    raise
+            written.append(edit.path)
+        return written
+
+
+def _aside(target: Path) -> Path:
+    return target.with_name(f".{target.name}.dex-{secrets.token_hex(4)}.tmp")
+
+
+def _prepare(staged: list[tuple[Path, Any]]) -> _Prepared:
+    """Stage ``staged`` beside the files it writes, or raise with nothing of it
+    left on disk."""
+
+    prepared = _Prepared(files=[], folders=[])
+    try:
+        for target, edit in staged:
+            aside = _aside(target)
+            if edit.op is EditOp.DELETE:
+                target.replace(aside)
+                prepared.files.append((target, edit, aside))
+            else:
+                missing: list[Path] = []
+                folder = target.parent
+                while not folder.exists():
+                    missing.append(folder)
+                    folder = folder.parent
+                for folder in reversed(missing):
+                    folder.mkdir()
+                    prepared.folders.append(folder)
+                prepared.files.append((target, edit, aside))
+                write_project_file(aside, edit.new_content)
+                if target.is_file():
+                    shutil.copymode(target, aside)
+    except BaseException:
+        prepared.undo()
+        raise
+    return prepared
