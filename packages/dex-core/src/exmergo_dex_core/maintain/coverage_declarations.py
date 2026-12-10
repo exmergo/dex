@@ -158,9 +158,9 @@ class _Tests:
         # (model uid) -> list of (test name, column lowered, claim) for
         # tests excluded from coverage (e.g. Elementary history wrappers) so
         # stale() still reports outdated claims on them.
-        self._excluded_claims: dict[
-            str, list[tuple[str, str | None, str]]
-        ] = defaultdict(list)
+        self._excluded_claims: dict[str, list[tuple[str, str | None, str]]] = (
+            defaultdict(list)
+        )
         #: The claim ids each model's declaration states, set as its facts are
         #: read: a test carrying any other claim is stale, and is listed apart.
         self.claims: dict[str, set[str]] = {}
