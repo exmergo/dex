@@ -462,8 +462,10 @@ is the team's own and a second eject is refused. Repo-only and free.
 - The eject kind (`orchestration_eject`) is admitted on this route only:
   `transform plan` refuses it.
 
-The module, once applied, is the team's own: Dex no longer writes it, and
-`dex_schedule.yml` stays Dex's to derive.
+The module, once applied, is the team's own: Dex no longer writes it. It reads
+`dex_schedule.yml` at load, and Dex does not yet derive that file from
+declarations, so a changed declaration does not change it: the team keeps the
+schedule file up to date by hand until derivation ships.
 
 ## `transform graph-check [--graph-file <f>] [--full]`
 
