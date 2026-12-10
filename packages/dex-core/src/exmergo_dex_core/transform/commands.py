@@ -186,8 +186,15 @@ def init_project(
     path: str | None = None,
     layered_schemas: bool = False,
     in_place: bool = False,
+    orchestrator: str | None = None,
 ) -> InitResult:
     """Bootstrap a dbt project in the repo, rendering profiles from dex config.
+
+    ``orchestrator`` (``--orchestrator dagster``, #1722) also writes the
+    orchestration project beside it (:mod:`.orchestration_init`). With no
+    ``name`` it writes that project alone, around the dbt project the
+    repository already has. Either way ``orchestration.vendor`` and
+    ``orchestration.path`` are proposed as a ``dex config set``, never written.
 
     The one command that writes files without a plan first, because there is no
     project yet to plan against. It also needs a repo root more than any other:
@@ -208,6 +215,13 @@ def init_project(
     from . import init as init_mod
 
     repo_root = engine.require_repo_root("scaffolding a dbt project")
+    orchestration = None
+    if orchestrator is not None:
+        from . import orchestration_init as orchestration_mod
+
+        orchestration_mod.check_orchestrator(orchestrator)
+        if not (name or "").strip():
+            return _init_orchestration(engine, Path(repo_root), connector)
     source = "flag"
     if not connector:
         declared = engine.config if engine.has_declared_config else None
@@ -220,15 +234,39 @@ def init_project(
             "connector: in .dex/config.yml"
         )
 
-    result = init_mod.init_project(
-        name,
-        connector,
-        path=path,
-        repo_root=repo_root,
-        layered_schemas=layered_schemas,
-        in_place=in_place,
-        project=engine.project,
-    )
+    if orchestrator is None:
+        result = init_mod.init_project(
+            name,
+            connector,
+            path=path,
+            repo_root=repo_root,
+            layered_schemas=layered_schemas,
+            in_place=in_place,
+            project=engine.project,
+        )
+    else:
+        # Both rendered before either is written, so a refusal of the
+        # orchestration project leaves the repository as it was.
+        scaffold = init_mod.prepare_project(
+            name,
+            connector,
+            path=path,
+            repo_root=repo_root,
+            layered_schemas=layered_schemas,
+            in_place=in_place,
+            project=engine.project,
+        )
+        orchestration = orchestration_mod.prepare(
+            Path(repo_root),
+            scaffold.config,
+            dbt_project_dir=scaffold.result.project_dir,
+            dbt_name=scaffold.result.project_name,
+            connector=connector,
+            version=orchestration_mod.released_version(),
+        )
+        init_mod.write_scaffold(repo_root, scaffold)
+        orchestration_mod.write(Path(repo_root), orchestration)
+        result = scaffold.result
 
     # The renderers persisted the resolved dev namespaces into .dex/config.yml,
     # so a fresh load has exactly the names the profile was rendered from. The
@@ -251,14 +289,69 @@ def init_project(
         connector=result.connector,
         connector_source=source,
         warehouse_path=result.warehouse_path,
-        created=result.created,
-        diffs=result.diffs,
-        warnings=preflight,
+        created=result.created + (list(orchestration.files) if orchestration else []),
+        diffs=result.diffs + (orchestration.diffs() if orchestration else []),
+        warnings=preflight + (orchestration.warnings if orchestration else []),
         notes=init_mod.identity_notes(connector, fresh, repo_root),
+        orchestration=orchestration.report() if orchestration else None,
+    )
+
+
+def _init_orchestration(
+    engine: DexEngine, repo_root: Path, connector: str | None
+) -> InitResult:
+    """``transform init --orchestrator dagster`` with no name: the orchestration
+    project alone, around the dbt project the repository already has."""
+
+    from ..config import DexConfig, load_config
+    from ..dbt_project import PROJECT_FILE, DbtProjectError
+    from . import orchestration_init as orchestration_mod
+
+    root = repo_root.resolve()
+    try:
+        project = engine.project_dir()
+    except DbtProjectError as exc:
+        raise RequestError(
+            "transform init --orchestrator dagster with no name scaffolds an "
+            "orchestration project around the repository's dbt project, and none "
+            "was found; to create both, pass a name and a connector (`transform "
+            "init <name> --connector <c> --orchestrator dagster`)"
+        ) from exc
+    if not (project / PROJECT_FILE).is_file():
+        raise RequestError(
+            "transform init --orchestrator dagster with no name scaffolds an "
+            "orchestration project around the repository's dbt project, and "
+            f"dbt_project_dir names a folder with no {PROJECT_FILE}"
+        )
+    config = load_config(root) or DexConfig()
+    source = "flag" if connector else ""
+    if not connector and "connector" in config.model_fields_set:
+        connector, source = config.connector, "config"
+    project_dir = project.relative_to(root).as_posix() or "."
+    name = orchestration_mod.dbt_project_name(project)
+    scaffold = orchestration_mod.prepare(
+        root,
+        config,
+        dbt_project_dir=project_dir,
+        dbt_name=name,
+        connector=connector,
+        version=orchestration_mod.released_version(),
+    )
+    orchestration_mod.write(root, scaffold)
+    return InitResult(
+        project_name=name,
+        project_dir=project_dir,
+        connector=connector or "",
+        connector_source=source,
+        created=list(scaffold.files),
+        diffs=scaffold.diffs(),
+        warnings=scaffold.warnings,
+        orchestration=scaffold.report(),
     )
 
 
 def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    orchestrator = getattr(args, "orchestrator", None)
     try:
         result = init_project(
             engine,
@@ -267,16 +360,29 @@ def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             path=getattr(args, "path", None),
             layered_schemas=bool(getattr(args, "layered_schemas", False)),
             in_place=bool(getattr(args, "in_place", False)),
+            orchestrator=orchestrator,
         )
     except ValueError as exc:
         return env.error_for(exc)
-    return to_envelope(
-        result,
-        hints={
-            "next": "run `explore map` if you have not yet, then propose staging "
+    command = (result.orchestration or {}).get("config", {}).get("command")
+    if orchestrator is not None and not (getattr(args, "argument", None) or ""):
+        hint = (
+            f"review the created files, then propose the orchestration settings "
+            f"with `{command}`, which writes them only once run with --confirm"
+            if command
+            else "review the created files; transform plan fills dex_schedule.yml"
+        )
+    else:
+        hint = (
+            "run `explore map` if you have not yet, then propose staging "
             "models with `transform plan --scaffold <table>`"
-        },
-    )
+        )
+        if command:
+            hint += (
+                f"; propose the orchestration settings with `{command}`, which "
+                "writes them only once run with --confirm"
+            )
+    return to_envelope(result, hints={"next": hint})
 
 
 def plan(

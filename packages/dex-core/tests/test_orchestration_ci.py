@@ -97,6 +97,8 @@ def test_only_classify_runs_the_job_and_only_an_unrelated_module_does_not():
         f"{SRC}/orchestration_schedule.py",
         f"{SRC}/orchestration_templates.py",
         "packages/dex-core/tests/test_orchestration_templates.py",
+        f"{SRC}/transform/orchestration_init.py",
+        "packages/dex-core/tests/orchestration/test_init_scaffold.py",
         f"{SRC}/demo/project.py",
         f"{SRC}/config.py",
         f"{SRC}/maintain/dagster_runs.py",

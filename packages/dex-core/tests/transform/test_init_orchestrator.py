@@ -1,0 +1,1107 @@
+"""`transform init --orchestrator dagster` (#1722): the orchestration project as
+create diffs, adoption of an existing `dg` project, and `dex init`'s offer.
+
+Every guarantee is a pair: a case built to break it, which is refused (or
+caught), and a case built to hold it, which passes. Nothing here imports
+Dagster; what Dagster and dbt make of the files is proved under the
+orchestration fixture (`tests/orchestration/test_init_scaffold.py`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shlex
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+import yaml
+
+from exmergo_dex_core.cli import main
+from exmergo_dex_core.orchestration_schedule import (
+    ScheduleFileError,
+    load_schedule,
+)
+from exmergo_dex_core.orchestration_templates import (
+    DEX_COMPONENT_TYPE,
+    component_file_problems,
+)
+from exmergo_dex_core.transform import orchestration_init as scaffold_mod
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run(argv: list[str], capsys) -> tuple[int, dict]:
+    rc = main(argv)
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1, "exactly one line on stdout"
+    return rc, json.loads(out)
+
+
+def _init(root: Path, capsys, *extra: str) -> tuple[int, dict]:
+    return _run(["--repo-root", str(root), "transform", "init", *extra], capsys)
+
+
+def _dbt_project(
+    root: Path,
+    *,
+    folder: str = "analytics",
+    name: str = "analytics",
+    config: str | None = None,
+) -> None:
+    """A dbt project the repository already has, and the config naming it."""
+
+    project = root / folder
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "dbt_project.yml").write_text(
+        f"name: {json.dumps(name)}\nprofile: analytics\n", encoding="utf-8"
+    )
+    (root / ".dex").mkdir(exist_ok=True)
+    (root / ".dex" / "config.yml").write_text(
+        config
+        if config is not None
+        else (
+            "connector: duckdb\nduckdb:\n  path: w.duckdb\n"
+            f"dbt_project_dir: {json.dumps(folder)}\n"
+        ),
+        encoding="utf-8",
+    )
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Every file under ``root``, by its repository-relative path."""
+
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file()
+    }
+
+
+def _defs(root: Path, envelope: dict) -> str:
+    report = envelope["data"]["orchestration"]
+    return (root / report["component"]).read_text(encoding="utf-8")
+
+
+SCAFFOLD = (
+    "orchestration/pyproject.toml",
+    "orchestration/src/analytics/__init__.py",
+    "orchestration/src/analytics/definitions.py",
+    "orchestration/src/analytics/defs/__init__.py",
+    "orchestration/src/analytics/defs/analytics/defs.yaml",
+    "orchestration/dex_schedule.yml",
+)
+
+
+# --- the flag alone, against init on a new project (hostile 8) ----------------------
+
+
+def test_the_flag_alone_scaffolds_around_the_existing_dbt_project(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    data = envelope["data"]
+    assert data["project_dir"] == "analytics"
+    assert data["created"] == list(SCAFFOLD)
+    assert {d["path"]: d["op"] for d in envelope["diffs"]} == dict.fromkeys(
+        SCAFFOLD, "create"
+    )
+    after = _tree(tmp_path)
+    # Only the scaffold is new; the dbt project and the config are untouched.
+    assert {k: v for k, v in after.items() if k not in SCAFFOLD} == before
+    report = data["orchestration"]
+    assert report["mode"] == "scaffold"
+    assert report["package"] == "analytics"
+    assert report["schedule"] == "created"
+    assert report["found"] == []
+
+
+def test_the_flag_alone_with_no_dbt_project_is_refused(tmp_path, capsys):
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    assert "pass a name and a connector" in envelope["errors"][0]
+    assert not list(tmp_path.rglob("*"))
+
+
+def test_a_pinned_folder_with_no_dbt_project_is_refused(tmp_path, capsys):
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex" / "config.yml").write_text(
+        "dbt_project_dir: nowhere\n", encoding="utf-8"
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "names a folder with no dbt_project.yml" in envelope["errors"][0]
+    assert not (tmp_path / "orchestration").exists()
+
+
+@pytest.fixture
+def no_warehouse(monkeypatch):
+    """Init's content preflight degrades rather than opening a connection."""
+
+    import exmergo_dex_core.connect as connect_mod
+
+    def unreachable(**_kwargs):
+        raise RuntimeError("no connection discovered")
+
+    monkeypatch.setattr(connect_mod, "open_adapter", unreachable)
+
+
+def test_a_new_project_and_its_orchestration_in_one_command(
+    tmp_path, capsys, no_warehouse
+):
+    rc, envelope = _init(
+        tmp_path,
+        capsys,
+        "analytics",
+        "--connector",
+        "duckdb",
+        "--path",
+        "w.duckdb",
+        "--orchestrator",
+        "dagster",
+    )
+    assert rc == 0, envelope
+    created = envelope["data"]["created"]
+    assert "analytics/dbt_project.yml" in created
+    assert set(SCAFFOLD) <= set(created)
+    defs = yaml.safe_load(_defs(tmp_path, envelope))
+    assert defs["attributes"]["project"] == "{{ context.project_root }}/../analytics"
+    pyproject = tomllib.loads(
+        (tmp_path / "orchestration/pyproject.toml").read_text(encoding="utf-8")
+    )
+    (requirement,) = pyproject["project"]["dependencies"]
+    assert requirement.startswith("exmergo-dex-core[dagster,duckdb]")
+
+
+def test_a_name_on_an_existing_project_is_refused_and_writes_nothing(
+    tmp_path, capsys, no_warehouse
+):
+    _dbt_project(tmp_path)
+    before = _tree(tmp_path)
+    rc, envelope = _init(
+        tmp_path,
+        capsys,
+        "other",
+        "--connector",
+        "duckdb",
+        "--path",
+        "w.duckdb",
+        "--orchestrator",
+        "dagster",
+    )
+    assert rc != 0
+    assert "already exists" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+
+
+def test_an_orchestration_refusal_leaves_a_new_dbt_project_unwritten(
+    tmp_path, capsys, no_warehouse
+):
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "orchestration" / "pyproject.toml").write_text(
+        "[project]\nname = 'x'\n", encoding="utf-8"
+    )
+    rc, _ = _init(
+        tmp_path,
+        capsys,
+        "analytics",
+        "--connector",
+        "duckdb",
+        "--path",
+        "w.duckdb",
+        "--orchestrator",
+        "dagster",
+    )
+    assert rc != 0
+    assert not (tmp_path / "analytics").exists()
+    assert not (tmp_path / ".dex").exists()
+
+
+# --- the --orchestrator value (hostile 7) ---------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["Dagster", "airflow", ""])
+def test_only_dagster_is_accepted_and_the_refusal_names_it(tmp_path, capsys, value):
+    _dbt_project(tmp_path)
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", value)
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    assert envelope["errors"][0].startswith("--orchestrator takes dagster;")
+    assert _tree(tmp_path) == before
+
+
+def test_dagster_is_accepted(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+
+
+def test_without_the_flag_init_writes_no_orchestration(tmp_path, capsys, no_warehouse):
+    rc, envelope = _init(
+        tmp_path, capsys, "analytics", "--connector", "duckdb", "--path", "w.duckdb"
+    )
+    assert rc == 0, envelope
+    assert "orchestration" not in envelope["data"]
+    assert not (tmp_path / "orchestration").exists()
+
+
+# --- an existing Dagster project, and adoption (acceptance, hostile 3 and 4) ----------
+
+
+def _dg_project(
+    root: Path,
+    folder: str = "orchestration",
+    *,
+    module: str = "pipelines",
+    src: bool = True,
+    defs_module: str | None = None,
+    defs_folder: str = "defs",
+    as_dg_toml: bool = False,
+) -> None:
+    base = root / folder
+    base.mkdir(parents=True, exist_ok=True)
+    project = f'root_module = "{module}"\n' + (
+        f'defs_module = "{defs_module}"\n' if defs_module else ""
+    )
+    if as_dg_toml:
+        (base / "dg.toml").write_text(
+            f'directory_type = "project"\n\n[project]\n{project}', encoding="utf-8"
+        )
+    else:
+        (base / "pyproject.toml").write_text(
+            '[project]\nname = "pipelines"\n\n[tool.dg]\ndirectory_type = '
+            f'"project"\n\n[tool.dg.project]\n{project}',
+            encoding="utf-8",
+        )
+    package = base / ("src" if src else "") / module
+    (package / defs_folder).mkdir(parents=True)
+    (package / "__init__.py").write_text("# theirs\n", encoding="utf-8")
+    (package / "definitions.py").write_text("# theirs\n", encoding="utf-8")
+    (package / defs_folder / "other").mkdir()
+    (package / defs_folder / "other" / "defs.yaml").write_text(
+        "type: theirs.Component\n", encoding="utf-8"
+    )
+
+
+def _adopting(folder: str = "orchestration") -> str:
+    return (
+        "connector: duckdb\nduckdb:\n  path: w.duckdb\ndbt_project_dir: analytics\n"
+        f"orchestration:\n  path: {folder}\n"
+    )
+
+
+def test_an_existing_project_is_refused_naming_the_adoption_route(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    _dg_project(tmp_path)
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    message = envelope["errors"][0]
+    assert "orchestration/pyproject.toml" in message
+    assert "dex config set orchestration.path orchestration" in message
+    assert _tree(tmp_path) == before
+
+
+def test_no_existing_project_scaffolds(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert (tmp_path / "orchestration/pyproject.toml").is_file()
+
+
+def test_adoption_touches_only_the_new_defs_yaml(tmp_path, capsys):
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path)
+    (tmp_path / "orchestration" / "dex_schedule.yml").write_text(
+        "version: 1\n", encoding="utf-8"
+    )
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    after = _tree(tmp_path)
+    new = sorted(set(after) - set(before))
+    assert new == ["orchestration/src/pipelines/defs/analytics/defs.yaml"]
+    assert {k: after[k] for k in before} == before
+    report = envelope["data"]["orchestration"]
+    assert report["mode"] == "adopt"
+    assert report["package"] == "pipelines"
+    assert report["schedule"] == "kept"
+    assert report["config"]["proposed"] == {"orchestration.vendor": "dagster"}
+    assert [d["path"] for d in envelope["diffs"]] == new
+
+
+@pytest.mark.parametrize("existing", ["defs.yaml", "defs.yml", "component.yaml"])
+def test_adoption_never_overwrites_a_component_file(tmp_path, capsys, existing):
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path)
+    folder = tmp_path / "orchestration/src/pipelines/defs/analytics"
+    folder.mkdir()
+    (folder / existing).write_text("type: mine.Component\n", encoding="utf-8")
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert (
+        f"orchestration/src/pipelines/defs/analytics/{existing} already exists"
+        in envelope["errors"][0]
+    )
+    assert _tree(tmp_path) == before
+
+
+def test_adoption_finds_the_defs_folder_as_dg_does(tmp_path, capsys):
+    """No `src/`, a project file named dg.toml, and a defs module named in the
+    config: the component lands where dg loads components from."""
+
+    _dbt_project(tmp_path, config=_adopting("flows"))
+    _dg_project(
+        tmp_path,
+        "flows",
+        src=False,
+        defs_module="pipelines.components",
+        defs_folder="components",
+        as_dg_toml=True,
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert envelope["data"]["created"] == [
+        "flows/pipelines/components/analytics/defs.yaml"
+    ]
+
+
+def test_adoption_takes_the_definitions_folder_where_only_it_exists(tmp_path, capsys):
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path, defs_folder="definitions")
+    (tmp_path / "orchestration/src/pipelines/definitions.py").unlink()
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert envelope["data"]["created"] == [
+        "orchestration/src/pipelines/definitions/analytics/defs.yaml"
+    ]
+
+
+def test_adoption_refuses_a_defs_module_that_is_a_file(tmp_path, capsys):
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path, defs_module="pipelines.flat", defs_folder="unused")
+    (tmp_path / "orchestration/src/pipelines/flat.py").write_text("", encoding="utf-8")
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "flat.py is the project's defs module" in envelope["errors"][0]
+
+
+def test_adoption_refuses_a_project_file_that_is_not_a_dg_project(tmp_path, capsys):
+    _dbt_project(tmp_path, config=_adopting())
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "orchestration/pyproject.toml").write_text(
+        "[project]\nname = 'plain'\n", encoding="utf-8"
+    )
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "is not a dg project" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+
+
+def test_adoption_without_a_schedule_file_says_the_component_will_not_load(
+    tmp_path, capsys
+):
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert envelope["data"]["orchestration"]["schedule"] == "absent"
+    assert any("refuses to load until it does" in w for w in envelope["warnings"])
+    assert not (tmp_path / "orchestration/dex_schedule.yml").exists()
+
+
+# --- a partial earlier scaffold (hostile 5) -------------------------------------------
+
+
+def test_a_partial_scaffold_keeps_what_exists_and_says_so(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    schedule = tmp_path / "orchestration/dex_schedule.yml"
+    schedule.parent.mkdir()
+    edited = b"version: 1\r\nentries: []\r\n# mine\r\n"
+    schedule.write_bytes(edited)
+    stale = tmp_path / "orchestration/src/analytics/__init__.py"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"STALE = True\n")
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    report = envelope["data"]["orchestration"]
+    assert report["found"] == [
+        "orchestration/src/analytics/__init__.py",
+        "orchestration/dex_schedule.yml",
+    ]
+    assert report["schedule"] == "kept"
+    assert schedule.read_bytes() == edited
+    assert stale.read_bytes() == b"STALE = True\n"
+    assert set(envelope["data"]["created"]) == set(SCAFFOLD) - set(report["found"])
+
+
+def test_a_clean_repository_finds_nothing(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert envelope["data"]["orchestration"]["found"] == []
+
+
+def test_a_partial_scaffold_with_a_component_file_is_refused(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    folder = tmp_path / "orchestration/src/analytics/defs/analytics"
+    folder.mkdir(parents=True)
+    (folder / "defs.yml").write_text("type: x.Y\n", encoding="utf-8")
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "defs.yml already exists" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+
+
+# --- the package name (hostile 6) ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("dbt_name", "package", "reason"),
+    [
+        ("analytics", "analytics", None),
+        ("my-Shop.v2", "my_shop_v2", "respelled"),
+        ("Café_Data", "cafe_data", "respelled"),
+        ("数据", "orchestration", "empty"),
+        ("1shop", "orchestration_1shop", "leading_digit"),
+        ("class", "class_orchestration", "keyword"),
+        ("import", "import_orchestration", "keyword"),
+        ("dagster", "dagster_orchestration", "shadows_module"),
+        ("dbt", "dbt_orchestration", "shadows_module"),
+        ("yaml", "yaml_orchestration", "shadows_module"),
+        ("json", "json_orchestration", "shadows_module"),
+        ("pytest", "pytest_orchestration", "shadows_module"),
+    ],
+)
+def test_the_package_is_a_valid_identifier_that_shadows_nothing(
+    dbt_name, package, reason
+):
+    import keyword
+
+    found, why = scaffold_mod.package_name(dbt_name)
+    assert (found, why) == (package, reason)
+    assert found.isidentifier() and found.isascii()
+    assert not keyword.iskeyword(found)
+    assert found not in sys.stdlib_module_names
+    assert found not in scaffold_mod.CODE_LOCATION_MODULES
+
+
+def test_a_renamed_package_is_reported_and_used_throughout(tmp_path, capsys):
+    _dbt_project(tmp_path, name="dbt")
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    report = envelope["data"]["orchestration"]
+    assert report["package"] == "dbt_orchestration"
+    assert report["package_renamed"] == {"from": "dbt", "reason": "shadows_module"}
+    pyproject = tomllib.loads(
+        (tmp_path / "orchestration/pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert pyproject["tool"]["dg"]["project"]["root_module"] == "dbt_orchestration"
+    assert (
+        tmp_path / "orchestration/src/dbt_orchestration/defs/dbt_orchestration"
+    ).is_dir()
+
+
+def test_a_dbt_project_with_no_name_is_refused(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    (tmp_path / "analytics/dbt_project.yml").write_text(
+        "profile: analytics\n", encoding="utf-8"
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "names no project" in envelope["errors"][0]
+
+
+# --- what it proposes (hostile 9) -----------------------------------------------------
+
+
+def test_both_settings_are_proposed_and_never_written(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    config = (tmp_path / ".dex/config.yml").read_bytes()
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    proposal = envelope["data"]["orchestration"]["config"]
+    assert proposal["written"] == {}
+    assert proposal["proposed"] == {
+        "orchestration.vendor": "dagster",
+        "orchestration.path": "orchestration",
+    }
+    assert proposal["command"] == (
+        "dex config set orchestration.vendor dagster orchestration.path orchestration"
+    )
+    assert (tmp_path / ".dex/config.yml").read_bytes() == config
+    assert proposal["command"] in envelope["data"]["next"]
+
+
+def test_settings_the_config_already_writes_are_surfaced_and_not_proposed(
+    tmp_path, capsys
+):
+    _dbt_project(
+        tmp_path,
+        folder="analytics",
+        config=(
+            "connector: duckdb\nduckdb:\n  path: w.duckdb\ndbt_project_dir: analytics\n"
+            "orchestration:\n  vendor: Dagster\n  path: 'pipelines/'\n"
+        ),
+    )
+    config = (tmp_path / ".dex/config.yml").read_bytes()
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    proposal = envelope["data"]["orchestration"]["config"]
+    assert proposal["written"] == {
+        "orchestration.vendor": "dagster",
+        "orchestration.path": "pipelines",
+    }
+    assert proposal["proposed"] == {}
+    assert proposal["command"] is None
+    assert (tmp_path / "pipelines/pyproject.toml").is_file()
+    assert (tmp_path / ".dex/config.yml").read_bytes() == config
+
+
+_CRLF_BOM_CONFIG = (
+    "﻿connector: duckdb\r\n"
+    "duckdb:\r\n"
+    "  path: w.duckdb\r\n"
+    "dbt_project_dir: analytics\r\n"
+    "orchestration:\r\n"
+    "  default_schedule:\r\n"
+    "    cron: '0 5 * * *'\r\n"
+    "    tz: UTC\r\n"
+)
+
+
+def test_a_crlf_bom_config_is_left_as_it_is_and_the_proposal_keeps_its_bytes(
+    tmp_path, capsys
+):
+    text = _CRLF_BOM_CONFIG
+    _dbt_project(tmp_path)
+    (tmp_path / ".dex/config.yml").write_bytes(text.encode("utf-8"))
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert (tmp_path / ".dex/config.yml").read_bytes() == text.encode("utf-8")
+    proposal = envelope["data"]["orchestration"]["config"]
+    assert set(proposal["proposed"]) == {"orchestration.vendor", "orchestration.path"}
+    assert proposal["by_hand"] is False
+    # Taking the proposal edits the file in place: CRLF and the BOM are kept.
+    argv = shlex.split(proposal["command"])[1:]
+    rc, confirmed = _run(["--repo-root", str(tmp_path), *argv, "--confirm"], capsys)
+    assert rc == 0, confirmed
+    taken = (tmp_path / ".dex/config.yml").read_bytes().decode("utf-8")
+    assert taken.startswith("﻿")
+    assert "\n" not in taken.replace("\r\n", "")
+    assert taken.startswith(text[: text.index("orchestration:")])
+    from exmergo_dex_core.config import load_config
+
+    loaded = load_config(tmp_path)
+    assert loaded.orchestration.vendor == "dagster"
+    assert loaded.orchestration.path == "orchestration"
+
+
+def test_an_anchored_config_gets_the_keys_to_add_by_hand_and_no_command(
+    tmp_path, capsys
+):
+    """`dex config set` refuses a config with an anchor or alias, so a command
+    it would refuse is not proposed: the keys are named for a person to add."""
+
+    text = _CRLF_BOM_CONFIG.replace("duckdb:\r\n", "duckdb: &warehouse\r\n")
+    _dbt_project(tmp_path)
+    (tmp_path / ".dex/config.yml").write_bytes(text.encode("utf-8"))
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    proposal = envelope["data"]["orchestration"]["config"]
+    assert proposal["by_hand"] is True
+    assert proposal["command"] is None
+    assert any(
+        "add orchestration.vendor: dagster and orchestration.path: orchestration "
+        "to it by hand" in w
+        for w in envelope["warnings"]
+    )
+    assert (tmp_path / ".dex/config.yml").read_bytes() == text.encode("utf-8")
+    # What it would have proposed is what config set refuses.
+    rc, refused = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "config",
+            "set",
+            "orchestration.vendor",
+            "dagster",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert rc != 0 and "anchor or alias" in refused["errors"][0]
+
+
+# --- dex init's offer (hostile 10) ----------------------------------------------------
+
+
+def _dex_init(root: Path, capsys) -> dict:
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(root),
+            "init",
+            "analytics",
+            "--mode",
+            "demo",
+            "--no-elementary",
+            "--no-interactive",
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    return envelope
+
+
+def test_dex_init_lists_the_offer_and_writes_none_of_it(tmp_path, capsys):
+    envelope = _dex_init(tmp_path, capsys)
+    offer = envelope["data"]["orchestration"]
+    assert offer == {
+        "offer": "listed",
+        "vendor": "dagster",
+        "path": "orchestration",
+        "command": "dex transform init --orchestrator dagster",
+    }
+    assert offer["command"] in [s["command"] for s in envelope["data"]["next_steps"]]
+    assert not (tmp_path / "orchestration").exists()
+    config = yaml.safe_load((tmp_path / ".dex/config.yml").read_text(encoding="utf-8"))
+    assert "orchestration" not in config
+
+
+def test_taking_dex_inits_offer_writes_the_project(tmp_path, capsys):
+    envelope = _dex_init(tmp_path, capsys)
+    argv = shlex.split(envelope["data"]["orchestration"]["command"])[1:]
+    rc, taken = _run(["--repo-root", str(tmp_path), *argv], capsys)
+    assert rc == 0, taken
+    assert (tmp_path / "orchestration/pyproject.toml").is_file()
+    assert (tmp_path / "orchestration/dex_schedule.yml").is_file()
+
+
+def test_dex_init_offers_nothing_where_a_project_exists(tmp_path, capsys):
+    _dg_project(tmp_path)
+    envelope = _dex_init(tmp_path, capsys)
+    assert envelope["data"]["orchestration"]["offer"] == "not_offered"
+    assert envelope["data"]["orchestration"]["reason_code"] == "present"
+    commands = [s["command"] for s in envelope["data"]["next_steps"]]
+    assert "dex transform init --orchestrator dagster" not in commands
+
+
+# --- what it writes: defs.yaml against #1787's rules (hostile 11) ---------------------
+
+
+def declarative_problems(text: str) -> list[str]:
+    """What keeps a component file from reading as declarative: one document,
+    no tag, no anchor or alias, the Dex component's type, and only the
+    templates the component admits (no credential-like variable)."""
+
+    problems: list[str] = []
+    documents = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
+    if len(documents) != 1:
+        problems.append("documents")
+    for event in yaml.parse(text, Loader=yaml.SafeLoader):
+        if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+            problems.append("anchor")
+        tag = getattr(event, "tag", None)
+        implicit = getattr(event, "implicit", True)
+        explicit_tag = tag is not None and (
+            implicit is False or implicit == (False, False)
+        )
+        if explicit_tag and not isinstance(event, yaml.DocumentStartEvent):
+            problems.append("tag")
+    for document in yaml.safe_load_all(text):
+        if not isinstance(document, dict) or document.get("type") != DEX_COMPONENT_TYPE:
+            problems.append("type")
+            continue
+        problems += [p.code for p in component_file_problems(document)]
+    return problems
+
+
+@pytest.mark.parametrize("prod", [None, "prod"])
+def test_the_scaffolds_defs_yaml_reads_as_declarative(tmp_path, capsys, prod):
+    config = (
+        "connector: duckdb\nduckdb:\n  path: w.duckdb\ndbt_project_dir: analytics\n"
+    )
+    if prod:
+        config += f"dbt_prod_target: {prod}\n"
+    _dbt_project(tmp_path, config=config)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    text = _defs(tmp_path, envelope)
+    assert declarative_problems(text) == []
+    target = yaml.safe_load(text)["attributes"]["target"]
+    assert target == (prod or "{{ env.DBT_TARGET }}")
+    assert envelope["data"]["orchestration"]["target"]["source"] == (
+        "dbt_prod_target" if prod else "environment"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        (
+            "type: exmergo_dex_core.dagster.DexDbtProjectComponent\n---\ntype: x\n",
+            "documents",
+        ),
+        (
+            "type: exmergo_dex_core.dagster.DexDbtProjectComponent\nattributes:\n"
+            "  target: !!str prod\n",
+            "tag",
+        ),
+        (
+            "type: exmergo_dex_core.dagster.DexDbtProjectComponent\nattributes:\n"
+            "  target: &t prod\n  project: *t\n",
+            "anchor",
+        ),
+        ("type: dagster_dbt.DbtProjectComponent\nattributes: {}\n", "type"),
+        (
+            "type: exmergo_dex_core.dagster.DexDbtProjectComponent\nattributes:\n"
+            "  target: '{{ env.DBT_PASSWORD }}'\n",
+            "env_name",
+        ),
+        (
+            "type: exmergo_dex_core.dagster.DexDbtProjectComponent\nattributes:\n"
+            "  target: '{{ env.HOME }}'\n",
+            "env_name",
+        ),
+        (
+            "type: exmergo_dex_core.dagster.DexDbtProjectComponent\nattributes:\n"
+            "  project: '{{ project_root }}/../dbt'\n",
+            "not_allowed",
+        ),
+    ],
+)
+def test_a_component_file_off_the_rules_is_caught(text, problem):
+    assert problem in declarative_problems(text)
+
+
+# --- pyproject.toml against the [dagster] extra and the lock (hostile 12) ------------
+
+
+def _locked() -> dict[str, str]:
+    lock = tomllib.loads((PACKAGE_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    return {p["name"]: p.get("version") for p in lock["package"]}
+
+
+def resolution_problems(pyproject_text: str, released: str | None) -> list[str]:
+    """What keeps the code location's dependencies from resolving to what this
+    engine's lock installs: an extra the engine does not have, a pin on another
+    engine than the running release, or any other requirement the locked
+    version does not satisfy."""
+
+    from packaging.requirements import Requirement
+
+    engine = tomllib.loads((PACKAGE_ROOT / "pyproject.toml").read_text("utf-8"))
+    extras = set(engine["project"]["optional-dependencies"])
+    locked = _locked()
+    problems: list[str] = []
+    document = tomllib.loads(pyproject_text)
+    for raw in document["project"]["dependencies"]:
+        requirement = Requirement(raw)
+        name = requirement.name.lower().replace("_", "-")
+        if name == "exmergo-dex-core":
+            problems += [f"extra:{e}" for e in sorted(requirement.extras - extras)]
+            if str(requirement.specifier) != (f"=={released}" if released else ""):
+                problems.append("engine_pin")
+            continue
+        version = locked.get(name)
+        if version is None or not requirement.specifier.contains(version):
+            problems.append(f"unlocked:{name}")
+    return problems
+
+
+@pytest.mark.parametrize("released", [None, "1.19.5"])
+def test_the_scaffolds_dependencies_resolve_against_the_lock(
+    tmp_path, capsys, monkeypatch, released
+):
+    monkeypatch.setattr(scaffold_mod, "released_version", lambda: released)
+    _dbt_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    text = (tmp_path / "orchestration/pyproject.toml").read_text(encoding="utf-8")
+    assert resolution_problems(text, released) == []
+    if released is None:
+        assert any(
+            "names exmergo-dex-core without a version" in w
+            for w in envelope["warnings"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("dependencies", "problem"),
+    [
+        ('["exmergo-dex-core[dagster,warp]"]', "extra:warp"),
+        ('["exmergo-dex-core[dagster]==0.0.1"]', "engine_pin"),
+        ('["exmergo-dex-core[dagster]", "dagster==1.12.0"]', "unlocked:dagster"),
+        (
+            '["exmergo-dex-core[dagster]", "not-in-the-lock>=1"]',
+            "unlocked:not-in-the-lock",
+        ),
+    ],
+)
+def test_a_scaffold_whose_pins_diverge_does_not_resolve(dependencies, problem):
+    text = f'[project]\nname = "x"\ndependencies = {dependencies}\n'
+    assert problem in resolution_problems(text, None)
+
+
+def test_the_dagster_extras_own_pins_resolve_against_the_lock():
+    from packaging.requirements import Requirement
+
+    engine = tomllib.loads((PACKAGE_ROOT / "pyproject.toml").read_text("utf-8"))
+    locked = _locked()
+    for raw in engine["project"]["optional-dependencies"]["dagster"]:
+        requirement = Requirement(raw)
+        assert requirement.specifier.contains(locked[requirement.name]), raw
+
+
+def test_requirement_names_the_connector_and_the_release():
+    assert (
+        scaffold_mod.requirement("duckdb", "1.2.3")
+        == "exmergo-dex-core[dagster,duckdb]==1.2.3"
+    )
+    assert scaffold_mod.requirement(None, None) == "exmergo-dex-core[dagster]"
+
+
+@pytest.mark.parametrize(
+    ("version", "released"),
+    [
+        ("1.19.5", "1.19.5"),
+        ("1.19.6.dev3+gabc", None),
+        ("1.20.0rc1", None),
+        (None, None),
+        ("not a version", None),
+    ],
+)
+def test_only_a_release_is_pinned(monkeypatch, version, released):
+    import exmergo_dex_core.engine_version as engine_version
+
+    monkeypatch.setattr(engine_version, "running_version", lambda: version)
+    assert scaffold_mod.released_version() == released
+
+
+def test_a_repository_with_no_connector_names_only_the_dagster_extra(tmp_path, capsys):
+    _dbt_project(tmp_path, config="dbt_project_dir: analytics\n")
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    text = (tmp_path / "orchestration/pyproject.toml").read_text(encoding="utf-8")
+    assert '"exmergo-dex-core[dagster]' in text
+    assert any("no connector is committed" in w for w in envelope["warnings"])
+
+
+# --- the dbt project path, and the files' bytes (hostile 13 and 15) -------------------
+
+
+@pytest.mark.parametrize(
+    ("folder", "expected"),
+    [
+        ("analytics", "../analytics"),
+        ("my dbt project", "../my dbt project"),
+        (".", ".."),
+    ],
+)
+def test_the_dbt_project_path_is_relative_to_the_project_root(
+    tmp_path, capsys, folder, expected
+):
+    _dbt_project(tmp_path, folder=folder)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    project = yaml.safe_load(_defs(tmp_path, envelope))["attributes"]["project"]
+    assert project == "{{ context.project_root }}/" + expected
+    remainder = project.removeprefix("{{ context.project_root }}/")
+    assert not Path(remainder).is_absolute() and not re.match(r"[A-Za-z]:", remainder)
+    resolved = (tmp_path / "orchestration" / remainder).resolve()
+    assert resolved == (tmp_path / folder).resolve()
+
+
+def test_every_file_is_lf_and_every_path_uses_forward_slashes(tmp_path, capsys):
+    _dbt_project(tmp_path, folder="models dir")
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    for rel in envelope["data"]["created"]:
+        assert "\\" not in rel
+        data = (tmp_path / rel).read_bytes()
+        assert b"\r" not in data, rel
+    defs = _defs(tmp_path, envelope)
+    assert "\\" not in defs
+    for value in yaml.safe_load(defs)["attributes"].values():
+        assert "\\" not in value
+
+
+# --- the empty schedule file (hostile 14, read without Dagster) -----------------------
+
+
+def test_the_empty_schedule_is_a_valid_schedule():
+    schedule = load_schedule(scaffold_mod.EMPTY_SCHEDULE)
+    assert schedule.entries == () and schedule.jobs == ()
+    assert (
+        schedule.sha256
+        == hashlib.sha256(scaffold_mod.EMPTY_SCHEDULE.encode("utf-8")).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    "text", ["version: 2\nentries: []\n", "entries: []\n", "# {{ x }}\nversion: 1\n"]
+)
+def test_a_malformed_schedule_is_refused(text):
+    with pytest.raises(ScheduleFileError):
+        load_schedule(text)
+
+
+# --- where it writes (hostile 1 and 2) -----------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/abs/orchestration", "../outside", "a\\\\b", "."])
+def test_an_orchestration_path_outside_the_repository_is_refused(
+    tmp_path, capsys, path
+):
+    _dbt_project(
+        tmp_path,
+        config=(
+            "connector: duckdb\nduckdb:\n  path: w.duckdb\ndbt_project_dir: analytics\n"
+            f"orchestration:\n  path: {json.dumps(path)}\n"
+        ),
+    )
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert envelope["reason"] == "configuration"
+    assert _tree(tmp_path) == before
+
+
+def test_a_plain_relative_orchestration_path_is_written_there(tmp_path, capsys):
+    _dbt_project(
+        tmp_path,
+        config=(
+            "connector: duckdb\nduckdb:\n  path: w.duckdb\ndbt_project_dir: analytics\n"
+            "orchestration:\n  path: deploy/dagster\n"
+        ),
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert (tmp_path / "deploy/dagster/pyproject.toml").is_file()
+    defs = yaml.safe_load(_defs(tmp_path, envelope))
+    assert defs["attributes"]["project"] == "{{ context.project_root }}/../../analytics"
+
+
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this host cannot create a symbolic link")
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_an_orchestration_folder_linked_out_of_the_repository_is_refused(
+    tmp_path, capsys, written
+):
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    config = (
+        "connector: duckdb\nduckdb:\n  path: w.duckdb\ndbt_project_dir: analytics\n"
+    )
+    if written:
+        config += "orchestration:\n  path: orchestration\n"
+    _dbt_project(repo, config=config)
+    _symlink(repo / "orchestration", outside)
+    rc, envelope = _init(repo, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "outside the repository" in envelope["errors"][0]
+    assert not list(outside.iterdir())
+
+
+def test_an_orchestration_folder_linked_into_dex_state_is_refused(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    (tmp_path / ".dex" / "inner").mkdir()
+    _symlink(tmp_path / "orchestration", tmp_path / ".dex" / "inner")
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "inside .dex/" in envelope["errors"][0]
+    assert not list((tmp_path / ".dex" / "inner").iterdir())
+
+
+def test_an_orchestration_path_that_is_a_file_is_refused(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    (tmp_path / "orchestration").write_text("", encoding="utf-8")
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "orchestration is a file" in envelope["errors"][0]
+
+
+@pytest.mark.parametrize("repo", ["with spaces", "nön-äscii 数据"])
+def test_a_repository_at_an_awkward_path_scaffolds(tmp_path, capsys, repo):
+    root = tmp_path / repo
+    _dbt_project(root)
+    rc, envelope = _init(root, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert all((root / rel).is_file() for rel in SCAFFOLD)
+
+
+def test_a_repository_named_in_another_case_scaffolds_on_disk(tmp_path, capsys):
+    root = tmp_path / "Repo"
+    _dbt_project(root)
+    other = tmp_path / "rEPO"
+    if not other.exists():
+        pytest.skip("a case-sensitive filesystem: another case is another folder")
+    rc, envelope = _init(other, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert all((root / rel).is_file() for rel in SCAFFOLD)
+
+
+def test_a_path_near_the_windows_limit_is_written_whole_or_not_at_all(tmp_path, capsys):
+    deepest = max(len(rel) for rel in SCAFFOLD)
+    room = 262 - len(str(tmp_path)) - deepest - 2
+    if room < 1:
+        pytest.skip("the temporary folder is already too deep")
+    root = tmp_path / ("r" * min(room, 200))
+    _dbt_project(root)
+    rc, envelope = _init(root, capsys, "--orchestrator", "dagster")
+    written = [rel for rel in SCAFFOLD if (root / rel).exists()]
+    if rc == 0:
+        assert written == list(SCAFFOLD)
+    else:
+        assert written == []
+        assert "nothing of it was kept" in envelope["errors"][0]
+        assert not (root / "orchestration").exists()
+
+
+def test_a_write_that_fails_part_way_keeps_nothing(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    # `defs` is a file, so the fourth file cannot be written: the three before it
+    # and every folder made for them are removed again.
+    blocker = tmp_path / "orchestration/src/analytics/defs"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("", encoding="utf-8")
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "nothing of it was kept" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+    assert sorted(p.name for p in (tmp_path / "orchestration").rglob("*")) == [
+        "analytics",
+        "defs",
+        "src",
+    ]
+
+
+def test_a_write_that_succeeds_keeps_everything(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert all((tmp_path / rel).is_file() for rel in SCAFFOLD)
+
+
+def test_a_path_too_long_is_named():
+    import errno
+
+    assert scaffold_mod._too_long(OSError(errno.ENAMETOOLONG, "File name too long"))
+    assert not scaffold_mod._too_long(OSError(13, "Permission denied"))

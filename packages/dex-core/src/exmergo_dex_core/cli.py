@@ -1396,6 +1396,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="scaffold into the current directory instead of <name>/",
                     )
+                    # Not `choices=`: argparse's refusal is not an envelope, and
+                    # the engine's names the supported set the same way on every
+                    # surface (#1722).
+                    sp.add_argument(
+                        "--orchestrator",
+                        default=None,
+                        metavar="NAME",
+                        help=(
+                            "also scaffold an orchestration project (dagster); "
+                            "with no name, around the existing dbt project"
+                        ),
+                    )
                 if group == "transform" and name == "plan":
                     # The agent-authored edits payload: a JSON file, or - for stdin.
                     sp.add_argument(

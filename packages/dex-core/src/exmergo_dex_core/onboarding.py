@@ -74,6 +74,9 @@ class SetupResult(Result):
     # with the command that sets it, or `unresolved` listing the candidates.
     # None where it is already set or no output looks like production.
     prod_target: dict[str, Any] | None = None
+    # The orchestration project (#1722): offered as the command that writes it,
+    # never written by init. None with no dbt project.
+    orchestration: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
         return self.model_dump(
@@ -667,6 +670,7 @@ def initialize(
             created=fresh,
             wanted=fresh_elementary if fresh else elementary is not False,
         )
+        _orchestration_offer(config, root, result)
     if result.problems:
         result.next_steps.insert(
             0,
@@ -802,6 +806,49 @@ def _prod_target(config: DexConfig, root: Path, result: SetupResult) -> None:
                 "propose dbt_prod_target as a diff to .dex/config.yml, with a "
                 "comment saying why it is there; nothing is written until the same "
                 "command runs again with --confirm"
+            ),
+        }
+    )
+
+
+ORCHESTRATION_COMMAND = "dex transform init --orchestrator dagster"
+
+
+def _orchestration_offer(config: DexConfig, root: Path, result: SetupResult) -> None:
+    """Offer the orchestration project (#1722) beside the Elementary install.
+
+    Listed as the command that writes it, which is the only way it is written:
+    init never scaffolds it on the project's behalf. Nothing is offered where
+    ``orchestration.path`` already holds a Dagster project.
+    """
+
+    from .transform.orchestration_init import PROJECT_FILES
+
+    path = config.orchestration.path
+    present = next(
+        (name for name in PROJECT_FILES if (root / path / name).is_file()), None
+    )
+    if present is not None:
+        result.orchestration = {
+            "offer": "not_offered",
+            "reason_code": "present",
+            "path": path,
+            "detail": f"{path}/{present} is already a Dagster project",
+        }
+        return
+    result.orchestration = {
+        "offer": "listed",
+        "vendor": "dagster",
+        "path": path,
+        "command": ORCHESTRATION_COMMAND,
+    }
+    result.next_steps.append(
+        {
+            "command": ORCHESTRATION_COMMAND,
+            "purpose": (
+                f"optional: scaffold a Dagster code location in {path}/ around the "
+                "dbt project, as create diffs, and propose orchestration.vendor and "
+                "orchestration.path; init wrote none of it"
             ),
         }
     )

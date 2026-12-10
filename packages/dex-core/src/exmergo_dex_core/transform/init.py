@@ -295,6 +295,14 @@ def init_project(
         in_place=in_place,
         project=project,
     )
+    write_scaffold(repo_root, scaffold)
+    return scaffold.result
+
+
+def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
+    """Write the files :func:`prepare_project` rendered, the config through the
+    in-place editor."""
+
     for rel, content in scaffold.files.items():
         destination = Path(repo_root) / rel
         if rel == f"{DEX_DIR}/{CONFIG_FILE}":
@@ -302,7 +310,6 @@ def init_project(
             ConfigDocument(content, repo_root=Path(repo_root)).write(destination)
         else:
             write_project_file(destination, content)
-    return scaffold.result
 
 
 # Attributes init writes back onto an existing connector block. A model

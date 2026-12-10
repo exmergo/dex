@@ -17,6 +17,8 @@ name: Orchestration
 #     the dex_schedule.yml reader it applies, and orchestration_templates.py,
 #     the defs.yaml rule it shares with transform classify;
 #   - transform/classify.py, which the hostile-input tests (#1743) exercise;
+#   - transform/orchestration_init.py, the project `transform init
+#     --orchestrator dagster` writes, which the fixture loads (#1722);
 #   - demo/: the warehouse and dbt project the fixture is built from;
 #   - config.py, which reads the orchestration block the fixture writes;
 #   - maintain/dagster_runs.py, the run-history reader (#1731), and readings.py,
@@ -41,6 +43,7 @@ on:
       - "packages/dex-core/src/exmergo_dex_core/orchestration_templates.py"
       - "packages/dex-core/tests/test_orchestration_templates.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
+      - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_init.py"
       - "packages/dex-core/src/exmergo_dex_core/demo/**"
       - "packages/dex-core/src/exmergo_dex_core/config.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/dagster_runs.py"
