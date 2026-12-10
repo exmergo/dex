@@ -33,8 +33,9 @@ It needs no network and no credentials, by construction:
 | ``scheduled_error`` | ``scheduled``, with the unique test at ``error`` severity |
 | ``dev_target`` | the Dex component pointed at Dex's dev target |
 | ``versioned`` | ``scheduled``, plus a versioned ``dim_customers`` and its consumer |
+| ``owned`` | ``scheduled``, plus ``meta.owner`` owners and ``group_by_folder`` |
 
-The four ``scheduled`` variants load
+The five ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
 dbt project, with ``order_item_lines`` reading ``stg_order_items`` so a blocking
 check has a child. ``prod`` is the deployment's target: the same warehouse as
