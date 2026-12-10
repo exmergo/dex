@@ -93,6 +93,7 @@ from ..orchestration_templates import (
     MAX_EXPANDED_VALUES,
     MAX_NESTING_DEPTH,
     DexComponentError,
+    DexPoolError,
     TemplateProblem,
     attribute_problems,
     component_file_problems,
@@ -146,12 +147,6 @@ _LOG = logging.getLogger(__name__)
 #: The pool a project's dbt runs join where neither the component's ``op.pool``
 #: nor ``orchestration.pool.name`` names one (#1753).
 POOL_PREFIX = "dex/"
-
-
-class DexPoolError(DexComponentError):
-    """A run refused before dbt started, because the instance does not hold
-    the concurrency pool's limit the connector or the project requires (#1753).
-    The message names the pool, the limit and the command that sets it."""
 
 
 @dataclass(frozen=True)

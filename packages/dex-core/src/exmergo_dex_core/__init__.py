@@ -94,6 +94,7 @@ _EXPORTS = {
     "DexConfig": "config",
     "DexEngine": "engine",
     "DexComponentError": "orchestration_templates",
+    "DexPoolError": "orchestration_templates",
     "DexError": "errors",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
@@ -249,7 +250,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .onboarding import SetupResult
     from .orchestration_schedule import ScheduleFileError
-    from .orchestration_templates import DexComponentError
+    from .orchestration_templates import DexComponentError, DexPoolError
     from .ossie.loader import OssieDependencyError
     from .results import (
         BudgetExhaustedError,
@@ -339,6 +340,7 @@ __all__ = [
     "DexConfig",
     "DexEngine",
     "DexError",
+    "DexPoolError",
     "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
