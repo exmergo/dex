@@ -99,10 +99,16 @@ _ATTRIBUTES = (
     "exclude",
     "selector",
 )
-#: ``project``'s keys the eject passes to ``DbtProject``. ``install_deps`` is
-#: read and named, since ``@dbt_assets`` installs nothing.
-_PROJECT_KEYS = ("project_dir", "target", "profiles_dir", "profile", "target_path")
-_PROJECT_EXTRA = ("install_deps",)
+#: ``project``'s keys the eject passes to ``DbtProject``, as the component
+#: passes them: only ``project_dir`` is resolved from the component's folder.
+_PROJECT_KEYS = (
+    "project_dir",
+    "target",
+    "profiles_dir",
+    "profile",
+    "target_path",
+    "install_deps",
+)
 
 #: What the component does that the module does not, each with why. Listed in
 #: the plan and in the marker, so a reader of either learns it.
@@ -202,6 +208,13 @@ class OrchestrationEjectTarget:
             self._view = SemanticDocumentView(root=str(self.root), files=files)
         return cast("EditView", self._view)
 
+    def pinned_hash(self, name: str) -> str | None:
+        """The hash the plan store pins ``name`` to, from the same cached read."""
+
+        view = cast("SemanticDocumentView", self.semantic_edit_view())
+        found = view.files.get(name)
+        return found.sha256 if found is not None else None
+
     def semantic_editing_surface(self) -> list[str]:
         return list(self.paths)
 
@@ -245,18 +258,44 @@ class OrchestrationEjectTarget:
             staged.append((target, edit))
         if conflicts and not confirmed:
             return ApplyResult(written=[], diffs=diffs, conflicts=conflicts)
+        # Writes before deletions, and every file as it was put back if one
+        # step fails: a failed apply leaves the component as it found it.
+        staged.sort(key=lambda item: item[1].op is EditOp.DELETE)
+        done: list[tuple[Path, bytes | None]] = []
         written: list[str] = []
-        for target, edit in staged:
-            if edit.op is EditOp.DELETE:
-                target.unlink(missing_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(edit.new_content, encoding="utf-8", newline="\n")
-            written.append(edit.path)
+        try:
+            for target, edit in staged:
+                before = target.read_bytes() if target.is_file() else None
+                if edit.op is EditOp.DELETE:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(edit.new_content, encoding="utf-8", newline="\n")
+                done.append((target, before))
+                written.append(edit.path)
+        except OSError:
+            for target, before in reversed(done):
+                if before is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_bytes(before)
+            raise
         return ApplyResult(written=written, diffs=diffs, conflicts=conflicts)
 
     def _target(self, name: str) -> Path:
-        return self.root / PurePosixPath(name)
+        """Where ``name`` is on disk, resolved: a symlink anywhere on the way
+        that leads out of the orchestration project is refused, so a write never
+        lands outside it."""
+
+        root = self.root.resolve()
+        resolved = (root / PurePosixPath(name)).resolve()
+        if not resolved.is_relative_to(root):
+            raise EjectError(
+                f"'{name}' resolves outside the orchestration project, through a "
+                "symlink; the eject writes only inside it",
+                "outside_project",
+            )
+        return resolved
 
 
 def target_for(engine: DexEngine, plan: Any) -> OrchestrationEjectTarget:
@@ -481,20 +520,13 @@ def _render_attributes(
             "{project_dir: ...}); a remote project cannot be ejected",
             "unsupported_project",
         )
-    unknown = sorted(
-        str(k) for k in project if k not in (*_PROJECT_KEYS, *_PROJECT_EXTRA)
-    )
+    unknown = sorted(str(k) for k in project if k not in _PROJECT_KEYS)
     if unknown:
         raise EjectError(
             "attribute `project` sets "
             + ", ".join(f"`{k}`" for k in unknown)
             + ", which the eject cannot write as the same Python",
             "unsupported_attribute",
-        )
-    if project.get("install_deps"):
-        notes.append(
-            "`project.install_deps` is not carried: @dbt_assets installs no "
-            "package, so run `dbt deps` where the deployment is built"
         )
     named = attributes.get("target")
     inner = project.get("target")
@@ -532,6 +564,15 @@ def _render_attributes(
         for key in ("profiles_dir", "profile", "target_path")
         if project.get(key) is not None
     ]
+    install_deps = project.get("install_deps")
+    if install_deps is not None:
+        if not isinstance(install_deps, bool):
+            raise EjectError(
+                "attribute `project.install_deps` is not true or false, which the "
+                "eject cannot write as the same Python",
+                "unsupported_attribute",
+            )
+        project_kwargs.append(("install_deps", repr(install_deps)))
     executable = attributes.get("dbt_executable")
     executable_expression = None
     if executable is not None:
@@ -575,8 +616,10 @@ def _body() -> str:
     from importlib import resources
 
     text = (
-        resources.files("exmergo_dex_core.dagster")
-        .joinpath("ejected.py")
+        # Through the engine's own package: importing exmergo_dex_core.dagster
+        # would import Dagster, which the eject never needs.
+        resources.files("exmergo_dex_core")
+        .joinpath("dagster", "ejected.py")
         .read_text(encoding="utf-8")
     ).replace("\r\n", "\n")
     begins = text.index(_BODY_BEGINS) + len(_BODY_BEGINS)
@@ -600,10 +643,7 @@ def render_module(
     this one component."""
 
     project_kwargs = "".join(
-        f"    {key}=_path({value}),\n"
-        if key in ("profiles_dir", "target_path")
-        else f"    {key}={value},\n"
-        for key, value in rendering.project_kwargs
+        f"    {key}={value},\n" for key, value in rendering.project_kwargs
     )
     if rendering.dbt_executable is not None:
         project_kwargs += f"    dbt_executable={rendering.dbt_executable},\n"
@@ -648,10 +688,6 @@ def _required_env(name: str) -> str:
     if value is None:
         raise ValueError(f"{{name}} is not set, and this component reads it")
     return value
-
-
-def _path(value: str | None) -> Path | None:
-    return None if value is None else HERE / value
 
 
 SCHEDULE_PATH = HERE / {rendering.schedule}
@@ -784,6 +820,13 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
     target = OrchestrationEjectTarget(
         root=orchestration_dir, paths=tuple(e.path for e in edits)
     )
+    # The deletion is pinned to the file as the plan store reads it; the module
+    # was rendered from the read above. They must be the same text.
+    if target.pinned_hash(chosen.defs) != content_hash(chosen.text):
+        raise EjectError(
+            f"{chosen.defs} changed while the eject read it; run the eject again",
+            "component_changed",
+        )
     store = engine.require_full_store("storing an eject plan")
     stored, diffs, warnings = plans_mod.plan(
         f"eject the Dex component {chosen.folder} to Python @dbt_assets",

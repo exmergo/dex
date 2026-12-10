@@ -113,11 +113,13 @@ class ScheduleTranslator(DagsterDbtTranslator):
         self, manifest: Mapping[str, Any], project: DbtProject | None
     ) -> dict[str, tuple[Any, Any]]:
         models, sources = _index(manifest)
-        observed = {
-            _source_id(sources, entry)
-            for entry in self.schedule.sources()
-            if entry.trigger == "observation"
-        }
+        # Every source entry is resolved, whatever its trigger, so one naming a
+        # source this project lacks is refused, as the component refuses it.
+        observed: set[str] = set()
+        for entry in self.schedule.sources():
+            unique_id = _source_id(sources, entry)
+            if entry.trigger == "observation":
+                observed.add(unique_id)
         unobserved = sorted(
             (
                 super(ScheduleTranslator, self)

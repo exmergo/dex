@@ -206,19 +206,103 @@ def test_an_env_target_reads_the_variable_where_it_runs(tmp_path):
     assert result.data()["eject"]["environment"] == ["DBT_TARGET"]
 
 
-def test_a_store_and_install_deps_are_named_as_not_carried(tmp_path):
+def test_a_store_is_named_as_not_carried(tmp_path):
     root = _repo(
         tmp_path,
         {
-            "project": {"project_dir": "../dbt", "install_deps": True},
+            "project": "../dbt",
             "schedule": "dex_schedule.yml",
             "target": "prod",
             "store": {"backend": "filesystem"},
         },
     )
     notes = DexEngine.from_repo(root).orchestration("eject").notes
-    assert any("install_deps" in note for note in notes)
     assert any("`store` is not carried" in note for note in notes)
+
+
+@pytest.mark.parametrize("install_deps", [True, False])
+def test_the_project_keys_pass_to_dbt_project_as_the_component_passes_them(
+    tmp_path, install_deps
+):
+    # Only project_dir is resolved from the component's folder: dagster-dbt
+    # reads target_path under the dbt project, and profiles_dir as written.
+    root = _repo(
+        tmp_path,
+        {
+            "project": {
+                "project_dir": "../dbt",
+                "target_path": "artifacts",
+                "profiles_dir": "profiles",
+                "install_deps": install_deps,
+            },
+            "schedule": "dex_schedule.yml",
+            "target": "prod",
+        },
+    )
+    result = DexEngine.from_repo(root).orchestration("eject")
+    module = _module(result)
+    assert "    target_path='artifacts',\n" in module
+    assert "    profiles_dir='profiles',\n" in module
+    assert f"    install_deps={install_deps!r},\n" in module
+    assert not any("install_deps" in note for note in result.notes)
+
+
+def test_a_failed_write_puts_every_file_back(tmp_path, monkeypatch):
+    root = _repo(tmp_path)
+    engine = DexEngine.from_repo(root)
+    result = engine.orchestration("eject")
+    defs = root / "orchestration" / COMPONENT / "defs.yaml"
+    before = defs.read_bytes()
+    write_text = Path.write_text
+
+    def failing(self, *args, **kwargs):
+        if self.name == MARKER_FILE:
+            raise OSError("disk full")
+        return write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing)
+    with pytest.raises(OSError):
+        engine.apply(result.plan_id)
+    assert defs.read_bytes() == before
+    assert not (defs.parent / EJECTED_MODULE).exists()
+    assert not (root / "orchestration" / MARKER_FILE).exists()
+
+
+def test_a_component_folder_swapped_for_a_symlink_after_planning_is_refused(
+    tmp_path,
+):
+    # The same defs.yaml bytes outside the project, reached through a symlink
+    # put in the component folder's place: the hashes still match, and apply
+    # still writes nothing out there.
+    root = _repo(tmp_path)
+    engine = DexEngine.from_repo(root)
+    result = engine.orchestration("eject")
+    folder = root / "orchestration" / COMPONENT
+    outside = tmp_path / "elsewhere"
+    folder.rename(outside)
+    try:
+        folder.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform cannot create a symlink here")
+    with pytest.raises(EjectError) as raised:
+        engine.apply(result.plan_id)
+    assert raised.value.code == "outside_project"
+    assert (outside / "defs.yaml").is_file()
+    assert not (outside / EJECTED_MODULE).exists()
+
+
+def test_a_component_file_that_changes_while_it_is_read_is_refused(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform import orchestration_eject
+
+    root = _repo(tmp_path)
+    monkeypatch.setattr(
+        orchestration_eject.OrchestrationEjectTarget,
+        "pinned_hash",
+        lambda self, name: "0" * 64,
+    )
+    assert _refused(root).code == "component_changed"
 
 
 # the refusals

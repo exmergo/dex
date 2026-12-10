@@ -474,8 +474,10 @@ the marker:
 | `values_free_engine` | the module makes no Dex call, so it builds no engine and pins neither `DEX_RESULT_MODE` nor `DEX_SESSION_CEILING_CAP` |
 | `template_rule` | Python reads what it likes; the `defs.yaml` template allowlist no longer applies |
 
-A `store` attribute and `project.install_deps: true` are read and named in
-`notes`: the module opens no Dex store, and `@dbt_assets` installs no package.
+A `store` attribute is read and named in `notes`: the module opens no Dex
+store. The `project` keys pass to `DbtProject` as the component passes them:
+only `project_dir` is resolved from the component's folder, and `target_path`,
+`profiles_dir`, `profile` and `install_deps` are written as they stand.
 
 **What it refuses**, each with `data.code`: anything the component would not
 load on (`no_target`, `target_twice`, `dev_target`, `no_schedule`, a `template_*`
@@ -485,7 +487,8 @@ code the template rule refuses, a component file holding another document,
 `include_metadata`, `translation_settings` and the rest; `unsupported_project`
 for a remote project), no component or more than one (`no_component`,
 `several_components`, which `--component <folder>` settles,
-`component_not_found`), a module already at the path (`module_exists`), and a
+`component_not_found`), a module already at the path (`module_exists`), a
+`defs.yaml` that changed while the eject read it (`component_changed`), and a
 project already ejected.
 
 **How it is written.** The plan's edit target is `orchestration` and its edits'
@@ -494,7 +497,9 @@ plan` refuses the kind wherever it is put, so no other route authors Python in
 an orchestration project. The surface is exactly the three files the plan
 names, pinned and applied as a semantic document's are: hash-checked and all or
 nothing, so a `defs.yaml` edited after planning is a conflict, never an
-overwrite. A plan document of an eject (`transform export`) is refused by
+overwrite. The module and marker are written before `defs.yaml` is deleted, and
+a write that fails puts every file back as it was. A path that resolves out of
+the orchestration project through a symlink is refused (`outside_project`). A plan document of an eject (`transform export`) is refused by
 `transform apply --plan-file`, which has no orchestration surface to re-check
 it against. The module's code is the text of
 `exmergo_dex_core/dagster/ejected.py` between its two `ejected` markers, which
