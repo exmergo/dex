@@ -535,39 +535,59 @@ def classify_content(
     if _PYTHON_MODEL.search(content):
         signals.append(ArtifactSignal(signal="python_model", where="content"))
 
-    document: Any = None
+    documents: list[Any] = []
     try:
-        document = yaml.safe_load(content)
+        documents = [yaml.safe_load(content)]
         parsed = True
+    except yaml.composer.ComposerError:
+        # More than one document (`---`). Dagster's loader reads every document
+        # of a component file as a component of its own (#1721), so each is
+        # read here, and the verdict is the strongest any of them reaches.
+        try:
+            documents = list(yaml.safe_load_all(content))
+            parsed = True
+        except yaml.YAMLError:
+            parsed = False
     except yaml.YAMLError:
         parsed = False
 
-    if parsed and isinstance(document, (dict, list)):
+    if parsed and documents and all(isinstance(d, (dict, list)) for d in documents):
         from ..orchestration_templates import expansion_problem
 
-        unbounded = expansion_problem(document)
-        if unbounded is not None:
-            # Read no further: a few doubled aliases nested a few dozen deep
-            # expand to billions of values, and walking them is the attack.
-            signal = (
-                "component_template"
-                if _is_component_file(document)
-                else "alias_expansion"
+        several = len(documents) > 1
+        for index, document in enumerate(documents):
+            unbounded = expansion_problem(document)
+            if unbounded is not None:
+                # Read no further: a few doubled aliases nested a few dozen
+                # deep expand to billions of values, and walking them is the
+                # attack.
+                signal = (
+                    "component_template"
+                    if _is_component_file(document)
+                    else "alias_expansion"
+                )
+                signals.append(
+                    ArtifactSignal(
+                        signal=signal,
+                        where=f"document {index + 1}" if several else "content",
+                        detail=unbounded.code,
+                    )
+                )
+                return _verdict(
+                    path, signals, basis, parsed=True, default=ArtifactClass.UNKNOWN
+                )
+            found: list[ArtifactSignal] = []
+            if _is_component_file(document):
+                _component_signals(document, found)
+            else:
+                _document_signals(document, found)
+                _walk_yaml(document, "", found)
+            signals.extend(
+                s.model_copy(update={"where": f"document {index + 1}: {s.where}"})
+                if several
+                else s
+                for s in found
             )
-            signals.append(
-                ArtifactSignal(signal=signal, where="content", detail=unbounded.code)
-            )
-            return _verdict(
-                path, signals, basis, parsed=True, default=ArtifactClass.UNKNOWN
-            )
-    if parsed and _is_component_file(document):
-        _component_signals(document, signals)
-        return _verdict(
-            path, signals, basis, parsed=True, default=ArtifactClass.DECLARATIVE
-        )
-    if parsed and isinstance(document, (dict, list)):
-        _document_signals(document, signals)
-        _walk_yaml(document, "", signals)
         return _verdict(
             path, signals, basis, parsed=True, default=ArtifactClass.DECLARATIVE
         )
