@@ -477,6 +477,16 @@ def _version_map(edits: list[PlanEdit], project: Path) -> dict[str, Any]:
     return version_map(files, view.model_paths)
 
 
+def _entries(document: dict[str, Any], key: str) -> list[Any]:
+    """``document[key]`` where it is a list, else nothing. The on-disk scans
+    below read every YAML file under the dbt project's folder, which can hold
+    YAML that is not dbt's, an orchestration project's schedule included
+    (#1721): a ``metrics: 5`` there is no list of metrics."""
+
+    value = document.get(key)
+    return value if isinstance(value, list) else []
+
+
 def _ref_model(value: Any) -> str | None:
     from ..dbt_project import REF_PATTERN
 
@@ -494,13 +504,13 @@ def _measure_owners(edits: list[PlanEdit], project: Path) -> dict[str, str]:
     def absorb(document: Any) -> None:
         if not isinstance(document, dict):
             return
-        for entry in document.get("semantic_models") or []:
+        for entry in _entries(document, "semantic_models"):
             if not isinstance(entry, dict):
                 continue
             model = _ref_model(entry.get("model"))
             if not model:
                 continue
-            for measure in entry.get("measures") or []:
+            for measure in _entries(entry, "measures"):
                 if isinstance(measure, dict) and isinstance(measure.get("name"), str):
                     owners[measure["name"]] = model
 
@@ -533,14 +543,14 @@ def _metric_definitions(
     def absorb(document: Any) -> None:
         if not isinstance(document, dict):
             return
-        for entry in document.get("metrics") or []:
+        for entry in _entries(document, "metrics"):
             if isinstance(entry, dict) and isinstance(entry.get("name"), str):
                 defs[entry["name"]] = entry
         # create_metric: true measures are addressable as metrics.
-        for entry in document.get("semantic_models") or []:
+        for entry in _entries(document, "semantic_models"):
             if not isinstance(entry, dict):
                 continue
-            for measure in entry.get("measures") or []:
+            for measure in _entries(entry, "measures"):
                 if (
                     isinstance(measure, dict)
                     and measure.get("create_metric")

@@ -136,3 +136,47 @@ def test_a_declared_model_beside_it_still_renders_and_the_schedule_is_untouched(
     by_path = {e["path"]: e for e in stored["edits"]}
     assert by_path[SCHEDULE]["new_content"] == DBT_SHAPED_SCHEDULE
     assert any(e["kind"] == "schema_yml" for e in stored["edits"])
+
+
+SEMANTIC_ON_DISK = """\
+semantic_models:
+  - name: customers
+    model: ref('stg_customers')
+    measures:
+      - name: customer_count
+        agg: count
+"""
+
+
+@pytest.mark.parametrize("stray", [True, False], ids=["schedule_inside", "none"])
+def test_a_build_still_finds_a_metrics_model_beside_a_schedule_in_the_dbt_folder(
+    dbt_project_dir, stray
+):
+    """The same review's body-only finding: with ``orchestration.path`` inside
+    the dbt project's folder (outside its path families, which planning
+    allows), a schedule on disk holding ``metrics: 5`` or
+    ``semantic_models: 5`` was read by the build's on-disk metric scan, which
+    raised, and a ``--for-plan`` build lost its evidence."""
+
+    from exmergo_dex_core.transform.evidence import required_nodes
+
+    (dbt_project_dir / "models" / "semantic.yml").write_text(
+        SEMANTIC_ON_DISK, encoding="utf-8"
+    )
+    if stray:
+        (dbt_project_dir / "orch").mkdir()
+        (dbt_project_dir / "orch" / "dex_schedule.yml").write_text(
+            "version: 1\nmetrics: 5\nsemantic_models: 5\nentries: []\n",
+            encoding="utf-8",
+        )
+    metric = PlanEdit(
+        path="models/metrics.yml",
+        new_content=(
+            "metrics:\n  - name: customers_total\n    type: simple\n"
+            "    type_params:\n      measure: customer_count\n"
+        ),
+        kind=EditKind.SEMANTIC_YML,
+    )
+    required, _, undetermined = required_nodes([metric], dbt_project_dir)
+    assert not undetermined
+    assert "stg_customers" in required
