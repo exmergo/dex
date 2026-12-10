@@ -45,7 +45,7 @@ from ..dbt_project import (
     path_family,
 )
 from ..errors import RequestError
-from ..references import KINDS, ReferenceIndex, column_parse_limit
+from ..references import BUILT_KINDS, KINDS, ReferenceIndex, column_parse_limit
 from ..yaml_spans import with_leading_comments
 from .plans import EditKind, PlanEdit
 from .rewrite import (
@@ -597,7 +597,9 @@ class _Builder:
         self._moves: list[tuple[str, str]] = []
         self._deletes: list[str] = []
         self._nodes = node_files(view)
-        self.lineage = index.column_lineage(self.roots) if self.roots else set()
+        self.lineage = (
+            index.column_lineage(self.roots, kinds=BUILT_KINDS) if self.roots else set()
+        )
         #: The versions of any versioned model the change reaches: the ones it
         #: names, and the ones built from a model in its lineage (#1126).
         self.in_scope = {

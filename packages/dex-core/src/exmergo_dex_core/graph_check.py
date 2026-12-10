@@ -28,6 +28,13 @@ A versioned model's bare name is never a node, on either side: an edge to it is
 reported (``bare_name``), never translated quietly to the latest version, since
 the side that wrote it did not say which version it meant.
 
+**Against the manifest, the semantic layer is compared too** (#1711): each
+semantic model (``semantic_model:<name>``) and metric (``metric:<name>``) is a
+node, and each edge into one (a semantic model's ``model:``, a metric's input
+measures and metrics) is compared with the manifest's ``depends_on``. A graph
+file holds no semantic node (an orchestrator schedules none), so against one
+these edges are counted out of scope.
+
 **The graph file** is how a process that holds a graph (an orchestrator's code
 location, which builds its asset graph from the manifest) hands it to Dex. It
 follows dagster-dex's ``artifact.py``: the side that has the graph reduces it
@@ -56,7 +63,12 @@ from pydantic import Field
 from . import model_versions as mv
 from .dbt_project import DbtProjectView, node_files, node_name
 from .errors import DexError, PrerequisiteError, RequestError
-from .node_ids import NodeIds, manifest_node_label
+from .node_ids import (
+    SEMANTIC_KINDS,
+    NodeIds,
+    manifest_node_label,
+    semantic_id,
+)
 from .results import Result, to_envelope
 
 if TYPE_CHECKING:
@@ -76,6 +88,9 @@ SCHEMA_VERSION = 1
 #: like a model; a source is read and never built.
 NODE_KINDS = ("model", "seed", "snapshot", "source")
 BUILT_KINDS = ("model", "seed", "snapshot")
+#: What the manifest comparison also holds, beyond a graph file's kinds: the
+#: semantic layer's nodes, compared node for node and edge for edge (#1711).
+COMPARED_KINDS = (*BUILT_KINDS, *SEMANTIC_KINDS)
 
 #: Why an edge's endpoint names no node, on the side that wrote it.
 UNRESOLVED_REASONS = (
@@ -92,6 +107,10 @@ UNRESOLVED_REASONS = (
     # A source written as something other than `source_name.table`, such as an
     # orchestrator's asset key (`raw/orders`).
     "source_id_form",
+    # A metric's input measure or metric that nothing in the project declares.
+    "undeclared_input",
+    # A metric of a type whose inputs dex does not read.
+    "unread_metric_type",
 )
 
 #: Entries a disagreement list carries before the rest are counted.
@@ -317,13 +336,17 @@ def _snapshot_name(content: str) -> str | None:
     return found.group(1) if found else None
 
 
-def from_index(index: ReferenceIndex) -> GraphSide:
+def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
     """The graph the reference index states for this project's own nodes.
 
     Each model, seed and snapshot the project's files build is a node, a version
     by its label and a SQL snapshot by its block's name. Each ``ref()`` and
     ``source()`` those files make is an edge: a ``ref()`` to a versioned model
     lands on the version the index resolved it to, never on the bare name.
+
+    With ``semantic``, each of the project's semantic models and metrics is a
+    node and each edge into one is an edge (#1711); without it (against a graph
+    file, which holds none) those edges are counted out of scope.
     """
 
     view = index.view
@@ -434,6 +457,26 @@ def from_index(index: ReferenceIndex) -> GraphSide:
         if placed is not None:
             side.add_node(name, placed[0], placed[1])
         side.add_edge(name, child, "ref")
+    if semantic:
+        for node_id, node_kind, package in index.semantic_nodes():
+            if package is None:
+                side.add_node(node_id, node_kind)
+    for parent, child, edge_kind, package in index.semantic_edges():
+        if package is not None:
+            continue
+        if not semantic:
+            side.out_of_scope += 1
+            continue
+        if parent.lower() not in side.nodes:
+            parent_kind = index.graph_kind(parent)
+            if parent_kind in SEMANTIC_KINDS:
+                scope = "package" if index.graph_package(parent) else "project"
+                side.add_node(parent, parent_kind, scope)
+            else:
+                placed = parent_scope(parent)
+                if placed is not None:
+                    side.add_node(parent, placed[0], placed[1])
+        side.add_edge(parent, child, edge_kind)
     for base, sites in sorted(index.unread_version_pins().items()):
         for where in sites:
             path = where.rsplit(":", 1)[0]
@@ -469,6 +512,32 @@ def from_index(index: ReferenceIndex) -> GraphSide:
                     "where": f"{reference.path}:{reference.line}",
                 }
             )
+    if semantic:
+        for child, kind, name, site in index.undeclared_metric_inputs():
+            if site.package is not None:
+                continue
+            side.unresolved.append(
+                {
+                    "side": "index",
+                    "parent": name,
+                    "child": child,
+                    "reason_code": "undeclared_input",
+                    "where": f"{site.path}:{site.line}",
+                    "input_kind": kind,
+                }
+            )
+        for reference in index.indeterminate_for("metric"):
+            if reference.package is not None or not reference.owner:
+                continue
+            side.unresolved.append(
+                {
+                    "side": "index",
+                    "parent": None,
+                    "child": reference.owner,
+                    "reason_code": "unread_metric_type",
+                    "where": f"{reference.path}:{reference.line}",
+                }
+            )
     side.limits.extend(index.python_unread)
     side.limits.extend(
         limit
@@ -487,12 +556,17 @@ class _ManifestNode:
     parents: list[str] = field(default_factory=list)
 
 
-def _manifest_nodes(manifest: Mapping[str, Any]) -> dict[str, _ManifestNode]:
+def _manifest_nodes(
+    manifest: Mapping[str, Any], *, semantic: bool = False
+) -> dict[str, _ManifestNode]:
     """unique id -> the node and its parents, by node id, for every enabled
-    model, seed, snapshot and source the manifest holds."""
+    model, seed, snapshot and source the manifest holds, and with ``semantic``
+    every semantic model and metric (#1711)."""
 
+    kinds = (*NODE_KINDS, *SEMANTIC_KINDS) if semantic else NODE_KINDS
+    sections = ("nodes", "sources", "semantic_models", "metrics")
     raw: dict[str, Mapping[str, Any]] = {}
-    for section in ("nodes", "sources"):
+    for section in sections if semantic else sections[:2]:
         block = manifest.get(section)
         if isinstance(block, Mapping):
             raw.update(
@@ -503,13 +577,15 @@ def _manifest_nodes(manifest: Mapping[str, Any]) -> dict[str, _ManifestNode]:
     found: dict[str, _ManifestNode] = {}
     for unique_id, node in raw.items():
         kind = node.get("resource_type")
-        if kind not in NODE_KINDS:
+        if kind not in kinds:
             continue
         config = node.get("config")
         if isinstance(config, Mapping) and config.get("enabled") is False:
             continue
         if kind == "source":
             node_id = f"{node.get('source_name')}.{node.get('name')}"
+        elif kind in SEMANTIC_KINDS:
+            node_id = semantic_id(str(kind), str(node.get("name")))
         else:
             node_id = manifest_node_label(unique_id, dict(node))
         found[unique_id] = _ManifestNode(
@@ -525,17 +601,23 @@ def _manifest_nodes(manifest: Mapping[str, Any]) -> dict[str, _ManifestNode]:
     return found
 
 
-def from_manifest(manifest: Mapping[str, Any], project: str | None = None) -> GraphSide:
+def from_manifest(
+    manifest: Mapping[str, Any],
+    project: str | None = None,
+    *,
+    semantic: bool = True,
+) -> GraphSide:
     """The graph a dbt manifest's ``depends_on`` states, for the nodes of
     ``project`` (the manifest's own ``metadata.project_name`` by default). Each
-    other package's nodes are parents only; their own edges are out of scope."""
+    other package's nodes are parents only; their own edges are out of scope.
+    ``semantic`` reads the semantic models and metrics too (#1711)."""
 
     metadata = manifest.get("metadata")
     root = project or (
         metadata.get("project_name") if isinstance(metadata, Mapping) else None
     )
     side = GraphSide(origin="manifest")
-    nodes = _manifest_nodes(manifest)
+    nodes = _manifest_nodes(manifest, semantic=semantic)
     for entry in nodes.values():
         if entry.kind == "source":
             scope = "external"
@@ -552,22 +634,23 @@ def from_manifest(manifest: Mapping[str, Any], project: str | None = None) -> Gr
             continue
         for parent in entry.parents:
             parent_kind = side.nodes[parent.lower()][1]
-            side.add_edge(
-                parent, entry.id, "source" if parent_kind == "source" else "ref"
-            )
+            side.add_edge(parent, entry.id, _edge_kind(parent_kind, entry.kind))
     disabled = manifest.get("disabled")
     for unique_id, versions in (
         disabled.items() if isinstance(disabled, Mapping) else ()
     ):
         for node in versions if isinstance(versions, list) else ():
-            if (
-                not isinstance(node, Mapping)
-                or node.get("resource_type") not in BUILT_KINDS
-            ):
+            kind = node.get("resource_type") if isinstance(node, Mapping) else None
+            if kind not in (COMPARED_KINDS if semantic else BUILT_KINDS):
                 continue
             if root is not None and node.get("package_name") != root:
                 continue
-            side.disabled.add(manifest_node_label(str(unique_id), dict(node)).lower())
+            node_id = (
+                semantic_id(str(kind), str(node.get("name")))
+                if kind in SEMANTIC_KINDS
+                else manifest_node_label(str(unique_id), dict(node))
+            )
+            side.disabled.add(node_id.lower())
     if root is None:
         side.limits.append(
             "the manifest names no project, so every package's nodes were compared "
@@ -576,6 +659,16 @@ def from_manifest(manifest: Mapping[str, Any], project: str | None = None) -> Gr
     generated = metadata.get("generated_at") if isinstance(metadata, Mapping) else None
     side.describe = {"kind": "manifest", "generated_at": generated, "project": root}
     return side
+
+
+def _edge_kind(parent_kind: str, child_kind: str) -> str:
+    """An edge's kind as ``explore lineage`` names a manifest's."""
+
+    if child_kind == "metric":
+        return "metric_input"
+    if child_kind == "semantic_model":
+        return "semantic_model"
+    return "source" if parent_kind == "source" else "ref"
 
 
 _NODE_PREFIXES = {"model.", "seed.", "snapshot.", "source."}
@@ -816,10 +909,13 @@ def _side_edges(
 
 
 def _built(side: GraphSide) -> dict[str, tuple[str, str, str]]:
+    """The project's nodes a side lists, of every kind both sides compare: what
+    dbt builds, and the semantic models and metrics (on a graph file, none)."""
+
     return {
         key: entry
         for key, entry in side.nodes.items()
-        if entry[1] in BUILT_KINDS and entry[2] == "project"
+        if entry[1] in COMPARED_KINDS and entry[2] == "project"
     }
 
 
@@ -1067,7 +1163,7 @@ def compare_project(
     ids = NodeIds.from_files(files, view.model_paths, package=view.project_name)
     if manifest is not None:
         ids = ids.merge(NodeIds.from_manifest(manifest))
-    index_side = from_index(index)
+    index_side = from_index(index, semantic=graph is None)
     limits: list[str] = []
     if graph is None and manifest is not None:
         other = from_manifest(manifest, view.project_name)
