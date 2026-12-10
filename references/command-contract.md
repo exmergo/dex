@@ -130,7 +130,9 @@ dex feedback [--command <sub>]    -> what a bug report needs: data.environment (
                                      the same prefilled bug link, never the error text
 dex connect test                  -> {capabilities, dialect, read_only: true,
                                      lock_scope: how far the store's spend lock
-                                     reaches, so how far the cumulative ceiling binds}
+                                     reaches, so how far the cumulative ceiling binds;
+                                     DuckDB's capabilities carry concurrent_writers: 1,
+                                     the one writer an orchestrator's pool is held to}
 dex config get [key]              -> the effective value of every setting, or of those
                                      under key, as flat rows under data.settings: value,
                                      source (file, default, derived, or environment), the

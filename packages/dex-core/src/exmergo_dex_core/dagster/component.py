@@ -61,6 +61,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -79,6 +80,7 @@ from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
 from ..config import CONFIG_FILE, DEX_DIR, DexConfig, is_env_name, load_config
+from ..connect import writer_limit
 from ..errors import DexError
 from ..orchestration_schedule import (
     SCHEDULE_FILE,
@@ -140,6 +142,80 @@ ORCHESTRATOR_ENV = "ORCHESTRATOR"
 JOB_RUN_ID_ENV = "JOB_RUN_ID"
 
 _LOG = logging.getLogger(__name__)
+
+#: The pool a project's dbt runs join where neither the component's ``op.pool``
+#: nor ``orchestration.pool.name`` names one (#1753).
+POOL_PREFIX = "dex/"
+
+
+class DexPoolError(DexComponentError):
+    """A run refused before dbt started, because the instance does not hold
+    the concurrency pool's limit the connector or the project requires (#1753).
+    The message names the pool, the limit and the command that sets it."""
+
+
+@dataclass(frozen=True)
+class PoolPolicy:
+    """The concurrency pool the dbt assets join, and the most runs of it that
+    may run dbt at once (``None``: the instance decides, Dex checks nothing).
+
+    ``name_from`` says where the name came from (``op``, ``config`` or
+    ``connector``) and ``limit_from`` the limit (``connector``, ``config`` or
+    ``None``)."""
+
+    name: str
+    limit: int | None
+    name_from: str
+    limit_from: str | None
+
+    def as_graph(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "limit": self.limit,
+            "name_from": self.name_from,
+            "limit_from": self.limit_from,
+        }
+
+
+def pool_policy(op_pool: str | None, config: DexConfig) -> PoolPolicy:
+    """The pool derived from the connector (#1753): ``op.pool`` where the
+    component sets one, else ``orchestration.pool.name``, else
+    ``dex/<connector>``; held to the connector's writer limit (one on DuckDB),
+    else to ``orchestration.pool.limit``, else to nothing."""
+
+    configured = config.orchestration.pool
+    if op_pool:
+        name, name_from = op_pool, "op"
+    elif configured.name:
+        name, name_from = configured.name, "config"
+    else:
+        name, name_from = f"{POOL_PREFIX}{config.connector}", "connector"
+    writers = writer_limit(config.connector)
+    limit: int | None
+    capped = configured.limit is not None and writers is not None
+    if writers is not None and not (capped and configured.limit < writers):
+        limit, limit_from = writers, "connector"
+    elif configured.limit is not None:
+        limit, limit_from = configured.limit, "config"
+    else:
+        limit, limit_from = None, None
+    return PoolPolicy(name, limit, name_from, limit_from)
+
+
+# A process-wide semaphore per pool, for an instance whose storage holds no
+# pool limits (an ephemeral instance, which lives in one process): there the
+# runs that could overlap are this process's own.
+_PROCESS_POOLS: dict[tuple[str, int], threading.BoundedSemaphore] = {}
+_PROCESS_POOLS_GUARD = threading.Lock()
+
+
+def _process_pool(name: str, limit: int) -> threading.BoundedSemaphore:
+    with _PROCESS_POOLS_GUARD:
+        key = (name, limit)
+        if key not in _PROCESS_POOLS:
+            _PROCESS_POOLS[key] = threading.BoundedSemaphore(limit)
+        return _PROCESS_POOLS[key]
+
 
 #: The environment variable that pins values-free mode for every Dex call.
 RESULT_MODE_ENV = "DEX_RESULT_MODE"
@@ -451,6 +527,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
             )
         self._schedule_file = read_schedule(self.schedule)
         self._config = config
+        self._pool = pool_policy(self.op.pool if self.op is not None else None, config)
         self._root = root
         self._mode = mode
         self.project = DbtProjectArgsManager(replace(manager.args, target=target))
@@ -520,8 +597,82 @@ class DexDbtProjectComponent(DbtProjectComponent):
         """
 
         self._stamp_commit(context)
-        with _job_environment(context.run_id):
+        with self._pool_held(context), _job_environment(context.run_id):
             yield from super().execute(context, dbt)
+
+    # --- the concurrency pool ---------------------------------------------------------
+
+    def _get_op_spec(self, project: DbtProject) -> Any:
+        """The stock op, in the pool derived from the connector (#1753)."""
+
+        spec = super()._get_op_spec(project)
+        pool = getattr(self, "_pool", None)
+        if pool is None or spec.pool == pool.name:
+            return spec
+        return spec.model_copy(update={"pool": pool.name})
+
+    @contextmanager
+    def _pool_held(self, context: dg.AssetExecutionContext) -> Iterator[None]:
+        """dbt starts only once the pool's limit is known to hold (#1753).
+
+        Dagster claims the pool's slot before the step starts, from the limit
+        the instance holds; Dex checks that limit here, before dbt starts. An
+        instance holding no limit for the pool, or a larger one than the
+        connector or the project allows, refuses the run, naming the command
+        that sets it. Under op granularity (Dagster's default) the run must
+        also hold one of the pool's slots, which is the claim itself. On an
+        instance whose storage keeps no pool limits (an ephemeral instance, in
+        one process), the runs that could overlap are this process's, and a
+        process-wide semaphore of the same size holds them apart.
+
+        The pool complements the store's spend lock and never replaces it: a
+        CLI run, or a run outside the pool, still takes the store's lock.
+        """
+
+        pool = getattr(self, "_pool", None)
+        if pool is None or pool.limit is None:
+            yield
+            return
+        instance = context.instance
+        storage = instance.event_log_storage
+        if not storage.supports_global_concurrency_limits:
+            semaphore = _process_pool(pool.name, pool.limit)
+            with semaphore:
+                yield
+            return
+        info = storage.get_concurrency_info(pool.name)
+        held = info.limit
+        why = (
+            "the connector"
+            if pool.limit_from == "connector"
+            else "orchestration.pool.limit"
+        )
+        if held is None or held > pool.limit:
+            current = "no limit" if held is None else f"a limit of {held}"
+            raise DexPoolError(
+                f"the Dagster instance holds {current} for the pool '{pool.name}', "
+                f"and {why} allows {pool.limit} dbt run"
+                f"{'s' if pool.limit != 1 else ''} at once"
+                + (
+                    " (a DuckDB file takes one writer)"
+                    if pool.limit_from == "connector"
+                    else ""
+                )
+                + "; dbt was not started. Set it with "
+                f"`dagster instance concurrency set {pool.name} {pool.limit}`"
+            )
+        granularity = getattr(
+            instance.get_concurrency_config().pool_config, "pool_granularity", None
+        )
+        if getattr(granularity, "value", granularity) != "run" and (
+            context.run_id not in info.active_run_ids
+        ):
+            raise DexPoolError(
+                f"this run holds no slot of the pool '{pool.name}', so nothing "
+                "keeps another run's dbt from overlapping it; dbt was not started. "
+                "Run it through a Dagster instance that claims the pool's slots"
+            )
+        yield
 
     def _stamp_commit(self, context: dg.AssetExecutionContext) -> None:
         if COMMIT_TAG in context.run.tags:
@@ -803,6 +954,8 @@ class DexDbtProjectComponent(DbtProjectComponent):
             "assets": sorted(assets, key=lambda a: a["key"]),
             "sources": sorted(sources, key=lambda s: s["key"]),
             "jobs": [job.text for job in self._schedule_file.jobs],
+            # The concurrency pool the dbt assets join (#1753).
+            "pool": self._pool.as_graph(),
         }
 
     def _write_graph(

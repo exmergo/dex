@@ -24,6 +24,8 @@ from .component import (  # noqa: E402 - the extra is checked before Dagster is 
     GRAPH_FILE,
     DexComponentError,
     DexDbtProjectComponent,
+    DexPoolError,
+    PoolPolicy,
 )
 
 __all__ = [
@@ -32,4 +34,6 @@ __all__ = [
     "GRAPH_FILE",
     "DexComponentError",
     "DexDbtProjectComponent",
+    "DexPoolError",
+    "PoolPolicy",
 ]

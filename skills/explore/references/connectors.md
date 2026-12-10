@@ -130,6 +130,11 @@ orchestrator run in development from that checkout included, counts against the
 same day. Another repository on the machine has its own ledger and its own day. `none` means the store has no lock and the
 ceiling is advisory; `null` means the store declares no reach it can back.
 
+On DuckDB, `connect test` also reports `data.concurrent_writers: 1`: a
+DuckDB file takes one writer, so a second dbt run writing at once fails on the
+file's lock. The Dex Dagster component holds its dbt runs' pool to that
+number, and the store's spend lock still applies beside it.
+
 ### BigQuery reserve
 
 A BigQuery profiling estimate holds a 10 MB floor per table for each escalation

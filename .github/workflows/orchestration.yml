@@ -19,6 +19,8 @@ name: Orchestration
 #   - transform/classify.py, which the hostile-input tests (#1743) exercise;
 #   - demo/: the warehouse and dbt project the fixture is built from;
 #   - config.py, which reads the orchestration block the fixture writes;
+#   - connect.py, whose writer limit the component's concurrency pool is
+#     held to (#1753);
 #   - maintain/dagster_runs.py, the run-history reader (#1731), and readings.py,
 #     the typed counts it returns, which the fixture's served instance proves;
 #   - maintain/dagster_incidents.py, which turns that read into incident
@@ -43,6 +45,7 @@ on:
       - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
       - "packages/dex-core/src/exmergo_dex_core/demo/**"
       - "packages/dex-core/src/exmergo_dex_core/config.py"
+      - "packages/dex-core/src/exmergo_dex_core/connect.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/dagster_runs.py"
       - "packages/dex-core/src/exmergo_dex_core/maintain/dagster_incidents.py"
       - "packages/dex-core/src/exmergo_dex_core/readings.py"
