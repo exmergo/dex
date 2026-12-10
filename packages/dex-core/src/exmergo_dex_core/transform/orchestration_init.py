@@ -47,7 +47,7 @@ import sys
 import tomllib
 import unicodedata
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -204,6 +204,8 @@ class OrchestrationScaffold:
     #: The proposed keys are for a person to add: ``dex config set`` refuses
     #: to edit this config (it holds an anchor or alias).
     by_hand: bool = False
+    #: The component's ``defs.yaml``, repository-relative.
+    component_file: str = ""
 
     @property
     def command(self) -> str | None:
@@ -226,7 +228,7 @@ class OrchestrationScaffold:
             "path": self.path,
             "package": self.package,
             "package_renamed": self.renamed,
-            "component": f"{self.path}/{self._component_file()}",
+            "component": self.component_file,
             "target": self.target,
             "schedule": self.schedule,
             "created": list(self.files),
@@ -238,15 +240,6 @@ class OrchestrationScaffold:
                 "by_hand": self.by_hand,
             },
         }
-
-    def _component_file(self) -> str:
-        defs = next(
-            (rel for rel in self.files if rel.endswith("/defs.yaml")),
-            None,
-        )
-        if defs is not None:
-            return PurePosixPath(defs).relative_to(self.path).as_posix()
-        return f"src/{self.package}/defs/{self.component}/defs.yaml"
 
 
 # --- where it writes ---------------------------------------------------------------
@@ -434,7 +427,7 @@ def _orchestration_written(config: Any) -> dict[str, Any]:
     """The ``orchestration.vendor`` and ``orchestration.path`` the committed
     config writes, as it reads them."""
 
-    if config is None or "orchestration" not in config.model_fields_set:
+    if "orchestration" not in config.model_fields_set:
         return {}
     block = config.orchestration
     written: dict[str, Any] = {}
@@ -459,7 +452,7 @@ def prepare(
     repository."""
 
     root = Path(root)
-    path = config.orchestration.path if config is not None else "orchestration"
+    path = config.orchestration.path
     written = _orchestration_written(config)
     location = _inside(root, path)
     if location.exists() and not location.is_dir():
@@ -500,7 +493,10 @@ def prepare(
         scaffold.package = existing["root_module"]
         folder = f"{_defs_folder(root, path, existing)}/{component}"
         _component_folder_refusal(root, folder)
-        scaffold.files[f"{folder}/defs.yaml"] = _defs_yaml(project_rel, target["value"])
+        scaffold.component_file = f"{folder}/defs.yaml"
+        scaffold.files[scaffold.component_file] = _defs_yaml(
+            project_rel, target["value"]
+        )
         if not (root / path / SCHEDULE_FILE).exists():
             scaffold.schedule = "absent"
             scaffold.warnings.append(
@@ -516,6 +512,7 @@ def prepare(
         src = f"{path}/src/{package}"
         folder = f"{src}/defs/{component}"
         _component_folder_refusal(root, folder)
+        scaffold.component_file = f"{folder}/defs.yaml"
         planned = {
             f"{path}/pyproject.toml": _pyproject(
                 package, requirement(connector, version)
@@ -579,11 +576,9 @@ def _anchored_config(root: Path) -> bool:
     from ..yaml_spans import uses_anchors_or_aliases
 
     location = root / ".dex" / "config.yml"
-    try:
-        text = location.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
+    if not location.is_file():
         return False
-    return uses_anchors_or_aliases(text)
+    return uses_anchors_or_aliases(location.read_bytes().decode("utf-8", "replace"))
 
 
 def write(root: Path, scaffold: OrchestrationScaffold) -> None:

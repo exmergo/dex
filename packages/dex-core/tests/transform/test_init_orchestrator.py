@@ -118,6 +118,10 @@ def test_the_flag_alone_scaffolds_around_the_existing_dbt_project(tmp_path, caps
     assert report["package"] == "analytics"
     assert report["schedule"] == "created"
     assert report["found"] == []
+    # The connector the config commits names the dbt adapter's extra.
+    assert data["connector"] == "duckdb" and data["connector_source"] == "config"
+    pyproject = (tmp_path / "orchestration/pyproject.toml").read_text("utf-8")
+    assert '"exmergo-dex-core[dagster,duckdb]' in pyproject
 
 
 def test_the_flag_alone_with_no_dbt_project_is_refused(tmp_path, capsys):
@@ -233,6 +237,8 @@ def test_only_dagster_is_accepted_and_the_refusal_names_it(tmp_path, capsys, val
     assert rc != 0
     assert envelope["reason"] == "request"
     assert envelope["errors"][0].startswith("--orchestrator takes dagster;")
+    shown = "an empty value" if not value else f"'{value}'"
+    assert f"; {shown} is not an orchestrator" in envelope["errors"][0]
     assert _tree(tmp_path) == before
 
 
@@ -406,6 +412,17 @@ def test_adoption_refuses_a_project_file_that_is_not_a_dg_project(tmp_path, caps
     assert _tree(tmp_path) == before
 
 
+def test_adoption_refuses_a_project_file_that_is_not_toml(tmp_path, capsys):
+    _dbt_project(tmp_path, config=_adopting())
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "orchestration/pyproject.toml").write_text(
+        "[tool.dg\n", encoding="utf-8"
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "cannot be read as TOML" in envelope["errors"][0]
+
+
 def test_adoption_without_a_schedule_file_says_the_component_will_not_load(
     tmp_path, capsys
 ):
@@ -495,6 +512,23 @@ def test_the_package_is_a_valid_identifier_that_shadows_nothing(
     assert found not in scaffold_mod.CODE_LOCATION_MODULES
 
 
+@pytest.mark.parametrize("name", ["dagster", "dbt", "yaml", "exmergo_dex_core"])
+def test_the_code_locations_own_modules_are_shadowed_with_nothing_installed(
+    monkeypatch, name
+):
+    """The deployment that runs the code location has the `[dagster]` extra
+    whatever the environment that scaffolds it has installed."""
+
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "packages_distributions", lambda: {})
+    assert scaffold_mod.package_name(name) == (
+        f"{name}_orchestration",
+        "shadows_module",
+    )
+    assert scaffold_mod.package_name("analytics") == ("analytics", None)
+
+
 def test_a_renamed_package_is_reported_and_used_throughout(tmp_path, capsys):
     _dbt_project(tmp_path, name="dbt")
     rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
@@ -509,6 +543,17 @@ def test_a_renamed_package_is_reported_and_used_throughout(tmp_path, capsys):
     assert (
         tmp_path / "orchestration/src/dbt_orchestration/defs/dbt_orchestration"
     ).is_dir()
+
+
+def test_a_dbt_project_that_is_not_yaml_is_refused(tmp_path, capsys):
+    _dbt_project(tmp_path)
+    (tmp_path / "analytics/dbt_project.yml").write_text(
+        "name: [unclosed\n", encoding="utf-8"
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "dbt_project.yml cannot be read" in envelope["errors"][0]
+    assert not (tmp_path / "orchestration").exists()
 
 
 def test_a_dbt_project_with_no_name_is_refused(tmp_path, capsys):
@@ -782,6 +827,9 @@ def test_the_scaffolds_defs_yaml_reads_as_declarative(tmp_path, capsys, prod):
     assert envelope["data"]["orchestration"]["target"]["source"] == (
         "dbt_prod_target" if prod else "environment"
     )
+    # Where it reads DBT_TARGET, the deployment is told to set it.
+    warned = any("a deployment sets DBT_TARGET" in w for w in envelope["warnings"])
+    assert warned is (prod is None)
 
 
 @pytest.mark.parametrize(
@@ -1068,6 +1116,26 @@ def test_an_orchestration_folder_linked_into_dex_state_is_refused(tmp_path, caps
     assert not list((tmp_path / ".dex" / "inner").iterdir())
 
 
+def test_a_folder_inside_the_project_linked_out_of_the_repository_is_refused(
+    tmp_path, capsys
+):
+    """The folder itself is inside the repository; its `src` is a link out of
+    it. Every file is checked, not only the folder."""
+
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _dbt_project(repo)
+    (repo / "orchestration").mkdir()
+    _symlink(repo / "orchestration" / "src", outside)
+    before = _tree(repo)
+    rc, envelope = _init(repo, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "outside the repository" in envelope["errors"][0]
+    assert not list(outside.iterdir())
+    assert _tree(repo) == before
+
+
 def test_an_orchestration_path_that_is_a_file_is_refused(tmp_path, capsys):
     _dbt_project(tmp_path)
     (tmp_path / "orchestration").write_text("", encoding="utf-8")
@@ -1146,3 +1214,9 @@ def test_a_path_too_long_is_named():
 
     assert scaffold_mod._too_long(OSError(errno.ENAMETOOLONG, "File name too long"))
     assert not scaffold_mod._too_long(OSError(13, "Permission denied"))
+    # Windows reports a path past its limit as a missing path (3) or a bad
+    # name (206), not as ENAMETOOLONG.
+    for code in (3, 206):
+        windows = OSError(2, "The system cannot find the path specified")
+        windows.winerror = code
+        assert scaffold_mod._too_long(windows)
