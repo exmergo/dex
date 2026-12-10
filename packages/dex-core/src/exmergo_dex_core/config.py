@@ -790,6 +790,9 @@ class MotherDuckTarget(BaseModel):
     ``instance`` is the size of the instance Dex's token runs on (the
     read-scaling size for a read-scaling token), declared because a
     read-scaling token cannot discover it; it decides how a command is priced.
+    ``read_from`` is where ``explore`` and ``maintain`` read: ``live`` (the
+    default) is MotherDuck, priced; ``mirror`` is the local copy, free and as
+    old as its last refresh. dbt runs on the mirror under either.
     """
 
     database: str
@@ -805,6 +808,7 @@ class MotherDuckTarget(BaseModel):
     memory_limit: str = "2GB"
     threads: int = 4
     mirror: MotherDuckMirror | None = None
+    read_from: Literal["live", "mirror"] = "live"
 
     @model_validator(mode="after")
     def _check_target(self) -> MotherDuckTarget:

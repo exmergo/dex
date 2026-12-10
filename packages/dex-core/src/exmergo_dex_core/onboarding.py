@@ -1342,9 +1342,8 @@ def _verify(
         )
         return
 
-    adapter_module = (
-        "clickhouse" if config.connector == "clickhouse" else config.connector
-    )
+    # A MotherDuck project builds with dbt-duckdb, into the local mirror (#822).
+    adapter_module = "duckdb" if config.connector == "motherduck" else config.connector
     try:
         dbt_installed = (
             importlib.util.find_spec(f"dbt.adapters.{adapter_module}") is not None

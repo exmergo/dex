@@ -59,6 +59,7 @@ VALID_CONNECTORS = (
     "redshift",
     "clickhouse",
     "trino",
+    "motherduck",
 )
 
 
@@ -316,6 +317,7 @@ _INIT_CONFIG_FIELDS: dict[str, tuple[str, ...]] = {
     "redshift": ("dev",),
     "clickhouse": ("dev",),
     "trino": ("dev",),
+    "motherduck": ("dev",),
 }
 
 
@@ -760,6 +762,14 @@ def identity_notes(connector: str, config: DexConfig, root: Path) -> list[str]:
     from ..connect import CredentialDiscoveryError
 
     target = getattr(config, connector, None)
+    if connector == "motherduck" and target is not None:
+        return [
+            f"dbt builds into the local mirror ({target.mirror_relative}), schema "
+            f"{target.dev}, never on MotherDuck. Run `dex mirror` to see what the "
+            "copy costs, then `dex mirror --confirm` to write it, before the "
+            "first `transform build --target dev`; a later refresh drops what "
+            "dbt built there, so build again after one"
+        ]
     if connector not in ("postgres", "redshift") or target is None or not target.user:
         return []
     try:
@@ -1333,6 +1343,66 @@ def _trino_profile(
     )
 
 
+def _motherduck_profile(
+    project_name: str,
+    path: str | None,
+    config: DexConfig,
+    root: Path,
+    project_dir: str = ".",
+) -> str:
+    """A single dbt-duckdb ``dev`` target on the local mirror of the configured
+    MotherDuck database, building into ``motherduck.dev``.
+
+    dbt never builds on MotherDuck: the output is ``type: duckdb`` on the file
+    `dex mirror` writes, whose name makes dbt's ``database`` the live
+    database's, so a model's three-part name is the same in both places. The
+    profile names no ``md:`` target and no token, and Dex withholds the token
+    from every dbt child it starts. The file need not exist yet; the build's
+    preflight names `dex mirror` while it does not."""
+
+    target = config.motherduck
+    if target is None:
+        raise InitError(
+            "no MotherDuck database to wire the dev target to: name it first with "
+            "`dex config set connector motherduck motherduck.database <name> "
+            "motherduck.schemas '[main]' --confirm`, then run this again"
+        )
+    if path:
+        raise InitError(
+            "--path does not apply to the motherduck connector: dbt builds into "
+            "the local mirror, motherduck.mirror.path in .dex/config.yml "
+            f"(default .dex/mirror/{target.database}.duckdb)"
+        )
+    dev = target.dev or "dbt_dev"
+    if dev.lower() in {schema.lower() for schema in target.schemas}:
+        raise InitError(
+            f"the dev schema {dev} is also a source in motherduck.schemas; dbt "
+            "builds must write where dex does not read (set motherduck.dev to a "
+            "schema of its own). A refresh of the mirror would also replace it"
+        )
+    if target.dev != dev:
+        config.motherduck = target.model_copy(update={"dev": dev})
+    root_resolved = root.resolve()
+    mirror = root_resolved / target.mirror_relative
+    return yaml.safe_dump(
+        {
+            project_name: {
+                "target": "dev",
+                "outputs": {
+                    "dev": {
+                        "type": "duckdb",
+                        "path": _relative_to_project(
+                            mirror, root_resolved / project_dir
+                        ),
+                        "schema": dev,
+                    }
+                },
+            }
+        },
+        sort_keys=False,
+    )
+
+
 _PROFILE_RENDERERS: dict[
     str, Callable[[str, str | None, DexConfig, Path, str], str]
 ] = {
@@ -1344,6 +1414,7 @@ _PROFILE_RENDERERS: dict[
     "redshift": _redshift_profile,
     "clickhouse": _clickhouse_profile,
     "trino": _trino_profile,
+    "motherduck": _motherduck_profile,
 }
 
 

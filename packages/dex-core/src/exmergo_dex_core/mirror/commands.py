@@ -368,21 +368,16 @@ def _narrowed(target: Any, scopes: list[str] | None) -> list[str]:
 
 
 def _billed(seconds: float, instance: str) -> float:
-    """What one copy statement bills, from its measured wall time: on a pulse
-    instance at least one CU-second per query."""
+    """What one copy statement bills, from its measured wall time."""
 
-    if instance == "pulse":
-        return max(pricing.PULSE_STATEMENT_MINIMUM_SECONDS, seconds)
-    return seconds
+    return pricing.billed(seconds, instance)
 
 
 def _tail_seconds(target: Any) -> float:
     """What a wall-clock instance bills after the statements at the least: its
     cooldown. Held out of every copy's cap. Pulse has none."""
 
-    if target.instance == "pulse":
-        return 0.0
-    return float(pricing.cooldown_for(target.instance, target.cooldown_seconds))
+    return pricing.tail_seconds(target.instance, target.cooldown_seconds)
 
 
 def _bill_tail(gate: Any, target: Any, spent: float) -> None:
@@ -391,14 +386,7 @@ def _bill_tail(gate: Any, target: Any, spent: float) -> None:
     minimum. Stated as ledger lines of their own, as the estimate states them,
     on success and on failure alike. A pulse instance bills neither."""
 
-    if target.instance == "pulse":
-        return
-    tail = _tail_seconds(target)
-    if tail:
-        gate.record_billed(tail, job_id=pricing.COOLDOWN_LINE)
-    short = pricing.WALL_CLOCK_MINIMUM_SECONDS - (spent + tail)
-    if short > 0:
-        gate.record_billed(short, job_id=pricing.MINIMUM_LINE)
+    pricing.bill_tail(gate, target.instance, target.cooldown_seconds, spent)
 
 
 def _pii_columns(engine: Any, identifiers: set[str]) -> list[dict[str, str]]:
