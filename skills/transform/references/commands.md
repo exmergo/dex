@@ -462,7 +462,8 @@ is the team's own and a second eject is refused. Repo-only and free.
 - The eject kind (`orchestration_eject`) is admitted on this route only:
   `transform plan` refuses it.
 
-The full contract: `references/orchestration.md`, "Ejecting the component".
+The module, once applied, is the team's own: Dex no longer writes it, and
+`dex_schedule.yml` stays Dex's to derive.
 
 ## `transform graph-check [--graph-file <f>] [--full]`
 

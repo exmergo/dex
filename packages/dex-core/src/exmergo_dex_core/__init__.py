@@ -95,6 +95,7 @@ _EXPORTS = {
     "DexEngine": "engine",
     "DexComponentError": "orchestration_templates",
     "DexError": "errors",
+    "EjectError": "transform.orchestration_eject",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
     "ElementaryLayoutError": "maintain.elementary_layouts",
@@ -282,6 +283,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .transform.evidence import BuildEvidenceError
     from .transform.expected_change import ExpectationError
     from .transform.model_versions import ModelVersionError
+    from .transform.orchestration_eject import EjectError
     from .transform.package_repair import RepairRefusedError
     from .transform.plans import PlanError, PlanNotFoundError
     from .transform.portable import PlanDigestMismatchError, PlanDocumentError
@@ -342,6 +344,7 @@ __all__ = [
     "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
+    "EjectError",
     "ElementaryLayoutError",
     "ElementaryReadError",
     "ExpectationError",

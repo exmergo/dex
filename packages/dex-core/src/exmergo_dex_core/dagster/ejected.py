@@ -34,6 +34,7 @@ from dagster_dbt import (
     DbtProject,
 )
 
+from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.orchestration_schedule import (
     SCHEDULE_FILE,
     ScheduleEntry,
@@ -45,7 +46,7 @@ from exmergo_dex_core.orchestration_schedule import (
 COMMIT_TAG = "dex/git-sha"
 
 
-class ScheduleRefusedError(ValueError):
+class ScheduleRefusedError(DexError):
     """`dex_schedule.yml` names something this dbt project cannot apply."""
 
 

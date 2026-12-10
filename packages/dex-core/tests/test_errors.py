@@ -157,6 +157,9 @@ INTERNAL_REFUSALS = {
     # An envelope-layer invariant, raised at the CLI boundary rather than
     # returned from the engine.
     "SanitizationError",
+    # Raised in the team's own Dagster process by the module `transform
+    # orchestration eject` writes, when it loads, never by the engine (#1751).
+    "ScheduleRefusedError",
     # `dex config set` or `unset` refusing a change that would break the file.
     # The config verbs run before any engine exists and have no DexEngine method,
     # so a host never reaches it; it is a RequestError, which a host does import.
