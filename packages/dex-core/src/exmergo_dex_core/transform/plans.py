@@ -548,6 +548,17 @@ def plan(
         return cached[0]
 
     for edit in edits:
+        # The eject's kind is the orchestration target's alone, whichever format
+        # branch would read it below (#1751): no other route authors Python in
+        # an orchestration project or deletes a file by that kind.
+        if (edit.kind is EditKind.ORCHESTRATION_EJECT) != (
+            edit_target == "orchestration"
+        ):
+            raise PlanError(
+                f"{edit.path}: an `orchestration_eject` edit is written only by "
+                "`dex transform orchestration eject`, and that plan holds no other "
+                "kind"
+            )
         # Containment is checked at plan time as well as at write time, so a bad
         # path is refused before it ever becomes a stored proposal. Which surface
         # it is checked against is the format's to say; that it is checked at all
@@ -783,6 +794,17 @@ def apply(
         result = project_format.write_edits(
             list(stored.edits), project, confirmed=confirmed
         )
+    if (
+        stored.edit_target == "orchestration"
+        and stored.applied_at is None
+        and not result.written
+        and not result.conflicts
+        and not result.diffs
+    ):
+        # A retry after an apply that wrote every file but was not recorded: the
+        # tree already is the plan, so it is settled rather than left pending.
+        stored.applied_at = datetime.now(UTC).isoformat()
+        store.save_plan(stored)
     if result.written:
         # The first apply's preimages only: a confirmed re-apply over a human
         # edit would otherwise record that edit as the tree before the plan.

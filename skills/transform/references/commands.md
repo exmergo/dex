@@ -450,15 +450,18 @@ project's root. Apply it with `transform apply <plan-id>`; after that the module
 is the team's own and a second eject is refused. Repo-only and free.
 
 - `data.eject` leads: the `component`, the file `removed`, the `module`, the
-  `marker`, the `environment` variables the module reads, and what is `carried`
+  `marker`, the `schedule` as the component names it, the `environment`
+  variables the module reads, and what is `carried`
   and `not_carried` (diagnosis sensor, graph file, values-free engine, template
   rule) with why. Relay `not_carried` to the person: the eject gives them up.
 - A refusal carries `data.code`: `several_components` asks for `--component
   <folder>` (relative to the orchestration project); `unsupported_attribute`
-  names a component attribute the eject cannot write as the same Python, which
-  the person removes from `defs.yaml` and writes into the module after the eject;
-  `dev_target`, `no_target` and `no_schedule` are a component that would not
-  load. Never edit `defs.yaml` or write the module by hand to get past one.
+  names a component attribute the eject cannot write as the same Python. That
+  one is the person's to settle, not yours: they may take the attribute out of
+  `defs.yaml` themselves, eject, and write its behaviour into the module
+  afterwards. `dev_target`, `no_target` and `no_schedule` are a component that
+  would not load. Do not edit `defs.yaml` or write the module yourself to get
+  past any refusal.
 - The eject kind (`orchestration_eject`) is admitted on this route only:
   `transform plan` refuses it.
 

@@ -279,7 +279,9 @@ schedule file's digest. Text as written, never a parsed condition or policy, so
 the file cannot become a second reader that disagrees with the first, and a
 plan reads it with no Dagster import and no connection. It is rewritten only
 when it changes, and a write that fails (a read-only file system in a deployed
-code location) is logged as a warning and never stops the load.
+code location) is logged as a warning and never stops the load. Once the project
+is ejected (`dex_ejected.yml` at its root) nothing writes it, so `maintain
+incidents` does not read the one left behind (`graph: ejected`, with a warning).
 
 **What it never does:** derive anything at load, call a Dex write verb, or read
 a value from the warehouse.
@@ -455,7 +457,8 @@ dependencies, automation conditions, freshness policies and check blocking as
 the component (`tests/orchestration/test_eject.py`): each entry's condition and
 policy, every dbt test's check blocking on `error` severity, code references on
 (as a dbt component has them), the op named after the dbt project, the refusal
-of a dev target Dex builds into (and of a load naming no target), the
+of a dev target Dex builds into, read from `.dex/config.yml` where the module
+loads as well as the ones the eject read (and of a load naming no target), the
 `dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
 dbt each step starts. The component's `project`, `schedule`, `target`,
 `dbt_executable`, `select`, `exclude` and `selector` are written as the same
@@ -487,7 +490,9 @@ code the template rule refuses, a component file holding another document,
 `include_metadata`, `translation_settings` and the rest; `unsupported_project`
 for a remote project), no component or more than one (`no_component`,
 `several_components`, which `--component <folder>` settles,
-`component_not_found`), a module already at the path (`module_exists`), a
+`component_not_found`; only the component chosen has to load, so another
+component's flaw never blocks naming this one), a module already at the path
+(`module_exists`), a
 `defs.yaml` that changed while the eject read it (`component_changed`), and a
 project already ejected.
 
@@ -497,9 +502,15 @@ plan` refuses the kind wherever it is put, so no other route authors Python in
 an orchestration project. The surface is exactly the three files the plan
 names, pinned and applied as a semantic document's are: hash-checked and all or
 nothing, so a `defs.yaml` edited after planning is a conflict, never an
-overwrite. The module and marker are written before `defs.yaml` is deleted, and
-a write that fails puts every file back as it was. A path that resolves out of
-the orchestration project through a symlink is refused (`outside_project`). A plan document of an eject (`transform export`) is refused by
+overwrite. The module and marker are written before `defs.yaml` is deleted,
+each to a sibling file first and moved into place, so a failed write leaves no
+partial file; `defs.yaml` is read again just before it is deleted, and one
+edited in that moment is `component_changed`; and a write that fails puts every
+file back as it was. A path that passes through a link inside the orchestration
+project is refused (`linked_path`), as is one that resolves out of it, or an
+orchestration project that no longer resolves inside the checkout
+(`outside_project`), whatever `--confirm` says. A retry over a tree that already
+is the plan records the plan applied. A plan document of an eject (`transform export`) is refused by
 `transform apply --plan-file`, which has no orchestration surface to re-check
 it against. The module's code is the text of
 `exmergo_dex_core/dagster/ejected.py` between its two `ejected` markers, which

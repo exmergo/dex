@@ -185,8 +185,8 @@ def test_the_module_carries_the_translator_and_the_components_paths(tmp_path):
     assert "PROJECT_ROOT = HERE.parents[3]" in module
     assert "REPOSITORY = HERE.parents[4]" in module
     assert "\"\".join((str(PROJECT_ROOT), '/../dbt'))" in module
-    assert "refuse_dev_target('prod', DEV_TARGETS)" in module
-    assert "DEV_TARGETS = frozenset({'dev'})" in module
+    assert "'prod', dev_targets_of(DBT_PROJECT_DIR, EJECTED_DEV_TARGETS)" in module
+    assert "EJECTED_DEV_TARGETS = frozenset({'dev'})" in module
 
 
 def test_an_env_target_reads_the_variable_where_it_runs(tmp_path):
@@ -201,8 +201,11 @@ def test_an_env_target_reads_the_variable_where_it_runs(tmp_path):
     )
     result = DexEngine.from_repo(root).orchestration("eject")
     module = _module(result)
-    assert "refuse_dev_target(os.environ.get('DBT_TARGET'), DEV_TARGETS)" in module
-    assert "DEV_TARGETS = frozenset({'ci', 'dev'})" in module
+    assert (
+        "os.environ.get('DBT_TARGET'), "
+        "dev_targets_of(DBT_PROJECT_DIR, EJECTED_DEV_TARGETS)"
+    ) in module
+    assert "EJECTED_DEV_TARGETS = frozenset({'ci', 'dev'})" in module
     assert result.data()["eject"]["environment"] == ["DBT_TARGET"]
 
 
@@ -256,7 +259,9 @@ def test_a_failed_write_puts_every_file_back(tmp_path, monkeypatch):
     write_text = Path.write_text
 
     def failing(self, *args, **kwargs):
-        if self.name == MARKER_FILE:
+        if MARKER_FILE in self.name:
+            # Part of the marker reaches the disk before the write fails.
+            write_text(self, "version:", encoding="utf-8")
             raise OSError("disk full")
         return write_text(self, *args, **kwargs)
 
@@ -265,7 +270,13 @@ def test_a_failed_write_puts_every_file_back(tmp_path, monkeypatch):
         engine.apply(result.plan_id)
     assert defs.read_bytes() == before
     assert not (defs.parent / EJECTED_MODULE).exists()
-    assert not (root / "orchestration" / MARKER_FILE).exists()
+    assert sorted(p.name for p in (root / "orchestration").iterdir()) == sorted(
+        p.name for p in (root / "orchestration").iterdir() if MARKER_FILE not in p.name
+    )
+    # Nothing is left half written, so the same plan applies once the disk can.
+    monkeypatch.undo()
+    assert engine.apply(result.plan_id).written
+    assert (root / "orchestration" / MARKER_FILE).is_file()
 
 
 def test_a_component_folder_swapped_for_a_symlink_after_planning_is_refused(
@@ -286,7 +297,7 @@ def test_a_component_folder_swapped_for_a_symlink_after_planning_is_refused(
         pytest.skip("this platform cannot create a symlink here")
     with pytest.raises(EjectError) as raised:
         engine.apply(result.plan_id)
-    assert raised.value.code == "outside_project"
+    assert raised.value.code == "linked_path"
     assert (outside / "defs.yaml").is_file()
     assert not (outside / EJECTED_MODULE).exists()
 
@@ -329,6 +340,58 @@ def test_two_components_need_one_named(tmp_path):
     assert _refused(root).code == "several_components"
     result = DexEngine.from_repo(root).orchestration("eject", component=other)
     assert result.data()["eject"]["component"] == other
+
+
+def test_a_flawed_component_does_not_block_naming_another(tmp_path):
+    other = "src/shop_orchestration/defs/finance"
+    root = _repo(tmp_path, extra={other: ["not", "a", "mapping"]})
+    result = DexEngine.from_repo(root).orchestration("eject", component=COMPONENT)
+    assert result.data()["eject"]["component"] == COMPONENT
+    assert _refused(root, component=other).code == "unreadable_component"
+
+
+def test_the_schedule_is_reported_as_the_component_names_it(tmp_path):
+    named = "{{ context.project_root }}/schedules/dex_schedule.yml"
+    root = _repo(
+        tmp_path,
+        {"project": "../dbt", "schedule": named, "target": "prod"},
+    )
+    result = DexEngine.from_repo(root).orchestration("eject")
+    assert result.data()["eject"]["schedule"] == named
+    (marker,) = [d for d in result.diffs if d["path"] == MARKER_FILE]
+    assert "schedules/dex_schedule.yml" in marker["unified"]
+
+
+def test_a_linked_file_in_the_project_is_never_written_through(tmp_path):
+    root = _repo(tmp_path)
+    engine = DexEngine.from_repo(root)
+    result = engine.orchestration("eject")
+    defs = root / "orchestration" / COMPONENT / "defs.yaml"
+    elsewhere = tmp_path / "elsewhere.yaml"
+    elsewhere.write_bytes(defs.read_bytes())
+    defs.unlink()
+    try:
+        defs.symlink_to(elsewhere)
+    except OSError:
+        pytest.skip("this platform cannot create a symlink here")
+    with pytest.raises(EjectError) as raised:
+        engine.apply(result.plan_id)
+    assert raised.value.code == "linked_path"
+    assert elsewhere.is_file()
+
+
+def test_a_retry_over_an_applied_tree_settles_the_plan(tmp_path):
+    root = _repo(tmp_path)
+    engine = DexEngine.from_repo(root)
+    result = engine.orchestration("eject")
+    store = engine.require_full_store("test")
+    engine.apply(result.plan_id)
+    # An apply that wrote every file and was not recorded.
+    stored = store.load_plan(result.plan_id)
+    stored.applied_at = None
+    store.save_plan(stored)
+    engine.apply(result.plan_id)
+    assert store.load_plan(result.plan_id).applied_at is not None
 
 
 @pytest.mark.parametrize(
@@ -409,9 +472,16 @@ def test_a_plan_document_of_an_eject_is_refused_by_the_document_apply(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "path", ["models/x.py", "models/x.sql", "../orchestration/x.py", "x.py"]
+    ("path", "op"),
+    [
+        ("models/x.py", "upsert"),
+        ("models/x.sql", "upsert"),
+        ("../orchestration/x.py", "upsert"),
+        ("x.py", "upsert"),
+        ("dbt_project.yml", "delete"),
+    ],
 )
-def test_the_dbt_route_refuses_the_eject_kind_wherever_it_is_put(tmp_path, path):
+def test_the_dbt_route_refuses_the_eject_kind_wherever_it_is_put(tmp_path, path, op):
     from exmergo_dex_core.edits import EditOp
     from exmergo_dex_core.errors import DexError
     from exmergo_dex_core.storage.base import StoreContext
@@ -427,11 +497,11 @@ def test_the_dbt_route_refuses_the_eject_kind_wherever_it_is_put(tmp_path, path)
     store = build_store("filesystem", StoreContext(repo_root=str(tmp_path), options={}))
     edit = PlanEdit(
         path=path,
-        op=EditOp.UPSERT,
+        op=EditOp(op),
         kind=EditKind.ORCHESTRATION_EJECT,
-        new_content="x = 1\n",
+        new_content="x = 1\n" if op == "upsert" else None,
     )
-    with pytest.raises(DexError):
+    with pytest.raises(DexError, match="orchestration_eject"):
         plans.plan(
             "author Python",
             [edit],

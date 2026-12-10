@@ -52,7 +52,6 @@ from ..edits import (
     content_hash,
 )
 from ..errors import DexError
-from ..orchestration_schedule import SCHEDULE_FILE
 from ..orchestration_templates import (
     DEX_COMPONENT_TYPE,
     attribute_problems,
@@ -267,18 +266,31 @@ class OrchestrationEjectTarget:
             for target, edit in staged:
                 before = target.read_bytes() if target.is_file() else None
                 if edit.op is EditOp.DELETE:
+                    # Read again at the step itself: a defs.yaml edited after
+                    # the check above is a conflict, never a deletion.
+                    # Read as the check above read it, newlines translated.
+                    found = (
+                        content_hash(target.read_text(encoding="utf-8"))
+                        if before is not None
+                        else None
+                    )
+                    if not confirmed and found != edit.old_content_hash:
+                        raise EjectError(
+                            f"{edit.path} changed while the eject was applied; "
+                            "every file was put back, so plan the eject again",
+                            "component_changed",
+                        )
                     target.unlink(missing_ok=True)
                 else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(edit.new_content, encoding="utf-8", newline="\n")
+                    _publish(target, edit.new_content)
                 done.append((target, before))
                 written.append(edit.path)
-        except OSError:
+        except (OSError, UnicodeDecodeError, EjectError):
             for target, before in reversed(done):
                 if before is None:
                     target.unlink(missing_ok=True)
                 else:
-                    target.write_bytes(before)
+                    _publish(target, before)
             raise
         return ApplyResult(written=written, diffs=diffs, conflicts=conflicts)
 
@@ -287,6 +299,15 @@ class OrchestrationEjectTarget:
         that leads out of the orchestration project is refused, so a write never
         lands outside it."""
 
+        current = self.root
+        for part in PurePosixPath(name).parts:
+            current = current / part
+            if current.is_symlink():
+                raise EjectError(
+                    f"'{name}' passes through a link ({part}); the eject writes and "
+                    "deletes only real files, never what a link leads to",
+                    "linked_path",
+                )
         root = self.root.resolve()
         resolved = (root / PurePosixPath(name)).resolve()
         if not resolved.is_relative_to(root):
@@ -298,11 +319,37 @@ class OrchestrationEjectTarget:
         return resolved
 
 
+def _publish(target: Path, content: str | bytes) -> None:
+    """``content`` at ``target`` whole or not at all: written to a sibling
+    first and moved over it, so a failed write leaves no partial file."""
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_name(f".{target.name}.dex-eject")
+    try:
+        if isinstance(content, bytes):
+            staging.write_bytes(content)
+        else:
+            staging.write_text(content, encoding="utf-8", newline="\n")
+        staging.replace(target)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
 def target_for(engine: DexEngine, plan: Any) -> OrchestrationEjectTarget:
     """The surface a stored eject plan applies to: its own edits' paths under
     the orchestration project it recorded."""
 
-    root = Path(engine.require_repo_root("applying an eject plan")) / plan.project_dir
+    repo_root = Path(engine.require_repo_root("applying an eject plan"))
+    root = repo_root / plan.project_dir
+    # Checked again at apply, whatever the plan recorded: confirmation accepts a
+    # human edit, never a write outside the checkout.
+    resolved = root.resolve()
+    if not resolved.is_relative_to(repo_root.resolve()) or not resolved.is_dir():
+        raise EjectError(
+            f"the orchestration project this plan ejects ({plan.project_dir}) no "
+            "longer resolves to a folder inside this checkout",
+            "outside_project",
+        )
     return OrchestrationEjectTarget(
         root=root, paths=tuple(edit.path for edit in plan.edits)
     )
@@ -327,14 +374,18 @@ def read_marker(orchestration_dir: Path) -> dict[str, Any] | None:
 
 
 def _marker_text(
-    component: str, module: str, engine_version: str, carried: Sequence[str]
+    component: str,
+    module: str,
+    schedule: str,
+    engine_version: str,
+    carried: Sequence[str],
 ) -> str:
     document = {
         "version": MARKER_VERSION,
         "ejected_from": DEX_COMPONENT_TYPE,
         "component": component,
         "module": module,
-        "schedule": SCHEDULE_FILE,
+        "schedule": schedule,
         "engine_version": engine_version,
         "carried": list(carried),
         "not_carried": [item["feature"] for item in NOT_CARRIED],
@@ -355,6 +406,8 @@ class _Component:
     defs: str  # the component file, relative to the orchestration project
     text: str
     attributes: Mapping[str, Any]
+    #: Why the file cannot be ejected, raised only if it is the one chosen.
+    problem: EjectError | None = None
 
 
 def _walk(root: Path) -> Iterator[Path]:
@@ -379,6 +432,21 @@ def _components(orchestration_dir: Path) -> list[_Component]:
         if not ours:
             continue
         relative = path.relative_to(orchestration_dir).as_posix()
+        found.append(_read_component(relative, text, documents, ours[0]))
+    return found
+
+
+def _read_component(
+    relative: str,
+    text: str,
+    documents: Sequence[Mapping[str, Any]],
+    ours: Mapping[str, Any],
+) -> _Component:
+    """The component at ``relative``, carrying the reason it cannot be ejected
+    rather than raising it, so another component's flaw never blocks this one."""
+
+    folder = PurePosixPath(relative).parent.as_posix()
+    try:
         if len(documents) > 1:
             raise EjectError(
                 f"{relative} holds {len(documents)} component documents; the eject "
@@ -386,27 +454,23 @@ def _components(orchestration_dir: Path) -> list[_Component]:
                 "document",
                 "several_documents",
             )
-        attributes = ours[0].get("attributes") or {}
+        attributes = ours.get("attributes") or {}
         if not isinstance(attributes, Mapping):
             raise EjectError(
                 f"{relative}: `attributes` is not a mapping", "unreadable_component"
             )
-        for problem in component_file_problems(ours[0], first=True):
+        for problem in component_file_problems(ours, first=True):
             raise EjectError(
                 f"{relative}: the component file holds `{problem.where}`, which the "
                 "Dex component refuses to load; the eject writes only a file that "
                 "loads",
                 f"template_{problem.code}",
             )
-        found.append(
-            _Component(
-                folder=PurePosixPath(relative).parent.as_posix(),
-                defs=relative,
-                text=text,
-                attributes=attributes,
-            )
+    except EjectError as error:
+        return _Component(
+            folder=folder, defs=relative, text=text, attributes={}, problem=error
         )
-    return found
+    return _Component(folder=folder, defs=relative, text=text, attributes=attributes)
 
 
 def _choose(found: list[_Component], named: str | None, where: Path) -> _Component:
@@ -414,7 +478,7 @@ def _choose(found: list[_Component], named: str | None, where: Path) -> _Compone
         wanted = PurePosixPath(named.replace("\\", "/").strip("/")).as_posix()
         for component in found:
             if wanted in (component.folder, component.defs):
-                return component
+                return _usable(component)
         listed = ", ".join(c.folder for c in found) or "none"
         raise EjectError(
             f"--component '{named}' names no Dex component under {where.name}; "
@@ -434,7 +498,13 @@ def _choose(found: list[_Component], named: str | None, where: Path) -> _Compone
             + "); name the one to eject with `--component <folder>`",
             "several_components",
         )
-    return found[0]
+    return _usable(found[0])
+
+
+def _usable(component: _Component) -> _Component:
+    if component.problem is not None:
+        raise component.problem
+    return component
 
 
 # rendering
@@ -679,8 +749,9 @@ HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = {_parent("HERE", depth_to_project)}
 #: The repository, whose HEAD is the commit a run is stamped with.
 REPOSITORY = {_parent("HERE", depth_to_repository)}
-#: The targets Dex builds into, which a deployment never runs on.
-DEV_TARGETS = frozenset({{{dev}}})
+#: The targets Dex built into when this was ejected. A deployment never runs on
+#: them, nor on the dev target .dex/config.yml names when the module loads.
+EJECTED_DEV_TARGETS = frozenset({{{dev}}})
 
 
 def _required_env(name: str) -> str:
@@ -691,9 +762,12 @@ def _required_env(name: str) -> str:
 
 
 SCHEDULE_PATH = HERE / {rendering.schedule}
+DBT_PROJECT_DIR = HERE / {rendering.project_dir}
 DBT_PROJECT = DbtProject(
-    project_dir=HERE / {rendering.project_dir},
-    target=refuse_dev_target({rendering.target}, DEV_TARGETS),
+    project_dir=DBT_PROJECT_DIR,
+    target=refuse_dev_target(
+        {rendering.target}, dev_targets_of(DBT_PROJECT_DIR, EJECTED_DEV_TARGETS)
+    ),
 {project_kwargs})
 DBT_PROJECT.prepare_if_dev()
 
@@ -784,6 +858,8 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
             "module_exists",
         )
     version = __version__
+    # The schedule as the component names it, a template included.
+    schedule = str(chosen.attributes.get("schedule"))
     module = render_module(
         rendering,
         component=chosen.folder,
@@ -814,7 +890,9 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
             path=MARKER_FILE,
             op=EditOp.UPSERT,
             kind=EditKind.ORCHESTRATION_EJECT,
-            new_content=_marker_text(chosen.folder, module_path, version, carried),
+            new_content=_marker_text(
+                chosen.folder, module_path, schedule, version, carried
+            ),
         ),
     ]
     target = OrchestrationEjectTarget(
@@ -827,6 +905,14 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
             f"{chosen.defs} changed while the eject read it; run the eject again",
             "component_changed",
         )
+    # Both files the eject creates are absent in the same read the plan pins.
+    for created in (module_path, MARKER_FILE):
+        if target.pinned_hash(created) is not None:
+            raise EjectError(
+                f"{created} appeared while the eject read the project; the eject "
+                "creates it and never replaces one",
+                "module_exists" if created == module_path else "already_ejected",
+            )
     store = engine.require_full_store("storing an eject plan")
     stored, diffs, warnings = plans_mod.plan(
         f"eject the Dex component {chosen.folder} to Python @dbt_assets",
@@ -849,7 +935,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
             "removed": chosen.defs,
             "module": module_path,
             "marker": MARKER_FILE,
-            "schedule": SCHEDULE_FILE,
+            "schedule": schedule,
             "environment": rendering.reads,
             "carried": carried,
             "not_carried": [dict(item) for item in NOT_CARRIED],

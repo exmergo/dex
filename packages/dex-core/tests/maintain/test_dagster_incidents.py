@@ -685,6 +685,24 @@ def test_a_graph_file_of_the_wrong_shape_is_unreadable_and_the_read_stands(
     assert incident["tests"] == [TEST]
 
 
+def test_an_ejected_project_s_graph_file_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # After an eject nothing writes the graph file, so the one left behind
+    # describes a component that no longer loads (#1751).
+    root = _named_project(tmp_path)
+    folder = root / "orchestration" / "defs"
+    folder.mkdir(parents=True)
+    (folder / GRAPH_FILE).write_text(json.dumps({"assets": []}))
+    (root / "orchestration" / "dex_ejected.yml").write_text("version: 1\n")
+
+    data = _incidents(root, _instance(["SUCCEEDED", "FAILED"]), monkeypatch)
+
+    assert data["sources"]["dagster"]["graph"] == "ejected"
+    [incident] = data["incidents"]
+    assert incident["tests"] == [TEST]
+
+
 # --- dbt's run among Dagster's ------------------------------------------------
 
 

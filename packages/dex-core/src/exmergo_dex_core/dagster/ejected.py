@@ -267,6 +267,23 @@ def refuse_dev_target(target: str | None, dev_targets: frozenset[str]) -> str:
     return target
 
 
+def dev_targets_of(project_dir: Path, ejected: frozenset[str]) -> frozenset[str]:
+    """The targets Dex builds into as the repository says now: ``dev`` and the
+    ``dbt_target`` of the nearest ``.dex/config.yml`` at or above the dbt
+    project, beside the ones the eject read. Where no config is there (an image
+    built without ``.dex/``), the ones the eject read."""
+
+    from exmergo_dex_core.config import CONFIG_FILE, DEX_DIR, load_config
+
+    folder = project_dir.resolve()
+    for candidate in (folder, *folder.parents):
+        if (candidate / DEX_DIR / CONFIG_FILE).is_file():
+            config = load_config(candidate)
+            named = config.dbt_target if config is not None else None
+            return ejected | {"dev", *([named.lower()] if named else [])}
+    return ejected
+
+
 def commit_of(repository: Path) -> str | None:
     """The commit this deployment runs: Dagster+'s `DAGSTER_CLOUD_GIT_SHA`,
     else `git rev-parse HEAD` in the repository, as a hexadecimal object name."""
