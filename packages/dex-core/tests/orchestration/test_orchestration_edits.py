@@ -216,6 +216,22 @@ def test_an_env_template_the_kind_admits_is_rendered_into_the_component(
     assert "stg_orders" in _specs(load_definitions(fixture))
 
 
+def test_a_dex_env_template_the_kind_admits_is_rendered_into_the_component(
+    built, tmp_path, monkeypatch
+):
+    """The other admitted prefix, ``DEX_``, the same way: its value is the
+    component's target."""
+
+    fixture = _copy(built("scheduled"), tmp_path)
+    document = _defs(fixture)
+    document["attributes"]["target"] = "{{ env.DEX_DEPLOY_TARGET }}"
+    content = _dump(document)
+    _declarative(content, DEFS_YAML)
+    _plan_and_apply(fixture, _edit(DEFS_YAML, content))
+    monkeypatch.setenv("DEX_DEPLOY_TARGET", DEPLOY_TARGET)
+    assert "stg_orders" in _specs(load_definitions(fixture))
+
+
 # --- the stale-file check -------------------------------------------------------------
 
 
