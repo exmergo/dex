@@ -996,6 +996,58 @@ def test_the_dbt_project_as_a_plan_leaves_it_never_holds_an_orchestration_file(
     assert after.files[kept].content == view.files[kept].content
 
 
+def test_the_files_a_declaration_reads_after_a_plan_hold_no_orchestration_file(repo):
+    """Declarations read every project file as an earlier plan leaves it, YAML
+    included; the orchestration project's files are not among them."""
+
+    from exmergo_dex_core.dbt_project import load as load_project
+    from exmergo_dex_core.transform.declarations import post_change_files
+
+    view = load_project(repo / "analytics")
+    kept = next(path for path in view.files if path.endswith(".yml"))
+    files = post_change_files(
+        view,
+        [
+            _edit("models/dex_schedule.yml", DBT_SHAPED_SCHEDULE),
+            _edit(kept, None, EditOp.DELETE),
+        ],
+    )
+    assert "models/dex_schedule.yml" not in files
+    assert files[kept] == view.files[kept].content
+
+
+def test_an_orchestration_delete_reaches_no_node_of_the_dbt_project():
+    """A failed prerequisite is `independent` of a plan only where the plan's
+    reach is bounded. Deleting an orchestration file changes no dbt node;
+    deleting a model still can change any."""
+
+    from exmergo_dex_core.transform.prerequisites import _reaches_any_node
+
+    assert _reaches_any_node(_edit(SCHEDULE, None, EditOp.DELETE)) is False
+    assert _reaches_any_node(_edit(SCHEDULE, SCHEDULE_TEXT)) is False
+    model = PlanEdit(
+        path="models/staging/stg_orders.sql",
+        new_content=None,
+        op=EditOp.DELETE,
+        kind=EditKind.MODEL_SQL,
+    )
+    assert _reaches_any_node(model) is True
+
+
+def test_a_schedule_in_a_folder_named_like_a_layer_leaves_its_gitkeep(repo):
+    """`transform init` leaves an empty .gitkeep in each layer folder, and a
+    plan writing the first file into one drops it. An orchestration.path of
+    `models/intermediate` beside the dbt project in `analytics/` is not that
+    folder: the schedule written there leaves the dbt project's keeper."""
+
+    keeper = repo / "analytics/models/intermediate/.gitkeep"
+    keeper.parent.mkdir(parents=True)
+    keeper.write_text("", encoding="utf-8")
+    path = f"{_orchestration_at(repo, 'models/intermediate')}/dex_schedule.yml"
+    planned = _plan(repo, _edit(path, SCHEDULE_TEXT))
+    assert planned.paths == [path]
+
+
 # --- each refusal says which rule refused ---------------------------------------------
 
 

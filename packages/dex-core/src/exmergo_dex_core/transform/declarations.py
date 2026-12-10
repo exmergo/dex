@@ -792,6 +792,8 @@ def post_change_files(view: DbtProjectView, edits: list[PlanEdit]) -> dict[str, 
 
     files = {path: source.content for path, source in view.files.items()}
     for edit in edits:
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            continue  # the orchestration project's file, not this one's (#1721)
         if edit.op is EditOp.DELETE:
             files.pop(edit.path, None)
         elif edit.new_content is not None:

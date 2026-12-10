@@ -1047,7 +1047,9 @@ def _append_scaffold_gitkeep_deletes(
     # replacing content under models/).
     candidate_dirs: set[str] = set()
     for edit in pinned:
-        if edit.op is not EditOp.UPSERT:
+        # An orchestration file is read from the repository root, never inside
+        # the dbt project's models (#1721).
+        if edit.op is not EditOp.UPSERT or edit.kind is EditKind.ORCHESTRATION_YML:
             continue
         parent = PurePosixPath(edit.path).parent.as_posix()
         if parent == "." or not parent.startswith("models/"):
