@@ -12,12 +12,16 @@ never imports it.
 What the copy applies is what :class:`~.component.DexDbtProjectComponent`
 applies, read from the same ``dex_schedule.yml`` through the same reader
 (:func:`exmergo_dex_core.orchestration_schedule.read_schedule`): the conditions,
-the freshness policies, the blocking checks, the commit stamp and the run named
-to dbt. The schedule file stays Dex's, so the copy imports its reader and
-nothing else from Dex.
+the freshness policies, the blocking checks, the owners and groups
+(:class:`Ownership`, #1752), the commit stamp and the run named to dbt. The
+schedule file stays Dex's, so the copy imports its reader, and the error its
+refusals are, and nothing else from Dex.
+
+The component imports :class:`Ownership` from here, so the two apply one rule.
 """
 
 # ejected: begins
+import logging
 import os
 import subprocess
 from collections.abc import Iterator, Mapping
@@ -50,6 +54,113 @@ class ScheduleRefusedError(DexError):
     """`dex_schedule.yml` names something this dbt project cannot apply."""
 
 
+#: What a folder names a group for: what dbt builds. A source keeps its own.
+_FOLDER_GROUPED = ("model", "seed", "snapshot")
+
+_LOG = logging.getLogger(__name__)
+
+
+class Ownership:
+    """Owners from each dbt node's `meta.owner`, and with `group_by_folder` its
+    group from its folder under the model paths (`staging`, `marts`, ...).
+
+    `meta.owner` is an email or `team:<name>`, or a list of them. Dagster's own
+    `meta.dagster.owners` wins over it. An owner Dagster cannot take is left out
+    and logged, so the code location still loads; with none left the node keeps
+    dagster-dbt's owners (its dbt group's owner, if any).
+
+    The folder is the first one under the paths dbt reads the node from, as
+    dagster-dbt's own directory fallback reads it. An explicit
+    `meta.dagster.group` or dbt `group` wins, a node at the top of its paths has
+    no folder, and a folder Dagster cannot take as a group name is logged and
+    left out.
+    """
+
+    def __init__(self, *, group_by_folder: bool = False) -> None:
+        self.group_by_folder = group_by_folder
+        self._logged: set[str] = set()
+
+    def apply(self, spec: dg.AssetSpec, props: Mapping[str, Any]) -> dg.AssetSpec:
+        changes: dict[str, Any] = {}
+        owners = self.owners(props)
+        if owners is not None:
+            changes["owners"] = owners
+        group = self.group(props)
+        if group is not None:
+            changes["group_name"] = group
+        return spec.replace_attributes(**changes) if changes else spec
+
+    def owners(self, props: Mapping[str, Any]) -> list[str] | None:
+        """The owners `meta.owner` declares, or None to keep dagster-dbt's."""
+
+        meta = _meta(props)
+        if (meta.get("dagster") or {}).get("owners"):
+            return None
+        declared = meta.get("owner")
+        if declared is None:
+            return None
+        values = [declared] if isinstance(declared, str) else declared
+        if not isinstance(values, list):
+            self._log(props, "meta.owner is not an owner or a list of owners")
+            return None
+        owners: list[str] = []
+        for value in values:
+            if isinstance(value, str) and _takes(owners=[value]):
+                owners.append(value)
+            else:
+                self._log(
+                    props,
+                    f"meta.owner {value!r} is not an email or team:<name>, so "
+                    "Dagster cannot take it as an owner",
+                )
+        return owners or None
+
+    def group(self, props: Mapping[str, Any]) -> str | None:
+        """The folder's group, or None to keep dagster-dbt's."""
+
+        if not self.group_by_folder:
+            return None
+        if props.get("resource_type") not in _FOLDER_GROUPED:
+            return None
+        if (_meta(props).get("dagster") or {}).get("group") or (
+            props.get("config") or {}
+        ).get("group"):
+            return None
+        fqn = props.get("fqn") or []
+        if len(fqn) < 3:
+            return None
+        folder = str(fqn[1])
+        if not _takes(group_name=folder):
+            self._log(
+                props,
+                f"folder {folder!r} is not a Dagster group name (letters, digits "
+                "and underscores), so it names no group",
+            )
+            return None
+        return folder
+
+    def _log(self, props: Mapping[str, Any], problem: str) -> None:
+        message = f"{props.get('unique_id') or props.get('name')}: {problem}"
+        if message not in self._logged:
+            self._logged.add(message)
+            _LOG.warning(message)
+
+
+def _meta(props: Mapping[str, Any]) -> Mapping[str, Any]:
+    meta = props.get("meta") or (props.get("config") or {}).get("meta") or {}
+    return meta if isinstance(meta, Mapping) else {}
+
+
+def _takes(**attributes: Any) -> bool:
+    """Whether Dagster takes these spec attributes, by its own validation."""
+
+    try:
+        dg.AssetSpec(key="dex_ownership_check", **attributes)
+    except dg.DagsterInvalidDefinitionError:
+        return False
+    return True
+
+
 class ScheduleTranslator(DagsterDbtTranslator):
     """The dbt assets, with `dex_schedule.yml` applied.
 
@@ -62,13 +173,20 @@ class ScheduleTranslator(DagsterDbtTranslator):
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
     - every dbt test's check blocks exactly when the test's severity is `error`.
 
-    A model no entry names keeps dagster-dbt's own spec.
+    - owners from `meta.owner`, and groups from folders with
+      `group_by_folder` (:class:`Ownership`).
+
+    A model no entry names keeps dagster-dbt's own spec, with its owners and
+    group.
     """
 
-    def __init__(self, schedule: ScheduleFile) -> None:
+    def __init__(
+        self, schedule: ScheduleFile, *, group_by_folder: bool = False
+    ) -> None:
         # Code references on, as the Dex component (a dbt component) has them.
         super().__init__(DagsterDbtTranslatorSettings(enable_code_references=True))
         self.schedule = schedule
+        self.ownership = Ownership(group_by_folder=group_by_folder)
         self._applied: dict[str, tuple[Any, Any]] | None = None
 
     def get_asset_spec(
@@ -78,6 +196,11 @@ class ScheduleTranslator(DagsterDbtTranslator):
         project: DbtProject | None,
     ) -> dg.AssetSpec:
         spec = super().get_asset_spec(manifest, unique_id, project)
+        props = (manifest.get("nodes") or {}).get(unique_id) or (
+            manifest.get("sources") or {}
+        ).get(unique_id)
+        if props is not None:
+            spec = self.ownership.apply(spec, props)
         found = self.applied(manifest, project).get(unique_id)
         if found is None:
             return spec

@@ -30,6 +30,12 @@ What it applies, per entry the schedule file holds
   ``on_cron`` stops the child after the test fails, and a ``warn`` test never
   does.
 
+On every node, entry or not (#1752): ``meta.owner`` (an email or
+``team:<name>``, or a list) becomes its owners, and with ``group_by_folder:
+true`` its folder under the model paths becomes its group
+(:class:`~.ejected.Ownership`). An owner or folder Dagster cannot take is
+logged and left out, never a refusal.
+
 The component file holds ``type`` and ``attributes`` only: ``post_processing``
 and ``template_vars_module`` refuse to load, since either could apply something
 beside the schedule. An ``{{ env.NAME }}`` template may stand only in
@@ -65,6 +71,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -102,6 +109,7 @@ from ..session_cap import (
     parse_session_ceiling_cap,
 )
 from ..values_free import ResultMode
+from .ejected import Ownership
 from .reader import CheckTarget
 from .sensor import Diagnoser, diagnosis_sensor, sensor_name
 
@@ -408,6 +416,17 @@ class DexDbtProjectComponent(DbtProjectComponent):
             examples=[{"backend": "postgres", "dsn_env": "DEX_STORE_DSN"}],
         ),
     ] = None
+    group_by_folder: Annotated[
+        bool,
+        Resolver.default(
+            description=(
+                "Group each model, seed and snapshot by its folder under the dbt "
+                "paths (staging, marts, ...), where no meta.dagster.group or dbt "
+                "group names one."
+            ),
+            examples=[True],
+        ),
+    ] = False
 
     # --- loading ---------------------------------------------------------------------
 
@@ -696,6 +715,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
     ) -> dg.AssetSpec:
         spec = super().get_asset_spec(manifest, unique_id, project)
+        props = (manifest.get("nodes") or {}).get(unique_id) or (
+            manifest.get("sources") or {}
+        ).get(unique_id)
+        if props is not None:
+            spec = self._ownership.apply(spec, props)
         if unique_id in manifest.get("sources", {}):
             # No entry applies anything to a source, and the schedule's own
             # source keys are read through here (_source_key), so a source never
@@ -707,6 +731,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         return spec.replace_attributes(
             automation_condition=found.condition, freshness_policy=found.policy
         )
+
+    @cached_property
+    def _ownership(self) -> Ownership:
+        return Ownership(group_by_folder=self.group_by_folder)
 
     def get_asset_check_spec(
         self,

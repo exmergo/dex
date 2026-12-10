@@ -97,6 +97,7 @@ _ATTRIBUTES = (
     "select",
     "exclude",
     "selector",
+    "group_by_folder",
 )
 #: ``project``'s keys the eject passes to ``DbtProject``, as the component
 #: passes them: only ``project_dir`` is resolved from the component's folder.
@@ -520,6 +521,7 @@ class _Rendering:
     project_kwargs: list[tuple[str, str]]
     dbt_executable: str | None
     selection: list[tuple[str, str]]
+    group_by_folder: bool
     reads: list[str]  # environment variables the module reads
     notes: list[str]
 
@@ -662,6 +664,13 @@ def _render_attributes(
         for key in ("select", "exclude", "selector")
         if attributes.get(key) is not None
     ]
+    group_by_folder = attributes.get("group_by_folder", False)
+    if not isinstance(group_by_folder, bool):
+        raise EjectError(
+            "attribute `group_by_folder` is not true or false, which the eject "
+            "cannot write as the same Python",
+            "unsupported_attribute",
+        )
     if attributes.get("store") is not None:
         notes.append(
             "`store` is not carried: the module makes no Dex call, so it opens no "
@@ -674,6 +683,7 @@ def _render_attributes(
         project_kwargs=project_kwargs,
         dbt_executable=executable_expression,
         selection=selection,
+        group_by_folder=group_by_folder,
         reads=sorted(set(reads)),
         notes=notes,
     )
@@ -740,6 +750,7 @@ A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
 """
 
 '''
+    grouping = ", group_by_folder=True" if rendering.group_by_folder else ""
     wiring = f"""
 
 # this component, written by the eject
@@ -778,7 +789,7 @@ def defs() -> dg.Definitions:
 
     from exmergo_dex_core.orchestration_schedule import read_schedule
 
-    translator = ScheduleTranslator(read_schedule(SCHEDULE_PATH))
+    translator = ScheduleTranslator(read_schedule(SCHEDULE_PATH){grouping})
     commit = commit_of(REPOSITORY)
 
     @dbt_assets(
@@ -874,6 +885,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
         "automation_conditions",
         "freshness_policies",
         "blocking_checks",
+        "owners_and_groups",
         "dev_target_refusal",
         "commit_stamp",
         "job_environment",

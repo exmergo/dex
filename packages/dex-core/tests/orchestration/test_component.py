@@ -14,6 +14,7 @@ have) loads the copy in full.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -1143,3 +1144,44 @@ def test_the_component_file_is_found_in_dagsters_order(tmp_path, monkeypatch, hi
     assert _find_component_file(tmp_path).name == "defs.yml"
     (tmp_path / "defs.yaml").write_text("type: x\n", encoding="utf-8")
     assert _find_component_file(tmp_path).name == "defs.yaml"
+
+
+# owners and groups (#1752)
+
+
+def test_meta_owner_becomes_the_assets_owners(loaded):
+    _, definitions = loaded("owned")
+    specs = _specs(definitions)
+    assert list(specs["stg_orders"].owners) == ["team:finance"]
+    assert list(specs[CHILD_MODEL].owners) == ["data@example.com", "team:analytics"]
+    # Dagster's own meta.dagster.owners wins over meta.owner.
+    assert list(specs["stg_shipments"].owners) == ["team:ops"]
+    # No meta.owner, no owner.
+    assert list(specs["metricflow_time_spine"].owners) == []
+
+
+def test_an_owner_dagster_cannot_take_is_left_out_and_logged(built, caplog):
+    with caplog.at_level(logging.WARNING, logger="exmergo_dex_core.dagster.ejected"):
+        definitions = load_definitions(built("owned"))
+    assert list(_specs(definitions)["stg_order_items"].owners) == []
+    logged = [r.getMessage() for r in caplog.records]
+    assert any(
+        "model.analytics.stg_order_items" in message and "'alice'" in message
+        for message in logged
+    )
+
+
+def test_with_group_by_folder_each_model_is_grouped_by_its_folder(loaded):
+    _, definitions = loaded("owned")
+    specs = _specs(definitions)
+    assert specs["stg_orders"].group_name == "staging"
+    assert specs[CHILD_MODEL].group_name == "marts"
+    assert specs["metricflow_time_spine"].group_name == "semantic"
+    # An explicit meta.dagster.group wins over the folder.
+    assert specs["stg_shipments"].group_name == "shipping"
+
+
+def test_without_group_by_folder_the_groups_are_dagster_dbts(loaded):
+    _, definitions = loaded("scheduled")
+    groups = {spec.group_name for spec in _specs(definitions).values()}
+    assert groups == {"default"}

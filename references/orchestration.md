@@ -539,6 +539,29 @@ What it applies to each model an entry names:
 An entry naming a model or source the manifest does not have refuses to load,
 naming it.
 
+**Owners and groups** (#1752), on every node, whether an entry names it or not:
+
+- `meta.owner` becomes the asset's owners: an email or `team:<name>`, or a list
+  of them. Dagster's own `meta.dagster.owners` wins over it. An owner Dagster
+  cannot take (`alice`) is left out and logged as a warning naming the node, and
+  the code location still loads. A node with no `meta.owner` keeps
+  dagster-dbt's owners, which is none unless its dbt group names an owner.
+- `group_by_folder: true` groups each model, seed and snapshot by its first
+  folder under the dbt paths (`models/staging/stg_orders.sql` is `staging`), as
+  dagster-dbt's own directory fallback reads it. An explicit `meta.dagster.group`
+  or dbt `group` wins, a node at the top of its paths keeps `default`, a source
+  keeps its own group, and a folder Dagster cannot take as a group name
+  (`my-folder`) is logged and left out. Off by default: turning it on regroups
+  every asset, and any job that selects a group.
+
+```yaml
+attributes:
+  # ...
+  group_by_folder: true
+```
+
+A `translation` set in the component still has the last word on both.
+
 **The graph file.** At load the component writes `dex_schedule.graph.json`
 beside the schedule file: each asset's key, its dependency keys (a `ref()` of a
 versioned model is the latest version's key), its entry's text as the schedule
@@ -803,13 +826,15 @@ that imports Dex at run time.
 the orchestration fixture the ejected code location loads the same asset keys,
 dependencies, automation conditions, freshness policies and check blocking as
 the component (`tests/orchestration/test_eject.py`): each entry's condition and
-policy, every dbt test's check blocking on `error` severity, code references on
+policy, every dbt test's check blocking on `error` severity, the owners from
+`meta.owner` and the groups from folders, code references on
 (as a dbt component has them), the op named after the dbt project, the refusal
 of a dev target Dex builds into, read from `.dex/config.yml` where the module
 loads as well as the ones the eject read (and of a load naming no target), the
 `dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
 dbt each step starts. The component's `project`, `schedule`, `target`,
-`dbt_executable`, `select`, `exclude` and `selector` are written as the same
+`dbt_executable`, `select`, `exclude`, `selector` and `group_by_folder` are
+written as the same
 Python: `{{ context.project_root }}` as the Dagster project's root, a relative
 path resolved from the component's folder, and `{{ env.NAME }}` as the variable
 read where the module loads (the whole value: `None` when unset, which the

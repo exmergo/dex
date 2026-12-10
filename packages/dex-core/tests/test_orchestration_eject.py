@@ -250,6 +250,36 @@ def test_the_project_keys_pass_to_dbt_project_as_the_component_passes_them(
     assert not any("install_deps" in note for note in result.notes)
 
 
+@pytest.mark.parametrize("grouping", [True, False])
+def test_group_by_folder_is_carried_to_the_translator(tmp_path, grouping):
+    root = _repo(
+        tmp_path,
+        {
+            "project": "../dbt",
+            "schedule": "dex_schedule.yml",
+            "target": "prod",
+            "group_by_folder": grouping,
+        },
+    )
+    result = DexEngine.from_repo(root).orchestration("eject")
+    module = _module(result)
+    assert ("group_by_folder=True)" in module) is grouping
+    assert "owners_and_groups" in result.data()["eject"]["carried"]
+
+
+def test_a_group_by_folder_that_is_not_true_or_false_is_refused(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "project": "../dbt",
+            "schedule": "dex_schedule.yml",
+            "target": "prod",
+            "group_by_folder": "yes please",
+        },
+    )
+    assert _refused(root).code == "unsupported_attribute"
+
+
 def test_a_failed_write_puts_every_file_back(tmp_path, monkeypatch):
     root = _repo(tmp_path)
     engine = DexEngine.from_repo(root)
