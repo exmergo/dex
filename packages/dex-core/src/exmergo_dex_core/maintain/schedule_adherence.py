@@ -19,10 +19,12 @@ run may still be starting is not called missed. ``missed_runs`` is a
 was not read is ``unchecked`` with the read's reason, never ``0`` missed runs,
 and a share always carries its denominator.
 
-A run is the model's where it selected the model's asset, or where it names no
-selection (in Dagster, every asset of its job). The asset is the one the Dex
-component's graph file records for the entry, else the one asset key whose last
-segment is the model's name.
+A run is the model's where it selected the model's asset. A run naming no
+selection ran every asset of its job, and the history read does not name the
+job, so it is credited to no model: where one started in the span counted, the
+counts are unchecked (``job_membership_unknown``) rather than guessed. The
+asset is the one the Dex component's graph file records for the entry, else the
+one asset key whose last segment is the model's name.
 
 The schedule file is read through :mod:`exmergo_dex_core.orchestration_schedule`,
 with no Dagster import. Pure logic over what was read: nothing here opens a
@@ -43,6 +45,7 @@ from ..readings import Count, Ratio
 from .dagster_runs import DagsterRun
 
 __all__ = [
+    "JOB_MEMBERSHIP_UNKNOWN",
     "NO_RUNS",
     "NO_TICKS",
     "ON_TIME_GRACE_SECONDS",
@@ -62,6 +65,9 @@ NO_RUNS = "no_runs"
 NO_TICKS = "no_ticks"
 #: The span holds more ticks than one read lists.
 TOO_MANY_TICKS = "too_many_ticks"
+#: A run naming no asset selection (every asset of a job the history does not
+#: name) started in the span, so whether it filled a tick is unknown.
+JOB_MEMBERSHIP_UNKNOWN = "job_membership_unknown"
 
 
 @dataclass(frozen=True)
@@ -147,7 +153,11 @@ def _unchecked(entry: ScheduleEntry, key: str | None, code: str) -> ModelAdheren
 
 
 def _held(
-    entry: ScheduleEntry, key: str | None, starts: Sequence[datetime], now: datetime
+    entry: ScheduleEntry,
+    key: str | None,
+    starts: Sequence[datetime],
+    now: datetime,
+    unselected: Sequence[datetime] = (),
 ) -> ModelAdherence:
     cron, tz = str(entry.cron), str(entry.tz)
     runs = Count(len(starts))
@@ -155,20 +165,32 @@ def _held(
         return _unchecked(entry, key, NO_RUNS).with_runs(runs)
     grace = timedelta(seconds=ON_TIME_GRACE_SECONDS)
     first, horizon = starts[0], now - grace
-    if horizon <= first:
-        return _unchecked(entry, key, NO_TICKS).with_runs(runs)
     try:
         # The tick the first run fills is listed; the ticks before it are
-        # outside what was read.
+        # outside what was read. A tick counts once its grace has passed.
         fired = _previous_tick(cron, tz, first)
-        fired += ticks(cron, tz, first, horizon)
+        if horizon > first:
+            fired += ticks(cron, tz, first, horizon)
+        fired = [tick for tick in fired if tick <= horizon]
+        if not fired:
+            return _unchecked(entry, key, NO_TICKS).with_runs(runs)
+        # The tick after the last one counted bounds what can fill it, even
+        # where it lies past the horizon.
+        following = _next_tick(cron, tz, fired[-1])
     except TooManyTicksError:
         return _unchecked(entry, key, TOO_MANY_TICKS).with_runs(runs)
-    if not fired:
-        return _unchecked(entry, key, NO_TICKS).with_runs(runs)
+    until = following or now
+    if any(fired[0] <= at < until for at in unselected):
+        # A run naming no asset selection ran every asset of its job, which
+        # the history does not say: it may have filled a tick, or not.
+        return replace(
+            _unchecked(entry, key, JOB_MEMBERSHIP_UNKNOWN),
+            runs=runs,
+            ticks=Count(len(fired)),
+        )
+    bounds = [*fired[1:], following]
     missed = on_time = 0
-    for index, tick in enumerate(fired):
-        end = fired[index + 1] if index + 1 < len(fired) else None
+    for tick, end in zip(fired, bounds, strict=True):
         at = bisect.bisect_left(starts, tick)
         start = starts[at] if at < len(starts) else None
         if start is None or (end is not None and start >= end):
@@ -187,16 +209,31 @@ def _held(
     )
 
 
+#: How far a tick is looked for, in days: a day, a month, a year, then eight
+#: years, which holds a 29 February cron's tick wherever it falls.
+_SEARCH_DAYS = (1, 32, 367, 2930)
+
+
 def _previous_tick(cron: str, tz: str, moment: datetime) -> list[datetime]:
     """The last tick at or before ``moment``, as a list of one, or none within
-    a year; looked for a day back, then a month, then a year, so a frequent cron
-    never lists a year of ticks to find it."""
+    eight years; looked for a day back, then further, so a frequent cron never
+    lists a year of ticks to find it."""
 
-    for days in (1, 32, 367):
+    for days in _SEARCH_DAYS:
         found = ticks(cron, tz, moment - timedelta(days=days), moment)
         if found:
             return found[-1:]
     return []
+
+
+def _next_tick(cron: str, tz: str, moment: datetime) -> datetime | None:
+    """The first tick after ``moment``, or ``None`` within eight years."""
+
+    for days in _SEARCH_DAYS:
+        found = ticks(cron, tz, moment, moment + timedelta(days=days))
+        if found:
+            return found[0]
+    return None
 
 
 def model_adherence(
@@ -233,7 +270,14 @@ def model_adherence(
             run.started_at.astimezone(UTC)
             for run in runs
             if run.started_at is not None
-            and (run.asset_keys is None or (key is not None and key in run.asset_keys))
+            and run.asset_keys is not None
+            and key is not None
+            and key in run.asset_keys
         )
-        held.append(_held(entry, key, starts, moment))
+        unselected = sorted(
+            run.started_at.astimezone(UTC)
+            for run in runs
+            if run.started_at is not None and run.asset_keys is None
+        )
+        held.append(_held(entry, key, starts, moment, unselected))
     return held
