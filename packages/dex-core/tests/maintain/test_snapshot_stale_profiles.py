@@ -14,6 +14,7 @@ import pytest
 from exmergo_dex_core.storage import FilesystemStore
 
 STG = "warehouse.main.stg_orders"
+CUSTOMERS = "warehouse.main.customers"
 
 
 def _schema_findings(repo) -> list[dict]:
@@ -213,6 +214,10 @@ def test_a_snapshot_that_cannot_connect_pins_the_cache_and_says_it_did_not_look(
         "status": "unchecked",
         "reason": "connection_unavailable",
     }
+    assert check["listing"] == {
+        "status": "unchecked",
+        "reason": "connection_unavailable",
+    }
     assert check["stale"] == []
     assert any("without comparing their columns" in w for w in payload["warnings"])
 
@@ -307,6 +312,10 @@ def test_a_catalog_that_bills_is_not_read_to_check_a_pinned_cache(
     payload = maintain_repo.snapshot()
     check = payload["data"]["baseline"]["profile_check"]
     assert check["schema"] == {"status": "unchecked", "reason": "metadata_read_billed"}
+    assert check["listing"] == {
+        "status": "unchecked",
+        "reason": "metadata_read_billed",
+    }
     assert any("can bill" in w for w in payload["warnings"])
 
 
@@ -521,3 +530,247 @@ def test_a_success_on_another_relation_does_not_hide_the_first(tmp_path):
         "wh.dev.orders": "2026-01-01T00:00:00Z",
         "wh.prod.orders": "2026-01-02T00:00:00Z",
     }
+
+
+def test_a_relation_gone_before_the_snapshot_is_dropped_not_pinned(maintain_repo):
+    """The reported case: a table dropped, then `maintain snapshot` (#1661)."""
+
+    maintain_repo.sql("DROP TABLE customers")
+
+    payload = maintain_repo.snapshot()
+
+    # The baseline does not carry it, so the next `maintain check` cannot
+    # report it as dropped since the snapshot.
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert {d.identifier for d in snap.warehouse.datasets} == {
+        "warehouse.main.orders",
+        STG,
+    }
+    # Its joins leave with it, the same prune a dropped column runs.
+    assert not [
+        r
+        for r in snap.warehouse.relationships
+        if r.from_dataset == CUSTOMERS or r.to_dataset == CUSTOMERS
+    ]
+
+    # ...and the check names it as left out, not as a silent keep.
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["listing"] == {"status": "checked", "listed": 2, "dropped": 1}
+    (stale,) = check["stale"]
+    assert stale["identifier"] == CUSTOMERS
+    assert stale["reason"] == "relation_gone"
+    assert stale["pinned"] == "dropped"
+    (warned,) = [w for w in payload["warnings"] if CUSTOMERS in w]
+    assert "not in the warehouse's listing" in warned
+
+    codes = {(f["code"], f["identifier"]) for f in _schema_findings(maintain_repo)}
+    assert ("table_dropped", CUSTOMERS) not in codes
+
+
+def test_a_metadata_only_cache_entry_the_listing_does_not_hold_is_dropped(
+    maintain_repo,
+):
+    """An inventory-only entry gone from the warehouse drops the same way."""
+
+    maintain_repo.strip_column_detail(".customers")
+    maintain_repo.sql("DROP TABLE customers")
+
+    payload = maintain_repo.snapshot()
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert CUSTOMERS not in {d.identifier for d in snap.warehouse.datasets}
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["listing"]["dropped"] == 1
+    (stale,) = check["stale"]
+    assert stale["identifier"] == CUSTOMERS
+    assert stale["reason"] == "relation_gone"
+
+
+def test_a_listed_relation_that_cannot_be_read_is_kept_and_reported_unreadable(
+    maintain_repo, monkeypatch
+):
+    """Held by the listing but unreadable this time: pinned as before."""
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+
+    original = DuckDBAdapter.table_metadata
+
+    def unreadable_customers(self, identifier):
+        if identifier.endswith(".customers"):
+            raise RuntimeError("read refused for this test")
+        return original(self, identifier)
+
+    monkeypatch.setattr(DuckDBAdapter, "table_metadata", unreadable_customers)
+
+    payload = maintain_repo.snapshot()
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert CUSTOMERS in {d.identifier for d in snap.warehouse.datasets}
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["listing"]["status"] == "checked"
+    assert check["schema"] == {"status": "checked", "compared": 2, "unreadable": 1}
+    assert check["stale"] == []
+
+
+def test_a_listing_that_cannot_be_read_keeps_every_entry(maintain_repo, monkeypatch):
+    """No listing is missing evidence, not proof: nothing is dropped on it."""
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+
+    def no_listing(self, **_kwargs):
+        raise RuntimeError("catalog unreadable for this test")
+
+    monkeypatch.setattr(DuckDBAdapter, "list_objects", no_listing)
+    maintain_repo.sql("DROP TABLE customers")
+
+    payload = maintain_repo.snapshot()
+
+    check = payload["data"]["baseline"]["profile_check"]
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert CUSTOMERS in {d.identifier for d in snap.warehouse.datasets}
+    assert len(snap.warehouse.datasets) == 3
+    assert check["listing"] == {
+        "status": "unchecked",
+        "reason": "catalog_unreadable",
+    }
+    # With the catalog unreadable the metadata read fails too, so the pinned
+    # entries are the cache's own, counted unreadable rather than dropped.
+    assert check["schema"] == {"status": "checked", "compared": 0, "unreadable": 3}
+    assert check["stale"] == []
+
+
+def test_a_relation_outside_the_listings_scope_is_kept(maintain_repo, monkeypatch):
+    """Not looked at is not gone: a scoped-out entry stays pinned (#984, #1661).
+
+    A scoped connection's listing holds only what its allowlist covers, so an
+    entry it does not hold was never looked for. Missing evidence, same rule
+    as an unreadable catalog.
+    """
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+
+    monkeypatch.setattr(DuckDBAdapter, "listing_covered", lambda self, namespace: False)
+    maintain_repo.sql("DROP TABLE customers")
+
+    payload = maintain_repo.snapshot()
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert CUSTOMERS in {d.identifier for d in snap.warehouse.datasets}
+    check = payload["data"]["baseline"]["profile_check"]
+    assert check["listing"] == {"status": "checked", "listed": 2, "dropped": 0}
+    assert check["schema"] == {"status": "checked", "compared": 2, "unreadable": 1}
+    assert check["stale"] == []
+
+
+def _pinned(datasets, adapter, listing, *, connector="bigquery"):
+    """``check_pinned``'s surviving identifiers for a stubbed adapter+listing."""
+
+    from exmergo_dex_core.adapters.base import ObjectMeta
+    from exmergo_dex_core.cache import Dataset
+    from exmergo_dex_core.maintain import stale_profiles
+
+    objects = [
+        ObjectMeta(
+            identifier=identifier,
+            object_type="table",
+            schema=identifier.rpartition(".")[0].rpartition(".")[2],
+            name=identifier.rpartition(".")[2],
+            row_count=None,
+            byte_size=None,
+            column_count=0,
+        )
+        for identifier in listing
+    ]
+    check = stale_profiles.ProfileCheck()
+    pinned = stale_profiles.check_pinned(
+        [Dataset(identifier=identifier) for identifier in datasets],
+        adapter=adapter,
+        listing=objects,
+        builds=None,
+        connector=connector,
+        check=check,
+    )
+    return {d.identifier for d in pinned}, check
+
+
+def test_a_namespace_the_listing_never_enumerated_keeps_its_entry():
+    """Coverage evidence, not scope membership, decides a drop (#1661).
+
+    A BigQuery dataset the caller can no longer see is filtered out of
+    ``list_datasets``, while an unscoped ``in_scope`` still answers True for
+    it: configured-scope membership is not proof the listing looked. Without
+    coverage evidence the entry keeps — absence of evidence is never a drop.
+    """
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"proj.ds"}
+
+    pinned, check = _pinned(
+        ["proj.revoked.t", "proj.ds.t"], Adapter(), ["proj.ds.other"]
+    )
+
+    assert pinned == {"proj.revoked.t"}
+    assert check.dropped == 1
+    assert [s.identifier for s in check.stale] == ["proj.ds.t"]
+
+
+def test_a_bare_identifier_keeps_its_entry():
+    """A cache written by an older dex holds a bare name, which carries no
+    namespace: nothing says where the relation may live, so a listing whose
+    scope never read it settles nothing (#1661)."""
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"proj.ds"}
+
+    pinned, check = _pinned(["customers"], Adapter(), ["proj.ds.other"])
+
+    assert pinned == {"customers"}
+    assert check.dropped == 0
+    assert check.stale == []
+
+
+def test_an_enumerated_namespace_holding_nothing_still_drops():
+    """A namespace the listing read and found empty is coverage (#1661)."""
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"proj.ds"}
+
+    pinned, check = _pinned(["proj.ds.gone"], Adapter(), ["proj.other.t"])
+
+    assert pinned == set()
+    assert check.dropped == 1
+
+
+def test_a_case_only_scope_mismatch_is_not_coverage():
+    """``Sales`` is not the committed ``sales`` where the warehouse keeps case."""
+
+    class Adapter:
+        def listing_covered(self, namespace):
+            return namespace in {"sales"}
+
+    pinned, check = _pinned(
+        ["Sales.customers"],
+        Adapter(),
+        ["sales.orders"],
+        connector="clickhouse",
+    )
+
+    assert pinned == {"Sales.customers"}
+    assert check.dropped == 0
+    assert check.stale == []
+
+
+def test_without_a_coverage_hook_listed_objects_are_the_evidence():
+    """No ``listing_covered``: an object in the namespace is the only proof."""
+
+    pinned, check = _pinned(
+        ["proj.ds.t", "proj.unlisted.t"],
+        object(),
+        ["proj.ds.other"],
+    )
+
+    assert pinned == {"proj.unlisted.t"}
+    assert check.dropped == 1

@@ -815,6 +815,8 @@ dex maintain snapshot [--project-only]
                                      existing warehouse baseline and its timestamps forward without opening
                                      a warehouse connection, reporting data.baseline.carried_forward: true;
                                      a cache-pinned snapshot first checks each cached profile against the
+                                     warehouse's free listing (a cached relation the listing does not
+                                     hold is left out of the baseline and named, relation_gone), the
                                      relation's free table metadata and its last successful dbt build:
                                      a changed schema is pinned from metadata, a profile older than the
                                      build is pinned with refreshed counts, both reported under
@@ -2732,7 +2734,12 @@ a profile until something profiles that relation again, and a `transform build`
 that adds a column to a model does not, so pinning the cache as it was made the
 next `maintain check` report the columns the plan shipped as `column_added`
 ([#1518](https://github.com/exmergo/dex/issues/1518)). Before pinning,
-`maintain snapshot` compares each cached profile's columns (names, types,
+`maintain snapshot` also reads the warehouse's free listing of the scopes the
+cache covers: a cached relation the listing does not hold is `relation_gone`,
+left out of the baseline and named in a warning, so the next `maintain check`
+does not report a table that was already gone as `table_dropped`
+([#1661](https://github.com/exmergo/dex/issues/1661)). It compares each
+remaining cached profile's columns (names, types,
 nullability) with the relation's table metadata, the free read the schema axis
 makes, and reads the dbt runs on disk and Dex's node record, each build counted against the
 relation each run recorded (the manifest's only for the invocation that wrote
@@ -2742,17 +2749,27 @@ pinned from the metadata, which is what the schema and volume axes compare
 against, without the keys and distinct counts that described the relation
 before, so the grain and cardinality axes have no baseline for it until
 `explore profile <relation> --refresh` and another snapshot; a join measured on
-a column the relation no longer has leaves the baseline too. A profile older
+a column the relation no longer has, or on a relation left out of the baseline
+altogether, leaves the baseline too. A profile older
 than the relation's last successful build, with its columns unchanged, is
 `rebuilt_after_profile`: pinned with its row and byte counts refreshed, and
 reported, since its keys and distinct counts may describe the data before the
-build. Both are listed under `data.baseline.profile_check.stale` (25 at most, the
+build. All three are listed under `data.baseline.profile_check.stale` (25 at most, the
 rest counted in `elided`) and named in a warning. A connection that cannot be
 opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
 never woke the workgroup before), or a project with no manifest, leaves that half
 `unchecked` with a `reason`, and a profile only that half would have caught is
 pinned as it was: a snapshot that could not look never reads as one that found
-nothing.
+nothing. A catalog that cannot be read at all leaves the `listing` half
+`unchecked` too (`catalog_unreadable`) and keeps every entry: absence of
+evidence never drops a baseline entry. Neither does a cached relation whose
+own namespace lies outside the connection's committed scope: the listing never
+looked for it, so it is kept, the same rule
+[#984](https://github.com/exmergo/dex/issues/984)'s carry-forward follows. A
+namespace the listing did not enumerate is kept for the same reason: coverage
+asks what the listing read, not what the scope allowed it to read, so a schema
+the listing's own schema list does not name was never enumerated. A cached name
+that carries no namespace at all has nothing to place and is kept too.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which
