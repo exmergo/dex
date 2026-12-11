@@ -1062,3 +1062,180 @@ def test_with_no_file_and_nothing_to_schedule_no_empty_file_is_written(
     assert gone.data()["orchestration"]["written"] is False
     kept = plan(root, sql("only", "select 2 as id\n"))
     assert SCHEDULE in kept.paths
+
+
+# --- the rules behind the cases above, held one by one -------------------------------
+
+
+def test_a_model_named_as_a_yaml_boolean_is_written_quoted_and_reads_back():
+    derivation = _derive({"yes": [], "on": []})
+    text = derivation.text()
+    assert '- model: "yes"' in text and '- model: "on"' in text
+    assert [e.name for e in load_schedule(text).entries] == ["on", "yes"]
+
+
+def test_dagster_ticks_a_skipped_time_after_the_gap_and_a_repeated_one_at_the_second():
+    from datetime import date
+
+    skipped = od._tick(date(2027, 3, 28), 2, 30, ROME)
+    assert (skipped.placed, skipped.instant) == (
+        "skipped",
+        datetime(2027, 3, 28, 1, 0, tzinfo=UTC),
+    )
+    repeated = od._tick(date(2027, 10, 31), 2, 30, ROME)
+    assert (repeated.placed, repeated.instant) == (
+        "repeated",
+        datetime(2027, 10, 31, 1, 30, tzinfo=UTC),
+    )
+    plain = od._tick(date(2027, 10, 30), 2, 30, ROME)
+    assert (plain.placed, plain.instant) == (
+        "exact",
+        datetime(2027, 10, 30, 0, 30, tzinfo=UTC),
+    )
+
+
+def test_a_capture_consumer_two_models_below_a_source_still_needs_a_capture_read():
+    derivation = _derive(
+        {"stg": [], "mart": [deadline()]},
+        [("shop.orders", "stg"), ("stg", "mart")],
+        {"shop.orders": "loaded_at"},
+    )
+    assert dict(entry(derivation, "shop.orders").probe or ())["rung"] == "scan"
+    no_capture = _derive(
+        {"stg": [], "mart": []},
+        [("shop.orders", "stg"), ("stg", "mart")],
+        {"shop.orders": "loaded_at"},
+    )
+    assert dict(entry(no_capture, "shop.orders").probe or ())["rung"] == "metadata"
+
+
+def test_a_model_the_schedule_cannot_name_gets_no_entry_and_a_note(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"good": "select 1 as id\n", "bad-name": "select 1 as id\n"})
+    result = plan(root, sql("good", "select 2 as id\n"))
+    report = result.data()["orchestration"]
+    assert [r["model"] for r in report["entries"]] == ["good"]
+    assert any(
+        "model bad-name: the schedule file cannot name it" in n for n in report["notes"]
+    )
+
+
+def test_a_loaded_at_field_on_the_source_holds_for_each_table(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    sources = (
+        "version: 2\nsources:\n  - name: shop\n    loaded_at_field: landed_at\n"
+        "    tables:\n      - name: orders\n      - name: items\n"
+        "        loaded_at_field: items_at\n"
+    )
+    root = repo(
+        tmp_path,
+        {
+            "stg_o": "select * from {{ source('shop', 'orders') }}\n",
+            "stg_i": "select * from {{ source('shop', 'items') }}\n",
+        },
+        sources=sources,
+    )
+    entries = _entries(
+        plan(
+            root,
+            sql("stg_o", "select *, 1 as one from {{ source('shop', 'orders') }}\n"),
+        )
+    )
+    assert entries["shop.orders"]["probe"]["column"] == "landed_at"
+    assert entries["shop.items"]["probe"]["column"] == "items_at"
+
+
+def test_the_newest_applied_derivation_is_what_dex_last_wrote(tmp_path, monkeypatch):
+    root = _two_models(tmp_path, monkeypatch)
+    apply(root, plan(root, yml(_both("08:00"))).plan_id)
+    result = plan(root, yml(_both("09:00")))
+    report = result.data()["orchestration"]
+    assert report["divergences"] == []
+    assert {r["status"] for r in report["entries"] if "model" in r} == {"changed"}
+
+
+def test_an_unchanged_entry_is_reported_unchanged(tmp_path, monkeypatch):
+    root = _two_models(tmp_path, monkeypatch)
+    result = plan(root, sql("stg_b", "select 2 as id\n"))
+    report = result.data()["orchestration"]
+    assert {r["status"] for r in report["entries"]} == {"unchanged"}
+    assert report["written"] is False
+
+
+def test_a_comment_between_entries_survives_its_neighbours_re_derivation(
+    tmp_path, monkeypatch
+):
+    root = _two_models(tmp_path, monkeypatch)
+    text = schedule_text(root).replace(
+        "  - model: stg_b\n", "  # stg_b feeds the board\n  - model: stg_b\n", 1
+    )
+    (root / SCHEDULE).write_text(text, encoding="utf-8", newline="\n")
+    apply(root, plan(root, yml(_both("08:00"))).plan_id)
+    after = schedule_text(root)
+    assert "  # stg_b feeds the board\n  - model: stg_b\n" in after
+    assert after.count('deadline_cron: "0 8 * * *"') == 2
+
+
+def test_entries_written_at_column_zero_are_re_derived_at_column_zero(
+    tmp_path, monkeypatch
+):
+    root = _two_models(tmp_path, monkeypatch)
+    lines = schedule_text(root).split("\n")
+    at = lines.index("entries:")
+    flat = "\n".join(lines[: at + 1] + [line[2:] for line in lines[at + 1 :]])
+    load_schedule(flat)
+    (root / SCHEDULE).write_text(flat, encoding="utf-8", newline="\n")
+    result = plan(root, yml(_both("08:00")))
+    assert result.data()["orchestration"]["divergences"] == []
+    apply(root, result.plan_id)
+    after = schedule_text(root)
+    load_schedule(after)
+    assert "\n- model: stg_a\n" in after
+    assert after.count('deadline_cron: "0 8 * * *"') == 2
+
+
+def test_a_new_entry_lands_after_the_last_entry_and_before_the_jobs(
+    tmp_path, monkeypatch
+):
+    root = _two_models(tmp_path, monkeypatch)
+    jobs = (
+        'jobs:\n  - name: dex_scheduled_checks\n    cron: "0 3 * * *"\n'
+        '    tz: UTC\n    select: "tag:dex_scheduled"\n'
+    )
+    (root / SCHEDULE).write_text(
+        schedule_text(root) + jobs, encoding="utf-8", newline="\n"
+    )
+    (root / "analytics/models/stg_c.sql").write_text(
+        "select 3 as id\n", encoding="utf-8"
+    )
+    apply(root, plan(root, sql("stg_c", "select 4 as id\n")).plan_id)
+    after = schedule_text(root)
+    load_schedule(after)
+    assert after.endswith(jobs)
+    assert after.index("model: stg_c") > after.index("source: shop.orders")
+
+
+def test_a_refused_entry_edited_by_hand_stands_rather_than_refusing_the_plan(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"fct_daily": "select 1 as id\n"})
+    daily = {"loaded_at": {"deadline": "07:00", "timezone": ROME, "basis": "capture"}}
+    apply(root, plan(root, yml(schema({"fct_daily": daily}))).plan_id)
+    edited = schedule_text(root).replace('cron: "0 5 * * *"', 'cron: "0 4 * * *"')
+    (root / SCHEDULE).write_text(edited, encoding="utf-8", newline="\n")
+    config = root / ".dex" / "config.yml"
+    import yaml
+
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document["orchestration"]["deadline_lead"] = "1410m"
+    config.write_text(yaml.safe_dump(document), encoding="utf-8")
+    result = plan(root, sql("fct_daily", "select 2 as id\n"))
+    (divergence,) = result.data()["orchestration"]["divergences"]
+    assert (divergence["name"], divergence["derived"]) == ("fct_daily", None)
+    assert any(
+        "the entry edited by hand stands in its place: model fct_daily" in w
+        for w in result.warnings
+    )

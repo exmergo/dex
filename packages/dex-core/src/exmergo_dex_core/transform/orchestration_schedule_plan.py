@@ -154,6 +154,14 @@ def derive_schedule(
             "the derived schedule would hold entries Dagster refuses: "
             + "; ".join(refused)
         )
+    # An entry edited by hand stands in place of a refused one: the refusal is
+    # said, and the plan goes on.
+    warnings.extend(
+        f"{path}: the declarations give an entry Dagster refuses, and the entry "
+        f"edited by hand stands in its place: {message}"
+        for name, message in sorted(derivation.refused.items())
+        if _hand_kept(on_disk, reference, ("model", name))
+    )
 
     if on_disk is None:
         new_text = derivation.text()
@@ -185,8 +193,8 @@ def derive_schedule(
         )
     warnings.extend(
         f"{path}: the hand-kept entry for model {divergence['name']} names a model "
-        "the derivation gives no entry (deleted, disabled or ephemeral); where the "
-        "manifest lacks it, the Dex component refuses to load the file"
+        "the derivation gives no entry (deleted, disabled, ephemeral or refused); "
+        "where the manifest lacks it, the Dex component refuses to load the file"
         for divergence in divergences
         if divergence["derived"] is None and divergence.get("kind") == "model"
     )
