@@ -22,14 +22,17 @@ import re
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from .errors import DexError
+
 #: The most ticks :func:`ticks` lists for one window. A minutely cron over a
 #: long history has more; past the bound the caller is told rather than handed
 #: a cut list it would read as the schedule.
 MAX_TICKS = 100_000
 
 
-class TooManyTicksError(ValueError):
-    """A window holds more ticks than :data:`MAX_TICKS`."""
+class TooManyTicksError(DexError, ValueError):
+    """A window holds more ticks than :data:`MAX_TICKS`. Every caller catches
+    it and reports the reading as unchecked (``too_many_ticks``)."""
 
 
 #: Each field's name, its bounds, and the names it accepts in place of a number.
