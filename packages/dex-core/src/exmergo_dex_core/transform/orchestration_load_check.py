@@ -1011,19 +1011,16 @@ def _component_target_paths(location: Path) -> list[str]:
 
 def manifest_folders(dbt_dir: Path, location: Path) -> list[str]:
     """Where the load's dbt parse writes its manifest, relative to the dbt
-    project: each ``project.target_path`` a Dex component names, else the
-    project's own ``target-path`` with no environment override (the load runs
-    without one), else ``target``."""
-
-    from .artifact_runtime import _yml_target_path
+    project: each ``project.target_path`` a Dex component names, else
+    ``target``. dagster-dbt's ``DbtProject`` defaults ``target_path`` to
+    ``target`` and passes it to the parse as ``DBT_TARGET_PATH``, which
+    overrides ``dbt_project.yml``'s ``target-path``, so that setting never
+    decides where the load writes."""
 
     named = _component_target_paths(location)
     if named:
         return named
-    configured = _yml_target_path(dbt_dir)
-    if not configured or "{{" in configured or "{%" in configured:
-        configured = "target"
-    return [configured]
+    return ["target"]
 
 
 def _copy_manifest(

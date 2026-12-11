@@ -552,9 +552,10 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   read only where it names `dex_schedule.yml` and that file's digest as
   what the component applied. It is compared only with a manifest this load
   wrote inside the copy: in the folder a Dex component's
-  `project.target_path` names, else the project's own `target-path`
-  (never one an environment variable of Dex's own process names), else
-  `target`. Those folders are left out of the copy, so a manifest found
+  `project.target_path` names, else `target`. dagster-dbt runs the parse with
+  that folder as `DBT_TARGET_PATH`, which overrides `dbt_project.yml`'s own
+  `target-path`, so that setting never decides where the load writes. Those
+  folders are left out of the copy, so a manifest found
   there is this load's, and one that resolves outside the copy is never
   read. It is compared with the index of the copy through
   `graph_check.compare_project`

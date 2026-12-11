@@ -1771,40 +1771,68 @@ def _stale_manifest(root: Path, folder: str) -> None:
     (stale / "manifest.json").write_text(json.dumps(STALE_MART_DISABLED), "utf-8")
 
 
-def test_a_custom_target_paths_stale_manifest_never_reaches_the_copy(
+REFUSING_SCHEDULE = (
+    "version: 1\nentries:\n"
+    "  - model: stg_a\n    trigger: downstream\n"
+    "  - model: mart\n    trigger: on_cron\n"
+    '    cron: "0 5 * * *"\n    tz: UTC\n'
+)
+
+
+def test_a_project_target_path_never_decides_which_manifest_is_compared(
     tmp_path, monkeypatch, load
 ):
-    """The project writes its artifacts to `build`, and an old manifest sits
-    there in the real tree; DBT_TARGET_PATH points Dex's own process elsewhere.
-    The copy leaves `build` out, so with no manifest from this load the graphs
-    are not compared, never compared on the old one."""
+    """dbt_project.yml writes its artifacts to `build`, where an old manifest
+    disables mart. The load runs dbt with dagster-dbt's DBT_TARGET_PATH, which
+    is `target` unless a component names another, so it writes
+    target/manifest.json; that is the one compared. The stale flag would excuse
+    the edge into mart; the load's manifest does not, so the plan is refused."""
 
     root = _repo(tmp_path, monkeypatch)
     _with_target_path(root, "build")
     _stale_manifest(root, "build")
-    monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "elsewhere"))
-    load.manifest = False
-    planned = _plan(root, MART_EDIT)
-    assert "analytics/build/manifest.json" not in set(load.seen["files"].splitlines())
-    assert planned.orchestration["graph_check"]["reason_code"] == "manifest_not_written"
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a_elsewhere"]),
+        ]
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT, _schedule_edit(REFUSING_SCHEDULE))
+    assert "the downstream entry for model stg_a" in str(raised.value)
 
 
-def test_the_manifest_this_load_wrote_in_a_custom_target_path_is_compared(
+def test_with_a_project_target_path_the_loads_target_manifest_is_compared(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
     _with_target_path(root, "build")
     _stale_manifest(root, "build")
-    load.manifest_dir = "build"
     planned = _plan(root, MART_EDIT)
     assert planned.orchestration["graph_check"]["status"] == "agree"
 
 
-def test_a_target_path_that_climbs_out_of_the_copy_is_not_compared(
+def test_a_parse_that_writes_no_manifest_is_not_compared(tmp_path, monkeypatch, load):
+    """DBT_WRITE_JSON=false: the load's parse writes no manifest. target/ is
+    left out of the copy, so none is there, and an old one under the
+    project's own target-path is not read either."""
+
+    root = _repo(tmp_path, monkeypatch)
+    _with_target_path(root, "build")
+    _stale_manifest(root, "build")
+    load.manifest = False
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "manifest_not_written",
+    }
+
+
+def test_a_component_target_path_that_climbs_out_of_the_copy_is_not_compared(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    _with_target_path(root, "../outside")
+    _component_target_path(root, "../outside")
     load.manifest_dir = "../outside"
     planned = _plan(root, MART_EDIT)
     assert planned.orchestration["graph_check"] == {
@@ -1813,11 +1841,11 @@ def test_a_target_path_that_climbs_out_of_the_copy_is_not_compared(
     }
 
 
-def test_a_target_path_that_stays_inside_the_copy_is_compared(
+def test_a_component_target_path_that_stays_inside_the_copy_is_compared(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    _with_target_path(root, "artifacts/dbt")
+    _component_target_path(root, "artifacts/dbt")
     load.manifest_dir = "artifacts/dbt"
     planned = _plan(root, MART_EDIT)
     assert planned.orchestration["graph_check"]["status"] == "agree"
