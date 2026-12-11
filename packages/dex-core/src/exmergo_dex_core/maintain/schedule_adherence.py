@@ -24,7 +24,8 @@ selection ran every asset of its job, and the history read does not name the
 job, so it is credited to no model: where one started in the span counted, the
 counts are unchecked (``job_membership_unknown``) rather than guessed. The
 asset is the one the Dex component's graph file records for the entry, else the
-one asset key whose last segment is the model's name.
+one asset key whose last segment is the model's name; where several are, every
+count is unchecked (``asset_ambiguous``), never ``0`` runs.
 
 The schedule file is read through :mod:`exmergo_dex_core.orchestration_schedule`,
 with no Dagster import. Pure logic over what was read: nothing here opens a
@@ -45,6 +46,7 @@ from ..readings import Count, Ratio
 from .dagster_runs import DagsterRun
 
 __all__ = [
+    "ASSET_AMBIGUOUS",
     "JOB_MEMBERSHIP_UNKNOWN",
     "NO_RUNS",
     "NO_TICKS",
@@ -65,6 +67,9 @@ NO_RUNS = "no_runs"
 NO_TICKS = "no_ticks"
 #: The span holds more ticks than one read lists.
 TOO_MANY_TICKS = "too_many_ticks"
+#: Several asset keys end in the model's name and no graph file names the
+#: entry's, so which runs are the model's is unknown.
+ASSET_AMBIGUOUS = "asset_ambiguous"
 #: A run naming no asset selection (every asset of a job the history does not
 #: name) started in the span, so whether it filled a tick is unknown.
 JOB_MEMBERSHIP_UNKNOWN = "job_membership_unknown"
@@ -127,8 +132,9 @@ def _asset_key(entry: ScheduleEntry, graph: Mapping[str, Any] | None) -> str | N
     return None
 
 
-def _named_key(name: str, runs: Iterable[DagsterRun]) -> str | None:
-    """The one asset key the runs select whose last segment is ``name``."""
+def _named_key(name: str, runs: Iterable[DagsterRun]) -> tuple[str | None, bool]:
+    """The one asset key the runs select whose last segment is ``name``, and
+    whether more than one does, which leaves the model's runs unknown."""
 
     found = {
         key
@@ -136,7 +142,9 @@ def _named_key(name: str, runs: Iterable[DagsterRun]) -> str | None:
         for key in run.asset_keys or ()
         if key.rsplit("/", 1)[-1] == name
     }
-    return found.pop() if len(found) == 1 else None
+    if len(found) == 1:
+        return found.pop(), False
+    return None, len(found) > 1
 
 
 def _unchecked(entry: ScheduleEntry, key: str | None, code: str) -> ModelAdherence:
@@ -265,7 +273,12 @@ def model_adherence(
             held.append(_unchecked(entry, key, reason_code or "unread"))
             continue
         if key is None:
-            key = _named_key(entry.name, runs)
+            key, ambiguous = _named_key(entry.name, runs)
+            if ambiguous:
+                # Several assets carry the model's name and no graph file says
+                # which is this entry's: its runs are unknown, not none.
+                held.append(_unchecked(entry, None, ASSET_AMBIGUOUS))
+                continue
         starts = sorted(
             run.started_at.astimezone(UTC)
             for run in runs

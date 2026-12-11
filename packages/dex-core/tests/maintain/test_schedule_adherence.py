@@ -296,3 +296,26 @@ def test_only_one_cron_shared_by_every_on_cron_model_declares_the_heartbeat():
     )
     assert shared_cron(two) is None
     assert shared_cron(None) is None
+
+
+def test_a_skipped_time_moved_onto_the_next_day_s_tick_fires_once():
+    # Nuuk skips 23:00 on 28 March 2026; moved past the gap it lands on the
+    # instant of 29 March's midnight.
+    fired = ticks(
+        "0 0,23 * * *",
+        "America/Nuuk",
+        datetime(2026, 3, 28, 12, tzinfo=UTC),
+        datetime(2026, 3, 29, 12, tzinfo=UTC),
+    )
+    assert fired == [datetime(2026, 3, 29, 1, 0, tzinfo=UTC)]
+
+
+def test_several_assets_with_the_model_s_name_are_unchecked_never_no_runs():
+    schedule = load_schedule(DAILY)
+    runs = [
+        _run("a", _at(1), keys=("a/stg_orders",)),
+        _run("b", _at(2), keys=("b/stg_orders",)),
+    ]
+    (row,) = model_adherence(runs, schedule, now=_at(3, 12))
+    assert row.runs.reason_code == "asset_ambiguous"
+    assert row.missed_runs.reason_code == "asset_ambiguous"
