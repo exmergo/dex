@@ -117,7 +117,9 @@ def pair(built, tmp_path_factory):
 # the acceptance: the same assets and conditions
 
 
-@pytest.mark.parametrize("variant_name", ["scheduled", "scheduled_error", "versioned"])
+@pytest.mark.parametrize(
+    "variant_name", ["scheduled", "scheduled_error", "versioned", "owned"]
+)
 def test_the_ejected_location_has_the_components_assets_and_conditions(
     pair, variant_name
 ):

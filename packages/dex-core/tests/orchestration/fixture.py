@@ -33,8 +33,9 @@ It needs no network and no credentials, by construction:
 | ``scheduled_error`` | ``scheduled``, with the unique test at ``error`` severity |
 | ``dev_target`` | the Dex component pointed at Dex's dev target |
 | ``versioned`` | ``scheduled``, plus a versioned ``dim_customers`` and its consumer |
+| ``owned`` | ``scheduled``, plus ``meta.owner`` owners and ``group_by_folder`` |
 
-The four ``scheduled`` variants load
+The five ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
 dbt project, with ``order_item_lines`` reading ``stg_order_items`` so a blocking
 check has a child. ``prod`` is the deployment's target: the same warehouse as
@@ -517,6 +518,50 @@ def _versioned(dbt: Files, orchestration: Files) -> None:
     orchestration[SCHEDULE] = SCHEDULE_TEXT + _VERSIONED_ENTRIES
 
 
+def _meta(files: Files, path: str, model: str, meta: dict) -> None:
+    """Merge ``meta`` into one model's ``config.meta`` in the YAML at ``path``."""
+
+    document = yaml.safe_load(files[path])
+    (entry,) = (m for m in document["models"] if m["name"] == model)
+    entry.setdefault("config", {}).setdefault("meta", {}).update(meta)
+    files[path] = "version: 2\n\n" + _dump({"models": document["models"]})
+
+
+def _owned(dbt: Files, orchestration: Files) -> None:
+    """Owners from ``meta.owner`` and groups from folders (#1752): one owner, a
+    list, one Dagster cannot take, one ``meta.dagster.owners`` overrides, and a
+    ``meta.dagster.group`` the folder does not override."""
+
+    _dex_component(dbt, orchestration)
+    _meta(dbt, STAGING_YML, "stg_orders", {"owner": "team:finance"})
+    _meta(dbt, STAGING_YML, "stg_order_items", {"owner": "alice"})
+    _meta(
+        dbt,
+        SHIPMENTS_YML,
+        "stg_shipments",
+        {
+            "owner": "team:finance",
+            "dagster": {"owners": ["team:ops"], "group": "shipping"},
+        },
+    )
+    dbt[f"models/marts/_{CHILD_MODEL}.yml"] = "version: 2\n\n" + _dump(
+        {
+            "models": [
+                {
+                    "name": CHILD_MODEL,
+                    "config": {
+                        "meta": {"owner": ["data@example.com", "team:analytics"]}
+                    },
+                }
+            ]
+        }
+    )
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["group_by_folder"] = True
+    orchestration[path] = _dump(document)
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -537,6 +582,11 @@ VARIANTS: tuple[Variant, ...] = (
     ),
     Variant("dev_target", "the Dex component on Dex's dev target", _dev_target),
     Variant("versioned", "the Dex component over a versioned model", _versioned),
+    Variant(
+        "owned",
+        "the Dex component with meta.owner owners and folder groups",
+        _owned,
+    ),
 )
 
 NAMES: tuple[str, ...] = tuple(v.name for v in VARIANTS)
