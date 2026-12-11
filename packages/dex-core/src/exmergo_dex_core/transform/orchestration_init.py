@@ -376,6 +376,45 @@ def _component_folder_refusal(root: Path, folder: str) -> None:
             )
 
 
+def _dbt_paths_refusal(
+    root: Path,
+    path: str,
+    location: Path,
+    dbt_project_dir: str,
+    dbt_project_text: str | None,
+) -> None:
+    """Refuse an ``orchestration.path`` at or under one of the dbt project's
+    paths, read by the rule ``transform plan`` holds an ``orchestration_yml``
+    edit to: dbt reads any YAML there, and the plan route to the schedule file
+    would be refused."""
+
+    from .plans import overlapping_path_family, path_families_in
+
+    project = root / dbt_project_dir
+    families: list[tuple[str, list[str]]] | None
+    if dbt_project_text is not None:
+        families = path_families_in(dbt_project_text)
+    else:
+        from ..dbt_project import DbtProjectError, load
+
+        try:
+            families = load(project, read_manifest=False).path_families()
+        except DbtProjectError:
+            families = None
+    if not families:
+        return
+    overlap = overlapping_path_family(location, project, families)
+    if overlap is not None:
+        family, configured = overlap
+        raise RequestError(
+            f"{path} is inside the dbt project's {family} paths ({configured}), "
+            "which dbt reads, and transform plan refuses an orchestration_yml "
+            "edit there; orchestration.path must not overlap the dbt project's "
+            "paths: name a folder outside them, such as the default "
+            "`orchestration`"
+        )
+
+
 def _dg_project(root: Path, path: str, name: str) -> dict[str, Any]:
     """The ``dg`` project config in ``path/name`` (``root_module`` and
     ``defs_module``), refused where the file is not a ``dg`` project's."""
@@ -480,11 +519,16 @@ def prepare(
     dbt_name: str,
     connector: str | None,
     version: str | None = None,
+    dbt_project_text: str | None = None,
 ) -> OrchestrationScaffold:
     """Render the orchestration project for the dbt project at
     ``dbt_project_dir``, or the component an adopted project gains. Writes
     nothing; refuses what it cannot write without overwriting or leaving the
-    repository."""
+    repository, or where the dbt project would read it.
+
+    ``dbt_project_text`` is the ``dbt_project.yml`` about to be written beside
+    it, for a dbt project that does not exist yet; without it, the project's
+    paths are read from disk."""
 
     root = Path(root)
     path = config.orchestration.path
@@ -495,6 +539,7 @@ def prepare(
             f"{path} is a file; orchestration.path names the folder the "
             "orchestration project lives in"
         )
+    _dbt_paths_refusal(root, path, location, dbt_project_dir, dbt_project_text)
     package, renamed_reason = package_name(dbt_name)
     component = package
     target = _target(config)

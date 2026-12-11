@@ -2083,3 +2083,49 @@ def test_adoption_refuses_a_dg_project_whose_defs_module_is_not_a_string(
     assert "orchestration/pyproject.toml is not a dg project" in envelope["errors"][0]
     assert _tree(tmp_path) == before
 
+
+# --- an orchestration.path inside the dbt project's paths ---------------------------
+
+_INSIDE_MODELS = (
+    "connector: duckdb\nduckdb:\n  path: w.duckdb\n"
+    "orchestration:\n  path: analytics/models/orchestration\n"
+)
+
+
+@pytest.mark.parametrize("form", ["named", "flag_alone"])
+def test_an_orchestration_path_inside_the_dbt_projects_paths_is_refused(
+    tmp_path, capsys, no_warehouse, form
+):
+    """dbt reads any YAML under its paths, and `transform plan` refuses an
+    orchestration_yml edit there, so init does not scaffold there either."""
+
+    if form == "named":
+        (tmp_path / ".dex").mkdir()
+        (tmp_path / ".dex/config.yml").write_text(_INSIDE_MODELS, encoding="utf-8")
+        argv = _COMBINED
+    else:
+        _dbt_project(tmp_path, config=_INSIDE_MODELS + "dbt_project_dir: analytics\n")
+        argv = ("--orchestrator", "dagster")
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, *argv)
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    error = envelope["errors"][0]
+    assert "analytics/models/orchestration is inside the dbt project's model" in error
+    assert "(models)" in error
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+@pytest.mark.parametrize("form", ["named", "flag_alone"])
+def test_the_default_orchestration_path_beside_the_dbt_project_is_accepted(
+    tmp_path, capsys, no_warehouse, form
+):
+    if form == "named":
+        argv = _COMBINED
+    else:
+        _dbt_project(tmp_path)
+        argv = ("--orchestrator", "dagster")
+    rc, envelope = _init(tmp_path, capsys, *argv)
+    assert rc == 0, envelope
+    assert (tmp_path / "orchestration/pyproject.toml").is_file()

@@ -443,27 +443,54 @@ def _proposed_path_families(
     for edit in edits:
         if edit.kind is not EditKind.PROJECT_YML or edit.op is not EditOp.UPSERT:
             continue
-        try:
-            raw = yaml.safe_load(edit.new_content or "") or {}
-        except yaml.YAMLError:
+        families = path_families_in(edit.new_content or "")
+        if families is None:
             break
-        if not isinstance(raw, dict):
-            break
-        families: list[tuple[str, list[str]]] = []
-        for family, key, default in _PATH_FAMILY_KEYS:
-            # A null key is dbt's default, as an absent one is.
-            configured = raw.get(key)
-            if configured is None:
-                configured = [default]
-            elif isinstance(configured, str):
-                configured = [configured]
-            if not isinstance(configured, list):
-                configured = []
-            families.append(
-                (family, [path for path in configured if isinstance(path, str)])
-            )
         return families
     return view.path_families()
+
+
+def path_families_in(text: str) -> list[tuple[str, list[str]]] | None:
+    """The path families a ``dbt_project.yml`` text declares, in
+    :meth:`DbtProjectView.path_families`'s order, or ``None`` where the text is
+    not a YAML mapping."""
+
+    try:
+        raw = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    families: list[tuple[str, list[str]]] = []
+    for family, key, default in _PATH_FAMILY_KEYS:
+        # A null key is dbt's default, as an absent one is.
+        configured = raw.get(key)
+        if configured is None:
+            configured = [default]
+        elif isinstance(configured, str):
+            configured = [configured]
+        if not isinstance(configured, list):
+            configured = []
+        families.append(
+            (family, [path for path in configured if isinstance(path, str)])
+        )
+    return families
+
+
+def overlapping_path_family(
+    target: Path, project: Path, families: list[tuple[str, list[str]]]
+) -> tuple[str, str] | None:
+    """The ``(family, configured path)`` of the dbt project at ``project`` that
+    ``target`` sits at or under, or ``None``. dbt reads any YAML under its
+    paths, so nothing of the orchestration project's may be there."""
+
+    target = target.resolve()
+    for family, configured_paths in families:
+        for configured in configured_paths:
+            under = (project / configured).resolve()
+            if target == under or under in target.parents:
+                return family, configured
+    return None
 
 
 def refuse_orchestration_in_dbt_paths(
@@ -488,17 +515,16 @@ def refuse_orchestration_in_dbt_paths(
         return
     families = _proposed_path_families(view, edits)
     for edit in ours:
-        target = orchestration.contained(edit.path).resolve()
-        for family, configured_paths in families:
-            for configured in configured_paths:
-                under = (project / configured).resolve()
-                if target == under or under in target.parents:
-                    raise PlanError(
-                        f"{edit.path} is inside the dbt project's {family} "
-                        f"paths ({configured}), which dbt reads; "
-                        "orchestration.path must not overlap the dbt project's "
-                        "paths"
-                    )
+        target = orchestration.contained(edit.path)
+        overlap = overlapping_path_family(target, project, families)
+        if overlap is not None:
+            family, configured = overlap
+            raise PlanError(
+                f"{edit.path} is inside the dbt project's {family} "
+                f"paths ({configured}), which dbt reads; "
+                "orchestration.path must not overlap the dbt project's "
+                "paths"
+            )
 
 
 def plan(

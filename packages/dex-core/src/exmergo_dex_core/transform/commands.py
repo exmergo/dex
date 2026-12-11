@@ -273,13 +273,21 @@ def init_project(
             in_place=in_place,
             project=engine.project,
         )
+        from ..dbt_project import PROJECT_FILE
+
+        project_dir = scaffold.result.project_dir
         orchestration = orchestration_mod.prepare(
             Path(repo_root),
             scaffold.config,
-            dbt_project_dir=scaffold.result.project_dir,
+            dbt_project_dir=project_dir,
             dbt_name=scaffold.result.project_name,
             connector=connector,
             version=orchestration_mod.released_version(),
+            # The dbt project is not written yet: its paths are the ones the
+            # rendered dbt_project.yml declares.
+            dbt_project_text=scaffold.files.get(
+                PROJECT_FILE if project_dir == "." else f"{project_dir}/{PROJECT_FILE}"
+            ),
         )
         made = orchestration_mod.write(Path(repo_root), orchestration)
         try:
