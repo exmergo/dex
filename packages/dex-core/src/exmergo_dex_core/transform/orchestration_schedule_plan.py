@@ -327,7 +327,10 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     }
     graph_check.contract_ephemeral(side, through, keep=set())
 
+    from .drafting import index_declared
+
     disabled = _configured(index, nodes, files, manifest, "disabled")
+    declared_of = index_declared(files)
     notes: list[str] = []
     models: dict[str, od.ModelNode] = {}
     for key, (node_id, kind, scope) in sorted(side.nodes.items()):
@@ -346,7 +349,7 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             )
             continue
         models[node_id] = od.ModelNode(
-            name=node_id, declared=_declared(files, node_id, notes)
+            name=node_id, declared=_declared(declared_of, node_id, notes)
         )
     sources = _sources(files, manifest, view)
     children: dict[str, set[str]] = {}
@@ -487,15 +490,14 @@ def _project_configs(files: Mapping[str, str]) -> Callable[[str, str], Any]:
 
 
 def _declared(
-    files: Mapping[str, str], label: str, notes: list[str]
+    declared_of: Callable[[str], Mapping[str, Any]], label: str, notes: list[str]
 ) -> tuple[od.Declared, ...]:
     """The freshness declarations of one model's columns, as the plan leaves
     its YAML. A block the declaration grammar refuses is named and left out."""
 
     from ..semantic_declarations import Freshness
-    from .drafting import read_declared
 
-    stated = read_declared(files, label)
+    stated = declared_of(label)
     out: list[od.Declared] = []
     for column, declared in sorted((stated.get("columns") or {}).items()):
         raw = declared.get("freshness") if isinstance(declared, dict) else None

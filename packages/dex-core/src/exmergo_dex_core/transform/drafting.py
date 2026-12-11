@@ -248,11 +248,21 @@ def draft(
                 facts_read.append(_facts_from_files(files, model_paths))
         return facts_read[0]
 
+    declared_of = index_declared(files)
+    prior_declared_cache: list[Callable[[str], dict[str, Any]]] = []
+
+    def prior_declared(model_name: str) -> dict[str, Any]:
+        if prior is None:
+            return {}
+        if not prior_declared_cache:
+            prior_declared_cache.append(index_declared(prior))
+        return prior_declared_cache[0](model_name)
+
     for model in sorted(set(models)):
         sql_path = model_sql_path(files, model_paths, model)
         if sql_path is None:
             continue
-        declared = read_declared(files, model)
+        declared = declared_of(model)
         stated = facts()
         reading = read(
             files[sql_path],
@@ -318,6 +328,7 @@ def draft(
             cumulative=cumulative,
             warnings=warnings,
             index=reference_index,
+            prior_declared=prior_declared,
         )
         model_warnings = _warnings(
             model,
@@ -482,6 +493,7 @@ def _contradictions(
     cumulative: Mapping[str, set[str]],
     warnings: list[str],
     index: Callable[[], ReferenceIndex | None],
+    prior_declared: Callable[[str], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]] | None:
     """What this edit contradicts in the model's declaration, or None where
     there is nothing to report. A model the plan creates has no prior to compare,
@@ -509,7 +521,11 @@ def _contradictions(
             model,
             prior_reading=read(prior[prior_path], cache, dialect=dialect, vars=vars),
             reading=reading,
-            prior_declared=read_declared(prior, model),
+            prior_declared=(
+                prior_declared(model)
+                if prior_declared is not None
+                else read_declared(prior, model)
+            ),
             declared=declared,
             prior_files=prior,
             files=files,
@@ -562,6 +578,62 @@ def _untoken(value: Any, tokens: Mapping[str, str]) -> Any:
 # --- reading what the project declares ------------------------------------------
 
 
+def _versioned_declared(vmap: Any, model: str) -> tuple[bool, dict[str, Any]]:
+    from .. import model_versions as mv
+
+    base, version = mv.split_label(model)
+    if version is not None and mv.lookup(vmap, base) is not None:
+        label: str | None = model
+    elif mv.lookup(vmap, model) is not None:
+        label = None
+    else:
+        label = mv.label_for_stem(model, vmap)
+    if label is None:
+        return False, {}
+    base, version = mv.split_label(label)
+    versioned = mv.lookup(vmap, base)
+    item = versioned.version(version) if versioned and version else None
+    if versioned is None or item is None:
+        return True, {}
+    return True, _declared_from(mv.effective_entry(versioned.entry, item.item))
+
+
+def index_declared(files: Mapping[str, str]) -> Callable[[str], dict[str, Any]]:
+    """Index model declarations across ``files`` once per snapshot.
+
+    Returns a lookup callable matching :func:`read_declared` (including versioned
+    labels and file stems merged with ``model_versions.effective_entry``).
+    """
+
+    from .. import model_versions as mv
+
+    vmap = mv.cached_version_map(files)
+    entries: dict[str, Mapping[str, Any]] = {}
+    for path in sorted(files):
+        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
+            continue
+        try:
+            parsed = yaml.safe_load(files[path])
+        except yaml.YAMLError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        for entry in parsed.get("models") or []:
+            if isinstance(entry, dict):
+                name = entry.get("name")
+                if isinstance(name, str) and name not in entries:
+                    entries[name] = entry
+
+    def lookup(model: str) -> dict[str, Any]:
+        is_versioned, resolved = _versioned_declared(vmap, model)
+        if is_versioned:
+            return resolved
+        entry = entries.get(model)
+        return _declared_from(entry) if entry is not None else {}
+
+    return lookup
+
+
 def read_declared(files: Mapping[str, str], model: str) -> dict[str, Any]:
     """What the model's YAML entry declares, in the declaration's own shape.
 
@@ -574,20 +646,9 @@ def read_declared(files: Mapping[str, str], model: str) -> dict[str, Any]:
     from .. import model_versions as mv
 
     vmap = mv.cached_version_map(files)
-    base, version = mv.split_label(model)
-    if version is not None and mv.lookup(vmap, base) is not None:
-        label: str | None = model
-    elif mv.lookup(vmap, model) is not None:
-        label = None
-    else:
-        label = mv.label_for_stem(model, vmap)
-    if label is not None:
-        base, version = mv.split_label(label)
-        versioned = mv.lookup(vmap, base)
-        item = versioned.version(version) if versioned and version else None
-        if versioned is None or item is None:
-            return {}
-        return _declared_from(mv.effective_entry(versioned.entry, item.item))
+    is_versioned, resolved = _versioned_declared(vmap, model)
+    if is_versioned:
+        return resolved
     for path in sorted(files):
         if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
             continue

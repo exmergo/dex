@@ -1557,3 +1557,188 @@ def test_without_orchestration_vendor_the_scaffolds_schedule_is_not_derived(
     assert result.paths == ["models/schema.yml"]
     apply(root, result.plan_id)
     assert schedule_text(root) == EMPTY_SCHEDULE
+
+
+# --- 13. scaling: deep chains, cycles, and single-pass schema parsing ----------------
+
+
+def test_a_two_thousand_model_chain_derives_without_recursion_error():
+    count = 2000
+    names = [f"m_{i:04d}" for i in range(count)]
+    edges = [(names[i], names[i + 1]) for i in range(count - 1)]
+
+    derivation = _derive(dict.fromkeys(names, ()), edges)
+
+    assert not derivation.warnings
+    assert entry(derivation, names[-1]).trigger == "on_cron"
+    assert entry(derivation, names[0]).trigger == "downstream"
+    assert row(derivation, names[0])["consumers"] == [names[-1]]
+
+
+def test_a_dependency_cycle_derives_and_warns():
+    derivation = _derive(
+        {"a": (), "b": (), "upstream": ()},
+        edges=[("upstream", "a"), ("a", "b"), ("b", "a")],
+    )
+
+    assert entry(derivation, "upstream").trigger == "downstream"
+    assert any("cycle" in w and "a" in w and "b" in w for w in derivation.warnings)
+
+    self_loop = _derive({"solo": ()}, edges=[("solo", "solo")])
+    assert any("cycle" in w and "solo" in w for w in self_loop.warnings)
+
+
+def test_index_declared_parses_each_schema_once_and_preserves_versions(monkeypatch):
+    import yaml
+
+    from exmergo_dex_core.transform import drafting
+
+    schema_doc = yaml.safe_dump(
+        {
+            "version": 2,
+            "models": [
+                {
+                    "name": f"m_{i:03d}",
+                    "columns": [
+                        {
+                            "name": "loaded_at",
+                            "config": {
+                                "meta": {
+                                    "dex": {
+                                        "role": "time",
+                                        "freshness": {
+                                            "basis": "capture",
+                                            "max_lag": "24h",
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    ],
+                }
+                for i in range(100)
+            ]
+            + [
+                {
+                    "name": "dim_teams",
+                    "description": "shared",
+                    "columns": [{"name": "team_id", "description": "pk"}],
+                    "versions": [
+                        {"v": 1},
+                        {
+                            "v": 2,
+                            "columns": [
+                                {"include": "all"},
+                                {
+                                    "name": "loaded_at",
+                                    "config": {
+                                        "meta": {
+                                            "dex": {
+                                                "role": "time",
+                                                "freshness": {
+                                                    "basis": "capture",
+                                                    "max_lag": "6h",
+                                                },
+                                            }
+                                        }
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        },
+        sort_keys=False,
+    )
+    files = {
+        "dbt_project.yml": (
+            'name: t\nversion: "1.0.0"\nprofile: t\nmodel-paths: ["models"]\n'
+        ),
+        "models/schema.yml": schema_doc,
+        "models/dim_teams_v1.sql": "select 1 as team_id\n",
+        "models/dim_teams_v2.sql": (
+            "select 1 as team_id, current_timestamp as loaded_at\n"
+        ),
+    }
+
+    target_names = (
+        "m_000",
+        "m_050",
+        "m_099",
+        "dim_teams",
+        "dim_teams.v1",
+        "dim_teams.v2",
+        "dim_teams_v2",
+    )
+    expected = {name: drafting.read_declared(files, name) for name in target_names}
+
+    real_safe_load = yaml.safe_load
+    schema_loads = 0
+
+    def counted_safe_load(stream, *args, **kwargs):
+        nonlocal schema_loads
+        if isinstance(stream, str) and "dim_teams" in stream:
+            schema_loads += 1
+        return real_safe_load(stream, *args, **kwargs)
+
+    monkeypatch.setattr(yaml, "safe_load", counted_safe_load)
+    # Use a fresh dict copy so cached_version_map also starts uncached.
+    fresh_files = dict(files)
+    lookup = drafting.index_declared(fresh_files)
+    for i in range(100):
+        got = lookup(f"m_{i:03d}")
+        assert "loaded_at" in got["columns"]
+    for name, want in expected.items():
+        assert lookup(name) == want
+
+    # Constant number of YAML parses (1 for version map, 1 for model index), not O(N).
+    assert schema_loads <= 2
+
+
+def test_schedule_derivation_yaml_parses_do_not_grow_with_model_count(
+    tmp_path, monkeypatch
+):
+    import yaml
+
+    from exmergo_dex_core.transform import orchestration_schedule_plan as osp
+
+    real_safe_load = yaml.safe_load
+
+    def run_count(model_count: int) -> int:
+        root = tmp_path / f"repo_{model_count}"
+        models_sql = {
+            f"m_{i:03d}": "select 1 as loaded_at\n" for i in range(model_count)
+        }
+        models_decl = {
+            f"m_{i:03d}": {"loaded_at": {"basis": "capture", "max_lag": "24h"}}
+            for i in range(model_count)
+        }
+        project = repo(root, models_sql)
+        parses = 0
+        orig_graph = osp._graph
+
+        def counted_load(stream, *args, **kwargs):
+            nonlocal parses
+            if isinstance(stream, str) and "m_000" in stream:
+                parses += 1
+            return real_safe_load(stream, *args, **kwargs)
+
+        def wrapped_graph(view, edits):
+            nonlocal parses
+            parses = 0
+            monkeypatch.setattr(yaml, "safe_load", counted_load)
+            try:
+                return orig_graph(view, edits)
+            finally:
+                monkeypatch.setattr(yaml, "safe_load", real_safe_load)
+
+        monkeypatch.setattr(osp, "_graph", wrapped_graph)
+        result = plan(project, yml(schema(models_decl)))
+        monkeypatch.undo()
+        assert result.data()["orchestration"]["entries"]
+        return parses
+
+    small_parses = run_count(5)
+    many_parses = run_count(60)
+    assert small_parses == many_parses
