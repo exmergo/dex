@@ -34,6 +34,7 @@ It needs no network and no credentials, by construction:
 | ``dev_target`` | the Dex component pointed at Dex's dev target |
 | ``versioned`` | ``scheduled``, plus a versioned ``dim_customers`` and its consumer |
 | ``owned`` | ``scheduled``, plus ``meta.owner`` owners and ``group_by_folder`` |
+| ``packaged`` | ``scheduled``, keeping the demo's package; ``install_deps`` unset |
 
 The five ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
@@ -527,6 +528,26 @@ def _meta(files: Files, path: str, model: str, meta: dict) -> None:
     files[path] = "version: 2\n\n" + _dump({"models": document["models"]})
 
 
+def _packaged(dbt: Files, orchestration: Files) -> None:
+    """The demo with its package declared, as `dex demo` writes it: its
+    ``packages.yml`` (Elementary, from the dbt package hub) and the record of
+    the installed release in ``dbt_packages/``, with the component's
+    ``install_deps`` left unset, dagster-dbt's default. A load that ran
+    ``dbt deps`` would reach the hub; a plan's load check runs none."""
+
+    from exmergo_dex_core.demo.project import _RECORDED_RELEASE, RELEASE
+
+    _dex_component(dbt, orchestration)
+    dbt["packages.yml"] = _dump(
+        {"packages": [{"package": "elementary-data/elementary", "version": RELEASE}]}
+    )
+    dbt["dbt_packages/elementary/dbt_project.yml"] = _RECORDED_RELEASE
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["project"].pop("install_deps", None)
+    orchestration[path] = _dump(document)
+
+
 def _owned(dbt: Files, orchestration: Files) -> None:
     """Owners from ``meta.owner`` and groups from folders (#1752): one owner, a
     list, one Dagster cannot take, one ``meta.dagster.owners`` overrides, and a
@@ -586,6 +607,11 @@ VARIANTS: tuple[Variant, ...] = (
         "owned",
         "the Dex component with meta.owner owners and folder groups",
         _owned,
+    ),
+    Variant(
+        "packaged",
+        "the Dex component over the demo with its package declared",
+        _packaged,
     ),
 )
 

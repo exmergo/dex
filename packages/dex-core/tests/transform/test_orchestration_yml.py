@@ -58,6 +58,21 @@ def _config(repo: Path, *, vendor: str | None = "dagster") -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_load_check(monkeypatch):
+    """No load check here: these repositories hold no Dagster project,
+    and what they test is the edit kind, not the load. The check, `dg check
+    defs` on a copy of the tree the plan leaves (#1724), has its own tests in
+    tests/orchestration/test_plan_load_check.py and
+    tests/transform/test_plan_load_check.py."""
+
+    from exmergo_dex_core.transform import orchestration_load_check
+
+    monkeypatch.setattr(
+        orchestration_load_check, "check_code_location", lambda *a, **k: None
+    )
+
+
 @pytest.fixture
 def repo(dbt_project_dir: Path) -> Path:
     root = dbt_project_dir.parent

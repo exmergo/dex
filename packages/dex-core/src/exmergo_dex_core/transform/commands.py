@@ -558,13 +558,18 @@ def plan(
                 "orchestration files; plan the orchestration files without "
                 "the toggle, or include the model edits the toggle governs"
             )
+        # The code location is loaded as the plan leaves it before the plan is
+        # stored (#1724).
+        load_check = _check_code_location(
+            engine, schedule, [], orchestration_edits, no_parse=no_parse
+        )
         result = _make_plan(
             engine, intent, [], no_parse=no_parse, orchestration=orchestration_edits
         )
         result.warnings = (
             unchanged_notes + scaffold_notes + declaration_notes + result.warnings
         )
-        return _with_schedule(engine, result, schedule)
+        return _with_load_check(_with_schedule(engine, result, schedule), load_check)
 
     from . import model_versions as versions_mod
 
@@ -704,6 +709,12 @@ def plan(
                     _confirm_versions(version_report, parse_result, view.project_name)
                 )
 
+    # After dbt's parse, so a project dbt refuses is refused in dbt's words
+    # first; before the plan is stored, so a code location that does not load
+    # as the plan leaves it stores nothing (#1724).
+    load_check = _check_code_location(
+        engine, schedule, edits, orchestration_edits, no_parse=no_parse
+    )
     result = _make_plan(
         engine, intent, edits, no_parse=no_parse, orchestration=orchestration_edits
     )
@@ -730,7 +741,7 @@ def plan(
     _offer_refactor_comparison(engine, result, edits)
     if toggle_stated is not None:
         _check_toggle(engine, result, toggle_stated)
-    return _with_schedule(engine, result, schedule)
+    return _with_load_check(_with_schedule(engine, result, schedule), load_check)
 
 
 def _derive_schedule(
@@ -750,6 +761,31 @@ def _derive_schedule(
     return derive_schedule(
         engine, load_project(engine.project_dir()), edits, orchestration
     )
+
+
+def _check_code_location(
+    engine: DexEngine,
+    schedule: Any,
+    edits: list[PlanEdit],
+    orchestration: list[PlanEdit],
+    *,
+    no_parse: bool,
+) -> Any:
+    """The code location loaded as the plan leaves it, and the graphs compared
+    (#1724), where the plan derives the schedule or edits the orchestration
+    project; ``None`` where it does neither or orchestration is off."""
+
+    from .orchestration_load_check import check_code_location, should_check
+
+    if not should_check(engine, schedule, orchestration):
+        return None
+    return check_code_location(engine, edits, orchestration, no_parse=no_parse)
+
+
+def _with_load_check(result: PlanResult, load_check: Any) -> PlanResult:
+    from .orchestration_load_check import attach
+
+    return attach(result, load_check)
 
 
 def _with_schedule(engine: DexEngine, result: PlanResult, schedule: Any) -> PlanResult:

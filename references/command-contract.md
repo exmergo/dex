@@ -1238,7 +1238,19 @@ whenever the plan edits the dbt project, as an `orchestration_yml` edit in the
 same plan, and reports it under `data.orchestration`: one row per entry, the
 reference it was compared with, and the entries edited by hand that stand
 (`divergences`); an entry Dagster would refuse refuses the plan naming the
-model ("Deriving the schedule" in `references/orchestration.md`). Each edit also has an `op`:
+model ("Deriving the schedule" in `references/orchestration.md`). Such a
+plan, and one carrying an `orchestration_yml` edit, runs `dg check defs` on a
+throwaway copy of the tree it leaves before it is stored (a plan whose every
+edit already matches the tree stores nothing and loads nothing, so its
+result says nothing of the code location): a location that does not load
+refuses the plan, carrying the component's own reason where the component
+refused, naming the file and line with the message withheld where a team's
+own file failed, and saying so where `dg` could not start; the
+`[dagster]` extra missing refuses it naming the extra and `--no-parse`, and
+each edge the component's graph and the derivation's disagree on is listed
+under `data.orchestration.graph_disagreements`, a `downstream` entry reached
+through one refusing the plan; `--no-parse` runs neither ("Loading the code
+location before a plan is stored" in `references/orchestration.md`). Each edit also has an `op`:
 `upsert` (create or update, the default, carrying `content`) or `delete` (remove
 the file, no `content`). A delete is a reviewable diff pinned to the file's hash
 like any other edit, and it is guarded: the plan is refused if any surviving file
