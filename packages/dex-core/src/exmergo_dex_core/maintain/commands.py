@@ -3111,9 +3111,7 @@ def _deadline_cron_of(declared: Any) -> tuple[str, str] | None:
     if freshness.deadline is None or freshness.timezone is None:
         return None
     hour, minute = (int(p) for p in freshness.deadline.split(":"))
-    days = (
-        None if not freshness.days else {od._CRON_DAY[day] for day in freshness.days}
-    )
+    days = None if not freshness.days else {od._CRON_DAY[day] for day in freshness.days}
     return f"{minute} {hour} * * {od._days_field(days)}", freshness.timezone
 
 
