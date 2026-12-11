@@ -29,7 +29,7 @@ from exmergo_dex_core.dagster_dependency import DagsterDependencyError
 from exmergo_dex_core.edits import EditOp
 from exmergo_dex_core.orchestration_templates import DEX_COMPONENT_TYPE
 from exmergo_dex_core.transform import orchestration_load_check as olc
-from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit, PlanError
 
 from .schedule_helpers import ORCH, SCHEDULE, pin_clock, repo, sql
 
@@ -406,12 +406,105 @@ def test_a_link_inside_the_repository_is_copied_as_what_it_points_at(tmp_path):
         assert copy.skipped_links == []
 
 
+def _link_folder(link: Path, target: Path) -> None:
+    """A folder link: a symbolic link, else on Windows a junction, which any
+    user may create and which Python before 3.12 cannot name a junction."""
+
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        if os.name != "nt":
+            pytest.skip("this host cannot create a symbolic link")
+    made = subprocess.run(  # noqa: S603 - a fixed argv naming two test paths
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],  # noqa: S607
+        capture_output=True,
+        check=False,
+    )
+    if made.returncode != 0:
+        pytest.skip("this host can create neither a symbolic link nor a junction")
+
+
+def test_a_folder_link_out_of_the_repository_is_left_out_on_every_python(
+    tmp_path, monkeypatch
+):
+    outside = tmp_path / "outside"
+    (outside / "deep").mkdir(parents=True)
+    (outside / "deep" / "secret.txt").write_text("not for the copy", "utf-8")
+    root = tmp_path / "repo"
+    (root / "dbt").mkdir(parents=True)
+    (root / ORCH / "src").mkdir(parents=True)
+    _link_folder(root / ORCH / "src" / "vendored", outside)
+    # As on Python 3.11, which has no Path.is_junction.
+    monkeypatch.delattr(Path, "is_junction", raising=False)
+    with olc.post_plan_copy(root, root / "dbt", ORCH, [], []) as copy:
+        assert not (copy.root / ORCH / "src" / "vendored").exists()
+        assert copy.skipped_links == [f"{ORCH}/src/vendored"]
+
+
+def test_an_orchestration_folder_that_is_a_link_out_is_refused(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("not for the copy", "utf-8")
+    root = tmp_path / "repo"
+    (root / "dbt").mkdir(parents=True)
+    _link_folder(root / ORCH, outside)
+    with (
+        pytest.raises(PlanError) as raised,
+        olc.post_plan_copy(root, root / "dbt", ORCH, [], []),
+    ):
+        pass
+    assert f"'{ORCH}' leads out of the repository" in str(raised.value)
+    assert str(tmp_path) not in str(raised.value)
+
+
+def test_the_same_folder_inside_the_repository_is_copied(tmp_path):
+    root = tmp_path / "repo"
+    (root / "dbt").mkdir(parents=True)
+    (root / "real_orch").mkdir()
+    (root / "real_orch" / "x.txt").write_text("kept", "utf-8")
+    _link_folder(root / ORCH, root / "real_orch")
+    with olc.post_plan_copy(root, root / "dbt", ORCH, [], []) as copy:
+        assert (copy.root / ORCH / "x.txt").read_text("utf-8") == "kept"
+
+
+def test_a_link_into_a_folder_the_copy_leaves_out_is_left_out(tmp_path):
+    root = tmp_path / "repo"
+    (root / "dbt").mkdir(parents=True)
+    (root / ".dex").mkdir()
+    (root / ".dex" / "cache.json").write_text("{}", "utf-8")
+    (root / ORCH).mkdir()
+    _link(root / ORCH / "cache.json", root / ".dex" / "cache.json")
+    with olc.post_plan_copy(root, root / "dbt", ORCH, [], []) as copy:
+        assert not (copy.root / ORCH / "cache.json").exists()
+        assert copy.skipped_links == [f"{ORCH}/cache.json"]
+
+
+def test_an_edit_the_copy_cannot_write_is_refused_naming_only_its_path(tmp_path):
+    root = tmp_path / "repo"
+    (root / "dbt" / "models" / "sub").mkdir(parents=True)
+    (root / ORCH).mkdir()
+    edits = [
+        PlanEdit(path="models/sub", new_content="select 1\n", kind=EditKind.MODEL_SQL)
+    ]
+    with (
+        pytest.raises(PlanError) as raised,
+        olc.post_plan_copy(root, root / "dbt", ORCH, edits, []),
+    ):
+        pass
+    assert "'models/sub' could not be written into the copy" in str(raised.value)
+    assert "dexl-" not in str(raised.value)
+
+
 # --- the reason ---------------------------------------------------------------------
 
 COMPONENT_REFUSAL = (
     "exmergo_dex_core.orchestration_templates.DexComponentError: dex_schedule.yml: "
     "model ghost (line 38) names a model the dbt project's manifest does not have"
 )
+
+
+QUALIFIED = "exmergo_dex_core.orchestration_templates.DexComponentError: "
 
 
 def _reason(tmp_path: Path, output: bytes) -> str:
@@ -462,7 +555,11 @@ def test_colour_codes_bytes_that_are_not_utf8_and_megabytes_leave_it_short(tmp_p
 
 
 def test_a_reason_past_the_cap_is_cut(tmp_path):
-    long = "DexComponentError: " + "y" * 5000 + "\n"
+    long = (
+        "exmergo_dex_core.orchestration_templates.DexComponentError: "
+        + "y" * 5000
+        + "\n"
+    )
     assert len(_reason(tmp_path, long.encode())) == 400
 
 
@@ -514,13 +611,51 @@ def test_a_malformed_defs_yaml_names_the_file(tmp_path):
     )
 
 
+def test_text_a_teams_code_prints_is_never_read_as_the_components_refusal(
+    tmp_path,
+):
+    copy = tmp_path / "copy"
+    team = copy / ORCH / "src" / ROOT_MODULE / "defs" / "team" / "defs.py"
+    output = (
+        "INFO - DexComponentError: the token is abc123\n"
+        "ValueError: DexComponentError: the token is abc123\n"
+        f'  File "{team}", line 3, in <module>\n'
+    ).encode()
+    reason = _reason(tmp_path, output)
+    assert "abc123" not in reason
+    assert reason.startswith("ValueError at ")
+
+
+def test_a_warning_printed_after_the_error_never_names_it(tmp_path):
+    copy = tmp_path / "copy"
+    team = copy / ORCH / "src" / ROOT_MODULE / "defs" / "team" / "defs.py"
+    output = (
+        "KeyError: 'x'\n"
+        f'  File "{team}", line 9, in <module>\n'
+        "UserWarning: something deprecated\n"
+    ).encode()
+    assert _reason(tmp_path, output).startswith("KeyError at ")
+
+
+def test_a_dg_that_cannot_start_is_said_plainly(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        olc, "load_argv", lambda: [str(tmp_path / "no" / "such" / "dg")]
+    )
+    location = tmp_path / "loc"
+    location.mkdir()
+    outcome = olc.run_load(location, tmp_path / "s", timeout=30)
+    assert outcome.returncode == -1
+    reason = olc.read_reason(outcome.output, tmp_path)
+    assert reason == "the dg beside this interpreter could not be started"
+
+
 def test_output_with_no_reason_says_so(tmp_path):
     assert "no reason Dex reads" in _reason(tmp_path, b"\x00\x01 nothing here\n")
 
 
 def test_the_copys_own_path_never_reaches_a_component_refusal(tmp_path):
     copy = tmp_path / "copy"
-    output = f"DexComponentError: no .dex/config.yml at {copy}\n".encode()
+    output = f"{QUALIFIED}no .dex/config.yml at {copy}\n".encode()
     reason = _reason(tmp_path, output)
     assert reason == "no .dex/config.yml at ."
 
@@ -622,12 +757,15 @@ def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
     monkeypatch.setenv("DEX_RESULT_MODE", "values_free")
     monkeypatch.setenv("DEX_SESSION_CEILING_CAP", "not a cap")
     monkeypatch.setenv("PYTHONPATH", "elsewhere")
+    monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "real_target"))
+    monkeypatch.setenv("DBT_LOG_PATH", str(tmp_path / "real_logs"))
     seen = tmp_path / "seen.json"
     _stand_in(
         tmp_path,
         f"""
         import json, os
         keys = ["DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP", "PYTHONPATH",
+                "DBT_TARGET_PATH", "DBT_LOG_PATH",
                 "DAGSTER_HOME", "DO_NOT_TRACK", "DBT_SEND_ANONYMOUS_USAGE_STATS"]
         json.dump({{k: os.environ.get(k) for k in keys}}, open({str(seen)!r}, "w"))
         """,
@@ -640,6 +778,8 @@ def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
     env = json.loads(seen.read_text())
     assert env["DEX_RESULT_MODE"] is None
     assert env["DEX_SESSION_CEILING_CAP"] is None
+    assert env["DBT_TARGET_PATH"] is None
+    assert env["DBT_LOG_PATH"] is None
     assert env["PYTHONPATH"].split(os.pathsep) == [str(location / "src"), "elsewhere"]
     home = Path(env["DAGSTER_HOME"])
     assert home.parent == tmp_path / "s"
@@ -969,6 +1109,38 @@ def _model(name: str, deps=(), package: str = PROJECT, **config) -> dict:
         "config": {"materialized": "view", **config},
         "depends_on": {"nodes": list(deps)},
     }
+
+
+def test_a_disabled_model_below_a_downstream_entry_never_refuses(
+    tmp_path, monkeypatch, load
+):
+    """stg_a runs downstream of mart; dis reads stg_a and is disabled, so
+    the component draws no edge into it. dbt builds no disabled model, so
+    the edge the derivation's index holds runs nothing."""
+
+    models = {
+        **MODELS,
+        "dis": "{{ config(enabled=false) }}\nselect * from {{ ref('stg_a') }}\n",
+    }
+    root = _repo(tmp_path, monkeypatch, models)
+    load.manifest = _manifest(
+        {
+            f"model.{PROJECT}.stg_a": _model(
+                "stg_a", [f"source.{PROJECT}.shop.orders"]
+            ),
+            f"model.{PROJECT}.mart": _model("mart", [f"model.{PROJECT}.stg_a"]),
+        },
+        disabled={f"model.{PROJECT}.dis": [_model("dis", enabled=False)]},
+    )
+    planned = _plan(root, MART_EDIT)
+    assert planned.plan_id
+    assert {
+        "code": "only_in_index",
+        "parent": "stg_a",
+        "child": "dis",
+        "kind": "ref",
+        "reason": "child_disabled",
+    } in _rows(planned)
 
 
 def test_a_disabled_model_is_listed_as_disabled_and_never_refuses(

@@ -504,14 +504,21 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   so the load reads the plan and the comparison reads only the graph this load
   wrote. (Every `dg` command sets `DAGSTER_IS_DEV_CLI`, so the load refreshes the
   dbt component's state anyway; a stale state is never what it reads.) A
-  symbolic link is copied as what it points at where that is inside the
-  repository and left out, and named, where it is not; the copy holds no link,
-  so nothing written into it reaches outside it.
+  symbolic link or a Windows junction is copied as what it points at where
+  that is inside the repository and outside every folder the copy leaves out,
+  and is left out, and named, otherwise; the copy holds no link, so nothing
+  written into it reaches outside it. A dbt project or code location folder
+  that is itself a link out of the repository is refused. Where the dbt
+  project is the repository's root, the copy is the whole repository less
+  those folders, so a large folder there (`node_modules`, data files) is
+  copied on every plan.
 - **The load.** `dg check defs --use-active-venv` in the copy's code location,
   with the `dg` installed beside the interpreter running Dex (never one found on
   `PATH`) and the location's `src` on `PYTHONPATH`. The load gets its own
   `DAGSTER_HOME` with telemetry off, none of `DEX_RESULT_MODE` or
-  `DEX_SESSION_CEILING_CAP`, and runs offline: every HTTP and gRPC proxy
+  `DEX_SESSION_CEILING_CAP`, none of dbt's path variables (`DBT_PROJECT_DIR`,
+  `DBT_TARGET_PATH`, `DBT_LOG_PATH` and their kin, so its parse never writes
+  into the real tree), and runs offline: every HTTP and gRPC proxy
   variable points at a closed loopback port, loopback excepted (dbt's
   `--version`, which dagster-dbt runs, otherwise asks PyPI for its latest
   release). It runs for at most 600 seconds, and its process tree is stopped
@@ -520,8 +527,10 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   refusal carries the component's own message (`DexComponentError`), never
   Dagster's stack trace. Where something else failed (a Python error in a
   team's own defs file, a `defs.yaml` Dagster refuses), the refusal names the
-  file, the line and the exception's type, and withholds its message, which is
-  the team's code and may hold anything. A location with no Dagster project (no
+  file and the line, and the exception's type or that Dagster's component-file
+  check refused it, and withholds the message, which comes from the team's
+  files and may hold anything. Only the component's own exception line, by its
+  fully qualified class, is read as the component's reason. A location with no Dagster project (no
   `pyproject.toml` with `[tool.dg]`, no `dg.toml`) is refused by name. Without
   the `[dagster]` extra the plan is refused, naming the extra and `--no-parse`.
 - **A load that succeeds** leaves the graph the Dex component wrote. It is

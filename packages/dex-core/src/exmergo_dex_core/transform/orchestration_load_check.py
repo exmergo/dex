@@ -14,15 +14,17 @@ own loader before it is stored:
    ``dbt_packages/``, and leaves out Dagster's local state
    (``.local_defs_state``) and every ``dex_schedule.graph.json``: the load
    reads the plan, never a snapshot an earlier load left, and the comparison
-   reads only the graph file this load wrote. A symbolic link is copied as
-   what it points at where that is inside the repository, and left out where
-   it is not, so the copy holds no link and nothing written into it reaches
-   anything outside it.
+   reads only the graph file this load wrote. A symbolic link or a junction
+   is copied as what it points at where that is inside the repository and
+   outside every folder left out, and left out otherwise, so the copy holds no
+   link and nothing written into it reaches anything outside it. A top
+   folder that is itself a link out of the repository is refused.
 2. **The load.** ``dg check defs --use-active-venv`` in the copy's code
    location, the ``dg`` beside this interpreter (never one found on ``PATH``),
    with the location's ``src`` on ``PYTHONPATH``. The child is given its own
    ``DAGSTER_HOME`` (telemetry off) and none of the variables that pin Dex's
-   own process (``DEX_RESULT_MODE``, ``DEX_SESSION_CEILING_CAP``). It runs
+   own process (``DEX_RESULT_MODE``, ``DEX_SESSION_CEILING_CAP``) or dbt's
+   path variables, and runs offline (:data:`CLOSED_PROXY`). It runs
    under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
    past it.
 3. **A load that fails** refuses the plan with the component's own reason
@@ -55,6 +57,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -90,6 +93,18 @@ GRAPH_FILE = "dex_schedule.graph.json"
 LOCAL_STATE_DIR = ".local_defs_state"
 #: The variables that pin Dex's own process, never handed to the load.
 PINNED_VARIABLES = ("DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP")
+#: dbt's variables naming where it reads a project or writes artifacts and
+#: logs: inherited, an absolute one would have the load's parse write into
+#: the real tree, or read another project.
+DBT_PATH_VARIABLES = (
+    "DBT_PROJECT_DIR",
+    "DBT_TARGET_PATH",
+    "DBT_ENGINE_TARGET_PATH",
+    "DBT_LOG_PATH",
+    "DBT_ENGINE_LOG_PATH",
+    "DBT_PACKAGES_INSTALL_PATH",
+    "DBT_ENGINE_PACKAGES_INSTALL_PATH",
+)
 
 #: Where the load's HTTP and gRPC clients are sent: a loopback port nothing
 #: listens on, so a request to the network fails at once and goes nowhere.
@@ -127,11 +142,15 @@ _REASON_CAP = 400
 _LINE_CAP = 1 << 20
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
-#: The component's refusal, as Dagster prints it: on a line of its own, or
-#: inside a repr where line breaks are written ``\n``.
-_COMPONENT_ERROR = re.compile(r"DexComponentError: (.*?)(?:\\n|\n|$)")
+#: The component's refusal, as Dagster prints its exception: the fully
+#: qualified class at the start of a line, or after a line break written
+#: ``\n`` inside a repr. Text a team's code prints elsewhere is not it.
+_COMPONENT_ERROR = re.compile(
+    r"(?:^|\\n)exmergo_dex_core\.orchestration_templates\.DexComponentError: "
+    r"(.*?)(?:\\n|\n|$)"
+)
 _EXCEPTION_LINE = re.compile(
-    r"^(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w*(?:Error|Exception|Exit|Warning)): "
+    r"^(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w*(?:Error|Exception)): "
 )
 _FILE_REF = re.compile(r'File "([^"]+)", line (\d+)')
 _YAML_REF = re.compile(r'in "([^"]+)", line (\d+)')
@@ -209,10 +228,17 @@ def _skipped(name: str) -> bool:
 
 
 def _is_link(path: Path) -> bool:
+    """A symbolic link, or any other reparse point Windows follows (a
+    junction), read without following it, on every Python supported."""
+
     if path.is_symlink():
         return True
-    is_junction = getattr(path, "is_junction", None)
-    return bool(is_junction is not None and is_junction())
+    try:
+        attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return False
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse)
 
 
 class _Copier:
@@ -273,7 +299,9 @@ class _Copier:
         except (OSError, RuntimeError):
             self.skipped_links.append(where)
             return
-        if not _inside(pointed, self.repo_root) or _skipped(pointed.name):
+        if not _inside(pointed, self.repo_root) or any(
+            _skipped(part) for part in pointed.relative_to(self.repo_root).parts
+        ):
             self.skipped_links.append(where)
             return
         if pointed.is_dir():
@@ -291,6 +319,25 @@ def _outer_folders(folders: Iterable[str]) -> list[str]:
         if not any(candidate[: len(k)] == k for k in kept):
             kept.append(candidate)
     return [PurePosixPath(*k).as_posix() if k else "." for k in kept]
+
+
+def _refuse_linked_folder(repo: Path, folder: str) -> None:
+    """Refuse a folder the copy starts from that is, or sits below, a link
+    out of the repository: copying it would copy what is outside."""
+
+    real = repo.resolve()
+    current = repo
+    for part in PurePosixPath(folder).parts:
+        if part in (".", ""):
+            continue
+        current = current / part
+        if not current.exists():
+            return
+        if _is_link(current) and not _inside(current.resolve(), real):
+            raise PlanError(
+                f"'{PurePosixPath(folder).as_posix()}' leads out of the repository "
+                "through a link, so the copy the load reads cannot hold it"
+            )
 
 
 def _write_into(root: Path, relative: str, content: str | None) -> None:
@@ -322,11 +369,23 @@ def post_plan_copy(
     """A throwaway copy of the repository as the plan leaves it, yielded."""
 
     repo = Path(repo_root).resolve()
-    dbt_relative = _relative(Path(dbt_dir), repo)
+    try:
+        dbt_relative = _relative(Path(dbt_dir), repo)
+    except ValueError:
+        raise PlanError(
+            "the dbt project resolves outside the repository (it, or a folder "
+            "above it, is a link), so the copy the load reads cannot hold it"
+        ) from None
     orchestration_relative = PurePosixPath(orchestration_path).as_posix()
+    for folder in (orchestration_relative, dbt_relative):
+        _refuse_linked_folder(Path(repo_root), folder)
     # A short name under the temporary folder, so a deep path inside the copy
     # stays short where the folder's own path is long.
-    with tempfile.TemporaryDirectory(prefix="dexl-") as held:
+    # A file a stopped load still holds on Windows must not turn a refusal,
+    # or a stored plan, into an error naming the temporary folder.
+    with tempfile.TemporaryDirectory(
+        prefix="dexl-", ignore_cleanup_errors=True
+    ) as held:
         root = Path(held) / "r"
         root.mkdir()
         copier = _Copier(repo, root, repo / dbt_relative)
@@ -347,18 +406,17 @@ def post_plan_copy(
                 "it without the load check"
             ) from None
         dbt_copy = root / dbt_relative
-        for edit in dbt_edits:
-            _write_into(
-                dbt_copy,
-                edit.path,
-                None if edit.op is EditOp.DELETE else edit.new_content,
-            )
-        for edit in orchestration_edits:
-            _write_into(
-                root,
-                edit.path,
-                None if edit.op is EditOp.DELETE else edit.new_content,
-            )
+        for base, edits in ((dbt_copy, dbt_edits), (root, orchestration_edits)):
+            for edit in edits:
+                content = None if edit.op is EditOp.DELETE else edit.new_content
+                try:
+                    _write_into(base, edit.path, content)
+                except OSError as error:
+                    raise PlanError(
+                        f"'{edit.path}' could not be written into the copy the "
+                        f"load reads ({type(error).__name__}); the plan is not "
+                        "stored"
+                    ) from None
         yield LoadCopy(
             root=root,
             dbt_dir=dbt_copy,
@@ -387,7 +445,8 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
     """The load's environment: this process's, less Dex's own pins, with the
     location importable, its own Dagster home and no telemetry."""
 
-    env = {k: v for k, v in os.environ.items() if k not in PINNED_VARIABLES}
+    dropped = {*PINNED_VARIABLES, *DBT_PATH_VARIABLES}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = os.pathsep.join(
         [str(location / "src"), *([existing] if existing else [])]
@@ -412,9 +471,10 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
 
 def _kill_tree(process: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
+        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
         with contextlib.suppress(OSError):
             subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],  # noqa: S607
+                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
                 capture_output=True,
                 timeout=30,
                 check=False,
@@ -443,20 +503,28 @@ def run_load(location: Path, scratch: Path, *, timeout: float) -> LoadOutcome:
     else:
         options["start_new_session"] = True
     with output.open("wb") as sink:
-        process = subprocess.Popen(  # noqa: S603 - a fixed argv naming this venv's dg
-            argv,
-            cwd=location,
-            env=_environment(location, home),
-            stdin=subprocess.DEVNULL,
-            stdout=sink,
-            stderr=subprocess.STDOUT,
-            **options,
-        )
+        try:
+            process = subprocess.Popen(  # noqa: S603 - a fixed argv, this venv's dg
+                argv,
+                cwd=location,
+                env=_environment(location, home),
+                stdin=subprocess.DEVNULL,
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+                **options,
+            )
+        except OSError as error:
+            sink.write(f"dg could not be started ({type(error).__name__})\n".encode())
+            return LoadOutcome(returncode=-1, timed_out=False, output=output)
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_tree(process)
             return LoadOutcome(returncode=None, timed_out=True, output=output)
+        if os.name != "nt":
+            # A code server or dbt the load left running holds the copy open.
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
     return LoadOutcome(returncode=returncode, timed_out=False, output=output)
 
 
@@ -552,6 +620,8 @@ def read_reason(output: Path, copy_root: Path) -> str:
             f"{exception} while loading; its message is withheld: run `dg check "
             "defs` in the code location to read it"
         )
+    if any(line.startswith("dg could not be started") for line in _lines(output)):
+        return "the dg beside this interpreter could not be started"
     return "dg check defs failed and printed no reason Dex reads"
 
 
@@ -707,6 +777,9 @@ def _refused_by(
         for row in rows:
             if row["code"] not in ("only_in_index", "only_in_graph", "unresolved"):
                 continue
+            # dbt builds no disabled model, so an edge into one runs nothing.
+            if row.get("reason") == "child_disabled":
+                continue
             parent = str(row.get("parent") or "").lower()
             bare = row.get("reason_code") == "bare_name" and parent in bases
             if parent in reach or bare:
@@ -783,9 +856,10 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
     index_side = graph_check.from_index(ReferenceIndex(view))
     graph_side = graph_check.from_graph_file(graph, ids)
     schedule_file = copy.root / schedule_path
-    text = (
-        schedule_file.read_text(encoding="utf-8") if schedule_file.is_file() else None
-    )
+    try:
+        text = schedule_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        text = None
     refused = _refused_by(_downstream_entries(text), rows, index_side, graph_side, ids)
     if refused:
         raise CodeLocationLoadError(
