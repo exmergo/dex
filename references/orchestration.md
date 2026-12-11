@@ -528,9 +528,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   dagster-dbt runs, otherwise asks PyPI for its latest release). That
   turns away a client that honours the proxy variables; it is not a network
   sandbox, and a client that opens its own connection is not stopped. Dex
-  waits 600 seconds for it; past that, and when the plan is interrupted,
-  it stops the process tree (`os.killpg`, or `taskkill /T`), which can take
-  up to a minute more, and refuses the plan, naming the 600 seconds.
+  waits 600 seconds for it. Past that it stops the process tree
+  (`os.killpg`, or `taskkill /T`), which can take up to a minute more, and
+  refuses the plan, naming the 600 seconds. A plan that is interrupted
+  (Ctrl-C, a signal) stops the tree the same way and then lets the
+  interruption propagate; it is not reported as a timeout.
 - **A file that moves while the load runs.** Each file the plan edits is
   hashed before the copy is built and again after the load. One that
   changed in between (a teammate's save) refuses the plan, naming it: the
@@ -548,9 +550,13 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   the `[dagster]` extra the plan is refused, naming the extra and `--no-parse`.
 - **A load that succeeds** leaves the graph the Dex component wrote. It is
   read only where it names `dex_schedule.yml` and that file's digest as
-  what the component applied. It is compared, with the manifest the load
-  wrote inside the copy (never one an environment variable of Dex's own
-  process names), with the index of the copy through
+  what the component applied. It is compared only with a manifest this load
+  wrote inside the copy: in the folder a Dex component's
+  `project.target_path` names, else the project's own `target-path`
+  (never one an environment variable of Dex's own process names), else
+  `target`. Those folders are left out of the copy, so a manifest found
+  there is this load's, and one that resolves outside the copy is never
+  read. It is compared with the index of the copy through
   `graph_check.compare_project`
   ("Which graph answers what" in `references/project.md`), the component's
   asset keys read back to the dbt nodes behind them. Each edge one side holds
@@ -571,7 +577,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   component's write failed, or its schedule is in another folder),
   `schedule_mismatch` (the graph was built from another schedule file, or
   another text of it), `graph_unreadable` (the file does not read, or is not
-  the shape the component writes).
+  the shape the component writes), `manifest_not_written` (the load left no
+  manifest to compare with: without one, an edge into a disabled model
+  would read as a disagreement), `manifest_outside_copy` (the manifest's
+  folder resolves outside the copy) and `manifest_ambiguous` (the Dex
+  components name more than one `project.target_path`).
   `graph_disagreements` is then absent.
 - **`--no-parse`** runs neither the load nor the comparison, and says so in the
   plan's warnings (`load.status: not_run`, `reason_code: no_parse`).

@@ -287,7 +287,8 @@ def test_a_load_past_its_cap_is_refused_naming_it(built, tmp_path, monkeypatch):
 @pytest.fixture(scope="module")
 def versioned(built, tmp_path_factory):
     """The versioned fixture with no schedule file, so the plan derives it,
-    planned once with the real load; the graph file that load wrote is kept."""
+    planned once with the real load; the graph file and the manifest that
+    load wrote are kept."""
 
     fixture = _copy(built("versioned"), tmp_path_factory.mktemp("versioned"))
     fixture.schedule.unlink()
@@ -300,6 +301,9 @@ def versioned(built, tmp_path_factory):
         graph = location / olc.GRAPH_FILE
         if graph.is_file():
             kept["graph"] = json.loads(graph.read_text("utf-8"))
+        manifest = location.parent / "dbt" / "target" / "manifest.json"
+        if manifest.is_file():
+            kept["manifest"] = manifest.read_text("utf-8")
         return outcome
 
     try:
@@ -307,7 +311,7 @@ def versioned(built, tmp_path_factory):
         planned = _plan(fixture, _consumer_edit())
     finally:
         monkeypatch.undo()
-    return fixture, planned, kept["graph"]
+    return fixture, planned, kept["graph"], kept["manifest"]
 
 
 def _consumer_edit() -> PlanEdit:
@@ -322,7 +326,7 @@ def _consumer_edit() -> PlanEdit:
 
 
 def test_with_both_graphs_agreeing_the_versioned_project_is_stored(versioned):
-    _fixture, planned, _graph = versioned
+    _fixture, planned, _graph, _manifest = versioned
     assert planned.plan_id
     report = planned.orchestration
     assert report["graph_check"]["status"] == "agree", report["graph_disagreements"]
@@ -337,7 +341,7 @@ def test_an_edge_planted_to_the_bare_base_name_is_listed_and_refuses(
     """The graph the real load wrote, with the consumer's dependency planted
     to the bare base name on the component's side."""
 
-    fixture, _planned, graph = versioned
+    fixture, _planned, graph, manifest = versioned
     planted = json.loads(json.dumps(graph))
     for asset in planted["assets"]:
         if asset["key"] == VERSIONED_CONSUMER:
@@ -346,6 +350,10 @@ def test_an_edge_planted_to_the_bare_base_name_is_listed_and_refuses(
 
     def replay(location: Path, scratch: Path, *, timeout: float):
         (location / olc.GRAPH_FILE).write_text(json.dumps(planted), "utf-8")
+        # The manifest the real load wrote, where its parse writes it.
+        target = location.parent / "dbt" / "target"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "manifest.json").write_text(manifest, "utf-8")
         output = scratch / "load.out"
         output.write_bytes(b"All definitions loaded successfully.\n")
         return olc.LoadOutcome(returncode=0, timed_out=False, output=output)

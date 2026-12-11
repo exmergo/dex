@@ -40,7 +40,8 @@ own loader before it is stored:
    the copy. Where it names ``dex_schedule.yml`` and that file's digest as
    what the component applied, it is read as a
    :class:`~..graph_check.GraphFile` and compared, with the manifest the
-   load wrote in the copy, with the index of the copy through
+   load wrote in the copy (none, and the comparison is not run), with the
+   index of the copy through
    :func:`~..graph_check.compare_project`.
    Each edge one side holds and the other does not, each edge an endpoint of
    which names no node (a versioned model's bare name), each node one side
@@ -92,6 +93,10 @@ __all__ = [
     "read_reason",
     "should_check",
 ]
+
+#: Whether this host is Windows: the kill path reads this, never ``os.name``,
+#: so a test can take Windows' path on any host.
+WINDOWS = os.name == "nt"
 
 #: How long the load may run before it is killed and the plan refused.
 LOAD_TIMEOUT_SECONDS = 600
@@ -254,19 +259,35 @@ def _is_link(path: Path) -> bool:
 class _Copier:
     """Copies folders of the repository into the copy, holding no link."""
 
-    def __init__(self, repo_root: Path, copy_root: Path, dbt_root: Path) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        copy_root: Path,
+        dbt_root: Path,
+        artifact_folders: Iterable[str] = (),
+    ) -> None:
         self.given_root = repo_root.absolute()
         self.repo_root = repo_root.resolve()
         self.copy_root = copy_root
         self.dbt_root = dbt_root.resolve()
         self.skipped_links: list[str] = []
-        self._artifacts: Path | None = None
+        #: Folders dbt writes artifacts into, left out so no manifest an earlier
+        #: run wrote reaches the copy: the target path as Dex reads it (an
+        #: environment override included), and each folder a manifest of this
+        #: load could land in (:func:`manifest_folders`).
+        self._artifacts: set[Path] = set()
         with contextlib.suppress(Exception):
             from .artifact_runtime import shared_target_dir
 
-            configured = shared_target_dir(self.dbt_root).resolve()
-            if configured != self.dbt_root and _inside(configured, self.dbt_root):
-                self._artifacts = configured
+            self._artifacts.add(shared_target_dir(self.dbt_root).resolve())
+        for folder in artifact_folders:
+            with contextlib.suppress(OSError, ValueError):
+                self._artifacts.add((self.dbt_root / folder).resolve())
+        self._artifacts = {
+            a
+            for a in self._artifacts
+            if a != self.dbt_root and _inside(a, self.dbt_root)
+        }
 
     def _left_out(self, source: Path) -> bool:
         if _skipped(source.name):
@@ -274,7 +295,7 @@ class _Copier:
         parent = source.parent.resolve()
         if parent == self.dbt_root and source.name in _SKIPPED_AT_DBT_ROOT:
             return True
-        return self._artifacts is not None and source.resolve() == self._artifacts
+        return source.resolve() in self._artifacts
 
     def copy(self, source: Path, destination: Path, seen: frozenset[Path]) -> None:
         """``source`` (a real folder of the repository) into ``destination``."""
@@ -417,7 +438,12 @@ def post_plan_copy(
     ) as held:
         root = Path(held) / "r"
         root.mkdir()
-        copier = _Copier(repo, root, repo / dbt_relative)
+        copier = _Copier(
+            repo,
+            root,
+            repo / dbt_relative,
+            manifest_folders(repo / dbt_relative, repo / orchestration_relative),
+        )
         try:
             for folder in _outer_folders([dbt_relative, orchestration_relative]):
                 source = repo / folder
@@ -509,7 +535,7 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
 
 
 def _kill_tree(process: subprocess.Popen[bytes]) -> None:
-    if os.name == "nt":
+    if WINDOWS:
         system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
         try:
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
@@ -917,8 +943,12 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
             "downstream entries are not the ones read here",
         )
 
+    manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
+    if manifest is None:
+        # A disabled model is known from the manifest alone: comparing with
+        # none would read an edge into it as one the graphs disagree on.
+        return _not_checked(str(reason), str(why))
     view = load_project(copy.dbt_dir, read_manifest=False)
-    manifest, manifest_limit = _copy_manifest(copy.dbt_dir)
     found = graph_check.compare_project(view, manifest=manifest, graph=graph)
     rows = graph_disagreements(found)
 
@@ -951,9 +981,8 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
         },
         "graph_disagreements": rows,
     }
-    limits = list(found.limits) + ([manifest_limit] if manifest_limit else [])
-    if limits:
-        report["graph_check"]["limits"] = limits
+    if found.limits:
+        report["graph_check"]["limits"] = list(found.limits)
     warnings: list[str] = []
     if rows:
         warnings.append(
@@ -964,32 +993,79 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
     return LoadCheck(report=report, warnings=warnings)
 
 
-def _copy_manifest(dbt_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """The manifest the load's own parse wrote inside the copy: the project's
-    ``target-path`` with no environment override (the load ran without one),
-    else ``target``. ``None``, with why, where there is none to read."""
+def _component_target_paths(location: Path) -> list[str]:
+    """Each ``project.target_path`` a Dex component of ``location`` names: the
+    folder its dbt parse writes the manifest into, relative to the dbt project."""
+
+    from ..orchestration_templates import DEX_COMPONENT_TYPE
+
+    found: list[str] = []
+    for document in _component_documents(location, DEX_COMPONENT_TYPE):
+        attributes = document.get("attributes")
+        project = attributes.get("project") if isinstance(attributes, Mapping) else None
+        named = project.get("target_path") if isinstance(project, Mapping) else None
+        if isinstance(named, str) and named.strip() and named.strip() not in found:
+            found.append(named.strip())
+    return found
+
+
+def manifest_folders(dbt_dir: Path, location: Path) -> list[str]:
+    """Where the load's dbt parse writes its manifest, relative to the dbt
+    project: each ``project.target_path`` a Dex component names, else the
+    project's own ``target-path`` with no environment override (the load runs
+    without one), else ``target``."""
 
     from .artifact_runtime import _yml_target_path
 
+    named = _component_target_paths(location)
+    if named:
+        return named
     configured = _yml_target_path(dbt_dir)
     if not configured or "{{" in configured or "{%" in configured:
         configured = "target"
-    folder = Path(configured).expanduser()
-    if folder.is_absolute():
-        return None, (
-            "the project's target-path is absolute, so the manifest the load "
-            "wrote is not in the copy; compared with no manifest"
+    return [configured]
+
+
+def _copy_manifest(
+    dbt_dir: Path, location: Path
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """The manifest this load wrote inside the copy, or ``None`` with a reason
+    code and why. The folders it can be written to are left out of the copy,
+    so a manifest found there is this load's."""
+
+    folders = manifest_folders(dbt_dir, location)
+    if len(folders) > 1:
+        return (
+            None,
+            "manifest_ambiguous",
+            (
+                "the Dex components name more than one project.target_path, so the "
+                "manifest the comparison would read is not one"
+            ),
         )
-    path = dbt_dir / folder / "manifest.json"
+    folder = Path(folders[0]).expanduser()
+    root = dbt_dir.resolve()
+    path = (dbt_dir / folder / "manifest.json").resolve()
+    if folder.is_absolute() or not _inside(path, root):
+        return (
+            None,
+            "manifest_outside_copy",
+            (
+                f"the manifest's folder ({folders[0]}) is outside the copy the load "
+                "ran in, so no manifest there is this load's"
+            ),
+        )
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
-        return None, (
-            "the load left no manifest in the copy; compared with no manifest"
-        )
+        loaded = None
     if not isinstance(loaded, dict):
-        return None, "the copy's manifest is not an object; compared with none"
-    return loaded, None
+        return (
+            None,
+            "manifest_not_written",
+            (f"the load wrote no manifest the comparison can read in {folders[0]}"),
+        )
+    return loaded, None, None
 
 
 def _built_from(document: Mapping[str, Any], schedule_file: Path) -> bool:
@@ -1027,7 +1103,14 @@ def _is_dg_project(location: Path) -> bool:
     return isinstance(tool, dict) and isinstance(tool.get("dg"), dict)
 
 
-def _holds_component(location: Path, component_type: str) -> bool:
+def _component_documents(
+    location: Path, component_type: str
+) -> list[Mapping[str, Any]]:
+    """Every component document of ``component_type`` under ``location``."""
+
+    found: list[Mapping[str, Any]] = []
+    if not location.is_dir():
+        return found
     for path in sorted(location.rglob("defs.y*ml")):
         if path.name not in ("defs.yaml", "defs.yml"):
             continue
@@ -1035,12 +1118,16 @@ def _holds_component(location: Path, component_type: str) -> bool:
             documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             continue
-        if any(
-            isinstance(d, Mapping) and d.get("type") == component_type
+        found.extend(
+            d
             for d in documents
-        ):
-            return True
-    return False
+            if isinstance(d, Mapping) and d.get("type") == component_type
+        )
+    return found
+
+
+def _holds_component(location: Path, component_type: str) -> bool:
+    return bool(_component_documents(location, component_type))
 
 
 # --- the check ----------------------------------------------------------------------

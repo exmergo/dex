@@ -77,6 +77,14 @@ def _asset(key: str, unique_id: str | None, deps=()) -> dict:
     return {"key": key, "unique_id": unique_id, "deps": list(deps)}
 
 
+#: The manifest a stand-in load writes where no test names one.
+EMPTY_MANIFEST = {
+    "metadata": {"project_name": PROJECT},
+    "nodes": {},
+    "sources": {},
+    "disabled": {},
+}
+
 #: The stand-in writes the digest of the schedule the load read here.
 AS_LOADED = "as-loaded"
 
@@ -128,6 +136,9 @@ class _Load:
         self.seen: dict[str, str | None] = {}
         #: Run while the load runs, as a teammate's save would be.
         self.during = None
+        #: Where, relative to the dbt project, the load's parse writes its
+        #: manifest; ``manifest = False`` writes none.
+        self.manifest_dir = "target"
 
     def __call__(self, location: Path, scratch: Path, *, timeout: float):
         self.calls.append(location)
@@ -154,11 +165,12 @@ class _Load:
                     else "0" * 64
                 )
             (location / olc.GRAPH_FILE).write_text(json.dumps(graph), encoding="utf-8")
-        if self.manifest is not None:
-            target = root / "analytics" / "target"
+        if self.manifest is not False:
+            target = root / "analytics" / self.manifest_dir
             target.mkdir(parents=True, exist_ok=True)
+            manifest = self.manifest if self.manifest is not None else EMPTY_MANIFEST
             (target / "manifest.json").write_text(
-                json.dumps(self.manifest), encoding="utf-8"
+                json.dumps(manifest), encoding="utf-8"
             )
         output = scratch / "load.out"
         output.write_bytes(self.output)
@@ -834,7 +846,6 @@ def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
     monkeypatch.setenv("PYTHONPATH", "elsewhere")
     monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "real_target"))
     monkeypatch.setenv("DBT_LOG_PATH", str(tmp_path / "real_logs"))
-    monkeypatch.setenv("MOTHERDUCK_TOKEN", "not-a-real-token")
     monkeypatch.setenv("CLICKHOUSE_CLOUD_API_KEY", "not-a-real-key")
     monkeypatch.setenv("DEX_TEST_KEPT_CREDENTIAL", "kept")
     seen = tmp_path / "seen.json"
@@ -843,8 +854,7 @@ def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
         f"""
         import json, os
         keys = ["DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP", "PYTHONPATH",
-                "DBT_TARGET_PATH", "DBT_LOG_PATH", "MOTHERDUCK_TOKEN",
-                "motherduck_token", "CLICKHOUSE_CLOUD_API_KEY",
+                "DBT_TARGET_PATH", "DBT_LOG_PATH", "CLICKHOUSE_CLOUD_API_KEY",
                 "DEX_TEST_KEPT_CREDENTIAL",
                 "DAGSTER_HOME", "DO_NOT_TRACK", "DBT_SEND_ANONYMOUS_USAGE_STATS"]
         json.dump({{k: os.environ.get(k) for k in keys}}, open({str(seen)!r}, "w"))
@@ -860,8 +870,6 @@ def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
     assert env["DEX_SESSION_CEILING_CAP"] is None
     assert env["DBT_TARGET_PATH"] is None
     assert env["DBT_LOG_PATH"] is None
-    assert env["MOTHERDUCK_TOKEN"] is None
-    assert env["motherduck_token"] is None
     assert env["CLICKHOUSE_CLOUD_API_KEY"] is None
     # A credential the dbt profile reads is kept.
     assert env["DEX_TEST_KEPT_CREDENTIAL"] == "kept"
@@ -1170,6 +1178,9 @@ def test_an_ephemeral_model_dbt_inlines_is_drawn_through(tmp_path, monkeypatch, 
             _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
             _asset("mart2", f"model.{PROJECT}.mart2", ["stg_a"]),
         ]
+    )
+    load.manifest = _manifest(
+        {f"model.{PROJECT}.eph": _model("eph", materialized="ephemeral")}
     )
     planned = _plan(root, MART_EDIT)
     assert _rows(planned) == []
@@ -1616,15 +1627,17 @@ def test_with_the_graphs_agreeing_the_same_written_schedule_is_stored(
     assert _plan(root, MART_EDIT, schedule).plan_id
 
 
-def test_with_no_manifest_in_the_copy_the_comparison_says_so(
+def test_with_no_manifest_this_load_wrote_the_graphs_are_not_compared(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
+    load.manifest = False
     planned = _plan(root, MART_EDIT)
-    assert any(
-        "no manifest" in limit
-        for limit in planned.orchestration["graph_check"].get("limits", [])
-    )
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "manifest_not_written",
+    }
+    assert "graph_disagreements" not in planned.orchestration
 
 
 def test_an_interrupted_load_stops_the_tree_it_started(tmp_path, monkeypatch):
@@ -1675,7 +1688,7 @@ def test_a_taskkill_that_times_out_still_kills_and_reaps(monkeypatch):
     def slow_taskkill(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="taskkill", timeout=30)
 
-    monkeypatch.setattr(olc.os, "name", "nt")
+    monkeypatch.setattr(olc, "WINDOWS", True)
     monkeypatch.setattr(olc.subprocess, "run", slow_taskkill)
     olc._kill_tree(Process())
     assert calls == ["kill", "wait"]
@@ -1694,7 +1707,155 @@ def test_a_taskkill_that_returns_kills_and_reaps_too(monkeypatch):
             calls.append("wait")
             return 0
 
-    monkeypatch.setattr(olc.os, "name", "nt")
+    monkeypatch.setattr(olc, "WINDOWS", True)
     monkeypatch.setattr(olc.subprocess, "run", lambda *a, **k: None)
     olc._kill_tree(Process())
     assert calls == ["kill", "wait"]
+
+
+# --- round 2: only a manifest this load wrote ---------------------------------------
+
+
+@pytest.mark.parametrize("spelling", ["MOTHERDUCK_TOKEN", "motherduck_token"])
+def test_a_motherduck_token_never_reaches_the_load_in_either_spelling(
+    tmp_path, monkeypatch, spelling
+):
+    monkeypatch.setenv(spelling, "not-a-real-token")
+    monkeypatch.setenv("DEX_TEST_KEPT_CREDENTIAL", "kept")
+    seen = tmp_path / "seen.json"
+    _stand_in(
+        tmp_path,
+        f"""
+        import json, os
+        keys = [{spelling!r}, "DEX_TEST_KEPT_CREDENTIAL"]
+        json.dump({{k: os.environ.get(k) for k in keys}}, open({str(seen)!r}, "w"))
+        """,
+        monkeypatch,
+    )
+    location = tmp_path / "loc"
+    location.mkdir()
+    assert olc.run_load(location, tmp_path / "s", timeout=60).returncode == 0
+    env = json.loads(seen.read_text())
+    assert env[spelling] is None
+    # The control: a credential the dbt profile reads is kept.
+    assert env["DEX_TEST_KEPT_CREDENTIAL"] == "kept"
+
+
+STALE_MART_DISABLED = {
+    "metadata": {"project_name": PROJECT},
+    "nodes": {},
+    "sources": {},
+    "disabled": {
+        f"model.{PROJECT}.mart": [
+            {
+                "resource_type": "model",
+                "name": "mart",
+                "package_name": PROJECT,
+                "config": {"enabled": False},
+            }
+        ]
+    },
+}
+
+
+def _with_target_path(root: Path, target_path: str) -> None:
+    project = root / "analytics" / "dbt_project.yml"
+    project.write_text(
+        project.read_text("utf-8") + f"target-path: {target_path!r}\n", "utf-8"
+    )
+
+
+def _stale_manifest(root: Path, folder: str) -> None:
+    stale = root / "analytics" / folder
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "manifest.json").write_text(json.dumps(STALE_MART_DISABLED), "utf-8")
+
+
+def test_a_custom_target_paths_stale_manifest_never_reaches_the_copy(
+    tmp_path, monkeypatch, load
+):
+    """The project writes its artifacts to `build`, and an old manifest sits
+    there in the real tree; DBT_TARGET_PATH points Dex's own process elsewhere.
+    The copy leaves `build` out, so with no manifest from this load the graphs
+    are not compared, never compared on the old one."""
+
+    root = _repo(tmp_path, monkeypatch)
+    _with_target_path(root, "build")
+    _stale_manifest(root, "build")
+    monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "elsewhere"))
+    load.manifest = False
+    planned = _plan(root, MART_EDIT)
+    assert "analytics/build/manifest.json" not in set(load.seen["files"].splitlines())
+    assert planned.orchestration["graph_check"]["reason_code"] == "manifest_not_written"
+
+
+def test_the_manifest_this_load_wrote_in_a_custom_target_path_is_compared(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    _with_target_path(root, "build")
+    _stale_manifest(root, "build")
+    load.manifest_dir = "build"
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+def test_a_target_path_that_climbs_out_of_the_copy_is_not_compared(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    _with_target_path(root, "../outside")
+    load.manifest_dir = "../outside"
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "manifest_outside_copy",
+    }
+
+
+def test_a_target_path_that_stays_inside_the_copy_is_compared(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    _with_target_path(root, "artifacts/dbt")
+    load.manifest_dir = "artifacts/dbt"
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+def _component_target_path(root: Path, target_path: str) -> None:
+    defs = root / DEFS
+    document = yaml.safe_load(defs.read_text("utf-8"))
+    document["attributes"]["project"] = {
+        "project_dir": "../../../../../analytics",
+        "target_path": target_path,
+    }
+    defs.write_text(yaml.safe_dump(document), "utf-8")
+
+
+def test_a_components_target_path_is_where_its_manifest_is_read(
+    tmp_path, monkeypatch, load
+):
+    """The component names project.target_path; dbt_project.yml names none.
+    An old manifest sits there in the real tree, and the copy leaves it out:
+    the manifest compared is the one this load wrote there."""
+
+    root = _repo(tmp_path, monkeypatch)
+    _component_target_path(root, "ctarget")
+    _stale_manifest(root, "ctarget")
+    load.manifest_dir = "ctarget"
+    planned = _plan(root, MART_EDIT)
+    # The old manifest was left out of the copy; the one compared is the load's.
+    assert "analytics/ctarget/manifest.json" not in set(load.seen["files"].splitlines())
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+def test_with_a_components_target_path_a_manifest_in_target_is_not_read(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    _component_target_path(root, "ctarget")
+    _stale_manifest(root, "ctarget")
+    load.manifest_dir = "target"
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["reason_code"] == "manifest_not_written"
