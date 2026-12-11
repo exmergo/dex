@@ -1768,6 +1768,38 @@ def test_an_init_interrupted_after_the_swap_puts_a_config_link_back(
     assert not getattr(raised.value, "__notes__", [])
 
 
+def test_a_link_restore_that_fails_leaves_nothing_beside_the_config_and_says_so(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    link = tmp_path / ".dex/config.yml"
+    _file_symlink(link, tmp_path / "elsewhere.yml")
+    real = Path.replace
+    refused: list[str] = []
+
+    def replace(self, target):
+        if _is_restore(self.name):
+            refused.append(self.name)
+            raise OSError(errno.EACCES, "Permission denied")
+        result = real(self, target)
+        if self.name == ".config.yml.dex-edit":
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert refused, "the link restore was never attempted"
+    assert _beside_the_config(tmp_path) == ["config.yml"]
+    notes = getattr(raised.value, "__notes__", [])
+    assert any(".dex/config.yml could not be put back" in note for note in notes)
+    assert not (tmp_path / "analytics").exists()
+
+
 def test_a_restore_never_writes_through_a_link_at_a_restore_name(tmp_path, monkeypatch):
     """A link sitting at the restore file's old fixed name is left as it is,
     and so is the file it points to; the config is put back as a regular file."""
