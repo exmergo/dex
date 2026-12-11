@@ -151,7 +151,7 @@ def git_kinds(
                     status="not_checked",
                     reason="history_unreadable",
                     detail=f"the files the break's range touched could not be "
-                    f"listed ({exc})",
+                    f"listed ({type(exc).__name__})",
                 )
             )
         return
@@ -307,7 +307,8 @@ def _verify(
             status="not_checked",
             check=ck.VERIFY_CHECK,
             reason="verify_refused",
-            detail=f"maintain verify on the changed model was refused: {exc}",
+            detail="maintain verify on the changed model was refused "
+            f"({type(exc).__name__})",
             evidence={"models": sorted(names.values())},
         )
     candidate = ck.project_verified(
@@ -589,7 +590,10 @@ def plan_schedule(
         )
         return None
     except DexError as exc:
-        unread("no_run_times", f"{run_times.TABLE} could not be planned: {exc}")
+        unread(
+            "no_run_times",
+            f"{run_times.TABLE} could not be planned ({type(exc).__name__})",
+        )
         return None
     return SchedulePlan(held, estimate, lines, wanting)
 
