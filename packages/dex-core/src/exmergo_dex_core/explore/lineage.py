@@ -428,6 +428,9 @@ def _unbounded_reasons(edits: Sequence[Any], placed: set[str]) -> list[str]:
     reasons: set[str] = set()
     for edit in edits:
         kind, path = _edit_kind(edit), posix(str(getattr(edit, "path", "")))
+        if kind == "orchestration_yml":
+            # A file of the orchestration project (#1721): it reaches no node.
+            continue
         if _edit_op(edit) == "delete":
             reasons.add("delete")
         elif kind == "macro_sql":
@@ -504,7 +507,7 @@ def plan_overlay(
     deleted = {
         posix(str(getattr(edit, "path", "")))
         for edit in edits
-        if _edit_op(edit) == "delete"
+        if _edit_op(edit) == "delete" and _edit_kind(edit) != "orchestration_yml"
     }
     roots |= {
         uid for uid, node in graph.nodes.items() if owned(uid) and node.path in deleted

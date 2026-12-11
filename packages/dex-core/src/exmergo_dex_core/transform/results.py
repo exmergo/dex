@@ -36,9 +36,13 @@ class InitResult(Result):
     # inside the repo, absolute when it is not (issue #642).
     warehouse_path: str | None = None
     created: list[str] = Field(default_factory=list)
+    # `--orchestrator dagster` (#1722): the orchestration project written or
+    # adopted, what was found and kept, and the `dex config set` proposed.
+    # None, and left out of the payload, without the flag.
+    orchestration: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "project_name": self.project_name,
             "project_dir": self.project_dir,
             "connector": self.connector,
@@ -46,6 +50,9 @@ class InitResult(Result):
             "warehouse_path": self.warehouse_path,
             "created": self.created,
         }
+        if self.orchestration is not None:
+            data["orchestration"] = self.orchestration
+        return data
 
 
 class PlanResult(Result):

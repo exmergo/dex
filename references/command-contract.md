@@ -387,7 +387,11 @@ dex transform init "<name>"       -> legacy bootstrap of a dbt project skeleton;
                                      --connector (never defaults); refuses if a project exists;
                                      --layered-schemas routes staging/intermediate/marts to their
                                      own <layer>_<target name> schemas; warns when a target
-                                     namespace already holds objects (free metadata check)
+                                     namespace already holds objects (free metadata check);
+                                     --orchestrator dagster also writes a Dagster project under
+                                     orchestration.path, and alone writes it around the existing
+                                     dbt project (data.orchestration: files created and found, the
+                                     package, the target, and the dex config set it proposes)
 dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applied yet); a plan that
                                      rewrites an existing model carries data.refactor_comparison_offer:
                                      per model the transform compare command and static_attribution
@@ -1227,8 +1231,10 @@ what each field renders into:
 `kind` is one of `model_sql`, `schema_yml`, `semantic_yml` (optional on
 `semantic define|update`, which imply `semantic_yml`), `packages_yml`,
 `macro_sql`, `snapshot_sql`, `seed_csv`, `test_sql`, `analysis_sql`,
-`project_yml`, `profiles_yml`, or `semantic_document` (optional on `semantic
-ossie define|update|plan`). Each edit also has an `op`:
+`project_yml`, `profiles_yml`, `semantic_document` (optional on `semantic
+ossie define|update|plan`), or `orchestration_yml` (`dex_schedule.yml` and a
+component's `defs.yaml` under `orchestration.path`, its path written from the
+repository root; see `references/orchestration.md`). Each edit also has an `op`:
 `upsert` (create or update, the default, carrying `content`) or `delete` (remove
 the file, no `content`). A delete is a reviewable diff pinned to the file's hash
 like any other edit, and it is guarded: the plan is refused if any surviving file
@@ -1609,6 +1615,22 @@ default, or a filter or operator after it is refused. A key naming a location
   and stays that way). DuckDB's base namespace is exempt, since the dev target
   is the same file as the source warehouse; only the layer schemas are probed
   there.
+
+  `--orchestrator dagster` (#1722) also writes a Dagster Components project
+  under `orchestration.path`, as `create` diffs: a `dg` `pyproject.toml`, the
+  package `dg dev` loads, the Dex component's `defs.yaml` over the dbt project,
+  and an empty `dex_schedule.yml`. With no name it writes that project alone,
+  around the dbt project the repository already has, and is refused where there
+  is none, and with `--layered-schemas`, `--in-place` or an unknown
+  `--connector`. Only `dagster` is accepted. It never overwrites: an existing `dg`
+  project at the path is refused naming the adoption route, and is adopted (the
+  component's `defs.yaml` is the one file written) once the config commits its
+  folder as `orchestration.path`; a component file already in the component's
+  folder is refused; a file of a partial earlier scaffold is kept and named. It
+  writes no config: `orchestration.vendor` and `orchestration.path` are proposed
+  as one `dex config set` under `data.orchestration.config.command`. The files,
+  the package name, the target and every refusal:
+  [`orchestration.md`](orchestration.md#scaffolding-the-orchestration-project).
 - `transform plan` also accepts `--scaffold <table>` (repeatable): a
   deterministic staging skeleton (`stg_<table>.sql` plus per-model YAML with key
   tests under `data_tests:` and PII flags in model and column `config.meta`)

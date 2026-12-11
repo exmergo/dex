@@ -59,7 +59,6 @@ import json
 import logging
 import math
 import os
-import re
 import subprocess
 import threading
 from collections.abc import Iterator, Mapping
@@ -79,7 +78,7 @@ from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
-from ..config import CONFIG_FILE, DEX_DIR, DexConfig, is_env_name, load_config
+from ..config import CONFIG_FILE, DEX_DIR, DexConfig, load_config
 from ..connect import writer_limit
 from ..errors import DexError
 from ..orchestration_schedule import (
@@ -97,7 +96,8 @@ from ..orchestration_templates import (
     TemplateProblem,
     attribute_problems,
     component_file_problems,
-    credential_name,
+    store_backend_problem,
+    store_credential_problem,
 )
 from ..session_cap import (
     SESSION_CEILING_CAP_ENV,
@@ -223,6 +223,11 @@ def _process_pool(name: str, limit: int) -> threading.BoundedSemaphore:
     return held[1]
 
 
+#: The cached properties ``DbtProjectComponent`` builds from ``project``: its
+#: project manager and the project it returns. A run's dbt resource and the
+#: definitions are built from the first.
+_PROJECT_CACHES = ("_project_manager", "dbt_project")
+
 #: The environment variable that pins values-free mode for every Dex call.
 RESULT_MODE_ENV = "DEX_RESULT_MODE"
 
@@ -280,7 +285,7 @@ _REFUSALS = {
         "attribute `{where}` reads an environment variable this component does "
         "not allow: a template reads a DEX_ or DBT_ variable that is not "
         "credential-like, and a credential is read where it is used, never "
-        "through defs.yaml"
+        "through {file}"
     ),
     "env_attribute": (
         "attribute `{where}` reads an environment variable; a template may read "
@@ -288,70 +293,103 @@ _REFUSALS = {
         "paths"
     ),
     "file_key": (
-        "defs.yaml holds `{where}`; the Dex component takes `type` and "
+        "{file} holds `{where}`; the Dex component takes `type` and "
         "`attributes` only, so nothing applies a condition, a policy or a "
         "template variable beside dex_schedule.yml"
     ),
     "alias_cycle": (
-        "defs.yaml has a value that contains itself through a YAML alias; a "
+        "{file} has a value that contains itself through a YAML alias; a "
         "component file is a tree"
     ),
     "too_large": (
-        "defs.yaml expands, through YAML aliases, to more than "
+        "{file} expands, through YAML aliases, to more than "
         f"{MAX_EXPANDED_VALUES} values in `{{where}}`; a component file is far "
         "smaller"
     ),
     "too_deep": (
-        f"defs.yaml nests deeper than {MAX_NESTING_DEPTH} levels in "
+        f"{{file}} nests deeper than {MAX_NESTING_DEPTH} levels in "
         "`{where}`, aliases followed; a component file is far shallower"
     ),
 }
 
+#: The name a refusal gives the component file where none was read.
+_DEFAULT_COMPONENT_FILE = "defs.yaml"
 
-def _refuse(problem: TemplateProblem) -> None:
+
+def _refuse(problem: TemplateProblem, file: str = _DEFAULT_COMPONENT_FILE) -> None:
     raise DexComponentError(
         _REFUSALS[problem.code].format(
-            where=problem.where, attributes=", ".join(ENV_TEMPLATE_ATTRIBUTES)
+            where=problem.where,
+            attributes=", ".join(ENV_TEMPLATE_ATTRIBUTES),
+            file=file,
         )
     )
 
 
-def _component_file(context: Any) -> list[dict[str, Any]]:
-    """The documents of the ``defs.yaml`` the component is loaded from, or none
-    where it is constructed some other way."""
+def _component_file(context: Any) -> tuple[str, list[dict[str, Any]]]:
+    """The name and documents of the component file the component is loaded
+    from, or none where it is constructed some other way.
+
+    The file is the one Dagster loads, found by Dagster's own lookup: it
+    reads ``defs.yaml``, ``defs.yml`` or the deprecated ``component.yaml``,
+    whichever it finds first, so a refusal here reads the same file.
+    """
 
     try:
         path = Path(context.path)
     except Exception:  # a load with no component file behind it
-        return []
+        return _DEFAULT_COMPONENT_FILE, []
     if path.is_dir():
-        path = path / "defs.yaml"
+        found = _find_component_file(path)
+        if found is None:
+            return _DEFAULT_COMPONENT_FILE, []
+        path = found
     if not path.is_file():
-        return []
+        return _DEFAULT_COMPONENT_FILE, []
     try:
         documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
     except (OSError, yaml.YAMLError):
-        return []  # Dagster reads the same file, and refuses it in its own words
-    return [d for d in documents if isinstance(d, dict)]
+        # Dagster reads the same file, and refuses it in its own words.
+        return path.name, []
+    return path.name, [d for d in documents if isinstance(d, dict)]
 
 
-def _refuse_component_file(documents: list[dict[str, Any]]) -> None:
+#: The names Dagster reads a component file by, in the order it looks.
+_COMPONENT_FILE_NAMES = ("defs.yaml", "defs.yml", "component.yaml")
+
+
+def _find_component_file(folder: Path) -> Path | None:
+    """The component file Dagster loads from ``folder``: through Dagster's own
+    lookup where this Dagster has it, else the first of the names it reads,
+    in its order."""
+
+    try:
+        from dagster.components.core.defs_module import find_defs_or_component_yaml
+    except ImportError:  # an internal module a later Dagster may move
+        for name in _COMPONENT_FILE_NAMES:
+            if (folder / name).exists():
+                return folder / name
+        return None
+    return find_defs_or_component_yaml(folder)
+
+
+def _refuse_component_file(documents: list[dict[str, Any]], file: str) -> None:
     """Refuse the first thing the shared rule refuses in the component file:
     a ``post_processing`` or ``template_vars_module``, then a template."""
 
     for document in documents:
         for problem in component_file_problems(document, first=True):
-            _refuse(problem)
+            _refuse(problem, file)
 
 
-def _refuse_templates(attributes: Any) -> None:
-    """Every template in ``defs.yaml``'s attributes is one the shared rule
-    allows. Checked before Dagster renders anything, and no refusal repeats the
-    text it refused."""
+def _refuse_templates(attributes: Any, file: str) -> None:
+    """Every template in the component file's attributes is one the shared
+    rule allows. Checked before Dagster renders anything, and no refusal
+    repeats the text it refused."""
 
     raw = attributes.model_dump() if hasattr(attributes, "model_dump") else attributes
     for problem in attribute_problems(raw, first=True):
-        _refuse(problem)
+        _refuse(problem, file)
 
 
 # --- the store -----------------------------------------------------------------------
@@ -371,51 +409,21 @@ def _store_options(store: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         raise DexComponentError(
             "attribute `store` names its backend: {backend: <name>, ...}"
         )
+    problem = store_backend_problem(backend)
+    if problem is not None:
+        raise DexComponentError(problem)
     options = {str(k): v for k, v in store.items() if k != "backend"}
     _refuse_store_credentials(options, "store")
     return backend.strip(), options
 
 
-#: Text that reads as a connection string, which carries its credential: a URL
-#: with a scheme, or libpq's keyword form.
-_CONNECTION_TEXT = re.compile(r"://|\b(?:password|passwd|pwd)\s*=", re.IGNORECASE)
-
-
 def _refuse_store_credentials(value: Any, where: str) -> None:
-    """Refuse a credential anywhere in the store's options, nested mappings and
-    lists included, without repeating it. An option ending in ``_env`` holds a
-    variable's name; any other option whose name reads as a credential's, or
-    whose text reads as a connection string, is refused."""
+    """Refuse a credential anywhere in the store's options, by the rule a plan
+    also holds an orchestration file to before showing it in a diff (#1721)."""
 
-    if isinstance(value, Mapping):
-        for key, sub in value.items():
-            name = str(key)
-            at = f"{where}.{name}"
-            if name.endswith("_env"):
-                if not is_env_name(sub):
-                    raise DexComponentError(
-                        f"attribute `{at}` names an environment variable, in upper "
-                        "case, digits and underscores; what is written there is "
-                        "not one, and may be a credential, so set it in the "
-                        "environment and name the variable here"
-                    )
-                continue
-            if credential_name(name):
-                raise DexComponentError(
-                    f"attribute `{at}` reads as a credential; a store's secret is "
-                    "read from the environment where it is used: name the variable "
-                    "with an option ending in _env"
-                )
-            _refuse_store_credentials(sub, at)
-    elif isinstance(value, (list, tuple)):
-        for index, sub in enumerate(value):
-            _refuse_store_credentials(sub, f"{where}[{index}]")
-    elif isinstance(value, str) and _CONNECTION_TEXT.search(value):
-        raise DexComponentError(
-            f"attribute `{where}` reads as a connection string, which may carry a "
-            "credential; name the variable that holds it with an option ending in "
-            "_env"
-        )
+    problem = store_credential_problem(value, where)
+    if problem is not None:
+        raise DexComponentError(problem)
 
 
 # --- the component -------------------------------------------------------------------
@@ -491,8 +499,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> "DexDbtProjectComponent":
         # The whole component file, not only the attributes Dagster hands over:
         # `post_processing` is resolved by Dagster itself, with the same scope.
-        _refuse_component_file(_component_file(context))
-        _refuse_templates(attributes)
+        file, documents = _component_file(context)
+        _refuse_component_file(documents, file)
+        _refuse_templates(attributes, file)
         component = super().load(attributes, context)
         component._prepare(load_mode())
         return component
@@ -537,6 +546,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self._root = root
         self._mode = mode
         self.project = DbtProjectArgsManager(replace(manager.args, target=target))
+        # DbtProjectComponent builds its project manager, and the project that
+        # manager returns, from `project` the first time either is read, and
+        # caches both; Dagster reads the manager before this runs, for the
+        # state key. The definitions and every run take the project from that
+        # cache, so it is dropped here and rebuilt from the project carrying
+        # the target checked above.
+        for cached in _PROJECT_CACHES:
+            self.__dict__.pop(cached, None)
         self.engine = self._build_engine(config, root, mode)
 
     def _build_engine(self, config: DexConfig, root: Path, mode: str) -> "DexEngine":
@@ -553,12 +570,29 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         from ..engine import DexEngine
         from ..storage.base import StoreContext
-        from ..storage.resolver import build_store
+        from ..storage.resolver import build_store, resolve_store_factory
 
         if self.store is None:
             backend, options = config.cache.backend, dict(config.cache.options)
         else:
             backend, options = _store_options(self.store)
+        # Resolved first, so a refusal names the backend only once the name is
+        # known to select one: the repository's cache.backend is not checked as
+        # the attribute is, and a credential such as `user:secret` reads as
+        # module:attribute, `user` being any module that imports.
+        unresolved: str | None = None
+        try:
+            resolve_store_factory(backend)
+        except Exception as error:
+            unresolved = type(error).__name__
+        if unresolved is not None:
+            raise DexComponentError(
+                "the store backend is not one this install can select (no shipped "
+                "or registered backend, or module:attribute that resolves, has "
+                f"that name; {unresolved}); the name is not repeated, since a "
+                "credential may be written there. Check `store.backend`, or the "
+                "repository's cache.backend where it is left out"
+            )
         refused: str | None = None
         try:
             store = build_store(
@@ -745,9 +779,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
     def _source_key(
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
     ) -> dg.AssetKey:
-        return DbtProjectComponent.get_asset_spec(
-            self, manifest, unique_id, project
-        ).key
+        """A source's key as the models' dependencies carry it: through the
+        component's translator, so a ``translation`` that changes keys (a
+        ``key_prefix``) changes this one too."""
+
+        return self.translator.get_asset_spec(manifest, unique_id, project).key
 
     def _apply(
         self, manifest: Mapping[str, Any], project: DbtProject | None
@@ -817,6 +853,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
     ) -> dg.AssetSpec:
         spec = super().get_asset_spec(manifest, unique_id, project)
+        if unique_id in manifest.get("sources", {}):
+            # No entry applies anything to a source, and the schedule's own
+            # source keys are read through here (_source_key), so a source never
+            # reaches the entries.
+            return spec
         found = self._applied_for(manifest, project).get(unique_id)
         if found is None:
             return spec

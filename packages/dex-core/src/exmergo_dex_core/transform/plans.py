@@ -83,6 +83,12 @@ class EditKind(str, Enum):
     # profiles carries a secret-guard so no credential enters the plan diff.
     PROJECT_YML = "project_yml"
     PROFILES_YML = "profiles_yml"
+    # A file of the orchestration project beside the dbt project (#1721):
+    # `dex_schedule.yml` and a component's `defs.yaml`, under
+    # `orchestration.path` and nowhere else. Its path is written from the
+    # repository root, since the orchestration project is not inside the dbt
+    # project, and `transform.orchestration_edits` is its containment.
+    ORCHESTRATION_YML = "orchestration_yml"
 
 
 class PlanEdit(Edit):
@@ -353,6 +359,12 @@ def admit_edit(
     refuses on its own terms first; dbt's parser is the backstop behind it.
     """
 
+    # An orchestration file is not in the dbt project, so none of dbt's
+    # placement applies to it; `plan` admits it against the orchestration
+    # surface instead (`orchestration_edits.admit_orchestration_edit`).
+    if edit.kind is EditKind.ORCHESTRATION_YML:
+        return []
+
     from ..dbt_project import contained_path, path_family
 
     resolved = contained_path(project, edit.path, view).resolve()
@@ -396,6 +408,125 @@ def admit_edit(
     )
 
 
+#: Each path family's key in ``dbt_project.yml``, and dbt's default where the
+#: key is absent, in :meth:`DbtProjectView.path_families`'s order.
+_PATH_FAMILY_KEYS = (
+    ("macro", "macro-paths", "macros"),
+    ("snapshot", "snapshot-paths", "snapshots"),
+    ("seed", "seed-paths", "seeds"),
+    ("test", "test-paths", "tests"),
+    ("analysis", "analysis-paths", "analyses"),
+    ("model", "model-paths", "models"),
+)
+
+
+def _proposed_path_families(
+    view: Any, edits: list[PlanEdit]
+) -> list[tuple[str, list[str]]]:
+    """The dbt project's path families as the plan leaves them: read from the
+    ``dbt_project.yml`` the plan writes, where it writes one, and otherwise
+    the project's own. A proposed file that is not a YAML mapping is the
+    ``project_yml`` edit's to refuse; until then the project's paths stand.
+
+    A plan with more than one ``project_yml`` edit is refused: the writer
+    applies them in order, so the paths it leaves are the last one's, and
+    reading another would hold the orchestration files to paths the project
+    never has."""
+
+    projects = [e for e in edits if e.kind is EditKind.PROJECT_YML]
+    if len(projects) > 1:
+        raise PlanError(
+            f"the plan holds {len(projects)} edits of dbt_project.yml; one edit "
+            "per file, so the paths an orchestration file is held to are the "
+            "ones the plan leaves"
+        )
+    for edit in edits:
+        if edit.kind is not EditKind.PROJECT_YML or edit.op is not EditOp.UPSERT:
+            continue
+        families = path_families_in(edit.new_content or "")
+        if families is None:
+            break
+        return families
+    return view.path_families()
+
+
+def path_families_in(text: str) -> list[tuple[str, list[str]]] | None:
+    """The path families a ``dbt_project.yml`` text declares, in
+    :meth:`DbtProjectView.path_families`'s order, or ``None`` where the text is
+    not a YAML mapping."""
+
+    try:
+        raw = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    families: list[tuple[str, list[str]]] = []
+    for family, key, default in _PATH_FAMILY_KEYS:
+        # A null key is dbt's default, as an absent one is.
+        configured = raw.get(key)
+        if configured is None:
+            configured = [default]
+        elif isinstance(configured, str):
+            configured = [configured]
+        if not isinstance(configured, list):
+            configured = []
+        families.append(
+            (family, [path for path in configured if isinstance(path, str)])
+        )
+    return families
+
+
+def overlapping_path_family(
+    target: Path, project: Path, families: list[tuple[str, list[str]]]
+) -> tuple[str, str] | None:
+    """The ``(family, configured path)`` of the dbt project at ``project`` that
+    ``target`` sits at or under, or ``None``. dbt reads any YAML under its
+    paths, so nothing of the orchestration project's may be there."""
+
+    target = target.resolve()
+    for family, configured_paths in families:
+        for configured in configured_paths:
+            under = (project / configured).resolve()
+            if target == under or under in target.parents:
+                return family, configured
+    return None
+
+
+def refuse_orchestration_in_dbt_paths(
+    checked: list[PlanEdit],
+    edits: list[PlanEdit],
+    orchestration: Any,
+    project: Path,
+    view: Any,
+) -> None:
+    """Refuse an ``orchestration_yml`` edit in ``checked`` whose file sits under
+    one of the dbt project's path families, as ``edits`` leave them (#1721).
+
+    dbt reads any YAML under its paths (a model path's YAML is model
+    properties), so a file there would be two projects' at once. Checked where a
+    plan is made and again where it is applied, against the applying
+    checkout's own dbt project, since a stored plan or a plan document is never
+    trusted for where its files may go. ``orchestration`` None is the writer's
+    to refuse."""
+
+    ours = [e for e in checked if e.kind is EditKind.ORCHESTRATION_YML]
+    if not ours or orchestration is None:
+        return
+    families = _proposed_path_families(view, edits)
+    for edit in ours:
+        target = orchestration.contained(edit.path)
+        overlap = overlapping_path_family(target, project, families)
+        if overlap is not None:
+            family, configured = overlap
+            raise PlanError(
+                f"{edit.path} is inside the dbt project's {family} "
+                f"paths ({configured}), which dbt reads; "
+                "orchestration.path must not overlap the dbt project's "
+                "paths"
+            )
+
+
 def plan(
     intent: str,
     edits: list[PlanEdit],
@@ -410,8 +541,13 @@ def plan(
     conventions: ConventionWarnings | None = None,
     dialect: str | None = None,
     compiled_models: Any = None,
+    orchestration: Any = None,
 ) -> tuple[TransformPlan, list[dict[str, Any]], list[str]]:
     """Validate agent-authored edits and store them as a plan. Writes no source file.
+
+    ``orchestration`` is the orchestration project an ``orchestration_yml`` edit
+    may write into (:class:`~.orchestration_edits.OrchestrationSurface`), or
+    ``None`` where orchestration is off, which refuses such an edit.
 
     Returns the plan, the reviewable diffs against the current project, and any
     validation warnings. Each edit is pinned to the sha256 of the file it would
@@ -512,6 +648,7 @@ def plan(
 
     warnings: list[str] = []
     pinned: list[PlanEdit] = []
+    orchestration_paths: set[str] = set()
     diffs: list[dict[str, Any]] = []
     # Read at most once, and only when something needs it: a seed in the plan, or
     # a star the contract comparison can only read through a profile.
@@ -538,7 +675,74 @@ def plan(
                 )
         return cached[0]
 
+    # One file, one edit, across kinds: an orchestration edit and another
+    # kind's edit that land on the same file would both be pinned to its
+    # hash, and apply would write one and then the other over it. Checked
+    # before any edit is admitted, so it is named for what it is.
+    if orchestration is not None:
+        orchestration_targets = {
+            orchestration.contained(e.path).resolve(): e.path
+            for e in edits
+            if e.kind is EditKind.ORCHESTRATION_YML
+        }
+        for edit in edits:
+            if edit.kind is EditKind.ORCHESTRATION_YML:
+                continue
+            other = orchestration_targets.get((project / edit.path).resolve())
+            if other is not None:
+                raise PlanError(
+                    f"{edit.path} and {other} are the same file; one edit per file"
+                )
+        if dbt_shaped:
+            # Once for the plan: the paths are the ones the plan leaves, read
+            # from a dbt_project.yml it writes.
+            refuse_orchestration_in_dbt_paths(
+                edits, edits, orchestration, project, view
+            )
+
     for edit in edits:
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # Beside the dbt project, not in it: pinned against the file on
+            # disk under orchestration.path, never against the project view.
+            from .orchestration_edits import (
+                admit_orchestration_edit,
+                refuse_shown_credentials,
+            )
+
+            if edit_target != "project":
+                raise PlanError(
+                    f"an orchestration_yml edit ('{edit.path}') belongs in a "
+                    "project plan, not a semantic one"
+                )
+            admit_orchestration_edit(edit, orchestration)
+            # One edit per orchestration file: a second, however spelled on a
+            # case-insensitive disk, would be staged too and silently win.
+            if edit.path.casefold() in orchestration_paths:
+                raise PlanError(
+                    f"{edit.path}: the plan holds two edits of this file; one "
+                    "edit per file"
+                )
+            orchestration_paths.add(edit.path.casefold())
+            found = orchestration.read(edit.path)
+            # The removed side of the diff below: a credential a person wrote
+            # into the file on disk never reaches it.
+            refuse_shown_credentials(
+                edit.path, found.content if found else None, "the file on disk"
+            )
+            if edit.op is EditOp.DELETE and found is None:
+                raise PlanError(
+                    f"nothing to delete at '{edit.path}': the orchestration "
+                    "project has no such file"
+                )
+            pinned.append(
+                edit.model_copy(
+                    update={"old_content_hash": found.sha256 if found else None}
+                )
+            )
+            diffs.append(
+                file_diff(edit.path, found.content if found else None, edit.new_content)
+            )
+            continue
         # Containment is checked at plan time as well as at write time, so a bad
         # path is refused before it ever becomes a stored proposal. Which surface
         # it is checked against is the format's to say; that it is checked at all
@@ -648,7 +852,15 @@ def plan(
     # over its files would find nothing and report that absence as a clean bill.
     # Silence is more honest than a check that cannot see what it is checking.
     if dbt_shaped:
-        warnings.extend(validate_deletions(view, pinned))
+        # The orchestration project's files are not the dbt project's: none of
+        # the checks below reads them.
+        edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+        warnings.extend(
+            validate_deletions(
+                view,
+                [e for e in pinned if e.kind is not EditKind.ORCHESTRATION_YML],
+            )
+        )
 
         # Late import: scaffold imports PlanEdit from this module.
         from .scaffold import missing_macro_warnings
@@ -709,9 +921,14 @@ def apply(
     confirmed: bool = False,
     project_format: EditableProject | None = None,
     semantic_layer: SemanticEditTarget | None = None,
+    orchestration: Any = None,
 ) -> ApplyResult:
     """Write a stored plan's edits into its source, hash-checked and
     all-or-nothing.
+
+    ``orchestration`` is where the plan's ``orchestration_yml`` edits are
+    written (:class:`~.orchestration_edits.OrchestrationSurface`), re-checked
+    against what the configuration names now; ``None`` refuses them.
 
     ``project_format`` is the tier-3 format the plan should be written through.
     Omitting it writes with dbt's own writer, which is what every caller
@@ -733,6 +950,24 @@ def apply(
     stored = store.load_plan(plan_id)
     project = Path(repo_root) / stored.project_dir
     preimages = _model_preimages(stored, project)
+    if (
+        stored.edit_target != "semantic"
+        and any(e.kind is EditKind.ORCHESTRATION_YML for e in stored.edits)
+        and (project / "dbt_project.yml").is_file()
+    ):
+        # Re-checked where the plan is applied: the dbt project's paths may
+        # have moved over orchestration.path since the plan was made.
+        from ..dbt_project import load as load_dbt_project
+
+        refuse_orchestration_in_dbt_paths(
+            list(stored.edits),
+            list(stored.edits),
+            orchestration,
+            project,
+            # The paths come from dbt_project.yml; a corrupt compiled manifest
+            # is no reason to refuse the schedule.
+            load_dbt_project(project, read_manifest=False),
+        )
     if stored.edit_target == "semantic":
         if semantic_layer is None:
             raise PlanError(
@@ -747,8 +982,15 @@ def apply(
         )
     elif project_format is None:
         from ..dbt_project import write_edits
+        from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
-        result = write_edits(list(stored.edits), project, confirmed=confirmed)
+        result = write_with_orchestration(
+            list(stored.edits),
+            orchestration,
+            confirmed=confirmed,
+            write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+            rest_conflicts=lambda rest: dbt_conflicts(rest, project),
+        )
     else:
         # Containment is re-checked here, against the surface the format declares
         # now, for the same reason the hashes are re-checked: a plan is a stored
@@ -761,12 +1003,25 @@ def apply(
         # A hard refusal rather than a conflict: `confirmed` is the handshake for
         # a human edit someone can look at and accept, and no one accepts a write
         # outside the surface the format itself declared.
-        if isinstance(project_format, PlacingProject):
+        from .orchestration_edits import dbt_conflicts, write_with_orchestration
+
+        # The orchestration project is not the format's: its edits are
+        # contained by the orchestration surface, and the format writes the rest.
+        theirs = [e for e in stored.edits if e.kind is not EditKind.ORCHESTRATION_YML]
+        # Nothing to contain where the plan holds orchestration files alone, and
+        # reading the surface would read the compiled manifest for nothing.
+        if theirs and isinstance(project_format, PlacingProject):
             surface = list(project_format.editing_surface())
-            for edit in stored.edits:
+            for edit in theirs:
                 contained_key(edit.path, surface)
-        result = project_format.write_edits(
-            list(stored.edits), project, confirmed=confirmed
+        result = write_with_orchestration(
+            list(stored.edits),
+            orchestration,
+            confirmed=confirmed,
+            write_rest=lambda rest: project_format.write_edits(
+                rest, project, confirmed=confirmed
+            ),
+            rest_conflicts=lambda rest: dbt_conflicts(rest, project),
         )
     if result.written:
         # The first apply's preimages only: a confirmed re-apply over a human
@@ -842,7 +1097,9 @@ def _append_scaffold_gitkeep_deletes(
     # replacing content under models/).
     candidate_dirs: set[str] = set()
     for edit in pinned:
-        if edit.op is not EditOp.UPSERT:
+        # An orchestration file is read from the repository root, never inside
+        # the dbt project's models (#1721).
+        if edit.op is not EditOp.UPSERT or edit.kind is EditKind.ORCHESTRATION_YML:
             continue
         parent = PurePosixPath(edit.path).parent.as_posix()
         if parent == "." or not parent.startswith("models/"):

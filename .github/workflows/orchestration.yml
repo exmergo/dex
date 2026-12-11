@@ -15,8 +15,16 @@ name: Orchestration
 #   - exmergo_dex_core/dagster/ and dagster_dependency.py: the Dagster runtime,
 #     where the dbt component (#1720) lives, and orchestration_schedule.py,
 #     the dex_schedule.yml reader it applies, and orchestration_templates.py,
-#     the defs.yaml rule it shares with transform classify;
-#   - transform/classify.py, which the hostile-input tests (#1743) exercise;
+#     the defs.yaml rule it shares with transform classify, whose own
+#     tests this job runs too, and some of the modules these three import,
+#     chosen by hand rather than every import: cron.py,
+#     semantic_declarations.py, project_definitions.py, envelope.py,
+#     node_ids.py, model_versions.py and errors.py;
+#   - transform/classify.py, which the hostile-input tests (#1743) exercise,
+#     and transform/orchestration_edits.py, the orchestration_yml edit kind
+#     whose files the fixture loads (#1721);
+#   - transform/orchestration_init.py, the project `transform init
+#     --orchestrator dagster` writes, which the fixture loads (#1722);
 #   - demo/: the warehouse and dbt project the fixture is built from;
 #   - config.py, which reads the orchestration block the fixture writes;
 #   - connect.py, whose writer limit the component's concurrency pool is
@@ -42,7 +50,16 @@ on:
       - "packages/dex-core/src/exmergo_dex_core/orchestration_schedule.py"
       - "packages/dex-core/src/exmergo_dex_core/orchestration_templates.py"
       - "packages/dex-core/tests/test_orchestration_templates.py"
+      - "packages/dex-core/src/exmergo_dex_core/cron.py"
+      - "packages/dex-core/src/exmergo_dex_core/semantic_declarations.py"
+      - "packages/dex-core/src/exmergo_dex_core/envelope.py"
+      - "packages/dex-core/src/exmergo_dex_core/node_ids.py"
+      - "packages/dex-core/src/exmergo_dex_core/project_definitions.py"
+      - "packages/dex-core/src/exmergo_dex_core/model_versions.py"
+      - "packages/dex-core/src/exmergo_dex_core/errors.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
+      - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_init.py"
+      - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_edits.py"
       - "packages/dex-core/src/exmergo_dex_core/demo/**"
       - "packages/dex-core/src/exmergo_dex_core/config.py"
       - "packages/dex-core/src/exmergo_dex_core/connect.py"
@@ -91,7 +108,8 @@ jobs:
         env:
           DEX_TEST_ORCHESTRATION: "1"
         run: |
-          uv run --no-sync pytest tests/orchestration -q --durations=15 \
+          uv run --no-sync pytest tests/orchestration tests/test_orchestration_templates.py \
+            -q --durations=15 \
             --junitxml "$RUNNER_TEMP/orchestration-fixture.xml"
           uv run --no-sync python ../../scripts/check_no_skips.py "$RUNNER_TEMP/orchestration-fixture.xml"
       - name: Upload the report

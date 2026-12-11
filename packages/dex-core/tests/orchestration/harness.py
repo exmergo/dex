@@ -77,15 +77,32 @@ def _importable(fixture: OrchestrationFixture) -> Iterator[None]:
     imports its own files."""
 
     src = str(fixture.orchestration_dir / "src")
+    root_module = _root_module(fixture)
     sys.path.insert(0, src)
     try:
         yield
     finally:
         if src in sys.path:
             sys.path.remove(src)
-        for name in [m for m in sys.modules if m.split(".")[0] == ROOT_MODULE]:
+        for name in [m for m in sys.modules if m.split(".")[0] == root_module]:
             del sys.modules[name]
         importlib.invalidate_caches()
+
+
+def _root_module(fixture: OrchestrationFixture) -> str:
+    """The package the Dagster project names (``[tool.dg.project]``), so a
+    project ``transform init`` wrote is forgotten as the fixture's is."""
+
+    import tomllib
+
+    try:
+        document = tomllib.loads(
+            (fixture.orchestration_dir / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        name = document["tool"]["dg"]["project"]["root_module"]
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        return ROOT_MODULE
+    return name if isinstance(name, str) else ROOT_MODULE
 
 
 def _chain(error: BaseException) -> list[BaseException]:

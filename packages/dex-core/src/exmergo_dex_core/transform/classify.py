@@ -87,6 +87,14 @@ EXECUTABLE_SIGNALS = frozenset(
         "dependency_tarball",
         "dependency_private",
         "dependency",
+        # A Dagster component file read by allowlist (#1721): a `type:` that is
+        # not Dex's component or Dagster's dbt component names a Python class
+        # the code location imports and runs; a template the shared rule
+        # refuses renders code or a variable; `post_processing` or
+        # `template_vars_module` applies or imports something beside it.
+        "component_type",
+        "component_template",
+        "component_file_key",
     }
 )
 
@@ -111,7 +119,7 @@ AUTHORITY_SIGNALS = frozenset(
 #: Signals that leave the verdict unknown: dex can see that the content depends
 #: on something but not on what, so neither declarative nor a weaker class is a
 #: claim it can make.
-UNKNOWN_SIGNALS = frozenset({"env_var_computed"})
+UNKNOWN_SIGNALS = frozenset({"env_var_computed", "alias_expansion"})
 
 #: Jinja callees that name something the project already declares, rather than
 #: running code of the repository's choosing. `doc` is here because a
@@ -428,6 +436,64 @@ def _document_signals(document: Any, signals: list[ArtifactSignal]) -> None:
     )
 
 
+def _is_component_file(document: Any) -> bool:
+    """A Dagster component file, read by its shape: a mapping with a
+    ``type``, which is all Dagster needs to load one (``attributes`` is
+    optional). Read from the content, as every shape here is, never from the
+    ``defs.yaml`` filename."""
+
+    return isinstance(document, dict) and "type" in document
+
+
+def _component_signals(document: dict[str, Any], signals: list[ArtifactSignal]) -> None:
+    """A component file read by allowlist, not by detection (#1721).
+
+    The rule is :mod:`exmergo_dex_core.orchestration_templates`, the one the
+    Dex component refuses to load by, so the two never disagree: a ``type``
+    outside the allowlist, a refused top-level key, and each template the rule
+    refuses is executable. The rest of the document is then read as any YAML
+    is, with the allowed templates taken out, so a hook or a grant inside it
+    still counts, and an allowed template decides nothing.
+    """
+
+    from ..orchestration_templates import (
+        ALLOWED_COMPONENT_TYPES,
+        component_file_problems,
+        without_allowed_templates,
+    )
+
+    component_type = document["type"]
+    if not isinstance(component_type, str) or (
+        component_type not in ALLOWED_COMPONENT_TYPES
+    ):
+        signals.append(
+            ArtifactSignal(
+                signal="component_type",
+                where="type",
+                detail=component_type
+                if isinstance(component_type, str)
+                else "not a class name",
+            )
+        )
+    for problem in component_file_problems(document):
+        if problem.code == "file_key":
+            signals.append(
+                ArtifactSignal(signal="component_file_key", where=problem.where)
+            )
+        else:
+            signals.append(
+                ArtifactSignal(
+                    signal="component_template",
+                    where=f"attributes.{problem.where}",
+                    detail=problem.code,
+                )
+            )
+    stripped = dict(document)
+    stripped["attributes"] = without_allowed_templates(document.get("attributes"))
+    _document_signals(stripped, signals)
+    _walk_yaml(stripped, "", signals)
+
+
 def _looks_like_delimited_data(content: str) -> bool:
     """A header row and at least one body row, every row the same width.
 
@@ -469,19 +535,60 @@ def classify_content(
     if _PYTHON_MODEL.search(content):
         signals.append(ArtifactSignal(signal="python_model", where="content"))
 
-    document: Any = None
+    from ..orchestration_templates import load_documents
+
+    loaded: list[tuple[Any, Any]] = []
     try:
-        document = yaml.safe_load(content)
+        # Every document: Dagster's loader reads each document of a component
+        # file as a component of its own (#1721), so the verdict is the
+        # strongest any of them reaches. Bounded before anything is built, so
+        # a chain of merge keys or a deep nest costs no more than the check.
+        loaded = load_documents(content)
         parsed = True
     except yaml.YAMLError:
         parsed = False
 
-    if parsed and isinstance(document, (dict, list)):
-        _document_signals(document, signals)
-        _walk_yaml(document, "", signals)
-        return _verdict(
-            path, signals, basis, parsed=True, default=ArtifactClass.DECLARATIVE
-        )
+    if parsed and any(
+        isinstance(document, (dict, list)) or unbounded is not None
+        for document, unbounded in loaded
+    ):
+        several = len(loaded) > 1
+        # A document dex cannot walk (an empty one, a scalar, one past the
+        # expansion bounds) leaves the verdict unknown unless another document
+        # settles it: what was read is still read, and what was not is not
+        # called declarative.
+        default = ArtifactClass.DECLARATIVE
+        for index, (document, unbounded) in enumerate(loaded):
+            where = f"document {index + 1}" if several else "content"
+            if unbounded is not None:
+                # This document is not walked: a few doubled aliases nested a
+                # few dozen deep expand to billions of values, and walking them
+                # is the attack. The documents after it still are.
+                signal = (
+                    "component_template"
+                    if _is_component_file(document)
+                    else "alias_expansion"
+                )
+                signals.append(
+                    ArtifactSignal(signal=signal, where=where, detail=unbounded.code)
+                )
+                default = ArtifactClass.UNKNOWN
+                continue
+            found: list[ArtifactSignal] = []
+            if _is_component_file(document):
+                _component_signals(document, found)
+            else:
+                if not isinstance(document, (dict, list)):
+                    default = ArtifactClass.UNKNOWN
+                _document_signals(document, found)
+                _walk_yaml(document, "", found)
+            signals.extend(
+                s.model_copy(update={"where": f"document {index + 1}: {s.where}"})
+                if several
+                else s
+                for s in found
+            )
+        return _verdict(path, signals, basis, parsed=True, default=default)
 
     # Not a declaration. Everything below reads the raw text, because a YAML
     # scalar and a parse failure are the same situation here: whatever this is,

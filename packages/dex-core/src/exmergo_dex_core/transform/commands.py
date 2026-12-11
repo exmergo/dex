@@ -186,8 +186,15 @@ def init_project(
     path: str | None = None,
     layered_schemas: bool = False,
     in_place: bool = False,
+    orchestrator: str | None = None,
 ) -> InitResult:
     """Bootstrap a dbt project in the repo, rendering profiles from dex config.
+
+    ``orchestrator`` (``--orchestrator dagster``, #1722) also writes the
+    orchestration project beside it (:mod:`.orchestration_init`). With no
+    ``name`` it writes that project alone, around the dbt project the
+    repository already has. Either way ``orchestration.vendor`` and
+    ``orchestration.path`` are proposed as a ``dex config set``, never written.
 
     The one command that writes files without a plan first, because there is no
     project yet to plan against. It also needs a repo root more than any other:
@@ -208,6 +215,27 @@ def init_project(
     from . import init as init_mod
 
     repo_root = engine.require_repo_root("scaffolding a dbt project")
+    orchestration = None
+    if orchestrator is not None:
+        from . import orchestration_init as orchestration_mod
+
+        orchestration_mod.check_orchestrator(orchestrator)
+        if not (name or "").strip():
+            if layered_schemas or in_place:
+                raise RequestError(
+                    "transform init --orchestrator dagster with no name writes "
+                    "the orchestration project alone, and "
+                    + " and ".join(
+                        flag
+                        for flag, given in (
+                            ("--layered-schemas", layered_schemas),
+                            ("--in-place", in_place),
+                        )
+                        if given
+                    )
+                    + " shape a new dbt project; pass a name to create one"
+                )
+            return _init_orchestration(engine, Path(repo_root), connector)
     source = "flag"
     if not connector:
         declared = engine.config if engine.has_declared_config else None
@@ -220,15 +248,54 @@ def init_project(
             "connector: in .dex/config.yml"
         )
 
-    result = init_mod.init_project(
-        name,
-        connector,
-        path=path,
-        repo_root=repo_root,
-        layered_schemas=layered_schemas,
-        in_place=in_place,
-        project=engine.project,
-    )
+    if orchestrator is None:
+        result = init_mod.init_project(
+            name,
+            connector,
+            path=path,
+            repo_root=repo_root,
+            layered_schemas=layered_schemas,
+            in_place=in_place,
+            project=engine.project,
+        )
+    else:
+        # Both rendered before either is written, so a refusal of the
+        # orchestration project leaves the repository as it was. The
+        # orchestration project is written first, all or nothing, so a write
+        # that fails there leaves the dbt project and the config unwritten,
+        # and it is taken back where the dbt project's own write then fails.
+        scaffold = init_mod.prepare_project(
+            name,
+            connector,
+            path=path,
+            repo_root=repo_root,
+            layered_schemas=layered_schemas,
+            in_place=in_place,
+            project=engine.project,
+        )
+        from ..dbt_project import PROJECT_FILE
+
+        project_dir = scaffold.result.project_dir
+        orchestration = orchestration_mod.prepare(
+            Path(repo_root),
+            scaffold.config,
+            dbt_project_dir=project_dir,
+            dbt_name=scaffold.result.project_name,
+            connector=connector,
+            version=orchestration_mod.released_version(),
+            # The dbt project is not written yet: its paths are the ones the
+            # rendered dbt_project.yml declares.
+            dbt_project_text=scaffold.files.get(
+                PROJECT_FILE if project_dir == "." else f"{project_dir}/{PROJECT_FILE}"
+            ),
+        )
+        made = orchestration_mod.write(Path(repo_root), orchestration)
+        try:
+            init_mod.write_scaffold(repo_root, scaffold)
+        except BaseException:
+            orchestration_mod.rollback(*made)
+            raise
+        result = scaffold.result
 
     # The renderers persisted the resolved dev namespaces into .dex/config.yml,
     # so a fresh load has exactly the names the profile was rendered from. The
@@ -251,14 +318,77 @@ def init_project(
         connector=result.connector,
         connector_source=source,
         warehouse_path=result.warehouse_path,
-        created=result.created,
-        diffs=result.diffs,
-        warnings=preflight,
+        created=result.created + (list(orchestration.files) if orchestration else []),
+        diffs=result.diffs + (orchestration.diffs() if orchestration else []),
+        warnings=preflight + (orchestration.warnings if orchestration else []),
         notes=init_mod.identity_notes(connector, fresh, repo_root),
+        orchestration=orchestration.report() if orchestration else None,
+    )
+
+
+def _init_orchestration(
+    engine: DexEngine, repo_root: Path, connector: str | None
+) -> InitResult:
+    """``transform init --orchestrator dagster`` with no name: the orchestration
+    project alone, around the dbt project the repository already has."""
+
+    from ..config import DexConfig
+    from ..dbt_project import PROJECT_FILE, DbtProjectError
+    from . import init as init_mod
+    from . import orchestration_init as orchestration_mod
+
+    root = repo_root.resolve()
+    try:
+        project = engine.project_dir()
+    except DbtProjectError as exc:
+        raise RequestError(
+            "transform init --orchestrator dagster with no name scaffolds an "
+            "orchestration project around the repository's dbt project, and "
+            f"{exc}; to create both, pass a name and a connector (`transform "
+            "init <name> --connector <c> --orchestrator dagster`)"
+        ) from exc
+    if not (project / PROJECT_FILE).is_file():
+        raise RequestError(
+            "transform init --orchestrator dagster with no name scaffolds an "
+            "orchestration project around the repository's dbt project, and "
+            f"dbt_project_dir names a folder with no {PROJECT_FILE}"
+        )
+    # The engine's own config, as for the dbt project it found: a config the
+    # caller supplied is never supplemented from disk.
+    config = engine.config if engine.has_declared_config else DexConfig()
+    if connector and connector not in init_mod.VALID_CONNECTORS:
+        raise RequestError(
+            f"unknown connector '{connector}'; valid connectors: "
+            + ", ".join(init_mod.VALID_CONNECTORS)
+        )
+    source = "flag" if connector else ""
+    if not connector and "connector" in config.model_fields_set:
+        connector, source = config.connector, "config"
+    project_dir = project.relative_to(root).as_posix() or "."
+    name = orchestration_mod.dbt_project_name(project)
+    scaffold = orchestration_mod.prepare(
+        root,
+        config,
+        dbt_project_dir=project_dir,
+        dbt_name=name,
+        connector=connector,
+        version=orchestration_mod.released_version(),
+    )
+    orchestration_mod.write(root, scaffold)
+    return InitResult(
+        project_name=name,
+        project_dir=project_dir,
+        connector=connector or "",
+        connector_source=source,
+        created=list(scaffold.files),
+        diffs=scaffold.diffs(),
+        warnings=scaffold.warnings,
+        orchestration=scaffold.report(),
     )
 
 
 def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    orchestrator = getattr(args, "orchestrator", None)
     try:
         result = init_project(
             engine,
@@ -267,16 +397,32 @@ def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             path=getattr(args, "path", None),
             layered_schemas=bool(getattr(args, "layered_schemas", False)),
             in_place=bool(getattr(args, "in_place", False)),
+            orchestrator=orchestrator,
         )
     except ValueError as exc:
         return env.error_for(exc)
-    return to_envelope(
-        result,
-        hints={
-            "next": "run `explore map` if you have not yet, then propose staging "
+    command = (result.orchestration or {}).get("config", {}).get("command")
+    if orchestrator is not None and not (getattr(args, "argument", None) or "").strip():
+        hint = (
+            f"review the created files, then propose the orchestration settings "
+            f"with `{command}`, which writes them only once run with --confirm"
+            if command
+            else (
+                "review the created files, then add the entries to "
+                "dex_schedule.yml by hand"
+            )
+        )
+    else:
+        hint = (
+            "run `explore map` if you have not yet, then propose staging "
             "models with `transform plan --scaffold <table>`"
-        },
-    )
+        )
+        if command:
+            hint += (
+                f"; propose the orchestration settings with `{command}`, which "
+                "writes them only once run with --confirm"
+            )
+    return to_envelope(result, hints={"next": hint})
 
 
 def plan(
@@ -346,6 +492,14 @@ def plan(
     else:
         scaffold_notes = []
 
+    # The orchestration project's files ride the same plan, but no dbt step
+    # reads them, the toggle and the declarations included: a schedule is YAML
+    # a dbt reader would take for a properties file (`models: 5`). They are
+    # admitted, pinned and stored by `plans.plan` against the orchestration
+    # surface alone (#1721).
+    orchestration_edits = [e for e in edits if e.kind is EditKind.ORCHESTRATION_YML]
+    edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+
     toggle_stated = _parse_toggle(engine, edits, toggle)
 
     (
@@ -359,15 +513,21 @@ def plan(
     ) = _declare(engine, edits, declarations)
     edits = declared
 
-    if not edits:
+    if not edits and not orchestration_edits:
         raise ValueError(
             "transform plan needs content: pass --edits-file <path|-> with the "
             "authored edits or declarations, or --scaffold <table> for a staging "
             "skeleton"
         )
 
-    edits, unchanged_notes = _skip_unchanged(engine, edits, declarations)
-    if not edits:
+    orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
+        engine, orchestration_edits
+    )
+    edits, unchanged_notes = (
+        _skip_unchanged(engine, edits, declarations) if edits else ([], [])
+    )
+    unchanged_notes = unchanged_notes + orchestration_unchanged
+    if not edits and not orchestration_edits:
         # Every edit, a rendered declaration included, is already the tree:
         # nothing would change, so no plan is stored and `plan_id` is null, as
         # `transform declare` answers the same no-op.
@@ -376,6 +536,25 @@ def plan(
             notes=["every edit matches the tree, so no plan was stored"],
             warnings=unchanged_notes + scaffold_notes + declaration_notes,
         )
+    if not edits:
+        # Orchestration files alone: no dbt model, test or parse is involved.
+        if toggle_stated is not None:
+            # A toggle contract is checked by compiling the dbt models; with
+            # no dbt edit left there is nothing for it to hold, and storing
+            # the plan without it would discard a contract the caller stated.
+            raise ValueError(
+                "a toggle contract holds the dbt project's models, and every "
+                "dbt edit in this payload is already the tree, leaving only "
+                "orchestration files; plan the orchestration files without "
+                "the toggle, or include the model edits the toggle governs"
+            )
+        result = _make_plan(
+            engine, intent, [], no_parse=no_parse, orchestration=orchestration_edits
+        )
+        result.warnings = (
+            unchanged_notes + scaffold_notes + declaration_notes + result.warnings
+        )
+        return result
 
     from . import model_versions as versions_mod
 
@@ -515,7 +694,9 @@ def plan(
                     _confirm_versions(version_report, parse_result, view.project_name)
                 )
 
-    result = _make_plan(engine, intent, edits, no_parse=no_parse)
+    result = _make_plan(
+        engine, intent, edits, no_parse=no_parse, orchestration=orchestration_edits
+    )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
     result.warnings.extend(declaration_notes)
@@ -5716,6 +5897,7 @@ def _apply_stored(
             None if stored.edit_target == "semantic" else engine.editable_project()
         ),
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -6043,8 +6225,21 @@ def _export_stored(
     repo_root = Path(engine.require_repo_root("exporting a plan"))
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
+    surface = _orchestration_surface(engine, repo_root)
+    orchestration = {
+        edit.path for edit in stored.edits if edit.kind is EditKind.ORCHESTRATION_YML
+    }
 
     def read_existing(rel_path: str) -> str | None:
+        if rel_path in orchestration:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes, as classify reads it (#1721).
+            if surface is None:
+                return None
+            with contextlib.suppress(DexError, OSError):
+                found = surface.read(rel_path)
+                return None if found is None else found.content
+            return None
         candidate = project / rel_path
         if not candidate.is_file():
             return None
@@ -6099,6 +6294,7 @@ def apply_document(
         expect_digest=expect_digest,
         confirmed=engine.confirmed,
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -6303,10 +6499,18 @@ def _classify_stored(
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
     classifications = []
+    surface = _orchestration_surface(engine, repo_root)
     for edit in stored.edits:
         existing = None
         candidate = project / edit.path
-        if edit.op is EditOp.DELETE and candidate.is_file():
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes (#1721).
+            if edit.op is EditOp.DELETE and surface is not None:
+                with contextlib.suppress(DexError, OSError):
+                    found = surface.read(edit.path)
+                    existing = None if found is None else found.content
+        elif edit.op is EditOp.DELETE and candidate.is_file():
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 existing = candidate.read_text(encoding="utf-8")
         classifications.append(classify_edit(edit, existing_content=existing))
@@ -8567,8 +8771,56 @@ def _failure_message(prefix: str, messages: list[str]) -> str:
     return f"{prefix}: {messages[0]}" if messages else prefix
 
 
+def _orchestration_surface(engine: DexEngine, repo_root: Any) -> Any:
+    """Where an `orchestration_yml` edit may write, or None with
+    orchestration off (#1721)."""
+
+    from .orchestration_edits import orchestration_surface
+
+    return orchestration_surface(engine.config, repo_root)
+
+
+def _skip_unchanged_orchestration(
+    engine: DexEngine, edits: list[PlanEdit]
+) -> tuple[list[PlanEdit], list[str]]:
+    """Leave out an orchestration upsert whose content is already the file,
+    as `_skip_unchanged` does for the dbt project's (#1415)."""
+
+    if not edits:
+        return [], []
+    surface = _orchestration_surface(
+        engine, engine.require_repo_root("planning an orchestration edit")
+    )
+    if surface is None:
+        return edits, []  # `plans.plan` refuses them, naming the setting
+    from .orchestration_edits import admit_orchestration_edit
+
+    kept: list[PlanEdit] = []
+    same: list[str] = []
+    for edit in edits:
+        # Admitted first: content the kind refuses (a `{{` in the schedule) is
+        # refused even where the file on disk already holds it.
+        admit_orchestration_edit(edit, surface)
+        found = surface.read(edit.path)
+        if (
+            edit.op is EditOp.UPSERT
+            and found is not None
+            and found.content == edit.new_content
+        ):
+            same.append(edit.path)
+        else:
+            kept.append(edit)
+    notes = [f"left out, already the file on disk: {', '.join(same)}"] if same else []
+    return kept, notes
+
+
 def _make_plan(
-    engine: DexEngine, intent: str, edits: list[PlanEdit], *, no_parse: bool = False
+    engine: DexEngine,
+    intent: str,
+    edits: list[PlanEdit],
+    *,
+    no_parse: bool = False,
+    orchestration: list[PlanEdit] | None = None,
 ) -> PlanResult:
     from ..adapters import get_dialect
     from ..adapters.project import PlacingProject, placement_gap
@@ -8637,7 +8889,7 @@ def _make_plan(
     try:
         stored, diffs, warnings = plans_mod.plan(
             intent,
-            edits,
+            [*edits, *(orchestration or [])],
             None if places else engine.project_dir(),
             repo_root,
             store=engine.require_full_store("storing a semantic plan"),
@@ -8659,6 +8911,7 @@ def _make_plan(
             # tier is `None` and validates against dbt's surface as before.
             project_format=editable,
             compiled_models=compiled_models,
+            orchestration=_orchestration_surface(engine, repo_root),
         )
     except DexError as exc:
         # A format with a placement gap fell back to dbt's project and dbt's
