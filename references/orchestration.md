@@ -508,7 +508,10 @@ newest 100 (#1734): a run's transit is the time from the trigger tick at or
 before its start to its end (from its own start where it started more than 15
 minutes after that tick, so the runs an earlier cron triggered are not
 measured from a new lead's tick), and the lead is the time the schedule as it
-stands leaves from a trigger tick to the next deadline tick. Where the 95th percentile of the transits exceeds the
+stands leaves from a trigger tick to the next deadline tick. A run answers the
+deadline after the tick it follows, however late it started (a run started at
+07:05 for a 05:00 tick misses a 07:00 deadline, never meets the next day's),
+and only the first successful run after a tick counts: a later one is a rerun. Where the 95th percentile of the transits exceeds the
 lead the finding is `deadline_at_risk` (medium), high where a run already ended
 after its deadline. Below five successful runs, or with the history unread, it
 is `deadline_unchecked` (low), never clean. With no instance configured, a
@@ -522,6 +525,22 @@ column, which the same plan derives into the entry's trigger and
 smallest interval between ticks, or a day, since the run would then start
 before the previous deadline: there the finding says the deadline cannot be met
 by moving the trigger and names the declaration.
+
+The lead is declared only on a column whose deadline is the one the runs were
+measured against (the same time, zone and days): a deadline declared again
+since `maintain check` gets no lead, with a warning to check again. The
+proposal is mechanical only where the plan moves the entry's trigger: an entry
+edited by hand stands, the declaration alone moves nothing, and the proposal
+stays advisory and says so. A lead plan that would edit a file the project's
+own reconcile plan edits is not offered, since the two would conflict: apply
+that plan, then reconcile again. The same plan re-derives the schedule's stale
+entries only where it writes each as the comparison does; any other stale
+entry waits for the lead plan to be applied. Each re-derived schedule plan is
+pinned to the file as the comparison read it, so a file edited in between
+conflicts at apply rather than being overwritten. With no record of what Dex
+wrote (no applied plan, no snapshot entry), an entry the file lacks is not
+added, since it may have been removed by hand; with no file at all, the whole
+derivation is written.
 
 ## The Dex dbt component
 

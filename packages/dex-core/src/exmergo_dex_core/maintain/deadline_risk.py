@@ -220,17 +220,27 @@ def _held(
     transits: list[int] = []
     deadlines = 0
     late = 0
+    served: set[datetime] = set()
     try:
-        for run in done:
+        for run in sorted(done, key=lambda r: r.started_at):  # type: ignore[arg-type,return-value]
             started = run.started_at.astimezone(UTC)  # type: ignore[union-attr]
             ended = run.ended_at.astimezone(UTC)  # type: ignore[union-attr]
             fired = _previous_tick(cron, tz, started)
-            # A run that started within the grace of a tick was triggered by
-            # it; any other (one the cron in force before a new lead started,
-            # or one started by hand) counts from its own start, so a lead
+            # The deadline a run answers is the one after the tick it follows,
+            # however late it started: a run started at 07:05 for a 05:00 tick
+            # misses a 07:00 deadline, never meets tomorrow's. The first run
+            # after a tick delivers it; a later one is a rerun, not counted.
+            if fired:
+                if fired[0] in served:
+                    continue
+                served.add(fired[0])
+            # Transit counts from the tick where the run started within its
+            # grace, else (a run under the cron in force before a new lead,
+            # or one started late or by hand) from its own start, so a lead
             # moved earlier never lengthens the runs before it.
             trigger = fired[0] if fired and started - fired[0] <= _GRACE else started
-            after = ticks(deadline_cron, tz, trigger, trigger + _DEADLINE_HORIZON)
+            anchor = fired[0] if fired else started
+            after = ticks(deadline_cron, tz, anchor, anchor + _DEADLINE_HORIZON)
             if not after:
                 continue
             deadline = after[0]

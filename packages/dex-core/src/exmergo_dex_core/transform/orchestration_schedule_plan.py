@@ -889,6 +889,8 @@ class ScheduleComparison:
     ``derived`` the whole derivation, recorded on a plan that writes ``text``.
     ``refused`` says, for each entry on disk whose declaration the derivation
     now refuses, that it was kept as written rather than read as dropped.
+    ``sha256`` is the file's hash as it was compared (``None`` with no file):
+    a plan writing ``text`` is pinned to it, so a file edited since conflicts.
     """
 
     path: str
@@ -900,6 +902,7 @@ class ScheduleComparison:
     unwritten: str | None = None
     warnings: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
+    sha256: str | None = None
 
 
 def _fields(value: Any, prefix: str = "") -> dict[str, Any]:
@@ -1035,6 +1038,11 @@ def compare_schedule(
         elif entry is not None:
             if identity in hashes:
                 hand.append({**base, "line": None, "reason": "removed", "fields": []})
+            elif kind == "none" and found is not None:
+                # No reference says what Dex wrote: an entry the file lacks
+                # may have been removed by hand, so it is not Dex's to add.
+                # With no file at all, the whole derivation is written.
+                continue
             else:
                 stale.append(
                     {**base, "line": None, "reason": "not_written", "fields": []}
@@ -1076,4 +1084,5 @@ def compare_schedule(
         unwritten=unwritten,
         warnings=list(derivation.warnings),
         refused=kept_refused,
+        sha256=found.sha256 if found is not None else None,
     )

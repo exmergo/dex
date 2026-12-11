@@ -329,3 +329,84 @@ def test_no_instance_is_a_warning_not_a_finding(tmp_path, monkeypatch):
         result = engine.check()
     assert result.by_axis["orchestration"].findings == []
     assert any("deadline_at_risk is not checked" in w for w in result.warnings)
+
+
+def test_a_late_started_run_misses_its_ticks_deadline_and_a_rerun_is_not_counted():
+    runs = _runs(timedelta(minutes=30))
+    # Day 0's run started at 07:05, after its 05:00 tick's 07:00 deadline: it
+    # answers that deadline, never the next day's.
+    tick = datetime(2027, 1, 10, 5, 0, tzinfo=UTC)
+    runs[0] = DagsterRun(
+        run_id="late",
+        status="SUCCESS",
+        started_at=tick + timedelta(hours=2, minutes=5),
+        ended_at=tick + timedelta(hours=2, minutes=35),
+        asset_keys=("stg_orders",),
+        checks=(),
+    )
+    # A rerun later on day 1 follows the tick day 1's run already delivered.
+    rerun_tick = datetime(2027, 1, 11, 5, 0, tzinfo=UTC)
+    runs.append(
+        DagsterRun(
+            run_id="rerun",
+            status="SUCCESS",
+            started_at=rerun_tick + timedelta(hours=9),
+            ended_at=rerun_tick + timedelta(hours=9, minutes=30),
+            asset_keys=("stg_orders",),
+            checks=(),
+        )
+    )
+    risk = _one(runs)
+    assert risk.late == Count(1)
+    assert risk.transit.sample_size == 6
+
+
+def _reconcile(root: Path):
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.reconcile("orchestration")
+
+
+def test_a_deadline_declared_again_since_the_check_gets_no_lead(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    _serve(monkeypatch, _weekday_runs(timedelta(hours=2, minutes=30)))
+    assert {f["code"] for f in _findings(root)} == {"deadline_at_risk"}
+    # The schedule still holds 07:00; the one declaring column now says 08:00.
+    declared = {
+        "deadline": "08:00",
+        "timezone": ROME,
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "basis": "capture",
+    }
+    (root / "analytics" / "models" / "schema.yml").write_text(
+        schema({"stg_shipments": {"loaded_at": declared}}), encoding="utf-8"
+    )
+    result = _reconcile(root)
+    assert result.deadline_plan_id is None
+    assert any("declared again" in w for w in result.warnings)
+
+
+def test_a_hand_edited_trigger_keeps_the_lead_advisory(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    path = root / "orchestration" / "dex_schedule.yml"
+    text = path.read_text("utf-8")
+    path.write_text(
+        text.replace('cron: "0 5 * * 1-5"', 'cron: "0 4 * * 1-5"'), encoding="utf-8"
+    )
+    # Runs triggered at 04:00 that take 3h30 against the 3h the hand edit leaves.
+    runs = [
+        DagsterRun(
+            run_id=r.run_id,
+            status=r.status,
+            started_at=r.started_at - timedelta(hours=1),
+            ended_at=r.started_at + timedelta(hours=2, minutes=29),
+            asset_keys=r.asset_keys,
+            checks=(),
+        )
+        for r in _weekday_runs(timedelta(minutes=1))
+    ]
+    _serve(monkeypatch, runs)
+    assert "deadline_at_risk" in {f["code"] for f in _findings(root)}
+    result = _reconcile(root)
+    [lead] = [p for p in result.proposals if p.finding_code == "deadline_at_risk"]
+    assert lead.kind == "advisory"
+    assert "edited by hand" in lead.action

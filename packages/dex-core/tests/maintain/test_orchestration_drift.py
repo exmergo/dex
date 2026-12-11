@@ -405,3 +405,84 @@ def test_definitions_left_out_or_unread_are_said_never_read_as_removed(
     _snapshot(root)
     monkeypatch.setattr(snapshot_mod, "_MAX_DEFINITIONS", 1)
     assert _check(root) == []  # nor "removed" when the walk is cut now
+
+
+def test_with_no_reference_a_missing_entry_is_not_dex_s_to_add(tmp_path, monkeypatch):
+    from exmergo_dex_core.dbt_project import load as load_project
+
+    root = _repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(osp, "_reference", lambda *_a: ("tree_before_plan", None, None))
+    path = root / ORCH / "dex_schedule.yml"
+    from exmergo_dex_core.orchestration_schedule import load_schedule
+
+    entries = load_schedule(path.read_text("utf-8")).entries
+    kept = [e.text.rstrip("\n") + "\n" for e in entries if e.kind != "model"]
+    assert kept and len(kept) < len(entries)
+    path.write_text("version: 1\nentries:\n" + "".join(kept), encoding="utf-8")
+
+    def compare():
+        with DexEngine.from_repo(str(root)) as engine:
+            return osp.compare_schedule(
+                engine, load_project(engine.project_dir()), fallback=None
+            )
+
+    comparison = compare()
+    assert comparison.reference == "none"
+    assert comparison.stale == []  # may have been removed by hand
+    path.unlink()
+    comparison = compare()
+    # No file at all: the whole derivation is written.
+    assert {r["name"] for r in comparison.stale} >= {"stg_shipments"}
+
+
+def test_a_plan_is_pinned_to_the_schedule_as_compared():
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.maintain.commands import _pin_compared
+    from exmergo_dex_core.maintain.results import ReconcileResult
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    edit = PlanEdit(
+        path="orchestration/dex_schedule.yml",
+        kind=EditKind.ORCHESTRATION_YML,
+        new_content="version: 1\n",
+        old_content_hash="read-at-plan",
+    )
+    plan = SimpleNamespace(edits=[edit])
+    saved: list[Any] = []
+    store = SimpleNamespace(load_plan=lambda _id: plan, save_plan=saved.append)
+    engine = SimpleNamespace(require_full_store=lambda _why: store)
+    comparison = SimpleNamespace(path=edit.path, sha256="read-at-compare")
+    result = ReconcileResult()
+    _pin_compared(engine, "p1", comparison, result)  # type: ignore[arg-type]
+    assert saved and saved[0].edits[0].old_content_hash == "read-at-compare"
+    assert any("changed while the reconcile read it" in w for w in result.warnings)
+
+
+def test_a_stale_entry_is_linked_to_the_lead_plan_only_where_it_repairs_it():
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.maintain.commands import _repaired_by
+
+    def entry(model: str, cron: str) -> str:
+        return (
+            f"  - model: {model}\n    trigger: on_cron\n"
+            f'    cron: "{cron}"\n    tz: UTC\n'
+        )
+
+    wanted = (
+        "version: 1\nentries:\n" + entry("a", "0 5 * * *") + entry("b", "0 6 * * *")
+    )
+    written = (
+        "version: 1\nentries:\n" + entry("a", "0 5 * * *") + entry("b", "0 9 * * *")
+    )
+    path = "orchestration/dex_schedule.yml"
+    plan = SimpleNamespace(edits=[SimpleNamespace(path=path, new_content=written)])
+    store = SimpleNamespace(load_plan=lambda _id: plan)
+    engine = SimpleNamespace(require_full_store=lambda _why: store)
+    comparison = SimpleNamespace(
+        path=path,
+        text=wanted,
+        stale=[{"kind": "model", "name": "a"}, {"kind": "model", "name": "b"}],
+    )
+    assert _repaired_by(engine, "p1", comparison) == {"a"}  # type: ignore[arg-type]
