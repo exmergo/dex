@@ -614,6 +614,42 @@ def _elementary_sampling_warning(
 # --- the whole pass -------------------------------------------------------------
 
 
+def _duplicate_yaml_key_warnings(path: str, content: str) -> list[str]:
+    """Warn about duplicate mapping keys without changing dbt's parse gate."""
+    try:
+        root = yaml.compose(content)
+    except yaml.YAMLError:
+        return []
+    warnings: list[str] = []
+    visited: set[int] = set()
+
+    def visit(node: Any) -> None:
+        # YAML aliases can point back at an ancestor node; visit each node
+        # identity once so a recursive alias cannot recurse forever.
+        if id(node) in visited:
+            return
+        visited.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            seen: set[str] = set()
+            for key_node, value_node in node.value:
+                key = key_node.value if isinstance(key_node, yaml.ScalarNode) else None
+                if key is not None and key in seen:
+                    warnings.append(
+                        f"{path}: line {key_node.start_mark.line + 1}: duplicate YAML "
+                        f"key `{key}`"
+                    )
+                if key is not None:
+                    seen.add(key)
+                visit(value_node)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                visit(item)
+
+    if root is not None:
+        visit(root)
+    return warnings
+
+
 def apply_declarations(
     declarations: list[Declaration],
     view: DbtProjectView,
@@ -645,6 +681,10 @@ def apply_declarations(
     """
 
     files = post_change_files(view, edits)
+    warnings: list[str] = []
+    for path, content in files.items():
+        if path.endswith((".yml", ".yaml")) and path != "dbt_project.yml":
+            warnings.extend(_duplicate_yaml_key_warnings(path, content))
     overrides = package_documented_overrides(
         view, files, [d.model for d in declarations]
     )
@@ -656,7 +696,6 @@ def apply_declarations(
                 _default_schema_path(sql_path or "", declaration.model)
             ]
             raise DeclarationError(override_refusal(override, paths, declaring=True))
-    warnings: list[str] = []
     for declaration in declarations:
         warnings.extend(
             _check(declaration, files, view, cache=cache, pii_overrides=pii_overrides)

@@ -14,6 +14,7 @@ from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
 from exmergo_dex_core.transform.claims import claim_id
 from exmergo_dex_core.transform.declarations import (
     DeclarationError,
+    _duplicate_yaml_key_warnings,
     apply_declarations,
     decisions,
     parse_declarations,
@@ -154,6 +155,43 @@ models:
   - name: dim_customers
     description: untouched
 """
+
+
+def test_a_schema_duplicate_key_warns_with_file_line_and_key_without_refusing():
+    schema = """models:
+  - name: fct_orders
+    columns:
+      - name: order_id
+        data_tests:
+          - not_null
+        data_tests:
+          - unique
+"""
+    declaration = parse_declarations(
+        [{"model": "fct_orders", "description": "orders"}]
+    )[0]
+
+    edits, warnings = apply_declarations(
+        [declaration],
+        _view(
+            {**_project(schema), "models/marts/fct_orders.sql": ORDERS_SQL}
+        ),
+        [],
+    )
+
+    assert edits
+    assert any(
+        "models/marts/_marts.yml: line 7: duplicate YAML key `data_tests`" in warning
+        for warning in warnings
+    )
+
+
+def test_duplicate_key_scan_handles_recursive_yaml_aliases():
+    content = "a: &a\n  b: *a\n  b: 1\n"
+
+    warnings = _duplicate_yaml_key_warnings("models/marts/_marts.yml", content)
+
+    assert any("duplicate YAML key `b`" in warning for warning in warnings)
 
 
 def test_a_declaration_lands_in_the_existing_entry_and_nothing_else_moves():
