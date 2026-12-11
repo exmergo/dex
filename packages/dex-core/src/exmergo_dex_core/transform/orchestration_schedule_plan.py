@@ -230,7 +230,17 @@ def derive_schedule(
         record=(
             None
             if unwritten is not None
-            else {"schedule": path, "derived": derivation.text()}
+            else {
+                "schedule": path,
+                "derived": _recorded(
+                    derivation,
+                    {
+                        identity: reference[identity]
+                        for identity in (("model", n) for n in derivation.refused)
+                        if reference is not None and reference.get(identity)
+                    },
+                ),
+            }
         ),
     )
 
@@ -844,6 +854,27 @@ def entry_hash(text: str) -> str:
     return hashlib.sha256(_normalized(text).encode("utf-8")).hexdigest()
 
 
+def _recorded(derivation: od.Derivation, carried: Mapping[tuple[str, str], str]) -> str:
+    """The derivation as a plan records it, for the next plan's reference.
+
+    A declaration the derivation refuses gives no entry, yet the entry Dex
+    last wrote for it is still Dex's: ``carried`` (each refused identity's
+    text as the reference held it) is recorded beside the derivation, so once
+    the declaration reads valid again its entry is told stale or hand-edited
+    as before, never read as added by hand or restored after a hand removal.
+    """
+
+    text = derivation.text()
+    if not carried:
+        return text
+    lines = text.rstrip("\n").split("\n")
+    if lines[-1] == "entries: []":
+        lines[-1] = "entries:"
+    for identity in sorted(carried):
+        lines.extend(f"  {line}" for line in carried[identity].split("\n"))
+    return "\n".join(lines) + "\n"
+
+
 @dataclass(frozen=True)
 class ScheduleComparison:
     """``dex_schedule.yml`` held to what the declarations and the catalog give
@@ -949,6 +980,17 @@ def compare_schedule(
                 f"{path}: the declarations give {identity[0]} {identity[1]} an "
                 f"entry Dagster refuses, so its entry is kept as written: {message}"
             )
+    # What Dex last wrote for each refused declaration, carried into the
+    # recorded derivation: the reference's text, else the entry on disk where
+    # it matches the snapshot's hash.
+    carried: dict[tuple[str, str], str] = {}
+    for identity in refused:
+        if reference_texts is not None and reference_texts.get(identity):
+            carried[identity] = reference_texts[identity]
+        elif identity in disk and hashes.get(identity) == entry_hash(
+            disk[identity].text
+        ):
+            carried[identity] = _normalized(disk[identity].text)
     for identity in sorted(set(disk) | set(derived)):
         if identity in refused:
             continue
@@ -1030,7 +1072,7 @@ def compare_schedule(
         stale=stale,
         hand_edited=hand,
         text=text,
-        derived=derivation.text(),
+        derived=_recorded(derivation, carried),
         unwritten=unwritten,
         warnings=list(derivation.warnings),
         refused=kept_refused,

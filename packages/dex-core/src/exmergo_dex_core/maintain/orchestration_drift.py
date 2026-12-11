@@ -116,11 +116,25 @@ def _hand(row: dict[str, Any], path: str) -> DriftFinding:
     )
 
 
-def _definitions(before: dict[str, str], after: dict[str, str]) -> list[DriftFinding]:
+def _definitions(
+    before: dict[str, str],
+    after: dict[str, str],
+    *,
+    before_complete: bool = True,
+    after_complete: bool = True,
+) -> list[DriftFinding]:
+    """A ``defs.yaml`` added, removed or changed. A path one side lacks is
+    reported only where that side fingerprinted every file: a walk cut short
+    by the cap or the depth limit says nothing about a path it never reached."""
+
     found: list[DriftFinding] = []
     for path in sorted(set(before) | set(after)):
         old, new = before.get(path), after.get(path)
         if old == new:
+            continue
+        if (old is None and not before_complete) or (
+            new is None and not after_complete
+        ):
             continue
         change = "added" if old is None else "removed" if new is None else "changed"
         found.append(
@@ -306,6 +320,8 @@ def _drift(engine: DexEngine, snap: Snapshot) -> OrchestrationDrift:
                 _definitions(
                     {p: h for p, h in pinned.definitions.items() if p not in unread},
                     {p: h for p, h in current.definitions.items() if p not in unread},
+                    before_complete=pinned.definitions_complete,
+                    after_complete=current.definitions_complete,
                 )
             )
             if unread:
