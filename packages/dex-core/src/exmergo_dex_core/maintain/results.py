@@ -410,6 +410,8 @@ class ReconcileResult(Result):
     #: The plan re-deriving the schedule's stale entries (#1736), apart from
     #: the project's: it writes into the orchestration project.
     orchestration_plan_id: str | None = None
+    #: The plan giving at-risk deadlines their own lead (#1734).
+    deadline_plan_id: str | None = None
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -432,4 +434,6 @@ class ReconcileResult(Result):
             payload["semantic_plan_id"] = self.semantic_plan_id
         if self.orchestration_plan_id is not None:
             payload["orchestration_plan_id"] = self.orchestration_plan_id
+        if self.deadline_plan_id is not None:
+            payload["deadline_plan_id"] = self.deadline_plan_id
         return payload

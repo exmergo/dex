@@ -520,6 +520,7 @@ def _declared(
                     deadline=(hour, minute),
                     timezone=freshness.timezone,
                     days=tuple(freshness.days) if freshness.days else None,
+                    lead_seconds=freshness.lead_seconds,
                 )
             )
         if freshness.max_lag_seconds is not None:

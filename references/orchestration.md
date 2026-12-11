@@ -343,7 +343,7 @@ that writes `dex_schedule.yml` itself is not derived over
 
 | Declared | Entry |
 |---|---|
-| a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead`, in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
+| a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead` (or the deadline's own `lead`), in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
 | `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence whose largest gap plus `lag_margin` is at most the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
 | `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `on_cron` from `default_schedule` with `evidence: {kind: default}` |
 | nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
@@ -498,6 +498,30 @@ for a probe, the `rung` it would take and why); an entry edited by hand is
 `schedule_hand_edited`. `maintain reconcile orchestration` re-derives the stale
 entries as a plan and keeps every hand edit. See
 `skills/maintain/references/axes.md`.
+
+### When a deadline is at risk
+
+A deadline met today can be missed next month as a model's runs grow. Where
+`orchestration.instance` names a Dagster instance, `maintain check` holds each
+`materialized_by` entry to its model's successful runs among the instance's
+newest 100 (#1734): a run's transit is the time from the trigger tick at or
+before its start to its end (from its own start where it started more than 15
+minutes after that tick, so the runs an earlier cron triggered are not
+measured from a new lead's tick), and the lead is the time the schedule as it
+stands leaves from a trigger tick to the next deadline tick. Where the 95th percentile of the transits exceeds the
+lead the finding is `deadline_at_risk` (medium), high where a run already ended
+after its deadline. Below five successful runs, or with the history unread, it
+is `deadline_unchecked` (low), never clean. With no instance configured, a
+warning says the deadlines were not held to their runs.
+
+`maintain reconcile orchestration` proposes a longer lead as a plan
+(`data.deadline_plan_id`, never applied): the percentile rounded up past itself
+to the next 15 minutes, declared as the deadline's own `lead` on the model's
+column, which the same plan derives into the entry's trigger and
+`lower_bound_delta`. A lead is never proposed at or past the deadline's
+smallest interval between ticks, or a day, since the run would then start
+before the previous deadline: there the finding says the deadline cannot be met
+by moving the trigger and names the declaration.
 
 ## The Dex dbt component
 

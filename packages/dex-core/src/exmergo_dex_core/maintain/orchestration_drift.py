@@ -14,6 +14,12 @@ connector (the catalog's partitioning is metadata):
   person owns and ``maintain reconcile`` never re-derives.
 - ``orchestration_definition_changed``: a ``defs.yaml`` under
   ``orchestration.path`` added, removed or changed since ``maintain snapshot``.
+- ``deadline_at_risk`` (#1734): a model whose runs' 95th percentile, from
+  trigger to end, exceeds the lead its schedule leaves before the deadline
+  (medium), or one of whose runs already ended after the deadline (high), read
+  from Dagster's run history (:mod:`.deadline_risk`); ``deadline_unchecked``
+  (low) where that history was not read or holds too few runs, so a deadline
+  is never read as safe on no evidence.
 
 What Dex wrote is the derivation the newest applied plan recorded, else each
 entry as the snapshot pinned it.
@@ -29,9 +35,12 @@ if TYPE_CHECKING:
     from ..engine import DexEngine
     from .snapshot import Snapshot
 
-__all__ = ["AXIS", "OrchestrationDrift", "orchestration_drift"]
+__all__ = ["AXIS", "DEADLINE_RUNS", "OrchestrationDrift", "orchestration_drift"]
 
 AXIS = "orchestration"
+
+#: How many of the instance's newest runs a deadline is held to.
+DEADLINE_RUNS = 100
 
 
 class OrchestrationDrift:
@@ -47,6 +56,8 @@ class OrchestrationDrift:
         self.findings = findings
         self.warnings = warnings
         self.comparison = comparison
+        #: Each deadline's reading (#1734), which reconcile proposes leads from.
+        self.risks: list[Any] = []
 
 
 def _fields(row: dict[str, Any]) -> str:
@@ -125,17 +136,159 @@ def _definitions(before: dict[str, str], after: dict[str, str]) -> list[DriftFin
     return found
 
 
+def _lag(seconds: int | None) -> str:
+    from ..semantic_declarations import normalized_lag
+
+    return "an unknown time" if seconds is None else normalized_lag(max(seconds, 1))
+
+
+def deadline_columns(engine: DexEngine, model: str) -> list[str]:
+    """The columns of ``model`` declaring a ``freshness.deadline``, read from
+    the project's YAML as it stands; none where there is no dbt project."""
+
+    from ..transform.commands import _has_dbt_project
+
+    if not _has_dbt_project(engine):
+        return []
+    from ..dbt_project import load as load_project
+    from ..transform.declarations import post_change_files
+    from ..transform.drafting import read_declared
+
+    try:
+        files = post_change_files(load_project(engine.project_dir()), [])
+        stated = read_declared(files, model)
+    except Exception:  # a project that does not read names no column
+        return []
+    found: list[str] = []
+    for column, declared in sorted((stated.get("columns") or {}).items()):
+        fresh = declared.get("freshness") if isinstance(declared, dict) else None
+        if isinstance(fresh, dict) and fresh.get("deadline"):
+            found.append(str(column))
+    return found
+
+
+def _declaration(engine: DexEngine, model: str) -> str:
+    columns = deadline_columns(engine, model)
+    if len(columns) == 1:
+        return f"model {model}'s columns.{columns[0]}.freshness.deadline"
+    return f"model {model}'s freshness.deadline"
+
+
+def _risk_finding(engine: DexEngine, risk: Any, path: str) -> DriftFinding:
+    from .deadline_risk import PERCENTILE
+
+    data = {**risk.to_json(), "schedule": path}
+    if not risk.transit.measured:
+        return DriftFinding(
+            axis=AXIS,
+            code="deadline_unchecked",
+            identifier=risk.model,
+            severity="low",
+            detail=(
+                f"{path}: model {risk.model}'s deadline ({risk.deadline_cron}, "
+                f"{risk.tz}) was not held to its runs ({risk.transit.reason_code}), "
+                "so whether it is at risk is unknown, not safe"
+            ),
+            data=data,
+        )
+    p95 = risk.transit.value
+    detail = (
+        f"{path}: model {risk.model}'s runs take {_lag(p95)} from trigger to end "
+        f"at the {PERCENTILE}th percentile over {risk.transit.sample_size} runs, "
+        f"against the {_lag(risk.lead_seconds)} its schedule leaves before the "
+        f"deadline ({risk.deadline_cron}, {risk.tz})"
+    )
+    late = risk.late.value or 0
+    if late:
+        detail += f"; {late} run(s) already ended after the deadline"
+    if risk.proposed_lead_seconds is not None:
+        detail += (
+            f"; `maintain reconcile orchestration` proposes a lead of "
+            f"{_lag(risk.proposed_lead_seconds)}"
+        )
+    elif risk.unreachable:
+        detail += (
+            f"; the deadline cannot be met by moving the trigger, since a lead past "
+            f"{_lag(risk.interval_seconds)} (the deadline's smallest interval "
+            f"between ticks) would start a run before the previous deadline: "
+            f"revisit {_declaration(engine, risk.model)}, or make the run faster"
+        )
+        data["declaration"] = _declaration(engine, risk.model)
+    return DriftFinding(
+        axis=AXIS,
+        code="deadline_at_risk",
+        identifier=risk.model,
+        severity=risk.severity,
+        detail=detail,
+        data=data,
+    )
+
+
+def _deadlines(engine: DexEngine) -> tuple[list[DriftFinding], list[str], list[Any]]:
+    """Each deadline of the schedule held to Dagster's run history (#1734)."""
+
+    from .dagster_runs import UNCONFIGURED, read_dagster_runs
+    from .deadline_risk import _deadline_entries, deadline_risks
+    from .incident_sources import _graph, _schedule_file
+
+    if engine.repo_root is None:
+        return [], [], []
+    from pathlib import Path
+
+    root = Path(engine.repo_root)
+    orchestration = engine.config.orchestration
+    schedule, _found = _schedule_file(root, orchestration.path)
+    if not _deadline_entries(schedule):
+        return [], [], []
+    from ..orchestration_schedule import SCHEDULE_FILE
+
+    path = f"{orchestration.path.rstrip('/')}/{SCHEDULE_FILE}"
+    read = read_dagster_runs(orchestration.instance, runs=DEADLINE_RUNS)
+    if read.reason_code == UNCONFIGURED:
+        return (
+            [],
+            [
+                "orchestration axis: no orchestration.instance is configured, so "
+                "the schedule's deadlines were not held to run durations "
+                "(deadline_at_risk is not checked)"
+            ],
+            [],
+        )
+    if read.reason_code is not None or read.runs is None:
+        risks = deadline_risks(
+            None, schedule, reason_code=read.reason_code or "schema_unrecognised"
+        )
+    else:
+        graph, _ = _graph(root, orchestration.path)
+        risks = deadline_risks(read.runs, schedule, graph=graph)
+    findings = [
+        _risk_finding(engine, risk, path)
+        for risk in risks
+        if risk.at_risk or not risk.transit.measured
+    ]
+    return findings, [], risks
+
+
 def orchestration_drift(engine: DexEngine, snap: Snapshot) -> OrchestrationDrift | None:
     """The orchestration axis against ``snap``, or ``None`` where orchestration
     is off."""
 
+    if not engine.config.orchestration.enabled or engine.repo_root is None:
+        return None
+    drift = _drift(engine, snap)
+    found, warned, risks = _deadlines(engine)
+    drift.findings.extend(found)
+    drift.warnings.extend(warned)
+    drift.risks = risks
+    return drift
+
+
+def _drift(engine: DexEngine, snap: Snapshot) -> OrchestrationDrift:
     from ..errors import DexError
     from ..orchestration_schedule import ScheduleFileError
     from ..transform.orchestration_schedule_plan import compare_schedule
     from .snapshot import orchestration_layer
 
-    if not engine.config.orchestration.enabled or engine.repo_root is None:
-        return None
     findings: list[DriftFinding] = []
     warnings: list[str] = []
     pinned = snap.orchestration_layer

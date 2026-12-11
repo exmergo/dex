@@ -118,12 +118,33 @@ recorded, else each entry as the snapshot pinned it.
   edited, added or removed by hand. A person owns it.
 - `orchestration_definition_changed` (low): a `defs.yaml` added, removed or
   changed since the snapshot.
+- `deadline_at_risk` (#1734): where `orchestration.instance` names a Dagster
+  instance, each `materialized_by` entry is held to its model's successful
+  runs among the newest 100. A run's transit is the time from the trigger tick
+  at or before its start to its end, or from its own start where it started
+  more than 15 minutes after that tick (a run an earlier cron triggered); the
+  lead is the time the schedule as it stands leaves from a trigger tick to the
+  next deadline tick. Medium where the 95th percentile of the transits
+  (`data.transit_seconds`: `value`, `percentile`, `sample_size`) exceeds the
+  lead (`data.lead_seconds`), high where a run already ended after its
+  deadline (`data.late`). The declaration's basis changes nothing.
+- `deadline_unchecked` (low): a deadline whose runs were not read, or fewer
+  than five successful ones (`too_few_runs`): unknown, never safe. No instance
+  configured is a warning instead.
 
 `maintain reconcile orchestration` derives the schedule again and stores the
 stale entries' re-derivation as a plan of its own (`data.orchestration_plan_id`),
 recording the derivation as `transform plan` does, so the next check reads it
 as what Dex wrote. Every hand edit is kept as written and proposed as advisory,
-and so is a `defs.yaml` change. A baseline pinned before the layer existed says
+and so is a `defs.yaml` change. An at-risk deadline gets a longer lead
+(`data.proposed_lead`: the percentile rounded up past itself to the next 15
+minutes), declared as the deadline's own `lead` on the model's column and
+stored as a plan of its own (`data.deadline_plan_id`), which derives the
+entry's trigger in the same plan and carries any stale entry with it. No lead
+is proposed at or past the deadline's smallest interval between ticks (or a
+day): the finding then says the deadline cannot be met by moving the trigger,
+names the declaration (`data.declaration`), and its proposal is advisory. A
+baseline pinned before the layer existed says
 so in a warning and still compares the schedule against the last plan's
 derivation.
 

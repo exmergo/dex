@@ -145,6 +145,9 @@ class Declared:
     #: is every day.
     days: tuple[str, ...] | None = None
     lag_seconds: int | None = None
+    #: The deadline's own lead (#1734), where it declares one; else the
+    #: project's ``deadline_lead``.
+    lead_seconds: int | None = None
 
     @property
     def field(self) -> str:
@@ -783,7 +786,12 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
     hour, minute = declared.deadline
     # A cron ticks on the minute: a lead with seconds is taken to the next
     # whole minute, so the trigger is never later than the lead says.
-    lead = math.ceil(settings.lead_seconds / 60) * 60
+    declared_lead = (
+        declared.lead_seconds
+        if declared.lead_seconds is not None
+        else settings.lead_seconds
+    )
+    lead = math.ceil(declared_lead / 60) * 60
     deadline_minutes = hour * 60 + minute
     trigger_minutes = deadline_minutes - lead // 60
     day_shift = math.floor(trigger_minutes / 1440)
@@ -847,9 +855,14 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
                 f"{repeated[which].isoformat()}, when the clocks go back; Dagster "
                 "ticks once, at the second"
             )
-    if lead != settings.lead_seconds:
+    if declared.lead_seconds is not None:
         notes.append(
-            f"deadline_lead {normalized_lag(settings.lead_seconds)} is taken to the "
+            f"model {name}: the deadline declares its own lead, "
+            f"{normalized_lag(declared_lead)}, in place of orchestration.deadline_lead"
+        )
+    if lead != declared_lead:
+        notes.append(
+            f"deadline_lead {normalized_lag(declared_lead)} is taken to the "
             f"whole minute, {normalized_lag(lead)}, since a cron ticks on the minute"
         )
     interval = _smallest_interval(days)

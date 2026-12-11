@@ -2911,6 +2911,23 @@ def _reconcile_orchestration(
                 "review it against its derivation, or remove it so the next plan "
                 "derives it"
             )
+        elif finding.code == "deadline_at_risk" and finding.data.get("proposed_lead"):
+            action = (
+                f"give model {finding.identifier}'s deadline its own lead, "
+                f"{finding.data['proposed_lead']}, so its trigger moves earlier"
+            )
+        elif finding.code == "deadline_at_risk":
+            action = (
+                f"model {finding.identifier}'s deadline cannot be met by moving its "
+                f"trigger: revisit "
+                f"{finding.data.get('declaration') or 'its freshness.deadline'}, "
+                "or make its run faster"
+            )
+        elif finding.code == "deadline_unchecked":
+            action = (
+                f"hold model {finding.identifier}'s deadline to its runs once "
+                "Dagster's run history can be read and holds five or more of them"
+            )
         else:
             action = f"review {finding.identifier}, which changed since the snapshot"
         proposals.append(
@@ -2923,7 +2940,15 @@ def _reconcile_orchestration(
                 finding=finding,
             )
         )
+    lead_plan = _reconcile_leads(engine, proposals, drift_class, result)
     stale = [p for p in proposals if p.finding_code == "orchestration_stale"]
+    if lead_plan is not None and stale:
+        # The lead plan derives the whole schedule again, the stale entries
+        # with it: a second plan on the same file would conflict with it.
+        for proposal in stale:
+            proposal.kind = "mechanical"
+            proposal.plan_id = lead_plan
+        stale = []
     drift = orchestration_drift(engine, snap) if stale else None
     comparison = drift.comparison if drift is not None else None
     if stale and (comparison is None or not comparison.stale):
@@ -2974,6 +2999,115 @@ def _reconcile_orchestration(
                         proposal.paths = [comparison.path]
                         proposal.plan_id = planned.plan_id
     result.proposals = _mechanical_first([*result.proposals, *proposals])
+
+
+def _lead_columns(
+    columns: list[str], stated: Mapping[str, Any], deadline_cron: Any
+) -> list[str]:
+    """Of the columns declaring a deadline, the ones whose deadline is the
+    schedule entry's: all of them where there is one, else those whose time
+    of day is the entry's ``deadline_cron`` minute and hour."""
+
+    if len(columns) <= 1:
+        return columns
+    fields = str(deadline_cron or "").split()
+    if len(fields) < 2 or not (fields[0].isdigit() and fields[1].isdigit()):
+        return []
+    at = f"{int(fields[1]):02d}:{int(fields[0]):02d}"
+    return [
+        column
+        for column in columns
+        if str(((stated.get(column) or {}).get("freshness") or {}).get("deadline"))
+        == at
+    ]
+
+
+def _reconcile_leads(
+    engine: DexEngine,
+    proposals: list[Any],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> str | None:
+    """Each proposed lead (#1734) as the deadline's own ``lead``, declared on
+    the model's column through ``transform plan``, which derives the schedule
+    again in the same plan. Never applied; returns the plan's id."""
+
+    from ..semantic_declarations import ColumnDeclaration
+    from ..transform import commands as transform_commands
+    from ..transform.drafting import read_declared
+    from .orchestration_drift import deadline_columns
+
+    wanted = [
+        p
+        for p in proposals
+        if p.finding_code == "deadline_at_risk"
+        and p.finding is not None
+        and p.finding.data.get("proposed_lead")
+    ]
+    if not wanted:
+        return None
+    from ..dbt_project import load as load_project
+    from ..transform.declarations import post_change_files
+
+    try:
+        files = post_change_files(load_project(engine.project_dir()), [])
+    except Exception as exc:  # a project that does not read: nothing to declare on
+        result.warnings.append(
+            f"the proposed deadline leads were not planned: the project does not "
+            f"read ({type(exc).__name__})"
+        )
+        return None
+    declarations: list[dict[str, Any]] = []
+    planned: list[Any] = []
+    for proposal in wanted:
+        data = proposal.finding.data
+        model = proposal.identifier
+        stated = read_declared(files, model).get("columns") or {}
+        columns = _lead_columns(
+            deadline_columns(engine, model), stated, data.get("deadline_cron")
+        )
+        if len(columns) != 1:
+            result.warnings.append(
+                f"model {model}: no one column declares the deadline its schedule "
+                "entry holds, so no lead is proposed for it"
+            )
+            continue
+        column = columns[0]
+        declared = dict(stated.get(column) or {})
+        declared = {
+            k: v for k, v in declared.items() if k in ColumnDeclaration.model_fields
+        }
+        declared["freshness"] = {
+            **dict(declared.get("freshness") or {}),
+            "lead": data["proposed_lead"],
+        }
+        declarations.append({"model": model, "columns": {column: declared}})
+        planned.append(proposal)
+    if not declarations:
+        return None
+    intent = (
+        f"maintain reconcile {drift_class}: deadline leads"
+        if drift_class
+        else "maintain reconcile: deadline leads"
+    )
+    try:
+        plan = transform_commands.plan(engine, intent, declarations=declarations)
+    except (DexError, ValueError) as exc:
+        result.warnings.append(
+            f"the proposed deadline leads were refused, so no plan is stored: {exc}"
+        )
+        return None
+    result.warnings.extend(plan.warnings)
+    if plan.plan_id is None:
+        return None
+    result.deadline_plan_id = plan.plan_id
+    result.diffs = [*result.diffs, *plan.diffs]
+    paths = sorted({str(d["path"]) for d in plan.diffs})
+    for proposal in planned:
+        proposal.kind = "mechanical"
+        proposal.plan_id = plan.plan_id
+        proposal.paths = paths
+    return plan.plan_id
 
 
 def _reconcile_semantic(
@@ -3246,6 +3380,7 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             result.plan_id,
             result.semantic_plan_id,
             result.orchestration_plan_id,
+            result.deadline_plan_id,
         )
         if p
     ]
