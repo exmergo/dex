@@ -834,6 +834,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "argument": _TRANSLATED,
             "layered_schemas": "layered_schemas",
             "in_place": "in_place",
+            "orchestrator": "orchestrator",
         },
     },
     ("transform", "plan"): {

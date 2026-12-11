@@ -503,6 +503,11 @@ def ground_plan(
     from ..edits import content_hash
     from ..references import ReferenceIndex
 
+    # An orchestration file (#1721) is not in the dbt project and defines
+    # nothing the reference index reads.
+    from .plans import EditKind
+
+    edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
     edited = {edit.path for edit in edits}
     deleted = {edit.path for edit in edits if edit.op is EditOp.DELETE}
     written = edited - deleted

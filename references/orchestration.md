@@ -5,17 +5,21 @@ production. This document is where that layer is described for readers of the
 repository. Dex never runs production.
 
 So far this is configuration, the Dagster component and its diagnosis sensor,
-and one library reader: `dex config` validates and edits the block below, the
-component applies a schedule file in a Dagster project (see "The Dex dbt
-component" below), its sensor writes each failing dbt test's cause onto the
-test's asset (see "The diagnosis sensor"), and the run-history reader
-(see "Reading Dagster's run history") reads the instance the block names,
-though no command calls it yet. `dex transform orchestration eject` writes
-the component out as Python a team owns (see "Ejecting the component").
-Deriving the schedule file from declarations, authoring the orchestration
-project, and `maintain` reading run history as an incident source are still to
-come; until then, setting `vendor: dagster` or a
-schedule changes what the skill wrappers install and nothing else.
+the scaffold that writes the orchestration project, and one library reader:
+`dex config` validates and edits the block below, `transform init
+--orchestrator dagster` writes a Dagster project around the dbt project (see
+"Scaffolding the orchestration project" below), the component applies a
+schedule file in it (see "The Dex dbt component"), its sensor writes each
+failing dbt test's cause onto the test's asset (see "The diagnosis sensor"),
+and the run-history reader (see "Reading Dagster's run history") reads the
+instance the block names, the history `maintain incidents` reads as an
+incident source. A plan can write the orchestration project's files, as edits of kind
+`orchestration_yml` (see "Orchestration edits" below). Deriving the schedule
+file from declarations is still to come.
+Setting `vendor: dagster` turns that edit kind on; beyond it, the setting and
+a schedule in the block change what the skill wrappers install and nothing
+else. `dex transform orchestration eject` writes the component out as Python a
+team owns (see "Ejecting the component").
 
 ## The `orchestration:` block
 
@@ -106,6 +110,93 @@ the key it was probably meant to be, as anywhere else in the file. `dex config
 get|set|unset|validate` cover the block through the same in-place editor as
 every other setting.
 
+## Scaffolding the orchestration project
+
+`dex transform init --orchestrator dagster` writes a Dagster Components
+project beside the dbt project, as create diffs (#1722). With a name
+(`transform init <name> --connector <c> --orchestrator dagster`) it writes the
+dbt project and the orchestration project in one command; with the flag alone
+it writes the orchestration project around the dbt project the repository
+already has, and is refused where there is none, or where discovery finds more
+than one (the refusal says which). The flag alone refuses `--layered-schemas`
+and `--in-place`, which shape a new dbt project, and a `--connector` that is not
+one Dex supports. Only `dagster` is accepted, spelled exactly; any other value,
+an empty one included, is refused naming it.
+
+It writes under `orchestration.path` (`orchestration` unless the committed
+config names another folder):
+
+| File | What it holds |
+|---|---|
+| `pyproject.toml` | a `dg` project (`[tool.dg] directory_type = "project"`) naming its package as `root_module`, and one dependency, `exmergo-dex-core[dagster,<connector>]`, pinned to the running release (unpinned, with a warning, on a development build, and without the connector's extra, with a warning, where none is committed) |
+| `src/<package>/__init__.py`, `definitions.py`, `defs/__init__.py` | the module `dg dev` loads, which loads the `defs/` folder |
+| `src/<package>/defs/<package>/defs.yaml` | the Dex component: `project` is the dbt project's folder relative to `{{ context.project_root }}`, `schedule` is `{{ context.project_root }}/dex_schedule.yml`, and `target` is the committed `dbt_prod_target`, or `{{ env.DBT_TARGET }}` where none is committed |
+| `dex_schedule.yml` | version 1 with no entries; a person adds them, by hand or as a plan's `orchestration_yml` edit (see "Orchestration edits" below), since deriving them from the declarations is still to come |
+
+`<package>` is the dbt project's name made a Python package: folded to ASCII,
+lower case, with anything an identifier cannot hold replaced by `_`. A name that
+starts with a digit is prefixed `orchestration_`; a keyword, or a name that
+would shadow a module the code location imports (the standard library's,
+Dagster's, dbt's, PyYAML's, Dex's own, or any installed distribution's), takes
+the suffix `_orchestration`; a name with nothing left is `orchestration`.
+`data.orchestration.package_renamed` says why a name changed.
+
+The component file is one document, with no tag and no anchor, naming
+`exmergo_dex_core.dagster.DexDbtProjectComponent` and only the templates the
+component admits (see "Templates" below). Every file is written with LF line
+endings, and every path in one with forward slashes, on Windows too.
+
+**Nothing is overwritten, and nothing is half written.** A file of the scaffold
+already on disk (a partial earlier scaffold) is kept as it is and named under
+`data.orchestration.found`. A component file Dagster would read in the
+component's folder (`defs.yaml`, `defs.yml` or `component.yaml`) is a refusal,
+naming it. Each path is checked to stay inside the repository, links followed,
+before anything is written: a folder that leads outside it, to its root, or
+into `.dex/` or `.git/` is refused. A write that fails part way (a path too long
+for the file system, a folder that is a file), or is interrupted, removes what
+it wrote. With a
+name, the dbt project is rendered and checked first too, so a refusal of the
+orchestration project writes neither, and the orchestration project is written
+first, so a write that fails there leaves the dbt project and `.dex/config.yml`
+unwritten too, and one that fails or is interrupted in the dbt project removes
+the dbt files it made, puts back a `.dex/config.yml` it replaced, and takes the
+orchestration project back. A plain `transform init`, with no
+`--orchestrator`, takes its own write back the same way.
+
+**Adopting an existing `dg` project.** Where `orchestration.path` already holds
+a `dg` project, its `dg.toml`, or a `pyproject.toml` with a `[tool.dg]` table,
+the scaffold is refused, naming the adoption route: commit that folder as
+`orchestration.path` (`dex config set orchestration.path <folder>`), then run
+the command again. A folder holding both files is read from its `dg.toml`, as
+`dg` reads it. With the folder committed, the project is adopted: the
+component's `defs.yaml` is the one file written, in the folder `dg` loads
+components from (`src/` where the project has one, the `defs_module` it names,
+else `<root_module>.defs`, or `<root_module>.definitions` where only that
+exists, a dotted `root_module` read as nested folders). A project file that is
+not a `dg` project's (another Python project's `pyproject.toml`) is refused as
+that, committed or not, and so is a defs module that is a file. Adoption does
+not write `dex_schedule.yml`; where it is absent, a warning says the component
+refuses to load until it exists.
+
+**What it proposes.** The orchestration settings are never written. The
+`orchestration.vendor` and `orchestration.path` the project needs are proposed
+as one `dex config set` under `data.orchestration.config.command`, which
+writes only once run with `--confirm`. A key the file already writes is shown
+under `written` and left out of the proposal. With the flag alone, which edits
+no config, a file holding a YAML anchor or alias, which `dex config set` does
+not edit, gets no command: `by_hand` is true and a warning names the keys to
+add. With a name, init writes the new dbt project's keys into
+`.dex/config.yml`, as plain `transform init` does, and refuses a file holding
+an anchor or alias before anything is written; write the anchored values out
+in full, then run it again.
+
+`dex init` lists the same command as an optional next step, under
+`data.orchestration` (`offer: listed`), beside the Elementary install, and
+writes none of it; where `orchestration.path` already holds a Dagster project
+it offers nothing (`offer: not_offered`, `reason_code: present`), nor where it
+holds another Python project's `pyproject.toml`, which the command would refuse
+(`reason_code: occupied`).
+
 ## Reading Dagster's run history
 
 `exmergo_dex_core.maintain.dagster_runs.read_dagster_runs` reads the newest runs
@@ -165,9 +256,10 @@ nothing else: no result holds it.
 ## The schedule file, `dex_schedule.yml`
 
 The schedule file is what an orchestration project applies: one entry per
-model and per source, plus `jobs`. It is generated at plan time from the
-declarations, and a person may edit it; the component applies it as it stands
-and derives nothing. Version 1:
+model and per source, plus `jobs`. Until deriving it from the declarations
+ships, a person writes it, by hand or as a plan's `orchestration_yml` edit (see
+"Orchestration edits" below); the component applies it as it stands and
+derives nothing. Version 1:
 
 ```yaml
 version: 1
@@ -200,22 +292,26 @@ jobs:
 |---|---|
 | `model` or `source` | What the entry is for: a model as dbt names it, one version of a versioned model by its label (`dim_customers.v2`, and the bare name for the version an unversioned `ref()` resolves to), a source as `<source name>.<table name>`. |
 | `trigger` | `on_cron`, `downstream` or `none` for a model; `observation` or `none` for a source. |
-| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. |
-| `freshness` | `kind: materialized_by` with `deadline_cron` and `lower_bound_delta`, or `kind: materialized_within` with `fail_window`, an optional `warn_window`, and an optional `margin` (shown, applied to nothing). Durations are the declarations' grammar (`2h`). |
+| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone, both required. A model's `none` entry may name a `tz` too, the zone its freshness policy is read in. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. |
+| `freshness` | A model's only: `kind: materialized_by` with `deadline_cron` and `lower_bound_delta`, or `kind: materialized_within` with `fail_window`, an optional `warn_window`, and an optional `margin` (shown, applied to nothing). Durations are the declarations' grammar (`2h`). |
 | `probe` | An `observation` source's probe: `rung` (`metadata`, `pruned` or `scan`) and the `column` it reads, which `pruned` and `scan` need. |
 | `evidence` | Where the entry came from: `declaration` (with its `field`, and a `basis` of `business` or `capture`), `default` or `consumer`. |
 | `not_carried` | Declaration fields the entry could not carry. |
 | `partitions` | Left out or null in this release. |
 | `jobs` | Scheduled jobs, each a `name`, `cron`, `tz` and dbt `select`ion. Read and checked; what runs them is still to come. |
 
-The file refuses to load, naming the entry, on: a `version` other than `1`; a
+The file refuses to load, naming the entry (or the line, for a refusal made
+before any entry is read: a key written twice, a `{{`), on: a `version` other
+than `1`, checked before any other key; a
 `trigger`, freshness `kind`, probe `rung` or evidence `kind` this version does
 not read; a key it does not read; a key written twice; two entries for one
 model or source; `materialized_by` without `deadline_cron` or
 `lower_bound_delta`, or with no entry `tz` to read the deadline in; a `tz` (or
-`timezone`) anywhere inside `freshness`; `on_cron` without `cron` or `tz`; a
+`timezone`) anywhere inside `freshness`; `freshness` on a source entry, since
+the component defines no asset for a dbt source to carry a policy; `on_cron`
+without `cron` or `tz`; a
 `cron` on any other trigger; a `tz` on a `downstream` or `observation` entry; a
-zone that is not an IANA name; `observation` without a `probe`, or a `probe` on
+zone that is not an IANA name; a `tz` on a source entry; `observation` without a `probe`, or a `probe` on
 anything else; a value for `partitions`; and any `{{` in the file, comments
 included, since nothing renders it. Only structure refuses: whether a trigger
 reaches its window is judged at plan and at verify.
@@ -253,7 +349,9 @@ What it applies to each model an entry names:
   reading it. An observed source stays in the condition, so its consumer still
   waits for new data. Every unobserved source is ignored, not only the model's
   own parents, because a `downstream` parent evaluates this condition against
-  its own parents.
+  its own parents. A source's key is read through the component's translator,
+  as the models' dependencies are, so a `translation` that changes keys (a
+  `key_prefix`) changes the ignored keys alike.
 - `downstream`: `AutomationCondition.any_downstream_conditions()` (beta in
   Dagster; the `[dagster]` extra pins its floor). `none`: no condition. A model
   with no entry keeps the stock component's spec.
@@ -288,13 +386,19 @@ a value from the warehouse.
 
 **Templates.** The attributes may hold `{{ context.project_root }}`, and, in
 `target`, `project` or `schedule` only, `{{ env.NAME }}` where `NAME` is a
-`DEX_` or `DBT_` variable that is not credential-like (no part of it reads as a
-password, token, key, DSN, URL or connection). Any other template (another
+`DEX_` or `DBT_` variable that is not credential-like: no `_`-separated part of
+it is `AUTH`, `CONN`, `CONNECTION`, `DSN`, `KEY`, `PASS`, `PWD`, `URI` or
+`URL`, and it contains none of `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`,
+`CREDENTIAL`, `API_KEY` and the like. A compound part is not read as its
+words, so a credential's variable named that way passes this check: keep
+credentials out of these templates, and read them where they are used. Any
+other template (another
 variable, a variable anywhere else, such as a `translation` description that
 Dagster's UI would show, a block, a filter, the deprecated
 `{{ project_root }}`) refuses to load, without repeating it. That is how a
 deployment sets its own dbt target without its own `defs.yaml`. The component
-file holds `type` and `attributes` only: `post_processing` and
+file, whichever of `defs.yaml`, `defs.yml` or the deprecated `component.yaml`
+Dagster loads, holds `type` and `attributes` only: `post_processing` and
 `template_vars_module` refuse to load, since either could apply a condition or a
 template variable beside the schedule. Dagster imports a `template_vars_module`
 before the component is asked to load, so the refusal stops the code location
@@ -307,11 +411,14 @@ lower of the committed `budget.session_ceiling` and any cap the host already
 pinned, on the store `store` names (`backend` and the backend's non-secret
 options; the repository's `cache.backend` where it is left out). A secret is
 named by an option ending in `_env`, which holds a variable's name and is read
-where the backend runs; a connection string (a URL, or libpq's
-`password=` form) or a credential-like option name, at any depth of the options,
-is refused without being repeated, and a backend that refuses to build is named
-with its message withheld, since it may repeat an option. The engine is the
-component's `engine` attribute, and a Dex call made in the code location goes
+where the backend runs. A `backend` that is not a name (a connection string
+written there), a connection string (a URL, or libpq's `password=` form) or a
+credential-like option name, at any depth of the options, is refused without
+being repeated, and so is a backend this install cannot select (no shipped or
+registered backend, or `module:attribute` that resolves, has the name), since a
+credential such as `user:secret` reads as a name. A backend that resolves and
+then refuses to build is named, with its message withheld, since it may repeat
+an option. The engine is the component's `engine` attribute, and a Dex call made in the code location goes
 through it. In a `deployment` load the component also sets
 `DEX_RESULT_MODE=values_free` and `DEX_SESSION_CEILING_CAP` for the process.
 Only the `dex` CLI reads those two variables: a `dex` command the process runs
@@ -329,7 +436,14 @@ or `dbt_target`), so a production deployment cannot write into Dex's dev
 namespace, and refuses a load that names no target, since a profile's default
 may be that dev target. `dev_build` requires the dev target (as `transform
 build` does) and is selected only in-process by Dex's own build; no attribute,
-environment variable or flag selects it. The component finds the repository's
+environment variable or flag selects it. In either mode the target checked is
+the one dbt runs on: the definitions and each run's dbt resource are built
+from the project carrying it, so dbt is passed `--target` and never falls
+back to the profile's default or to `DBT_TARGET`. That includes the
+`dbt parse` Dagster runs when it prepares the project's state (a `dg` refresh,
+`dagster dev`): the environment that prepares it must be able to render that
+target's profile, and a macro that reads `target.name`, such as
+`generate_schema_name`, sees the checked target there too. The component finds the repository's
 `.dex/config.yml` at or above the dbt project, and refuses to load without
 one.
 
@@ -429,6 +543,69 @@ same history the sensor read (`extra=[...]`, `exclusive=True`), in full mode.
 A candidate whose kind, check, finding or reason the projection cannot place
 keeps its place with `reason: unmapped`, never with the text it could not
 place. A new field or code is a new version.
+
+## Orchestration edits (`orchestration_yml`)
+
+A change reaches the orchestration project the way any change reaches the dbt
+project: as a plan edit, here of kind `orchestration_yml`, with the same
+diffs, hash pinning, stale-file protection and portability.
+
+- **Where.** A path is written from the repository root, so
+  `orchestration/dex_schedule.yml` for the default `path`. The kind writes two
+  shapes of file, both YAML: `dex_schedule.yml` at the orchestration project's
+  root, and a `defs.yaml` under `src/<name>/defs/`, at any depth there. Any
+  other path, any Python file, a path that reaches its file through a
+  symbolic link (or a Windows junction), and a folder Windows reads as a
+  device or cannot hold (`CON`, `nul`, `com1.d`, a name ending in a dot),
+  anywhere in the path, `orchestration.path`'s own folders included, are
+  refused on every platform, so a plan names the same file in every checkout,
+  and with `orchestration.vendor` unset the kind is refused, naming the
+  setting. A folder where the file goes, or a file where a folder on the way
+  goes, is refused where the plan is made and again where it is applied.
+- **What.** Each file is YAML whose documents are mappings. `dex_schedule.yml`
+  is a generated declaration nothing renders, so a `{{` anywhere in it refuses
+  the plan, naming the line, as the schedule reader refuses to load it, and
+  that holds where the file on disk already reads the same. A document whose
+  YAML aliases or merge keys expand it past 10000 values, or that nests deeper
+  than 100 levels, is refused before PyYAML builds it. A store whose backend
+  is not a backend's name, or whose options hold a credential, by the rule the
+  Dex component refuses to load it by, is refused on either side of the diff
+  (the proposed content, or the file on disk, there when planning and when
+  applying), naming the option and never its value; a store that names an
+  `*_env` variable is shown as any file is. A backend shaped like
+  `module:attribute` is shown: the component resolves it before it repeats
+  it, and a plan imports nothing to resolve one.
+- **Classify.** `transform classify` reads a component file (a mapping with a
+  `type`; `attributes` is optional) by allowlist, not by detection, and reads
+  every document of a file that holds several, as Dagster's loader does, each
+  as a component of its own; the verdict is the strongest any document
+  reaches, and a document it cannot walk (an empty one, a scalar, one past the
+  bounds above) leaves the verdict `unknown` unless another document settles
+  it. A `type` other than
+  `exmergo_dex_core.dagster.DexDbtProjectComponent` or
+  `dagster_dbt.DbtProjectComponent` is `executable`, and so is a top-level
+  `post_processing` or `template_vars_module`, and any template the Dex
+  component's own template rule (above) refuses: anything but
+  `{{ context.project_root }}` and, in `target`, `project` or `schedule`,
+  `{{ env.NAME }}` where `NAME` matches `^DEX_[A-Z0-9_]+$` or
+  `^DBT_[A-Z0-9_]+$` and has no credential-like part. The rule is
+  `exmergo_dex_core.orchestration_templates`, the one the Dex component refuses
+  to load by, so the two cannot disagree. The rest of the file is read as any
+  YAML is: a hook inside it is still executable. An ordinary schedule file
+  reads `declarative`; the verdict is read from the content, never the file
+  name, so a schedule that also holds another signal (a hook key) reads by it.
+- **Apply.** `transform apply` and `apply --plan-file` write orchestration files
+  under the orchestration project the applying checkout's configuration names,
+  re-checked there, a file under one of that checkout's dbt paths (as the plan
+  leaves them) refused, as the planner refuses it. A file edited since planning
+  is a conflict, and a conflict on
+  either side of a plan that also edits the dbt project writes neither side.
+  A plan holding more than one `dbt_project.yml` edit beside orchestration
+  files is refused, so the dbt paths they are held to are the ones the plan
+  leaves; the compiled manifest is never read for them. The orchestration
+  files are written beside their paths (and a deleted one moved aside) before
+  the dbt project is written, and moved into place after it, so a folder that
+  refuses the write refuses the plan with nothing written on either side.
 
 ## Ejecting the component
 

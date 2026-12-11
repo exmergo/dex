@@ -7,7 +7,7 @@ applies it to the dbt assets. This module owns its schema and is the one reader
 of it: the component reads through it, and a plan reads through it without
 Dagster.
 
-Stdlib and PyYAML only, outside ``exmergo_dex_core.dagster`` on purpose, so the
+No Dagster import, outside ``exmergo_dex_core.dagster`` on purpose, so the
 reader runs on an install without the ``[dagster]`` extra.
 
 A file looks like::
@@ -277,7 +277,6 @@ def load_schedule(text: str) -> ScheduleFile:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE} is a mapping with `version`, `entries` and `jobs`"
         )
-    _refuse_unknown(document, _TOP_KEYS, "the file")
     version = document.get("version")
     if version is None:
         raise ScheduleFileError(
@@ -289,6 +288,9 @@ def load_schedule(text: str) -> ScheduleFile:
             f"{SCHEDULE_FILE} is version {_named(version)}; this release reads version "
             f"{SCHEDULE_VERSION} only"
         )
+    # After the version: a later version's new key is that version's, and is
+    # refused as the version it is.
+    _refuse_unknown(document, _TOP_KEYS, "the file")
     lines = text.splitlines(keepends=True)
     entries = _entries(document.get("entries"), _items(root, "entries"), lines)
     jobs = _jobs(document.get("jobs"), _items(root, "jobs"), lines)
@@ -452,8 +454,19 @@ def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
                 f"{SCHEDULE_FILE}: {label}: a {trigger} entry takes no tz; it runs "
                 "on its consumer's or its source's time, not on a clock of its own"
             )
+        if kind == "source":
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label}: a source entry takes no tz; nothing "
+                "applied to a source reads a zone"
+            )
         tz = _tz(label, "tz", tz)
 
+    if kind == "source" and item.get("freshness") is not None:
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: {label}: a source entry takes no freshness; the "
+            "component defines no asset for a dbt source, so no policy would be "
+            "applied to it"
+        )
     freshness = _freshness(label, item.get("freshness"), tz)
     if item.get("partitions") is not None:
         raise ScheduleFileError(

@@ -1781,6 +1781,7 @@ class DexEngine:
         path: str | None = None,
         layered_schemas: bool = False,
         in_place: bool = False,
+        orchestrator: str | None = None,
     ) -> InitResult:
         from .transform import commands as transform
 
@@ -1791,6 +1792,7 @@ class DexEngine:
             path=path,
             layered_schemas=layered_schemas,
             in_place=in_place,
+            orchestrator=orchestrator,
         )
 
     def plan(

@@ -34,6 +34,31 @@ PAIRS = [
         "is version 2; this release reads version 1 only",
     ),
     (
+        "a later version with a key of its own",
+        SCHEDULE_TEXT.replace("version: 1", "version: 2", 1) + "defaults: {tz: UTC}\n",
+        SCHEDULE_TEXT,
+        "is version 2; this release reads version 1 only",
+    ),
+    (
+        "freshness on a source entry",
+        _entry(
+            "  - source: shop.shipments\n    trigger: observation\n"
+            "    probe: {rung: metadata}\n"
+            "    freshness: {kind: materialized_within, fail_window: 30s}\n"
+        ),
+        _entry(
+            "  - source: shop.shipments\n    trigger: observation\n"
+            "    probe: {rung: metadata}\n"
+        ),
+        "source shop.shipments: a source entry takes no freshness",
+    ),
+    (
+        "a tz on a source entry",
+        _entry("  - source: shop.shipments\n    trigger: none\n    tz: UTC\n"),
+        _entry("  - source: shop.shipments\n    trigger: none\n"),
+        "source shop.shipments: a source entry takes no tz",
+    ),
+    (
         "a version written as text",
         SCHEDULE_TEXT.replace("version: 1", "version: '1'", 1),
         SCHEDULE_TEXT,
@@ -437,3 +462,11 @@ def test_a_zone_that_is_not_text_is_refused_without_formatting_it():
 def test_a_name_that_is_a_name_is_still_shown_as_written():
     message = _refused_quickly(_entry("  - model: a\n    trigger: hourly\n"))
     assert "trigger 'hourly' is not one this version reads" in message
+
+
+# --- the final pass before merge ------------------------------------------------------
+
+
+def test_a_key_a_version_1_file_does_not_read_is_still_refused():
+    with pytest.raises(ScheduleFileError, match="the file has a key this version"):
+        load_schedule(SCHEDULE_TEXT + "defaults: {tz: UTC}\n")
