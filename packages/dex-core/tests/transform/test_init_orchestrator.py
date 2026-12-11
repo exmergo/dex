@@ -1598,32 +1598,75 @@ def _is_restore(name: str) -> bool:
 
 
 class _Writes:
-    """What a fault injector saw: every file ``write_bytes`` was called on, and
-    each one it made fail."""
+    """What a fault injector saw: every file written, the restore files
+    included, and each write it made fail."""
 
     def __init__(self) -> None:
         self.called: list[str] = []
         self.failed: list[str] = []
 
 
-def _short_writes(monkeypatch, *names: str, restores: bool = False) -> _Writes:
-    """Make ``Path.write_bytes`` on a file named one of ``names`` (and, with
-    ``restores``, on any restore file, whatever its name) write half its bytes
-    and raise ENOSPC, as a full disk does."""
+class _ShortHandle:
+    """A file handle whose first write puts down half its bytes and raises
+    ENOSPC."""
 
-    real = Path.write_bytes
+    def __init__(self, handle, name: str, writes: _Writes) -> None:
+        self._handle, self._name, self._writes = handle, name, writes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self._handle.close()
+        return False
+
+    def write(self, data):
+        self._handle.write(data[: len(data) // 2])
+        self._handle.flush()
+        self._writes.failed.append(self._name)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def _short_writes(monkeypatch, *names: str, restores: bool = False) -> _Writes:
+    """Make ``Path.write_bytes`` on a file named one of ``names`` write half its
+    bytes and raise ENOSPC, as a full disk does. With ``restores``, the same
+    for any restore file, whatever its name, at the handle it is written
+    through. Every write is recorded, restore files included."""
+
+    import tempfile
+
+    real_write_bytes = Path.write_bytes
+    real_mkstemp = tempfile.mkstemp
+    real_fdopen = os.fdopen
     writes = _Writes()
+    restore_handles: dict[int, str] = {}
 
     def write_bytes(self, data):
         writes.called.append(self.name)
-        if self.name in names or (restores and _is_restore(self.name)):
+        if self.name in names:
             with self.open("wb") as handle:
                 handle.write(data[: len(data) // 2])
             writes.failed.append(self.name)
             raise OSError(errno.ENOSPC, "No space left on device")
-        return real(self, data)
+        return real_write_bytes(self, data)
+
+    def mkstemp(*args, **kwargs):
+        handle, name = real_mkstemp(*args, **kwargs)
+        if _is_restore(Path(name).name):
+            restore_handles[handle] = Path(name).name
+            writes.called.append(Path(name).name)
+        return handle, name
+
+    def fdopen(handle, *args, **kwargs):
+        opened = real_fdopen(handle, *args, **kwargs)
+        name = restore_handles.pop(handle, None)
+        if name is not None and restores:
+            return _ShortHandle(opened, name, writes)
+        return opened
 
     monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(os, "fdopen", fdopen)
     return writes
 
 

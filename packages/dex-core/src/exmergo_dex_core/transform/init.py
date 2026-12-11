@@ -357,8 +357,8 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
                 # it is the one raised: this says what it could not put back.
                 exc.add_note(
                     f"{destination.relative_to(root).as_posix()} could not be put "
-                    f"back as it was ({type(failure).__name__}); it still holds "
-                    "what this init wrote"
+                    f"back as it was before this init ({type(failure).__name__}); "
+                    "check it before running init again"
                 )
         for directory in reversed(made_dirs):
             with contextlib.suppress(OSError):
@@ -375,19 +375,24 @@ def _restore(destination: Path, previous: bytes) -> None:
     with contextlib.suppress(OSError):
         if destination.read_bytes() == previous:
             return
-    handle, name = tempfile.mkstemp(
-        dir=destination.parent, prefix=f".{destination.name}.", suffix=".dex-restore"
-    )
-    os.close(handle)
-    temporary = Path(name)
+    temporary: Path | None = None
     try:
-        temporary.write_bytes(previous)
+        handle, name = tempfile.mkstemp(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".dex-restore",
+        )
+        temporary = Path(name)
+        # Through the handle mkstemp opened, never the name again.
+        with os.fdopen(handle, "wb") as out:
+            out.write(previous)
         if destination.exists():
             shutil.copymode(destination, temporary)
         temporary.replace(destination)
     finally:
         # Gone already where the replace went through.
-        remove_temporary(temporary)
+        if temporary is not None:
+            remove_temporary(temporary)
 
 
 def _restore_link(destination: Path, target: Path) -> None:
@@ -399,12 +404,15 @@ def _restore_link(destination: Path, target: Path) -> None:
     temporary = destination.with_name(
         f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
     )
-    temporary.symlink_to(target)  # refuses a name already taken
+    made = False
     try:
+        temporary.symlink_to(target)  # refuses a name already taken
+        made = True
         temporary.replace(destination)
     except BaseException:
-        with contextlib.suppress(OSError):
-            temporary.unlink()
+        if made:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
         raise
 
 
