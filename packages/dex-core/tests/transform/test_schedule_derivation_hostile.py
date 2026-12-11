@@ -113,32 +113,49 @@ def _declared_zone(tmp_path, monkeypatch, tz: str):
     return plan(root, yml(schema({"m": {"loaded_at": freshness}})))
 
 
-@pytest.mark.parametrize("tz", ["Mars/Olympus_Mons", "europe/rome"])
-def test_a_zone_zoneinfo_does_not_list_gives_no_deadline_entry(
+def _zoneinfo_verdict(tz: str) -> str:
+    """How this platform's ``zoneinfo`` reads ``tz``: ``listed`` (it loads and
+    the IANA list holds it as spelled), ``unlisted`` (it loads, as a
+    case-insensitive disk lets ``europe/rome`` load, and the list does not hold
+    it), or ``refused``."""
+
+    from zoneinfo import ZoneInfo, available_timezones
+
+    try:
+        ZoneInfo(tz)
+    except Exception:
+        return "refused"
+    return "listed" if tz in available_timezones() else "unlisted"
+
+
+@pytest.mark.parametrize("tz", ["Mars/Olympus_Mons", "europe/rome", "US/Eastern", ROME])
+def test_a_zone_name_is_read_exactly_as_zoneinfo_reads_it_never_guessed(
     tmp_path, monkeypatch, tz
 ):
-    result = _declared_zone(tmp_path, monkeypatch, tz)
-    report = result.data()["orchestration"]
+    verdict = _zoneinfo_verdict(tz)
+    if verdict == "unlisted":
+        # Found here, refused on another platform: the plan is refused rather
+        # than derived on one platform and refused to load on the other.
+        with pytest.raises(PlanError, match="as the IANA database lists it"):
+            _declared_zone(tmp_path, monkeypatch, tz)
+        return
+    report = _declared_zone(tmp_path, monkeypatch, tz).data()["orchestration"]
     (only,) = report["entries"]
-    # Not read as a deadline: the model is on the default schedule, and the
-    # note names the declaration that could not be read.
-    assert only["evidence"] == {"kind": "default"}
-    assert any("does not read as a declaration" in n for n in report["notes"])
+    if verdict == "listed":
+        # Read as written: an alias stays the alias, never its target.
+        assert only["tz"] == tz
+        assert only["evidence"]["field"] == "freshness.deadline"
+    else:
+        # Not read as a deadline: the model is on the default schedule, and
+        # the note names the declaration that could not be read.
+        assert only["evidence"] == {"kind": "default"}
+        assert any("does not read as a declaration" in n for n in report["notes"])
 
 
-def test_the_canonical_name_derives_its_deadline(tmp_path, monkeypatch):
-    result = _declared_zone(tmp_path, monkeypatch, ROME)
-    (only,) = result.data()["orchestration"]["entries"]
-    assert only["tz"] == ROME
-    assert only["evidence"]["field"] == "freshness.deadline"
-
-
-def test_a_deprecated_alias_is_read_as_zoneinfo_reads_it_and_kept_as_written(
-    tmp_path, monkeypatch
-):
-    result = _declared_zone(tmp_path, monkeypatch, "US/Eastern")
-    (only,) = result.data()["orchestration"]["entries"]
-    assert only["tz"] == "US/Eastern"
+def test_the_names_a_zone_is_held_to_are_read_here_as_expected():
+    assert _zoneinfo_verdict("Mars/Olympus_Mons") == "refused"
+    assert _zoneinfo_verdict(ROME) == "listed"
+    assert _zoneinfo_verdict("europe/rome") != "listed"
 
 
 def test_a_zone_one_platform_finds_and_another_refuses_is_refused_naming_the_model():
