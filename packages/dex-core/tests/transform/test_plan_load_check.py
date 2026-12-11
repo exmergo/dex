@@ -1929,3 +1929,130 @@ def test_components_naming_one_target_path_twice_are_compared(
     load.manifest_dir = "ctarget"
     planned = _plan(root, MART_EDIT)
     assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+# --- round 5: the load installs no package ------------------------------------------
+
+
+def _defs(location: Path, name: str, document) -> Path:
+    path = location / "src" / ROOT_MODULE / "defs" / name / "defs.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = (
+        document
+        if isinstance(document, str)
+        else yaml.safe_dump_all(document, sort_keys=False)
+    )
+    path.write_text(text, "utf-8")
+    return path
+
+
+def test_each_dbt_project_component_is_told_to_install_no_package(tmp_path):
+    location = tmp_path / "loc"
+    as_path = _defs(
+        location,
+        "a",
+        [{"type": DEX_COMPONENT_TYPE, "attributes": {"project": "../dbt"}}],
+    )
+    as_mapping = _defs(
+        location,
+        "b",
+        [
+            {
+                "type": "dagster_dbt.DbtProjectComponent",
+                "attributes": {
+                    "project": {"project_dir": "../dbt", "install_deps": True}
+                },
+            }
+        ],
+    )
+    changed = olc.skip_package_install(location)
+    assert changed == [
+        f"src/{ROOT_MODULE}/defs/a/defs.yaml",
+        f"src/{ROOT_MODULE}/defs/b/defs.yaml",
+    ]
+    (first,) = yaml.safe_load_all(as_path.read_text("utf-8"))
+    assert first["attributes"]["project"] == {
+        "project_dir": "../dbt",
+        "install_deps": False,
+    }
+    (second,) = yaml.safe_load_all(as_mapping.read_text("utf-8"))
+    assert second["attributes"]["project"]["install_deps"] is False
+
+
+def test_anything_else_is_left_as_it_is(tmp_path):
+    location = tmp_path / "loc"
+    other = _defs(
+        location,
+        "other",
+        [{"type": "dagster.SomethingElse", "attributes": {"project": "../dbt"}}],
+    )
+    already = _defs(
+        location,
+        "already",
+        [
+            {
+                "type": DEX_COMPONENT_TYPE,
+                "attributes": {
+                    "project": {"project_dir": "../dbt", "install_deps": False}
+                },
+            }
+        ],
+    )
+    broken = _defs(location, "broken", "type: [unclosed\n")
+    module = location / "src" / ROOT_MODULE / "defs" / "ejected" / "dex_dbt_assets.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("DBT_PROJECT = None\n", "utf-8")
+    before = {p: p.read_text("utf-8") for p in (other, already, broken, module)}
+    assert olc.skip_package_install(location) == []
+    assert {p: p.read_text("utf-8") for p in before} == before
+
+
+def test_the_copys_component_installs_no_package_and_the_tree_keeps_its_own(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    real = root / DEFS
+    document = yaml.safe_load(real.read_text("utf-8"))
+    document["attributes"]["project"] = "../../../../../analytics"
+    real.write_text(yaml.safe_dump(document), "utf-8")
+    before = real.read_text("utf-8")
+    seen: dict[str, str] = {}
+
+    def reading(location: Path, scratch: Path, *, timeout: float):
+        copied = location / "src" / ROOT_MODULE / "defs" / "analytics" / "defs.yaml"
+        seen["defs"] = copied.read_text("utf-8")
+        return load(location, scratch, timeout=timeout)
+
+    monkeypatch.setattr(olc, "run_load", reading)
+    planned = _plan(root, MART_EDIT)
+    (copied,) = yaml.safe_load_all(seen["defs"])
+    assert copied["attributes"]["project"]["install_deps"] is False
+    assert planned.orchestration["load"]["dbt_deps"] == "not_run"
+    assert real.read_text("utf-8") == before
+
+
+def test_a_package_not_installed_is_refused_naming_what_dbt_expects(tmp_path):
+    output = (
+        b"[ERROR]: Encountered an error:\nCompilation Error\n"
+        b"  dbt expects 2 package(s) based on packages specified in packages.yml, but "
+        b'found only 1 package(s) installed in dbt_packages. Run "dbt deps" to install '
+        b"package dependencies.\n"
+        b"dagster_dbt.errors.DagsterDbtCliRuntimeError: The dbt CLI process failed\n"
+    )
+    reason = _reason(tmp_path, output)
+    assert reason.startswith(
+        "dbt expects 2 package(s) declared in packages.yml and finds 1 installed in "
+        "dbt_packages; the load runs no `dbt deps`"
+    )
+    assert "dex transform deps" in reason
+
+
+def test_a_package_fetch_the_load_could_not_stop_is_said_plainly(tmp_path):
+    output = (
+        b"External connection exception occurred: HTTPSConnectionPool("
+        b"host='hub.getdbt.com', port=443): Max retries exceeded\n"
+        b"dagster_dbt.errors.DagsterDbtCliRuntimeError: The dbt CLI process failed\n"
+    )
+    reason = _reason(tmp_path, output)
+    assert reason.startswith("dbt tried to fetch packages (`dbt deps`) during the load")
+    assert "install_deps=False" in reason

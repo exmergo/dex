@@ -8,8 +8,10 @@ stack trace; a failure in a team's own file names the file and line and
 withholds its message. The load sends every client that honours the HTTP and
 gRPC proxy variables to a closed loopback port (a redirection, not a network
 sandbox), and runs with its own Dagster home, the `dg` beside the
-interpreter, none of Dex's own process pins, and a 600-second cap. The graph
-the component wrote is then compared with the derivation's, and each
+interpreter, none of Dex's own process pins, and a 600-second cap. It runs no
+`dbt deps`: it parses the packages `dbt_packages/` holds, and a declared
+package that is not installed refuses the plan, naming `dex transform deps`.
+The graph the component wrote is then compared with the derivation's, and each
 disagreement is listed under `data.orchestration.graph_disagreements` as
 codes and identifiers; a `downstream` entry reached through an edge one side
 lacks refuses the plan. An ejected location, or the plain

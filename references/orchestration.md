@@ -533,6 +533,17 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   refuses the plan, naming the 600 seconds. A plan that is interrupted
   (Ctrl-C, a signal) stops the tree the same way and then lets the
   interruption propagate; it is not reported as a timeout.
+- **Packages.** dagster-dbt runs `dbt deps` at every load where
+  `packages.yml` or `dependencies.yml` exists (`install_deps` defaults to
+  true), and the load's proxies are closed. So each Dex component, and each
+  plain `dagster_dbt.DbtProjectComponent`, is given
+  `project.install_deps: false` in the copy (never in the tree), and the
+  load parses the packages `dbt_packages/` holds. A declared package that is
+  not installed refuses the plan with dbt's count of what it expects and
+  finds, and `dex transform deps` installs it. An ejected module prepares
+  its project in its own code, which the copy does not rewrite: one that
+  leaves `install_deps` unset reaches for the package hub, and the plan is
+  refused saying so. Give its `DbtProject` `install_deps=False`.
 - **A file that moves while the load runs.** Each file the plan edits is
   hashed before the copy is built and again after the load. One that
   changed in between (a teammate's save) refuses the plan, naming it: the

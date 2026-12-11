@@ -27,7 +27,10 @@ own loader before it is stored:
    path variables. Its HTTP and gRPC proxy variables point at a closed
    loopback port (:data:`CLOSED_PROXY`), which turns away a client that
    honours them; it is no network sandbox, and a client that opens its own
-   connection is not stopped. It runs
+   connection is not stopped. Each dbt project component in the copy is
+   given ``project.install_deps: false`` (:func:`skip_package_install`), so
+   the load parses the packages ``dbt_packages/`` holds and runs no
+   ``dbt deps``. It runs
    under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
    past it, or when the plan is interrupted. A file the plan edits that
    changes while the load runs refuses the plan, naming it.
@@ -171,6 +174,20 @@ _FILE_REF = re.compile(r'File "([^"]+)", line (\d+)')
 _YAML_REF = re.compile(r'in "([^"]+)", line (\d+)')
 #: Dagster's own component-file check: ``<path>:<line> - <message>``.
 _SCHEMA_REF = re.compile(r"^(\S.*?\.ya?ml):(\d+) - ")
+#: dbt's own message when the packages a project declares are not installed.
+_PACKAGES_MISSING = re.compile(
+    r"dbt expects (\d+) package\(s\) based on packages specified in "
+    r"([\w./-]+), but found only (\d+) package\(s\) installed in ([\w./-]+)"
+)
+#: dbt reaching for the package hub: a `dbt deps` the load could not stop.
+_PACKAGE_FETCH = re.compile(r"hub\.getdbt\.com|External connection exception")
+
+#: The component types whose `project` the load prepares through dagster-dbt,
+#: and so can be told not to install packages.
+DBT_PROJECT_COMPONENTS = (
+    "exmergo_dex_core.dagster.DexDbtProjectComponent",
+    "dagster_dbt.DbtProjectComponent",
+)
 
 
 class CodeLocationLoadError(PlanError):
@@ -673,7 +690,20 @@ def read_reason(output: Path, copy_root: Path) -> str:
     component: str | None = None
     exception: str | None = None
     where: str | None = None
+    packages: str | None = None
+    fetched = False
     for line in _lines(output):
+        missing = _PACKAGES_MISSING.search(line)
+        if missing:
+            declared, file, found, folder = missing.groups()
+            folder = folder.rstrip(".")
+            packages = (
+                f"dbt expects {declared} package(s) declared in {file} and finds "
+                f"{found} installed in {folder}; the load runs no `dbt deps`, so "
+                "install them first (`dex transform deps`), then plan again"
+            )
+        if _PACKAGE_FETCH.search(line):
+            fetched = True
         for found in _COMPONENT_ERROR.finditer(line):
             message = found.group(1).strip().strip("'\"")
             if message:
@@ -695,6 +725,16 @@ def read_reason(output: Path, copy_root: Path) -> str:
                 exception = exception or "a component file Dagster's check refuses"
     if component is not None:
         return _short(_scrub(component, copy_root))
+    if packages is not None:
+        return _short(packages)
+    if fetched:
+        return _short(
+            "dbt tried to fetch packages (`dbt deps`) during the load, which runs "
+            "with its proxies closed; a dbt project component is loaded with "
+            "`install_deps: false`, so this comes from code that prepares the "
+            "project itself, such as an ejected module: give its DbtProject "
+            "install_deps=False, and install packages with `dex transform deps`"
+        )
     if where is not None:
         kind = exception or "an error"
         return _short(
@@ -1081,6 +1121,48 @@ def _built_from(document: Mapping[str, Any], schedule_file: Path) -> bool:
     )
 
 
+def skip_package_install(location: Path) -> list[str]:
+    """Give each dbt project component under ``location`` (in the copy)
+    ``project.install_deps: false``, so its load parses the packages
+    ``dbt_packages/`` holds and fetches none. Returns the files changed,
+    relative to ``location``. A file that does not read is left as it is,
+    for the load to refuse."""
+
+    changed: list[str] = []
+    if not location.is_dir():
+        return changed
+    for path in sorted(location.rglob("defs.y*ml")):
+        if path.name not in ("defs.yaml", "defs.yml"):
+            continue
+        try:
+            documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        touched = False
+        for document in documents:
+            if not isinstance(document, dict):
+                continue
+            if document.get("type") not in DBT_PROJECT_COMPONENTS:
+                continue
+            attributes = document.get("attributes")
+            if not isinstance(attributes, dict):
+                continue
+            project = attributes.get("project")
+            if isinstance(project, str):
+                attributes["project"] = {"project_dir": project, "install_deps": False}
+                touched = True
+            elif isinstance(project, dict) and project.get("install_deps") is not False:
+                project["install_deps"] = False
+                touched = True
+        if touched:
+            path.write_text(
+                yaml.safe_dump_all(documents, sort_keys=False),
+                encoding="utf-8",
+            )
+            changed.append(path.relative_to(location).as_posix())
+    return changed
+
+
 def _is_dg_project(location: Path) -> bool:
     """Whether ``location`` is a project ``dg`` loads: a ``dg.toml``, or a
     ``pyproject.toml`` holding a ``[tool.dg]`` table."""
@@ -1216,6 +1298,10 @@ def check_code_location(
                 "load: no pyproject.toml with a [tool.dg] table, and no dg.toml. "
                 "`dex transform init --orchestrator dagster` writes one"
             )
+        # dagster-dbt runs `dbt deps` at every load where packages are
+        # declared, and the load is offline: the copy's components prepare
+        # from the packages the tree has installed in `dbt_packages/`.
+        without_deps = skip_package_install(copy.orchestration_dir)
         scratch = copy.root.parent / "s"
         scratch.mkdir()
         outcome = run_load(
@@ -1243,6 +1329,8 @@ def check_code_location(
             )
         compared = _compare(copy, schedule_path)
         report = {"load": {"status": "loaded", "command": "dg check defs"}}
+        if without_deps:
+            report["load"]["dbt_deps"] = "not_run"
         report.update(compared.report)
         warnings = list(compared.warnings)
         if copy.skipped_links:

@@ -412,3 +412,35 @@ def test_an_ejected_location_loads_and_is_not_compared(built, tmp_path):
         "status": "not_checked",
         "reason_code": "ejected",
     }
+
+
+# --- a project with dbt packages (round 5) ------------------------------------------
+
+
+def test_a_project_with_its_package_installed_loads_with_no_dbt_deps(built, tmp_path):
+    """dagster-dbt runs `dbt deps` at every load where packages are declared,
+    and the load's proxies are closed. The copy's component is loaded with
+    `install_deps: false`, so the load parses what `dbt_packages/` holds."""
+
+    fixture = _copy(built("packaged"), tmp_path)
+    defs = fixture.defs_yaml.read_text("utf-8")
+    planned = _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
+    report = planned.orchestration
+    assert report["load"]["status"] == "loaded"
+    assert report["load"]["dbt_deps"] == "not_run"
+    assert report["graph_check"]["status"] == "agree", report["graph_disagreements"]
+    # Nothing in the real tree changed.
+    assert fixture.defs_yaml.read_text("utf-8") == defs
+
+
+def test_the_same_project_with_no_package_installed_is_refused_naming_it(
+    built, tmp_path
+):
+    fixture = _copy(built("packaged"), tmp_path)
+    shutil.rmtree(fixture.dbt_dir / "dbt_packages")
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
+    message = str(raised.value)
+    assert "dbt expects 1 package(s) declared in packages.yml" in message
+    assert "finds 0 installed in dbt_packages" in message
+    assert "dex transform deps" in message
