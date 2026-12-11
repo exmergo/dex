@@ -577,6 +577,38 @@ class BigQueryAdapter:
             )
         return table
 
+    def partitioning(self, identifier: str) -> dict[str, Any]:
+        """How one table is partitioned and clustered, from ``tables.get``:
+        free metadata, never a row (#1723).
+
+        ``status`` is ``read``, or ``missing`` where BigQuery has no such table.
+        ``partition_kind`` is ``column`` (time or integer-range partitioning on
+        ``partitioned_on``), ``ingestion_time`` (``_PARTITIONTIME``) or ``None``;
+        ``clustered_on`` lists the clustering columns in order. Any other
+        failure is the caller's to read as an unreadable catalog.
+        """
+
+        try:
+            table = self._get_table(identifier)
+        except self._api_exceptions.NotFound:
+            return {"status": "missing"}
+        time_partitioning = getattr(table, "time_partitioning", None)
+        range_partitioning = getattr(table, "range_partitioning", None)
+        kind: str | None = None
+        on: str | None = None
+        if time_partitioning is not None:
+            field = getattr(time_partitioning, "field", None)
+            kind, on = ("column", field) if field else ("ingestion_time", None)
+        elif range_partitioning is not None:
+            kind, on = "column", getattr(range_partitioning, "field", None)
+        clustering = getattr(table, "clustering_fields", None) or ()
+        return {
+            "status": "read",
+            "partition_kind": kind,
+            "partitioned_on": on,
+            "clustered_on": tuple(str(c) for c in clustering),
+        }
+
     def _note(self, identifier: str, note: str) -> None:
         notes = self._notes.setdefault(identifier, [])
         if note not in notes:

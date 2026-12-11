@@ -9,8 +9,9 @@ and as create diffs:
   dev`` loads, and ``defs/__init__.py``;
 - ``<path>/src/<package>/defs/<component>/defs.yaml``, the Dex component over
   the dbt project;
-- ``<path>/dex_schedule.yml``, a schedule with no entries, which a person fills
-  in: deriving it from the declarations is still to come.
+- ``<path>/dex_schedule.yml``, a schedule with no entries yet: the next
+  ``transform plan`` that edits the dbt project derives them from the
+  declarations (#1723).
 
 ``<path>`` is ``orchestration.path`` (``orchestration`` unless the committed
 config names another folder). Nothing here writes ``.dex/config.yml``: the
@@ -101,8 +102,9 @@ CODE_LOCATION_MODULES = frozenset(
 
 #: The schedule file the scaffold writes: version 1, nothing scheduled yet.
 EMPTY_SCHEDULE = (
-    "# Written by dex transform init, with nothing scheduled. Add the entries\n"
-    "# by hand: Dex does not derive them from the declarations yet.\n"
+    "# Written by dex transform init, with nothing scheduled yet. The next\n"
+    "# transform plan derives the entries from the declarations; an entry\n"
+    "# edited by hand stands.\n"
     "version: 1\n"
     "entries: []\n"
     "jobs: []\n"

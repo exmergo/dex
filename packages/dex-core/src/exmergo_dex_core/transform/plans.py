@@ -166,6 +166,12 @@ class TransformPlan(BaseModel):
     # and the columns it governs, plus the producers the plan's compile found.
     # Intent like `retirement`, so it travels in the plan document and digest.
     toggle: dict[str, Any] | None = None
+    # The schedule this plan derived from the declarations (#1723): the path and
+    # the whole file a fresh derivation writes, before any hand edit on disk is
+    # kept. Once the plan is applied, the next plan reads it as what Dex last
+    # wrote, so an entry on disk that differs from it is a hand edit. Recorded
+    # outside the digest, as `population_acceptance` is.
+    orchestration: dict[str, Any] | None = None
 
 
 def contained_key(rel_path: str, surface: list[str]) -> str:

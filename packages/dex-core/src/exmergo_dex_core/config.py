@@ -1355,6 +1355,9 @@ class OrchestrationConfig(BaseModel):
     relative to the repository and inside it. ``default_schedule`` schedules a
     model nothing declares a deadline or a lag for. ``deadline_lead`` is how
     long before a declared deadline its build is triggered, under a day.
+    ``lag_margin`` is the room a capture lag's cadence leaves for a run's
+    delay: the largest gap between its ticks plus the margin is at most the
+    lag (#1723), under a day as the lead is.
     ``scheduled_checks_cron`` runs the checks tagged to run on a schedule rather
     than on every build. ``instance`` is the orchestrator's API and the variable
     its token is read from. ``observation`` is how often an observed source is
@@ -1382,6 +1385,7 @@ class OrchestrationConfig(BaseModel):
         default_factory=OrchestrationSchedule
     )
     deadline_lead: str = "2h"
+    lag_margin: str = "2h"
     scheduled_checks_cron: str = "0 3 * * *"
     instance: OrchestrationInstance = Field(default_factory=OrchestrationInstance)
     observation: OrchestrationObservation = Field(
@@ -1444,6 +1448,19 @@ class OrchestrationConfig(BaseModel):
             )
         return lead
 
+    @field_validator("lag_margin", mode="before")
+    @classmethod
+    def _check_margin(cls, value: Any) -> str:
+        margin = _orchestration_duration("orchestration.lag_margin", value)
+        if lag_seconds(margin) >= DEADLINE_LEAD_LIMIT_SECONDS:
+            raise ValueError(
+                f"orchestration.lag_margin: {value.strip()} is a day or more. A "
+                "capture lag's cadence leaves the margin between its ticks and "
+                "the lag, and a margin of a day leaves no cadence a lag of a day "
+                "or two could take; write a margin under 24h"
+            )
+        return margin
+
     @field_validator("scheduled_checks_cron", mode="before")
     @classmethod
     def _check_checks_cron(cls, value: Any) -> str:
@@ -1458,6 +1475,10 @@ class OrchestrationConfig(BaseModel):
     @property
     def deadline_lead_seconds(self) -> int:
         return lag_seconds(self.deadline_lead)
+
+    @property
+    def lag_margin_seconds(self) -> int:
+        return lag_seconds(self.lag_margin)
 
 
 class TransformConfig(BaseModel):
