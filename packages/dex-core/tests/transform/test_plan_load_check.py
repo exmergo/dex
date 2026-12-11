@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -129,6 +130,8 @@ class _Load:
             schedule.read_text(encoding="utf-8") if schedule.is_file() else None
         )
         self.seen["graph_before"] = str((location / olc.GRAPH_FILE).is_file())
+        mart = root / "analytics" / "models" / "mart.sql"
+        self.seen["mart"] = mart.read_text("utf-8") if mart.is_file() else None
         self.seen["files"] = "\n".join(
             sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
         )
@@ -274,6 +277,8 @@ def test_the_copy_holds_only_config_from_dex_and_no_stale_state(
     (root / ORCH / olc.GRAPH_FILE).write_text("{}", encoding="utf-8")
     (root / "analytics" / "target").mkdir()
     (root / "analytics" / "target" / "manifest.json").write_text("{}", "utf-8")
+    (root / "analytics" / "logs").mkdir()
+    (root / "analytics" / "logs" / "dbt.log").write_text("", "utf-8")
     (root / "analytics" / "dbt_packages" / "p").mkdir(parents=True)
     (root / "analytics" / "dbt_packages" / "p" / "dbt_project.yml").write_text(
         "name: p\n", encoding="utf-8"
@@ -285,9 +290,11 @@ def test_the_copy_holds_only_config_from_dex_and_no_stale_state(
     assert not [f for f in files if ".local_defs_state" in f]
     assert load.seen["graph_before"] == "False"
     assert "analytics/target" not in files
+    assert "analytics/logs" not in files
     assert "analytics/dbt_packages/p/dbt_project.yml" in files
     # The plan's own edits are in it.
     assert "analytics/models/mart.sql" in files
+    assert load.seen["mart"] == MART_EDIT.new_content
     assert f"{ORCH}/dex_schedule.yml" in files
 
 
@@ -329,6 +336,8 @@ def test_the_copy_keeps_the_layout_at_the_root_and_in_a_subfolder(
     (dbt / "models" / "m.sql").write_text("select 1\n", "utf-8")
     (dbt / "target").mkdir()
     (dbt / "target" / "manifest.json").write_text("{}", "utf-8")
+    (dbt / "logs").mkdir()
+    (dbt / "logs" / "dbt.log").write_text("", "utf-8")
     (root / ORCH / "src").mkdir(parents=True)
     (root / ORCH / "src" / "x.py").write_text("", "utf-8")
     (root / ".dex").mkdir()
@@ -339,6 +348,7 @@ def test_the_copy_keeps_the_layout_at_the_root_and_in_a_subfolder(
         assert copy.dbt_dir == copy.root / relative
         assert (copy.dbt_dir / "models" / "m.sql").is_file()
         assert not (copy.dbt_dir / "target").exists()
+        assert not (copy.dbt_dir / "logs").exists()
         assert (copy.root / ORCH / "src" / "x.py").is_file()
         assert sorted(p.name for p in (copy.root / ".dex").iterdir()) == ["config.yml"]
 
@@ -833,8 +843,14 @@ def test_the_dg_is_the_one_beside_the_interpreter_never_one_on_path(
 ):
     impostor = tmp_path / "bin"
     impostor.mkdir()
-    (impostor / ("dg.exe" if os.name == "nt" else "dg")).write_text("", "utf-8")
+    fake = impostor / ("dg.exe" if os.name == "nt" else "dg")
+    fake.write_text("#!/bin/sh\n", "utf-8")
+    fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(impostor) + os.pathsep + os.environ["PATH"])
+    if os.name != "nt":
+        # The impostor is what a PATH lookup finds. (Windows' lookup looks
+        # beside the interpreter first, so there it is the venv's either way.)
+        assert shutil.which("dg") == str(fake)
     argv = olc.load_argv()
     assert Path(argv[0]).parent == Path(sys.executable).parent
     assert argv[1:] == ["check", "defs", "--use-active-venv"]
