@@ -1859,3 +1859,45 @@ def test_with_a_components_target_path_a_manifest_in_target_is_not_read(
     load.manifest_dir = "target"
     planned = _plan(root, MART_EDIT)
     assert planned.orchestration["graph_check"]["reason_code"] == "manifest_not_written"
+
+
+def _second_component(root: Path, target_path: str) -> None:
+    second = root / ORCH / "src" / ROOT_MODULE / "defs" / "second" / "defs.yaml"
+    second.parent.mkdir(parents=True)
+    second.write_text(
+        yaml.safe_dump(
+            {
+                "type": DEX_COMPONENT_TYPE,
+                "attributes": {
+                    "target": "prod",
+                    "project": {
+                        "project_dir": "../../../../../analytics",
+                        "target_path": target_path,
+                    },
+                },
+            }
+        ),
+        "utf-8",
+    )
+
+
+def test_components_naming_two_target_paths_are_not_compared(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    _component_target_path(root, "ctarget")
+    _second_component(root, "other_target")
+    load.manifest_dir = "ctarget"
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["reason_code"] == "manifest_ambiguous"
+
+
+def test_components_naming_one_target_path_twice_are_compared(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    _component_target_path(root, "ctarget")
+    _second_component(root, "ctarget")
+    load.manifest_dir = "ctarget"
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["status"] == "agree"
