@@ -807,17 +807,46 @@ def _splice(
             new = [" " * indent + line for e in add for line in e.lines()]
             operations.append((at, 0, new))
         else:
-            new = ["  " + line for e in add for line in e.lines()]
-            if entries_key is not None:
-                at = entries_key.start_mark.line
-                prefix = lines[at][: entries_key.start_mark.column]
-                operations.append((at, 1, [f"{prefix}entries:", *new]))
-            else:
-                at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
-                operations.append((at, 0, ["entries:", *new]))
+            operations.append(
+                _splice_empty_entries(lines, entries_key, entries_node, add)
+            )
     for first, count, new in sorted(operations, key=lambda op: op[0], reverse=True):
         lines[first : first + count] = new
     return "\n".join(lines), rows, divergences, None
+
+
+def _splice_empty_entries(
+    lines: list[str],
+    entries_key: yaml.Node | None,
+    entries_node: yaml.Node | None,
+    add: list[od.Entry],
+) -> tuple[int, int, list[str]]:
+    """Splice newly derived entries into an empty (or missing) ``entries`` key,
+    replacing the full YAML value span while keeping any trailing comment."""
+
+    if entries_key is None:
+        new = ["  " + line for e in add for line in e.lines()]
+        at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
+        return (at, 0, ["entries:", *new])
+    key_line = entries_key.start_mark.line
+    prefix = lines[key_line][: entries_key.start_mark.column]
+    new = [f"{prefix}  {line}" for e in add for line in e.lines()]
+    if entries_node is None:
+        return (key_line, 1, [f"{prefix}entries:", *new])
+    val_start = entries_node.start_mark.line
+    val_end = entries_node.end_mark.line
+    raw_end_line = lines[val_end]
+    eol = "\r" if raw_end_line.endswith("\r") else ""
+    trailing = raw_end_line.removesuffix("\r")[entries_node.end_mark.column :]
+    comment = trailing if trailing.strip() else ""
+    if val_start == key_line:
+        return (
+            key_line,
+            val_end - key_line + 1,
+            [f"{prefix}entries:{comment}{eol}", *new],
+        )
+    replacement = [f"{prefix}  {comment.lstrip()}{eol}", *new] if comment else new
+    return (val_start, val_end - val_start + 1, replacement)
 
 
 def _content_lines(text: str) -> int:

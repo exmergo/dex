@@ -253,7 +253,7 @@ class Entry:
 
         out = [f"- {self.kind}: {_scalar(self.name)}", f"  trigger: {self.trigger}"]
         if self.cron is not None:
-            out.append(f"  cron: {json.dumps(self.cron)}")
+            out.append(f"  cron: {_yaml_double_quote(self.cron)}")
         if self.tz is not None:
             out.append(f"  tz: {_scalar(self.tz)}")
         if self.freshness is not None:
@@ -326,13 +326,28 @@ def render_file(entries: Iterable[Entry]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _yaml_double_quote(value: str) -> str:
+    """Double-quoted YAML scalar preserving every code point including non-BMP."""
+
+    out = ['"']
+    for ch in value:
+        code = ord(ch)
+        if code > 0xFFFF:
+            # YAML 1.1 rejects JSON's UTF-16 surrogate pairs; use 32-bit \U escapes.
+            out.append(f"\\U{code:08x}")
+        else:
+            out.append(json.dumps(ch)[1:-1])
+    out.append('"')
+    return "".join(out)
+
+
 def _scalar(value: str) -> str:
     """``value`` as YAML reads it back as the same text: plain where that is
-    safe, else double-quoted (ASCII, escaped)."""
+    safe, else double-quoted (ASCII, YAML-escaped)."""
 
     if _PLAIN.fullmatch(value) and yaml.safe_load(value) == value:
         return value
-    return json.dumps(value)
+    return _yaml_double_quote(value)
 
 
 def _flow(pairs: tuple[tuple[str, str], ...]) -> str:
