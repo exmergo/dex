@@ -83,6 +83,12 @@ class EditKind(str, Enum):
     # profiles carries a secret-guard so no credential enters the plan diff.
     PROJECT_YML = "project_yml"
     PROFILES_YML = "profiles_yml"
+    # A file of an orchestration project that `transform orchestration eject`
+    # writes or removes (#1751): the component's defs.yaml, the Python module
+    # replacing it, and the eject marker. Admitted only on that route's own edit
+    # target, whose surface is exactly those files, so no other route authors
+    # Python in an orchestration project.
+    ORCHESTRATION_EJECT = "orchestration_eject"
     # A file of the orchestration project beside the dbt project (#1721):
     # `dex_schedule.yml` and a component's `defs.yaml`, under
     # `orchestration.path` and nowhere else. Its path is written from the
@@ -596,12 +602,15 @@ def plan(
 
     if not edits:
         raise PlanError("a plan needs at least one edit")
-    if edit_target not in {"project", "semantic"}:
+    if edit_target not in {"project", "semantic", "orchestration"}:
         raise PlanError(f"unknown edit target '{edit_target}'")
-    if (edit_target == "semantic") != (semantic_layer is not None):
+    # An orchestration eject (#1751) is a document target too: its surface is
+    # the exact files it names, pinned, diffed and applied as a semantic
+    # document's are.
+    if (edit_target != "project") != (semantic_layer is not None):
         raise PlanError(
-            "semantic plans need a semantic-layer edit target, and project "
-            "plans may not carry one"
+            "semantic and orchestration plans need a document edit target, and "
+            "project plans may not carry one"
         )
 
     # A format that does not place is not routed through this seam at all: it goes
@@ -707,6 +716,17 @@ def plan(
             )
 
     for edit in edits:
+        # The eject's kind is the orchestration target's alone, whichever format
+        # branch would read it below (#1751): no other route authors Python in
+        # an orchestration project or deletes a file by that kind.
+        if (edit.kind is EditKind.ORCHESTRATION_EJECT) != (
+            edit_target == "orchestration"
+        ):
+            raise PlanError(
+                f"{edit.path}: an `orchestration_eject` edit is written only by "
+                "`dex transform orchestration eject`, and that plan holds no other "
+                "kind"
+            )
         if edit.kind is EditKind.ORCHESTRATION_YML:
             # Beside the dbt project, not in it: pinned against the file on
             # disk under orchestration.path, never against the project view.
@@ -772,7 +792,10 @@ def plan(
             # allow. Agreement there is the format's own, expressed through what
             # `edit_path` places and what `write_edits` accepts.
             contained_key(edit.path, surface)
-            if edit.op is EditOp.UPSERT and edit.kind is not EditKind.SEMANTIC_DOCUMENT:
+            if edit.op is EditOp.UPSERT and edit.kind not in (
+                EditKind.SEMANTIC_DOCUMENT,
+                EditKind.ORCHESTRATION_EJECT,
+            ):
                 from .validate import validate_edit
 
                 # The seed gate reads the cache and the reviewed overrides on
@@ -957,7 +980,7 @@ def apply(
     project = Path(repo_root) / stored.project_dir
     preimages = _model_preimages(stored, project)
     if (
-        stored.edit_target != "semantic"
+        stored.edit_target == "project"
         and any(e.kind is EditKind.ORCHESTRATION_YML for e in stored.edits)
         and (project / "dbt_project.yml").is_file()
     ):
@@ -974,11 +997,14 @@ def apply(
             # is no reason to refuse the schedule.
             load_dbt_project(project, read_manifest=False),
         )
-    if stored.edit_target == "semantic":
+    if stored.edit_target in ("semantic", "orchestration"):
         if semantic_layer is None:
             raise PlanError(
                 "this plan targets a semantic layer, but the configured layer "
                 "does not provide a semantic-document write surface"
+                if stored.edit_target == "semantic"
+                else "this plan targets an orchestration project, and no "
+                "orchestration write surface was given"
             )
         surface = list(semantic_layer.semantic_editing_surface())
         for edit in stored.edits:
@@ -1029,6 +1055,17 @@ def apply(
             ),
             rest_conflicts=lambda rest: dbt_conflicts(rest, project),
         )
+    if (
+        stored.edit_target == "orchestration"
+        and stored.applied_at is None
+        and not result.written
+        and not result.conflicts
+        and not result.diffs
+    ):
+        # A retry after an apply that wrote every file but was not recorded: the
+        # tree already is the plan, so it is settled rather than left pending.
+        stored.applied_at = datetime.now(UTC).isoformat()
+        store.save_plan(stored)
     if result.written:
         # The first apply's preimages only: a confirmed re-apply over a human
         # edit would otherwise record that edit as the tree before the plan.

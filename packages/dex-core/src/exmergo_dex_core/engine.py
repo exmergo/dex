@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     from .onboarding import SetupResult
     from .references import ReferencesResult
     from .semantic_source import SemanticCatalogSource
+    from .transform.orchestration_eject import EjectResult
     from .transform.plans import PlanEdit
     from .transform.results import (
         ApplyResult,
@@ -1970,6 +1971,24 @@ class DexEngine:
         from . import graph_check as graph_check_mod
 
         return graph_check_mod.run(self, graph_file, full=full)
+
+    def orchestration(
+        self, action: str = "eject", *, component: str | None = None
+    ) -> EjectResult:
+        """``transform orchestration eject`` (#1751): one stored plan that
+        replaces the Dex component's ``defs.yaml`` with Python ``@dbt_assets``
+        the team owns, and marks the orchestration project ejected. ``component``
+        names the component's folder where the project holds more than one.
+        Repo-only and free: no Dagster import, no dbt, no connection."""
+
+        from .transform import orchestration_eject
+
+        if action not in orchestration_eject.EJECT_ACTIONS:
+            raise ValueError(
+                "transform orchestration takes an action: "
+                + ", ".join(orchestration_eject.EJECT_ACTIONS)
+            )
+        return orchestration_eject.eject(self, component=component)
 
     def rename(
         self,

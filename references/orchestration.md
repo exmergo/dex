@@ -18,7 +18,8 @@ of kind `orchestration_yml` (see "Orchestration edits" below), and a plan that
 edits the dbt project derives the schedule file from the declarations in the
 same plan (see "Deriving the schedule"). Setting `vendor: dagster` turns that
 edit kind and the derivation on; beyond them, the setting changes what the
-skill wrappers install and nothing else.
+skill wrappers install and nothing else. `dex transform orchestration eject`
+writes the component out as Python a team owns (see "Ejecting the component").
 
 ## The `orchestration:` block
 
@@ -547,7 +548,9 @@ schedule file's digest. Text as written, never a parsed condition or policy, so
 the file cannot become a second reader that disagrees with the first, and a
 plan reads it with no Dagster import and no connection. It is rewritten only
 when it changes, and a write that fails (a read-only file system in a deployed
-code location) is logged as a warning and never stops the load.
+code location) is logged as a warning and never stops the load. Once the project
+is ejected (`dex_ejected.yml` at its root) nothing writes it, so `maintain
+incidents` does not read the one left behind (`graph: ejected`, with a warning).
 
 **What it never does:** derive anything at load, call a Dex write verb, or read
 a value from the warehouse.
@@ -774,3 +777,97 @@ diffs, hash pinning, stale-file protection and portability.
   files are written beside their paths (and a deleted one moved aside) before
   the dbt project is written, and moved into place after it, so a folder that
   refuses the write refuses the plan with nothing written on either side.
+
+## Ejecting the component
+
+Some teams need run logic the component cannot express: another dbt command,
+partitions, a custom op, their own sensors. `dex transform orchestration eject`
+is the one-time way out (#1751). It stores one plan, applied with `dex
+transform apply <plan-id>`, that:
+
+- deletes the component's `defs.yaml`;
+- writes `dex_dbt_assets.py` beside it, a module the team owns: `@dbt_assets`
+  with `ScheduleTranslator`, a `DagsterDbtTranslator` that reads
+  `dex_schedule.yml` at load through Dex's own reader
+  (`exmergo_dex_core.orchestration_schedule.read_schedule`);
+- writes `dex_ejected.yml` at the orchestration project's root, the marker that
+  says the project was ejected, from which component, into which module, with
+  which Dex release, and what was and was not carried.
+
+After apply, the module is the team's: Dex never writes it again, and a second
+eject is refused (`already_ejected`). `dex_schedule.yml` stays Dex's, so a
+schedule Dex derives still reaches the assets, and the module is the one place
+that imports Dex at run time.
+
+**What the module carries** is what the component applies to the assets, so on
+the orchestration fixture the ejected code location loads the same asset keys,
+dependencies, automation conditions, freshness policies and check blocking as
+the component (`tests/orchestration/test_eject.py`): each entry's condition and
+policy, every dbt test's check blocking on `error` severity, code references on
+(as a dbt component has them), the op named after the dbt project, the refusal
+of a dev target Dex builds into, read from `.dex/config.yml` where the module
+loads as well as the ones the eject read (and of a load naming no target), the
+`dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
+dbt each step starts. The component's `project`, `schedule`, `target`,
+`dbt_executable`, `select`, `exclude` and `selector` are written as the same
+Python: `{{ context.project_root }}` as the Dagster project's root, a relative
+path resolved from the component's folder, and `{{ env.NAME }}` as the variable
+read where the module loads (the whole value: `None` when unset, which the
+target refusal then names; part of a value: refused at load when unset).
+
+**What it does not carry**, named in the plan's `data.eject.not_carried` and in
+the marker:
+
+| Feature | Why |
+|---|---|
+| `diagnosis_sensor` | `dex_diagnose_<project>` needs the values-free engine the component builds; `dex maintain diagnose` still diagnoses from the CLI |
+| `graph_file` | `dex_schedule.graph.json` is written by the component at load; the module writes none |
+| `values_free_engine` | the module makes no Dex call, so it builds no engine and pins neither `DEX_RESULT_MODE` nor `DEX_SESSION_CEILING_CAP` |
+| `template_rule` | Python reads what it likes; the `defs.yaml` template allowlist no longer applies |
+
+A `store` attribute is read and named in `notes`: the module opens no Dex
+store. The `project` keys pass to `DbtProject` as the component passes them:
+only `project_dir` is resolved from the component's folder, and `target_path`,
+`profiles_dir`, `profile` and `install_deps` are written as they stand.
+
+**What it refuses**, each with `data.code`: anything the component would not
+load on (`no_target`, `target_twice`, `dev_target`, `no_schedule`, a `template_*`
+code the template rule refuses, a component file holding another document,
+`several_documents`), anything it cannot write as the same Python
+(`unsupported_attribute` for `translation`, `cli_args`, `op`,
+`include_metadata`, `translation_settings` and the rest; `unsupported_project`
+for a remote project), no component or more than one (`no_component`,
+`several_components`, which `--component <folder>` settles,
+`component_not_found`; only the component chosen has to load, so another
+component's flaw never blocks naming this one), a module already at the path
+(`module_exists`), a
+`defs.yaml` that changed while the eject read it (`component_changed`), and a
+project already ejected.
+
+**How it is written.** The plan's edit target is `orchestration` and its edits'
+kind `orchestration_eject`, and neither is admitted anywhere else: `transform
+plan` refuses the kind wherever it is put, so no other route authors Python in
+an orchestration project. The surface is exactly the three files the plan
+names, pinned and applied as a semantic document's are: hash-checked and all or
+nothing, so a `defs.yaml` edited after planning is a conflict, never an
+overwrite. The module and marker are written before `defs.yaml` is deleted,
+each to a sibling file first and moved into place, so a failed write leaves no
+partial file; `defs.yaml` is read again just before it is deleted, and one
+edited in that moment is `component_changed`; and a write that fails puts every
+file back as it was. A path that passes through a link inside the orchestration
+project is refused (`linked_path`), as is one that resolves out of it, or an
+orchestration project that no longer resolves inside the checkout
+(`outside_project`), whatever `--confirm` says. A retry over a tree that already
+is the plan records the plan applied. A plan document of an eject (`transform export`) is refused by
+`transform apply --plan-file`, which has no orchestration surface to re-check
+it against. The module's code is the text of
+`exmergo_dex_core/dagster/ejected.py` between its two `ejected` markers, which
+this repository lints, type-checks and tests, followed by the wiring for the
+one component; it is compiled, never run, before the plan is stored. The eject
+imports no Dagster, runs no dbt and opens no connection.
+
+**Deploying the module.** `@dbt_assets` reads the manifest at load, so the
+deployment builds it with
+`dagster-dbt project prepare-and-package --file <module>`, or with
+`dbt parse --target <target>` in the dbt project. `dg dev` prepares it on its
+own.

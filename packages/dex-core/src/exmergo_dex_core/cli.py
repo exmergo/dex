@@ -101,6 +101,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "ground",
         "classify",
         "preflight",
+        # The Dex component written out as Python @dbt_assets, once (#1751):
+        # one stored plan, repo-only and free.
+        "orchestration",
     ],
     # `define`/`update`/`plan` author the dbt semantic layer; each vendor whose
     # native documents dex authors gets a subcommand of its own name for them.
@@ -429,6 +432,14 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "file an orchestrator wrote (--graph-file). Reports each edge found on "
         "one side only, as identifiers and codes. Repo-only and free; runs no "
         "dbt and opens no connection.",
+    ),
+    ("transform", "orchestration"): (
+        "eject the Dex Dagster component to Python @dbt_assets",
+        "`orchestration eject` stores one plan that replaces the Dex component's "
+        "defs.yaml with a Python module the team owns (@dbt_assets with a "
+        "translator reading dex_schedule.yml) and marks the orchestration project "
+        "ejected. One time: a project already ejected is refused. Repo-only and "
+        "free; imports no Dagster and runs no dbt.",
     ),
     ("transform", "rename"): (
         "plan every edit a rename needs",
@@ -1551,6 +1562,22 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="also report how other models use each model.column",
                     )
+                if group == "transform" and name == "orchestration":
+                    # The action is validated in the command, not by argparse
+                    # `choices`, so a typo still returns one JSON envelope.
+                    sp.add_argument(
+                        "action",
+                        nargs="?",
+                        default=None,
+                        help="what to do: eject",
+                    )
+                    sp.add_argument(
+                        "--component",
+                        default=None,
+                        metavar="FOLDER",
+                        help="the Dex component's folder, where the project "
+                        "holds more than one",
+                    )
                 if group == "transform" and name == "graph-check":
                     sp.add_argument(
                         "--graph-file",
@@ -2172,6 +2199,12 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .graph_check import cmd_graph_check
 
         return cmd_graph_check(args, engine)
+    # The eject reads the orchestration project's files and renders text: no
+    # dialect engine, no Dagster, no dbt (#1751).
+    if args.group == "transform" and args.subcommand == "orchestration":
+        from .transform.orchestration_eject import cmd_orchestration
+
+        return cmd_orchestration(args, engine)
 
     # Native semantic authoring is routed around the table for the same trade,
     # and without `ensure_dialect_available`: it authors whole documents through
@@ -2238,7 +2271,7 @@ def _apply_authors_sql(args: argparse.Namespace, engine: Any) -> bool:
             if latest is None:
                 return True
             plan_id = latest.plan_id
-        return store.load_plan(plan_id).edit_target != "semantic"
+        return store.load_plan(plan_id).edit_target == "project"
     except Exception:
         return True
 

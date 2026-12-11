@@ -1,0 +1,355 @@
+"""The Dagster code an eject copies into the orchestration project (#1751).
+
+``dex transform orchestration eject`` replaces the Dex component's ``defs.yaml``
+with a Python module the team owns: the text between the two ``ejected`` markers
+below, copied verbatim, then a wiring section the eject writes for that one
+component (its dbt project, target, schedule file and selection), which builds
+``@dbt_assets`` with :class:`ScheduleTranslator`. Kept here as a real module so
+the code a team receives is the code this repository lints, type-checks and
+tests: :mod:`exmergo_dex_core.orchestration_eject` reads this file's text and
+never imports it.
+
+What the copy applies is what :class:`~.component.DexDbtProjectComponent`
+applies, read from the same ``dex_schedule.yml`` through the same reader
+(:func:`exmergo_dex_core.orchestration_schedule.read_schedule`): the conditions,
+the freshness policies, the blocking checks, the commit stamp and the run named
+to dbt. The schedule file stays Dex's, so the copy imports its reader and
+nothing else from Dex.
+"""
+
+# ejected: begins
+import os
+import subprocess
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import dagster as dg
+from dagster_dbt import (
+    DagsterDbtTranslator,
+    DagsterDbtTranslatorSettings,
+    DbtCliResource,
+    DbtProject,
+)
+
+from exmergo_dex_core.errors import DexError
+from exmergo_dex_core.orchestration_schedule import (
+    SCHEDULE_FILE,
+    ScheduleEntry,
+    ScheduleFile,
+)
+
+#: The run tag the commit is stamped under, which `dex maintain incidents`
+#: reads beside Dagster+'s own `dagster/git-sha`.
+COMMIT_TAG = "dex/git-sha"
+
+
+class ScheduleRefusedError(DexError):
+    """`dex_schedule.yml` names something this dbt project cannot apply."""
+
+
+class ScheduleTranslator(DagsterDbtTranslator):
+    """The dbt assets, with `dex_schedule.yml` applied.
+
+    - `on_cron`: `on_cron(cron, cron_timezone=tz) &
+      all_deps_blocking_checks_passed()`, ignoring every dbt source no
+      `observation` entry names (nothing materializes such a source, so it is
+      never newly updated).
+    - `downstream`: `any_downstream_conditions()`. `none`: no condition.
+    - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
+      zone, and `FreshnessPolicy.time_window` for `materialized_within`.
+    - every dbt test's check blocks exactly when the test's severity is `error`.
+
+    A model no entry names keeps dagster-dbt's own spec.
+    """
+
+    def __init__(self, schedule: ScheduleFile) -> None:
+        # Code references on, as the Dex component (a dbt component) has them.
+        super().__init__(DagsterDbtTranslatorSettings(enable_code_references=True))
+        self.schedule = schedule
+        self._applied: dict[str, tuple[Any, Any]] | None = None
+
+    def get_asset_spec(
+        self,
+        manifest: Mapping[str, Any],
+        unique_id: str,
+        project: DbtProject | None,
+    ) -> dg.AssetSpec:
+        spec = super().get_asset_spec(manifest, unique_id, project)
+        found = self.applied(manifest, project).get(unique_id)
+        if found is None:
+            return spec
+        condition, policy = found
+        return spec.replace_attributes(
+            automation_condition=condition, freshness_policy=policy
+        )
+
+    def get_asset_check_spec(
+        self,
+        asset_spec: dg.AssetSpec,
+        manifest: Mapping[str, Any],
+        unique_id: str,
+        project: DbtProject | None,
+    ) -> dg.AssetCheckSpec | None:
+        spec = super().get_asset_check_spec(asset_spec, manifest, unique_id, project)
+        if spec is None:
+            return None
+        test = manifest.get("nodes", {}).get(unique_id, {})
+        severity = str(test.get("config", {}).get("severity") or "error")
+        return spec._replace(blocking=severity.lower() == "error")
+
+    def applied(
+        self, manifest: Mapping[str, Any], project: DbtProject | None
+    ) -> dict[str, tuple[Any, Any]]:
+        """Each model entry's condition and policy, by the node it names."""
+
+        if self._applied is None:
+            self._applied = self._apply(manifest, project)
+        return self._applied
+
+    def _apply(
+        self, manifest: Mapping[str, Any], project: DbtProject | None
+    ) -> dict[str, tuple[Any, Any]]:
+        models, sources = _index(manifest)
+        # Every source entry is resolved, whatever its trigger, so one naming a
+        # source this project lacks is refused, as the component refuses it.
+        observed: set[str] = set()
+        for entry in self.schedule.sources():
+            unique_id = _source_id(sources, entry)
+            if entry.trigger == "observation":
+                observed.add(unique_id)
+        unobserved = sorted(
+            (
+                super(ScheduleTranslator, self)
+                .get_asset_spec(manifest, unique_id, project)
+                .key
+                for unique_id in manifest.get("sources", {})
+                if unique_id not in observed
+            ),
+            key=lambda key: key.to_user_string(),
+        )
+        selection = dg.AssetSelection.assets(*unobserved) if unobserved else None
+        applied: dict[str, tuple[Any, Any]] = {}
+        named: dict[str, ScheduleEntry] = {}
+        for entry in self.schedule.models():
+            unique_id = _model_id(models, entry)
+            if unique_id in named:
+                first = named[unique_id]
+                raise ScheduleRefusedError(
+                    f"{SCHEDULE_FILE}: {first.label} (line {first.line}) and "
+                    f"{entry.label} (line {entry.line}) name the same model "
+                    f"({unique_id}); one entry per model"
+                )
+            named[unique_id] = entry
+            applied[unique_id] = (_condition(entry, selection), _policy(entry))
+        return applied
+
+
+def _index(
+    manifest: Mapping[str, Any],
+) -> tuple[dict[str, list[tuple[str, Any]]], dict[tuple[str, str], list[str]]]:
+    models: dict[str, list[tuple[str, Any]]] = {}
+    for unique_id, node in manifest.get("nodes", {}).items():
+        if node.get("resource_type") == "model":
+            models.setdefault(node.get("name"), []).append((unique_id, node))
+    sources: dict[tuple[str, str], list[str]] = {}
+    for unique_id, node in manifest.get("sources", {}).items():
+        sources.setdefault((node.get("source_name"), node.get("name")), []).append(
+            unique_id
+        )
+    return models, sources
+
+
+def _model_id(models: Mapping[str, list[tuple[str, Any]]], entry: ScheduleEntry) -> str:
+    """The node an entry names: a model by name, one version by its label
+    (`dim_customers.v2`), and a versioned model's bare name as the version an
+    unversioned `ref()` resolves to."""
+
+    base, dot, rest = entry.name.partition(".")
+    label = rest[1:] if dot and rest.startswith("v") and len(rest) > 1 else None
+    found = list(models.get(base if label else entry.name, []))
+    if label:
+        found = [(u, n) for u, n in found if str(n.get("version")) == label]
+    elif any(n.get("version") is not None for _, n in found):
+        found = [
+            (u, n)
+            for u, n in found
+            if n.get("version") is not None
+            and str(n.get("version")) == str(n.get("latest_version"))
+        ]
+    if len(found) != 1:
+        raise ScheduleRefusedError(
+            f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) names "
+            + (
+                "a model the dbt project's manifest does not have"
+                if not found
+                else f"more than one model ({', '.join(sorted(u for u, _ in found))})"
+            )
+        )
+    return found[0][0]
+
+
+def _source_id(
+    sources: Mapping[tuple[str, str], list[str]], entry: ScheduleEntry
+) -> str:
+    source_name, _, table = entry.name.partition(".")
+    found = sources.get((source_name, table), [])
+    if len(found) != 1:
+        raise ScheduleRefusedError(
+            f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) names a source the "
+            "dbt project's manifest "
+            + ("does not have" if not found else "holds more than once")
+        )
+    return found[0]
+
+
+def _condition(
+    entry: ScheduleEntry, unobserved: dg.AssetSelection | None
+) -> dg.AutomationCondition | None:
+    if entry.trigger == "on_cron":
+        # on_cron alone waits only for the parents to update, and a parent
+        # whose error-severity test failed has updated: the blocking-checks
+        # condition is what stops the child.
+        condition = (
+            dg.AutomationCondition.on_cron(
+                entry.cron or "", cron_timezone=entry.tz or "UTC"
+            )
+            & dg.AutomationCondition.all_deps_blocking_checks_passed()
+        )
+        return condition if unobserved is None else condition.ignore(unobserved)
+    if entry.trigger == "downstream":
+        return dg.AutomationCondition.any_downstream_conditions()
+    return None
+
+
+def _policy(entry: ScheduleEntry) -> Any:
+    freshness = entry.freshness
+    if freshness is None:
+        return None
+    try:
+        if freshness.kind == "materialized_by":
+            return dg.FreshnessPolicy.cron(
+                deadline_cron=freshness.deadline_cron or "",
+                lower_bound_delta=timedelta(seconds=freshness.lower_bound_delta or 0),
+                timezone=entry.tz or "UTC",
+            )
+        return dg.FreshnessPolicy.time_window(
+            fail_window=timedelta(seconds=freshness.fail_window or 0),
+            warn_window=(
+                None
+                if freshness.warn_window is None
+                else timedelta(seconds=freshness.warn_window)
+            ),
+        )
+    except Exception as error:  # Dagster's CheckError, among others
+        raise ScheduleRefusedError(
+            f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}): Dagster refuses "
+            f"its freshness policy: {error}"
+        ) from None
+
+
+def refuse_dev_target(target: str | None, dev_targets: frozenset[str]) -> str:
+    """The target a deployment runs on, never the dev target Dex builds into,
+    and never left to the profile's default (which may be that dev target)."""
+
+    if not target:
+        raise ValueError(
+            "no dbt target is named; set it (a deployment usually reads DBT_TARGET), "
+            "since a target left to the profile's default may be the dev target"
+        )
+    if target.lower() in dev_targets:
+        raise ValueError(
+            f"the dbt target '{target}' is the dev target Dex builds into; a "
+            "deployment loads on its own target"
+        )
+    return target
+
+
+def dev_targets_of(project_dir: Path, ejected: frozenset[str]) -> frozenset[str]:
+    """The targets Dex builds into as the repository says now: ``dev`` and the
+    ``dbt_target`` of the nearest ``.dex/config.yml`` at or above the dbt
+    project, beside the ones the eject read. Where no config is there (an image
+    built without ``.dex/``), the ones the eject read."""
+
+    from exmergo_dex_core.config import CONFIG_FILE, DEX_DIR, load_config
+
+    folder = project_dir.resolve()
+    for candidate in (folder, *folder.parents):
+        if (candidate / DEX_DIR / CONFIG_FILE).is_file():
+            config = load_config(candidate)
+            named = config.dbt_target if config is not None else None
+            return ejected | {"dev", *([named.lower()] if named else [])}
+    return ejected
+
+
+def commit_of(repository: Path) -> str | None:
+    """The commit this deployment runs: Dagster+'s `DAGSTER_CLOUD_GIT_SHA`,
+    else `git rev-parse HEAD` in the repository, as a hexadecimal object name."""
+
+    commit = _hexadecimal(os.environ.get("DAGSTER_CLOUD_GIT_SHA"))
+    if commit is not None:
+        return commit
+    try:
+        done = subprocess.run(  # noqa: S603 (a fixed git argv)
+            ["git", "-C", str(repository), "rev-parse", "HEAD"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _hexadecimal(done.stdout) if done.returncode == 0 else None
+
+
+def _hexadecimal(value: str | None) -> str | None:
+    text = (value or "").strip().lower()
+    if 4 <= len(text) <= 64 and all(c in "0123456789abcdef" for c in text):
+        return text
+    return None
+
+
+def stamp_commit(context: dg.AssetExecutionContext, commit: str | None) -> None:
+    """Tag the run with its commit, where it carries none already. A refused tag
+    leaves the run going."""
+
+    if commit is None or COMMIT_TAG in context.run.tags:
+        return
+    try:
+        context.instance.add_run_tags(context.run_id, {COMMIT_TAG: commit})
+    except Exception as error:
+        context.log.warning(f"the run's commit was not tagged ({type(error).__name__})")
+
+
+@contextmanager
+def job_environment(run_id: str) -> Iterator[None]:
+    """`ORCHESTRATOR=dagster` and `JOB_RUN_ID=<run id>` for the dbt this step
+    starts, so Elementary records the run on the invocation; restored after."""
+
+    names = ("ORCHESTRATOR", "JOB_RUN_ID")
+    held = {name: os.environ.get(name) for name in names}
+    os.environ["ORCHESTRATOR"] = "dagster"
+    os.environ["JOB_RUN_ID"] = run_id
+    try:
+        yield
+    finally:
+        for name, value in held.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def run_dbt(
+    context: dg.AssetExecutionContext, dbt: DbtCliResource, commit: str | None
+) -> Iterator[Any]:
+    """`dbt build` for the selected assets, as the Dex component runs it."""
+
+    stamp_commit(context, commit)
+    with job_environment(context.run_id):
+        yield from dbt.cli(["build"], context=context).stream()
+
+
+# ejected: ends

@@ -1,0 +1,185 @@
+"""The ejected code location against the Dex component, on the fixture (#1751).
+
+``transform orchestration eject`` replaces the component's ``defs.yaml`` with
+Python ``@dbt_assets``. The acceptance: the ejected code location produces the
+same assets and conditions as the component. Each case is a pair, one built to
+break the guarantee (a module that applies something else), which the
+comparison must catch, and one built to hold it.
+
+Real Dagster and real dbt over the fixture's demo warehouse, in-process: opt-in
+with ``DEX_TEST_ORCHESTRATION=1``, like the rest of this folder.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from .fixture import (
+    CHILD_MODEL,
+    DEPLOY_TARGET,
+    DUPLICATED_KEY_TEST,
+    OrchestrationFixture,
+    dbt_executable,
+    requires_orchestration,
+)
+from .harness import load_definitions, materialize
+
+pytestmark = requires_orchestration
+
+#: What only a component's assets carry: where the component file is.
+_COMPONENT_ONLY_METADATA = frozenset({"dagster/component_origin"})
+
+
+def _copy(fixture: OrchestrationFixture, into: Path) -> OrchestrationFixture:
+    root = into / "copy"
+    shutil.copytree(fixture.root, root, ignore=shutil.ignore_patterns("*.duckdb*"))
+    return replace(fixture, root=root)
+
+
+def _eject(fixture: OrchestrationFixture) -> dict[str, Any]:
+    """Eject and apply, as `dex transform orchestration eject` then `dex
+    transform apply` do, and write the manifest a deployment's build writes."""
+
+    from exmergo_dex_core.engine import DexEngine
+
+    engine = DexEngine.from_repo(fixture.root)
+    result = engine.orchestration("eject")
+    applied = engine.apply(result.plan_id)
+    assert not applied.conflicts
+    subprocess.run(  # noqa: S603
+        [dbt_executable(), "parse", "--target", DEPLOY_TARGET],
+        cwd=fixture.dbt_dir,
+        check=True,
+        capture_output=True,
+    )
+    return result.data()["eject"]
+
+
+def _signature(definitions) -> dict[str, Any]:
+    """What the acceptance compares: each asset's key, dependencies, condition,
+    freshness policy and the rest of its spec, and each check's blocking."""
+
+    assets: dict[str, Any] = {}
+    for assets_def in definitions.assets:
+        for spec in assets_def.specs:
+            assets[spec.key.to_user_string()] = {
+                "deps": sorted(dep.asset_key.to_user_string() for dep in spec.deps),
+                "automation_condition": spec.automation_condition,
+                "freshness_policy": spec.freshness_policy,
+                "group_name": spec.group_name,
+                "kinds": spec.kinds,
+                "tags": spec.tags,
+                "owners": spec.owners,
+                "description": spec.description,
+                "metadata": sorted(set(spec.metadata) - _COMPONENT_ONLY_METADATA),
+            }
+        for check in assets_def.check_specs:
+            assets[f"{check.asset_key.to_user_string()}:{check.name}"] = {
+                "blocking": check.blocking
+            }
+    return assets
+
+
+def _differences(left: dict[str, Any], right: dict[str, Any]) -> list[str]:
+    found = [f"only one side has {key}" for key in sorted(set(left) ^ set(right))]
+    for key in sorted(set(left) & set(right)):
+        for field, value in left[key].items():
+            if right[key].get(field) != value:
+                found.append(f"{key}: {field}")
+    return found
+
+
+@pytest.fixture(scope="module")
+def pair(built, tmp_path_factory):
+    """Per variant: the component's definitions, and the same fixture's after
+    the eject."""
+
+    cache: dict[str, tuple[Any, OrchestrationFixture, Any]] = {}
+
+    def _pair(name: str):
+        if name not in cache:
+            fixture = built(name)
+            component = load_definitions(fixture)
+            ejected = _copy(fixture, tmp_path_factory.mktemp(f"eject-{name}"))
+            _eject(ejected)
+            cache[name] = (component, ejected, load_definitions(ejected))
+        return cache[name]
+
+    return _pair
+
+
+# the acceptance: the same assets and conditions
+
+
+@pytest.mark.parametrize("variant_name", ["scheduled", "scheduled_error", "versioned"])
+def test_the_ejected_location_has_the_components_assets_and_conditions(
+    pair, variant_name
+):
+    component, _, ejected = pair(variant_name)
+    assert _differences(_signature(component), _signature(ejected)) == []
+
+
+def test_a_module_applying_something_else_is_caught(pair, tmp_path):
+    # The break case: the ejected module with the ignore over unobserved sources
+    # taken out. Every on_cron model's condition then differs, and the
+    # comparison has to say so.
+    component, fixture, _ = pair("scheduled")
+    edited = _copy(fixture, tmp_path)
+    module = next(edited.orchestration_dir.rglob("dex_dbt_assets.py"))
+    text = module.read_text(encoding="utf-8")
+    needle = "return condition if unobserved is None else condition.ignore(unobserved)"
+    assert needle in text
+    module.write_text(text.replace(needle, "return condition"), encoding="utf-8")
+    found = _differences(_signature(component), _signature(load_definitions(edited)))
+    assert "stg_orders: automation_condition" in found
+    assert f"{CHILD_MODEL}: automation_condition" in found
+
+
+def test_an_error_severity_test_blocks_after_the_eject_as_before(pair):
+    component, _, ejected = pair("scheduled_error")
+    for definitions in (component, ejected):
+        checks = {
+            check.name: check.blocking
+            for assets_def in definitions.assets
+            for check in assets_def.check_specs
+        }
+        assert checks[DUPLICATED_KEY_TEST] is True
+
+
+def test_the_ejected_location_materializes(pair):
+    _, _, ejected = pair("scheduled")
+    run = materialize(ejected, ["stg_orders"])
+    assert run.success
+    assert run.materialized == ("stg_orders",)
+
+
+# what the eject leaves
+
+
+def test_the_component_file_is_gone_and_the_project_is_marked(pair):
+    import yaml
+
+    _, fixture, _ = pair("scheduled")
+    assert not fixture.defs_yaml.exists()
+    assert (fixture.defs_yaml.parent / "dex_dbt_assets.py").is_file()
+    marker = yaml.safe_load(
+        (fixture.orchestration_dir / "dex_ejected.yml").read_text(encoding="utf-8")
+    )
+    assert marker["ejected_from"] == "exmergo_dex_core.dagster.DexDbtProjectComponent"
+    assert "diagnosis_sensor" in marker["not_carried"]
+
+
+def test_a_second_eject_is_refused(pair):
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.transform.orchestration_eject import EjectError
+
+    _, fixture, _ = pair("scheduled")
+    with pytest.raises(EjectError) as raised:
+        DexEngine.from_repo(fixture.root).orchestration("eject")
+    assert raised.value.code == "already_ejected"

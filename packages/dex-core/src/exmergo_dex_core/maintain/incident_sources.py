@@ -1197,9 +1197,14 @@ def _graph(root: Path, folder: str) -> tuple[dict[str, Any] | None, str]:
     ``read``, ``absent``, ``several`` (two projects, so neither is read) or
     ``unreadable``."""
 
+    from ..transform.orchestration_eject import MARKER_FILE
     from .dagster_incidents import GRAPH_FILE
 
     base = (root / folder).resolve()
+    if (base / MARKER_FILE).is_file():
+        # The graph file was the Dex component's; after an eject nothing writes
+        # it, so what is left describes a project that no longer loads (#1751).
+        return None, "ejected"
     found: list[Path] = []
     if base.is_dir():
         for current, dirs, files in os.walk(base):
@@ -1276,6 +1281,13 @@ def _dagster(
             f"more than one Dagster graph file is under {orchestration.path}, so "
             "neither was read: a check maps to a dbt test only where one test of "
             "the manifest carries its name"
+        )
+    if graph_status == "ejected":
+        warned.append(
+            f"the orchestration project under {orchestration.path} was ejected "
+            "(dex_ejected.yml), so the Dex component's graph file was not read: a "
+            "check maps to a dbt test only where one test of the manifest carries "
+            "its name"
         )
     built = dagster_history(
         read.runs,
