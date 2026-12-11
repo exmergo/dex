@@ -1,0 +1,699 @@
+"""``transform plan`` derives ``dex_schedule.yml`` in the same plan (#1723).
+
+Where orchestration is on (``orchestration.vendor``) and a plan edits the dbt
+project, the schedule is derived from the project as the plan leaves it
+(:mod:`..orchestration_derivation`), on the static reference index, since a
+plan is not yet applied (#1714), and written as an ``orchestration_yml`` edit
+of ``<orchestration.path>/dex_schedule.yml``. A payload that writes the
+schedule itself is not derived over.
+
+**Hand edits stand.** The file on disk is compared with what Dex last wrote:
+the derivation recorded on the newest applied plan that derived one, else,
+where no plan recorded one (the plans are scratch state, and may be gone), the
+derivation of the tree as it stood before this plan. Per entry, compared as
+text with its line endings, trailing comments and indentation set aside:
+
+- an entry that reads as Dex wrote it is Dex's, and is re-derived, or removed
+  where nothing derives it any more;
+- an entry that reads otherwise is a hand edit: it stands, byte for byte, and
+  is reported under ``data.orchestration.divergences`` where the derivation
+  differs from it;
+- an entry Dex wrote that is gone from the file was removed by hand, and is
+  not put back (with no record of what Dex wrote, nothing shows it was
+  removed, so it is added);
+- an entry nothing derived is a hand-added one, and stands.
+
+The new file is the old one with only Dex's own entries replaced, removed or
+added, so its comments, its other entries and its ``jobs`` keep their bytes;
+the line endings and encoding are the edit kind's. A file whose entries are
+written as one flow sequence, or whose changed entry is a flow mapping, cannot
+be spliced: the derivation is reported and not written. A file the schedule
+reader refuses refuses the plan, and is never overwritten.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+import yaml
+
+from .. import orchestration_derivation as od
+from ..edits import EditOp
+from ..orchestration_schedule import (
+    _MODEL_NAME,
+    _SOURCE_NAME,
+    ScheduleFileError,
+    load_schedule,
+)
+from .plans import EditKind, PlanEdit, PlanError
+
+__all__ = ["ScheduleOutcome", "derive_schedule", "now"]
+
+#: A model's own ``config(enabled=false)``: dbt builds nothing for it.
+_DISABLED_CONFIG = re.compile(
+    r"config\s*\([^)]*\benabled\s*=\s*False\b", re.IGNORECASE | re.DOTALL
+)
+
+#: The connectors whose catalog metadata Dex reads partitioning from.
+PARTITION_METADATA = frozenset({"bigquery"})
+
+
+def now() -> datetime:
+    """The moment the coming year starts from. The one clock read; tests pin it."""
+
+    return datetime.now(UTC)
+
+
+@dataclass
+class ScheduleOutcome:
+    """What deriving gave the plan: the edit (or none), ``data.orchestration``,
+    plan warnings, and the derivation to record on the stored plan."""
+
+    edit: PlanEdit | None
+    report: dict[str, Any]
+    warnings: list[str] = field(default_factory=list)
+    record: dict[str, Any] | None = None
+
+
+def derive_schedule(
+    engine: Any,
+    view: Any,
+    edits: list[PlanEdit],
+    orchestration_edits: list[PlanEdit],
+    *,
+    catalog: Callable[[od.SourceNode], od.PartitionReading] | None = None,
+) -> ScheduleOutcome | None:
+    """The schedule ``edits`` give, as an ``orchestration_yml`` edit, or
+    ``None`` where orchestration is off. Raises :class:`PlanError` where a
+    derived entry would be refused by Dagster (naming the model) or the file
+    on disk does not load."""
+
+    from .orchestration_edits import SCHEDULE_FILE, orchestration_surface
+
+    surface = orchestration_surface(engine.config, engine.require_repo_root("deriving"))
+    if surface is None:
+        return None
+    path = f"{surface.path}/{SCHEDULE_FILE}"
+    if any(e.path == path for e in orchestration_edits):
+        return ScheduleOutcome(
+            edit=None,
+            report={
+                "schedule": path,
+                "derived": False,
+                "reason": "the payload writes the schedule file itself",
+            },
+        )
+
+    settings = _settings(engine)
+    if catalog is None:
+        catalog = _catalog(engine, view)
+    after = _graph(view, edits)
+    derivation = od.derive(after.graph, settings, catalog)
+
+    found = surface.read(path)
+    report: dict[str, Any] = {"schedule": path, "derived": True}
+    warnings = list(derivation.warnings)
+    notes = [*after.notes, *derivation.notes]
+
+    reference_kind, reference, reference_plan = _reference(engine, path)
+    if found is not None:
+        try:
+            on_disk = load_schedule(found.content)
+        except ScheduleFileError as error:
+            raise PlanError(
+                f"{path} does not load, so the derivation does not overwrite it: "
+                f"{error}. Fix the file, or plan it yourself as an orchestration_yml "
+                "edit"
+            ) from None
+        if reference is None:
+            reference_kind = "tree_before_plan"
+            baseline = od.derive(_graph(view, []).graph, settings, catalog)
+            reference = {
+                e.identity: _normalized("\n".join(e.lines()))
+                for e in baseline.entries
+            }
+    else:
+        on_disk = None
+        reference_kind = "no_file"
+
+    report["reference"] = {"kind": reference_kind}
+    if reference_plan is not None:
+        report["reference"]["plan_id"] = reference_plan
+
+    refused = [
+        message
+        for name, message in derivation.refused.items()
+        if not _hand_kept(on_disk, reference, ("model", name))
+    ]
+    if refused:
+        raise PlanError(
+            "the derived schedule would hold entries Dagster refuses: "
+            + "; ".join(refused)
+        )
+
+    if on_disk is None:
+        new_text = derivation.text()
+        rows = [
+            _row(entry, derivation, "added")
+            for entry in derivation.entries
+        ]
+        divergences: list[dict[str, Any]] = []
+        unwritten = None
+    else:
+        assert found is not None and reference is not None
+        new_text, rows, divergences, unwritten = _splice(
+            found.content,
+            on_disk,
+            reference,
+            derivation,
+            record=reference_kind == "last_plan",
+        )
+
+    report["entries"] = sorted(rows, key=_row_order)
+    report["divergences"] = divergences
+    if notes:
+        report["notes"] = notes
+    if divergences:
+        warnings.append(
+            f"{path}: {len(divergences)} entr"
+            + ("y" if len(divergences) == 1 else "ies")
+            + " edited by hand stand"
+            + ("s" if len(divergences) == 1 else "")
+            + " and differ from what the declarations give; listed under "
+            "data.orchestration.divergences"
+        )
+    for divergence in divergences:
+        if divergence["derived"] is None and divergence.get("kind") == "model":
+            warnings.append(
+                f"{path}: the hand-kept entry for model {divergence['name']} names "
+                "a model the project no longer schedules; the Dex component "
+                "refuses to load an entry naming a model the manifest lacks"
+            )
+    edit: PlanEdit | None = None
+    if unwritten is not None:
+        report["written"] = False
+        warnings.append(
+            f"{path}: the derived changes are not written, since {unwritten}; "
+            "they are listed under data.orchestration.entries"
+        )
+    elif found is None or new_text != found.content:
+        edit = PlanEdit(
+            path=path,
+            kind=EditKind.ORCHESTRATION_YML,
+            op=EditOp.UPSERT,
+            new_content=new_text,
+        )
+        report["written"] = True
+    else:
+        report["written"] = False
+    return ScheduleOutcome(
+        edit=edit,
+        report=report,
+        warnings=warnings,
+        record={"schedule": path, "derived": derivation.text()},
+    )
+
+
+# --- what the derivation reads ----------------------------------------------------
+
+
+def _settings(engine: Any) -> od.Settings:
+    orchestration = engine.config.orchestration
+    connector = engine.connector or engine.config.connector
+    problem = od.zone_problem(orchestration.default_schedule.tz)
+    if problem is not None:
+        raise PlanError(f"orchestration.default_schedule.tz: {problem}")
+    return od.Settings(
+        lead_seconds=orchestration.deadline_lead_seconds,
+        default_cron=orchestration.default_schedule.cron,
+        default_tz=orchestration.default_schedule.tz,
+        now=now(),
+        partition_metadata=connector in PARTITION_METADATA,
+    )
+
+
+def _catalog(
+    engine: Any, view: Any
+) -> Callable[[od.SourceNode], od.PartitionReading]:
+    """Each source's partitioning from the connector's catalog, read once and
+    only where a rung needs it. A read that fails is ``unreadable``."""
+
+    readings: dict[str, od.PartitionReading] = {}
+    opened: list[Any] = []
+
+    def read(source: od.SourceNode) -> od.PartitionReading:
+        if source.relation is None:
+            return od.PartitionReading(status="missing")
+        if source.relation in readings:
+            return readings[source.relation]
+        try:
+            if not opened:
+                opened.append(engine._adapter("transform plan"))
+            adapter = opened[0]
+            reader = getattr(adapter, "partitioning", None)
+            if reader is None:
+                reading = od.PartitionReading(status="unreadable")
+            else:
+                raw = reader(source.relation)
+                reading = od.PartitionReading(
+                    status=str(raw.get("status", "unreadable")),
+                    partition_kind=raw.get("partition_kind"),
+                    partitioned_on=raw.get("partitioned_on"),
+                    clustered_on=tuple(raw.get("clustered_on") or ()),
+                )
+        except Exception:  # noqa: BLE001 - any failure is an unreadable catalog
+            reading = od.PartitionReading(status="unreadable")
+        readings[source.relation] = reading
+        return reading
+
+    return read
+
+
+@dataclass
+class _Read:
+    graph: od.ProjectGraph
+    notes: list[str]
+
+
+def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
+    """The project ``edits`` leave, as the derivation reads it: models by node
+    id (a version by its label), sources, and each node's children, ephemeral
+    models contracted and disabled ones left out."""
+
+    from .. import graph_check
+    from ..dbt_project import node_files
+    from .commands import _post_change_index
+    from .declarations import post_change_files
+
+    index = _post_change_index(view, edits)
+    files = post_change_files(view, edits)
+    side = graph_check.from_index(index)
+    manifest = getattr(view, "manifest", None) or None
+    ephemeral, _limits = graph_check.ephemeral_nodes(index, None)
+    if manifest is not None:
+        from_manifest, _ = graph_check.ephemeral_nodes(index, manifest)
+        ephemeral |= from_manifest
+    graph_check.contract_ephemeral(side, ephemeral, keep=set())
+
+    disabled = _disabled(index, node_files(index.view), files, manifest)
+    notes: list[str] = []
+    models: dict[str, od.ModelNode] = {}
+    for key, (node_id, kind, _scope) in sorted(side.nodes.items()):
+        if kind != "model" or key in disabled:
+            continue
+        if not _MODEL_NAME.fullmatch(node_id):
+            notes.append(
+                f"model {node_id}: the schedule file cannot name it, so it has no entry"
+            )
+            continue
+        models[node_id] = od.ModelNode(
+            name=node_id, declared=_declared(files, node_id, notes)
+        )
+    sources = _sources(files, manifest, view)
+    children: dict[str, set[str]] = {}
+    for parent, child, _kind in side.edges:
+        if child in models and (parent in models or parent in sources):
+            children.setdefault(parent, set()).add(child)
+    return _Read(
+        graph=od.ProjectGraph(
+            models=models,
+            sources={n: s for n, s in sources.items() if _SOURCE_NAME.fullmatch(n)},
+            children={k: frozenset(v) for k, v in children.items()},
+        ),
+        notes=notes,
+    )
+
+
+def _disabled(
+    index: Any, nodes: Mapping[str, Any], files: Mapping[str, str], manifest: Any
+) -> set[str]:
+    """Node ids, case-folded, that dbt builds nothing for: a model's own
+    ``config(enabled=false)``, a YAML entry's ``config: {enabled: false}``, and
+    the manifest's ``disabled`` section where one was read."""
+
+    from ..dbt_project import node_name
+    from ..node_ids import manifest_node_label
+
+    found: set[str] = set()
+    for path, source in nodes.items():
+        content = files.get(path, getattr(source, "content", ""))
+        if _DISABLED_CONFIG.search(content or ""):
+            label = index.version_label_of_file(path) or node_name(path)
+            found.add(label.lower())
+    for path, text in files.items():
+        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
+            continue
+        try:
+            parsed = yaml.safe_load(text)
+        except yaml.YAMLError:
+            continue
+        listed = parsed.get("models") if isinstance(parsed, dict) else None
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                continue
+            config = entry.get("config")
+            if isinstance(config, dict) and config.get("enabled") is False:
+                found.add(entry["name"].lower())
+    if isinstance(manifest, Mapping):
+        for unique_id, nodes_of in (manifest.get("disabled") or {}).items():
+            for node in nodes_of if isinstance(nodes_of, list) else []:
+                if isinstance(node, Mapping) and node.get("resource_type") == "model":
+                    found.add(manifest_node_label(str(unique_id), dict(node)).lower())
+    return found
+
+
+def _declared(
+    files: Mapping[str, str], label: str, notes: list[str]
+) -> tuple[od.Declared, ...]:
+    """The freshness declarations of one model's columns, as the plan leaves
+    its YAML. A block the declaration grammar refuses is named and left out."""
+
+    from ..semantic_declarations import Freshness
+    from .drafting import read_declared
+
+    stated = read_declared(files, label)
+    out: list[od.Declared] = []
+    for column, declared in sorted((stated.get("columns") or {}).items()):
+        raw = declared.get("freshness") if isinstance(declared, dict) else None
+        if raw is None:
+            continue
+        try:
+            freshness = Freshness.model_validate(raw)
+        except ValueError:
+            notes.append(
+                f"model {label}: the freshness declared on {column} does not read "
+                "as a declaration, so it gives no entry"
+            )
+            continue
+        basis = getattr(freshness.basis, "value", str(freshness.basis))
+        if freshness.deadline is not None:
+            hour, minute = (int(p) for p in freshness.deadline.split(":"))
+            out.append(
+                od.Declared(
+                    kind="deadline",
+                    column=str(column),
+                    basis=basis,
+                    deadline=(hour, minute),
+                    timezone=freshness.timezone,
+                    days=tuple(freshness.days) if freshness.days else None,
+                )
+            )
+        if freshness.max_lag_seconds is not None:
+            out.append(
+                od.Declared(
+                    kind="lag",
+                    column=str(column),
+                    basis=basis,
+                    lag_seconds=int(freshness.max_lag_seconds),
+                )
+            )
+    return tuple(out)
+
+
+def _sources(
+    files: Mapping[str, str], manifest: Any, view: Any
+) -> dict[str, od.SourceNode]:
+    """Every source table the project's YAML declares, with its
+    ``loaded_at_field`` (the table's, else the source's) and its relation."""
+
+    found: dict[str, od.SourceNode] = {}
+    manifest_relations: dict[str, str] = {}
+    if isinstance(manifest, Mapping):
+        for node in (manifest.get("sources") or {}).values():
+            if isinstance(node, Mapping) and isinstance(node.get("relation_name"), str):
+                key = f"{node.get('source_name')}.{node.get('name')}"
+                manifest_relations[key] = node["relation_name"].replace("`", "").replace(
+                    '"', ""
+                )
+    for path in sorted(files):
+        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
+            continue
+        try:
+            parsed = yaml.safe_load(files[path])
+        except yaml.YAMLError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        for source in parsed.get("sources") or []:
+            if not isinstance(source, dict) or not isinstance(source.get("name"), str):
+                continue
+            source_field = _loaded_at(source)
+            for table in source.get("tables") or []:
+                if not isinstance(table, dict) or not isinstance(table.get("name"), str):
+                    continue
+                name = f"{source['name']}.{table['name']}"
+                if name in found:
+                    continue
+                relation = manifest_relations.get(name) or _relation(source, table)
+                found[name] = od.SourceNode(
+                    name=name,
+                    loaded_at_field=_loaded_at(table) or source_field,
+                    relation=relation,
+                )
+    return found
+
+
+def _loaded_at(block: Mapping[str, Any]) -> str | None:
+    config = block.get("config") if isinstance(block.get("config"), Mapping) else {}
+    freshness = (
+        block.get("freshness") if isinstance(block.get("freshness"), Mapping) else {}
+    )
+    for named in (
+        block.get("loaded_at_field"),
+        config.get("loaded_at_field"),
+        freshness.get("loaded_at_field"),
+    ):
+        if isinstance(named, str) and named.strip():
+            return named.strip()
+    return None
+
+
+def _relation(source: Mapping[str, Any], table: Mapping[str, Any]) -> str | None:
+    """``database.schema.identifier`` as the source's YAML writes it, where it
+    names a database; the catalog is read only for a relation named whole."""
+
+    database = source.get("database") or source.get("project")
+    schema = source.get("schema") or source.get("dataset") or source.get("name")
+    identifier = table.get("identifier") or table.get("name")
+    if not all(isinstance(p, str) and p for p in (database, schema, identifier)):
+        return None
+    return f"{database}.{schema}.{identifier}"
+
+
+def _reference(
+    engine: Any, path: str
+) -> tuple[str, dict[tuple[str, str], str] | None, str | None]:
+    """What Dex last wrote: the derivation on the newest applied plan that
+    recorded one, per entry. ``None`` where no plan recorded one."""
+
+    with contextlib.suppress(Exception):
+        store = engine.require_full_store("reading the last derived schedule")
+        applied = [
+            plan
+            for plan in store.list_plans()
+            if plan.applied_at is not None
+            and isinstance(plan.orchestration, dict)
+            and plan.orchestration.get("schedule") == path
+            and isinstance(plan.orchestration.get("derived"), str)
+        ]
+        if applied:
+            newest = max(applied, key=lambda p: (p.applied_at, p.created_at))
+            text = newest.orchestration["derived"]
+            with contextlib.suppress(ScheduleFileError):
+                return (
+                    "last_plan",
+                    {
+                        (e.kind, e.name): _normalized(e.text)
+                        for e in load_schedule(text).entries
+                    },
+                    newest.plan_id,
+                )
+    return "tree_before_plan", None, None
+
+
+# --- the splice -------------------------------------------------------------------
+
+
+def _normalized(text: str) -> str:
+    """An entry's text as compared: no BOM, LF, no trailing whitespace, no
+    trailing blank or comment lines, its dash moved to column 0."""
+
+    lines = text.replace("﻿", "").replace("\r\n", "\n").split("\n")
+    lines = [line.rstrip() for line in lines]
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    if not lines:
+        return ""
+    dash = len(lines[0]) - len(lines[0].lstrip())
+    return "\n".join(
+        line[dash:] if line[:dash].strip() == "" else line.lstrip() for line in lines
+    )
+
+
+def _hand_kept(
+    on_disk: Any, reference: Mapping[tuple[str, str], str] | None, identity: tuple
+) -> bool:
+    if on_disk is None:
+        return False
+    for entry in on_disk.entries:
+        if (entry.kind, entry.name) == identity:
+            return _normalized(entry.text) != (reference or {}).get(identity)
+    return False
+
+
+def _row(entry: od.Entry, derivation: od.Derivation, status: str) -> dict[str, Any]:
+    extra = derivation.rows.get(entry.identity, {})
+    row = {**entry.row(), "status": status}
+    for key in ("notes", "warnings"):
+        if extra.get(key):
+            row[key] = list(extra[key])
+    for key in ("carried", "consumers", "probe_reason"):
+        if extra.get(key):
+            row[key] = extra[key]
+    if extra.get("not_carried"):
+        row["not_carried_detail"] = extra["not_carried"]
+    return row
+
+
+def _row_order(row: Mapping[str, Any]) -> tuple[int, str]:
+    return (0 if "model" in row else 1, str(row.get("model") or row.get("source")))
+
+
+def _splice(
+    content: str,
+    on_disk: Any,
+    reference: Mapping[tuple[str, str], str],
+    derivation: od.Derivation,
+    *,
+    record: bool,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """The file with Dex's own entries brought up to the derivation, its rows,
+    its divergences, and why it could not be written (or ``None``)."""
+
+    derived = {e.identity: e for e in derivation.entries}
+    lines = content.split("\n")
+    disk = {(e.kind, e.name): e for e in on_disk.entries}
+    replace: dict[tuple[str, str], od.Entry] = {}
+    remove: list[tuple[str, str]] = []
+    add: list[od.Entry] = []
+    rows: list[dict[str, Any]] = []
+    divergences: list[dict[str, Any]] = []
+
+    for identity in sorted(set(disk) | set(derived)):
+        entry = derived.get(identity)
+        written = disk.get(identity)
+        mine = reference.get(identity)
+        rendered = "\n".join(entry.lines()) if entry is not None else None
+        if written is not None:
+            text = _normalized(written.text)
+            if rendered is not None and text == rendered:
+                rows.append(_row(entry, derivation, "unchanged"))  # type: ignore[arg-type]
+            elif mine is not None and text == mine:
+                if entry is None:
+                    remove.append(identity)
+                else:
+                    replace[identity] = entry
+                    rows.append(_row(entry, derivation, "changed"))
+            else:
+                reason = "edited" if mine is not None else "added"
+                if entry is None:
+                    reason = "not_derived" if mine is None else "edited"
+                divergences.append(
+                    {
+                        "kind": identity[0],
+                        "name": identity[1],
+                        "line": written.line,
+                        "reason": reason,
+                        "derived": entry.row() if entry is not None else None,
+                    }
+                )
+                if entry is not None:
+                    rows.append(_row(entry, derivation, "hand_edit_stands"))
+        elif entry is not None:
+            if record and mine is not None:
+                divergences.append(
+                    {
+                        "kind": identity[0],
+                        "name": identity[1],
+                        "line": None,
+                        "reason": "removed",
+                        "derived": entry.row(),
+                    }
+                )
+                rows.append(_row(entry, derivation, "hand_removal_stands"))
+            else:
+                add.append(entry)
+                rows.append(_row(entry, derivation, "added"))
+
+    if not (replace or remove or add):
+        return content, rows, divergences, None
+
+    root = yaml.compose(content, Loader=yaml.SafeLoader)
+    entries_node = None
+    entries_key = None
+    for key_node, value in getattr(root, "value", []) or []:
+        if getattr(key_node, "value", None) == "entries":
+            entries_key, entries_node = key_node, value
+    if isinstance(entries_node, yaml.SequenceNode) and entries_node.flow_style and (
+        entries_node.value
+    ):
+        return content, rows, divergences, (
+            "its entries are written as one flow sequence, which a derivation "
+            "cannot splice into"
+        )
+    for identity in [*replace, *remove]:
+        if disk[identity].text.lstrip().startswith("{"):
+            return content, rows, divergences, (
+                f"the entry for {identity[0]} {identity[1]} is a flow mapping, "
+                "which a derivation cannot splice into"
+            )
+
+    # (first line index, line count, replacement lines), applied bottom up.
+    operations: list[tuple[int, int, list[str]]] = []
+    for identity in [*replace, *remove]:
+        written = disk[identity]
+        first = written.line - 1
+        count = _content_lines(written.text)
+        indent = len(lines[first]) - len(lines[first].lstrip())
+        new = (
+            [" " * indent + line for line in replace[identity].lines()]
+            if identity in replace
+            else []
+        )
+        operations.append((first, count, new))
+    if add:
+        if on_disk.entries:
+            last = max(on_disk.entries, key=lambda e: e.line)
+            at = last.line - 1 + _content_lines(last.text)
+            indent = len(lines[last.line - 1]) - len(lines[last.line - 1].lstrip())
+            new = [" " * indent + line for e in add for line in e.lines()]
+            operations.append((at, 0, new))
+        else:
+            new = ["  " + line for e in add for line in e.lines()]
+            if entries_key is not None:
+                at = entries_key.start_mark.line
+                prefix = lines[at][: entries_key.start_mark.column]
+                operations.append((at, 1, [f"{prefix}entries:", *new]))
+            else:
+                at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
+                operations.append((at, 0, ["entries:", *new]))
+    for first, count, new in sorted(operations, key=lambda op: op[0], reverse=True):
+        lines[first : first + count] = new
+    return "\n".join(lines), rows, divergences, None
+
+
+def _content_lines(text: str) -> int:
+    """How many lines of an entry's text are the entry's own: its trailing
+    blank and comment lines belong to what follows."""
+
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    return max(len(lines), 1)

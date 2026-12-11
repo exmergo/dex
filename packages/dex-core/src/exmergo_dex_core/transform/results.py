@@ -132,6 +132,11 @@ class PlanResult(Result):
     # project on both values, the producers of the governed columns, and what
     # could not be judged. Absent when the plan carries no toggle.
     toggle: dict[str, Any] | None = None
+    # The schedule derived from the declarations (#1723): the file, what Dex
+    # last wrote it compared with, one row per entry with its status and
+    # notes, and the hand edits that stand (`divergences`). Absent where
+    # orchestration is off or the plan edits no dbt file.
+    orchestration: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
         """The plan envelope's ``data``, carrying each optional section only where it
@@ -170,6 +175,8 @@ class PlanResult(Result):
             payload["monitors"] = self.monitors
         if self.pii_tags is not None:
             payload["pii_tags"] = self.pii_tags
+        if self.orchestration is not None:
+            payload["orchestration"] = self.orchestration
         if self.defined is not None:
             payload["defined"] = self.defined
         if self.updated is not None:
