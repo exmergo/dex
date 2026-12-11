@@ -29,15 +29,19 @@ own loader before it is stored:
    honours them; it is no network sandbox, and a client that opens its own
    connection is not stopped. It runs
    under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
-   past it.
+   past it, or when the plan is interrupted. A file the plan edits that
+   changes while the load runs refuses the plan, naming it.
 3. **A load that fails** refuses the plan with the component's own reason
    (a ``DexComponentError``'s message), never Dagster's stack trace. A failure
    outside the component is refused with a short reason naming the file and
    the exception's type; its message is withheld, since it is the team's code
    and may hold anything.
 4. **A load that succeeds** leaves the graph file the Dex component wrote in
-   the copy. It is read as a :class:`~..graph_check.GraphFile` and compared
-   with the index of the copy through :func:`~..graph_check.compare_project`.
+   the copy. Where it names ``dex_schedule.yml`` and that file's digest as
+   what the component applied, it is read as a
+   :class:`~..graph_check.GraphFile` and compared, with the manifest the
+   load wrote in the copy, with the index of the copy through
+   :func:`~..graph_check.compare_project`.
    Each edge one side holds and the other does not, each edge an endpoint of
    which names no node (a versioned model's bare name), each node one side
    lists alone and each kind the two disagree on is listed under
@@ -47,7 +51,8 @@ own loader before it is stored:
    it would be derived on one graph and run on the other.
 
 Where no graph file is written (an ejected location, which writes none; the
-plain ``dagster_dbt.DbtProjectComponent``; a write that failed), the comparison
+plain ``dagster_dbt.DbtProjectComponent``; a write that failed), or it was built
+from another schedule file (``schedule_mismatch``), the comparison
 is reported ``not_checked`` with its reason, and never refuses.
 """
 
@@ -55,6 +60,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -287,7 +293,7 @@ class _Copier:
             elif entry.is_dir():
                 self.copy(entry, target, seen)
             elif entry.is_file():
-                shutil.copyfile(entry, target)
+                shutil.copy2(entry, target)
 
     def _copy_link(self, link: Path, target: Path, seen: frozenset[Path]) -> None:
         """A link as what it points at, where that is inside the repository;
@@ -311,7 +317,7 @@ class _Copier:
         if pointed.is_dir():
             self.copy(pointed, target, seen)
         elif pointed.is_file():
-            shutil.copyfile(pointed, target)
+            shutil.copy2(pointed, target)
 
 
 def _outer_folders(folders: Iterable[str]) -> list[str]:
@@ -342,6 +348,25 @@ def _refuse_linked_folder(repo: Path, folder: str) -> None:
                 f"'{PurePosixPath(folder).as_posix()}' leads out of the repository "
                 "through a link, so the copy the load reads cannot hold it"
             )
+
+
+def _followed_link(repo: Path, dbt_relative: str, relative: str) -> str | None:
+    """Where apply's write lands when the edited path is a link inside the
+    repository: the repository-relative path of the file it names, or
+    ``None`` where the path is no link, or the link leaves the repository or
+    enters a folder the copy leaves out (apply's own checks refuse those)."""
+
+    given = repo / dbt_relative / relative
+    try:
+        resolved = given.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == given.absolute() or not _inside(resolved, repo):
+        return None
+    parts = resolved.relative_to(repo).parts
+    if any(_skipped(part) for part in parts):
+        return None
+    return PurePosixPath(*parts).as_posix()
 
 
 def _write_into(root: Path, relative: str, content: str | None) -> None:
@@ -415,6 +440,10 @@ def post_plan_copy(
                 content = None if edit.op is EditOp.DELETE else edit.new_content
                 try:
                     _write_into(base, edit.path, content)
+                    if content is not None and base is dbt_copy:
+                        followed = _followed_link(repo, dbt_relative, edit.path)
+                        if followed is not None:
+                            _write_into(root, followed, content)
                 except OSError as error:
                     raise PlanError(
                         f"'{edit.path}' could not be written into the copy the "
@@ -449,8 +478,16 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
     """The load's environment: this process's, less Dex's own pins, with the
     location importable, its own Dagster home and no telemetry."""
 
+    from .build import _CHILD_ENV_WITHHELD
+
     dropped = {*PINNED_VARIABLES, *DBT_PATH_VARIABLES}
-    env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}
+    # By exact spelling too: `motherduck_token` is withheld as itself.
+    withheld = set(_CHILD_ENV_WITHHELD)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in dropped and k not in withheld and k.upper() not in withheld
+    }
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = os.pathsep.join(
         [str(location / "src"), *([existing] if existing else [])]
@@ -478,16 +515,31 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
 def _kill_tree(process: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
         system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
-        with contextlib.suppress(OSError):
-            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
-                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-    else:
+        try:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                    [
+                        str(system / "taskkill.exe"),
+                        "/F",
+                        "/T",
+                        "/PID",
+                        str(process.pid),
+                    ],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+        finally:
+            _kill_and_reap(process)
+        return
+    try:
         with contextlib.suppress(OSError):
             os.killpg(process.pid, signal.SIGKILL)
+    finally:
+        _kill_and_reap(process)
+
+
+def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
     with contextlib.suppress(OSError):
         process.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):
@@ -527,6 +579,12 @@ def run_load(location: Path, scratch: Path, *, timeout: float) -> LoadOutcome:
         except subprocess.TimeoutExpired:
             _kill_tree(process)
             return LoadOutcome(returncode=None, timed_out=True, output=output)
+        except BaseException:
+            # Interrupted (Ctrl-C, a signal): on POSIX the load sits in a
+            # session of its own, so nothing else stops it before the copy
+            # it reads is removed.
+            _kill_tree(process)
+            raise
         if os.name != "nt":
             # A code server or dbt the load left running holds the copy open.
             with contextlib.suppress(OSError):
@@ -653,6 +711,9 @@ def component_graph(document: Mapping[str, Any]) -> Any:
     sources = document.get("sources")
     if not isinstance(assets, list) or not isinstance(sources, list):
         raise GraphFileError("the component's graph file holds no assets and sources")
+    schedule = document.get("schedule")
+    if schedule is not None and not isinstance(schedule, Mapping):
+        raise GraphFileError("the component's graph file's 'schedule' is not a mapping")
     by_key: dict[str, str] = {}
     for item in [*assets, *sources]:
         if (
@@ -676,6 +737,8 @@ def component_graph(document: Mapping[str, Any]) -> Any:
         if kind is None:
             continue
         deps = item.get("deps") or []
+        if not isinstance(deps, list):
+            raise GraphFileError("an asset's 'deps' in the graph file is not a list")
         nodes.append(
             GraphNode(
                 unique_id,
@@ -686,7 +749,7 @@ def component_graph(document: Mapping[str, Any]) -> Any:
     return GraphFile(
         project=None,
         writer="exmergo_dex_core.dagster.DexDbtProjectComponent",
-        generated_at=str((document.get("schedule") or {}).get("sha256") or "load"),
+        generated_at=str((schedule or {}).get("sha256") or "load"),
         nodes=tuple(nodes),
     )
 
@@ -849,9 +912,17 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
         return _not_checked(
             "graph_unreadable", f"the {GRAPH_FILE} the load wrote does not read"
         )
+    schedule_file = copy.root / schedule_path
+    if not _built_from(document, schedule_file):
+        return _not_checked(
+            "schedule_mismatch",
+            f"the {GRAPH_FILE} the load wrote was built from a schedule other than "
+            f"{schedule_path} (the component names another file), so its "
+            "downstream entries are not the ones read here",
+        )
 
     view = load_project(copy.dbt_dir, read_manifest=False)
-    manifest = graph_check._optional_manifest(copy.dbt_dir)
+    manifest, manifest_limit = _copy_manifest(copy.dbt_dir)
     found = graph_check.compare_project(view, manifest=manifest, graph=graph)
     rows = graph_disagreements(found)
 
@@ -861,7 +932,6 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
         ids = ids.merge(NodeIds.from_manifest(manifest))
     index_side = graph_check.from_index(ReferenceIndex(view))
     graph_side = graph_check.from_graph_file(graph, ids)
-    schedule_file = copy.root / schedule_path
     try:
         text = schedule_file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -885,8 +955,9 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
         },
         "graph_disagreements": rows,
     }
-    if found.limits:
-        report["graph_check"]["limits"] = list(found.limits)
+    limits = list(found.limits) + ([manifest_limit] if manifest_limit else [])
+    if limits:
+        report["graph_check"]["limits"] = limits
     warnings: list[str] = []
     if rows:
         warnings.append(
@@ -895,6 +966,50 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
             "downstream entry; listed under data.orchestration.graph_disagreements"
         )
     return LoadCheck(report=report, warnings=warnings)
+
+
+def _copy_manifest(dbt_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """The manifest the load's own parse wrote inside the copy: the project's
+    ``target-path`` with no environment override (the load ran without one),
+    else ``target``. ``None``, with why, where there is none to read."""
+
+    from .artifact_runtime import _yml_target_path
+
+    configured = _yml_target_path(dbt_dir)
+    if not configured or "{{" in configured or "{%" in configured:
+        configured = "target"
+    folder = Path(configured).expanduser()
+    if folder.is_absolute():
+        return None, (
+            "the project's target-path is absolute, so the manifest the load "
+            "wrote is not in the copy; compared with no manifest"
+        )
+    path = dbt_dir / folder / "manifest.json"
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, (
+            "the load left no manifest in the copy; compared with no manifest"
+        )
+    if not isinstance(loaded, dict):
+        return None, "the copy's manifest is not an object; compared with none"
+    return loaded, None
+
+
+def _built_from(document: Mapping[str, Any], schedule_file: Path) -> bool:
+    """Whether the graph file names ``schedule_file`` as what the component
+    applied: the same file name, and the digest of its bytes."""
+
+    recorded = document.get("schedule")
+    if not isinstance(recorded, Mapping):
+        return False
+    try:
+        digest = hashlib.sha256(schedule_file.read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return (
+        recorded.get("file") == schedule_file.name and recorded.get("sha256") == digest
+    )
 
 
 def _is_dg_project(location: Path) -> bool:
@@ -933,6 +1048,31 @@ def _holds_component(location: Path, component_type: str) -> bool:
 
 
 # --- the check ----------------------------------------------------------------------
+
+
+def _edited_digests(
+    repo_root: Path,
+    dbt_dir: Path,
+    dbt_edits: Sequence[PlanEdit],
+    orchestration_edits: Sequence[PlanEdit],
+) -> dict[str, str | None]:
+    """Each file the plan edits, by its repository-relative path: the digest
+    of its bytes, or ``None`` where it is absent."""
+
+    repo = Path(repo_root)
+    out: dict[str, str | None] = {}
+    places = [(Path(dbt_dir) / e.path, e.path) for e in dbt_edits]
+    places += [(repo / e.path, e.path) for e in orchestration_edits]
+    for place, edited in places:
+        try:
+            name = place.absolute().relative_to(repo.absolute()).as_posix()
+        except ValueError:
+            name = edited
+        try:
+            out[name] = hashlib.sha256(place.read_bytes()).hexdigest()
+        except OSError:
+            out[name] = None
+    return out
 
 
 def _require_dagster(path: str) -> None:
@@ -981,6 +1121,11 @@ def check_code_location(
     _require_dagster(path)
     repo_root = Path(engine.require_repo_root("loading the code location"))
     dbt_dir = Path(engine.project_dir())
+    # The window the load opens: a file the plan edits that changes between
+    # the copy and the end of the load would be pinned by `_make_plan` as it
+    # then reads, though the load read the earlier text. The gap from the
+    # plan's first read to the copy is older than this check (#1825).
+    before = _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
     schedule_path = f"{path}/{SCHEDULE_FILE}"
     with post_plan_copy(
         repo_root, dbt_dir, path, dbt_edits, orchestration_edits
@@ -996,6 +1141,14 @@ def check_code_location(
         outcome = run_load(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
+        after = _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
+        moved = sorted(name for name in before if before[name] != after.get(name))
+        if moved:
+            raise CodeLocationLoadError(
+                f"{', '.join(moved)} changed while the code location was loading, "
+                "so the load read an earlier text than the plan would pin; the plan "
+                "is not stored. Plan again"
+            )
         if outcome.timed_out:
             raise CodeLocationLoadError(
                 f"the code location at {path} did not load within the "

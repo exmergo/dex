@@ -13,6 +13,7 @@ refused, and one built to hold it, which must pass.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -76,12 +77,16 @@ def _asset(key: str, unique_id: str | None, deps=()) -> dict:
     return {"key": key, "unique_id": unique_id, "deps": list(deps)}
 
 
+#: The stand-in writes the digest of the schedule the load read here.
+AS_LOADED = "as-loaded"
+
+
 def _graph(assets, sources=("orders", "items")) -> dict:
     """The graph file the Dex component writes, for this repository."""
 
     return {
         "version": 1,
-        "schedule": {"file": "dex_schedule.yml", "sha256": "0" * 64},
+        "schedule": {"file": "dex_schedule.yml", "sha256": AS_LOADED},
         "ignored_sources": [],
         "assets": list(assets),
         "sources": [
@@ -121,6 +126,8 @@ class _Load:
         self.manifest = manifest
         self.calls: list[Path] = []
         self.seen: dict[str, str | None] = {}
+        #: Run while the load runs, as a teammate's save would be.
+        self.during = None
 
     def __call__(self, location: Path, scratch: Path, *, timeout: float):
         self.calls.append(location)
@@ -135,10 +142,18 @@ class _Load:
         self.seen["files"] = "\n".join(
             sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
         )
+        if self.during is not None:
+            self.during()
         if self.graph is not None and self.returncode == 0:
-            (location / olc.GRAPH_FILE).write_text(
-                json.dumps(self.graph), encoding="utf-8"
-            )
+            graph = json.loads(json.dumps(self.graph))
+            recorded = graph.get("schedule")
+            if isinstance(recorded, dict) and recorded.get("sha256") == AS_LOADED:
+                recorded["sha256"] = (
+                    hashlib.sha256(schedule.read_bytes()).hexdigest()
+                    if schedule.is_file()
+                    else "0" * 64
+                )
+            (location / olc.GRAPH_FILE).write_text(json.dumps(graph), encoding="utf-8")
         if self.manifest is not None:
             target = root / "analytics" / "target"
             target.mkdir(parents=True, exist_ok=True)
@@ -150,6 +165,10 @@ class _Load:
         return olc.LoadOutcome(
             returncode=self.returncode, timed_out=False, output=output
         )
+
+
+#: The real dependency gate, before any fixture replaces it.
+REQUIRE_DAGSTER = olc._require_dagster
 
 
 @pytest.fixture
@@ -240,8 +259,31 @@ def test_with_the_extra_present_the_same_plan_is_stored(tmp_path, monkeypatch, l
     from exmergo_dex_core import dagster_dependency
 
     root = _repo(tmp_path, monkeypatch)
+    # The real gate, not the fixture's no-op: every distribution present and
+    # a dg beside the interpreter.
+    monkeypatch.setattr(olc, "_require_dagster", REQUIRE_DAGSTER)
     monkeypatch.setattr(dagster_dependency, "missing_distributions", lambda: [])
+    dg = tmp_path / "bin" / ("dg.exe" if os.name == "nt" else "dg")
+    dg.parent.mkdir()
+    dg.write_text("", "utf-8")
+    monkeypatch.setattr(olc, "dg_executable", lambda: dg)
     assert _plan(root, MART_EDIT).plan_id
+    assert len(load.calls) == 1
+
+
+def test_with_no_dg_beside_the_interpreter_the_real_gate_refuses(
+    tmp_path, monkeypatch, load
+):
+    from exmergo_dex_core import dagster_dependency
+
+    root = _repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(olc, "_require_dagster", REQUIRE_DAGSTER)
+    monkeypatch.setattr(dagster_dependency, "missing_distributions", lambda: [])
+    monkeypatch.setattr(olc, "dg_executable", lambda: tmp_path / "no" / "dg")
+    with pytest.raises(DagsterDependencyError) as raised:
+        _plan(root, MART_EDIT)
+    assert "--no-parse" in str(raised.value)
+    assert load.calls == []
 
 
 def test_a_location_with_no_dagster_project_is_refused_by_name(
@@ -722,6 +764,18 @@ def test_a_load_past_its_cap_is_stopped_with_the_tree_it_started(tmp_path, monke
 
 
 def _alive(pid: int) -> bool:
+    """Whether ``pid`` is still running, polled for up to ten seconds: a
+    missing process, or one that is only a zombie, is stopped."""
+
+    deadline = time.monotonic() + 10
+    while _running(pid):
+        if time.monotonic() > deadline:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _running(pid: int) -> bool:
     if os.name == "nt":
         listed = subprocess.run(  # noqa: S603 - a fixed argv and a pid
             ["tasklist", "/FI", f"PID eq {pid}"],  # noqa: S607
@@ -734,8 +788,19 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
-    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    return stat.split()[2] != "Z"
+    if Path("/proc").is_dir():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return stat.rsplit(")", 1)[-1].split()[0] != "Z"
+    state = subprocess.run(  # noqa: S603 - a fixed argv and a pid
+        ["ps", "-o", "stat=", "-p", str(pid)],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
 
 def test_a_load_within_its_cap_finishes(tmp_path, monkeypatch):
@@ -769,13 +834,18 @@ def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
     monkeypatch.setenv("PYTHONPATH", "elsewhere")
     monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "real_target"))
     monkeypatch.setenv("DBT_LOG_PATH", str(tmp_path / "real_logs"))
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", "not-a-real-token")
+    monkeypatch.setenv("CLICKHOUSE_CLOUD_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("DEX_TEST_KEPT_CREDENTIAL", "kept")
     seen = tmp_path / "seen.json"
     _stand_in(
         tmp_path,
         f"""
         import json, os
         keys = ["DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP", "PYTHONPATH",
-                "DBT_TARGET_PATH", "DBT_LOG_PATH",
+                "DBT_TARGET_PATH", "DBT_LOG_PATH", "MOTHERDUCK_TOKEN",
+                "motherduck_token", "CLICKHOUSE_CLOUD_API_KEY",
+                "DEX_TEST_KEPT_CREDENTIAL",
                 "DAGSTER_HOME", "DO_NOT_TRACK", "DBT_SEND_ANONYMOUS_USAGE_STATS"]
         json.dump({{k: os.environ.get(k) for k in keys}}, open({str(seen)!r}, "w"))
         """,
@@ -790,6 +860,11 @@ def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
     assert env["DEX_SESSION_CEILING_CAP"] is None
     assert env["DBT_TARGET_PATH"] is None
     assert env["DBT_LOG_PATH"] is None
+    assert env["MOTHERDUCK_TOKEN"] is None
+    assert env["motherduck_token"] is None
+    assert env["CLICKHOUSE_CLOUD_API_KEY"] is None
+    # A credential the dbt profile reads is kept.
+    assert env["DEX_TEST_KEPT_CREDENTIAL"] == "kept"
     assert env["PYTHONPATH"].split(os.pathsep) == [str(location / "src"), "elsewhere"]
     home = Path(env["DAGSTER_HOME"])
     assert home.parent == tmp_path / "s"
@@ -1235,8 +1310,9 @@ def test_a_source_edge_on_one_side_is_listed_as_a_source_edge(tmp_path):
     ]
 
 
-def test_disagreements_hold_codes_and_identifiers_only(tmp_path, monkeypatch, load):
-    monkeypatch.setenv("DEX_RESULT_MODE", "values_free")
+def test_in_full_mode_disagreements_hold_codes_and_identifiers_only(
+    tmp_path, monkeypatch, load
+):
     root = _repo(tmp_path, monkeypatch, VERSIONED)
     load.graph = _versioned_graph(
         ["dim_c_v2", "shop/items"], extra=[_asset("orphan", f"model.{PROJECT}.orphan")]
@@ -1266,6 +1342,27 @@ def test_disagreements_hold_codes_and_identifiers_only(tmp_path, monkeypatch, lo
             assert isinstance(value, str) and re.match(identifier, value), row
 
 
+def test_an_engine_pinned_values_free_refuses_the_plan_before_any_load(
+    tmp_path, monkeypatch, load
+):
+    from exmergo_dex_core.values_free import ValuesFreeError
+
+    root = _repo(tmp_path, monkeypatch)
+    with (
+        DexEngine.from_repo(str(root), result_mode="values_free") as engine,
+        pytest.raises(ValuesFreeError),
+    ):
+        engine.plan("load check", edits=[MART_EDIT])
+    assert load.calls == []
+
+
+def test_the_same_engine_in_full_mode_loads(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    with DexEngine.from_repo(str(root)) as engine:
+        assert engine.plan("load check", edits=[MART_EDIT]).plan_id
+    assert len(load.calls) == 1
+
+
 # --- what the load leaves -----------------------------------------------------------
 
 
@@ -1283,6 +1380,59 @@ def test_a_graph_the_load_did_not_write_is_not_checked_never_agreement(
     }
     assert "graph_disagreements" not in planned.orchestration
     assert any("was not compared" in w for w in planned.warnings)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["schedule_is_text", "deps_is_a_number"],
+)
+def test_a_graph_of_the_wrong_shape_is_not_checked_never_a_crash(
+    tmp_path, monkeypatch, load, shape
+):
+    root = _repo(tmp_path, monkeypatch)
+    graph = json.loads(json.dumps(AGREEING))
+    if shape == "schedule_is_text":
+        graph["schedule"] = "dex_schedule.yml"
+    else:
+        graph["assets"][0]["deps"] = 5
+    load.graph = graph
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "graph_unreadable",
+    }
+
+
+@pytest.mark.parametrize(
+    ("recorded", "why"),
+    [
+        ({"file": "team_schedule.yml", "sha256": AS_LOADED}, "another file"),
+        ({"file": "dex_schedule.yml", "sha256": "0" * 64}, "another text"),
+    ],
+)
+def test_a_graph_built_from_another_schedule_is_not_compared(
+    tmp_path, monkeypatch, load, recorded, why
+):
+    """A component pointed at another schedule file in the same folder
+    writes its graph where this check reads one; its downstream entries are
+    not the ones read here, so the graphs are not compared."""
+
+    root = _repo(tmp_path, monkeypatch)
+    graph = json.loads(json.dumps(AGREEING))
+    graph["schedule"] = recorded
+    load.graph = graph
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "schedule_mismatch",
+    }, why
+    assert "graph_disagreements" not in planned.orchestration
+
+
+def test_a_graph_built_from_this_schedule_is_compared(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["status"] == "agree"
 
 
 def test_a_graph_that_does_not_read_is_not_checked(tmp_path, monkeypatch, load):
@@ -1316,3 +1466,235 @@ def test_a_plain_dbt_project_component_loads_and_is_not_compared(
         "status": "not_checked",
         "reason_code": "no_dex_component",
     }
+
+
+# --- round 1 ------------------------------------------------------------------------
+
+
+def test_a_file_the_plan_edits_that_changes_during_the_load_is_refused(
+    tmp_path, monkeypatch, load
+):
+    """A teammate saves the model while the load runs: the plan would pin the
+    new text though the load read the old one, so it is not stored."""
+
+    root = _repo(tmp_path, monkeypatch)
+    model = root / "analytics" / "models" / "mart.sql"
+    load.during = lambda: model.write_text("select 2 as id\n", "utf-8")
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT)
+    assert "analytics/models/mart.sql changed while the code location was loading" in (
+        str(raised.value)
+    )
+    with DexEngine.from_repo(str(root)) as engine:
+        assert engine.plans().plans == []
+
+
+def test_a_file_the_plan_edits_that_stays_put_is_stored(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    other = root / "analytics" / "models" / "stg_a.sql"
+    # A file the plan does not edit may change; it is not the plan's to pin.
+    load.during = lambda: other.write_text("select 3 as id\n", "utf-8")
+    assert _plan(root, MART_EDIT).plan_id
+
+
+def test_an_edit_through_a_link_inside_the_repository_reaches_what_it_names(
+    tmp_path,
+):
+    """Apply writes through a link, so the copy changes the file the link
+    names as well as the link's own copy."""
+
+    root = tmp_path / "repo"
+    (root / "dbt" / "models").mkdir(parents=True)
+    (root / "dbt" / "models" / "base.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    _link(root / "dbt" / "models" / "alias.sql", root / "dbt" / "models" / "base.sql")
+    edits = [
+        PlanEdit(
+            path="models/alias.sql", new_content="select 2\n", kind=EditKind.MODEL_SQL
+        )
+    ]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert (copy.dbt_dir / "models" / "alias.sql").read_text("utf-8") == (
+            "select 2\n"
+        )
+        assert (copy.dbt_dir / "models" / "base.sql").read_text("utf-8") == (
+            "select 2\n"
+        )
+    assert (root / "dbt" / "models" / "base.sql").read_text("utf-8") == "select 1\n"
+
+
+def test_an_edit_to_a_plain_file_changes_only_that_file(tmp_path):
+    root = tmp_path / "repo"
+    (root / "dbt" / "models").mkdir(parents=True)
+    (root / "dbt" / "models" / "base.sql").write_text("select 1\n", "utf-8")
+    (root / "dbt" / "models" / "other.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    edits = [
+        PlanEdit(
+            path="models/other.sql", new_content="select 2\n", kind=EditKind.MODEL_SQL
+        )
+    ]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert (copy.dbt_dir / "models" / "base.sql").read_text("utf-8") == (
+            "select 1\n"
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_the_copy_keeps_an_executable_helper_executable(tmp_path):
+    root = tmp_path / "repo"
+    (root / "dbt").mkdir(parents=True)
+    (root / ORCH / "bin").mkdir(parents=True)
+    helper = root / ORCH / "bin" / "helper.sh"
+    helper.write_text("#!/bin/sh\n", "utf-8")
+    helper.chmod(0o755)
+    plain = root / ORCH / "bin" / "notes.txt"
+    plain.write_text("x", "utf-8")
+    plain.chmod(0o644)
+    with olc.post_plan_copy(root, root / "dbt", ORCH, [], []) as copy:
+        assert (copy.root / ORCH / "bin" / "helper.sh").stat().st_mode & 0o111
+        assert not (copy.root / ORCH / "bin" / "notes.txt").stat().st_mode & 0o111
+
+
+def test_the_manifest_compared_is_the_copys_never_one_dbt_target_path_names(
+    tmp_path, monkeypatch, load
+):
+    """Dex's own process points DBT_TARGET_PATH at a stale manifest in which
+    mart is disabled. The load ran without that variable, so its manifest is
+    the copy's; the stale flag must not excuse the edge into mart."""
+
+    root = _repo(tmp_path, monkeypatch)
+    stale = tmp_path / "stale_target"
+    stale.mkdir()
+    (stale / "manifest.json").write_text(
+        json.dumps(
+            _manifest(
+                {f"model.{PROJECT}.stg_a": _model("stg_a")},
+                disabled={f"model.{PROJECT}.mart": [_model("mart", enabled=False)]},
+            )
+        ),
+        "utf-8",
+    )
+    monkeypatch.setenv("DBT_TARGET_PATH", str(stale))
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a_elsewhere"]),
+        ]
+    )
+    # The payload writes the schedule, so no derivation runs: the comparison is
+    # the one reader of a manifest here. (The derivation reads the manifest on
+    # disk too, which #1826 tracks.)
+    schedule = _schedule_edit(
+        "version: 1\nentries:\n"
+        "  - model: stg_a\n    trigger: downstream\n"
+        "  - model: mart\n    trigger: on_cron\n"
+        '    cron: "0 5 * * *"\n    tz: UTC\n'
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT, schedule)
+    assert "the downstream entry for model stg_a" in str(raised.value)
+
+
+def test_with_the_graphs_agreeing_the_same_written_schedule_is_stored(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+        ]
+    )
+    schedule = _schedule_edit(
+        "version: 1\nentries:\n"
+        "  - model: stg_a\n    trigger: downstream\n"
+        "  - model: mart\n    trigger: on_cron\n"
+        '    cron: "0 5 * * *"\n    tz: UTC\n'
+    )
+    # The agreeing graph, as the pair's hold case: stored.
+    assert _plan(root, MART_EDIT, schedule).plan_id
+
+
+def test_with_no_manifest_in_the_copy_the_comparison_says_so(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    planned = _plan(root, MART_EDIT)
+    assert any(
+        "no manifest" in limit
+        for limit in planned.orchestration["graph_check"].get("limits", [])
+    )
+
+
+def test_an_interrupted_load_stops_the_tree_it_started(tmp_path, monkeypatch):
+    pid_file = tmp_path / "child.pid"
+    started = tmp_path / "started"
+    _stand_in(
+        tmp_path,
+        f"""
+        import subprocess, sys, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        open({str(pid_file)!r}, "w").write(str(child.pid))
+        open({str(started)!r}, "w").write("1")
+        time.sleep(120)
+        """,
+        monkeypatch,
+    )
+    real_wait = subprocess.Popen.wait
+
+    def interrupted(self, timeout=None):
+        if timeout == 61:
+            deadline = time.monotonic() + 30
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            raise KeyboardInterrupt
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupted)
+    location = tmp_path / "loc"
+    location.mkdir()
+    with pytest.raises(KeyboardInterrupt):
+        olc.run_load(location, tmp_path / "s", timeout=61)
+    assert not _alive(int(pid_file.read_text()))
+
+
+def test_a_taskkill_that_times_out_still_kills_and_reaps(monkeypatch):
+    calls: list[str] = []
+
+    class Process:
+        pid = 4242
+
+        def kill(self):
+            calls.append("kill")
+
+        def wait(self, timeout=None):
+            calls.append("wait")
+            return 0
+
+    def slow_taskkill(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="taskkill", timeout=30)
+
+    monkeypatch.setattr(olc.os, "name", "nt")
+    monkeypatch.setattr(olc.subprocess, "run", slow_taskkill)
+    olc._kill_tree(Process())
+    assert calls == ["kill", "wait"]
+
+
+def test_a_taskkill_that_returns_kills_and_reaps_too(monkeypatch):
+    calls: list[str] = []
+
+    class Process:
+        pid = 4242
+
+        def kill(self):
+            calls.append("kill")
+
+        def wait(self, timeout=None):
+            calls.append("wait")
+            return 0
+
+    monkeypatch.setattr(olc.os, "name", "nt")
+    monkeypatch.setattr(olc.subprocess, "run", lambda *a, **k: None)
+    olc._kill_tree(Process())
+    assert calls == ["kill", "wait"]

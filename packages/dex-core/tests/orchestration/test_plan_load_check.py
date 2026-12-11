@@ -70,9 +70,9 @@ def _plan(fixture: OrchestrationFixture, *edits: PlanEdit):
         return engine.plan("load check", edits=list(edits))
 
 
-def _stored(fixture: OrchestrationFixture) -> list:
+def _plan_ids(fixture: OrchestrationFixture) -> set[str]:
     with DexEngine.from_repo(str(fixture.root)) as engine:
-        return engine.plans().plans
+        return {plan["plan_id"] for plan in engine.plans().plans}
 
 
 def _dg_check_defs_in_place(fixture: OrchestrationFixture) -> None:
@@ -113,6 +113,7 @@ def stale(built, tmp_path_factory):
 
 
 def test_a_schedule_naming_a_model_the_manifest_lacks_is_refused(stale):
+    before = _plan_ids(stale)
     with pytest.raises(olc.CodeLocationLoadError) as raised:
         _plan(stale, _schedule(stale, SCHEDULE_TEXT + NEW_ENTRY))
     message = str(raised.value)
@@ -125,26 +126,36 @@ def test_a_schedule_naming_a_model_the_manifest_lacks_is_refused(stale):
     assert "manifest does not have" in message
     for trace in ("Stack Trace", "Traceback", 'File "', "dexl-"):
         assert trace not in message
-    assert _stored(stale) == []
+    # Whatever an earlier test stored in the shared fixture, this call
+    # stored nothing.
+    assert _plan_ids(stale) == before
 
 
 def test_the_same_plan_with_the_model_present_is_stored(stale, monkeypatch, tmp_path):
     """The plan adds the model the schedule names: the load reads the plan, not
     the stale state or graph the real tree holds. With Dex's own pins set in
     the plan's environment, an impostor ``dg`` first on PATH, and every
-    connection the load opens recorded."""
+    Python socket connection the load's processes open recorded."""
 
     monkeypatch.setenv("DEX_RESULT_MODE", "values_free")
     monkeypatch.setenv("DEX_SESSION_CEILING_CAP", "not a cap")
     impostor = tmp_path / "bin"
     impostor.mkdir()
     marker = tmp_path / "impostor_ran"
-    (impostor / ("dg.bat" if os.name == "nt" else "dg")).write_text(
-        f"echo ran > {marker}\n", encoding="utf-8"
+    fake = impostor / ("dg.bat" if os.name == "nt" else "dg")
+    fake.write_text(
+        ("" if os.name == "nt" else "#!/bin/sh\n") + f"echo ran > {marker}\n",
+        encoding="utf-8",
     )
+    fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(impostor) + os.pathsep + os.environ["PATH"])
+    if os.name != "nt":
+        # What a PATH lookup would run. (Windows' lookup looks beside the
+        # interpreter first.)
+        assert shutil.which("dg") == str(fake)
     connections = tmp_path / "connections.txt"
-    _guard_the_network(tmp_path / "guard", connections, monkeypatch)
+    started = tmp_path / "observer_started.txt"
+    _guard_the_network(tmp_path / "guard", connections, started, monkeypatch)
 
     planned = _plan(
         stale,
@@ -157,17 +168,24 @@ def test_the_same_plan_with_the_model_present_is_stored(stale, monkeypatch, tmp_
     assert report["graph_check"]["status"] in ("agree", "disagree")
     assert isinstance(report["graph_disagreements"], list)
     assert not marker.exists()
+    # The observer ran in the load's processes, so an empty record is a
+    # finding and not a guard that never started.
+    assert started.exists() and started.read_text("utf-8").split()
     attempts = connections.read_text("utf-8").split() if connections.exists() else []
     assert attempts == [], attempts
 
 
-def _guard_the_network(folder: Path, record: Path, monkeypatch) -> None:
+def _guard_the_network(folder: Path, record: Path, started: Path, monkeypatch) -> None:
     """A ``sitecustomize`` every Python process the load starts imports: it
-    records, and refuses, any connection to an address that is not loopback."""
+    notes its process in ``started``, and records and refuses any Python
+    socket connection to an address that is not loopback. It observes Python's
+    sockets, not all network activity."""
 
     folder.mkdir()
     (folder / "sitecustomize.py").write_text(
-        "import ipaddress, socket\n"
+        "import ipaddress, os, socket\n"
+        f"with open({str(started)!r}, 'a') as out:\n"
+        "    out.write(str(os.getpid()) + '\\n')\n"
         "_connect = socket.socket.connect\n"
         "def _guarded(self, address):\n"
         "    host = address[0] if isinstance(address, tuple) else None\n"

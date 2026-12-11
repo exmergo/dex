@@ -507,7 +507,10 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   symbolic link or a Windows junction is copied as what it points at where
   that is inside the repository and outside every folder the copy leaves out,
   and is left out, and named, otherwise; the copy holds no link, so nothing
-  written into it reaches outside it. A dbt project or code location folder
+  written into it reaches outside it. An edit to a dbt file that is a link
+  inside the repository is written at the file the link names as well,
+  since apply writes through the link. Files keep their mode, so an
+  executable helper stays executable. A dbt project or code location folder
   that is itself a link out of the repository is refused. Where the dbt
   project is the repository's root, the copy is the whole repository less
   those folders, so a large folder there (`node_modules`, data files) is
@@ -516,14 +519,23 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   with the `dg` installed beside the interpreter running Dex (never one found on
   `PATH`) and the location's `src` on `PYTHONPATH`. The load gets its own
   `DAGSTER_HOME` with telemetry off, none of `DEX_RESULT_MODE` or
-  `DEX_SESSION_CEILING_CAP`, none of dbt's path variables (`DBT_PROJECT_DIR`,
+  `DEX_SESSION_CEILING_CAP`, none of the variables no dbt child of Dex holds
+  (`MOTHERDUCK_TOKEN`, `motherduck_token`, ClickHouse Cloud's control-plane
+  keys), none of dbt's path variables (`DBT_PROJECT_DIR`,
   `DBT_TARGET_PATH`, `DBT_LOG_PATH` and their kin, so its parse never writes
   into the real tree), and every HTTP and gRPC proxy variable pointing at a
   closed loopback port, loopback excepted (dbt's `--version`, which
   dagster-dbt runs, otherwise asks PyPI for its latest release). That
   turns away a client that honours the proxy variables; it is not a network
-  sandbox, and a client that opens its own connection is not stopped. It
-  runs for at most 600 seconds, and its process tree is stopped past that.
+  sandbox, and a client that opens its own connection is not stopped. Dex
+  waits 600 seconds for it; past that, and when the plan is interrupted,
+  it stops the process tree (`os.killpg`, or `taskkill /T`), which can take
+  up to a minute more, and refuses the plan, naming the 600 seconds.
+- **A file that moves while the load runs.** Each file the plan edits is
+  hashed before the copy is built and again after the load. One that
+  changed in between (a teammate's save) refuses the plan, naming it: the
+  load read the earlier text, and the plan would pin the later one. The gap
+  between the plan's first read and the copy is older than this check.
 - **A load that fails** refuses the plan. Where the component refused, the
   refusal carries the component's own message (`DexComponentError`), never
   Dagster's stack trace. Where something else failed (a Python error in a
@@ -535,7 +547,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   `pyproject.toml` with `[tool.dg]`, no `dg.toml`) is refused by name. Without
   the `[dagster]` extra the plan is refused, naming the extra and `--no-parse`.
 - **A load that succeeds** leaves the graph the Dex component wrote. It is
-  compared with the index of the copy through `graph_check.compare_project`
+  read only where it names `dex_schedule.yml` and that file's digest as
+  what the component applied. It is compared, with the manifest the load
+  wrote inside the copy (never one an environment variable of Dex's own
+  process names), with the index of the copy through
+  `graph_check.compare_project`
   ("Which graph answers what" in `references/project.md`), the component's
   asset keys read back to the dbt nodes behind them. Each edge one side holds
   and the other does not (`only_in_index`, `only_in_graph`), each edge naming no
@@ -552,7 +568,10 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   is reported `not_checked` with its `reason_code` and never refuses: `ejected`
   (an ejected location writes no graph file), `no_dex_component` (only the
   plain `dagster_dbt.DbtProjectComponent`), `graph_not_written` (the
-  component's write failed, or its schedule is elsewhere), `graph_unreadable`.
+  component's write failed, or its schedule is in another folder),
+  `schedule_mismatch` (the graph was built from another schedule file, or
+  another text of it), `graph_unreadable` (the file does not read, or is not
+  the shape the component writes).
   `graph_disagreements` is then absent.
 - **`--no-parse`** runs neither the load nor the comparison, and says so in the
   plan's warnings (`load.status: not_run`, `reason_code: no_parse`).
