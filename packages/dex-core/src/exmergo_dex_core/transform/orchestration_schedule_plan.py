@@ -856,6 +856,8 @@ class ScheduleComparison:
     entries re-derived and every hand edit kept, ``None`` where nothing is
     stale or the file cannot be spliced (``unwritten`` says why), and
     ``derived`` the whole derivation, recorded on a plan that writes ``text``.
+    ``refused`` says, for each entry on disk whose declaration the derivation
+    now refuses, that it was kept as written rather than read as dropped.
     """
 
     path: str
@@ -866,6 +868,7 @@ class ScheduleComparison:
     derived: str
     unwritten: str | None = None
     warnings: list[str] = field(default_factory=list)
+    refused: list[str] = field(default_factory=list)
 
 
 def _fields(value: Any, prefix: str = "") -> dict[str, Any]:
@@ -936,7 +939,19 @@ def compare_schedule(
 
     stale: list[dict[str, Any]] = []
     hand: list[dict[str, Any]] = []
+    kept_refused: list[str] = []
+    # A declaration the derivation refuses gives no entry: the entry on disk is
+    # kept and the refusal said, never read as an entry the declarations drop.
+    refused = {("model", name): message for name, message in derivation.refused.items()}
+    for identity, message in sorted(refused.items()):
+        if identity in disk:
+            kept_refused.append(
+                f"{path}: the declarations give {identity[0]} {identity[1]} an "
+                f"entry Dagster refuses, so its entry is kept as written: {message}"
+            )
     for identity in sorted(set(disk) | set(derived)):
+        if identity in refused:
+            continue
         entry = derived.get(identity)
         written = disk.get(identity)
         rendered = "\n".join(entry.lines()) if entry is not None else None
@@ -987,7 +1002,11 @@ def compare_schedule(
     unwritten: str | None = None
     if stale:
         if on_disk is None or found is None:
-            text = derivation.text()
+            # No file: every entry the reference holds was removed by hand and
+            # stays removed.
+            text = od.render_file(
+                e for e in derivation.entries if e.identity not in hashes
+            )
         else:
             # The splice replaces what matches its reference: the entries the
             # comparison found Dex's own, by text, so a snapshot's hashes reach
@@ -996,6 +1015,7 @@ def compare_schedule(
                 identity: _normalized(written.text)
                 for identity, written in disk.items()
                 if hashes.get(identity) == entry_hash(written.text)
+                and identity not in refused
             }
             # An entry the reference holds and the file does not was removed
             # by hand: present in ``mine`` so the splice keeps it removed.
@@ -1013,4 +1033,5 @@ def compare_schedule(
         derived=derivation.text(),
         unwritten=unwritten,
         warnings=list(derivation.warnings),
+        refused=kept_refused,
     )
