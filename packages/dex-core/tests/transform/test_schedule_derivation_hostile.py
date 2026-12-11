@@ -980,7 +980,8 @@ def test_flow_style_entries_are_not_spliced_and_the_derivation_is_reported(
     result = plan(root, sql("stg_a", "select 2 as id\n"))
     report = result.data()["orchestration"]
     # A hand-written entry nothing derived: it stands, and nothing is spliced.
-    assert report["written"] is False or SCHEDULE not in result.paths
+    assert report["written"] is False
+    assert SCHEDULE not in result.paths
     assert (root / SCHEDULE).read_text(encoding="utf-8") == flow
 
 

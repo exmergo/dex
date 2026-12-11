@@ -186,7 +186,10 @@ not a `dg` project's (another Python project's `pyproject.toml`) is refused as
 that, committed or not, and so is a defs module that is a file. Adoption does
 not write `dex_schedule.yml`; where it is absent, a warning says the component
 refuses to load until it exists. The next `transform plan` that edits the dbt
-project writes it, derived from the declarations.
+project writes it, derived from the declarations, except where nothing derives,
+as in a project with only ephemeral or disabled models and no observable
+sources: a plan writes no empty schedule, so write a minimal version 1 file
+(`version: 1` and `entries: []`) by hand.
 
 **What it proposes.** The orchestration settings are never written. The
 `orchestration.vendor` and `orchestration.path` the project needs are proposed
@@ -346,8 +349,8 @@ that writes `dex_schedule.yml` itself is not derived over
 | a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead`, in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
 | `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence whose largest gap plus `lag_margin` is at most the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
 | `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `on_cron` from `default_schedule` with `evidence: {kind: default}` |
-| nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
-| nothing, and nothing below declares one | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
+| nothing, and a model below has a trigger, one from `default_schedule` included | `trigger: downstream`, `evidence: {kind: consumer}` |
+| nothing, and no model below has a trigger | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
 | a source with `loaded_at_field` (the table's, else the source's) | `trigger: observation` with `probe: {rung, column: <loaded_at_field>}` |
 | a source without one | no entry, and a note naming the cron its nearest consumer runs on |
 
