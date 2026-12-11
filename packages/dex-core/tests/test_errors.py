@@ -122,7 +122,9 @@ INTERNAL_REFUSALS = {
     "LocateRefused",
     "QueryRefused",
     # Never leaves the Metric View validator: it stops reading one element, and
-    # the finding it carries is what a caller sees (#1257).
+    # the finding it carries is what a caller sees (#1257). Nor the schedule
+    # derivation's, of the same name: it becomes `Derivation.refused`, which
+    # refuses the plan naming the model (#1723).
     "_RefusedError",
     # Never leaves Metric View annotation: it becomes the declaration's `failed`
     # reason, which the native route refuses the plan with (#1258).

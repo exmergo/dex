@@ -81,6 +81,7 @@ from zoneinfo import ZoneInfo, available_timezones
 
 import yaml
 
+from .errors import DexError
 from .semantic_declarations import normalized_lag
 
 __all__ = [
@@ -649,8 +650,13 @@ def derive(
     return derivation
 
 
-class _RefusedError(Exception):
-    pass
+class _RefusedError(DexError):
+    """The entry one model's declaration gives is one Dagster refuses.
+
+    A control-flow signal inside this module, caught before anything returns:
+    a caller sees :attr:`Derivation.refused`, and the plan's refusal naming
+    the model, never this.
+    """
 
 
 def _from_declaration(name: str, declared: Declared, settings: Settings) -> _Plan:
