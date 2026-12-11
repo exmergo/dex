@@ -518,11 +518,12 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   `DAGSTER_HOME` with telemetry off, none of `DEX_RESULT_MODE` or
   `DEX_SESSION_CEILING_CAP`, none of dbt's path variables (`DBT_PROJECT_DIR`,
   `DBT_TARGET_PATH`, `DBT_LOG_PATH` and their kin, so its parse never writes
-  into the real tree), and runs offline: every HTTP and gRPC proxy
-  variable points at a closed loopback port, loopback excepted (dbt's
-  `--version`, which dagster-dbt runs, otherwise asks PyPI for its latest
-  release). It runs for at most 600 seconds, and its process tree is stopped
-  past that.
+  into the real tree), and every HTTP and gRPC proxy variable pointing at a
+  closed loopback port, loopback excepted (dbt's `--version`, which
+  dagster-dbt runs, otherwise asks PyPI for its latest release). That
+  turns away a client that honours the proxy variables; it is not a network
+  sandbox, and a client that opens its own connection is not stopped. It
+  runs for at most 600 seconds, and its process tree is stopped past that.
 - **A load that fails** refuses the plan. Where the component refused, the
   refusal carries the component's own message (`DexComponentError`), never
   Dagster's stack trace. Where something else failed (a Python error in a

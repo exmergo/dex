@@ -24,7 +24,10 @@ own loader before it is stored:
    with the location's ``src`` on ``PYTHONPATH``. The child is given its own
    ``DAGSTER_HOME`` (telemetry off) and none of the variables that pin Dex's
    own process (``DEX_RESULT_MODE``, ``DEX_SESSION_CEILING_CAP``) or dbt's
-   path variables, and runs offline (:data:`CLOSED_PROXY`). It runs
+   path variables. Its HTTP and gRPC proxy variables point at a closed
+   loopback port (:data:`CLOSED_PROXY`), which turns away a client that
+   honours them; it is no network sandbox, and a client that opens its own
+   connection is not stopped. It runs
    under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
    past it.
 3. **A load that fails** refuses the plan with the component's own reason
@@ -106,8 +109,9 @@ DBT_PATH_VARIABLES = (
     "DBT_ENGINE_PACKAGES_INSTALL_PATH",
 )
 
-#: Where the load's HTTP and gRPC clients are sent: a loopback port nothing
-#: listens on, so a request to the network fails at once and goes nowhere.
+#: Where the load's proxy-aware HTTP and gRPC clients are sent: a loopback
+#: port nothing listens on, so such a client's request fails at once. A
+#: client that ignores the proxy variables is not redirected.
 CLOSED_PROXY = "http://127.0.0.1:9"
 LOOPBACK = "localhost,127.0.0.1,::1"
 _PROXY_VARIABLES = (
@@ -458,10 +462,12 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
     env["NO_COLOR"] = "1"
     env["DO_NOT_TRACK"] = "1"
     env["DBT_SEND_ANONYMOUS_USAGE_STATS"] = "False"
-    # Offline: every HTTP client the load starts (dbt's `--version`, which
-    # dagster-dbt calls, asks PyPI for the latest release and has no opt-out)
-    # and gRPC are pointed at a closed loopback port, loopback excepted, so the
-    # code server the load starts on this host is still reached.
+    # Proxy redirection, not a network sandbox: every client that honours the
+    # proxy variables (requests, urllib, gRPC; dbt's `--version`, which
+    # dagster-dbt calls, asks PyPI for the latest release with requests and
+    # has no opt-out) is sent to a closed loopback port, loopback excepted, so
+    # the code server the load starts on this host is still reached. A client
+    # that opens its own socket, or connects without the proxy, is not stopped.
     for name in _PROXY_VARIABLES:
         env[name] = CLOSED_PROXY
     for name in _NO_PROXY_VARIABLES:
