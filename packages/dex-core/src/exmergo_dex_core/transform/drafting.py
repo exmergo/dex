@@ -191,6 +191,7 @@ def draft(
     manifest_stale: bool = False,
     package_target: Callable[[str], Any] | None = None,
     key_facts: Callable[[], KeyFacts | None] | None = None,
+    declared_index: Callable[[str], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Each model's ``drafted``/``declared``/``missing``, and the warnings.
 
@@ -248,7 +249,9 @@ def draft(
                 facts_read.append(_facts_from_files(files, model_paths))
         return facts_read[0]
 
-    declared_of = index_declared(files)
+    declared_of = (
+        declared_index if declared_index is not None else index_declared(files)
+    )
     prior_declared_cache: list[Callable[[str], dict[str, Any]]] = []
 
     def prior_declared(model_name: str) -> dict[str, Any]:

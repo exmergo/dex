@@ -1682,10 +1682,11 @@ def test_index_declared_parses_each_schema_once_and_preserves_versions(monkeypat
             schema_loads += 1
         return real_safe_load(stream, *args, **kwargs)
 
+    from exmergo_dex_core import model_versions as mv
+
+    monkeypatch.setattr(mv, "_CACHE", {})
     monkeypatch.setattr(yaml, "safe_load", counted_safe_load)
-    # Use a fresh dict copy so cached_version_map also starts uncached.
-    fresh_files = dict(files)
-    lookup = drafting.index_declared(fresh_files)
+    lookup = drafting.index_declared(files)
     for i in range(100):
         got = lookup(f"m_{i:03d}")
         assert "loaded_at" in got["columns"]
@@ -1724,12 +1725,12 @@ def test_schedule_derivation_yaml_parses_do_not_grow_with_model_count(
                 parses += 1
             return real_safe_load(stream, *args, **kwargs)
 
-        def wrapped_graph(view, edits):
+        def wrapped_graph(view, edits, **kwargs):
             nonlocal parses
             parses = 0
             monkeypatch.setattr(yaml, "safe_load", counted_load)
             try:
-                return orig_graph(view, edits)
+                return orig_graph(view, edits, **kwargs)
             finally:
                 monkeypatch.setattr(yaml, "safe_load", real_safe_load)
 
@@ -1742,3 +1743,143 @@ def test_schedule_derivation_yaml_parses_do_not_grow_with_model_count(
     small_parses = run_count(5)
     many_parses = run_count(60)
     assert small_parses == many_parses
+
+
+def test_cycle_reaching_explicit_cron_does_not_add_provisional_consumer():
+    derivation = _derive(
+        {
+            "a": (),
+            "b": (),
+            "c": (),
+            "z": (lag(86400),),
+        },
+        edges=[("a", "c"), ("b", "c"), ("c", "b"), ("b", "z")],
+    )
+    assert entry(derivation, "z").trigger == "on_cron"
+    assert entry(derivation, "a").trigger == "downstream"
+    assert entry(derivation, "b").trigger == "downstream"
+    assert entry(derivation, "c").trigger == "downstream"
+    assert row(derivation, "a")["consumers"] == ["z"]
+    assert row(derivation, "b")["consumers"] == ["z"]
+    assert row(derivation, "c")["consumers"] == ["z"]
+    assert derivation.warnings == ["dependency cycle among models: b, c"]
+
+
+def test_derive_schedule_reuses_declaration_index_when_yaml_unchanged(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    from exmergo_dex_core import model_versions as mv
+    from exmergo_dex_core.transform import drafting
+    from exmergo_dex_core.transform import orchestration_schedule_plan as osp
+
+    root = tmp_path / "repo_shared_decl"
+    project = repo(
+        root,
+        {"a": "select 1 as loaded_at\n", "b": "select 1 as loaded_at\n"},
+    )
+    first = plan(
+        project,
+        yml(
+            schema(
+                {
+                    "a": {"loaded_at": {"basis": "capture", "max_lag": "24h"}},
+                    "b": {"loaded_at": {"basis": "capture", "max_lag": "24h"}},
+                }
+            )
+        ),
+    )
+    apply(project, first.plan_id)
+    assert (root / SCHEDULE).exists()
+
+    shutil.rmtree(root / ".dex" / "plans")
+
+    orig_index_declared = drafting.index_declared
+    orig_graph = osp._graph
+    index_calls_in_graph = 0
+    graph_calls = 0
+    in_graph = False
+
+    def counted_index_declared(files):
+        nonlocal index_calls_in_graph
+        if in_graph:
+            index_calls_in_graph += 1
+        return orig_index_declared(files)
+
+    def counted_graph(view, edits, **kwargs):
+        nonlocal graph_calls, in_graph
+        graph_calls += 1
+        in_graph = True
+        try:
+            return orig_graph(view, edits, **kwargs)
+        finally:
+            in_graph = False
+
+    monkeypatch.setattr(mv, "_CACHE", {})
+    monkeypatch.setattr(drafting, "index_declared", counted_index_declared)
+    monkeypatch.setattr(osp, "_graph", counted_graph)
+    second = plan(project, sql("b", "select 2 as loaded_at\n"))
+    assert second.data()["orchestration"]["reference"]["kind"] == "tree_before_plan"
+    assert graph_calls == 2
+    assert index_calls_in_graph == 1
+
+
+def test_draft_reuses_supplied_declared_index(monkeypatch):
+    import yaml
+
+    from exmergo_dex_core import model_versions as mv
+    from exmergo_dex_core.transform import drafting
+
+    schema_doc = yaml.safe_dump(
+        {
+            "version": 2,
+            "models": [
+                {
+                    "name": f"m_{i}",
+                    "columns": [{"name": "loaded_at", "description": "ts"}],
+                }
+                for i in range(5)
+            ],
+        },
+        sort_keys=False,
+    )
+    files = {
+        "dbt_project.yml": (
+            'name: t\nversion: "1.0.0"\nprofile: t\nmodel-paths: ["models"]\n'
+        ),
+        "models/schema.yml": schema_doc,
+        **{f"models/m_{i}.sql": "select 1 as loaded_at\n" for i in range(5)},
+    }
+
+    orig_index_declared = drafting.index_declared
+    orig_read_declared = drafting.read_declared
+    index_calls = 0
+    read_calls = 0
+
+    def counted_index(files_arg):
+        nonlocal index_calls
+        index_calls += 1
+        return orig_index_declared(files_arg)
+
+    def counted_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read_declared(*args, **kwargs)
+
+    monkeypatch.setattr(mv, "_CACHE", {})
+    monkeypatch.setattr(drafting, "index_declared", counted_index)
+    monkeypatch.setattr(drafting, "read_declared", counted_read)
+    shared = drafting.index_declared(files)
+    for i in range(5):
+        drafts, _ = drafting.draft(
+            [f"m_{i}"],
+            files,
+            ["models"],
+            cache=None,
+            dialect="duckdb",
+            declared_index=shared,
+        )
+        assert f"m_{i}" in drafts
+    assert index_calls == 1
+    assert read_calls == 0

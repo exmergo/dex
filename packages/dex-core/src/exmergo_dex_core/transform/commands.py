@@ -2641,10 +2641,22 @@ def declare(
     def facts_fn():
         return facts_for(view, getattr(view, "manifest", None))
 
+    declared_cache: list[Callable[[str], dict[str, Any]]] = []
+
+    def declared_fn(model_name: str) -> dict[str, Any]:
+        if not declared_cache:
+            declared_cache.append(drafting.index_declared(files))
+        return declared_cache[0](model_name)
+
     def draft_one(model: str) -> tuple[dict[str, Any] | None, list[str]]:
         try:
             drafts, warnings = drafting.draft(
-                [model], files, view.model_paths, **inputs, key_facts=facts_fn
+                [model],
+                files,
+                view.model_paths,
+                **inputs,
+                key_facts=facts_fn,
+                declared_index=declared_fn,
             )
         except Exception as exc:
             return None, [f"could not draft '{model}' ({type(exc).__name__}: {exc})"]

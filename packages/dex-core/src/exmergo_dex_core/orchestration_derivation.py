@@ -1019,6 +1019,23 @@ def _resolve_cycle_scc(
 ) -> None:
     """Resolve trigger flags for one cyclic SCC iteratively via an explicit stack."""
 
+    scc_set = set(scc)
+    cron_nodes = [u for u in scc if own_cron[u]]
+    external_cron = any(
+        triggered[c] or has_cron_below[c]
+        for u in scc
+        for c in children.get(u, frozenset())
+        if c not in scc_set
+    )
+    if external_cron or cron_nodes:
+        cron_count = len(cron_nodes)
+        for u in scc:
+            triggered[u] = own_cron[u]
+            has_cron_below[u] = external_cron or (
+                cron_count > (1 if own_cron[u] else 0)
+            )
+        return
+
     for start in sorted(scc):
         if start in triggered:
             continue
@@ -1134,13 +1151,27 @@ def _derive_graph_effects(
                 cycles.append(tuple(sorted(scc)))
                 _resolve_cycle_scc(scc, children, own_cron, triggered, has_cron_below)
 
+    # Only models that wait on downstream triggers (and descendants they draw
+    # consumer names from) need triggered_below sets materialized.
+    reads_descendants: set[str] = {
+        name for name in models if not own_cron[name] and not triggered[name]
+    }
+    for scc in reversed(sccs):
+        if any(u in reads_descendants for u in scc):
+            reads_descendants.update(scc)
+            for u in scc:
+                reads_descendants.update(children.get(u, ()))
+    for node in reversed(dag_order):
+        if node in reads_descendants:
+            reads_descendants.update(children.get(node, ()))
+
     triggered_below: dict[str, frozenset[str]] = {}
     capture_below: dict[str, bool] = {}
 
     for node in dag_order:
         cs = children.get(node, frozenset())
         capture_below[node] = own_capture[node] or any(capture_below[c] for c in cs)
-        if not cs:
+        if not cs or node not in reads_descendants:
             triggered_below[node] = frozenset()
         else:
             parts = [
@@ -1157,12 +1188,16 @@ def _derive_graph_effects(
             node = scc[0]
             cs = children.get(node, frozenset())
             capture_below[node] = own_capture[node] or any(capture_below[c] for c in cs)
-            parts = [
-                ({c} if triggered[c] else frozenset()) | triggered_below[c] for c in cs
-            ]
-            triggered_below[node] = (
-                parts[0] if len(parts) == 1 else frozenset().union(*parts)
-            )
+            if not cs or node not in reads_descendants:
+                triggered_below[node] = frozenset()
+            else:
+                parts = [
+                    ({c} if triggered[c] else frozenset()) | triggered_below[c]
+                    for c in cs
+                ]
+                triggered_below[node] = (
+                    parts[0] if len(parts) == 1 else frozenset().union(*parts)
+                )
         else:
             cap = any(
                 own_capture[u]
@@ -1173,17 +1208,22 @@ def _derive_graph_effects(
                 )
                 for u in scc
             )
-            below_nodes: set[str] = {u for u in scc if triggered[u]}
-            for u in scc:
-                for c in children.get(u, frozenset()):
-                    if c not in scc_set:
-                        if triggered[c]:
-                            below_nodes.add(c)
-                        below_nodes.update(triggered_below[c])
-            frozen_below = frozenset(below_nodes)
+            if any(u in reads_descendants for u in scc):
+                below_nodes: set[str] = {u for u in scc if triggered[u]}
+                for u in scc:
+                    for c in children.get(u, frozenset()):
+                        if c not in scc_set:
+                            if triggered[c]:
+                                below_nodes.add(c)
+                            below_nodes.update(triggered_below[c])
+                frozen_below = frozenset(below_nodes)
+            else:
+                frozen_below = frozenset()
             for u in scc:
                 capture_below[u] = cap
-                triggered_below[u] = frozen_below
+                triggered_below[u] = (
+                    frozen_below if u in reads_descendants else frozenset()
+                )
 
     return triggered, triggered_below, capture_below, cycles
 
