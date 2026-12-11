@@ -441,6 +441,5 @@ def test_the_same_project_with_no_package_installed_is_refused_naming_it(
     with pytest.raises(olc.CodeLocationLoadError) as raised:
         _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
     message = str(raised.value)
-    assert "dbt expects 1 package(s) declared in packages.yml" in message
-    assert "finds 0 installed in dbt_packages" in message
+    assert "dbt expects 1 declared package(s) and finds 0 installed" in message
     assert "dex transform deps" in message

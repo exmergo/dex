@@ -695,12 +695,13 @@ def read_reason(output: Path, copy_root: Path) -> str:
     for line in _lines(output):
         missing = _PACKAGES_MISSING.search(line)
         if missing:
-            declared, file, found, folder = missing.groups()
-            folder = folder.rstrip(".")
+            # The counts only: they match digits. Any other text of the line
+            # may come from the code location's own files, so none is copied.
+            declared, _file, found, _folder = missing.groups()
             packages = (
-                f"dbt expects {declared} package(s) declared in {file} and finds "
-                f"{found} installed in {folder}; the load runs no `dbt deps`, so "
-                "install them first (`dex transform deps`), then plan again"
+                f"dbt expects {declared} declared package(s) and finds {found} "
+                "installed; the load runs no `dbt deps`, so install them first "
+                "(`dex transform deps`), then plan again"
             )
         if _PACKAGE_FETCH.search(line):
             fetched = True
@@ -1121,6 +1122,14 @@ def _built_from(document: Mapping[str, Any], schedule_file: Path) -> bool:
     )
 
 
+#: The files a Dagster component is defined in.
+COMPONENT_FILES = ("defs.yaml", "defs.yml", "component.yaml")
+
+
+def _component_files(location: Path) -> list[Path]:
+    return sorted({path for name in COMPONENT_FILES for path in location.rglob(name)})
+
+
 def skip_package_install(location: Path) -> list[str]:
     """Give each dbt project component under ``location`` (in the copy)
     ``project.install_deps: false``, so its load parses the packages
@@ -1131,9 +1140,7 @@ def skip_package_install(location: Path) -> list[str]:
     changed: list[str] = []
     if not location.is_dir():
         return changed
-    for path in sorted(location.rglob("defs.y*ml")):
-        if path.name not in ("defs.yaml", "defs.yml"):
-            continue
+    for path in _component_files(location):
         try:
             documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
@@ -1190,9 +1197,7 @@ def _component_documents(
     found: list[Mapping[str, Any]] = []
     if not location.is_dir():
         return found
-    for path in sorted(location.rglob("defs.y*ml")):
-        if path.name not in ("defs.yaml", "defs.yml"):
-            continue
+    for path in _component_files(location):
         try:
             documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError, yaml.YAMLError):

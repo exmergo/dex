@@ -2041,8 +2041,8 @@ def test_a_package_not_installed_is_refused_naming_what_dbt_expects(tmp_path):
     )
     reason = _reason(tmp_path, output)
     assert reason.startswith(
-        "dbt expects 2 package(s) declared in packages.yml and finds 1 installed in "
-        "dbt_packages; the load runs no `dbt deps`"
+        "dbt expects 2 declared package(s) and finds 1 installed; the load runs "
+        "no `dbt deps`"
     )
     assert "dex transform deps" in reason
 
@@ -2056,3 +2056,72 @@ def test_a_package_fetch_the_load_could_not_stop_is_said_plainly(tmp_path):
     reason = _reason(tmp_path, output)
     assert reason.startswith("dbt tried to fetch packages (`dbt deps`) during the load")
     assert "install_deps=False" in reason
+
+
+# --- round 6 ------------------------------------------------------------------------
+
+
+def test_a_team_module_printing_dbts_package_sentence_leaks_no_token(tmp_path):
+    """A team's defs module raises an error whose text reads as dbt's own
+    package message, with a credential where the folder would be. The
+    refusal gives the counts and fixed guidance, never that token."""
+
+    copy = tmp_path / "copy"
+    team = copy / ORCH / "src" / ROOT_MODULE / "defs" / "team" / "defs.py"
+    output = (
+        "RuntimeError: dbt expects 1 package(s) based on packages specified in "
+        "s3cr3tT0ken, but found only 0 package(s) installed in hunter2Credential.\n"
+        f'  File "{team}", line 3, in <module>\n'
+    ).encode()
+    reason = _reason(tmp_path, output)
+    assert reason.startswith("dbt expects 1 declared package(s) and finds 0 installed")
+    assert "hunter2Credential" not in reason
+    assert "s3cr3tT0ken" not in reason
+
+
+def test_dbts_own_missing_package_message_still_names_the_counts(tmp_path):
+    output = (
+        b"  dbt expects 1 package(s) based on packages specified in packages.yml, but "
+        b'found only 0 package(s) installed in dbt_packages. Run "dbt deps" to install '
+        b"package dependencies.\n"
+    )
+    reason = _reason(tmp_path, output)
+    assert reason.startswith("dbt expects 1 declared package(s) and finds 0 installed")
+    assert "dex transform deps" in reason
+
+
+def test_a_component_defined_in_component_yaml_installs_no_package_and_is_found(
+    tmp_path,
+):
+    location = tmp_path / "loc"
+    path = location / "src" / ROOT_MODULE / "defs" / "analytics" / "component.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        yaml.safe_dump(
+            {"type": DEX_COMPONENT_TYPE, "attributes": {"project": "../dbt"}}
+        ),
+        "utf-8",
+    )
+    assert olc.skip_package_install(location) == [
+        f"src/{ROOT_MODULE}/defs/analytics/component.yaml"
+    ]
+    (document,) = yaml.safe_load_all(path.read_text("utf-8"))
+    assert document["attributes"]["project"]["install_deps"] is False
+    # Found for the comparison too.
+    assert olc._holds_component(location, DEX_COMPONENT_TYPE)
+
+
+def test_a_component_in_defs_yaml_is_found_as_before(tmp_path):
+    location = tmp_path / "loc"
+    path = location / "src" / ROOT_MODULE / "defs" / "analytics" / "defs.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        yaml.safe_dump(
+            {"type": DEX_COMPONENT_TYPE, "attributes": {"project": "../dbt"}}
+        ),
+        "utf-8",
+    )
+    assert olc.skip_package_install(location) == [
+        f"src/{ROOT_MODULE}/defs/analytics/defs.yaml"
+    ]
+    assert olc._holds_component(location, DEX_COMPONENT_TYPE)
