@@ -2914,6 +2914,29 @@ def test_a_unit_column_with_no_cached_profile_is_written_and_names_the_profile()
     assert row["detail"] == "the cache has not profiled the model"
 
 
+def test_a_pii_flagged_unit_column_on_an_unprofiled_model_carries_no_profile_fields():
+    """A monitor withheld for another reason never asks the reader to
+    profile a column it will never be written on (#1700): `email` is
+    `pii_flagged` on an unprofiled model, so the row names no profile,
+    refresh command or detail."""
+    from exmergo_dex_core.cache import DexCache
+
+    rows: list = []
+
+    out = _render(
+        _cols({"email": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(cache=DexCache()),
+    )
+
+    assert _column_tests(out, "email") == []
+    row = _column_rows(rows)["email"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.PII_FLAGGED)
+    assert "profile" not in row
+    assert "command" not in row
+    assert "detail" not in row
+
+
 @pytest.mark.parametrize(
     ("additivity", "expected"),
     [
