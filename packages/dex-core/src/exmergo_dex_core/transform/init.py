@@ -315,8 +315,10 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
 
     root = Path(repo_root)
     # Per destination: whether anything was there (a link included, dangling
-    # or not), the bytes of a regular file that was, and a link's target.
-    replaced: list[tuple[Path, bool, bytes | None, Path | None]] = []
+    # or not), the bytes of a regular file that was, and a link's target as
+    # the link spells it (a Path would drop a trailing slash, which decides
+    # whether the link resolves).
+    replaced: list[tuple[Path, bool, bytes | None, str | None]] = []
     made_dirs: list[Path] = []
     try:
         for rel, content in scaffold.files.items():
@@ -334,7 +336,9 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
                     destination,
                     os.path.lexists(destination),
                     destination.read_bytes() if destination.is_file() else None,
-                    destination.readlink() if destination.is_symlink() else None,
+                    os.readlink(destination)  # noqa: PTH115 (its text, not a Path)
+                    if destination.is_symlink()
+                    else None,
                 )
             )
             if rel == f"{DEX_DIR}/{CONFIG_FILE}":
@@ -395,18 +399,19 @@ def _restore(destination: Path, previous: bytes) -> None:
             remove_temporary(temporary)
 
 
-def _restore_link(destination: Path, target: Path) -> None:
+def _restore_link(destination: Path, target: str) -> None:
     """Put back the link init found at ``destination``, pointing where it did,
-    unless it is still there."""
+    unless it is still there. ``target`` is the link's text, kept exactly."""
 
-    if destination.is_symlink() and destination.readlink() == target:
+    if destination.is_symlink() and os.readlink(destination) == target:  # noqa: PTH115
         return
     temporary = destination.with_name(
         f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
     )
     made = False
     try:
-        temporary.symlink_to(target)  # refuses a name already taken
+        # The text as recorded, and a name already taken is refused.
+        os.symlink(target, temporary)  # noqa: PTH211
         made = True
         temporary.replace(destination)
     except BaseException:

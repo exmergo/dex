@@ -1777,23 +1777,36 @@ def test_a_restore_that_fails_leaves_a_whole_config_and_says_so(tmp_path, monkey
     assert not (tmp_path / "analytics").exists()
 
 
-@pytest.mark.parametrize("live", [False, True], ids=["dangling", "live"])
+def _raw_symlink(link: Path, text: str) -> None:
+    """A link whose target is ``text`` exactly, as ``os.symlink`` writes it."""
+
+    try:
+        os.symlink(text, link)  # noqa: PTH211 (the text, trailing slash kept)
+    except (OSError, NotImplementedError):
+        pytest.skip("this host cannot create a symbolic link")
+
+
+@pytest.mark.parametrize("kind", ["dangling", "live", "trailing_slash"])
 def test_an_init_interrupted_after_the_swap_puts_a_config_link_back(
-    tmp_path, monkeypatch, live
+    tmp_path, monkeypatch, kind
 ):
     """The swap replaces a link at the config's path with a regular file; a
-    rollback puts the link back, pointing where it did, and the file it points
-    to is untouched."""
+    rollback puts the link back with its target's text exactly, and the file
+    it points to is untouched. A trailing slash decides whether a link
+    resolves, so a link to `elsewhere.yml/` stays dangling although
+    `elsewhere.yml` is a file."""
 
     from exmergo_dex_core.transform import init as init_mod
 
     (tmp_path / ".dex").mkdir()
     target = tmp_path / "elsewhere.yml"
-    if live:
+    if kind != "dangling":
         target.write_text(_OURS, encoding="utf-8")
     link = tmp_path / ".dex/config.yml"
-    _file_symlink(link, target)
-    recorded = link.readlink()
+    text = str(target) + ("/" if kind == "trailing_slash" else "")
+    _raw_symlink(link, text)
+    recorded = os.readlink(link)  # noqa: PTH115
+    assert recorded == text
     seen = _interrupted_after_the_swap(monkeypatch)
     with pytest.raises(KeyboardInterrupt) as raised:
         init_mod.init_project(
@@ -1801,11 +1814,15 @@ def test_an_init_interrupted_after_the_swap_puts_a_config_link_back(
         )
     assert "swapped" in seen
     assert link.is_symlink()
-    assert link.readlink() == recorded
-    if live:
+    assert os.readlink(link) == recorded  # noqa: PTH115
+    if kind == "live":
+        assert link.read_text(encoding="utf-8") == _OURS
+    elif kind == "trailing_slash":
         assert target.read_text(encoding="utf-8") == _OURS
+        assert not link.exists()
     else:
         assert not target.exists()
+        assert not link.exists()
     assert _beside_the_config(tmp_path) == ["config.yml"]
     assert not (tmp_path / "analytics").exists()
     assert not getattr(raised.value, "__notes__", [])
@@ -1864,7 +1881,7 @@ def test_a_link_restore_never_removes_a_link_it_did_not_make(tmp_path, monkeypat
         )
     assert "swapped" in seen
     assert taken.is_symlink()
-    assert taken.readlink() == unrelated
+    assert os.readlink(taken) == str(unrelated)  # noqa: PTH115
     assert unrelated.read_text(encoding="utf-8") == "KEEP\n"
     notes = getattr(raised.value, "__notes__", [])
     assert any(".dex/config.yml could not be put back" in note for note in notes)
@@ -1890,7 +1907,7 @@ def test_a_restore_never_writes_through_a_link_at_a_restore_name(tmp_path, monke
     assert "swapped" in seen
     assert unrelated.read_text(encoding="utf-8") == "KEEP\n"
     assert planted.is_symlink()
-    assert planted.readlink() == unrelated
+    assert os.readlink(planted) == str(unrelated)  # noqa: PTH115
     config = tmp_path / ".dex/config.yml"
     assert not config.is_symlink()
     assert config.read_text(encoding="utf-8") == _OURS
@@ -1989,7 +2006,7 @@ def test_a_failed_init_leaves_a_dangling_link_at_the_config_path(
     (tmp_path / ".dex").mkdir()
     link = tmp_path / ".dex/config.yml"
     _file_symlink(link, tmp_path / "elsewhere.yml")
-    recorded = link.readlink()
+    recorded = os.readlink(link)  # noqa: PTH115
     writes = _short_writes(monkeypatch, ".config.yml.dex-edit")
     real_symlink = os.symlink
     made: list[str] = []
@@ -2003,7 +2020,7 @@ def test_a_failed_init_leaves_a_dangling_link_at_the_config_path(
     assert rc != 0
     assert writes.failed == [".config.yml.dex-edit"]
     assert link.is_symlink()
-    assert link.readlink() == recorded
+    assert os.readlink(link) == recorded  # noqa: PTH115
     assert made == []
     assert not (tmp_path / "analytics").exists()
 
@@ -2065,3 +2082,4 @@ def test_adoption_refuses_a_dg_project_whose_defs_module_is_not_a_string(
     assert envelope["reason"] == "request"
     assert "orchestration/pyproject.toml is not a dg project" in envelope["errors"][0]
     assert _tree(tmp_path) == before
+
