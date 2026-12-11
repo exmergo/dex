@@ -909,7 +909,7 @@ def test_a_crlf_file_is_read_as_the_edit_kind_reads_it_and_still_spliced(
 def test_a_bom_is_kept(tmp_path, monkeypatch):
     root = _two_models(tmp_path, monkeypatch)
     text = schedule_text(root)
-    (root / SCHEDULE).write_text("﻿" + text, encoding="utf-8", newline="\n")
+    (root / SCHEDULE).write_text("\ufeff" + text, encoding="utf-8", newline="\n")
     apply(root, plan(root, yml(_both("08:00"))).plan_id)
     assert (root / SCHEDULE).read_bytes().startswith(b"\xef\xbb\xbf")
 

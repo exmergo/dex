@@ -530,7 +530,7 @@ def _normalized(text: str) -> str:
     """An entry's text as compared: no BOM, LF, no trailing whitespace, no
     trailing blank or comment lines, its dash moved to column 0."""
 
-    lines = text.replace("﻿", "").replace("\r\n", "\n").split("\n")
+    lines = text.replace("\ufeff", "").replace("\r\n", "\n").split("\n")
     lines = [line.rstrip() for line in lines]
     while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
         lines.pop()
