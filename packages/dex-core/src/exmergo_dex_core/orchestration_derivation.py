@@ -73,7 +73,7 @@ import functools
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -961,29 +961,42 @@ def _descendants(name: str, children: Mapping[str, frozenset[str]]) -> set[str]:
     return found
 
 
+# A step of the trigger walk: it yields the sub-walk whose answer it needs.
+_Walk = Generator[Any, bool, bool]
+
+
 def _triggered(
     models: Mapping[str, ModelNode],
     children: Mapping[str, frozenset[str]],
     planned: Mapping[str, _Plan | None],
 ) -> dict[str, bool]:
     """Whether each model runs ``on_cron``: a trigger of its own, or nothing
-    declared and no model below it on a cron (the default schedule)."""
+    declared and no model below it on a cron (the default schedule).
+
+    The two checks call each other down the dependency chain. They are written
+    as generators that yield the call they need and run on an explicit stack
+    (``_drive``), so a chain of thousands of models stays clear of Python's
+    recursion limit while every model gets the answer the recursive walk gave.
+    """
 
     memo: dict[str, bool] = {}
     below: dict[str, bool] = {}
 
-    def any_below(name: str, seen: frozenset[str]) -> bool:
+    def any_below(name: str, seen: frozenset[str]) -> _Walk:
         if name in below:
             return below[name]
-        result = any(
-            child not in seen
-            and (on_cron(child, seen | {child}) or any_below(child, seen | {child}))
-            for child in sorted(children.get(name, ()))
-        )
+        result = False
+        for child in sorted(children.get(name, ())):
+            if child in seen:
+                continue
+            inner = seen | {child}
+            if (yield on_cron(child, inner)) or (yield any_below(child, inner)):
+                result = True
+                break
         below[name] = result
         return result
 
-    def on_cron(name: str, seen: frozenset[str]) -> bool:
+    def on_cron(name: str, seen: frozenset[str]) -> _Walk:
         if name in memo:
             return memo[name]
         plan = planned.get(name)
@@ -992,11 +1005,29 @@ def _triggered(
         else:
             # Nothing of its own (nothing declared, or a business lag): the
             # default schedule, unless a model below it has a trigger.
-            result = not any_below(name, seen)
+            result = not (yield any_below(name, seen))
         memo[name] = result
         return result
 
-    return {name: on_cron(name, frozenset({name})) for name in sorted(models)}
+    return {name: _drive(on_cron(name, frozenset({name}))) for name in sorted(models)}
+
+
+def _drive(walk: _Walk) -> bool:
+    """Run a walk whose steps yield the sub-walk they need, depth first."""
+
+    stack = [walk]
+    value: bool | None = None
+    while True:
+        try:
+            step = stack[-1].send(value)  # type: ignore[arg-type]
+        except StopIteration as done:
+            stack.pop()
+            value = done.value
+            if not stack:
+                return bool(value)
+            continue
+        stack.append(step)
+        value = None
 
 
 def _nearest_cron(
