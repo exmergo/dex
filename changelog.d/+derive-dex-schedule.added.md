@@ -6,9 +6,12 @@ trigger at the deadline less `orchestration.deadline_lead`, in the deadline's
 zone, with a `materialized_by` policy; its days shift when the lead crosses
 midnight, and its `lower_bound_delta` takes the zone's largest shift where the
 clocks change within the lead on any applicable day of the coming year. A
-capture lag becomes a regular cadence shorter than the lag, with a
-`materialized_within` policy and the `margin` it leaves; a business lag warns
-at the lag and has no trigger of its own. An undeclared model runs
+capture lag becomes a regular cadence whose largest gap, plus the new
+`orchestration.lag_margin` (default `2h`, under a day), is at most the lag,
+with a `materialized_within` policy and the `margin` it leaves, and a warning
+naming the model where no cadence meets it. A business lag warns at the lag
+and has no trigger of its own: it runs `downstream` of a triggered model, else
+on the default schedule. An undeclared model runs
 `downstream` of a triggered model below it, else on
 `orchestration.default_schedule`. A source with a `loaded_at_field` is
 observed, its probe rung chosen from the connector's catalog metadata

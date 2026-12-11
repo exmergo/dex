@@ -41,6 +41,8 @@ UNOBSERVED = ("shop/order_items", "shop/orders")
 #: Settings off their defaults (``2h``, ``"0 5 * * *"`` in UTC).
 LEAD = "90m"
 DEFAULT_CRON = "15 4 * * *"
+#: Off its default (``2h``): with it, a 6h lag in Chicago takes every 3 hours.
+MARGIN = "30m"
 #: A model whose only freshness is a business lag, reading stg_shipments.
 LAGGED = "shipment_days"
 NOW = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
@@ -119,6 +121,7 @@ def _derive(
     document["orchestration"].update(
         {
             "deadline_lead": LEAD,
+            "lag_margin": MARGIN,
             "default_schedule": {"cron": DEFAULT_CRON, "tz": CHICAGO},
         }
     )
@@ -262,17 +265,20 @@ def test_an_undeclared_parent_of_a_triggered_model_runs_downstream(deadline_load
     )
 
 
-def test_a_business_lag_reaches_a_warning_window_and_no_trigger(deadline_load):
+def test_a_business_lag_reaches_a_warning_window_and_the_default_schedule(
+    deadline_load,
+):
     import dagster as dg
 
     _, _, report, definitions = deadline_load
     spec = _specs(definitions)[LAGGED]
-    assert spec.automation_condition is None
+    # Nothing below it has a trigger: the default schedule (#1723's amendment).
+    assert spec.automation_condition == _on_cron(DEFAULT_CRON, CHICAGO)
     assert spec.freshness_policy == dg.FreshnessPolicy.time_window(
         fail_window=timedelta(days=2), warn_window=timedelta(days=1)
     )
     (row,) = [r for r in report["entries"] if r.get("model") == LAGGED]
-    assert any("nothing in the schedule runs it" in w for w in row["warnings"])
+    assert row["evidence"] == {"kind": "default"}
 
 
 # --- loaded_at_field: an observed source is waited for, the others ignored ----------
@@ -319,10 +325,11 @@ def test_evidence_and_not_carried_reach_the_graph_file_as_written(deadline_load)
 # --- max_lag, capture basis: a cadence in the default zone, a failing window --------
 
 
-def test_a_capture_lag_reaches_its_cadence_in_the_default_zone(lag_load):
+def test_a_capture_lag_reaches_its_cadence_in_the_default_zone_and_margin(lag_load):
     _, _, _, definitions = lag_load
-    # Chicago changes its clocks, so an hourly step stretches by an hour: the
-    # longest cadence under 6h that allows for it is 4h.
+    # Chicago changes its clocks, so a several-hour step stretches by an hour:
+    # with the 30m margin, 4h + 1h + 30m is within 6h (the default 2h would
+    # take 3h).
     assert _specs(definitions)["stg_shipments"].automation_condition == _on_cron(
         "0 */4 * * *", CHICAGO
     )
@@ -335,4 +342,4 @@ def test_a_capture_lag_reaches_a_failing_window_and_its_margin_the_graph(lag_loa
     assert _specs(definitions)["stg_shipments"].freshness_policy == (
         dg.FreshnessPolicy.time_window(fail_window=timedelta(hours=6))
     )
-    assert "margin: 1h" in _entry_text(fixture, "stg_shipments")
+    assert "margin: 1h" in _entry_text(fixture, "stg_shipments")  # 6h - 5h

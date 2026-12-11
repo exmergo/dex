@@ -32,6 +32,7 @@ orchestration:
     cron: "0 5 * * *"
     tz: UTC
   deadline_lead: 2h
+  lag_margin: 2h
   scheduled_checks_cron: "0 3 * * *"
   instance:
     url: http://localhost:3000/graphql
@@ -47,6 +48,7 @@ orchestration:
 | `path` | `orchestration` | The orchestration project's folder, relative to the repository. |
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
+| `lag_margin` | `2h` | The room a capture lag's cadence leaves for a run's delay: the largest gap between its ticks plus the margin is at most the lag. Under a day, as `deadline_lead` is. |
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the checks tagged to run on a schedule, rather than on every build, run. |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
@@ -249,8 +251,8 @@ that writes `dex_schedule.yml` itself is not derived over
 | Declared | Entry |
 |---|---|
 | a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead`, in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
-| `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence shorter than the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
-| `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `none`, with a plan warning that nothing runs it |
+| `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence whose largest gap plus `lag_margin` is at most the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
+| `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `on_cron` from `default_schedule` with `evidence: {kind: default}` |
 | nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
 | nothing, and nothing below declares one | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
 | a source with `loaded_at_field` (the table's, else the source's) | `trigger: observation` with `probe: {rung, column: <loaded_at_field>}` |
@@ -303,17 +305,28 @@ the basis in its evidence. A business-basis deadline carries a plan warning:
 Dex's data check warns every day the load carries the previous day's events,
 and the fix is a deadline on a capture column.
 
-**Lags.** A capture lag's cadence is the longest a cron keeps regular that is
-shorter than the lag: a step of minutes that divides an hour, of hours that
-divides a day, or a day (`6h` is every 4 hours, `7h` every 6, `30m` every 20
-minutes, `25h` every day). A step of several hours, or a day, is a wall-clock
-step, which the clocks changing lengthens by the zone's largest shift, so in a
-zone with DST that shift is added before the step is compared; an hourly step
-and a step of minutes keep their length, since Dagster ticks both passes of a
-repeated hour and the first time after a skipped one. What
-the cadence leaves the policy is written as `margin` (applied to nothing). A
-lag no cadence fits under is triggered every minute, with a warning; one under
-a minute refuses the plan.
+**Lags.** A capture lag's cadence is the longest a cron keeps regular whose
+largest gap between ticks, plus `lag_margin`, is at most the lag: a step of
+minutes that divides an hour, of hours that divides a day, or a day. The
+margin is the room a run's delay needs (waiting for its parents, then the
+build), as the lead is for a deadline: a run later than the one before by
+more than the margin would let the policy's age pass the lag. With the
+default `2h` margin, `6h` is every 4 hours, `7h` every 4, and `25h` every 12,
+since a day would leave it 1h. A step of several hours, or a day, is a
+wall-clock step, which the clocks changing lengthens by the zone's largest
+shift, so in a zone with DST that shift is part of the gap; an hourly step and
+a step of minutes keep their length, since Dagster ticks both passes of a
+repeated hour and the first time after a skipped one. What the cadence leaves
+the policy is written as `margin` (applied to nothing). A lag no cadence meets
+with the margin (`30m`, `2h`) carries a plan warning naming the model, and takes
+the longest cadence under the lag, or every minute; one under a minute refuses
+the plan.
+
+**Business lags.** A business-basis lag has no trigger of its own: a backfill
+can leave the event time legitimately old, so its policy only warns at the lag
+(and fails at twice it). Its model runs `downstream` of a triggered model below
+it, else on `default_schedule` with `evidence: {kind: default}`, so a model
+whose only declaration is a business lag is never left with nothing to run it.
 
 **One policy per asset.** Of several freshness declarations on one model, the
 entry carries the highest-ranked: capture deadline, business deadline, capture

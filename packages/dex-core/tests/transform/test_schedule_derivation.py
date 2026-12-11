@@ -201,10 +201,18 @@ def test_the_same_model_with_only_the_deadline_lists_nothing():
 # --- lags ---------------------------------------------------------------------------
 
 
-def test_a_business_lag_derives_no_trigger():
-    derived = entry(_derive({"m": [lag(6 * 3600, basis="business")]}), "m")
-    assert derived.trigger == "none"
-    assert derived.cron is None
+def test_a_business_lag_derives_no_trigger_of_its_own():
+    # Read with the issue's amendment (2026-12-05, point 2): no trigger of its
+    # own, so it runs downstream of a triggered consumer, else on the default
+    # schedule, with `evidence: default`, never on a cron the lag derived.
+    below = _derive(
+        {"m": [lag(6 * 3600, basis="business")], "mart": [deadline()]},
+        [("m", "mart")],
+    )
+    assert entry(below, "m").trigger == "downstream"
+    alone = entry(_derive({"m": [lag(6 * 3600, basis="business")]}), "m")
+    assert (alone.trigger, alone.cron) == ("on_cron", "0 5 * * *")
+    assert dict(alone.evidence) == {"kind": "default"}
 
 
 def test_a_6h_capture_lag_derives_a_trigger_under_6h():
@@ -351,6 +359,32 @@ def _both(at: str) -> str:
             "stg_b": {"loaded_at": dict(freshness)},
         }
     )
+
+
+# --- the lag margin (the issue's comment of 2026-12-05, point 1) -------------------
+
+
+def test_a_daily_cadence_that_leaves_a_25h_lag_less_than_the_margin_is_not_taken():
+    derived = entry(_derive({"m": [lag(25 * 3600)]}), "m")
+    # A day would leave 1h, under the 2h margin: 12h leaves 13h.
+    assert derived.cron == "0 */12 * * *"
+    assert dict(derived.freshness or ())["margin"] == "13h"
+
+
+def test_a_lag_no_cadence_meets_with_the_margin_warns_naming_the_model():
+    derivation = _derive({"m": [lag(2 * 3600)]})
+    (warning,) = derivation.warnings
+    assert warning.startswith("model m: no cadence")
+    assert "orchestration.lag_margin" in warning
+    roomy = _derive({"m": [lag(6 * 3600)]})
+    assert roomy.warnings == []
+
+
+def test_the_margin_is_read_from_the_setting():
+    tight = entry(_derive({"m": [lag(6 * 3600)]}, lag_margin_seconds=1800), "m")
+    assert (tight.cron, dict(tight.freshness or ())["margin"]) == ("0 */4 * * *", "2h")
+    wide = entry(_derive({"m": [lag(6 * 3600)]}, lag_margin_seconds=4 * 3600), "m")
+    assert (wide.cron, dict(wide.freshness or ())["margin"]) == ("0 */2 * * *", "4h")
 
 
 # --- the DST refusal ---------------------------------------------------------------

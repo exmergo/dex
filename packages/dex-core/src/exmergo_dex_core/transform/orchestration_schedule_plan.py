@@ -246,6 +246,7 @@ def _settings(engine: Any) -> od.Settings:
         raise PlanError(f"orchestration.default_schedule.tz: {problem}")
     return od.Settings(
         lead_seconds=orchestration.deadline_lead_seconds,
+        lag_margin_seconds=orchestration.lag_margin_seconds,
         default_cron=orchestration.default_schedule.cron,
         default_tz=orchestration.default_schedule.tz,
         now=now(),

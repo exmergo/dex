@@ -403,21 +403,25 @@ def test_a_dropped_business_lag_never_needs_a_faster_trigger():
 
 
 @pytest.mark.parametrize(
-    ("lag_seconds", "cron", "margin"),
+    ("lag_seconds", "cron", "margin", "warns"),
     [
-        (6 * 3600, "0 */4 * * *", "2h"),
-        # The open question: the only cadence under 25h on a daily load is a
-        # day, which leaves one hour.
-        (25 * 3600, "0 0 * * *", "1h"),
-        (30 * 60, "*/20 * * * *", "10m"),
-        # 7h does not divide a day: the longest regular cadence under it is 6h.
-        (7 * 3600, "0 */6 * * *", "1h"),
+        (6 * 3600, "0 */4 * * *", "2h", False),
+        # A day leaves 25h only 1h, under the 2h margin: 12h is taken.
+        (25 * 3600, "0 */12 * * *", "13h", False),
+        # 7h does not divide a day; 6h would leave 1h: 4h leaves 3h.
+        (7 * 3600, "0 */4 * * *", "3h", False),
+        # No cadence leaves 30m a 2h margin: the longest under it, and a warning.
+        (30 * 60, "*/20 * * * *", "10m", True),
     ],
 )
-def test_a_capture_lag_derives_a_regular_cadence_under_it(lag_seconds, cron, margin):
-    derived = entry(_derive({"m": [lag(lag_seconds)]}), "m")
+def test_a_capture_lag_derives_a_cadence_the_margin_rule_admits_or_warns(
+    lag_seconds, cron, margin, warns
+):
+    derivation = _derive({"m": [lag(lag_seconds)]})
+    derived = entry(derivation, "m")
     assert derived.cron == cron
     assert dict(derived.freshness or ())["margin"] == margin
+    assert bool(derivation.warnings) is warns
 
 
 def test_in_a_zone_with_dst_an_hourly_cadence_leaves_room_for_the_shift():
@@ -426,7 +430,9 @@ def test_in_a_zone_with_dst_an_hourly_cadence_leaves_room_for_the_shift():
     assert derived.cron == "0 */12 * * *"
     assert dict(derived.freshness or ())["margin"] == "12h"
     assert any("stretches by 1h" in n for n in row(derivation, "m")["notes"])
-    minutes = entry(_derive({"m": [lag(30 * 60)]}, default_tz=ROME), "m")
+    minutes = entry(
+        _derive({"m": [lag(30 * 60)]}, default_tz=ROME, lag_margin_seconds=600), "m"
+    )
     assert minutes.cron == "*/20 * * * *"
 
 
@@ -456,11 +462,30 @@ def test_a_business_lag_with_a_triggered_consumer_runs_downstream():
     assert row(derivation, "stg")["warnings"] == []
 
 
-def test_a_business_lag_with_no_triggered_consumer_is_run_by_nothing_and_warns():
-    derivation = _derive({"stg": [lag(3600, basis="business")]})
-    assert entry(derivation, "stg").trigger == "none"
-    (warning,) = row(derivation, "stg")["warnings"]
-    assert "nothing in the schedule runs it" in warning
+def test_a_business_lag_with_no_triggered_consumer_falls_back_to_the_default():
+    derivation = _derive(
+        {"stg": [lag(3600, basis="business")]},
+        default_cron="15 4 * * *",
+        default_tz="America/Chicago",
+    )
+    derived = entry(derivation, "stg")
+    assert (derived.trigger, derived.cron, derived.tz) == (
+        "on_cron",
+        "15 4 * * *",
+        "America/Chicago",
+    )
+    assert dict(derived.evidence) == {"kind": "default"}
+    assert dict(derived.freshness or ())["warn_window"] == "1h"
+    assert row(derivation, "stg")["warnings"] == []
+    assert any("default schedule" in n for n in row(derivation, "stg")["notes"])
+
+
+def test_a_business_lag_on_the_default_schedule_is_a_trigger_for_its_parent():
+    derivation = _derive(
+        {"stg": [], "lagged": [lag(3600, basis="business")]}, [("stg", "lagged")]
+    )
+    assert entry(derivation, "lagged").trigger == "on_cron"
+    assert entry(derivation, "stg").trigger == "downstream"
 
 
 # --- 10. the graph -----------------------------------------------------------------
@@ -1262,7 +1287,10 @@ def test_a_refused_entry_edited_by_hand_stands_rather_than_refusing_the_plan(
 
 
 def test_an_hourly_cadence_keeps_its_length_in_a_zone_with_dst():
-    derived = entry(_derive({"m": [lag(2 * 3600)]}, default_tz=ROME), "m")
+    derived = entry(
+        _derive({"m": [lag(2 * 3600)]}, default_tz=ROME, lag_margin_seconds=1800),
+        "m",
+    )
     assert derived.cron == "0 * * * *"
     assert dict(derived.freshness or ())["margin"] == "1h"
 

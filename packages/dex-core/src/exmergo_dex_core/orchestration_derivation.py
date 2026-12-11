@@ -12,10 +12,12 @@ an ``orchestration_yml`` edit (:mod:`.transform.orchestration_schedule_plan`).
 
 - ``freshness.deadline``: ``on_cron`` at the deadline less ``deadline_lead``,
   in the deadline's zone, and a ``materialized_by`` policy.
-- ``freshness.max_lag``, capture basis: ``on_cron`` at a cadence below the
-  lag, and a ``materialized_within`` policy failing at the lag.
+- ``freshness.max_lag``, capture basis: ``on_cron`` at a cadence whose
+  largest gap, plus ``lag_margin``, is at most the lag, and a
+  ``materialized_within`` policy failing at the lag.
 - ``freshness.max_lag``, business basis: a ``materialized_within`` policy
-  warning at the lag, and no trigger of its own.
+  warning at the lag, and no trigger of its own: ``downstream`` where a model
+  below has one, else ``default_schedule`` with ``evidence: default``.
 - nothing declared, and a model below declares a trigger: ``downstream``.
 - nothing declared, and nothing below declares one: ``on_cron`` from
   ``default_schedule``, with ``evidence: default``.
@@ -38,12 +40,14 @@ when the code location loads.
 skip at the first time after the gap, and a time that happens twice once, at
 the second. A deadline or a trigger at such a time gets a note saying so.
 
-**Lags.** A capture lag's cadence is the longest a cron can keep regular that
-is shorter than the lag, in ``default_schedule``'s zone; a cadence of several
-hours, or a day, stretches by that zone's largest shift when the clocks
-change, so the shift is added before it is compared. What it leaves the
-policy is written as
-``margin``. A business lag fails at twice the lag and warns at the lag, as the
+**Lags** (the issue's comment of 2026-12-05). A capture lag's cadence is the
+longest a cron can keep regular whose largest gap between ticks, plus
+``orchestration.lag_margin``, is at most the lag, in ``default_schedule``'s
+zone; a cadence of several hours, or a day, stretches by that zone's largest
+shift when the clocks change, so the shift is part of the gap. What the
+cadence leaves the policy is written as ``margin``. A lag no cadence meets
+with the margin warns, naming the model, and takes the longest cadence under
+the lag. A business lag fails at twice the lag and warns at the lag, as the
 schedule file's own example does: Dagster's window takes a ``fail_window`` and
 a ``warn_window`` shorter than it.
 
@@ -212,6 +216,8 @@ class Settings:
     default_cron: str
     default_tz: str
     now: datetime
+    #: The room a capture lag's cadence leaves for a run's delay (#1723).
+    lag_margin_seconds: int = 7200
     #: Whether the connector exposes partitioning in its catalog metadata.
     partition_metadata: bool = False
 
@@ -531,16 +537,21 @@ def derive(
         if plan is not None and plan.trigger == "on_cron":
             entry = plan.entry
         elif plan is not None:
-            # A business lag: no trigger of its own.
+            # A business lag: no trigger of its own. It runs downstream of a
+            # triggered model below it, else on the default schedule.
             entry = plan.entry
             if any(triggered[d] for d in below):
                 entry.trigger = "downstream"
+                row["consumers"] = sorted(d for d in below if triggered[d])
             else:
-                entry.trigger = "none"
-                plan.warnings.append(
-                    f"model {name}: its only freshness is a business-basis lag, which "
-                    "gives no trigger of its own, and no model below it has one, so "
-                    "nothing in the schedule runs it"
+                entry.trigger = "on_cron"
+                entry.cron = settings.default_cron
+                entry.tz = settings.default_tz
+                entry.evidence = (("kind", "default"),)
+                plan.notes.append(
+                    "its only freshness is a business-basis lag, which gives no "
+                    "trigger of its own, and no model below it has one, so it runs "
+                    "on the default schedule"
                 )
         elif any(triggered[d] for d in below):
             entry = Entry(
@@ -679,19 +690,28 @@ def _from_declaration(name: str, declared: Declared, settings: Settings) -> _Pla
     shift = _largest_shift(
         zone_shifts(settings.default_tz, settings.now, settings.now + _YEAR)
     )
-    cadence, stretch = _cadence(lag, shift)
+    margin = settings.lag_margin_seconds
+    cadence, stretch = _cadence(lag, shift, margin)
     warnings: list[str] = []
     freshness: list[tuple[str, str]] = [
         ("kind", "materialized_within"),
         ("fail_window", normalized_lag(lag)),
     ]
     if cadence is None:
-        cadence, stretch = CADENCES[0], 0
+        # No cadence leaves the margin: the longest one under the lag, said.
+        cadence, stretch = _cadence(lag, shift, 0)
+        if cadence is None:
+            cadence, stretch = CADENCES[0], 0
+        left = lag - cadence - stretch
         warnings.append(
-            f"model {name}: no cadence a cron keeps regular is shorter than its "
-            f"capture lag of {normalized_lag(lag)}; it is triggered every minute, "
-            "which leaves the policy no margin"
+            f"model {name}: no cadence a cron keeps regular leaves its capture lag "
+            f"of {normalized_lag(lag)} the {normalized_lag(margin)} margin "
+            "(orchestration.lag_margin) a run's delay needs; it is triggered every "
+            f"{normalized_lag(cadence)}, which leaves "
+            + (normalized_lag(left) if left > 0 else "none")
         )
+        if left > 0:
+            freshness.append(("margin", normalized_lag(left)))
     else:
         freshness.append(("margin", normalized_lag(lag - cadence - stretch)))
     return _Plan(
@@ -720,9 +740,10 @@ def _from_declaration(name: str, declared: Declared, settings: Settings) -> _Pla
     )
 
 
-def _cadence(lag: int, shift: int) -> tuple[int | None, int]:
-    """The longest cadence whose largest gap between ticks is under ``lag``,
-    and how far that gap stretches past the cadence: a step of several hours,
+def _cadence(lag: int, shift: int, margin: int) -> tuple[int | None, int]:
+    """The longest cadence whose largest gap between ticks, plus ``margin``, is
+    at most ``lag`` (under it, where the margin is zero), and how far that gap
+    stretches past the cadence: a step of several hours,
     or a day, is a wall-clock step, which the clocks changing lengthens by
     ``shift``; an hourly step and a step of minutes keep their length (Dagster
     ticks both passes of a repeated hour, and the first time after a skipped
@@ -731,7 +752,8 @@ def _cadence(lag: int, shift: int) -> tuple[int | None, int]:
     best: tuple[int | None, int] = (None, 0)
     for cadence in CADENCES:
         stretch = shift if cadence > 3600 else 0
-        if cadence + stretch < lag:
+        gap = cadence + stretch
+        if (gap + margin <= lag) if margin else (gap < lag):
             best = (cadence, stretch)
     return best
 
@@ -900,7 +922,11 @@ def _faster(
             shift = _largest_shift(
                 zone_shifts(settings.default_tz, settings.now, settings.now + _YEAR)
             )
-            cadence, _ = _cadence(declared.lag_seconds, shift)
+            cadence, _ = _cadence(
+                declared.lag_seconds, shift, settings.lag_margin_seconds
+            )
+            if cadence is None:
+                cadence, _ = _cadence(declared.lag_seconds, shift, 0)
             needed = 7 * 86400 / (cadence or CADENCES[0])
         if needed > carried_ticks:
             what = (
@@ -955,9 +981,11 @@ def _triggered(
         if name in memo:
             return memo[name]
         plan = planned.get(name)
-        if plan is not None:
-            result = plan.trigger == "on_cron"
+        if plan is not None and plan.trigger == "on_cron":
+            result = True
         else:
+            # Nothing of its own (nothing declared, or a business lag): the
+            # default schedule, unless a model below it has a trigger.
             result = not any_below(name, seen)
         memo[name] = result
         return result
