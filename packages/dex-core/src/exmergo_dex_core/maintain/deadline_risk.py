@@ -22,7 +22,8 @@ is shorter than the deadline's smallest interval between ticks (and than a
 day): a longer one would trigger a run before the previous deadline, so the
 deadline cannot be met by moving the trigger.
 
-A run is the model's as :mod:`.schedule_adherence` reads it. Pure logic over
+A run is the model's as :mod:`.schedule_adherence` reads it: one that selected
+the model's asset, never one naming no selection. Pure logic over
 what was read: nothing here opens a connection.
 """
 
@@ -294,10 +295,11 @@ def deadline_risks(
                 if run.status == "SUCCESS"
                 and run.started_at is not None
                 and run.ended_at is not None
-                and (
-                    run.asset_keys is None
-                    or (key is not None and key in run.asset_keys)
-                )
+                # A run naming no selection ran a job the history does not
+                # name: its duration is no sample of this model's.
+                and run.asset_keys is not None
+                and key is not None
+                and key in run.asset_keys
             ),
             key=lambda run: run.started_at,  # type: ignore[arg-type,return-value]
         )
