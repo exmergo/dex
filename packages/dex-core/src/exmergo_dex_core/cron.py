@@ -9,12 +9,28 @@ for seconds or years, and the extensions ``L``, ``W``, ``#`` and ``?``. A
 schedule Dex derives from (or derives into) has to mean one thing to every
 reader, and the five-field form is the one that does.
 
+:func:`ticks` reads a valid cron the other way, as the moments it fires in a
+zone over a window (#1733), so a run history can be held to the schedule a
+project declared rather than to one guessed from the runs.
+
 Stdlib only, so the config model can validate a cron without an extra.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+#: The most ticks :func:`ticks` lists for one window. A minutely cron over a
+#: long history has more; past the bound the caller is told rather than handed
+#: a cut list it would read as the schedule.
+MAX_TICKS = 100_000
+
+
+class TooManyTicksError(ValueError):
+    """A window holds more ticks than :data:`MAX_TICKS`."""
+
 
 #: Each field's name, its bounds, and the names it accepts in place of a number.
 _FIELDS: tuple[tuple[str, int, int, dict[str, int]], ...] = (
@@ -139,4 +155,79 @@ def _names_hint(names: dict[str, int]) -> str:
     return f"{ordered[0]}-{ordered[-1]}"
 
 
-__all__ = ["valid_cron"]
+def _values(field: str, low: int, high: int, names: dict[str, int]) -> set[int]:
+    """The values one valid field matches."""
+
+    found: set[int] = set()
+    for item in field.split(","):
+        base, slash, step = item.partition("/")
+        every = int(step) if slash else 1
+        if base == "*":
+            start, end = low, high
+        else:
+            first, dash, last = base.partition("-")
+            # A valid cron's atoms all read, so neither is ``None``.
+            start = _atom(first, names) or 0
+            end = (_atom(last, names) or 0) if dash else start
+        found.update(range(start, end + 1, every))
+    return found
+
+
+def ticks(cron: str, tz: str, start: datetime, end: datetime) -> list[datetime]:
+    """The moments ``cron`` fires in zone ``tz`` after ``start`` and at or before
+    ``end``, in UTC and in order.
+
+    Day of month and day of week match as cron reads them: where both are
+    restricted, a day matching either fires; ``7`` is Sunday, as ``0`` is. A
+    local time the zone skips (a clock moved forward) does not fire, and one it
+    repeats (moved back) fires once, at its first occurrence, which is how
+    Dagster's schedules read a cron. More than :data:`MAX_TICKS` ticks raise
+    :class:`TooManyTicksError`.
+    """
+
+    text = valid_cron("cron", cron)
+    fields = text.split()
+    minutes, hours, days, months, weekdays = (
+        _values(field, low, high, names)
+        for field, (_, low, high, names) in zip(fields, _FIELDS, strict=True)
+    )
+    if 7 in weekdays:
+        weekdays = (weekdays - {7}) | {0}
+    any_day = fields[2] == "*" or fields[2].startswith("*/")
+    any_weekday = fields[4] == "*" or fields[4].startswith("*/")
+    zone = ZoneInfo(tz)
+    lo, hi = start.astimezone(UTC), end.astimezone(UTC)
+    found: list[datetime] = []
+    day: date = lo.astimezone(zone).date() - timedelta(days=1)
+    last: date = hi.astimezone(zone).date() + timedelta(days=1)
+    clock = sorted((hour, minute) for hour in hours for minute in minutes)
+    while day <= last:
+        weekday = (day.weekday() + 1) % 7
+        if any_day and any_weekday:
+            fires = True
+        elif any_day:
+            fires = weekday in weekdays
+        elif any_weekday:
+            fires = day.day in days
+        else:
+            fires = day.day in days or weekday in weekdays
+        if fires and day.month in months:
+            for hour, minute in clock:
+                local = datetime.combine(day, time(hour, minute), tzinfo=zone)
+                moment = local.astimezone(UTC)
+                if moment.astimezone(zone).replace(tzinfo=None) != local.replace(
+                    tzinfo=None
+                ):
+                    continue  # a local time the zone skips
+                if lo < moment <= hi:
+                    found.append(moment)
+                    if len(found) > MAX_TICKS:
+                        raise TooManyTicksError(
+                            f"the window holds more than {MAX_TICKS} ticks"
+                        )
+        day += timedelta(days=1)
+    found.sort()
+    return found
+
+
+__all__ = ["MAX_TICKS", "TooManyTicksError", "ticks", "valid_cron"]

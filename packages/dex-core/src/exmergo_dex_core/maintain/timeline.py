@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
+from ..cron import MAX_TICKS, TooManyTicksError, ticks
 from .commit_history import CommitHistory, HistoryKind, HistoryUnreadableError
 from .observations import (
     UNKNOWN,
@@ -171,12 +172,21 @@ class GapSchedule(Value):
     dated heartbeat points) with three or more of them, else ``unknown``, in
     which case no gap is read as a missed run. ``missed_after_seconds`` is the
     gap beyond which a missed run is read.
+
+    A schedule declared as a cron (``cron`` and its zone ``tz``, #1733) is read
+    by its ticks instead: a run fills the tick at or before its start, and a
+    tick no run fills is a missed run, so runs started by hand between ticks
+    never stand for a schedule. ``gap_seconds`` is then the median gap between
+    the ticks of the timeline's span, for display, and ``missed_after_seconds``
+    is ``None``.
     """
 
     basis: Literal["declared", "derived", "unknown"]
     gap_seconds: float | None = None
     points: int = 0
     missed_after_seconds: float | None = None
+    cron: str | None = None
+    tz: str | None = None
 
 
 class TimelineEntry(Value):
@@ -230,6 +240,7 @@ def build_timeline(
     expected_gap_seconds: float | None = None,
     gap_tolerance: float = DEFAULT_GAP_TOLERANCE,
     gap_floor_seconds: float = DEFAULT_GAP_FLOOR_SECONDS,
+    declared_cron: tuple[str, str] | None = None,
 ) -> Timeline:
     """Lay ``source``'s runs on ``heartbeat``, marking every unobserved interval.
 
@@ -238,8 +249,13 @@ def build_timeline(
     left out, it is derived from the heartbeat's dated points and a gap is read
     as missed only past the larger of ``gap_tolerance`` expected gaps and
     ``gap_floor_seconds``. ``retention_bound`` is the oldest point the source
-    holds; left out, the first run stands in.
+    holds; left out, the first run stands in. ``declared_cron`` declares the
+    schedule as ``(cron, zone)`` (#1733), read by its ticks with no floor; it
+    and ``expected_gap_seconds`` are not given together.
     """
+
+    if declared_cron is not None and expected_gap_seconds is not None:
+        raise ValueError("declare the schedule as a cron or as a gap, not both")
 
     if gap_tolerance <= 1:
         raise ValueError("gap_tolerance must be greater than 1")
@@ -286,7 +302,24 @@ def build_timeline(
     ordered = sorted(runs.values(), key=lambda e: (e.sequence or 0, e.run or ""))
     beats = [e for e in ordered if e.in_heartbeat]
 
-    if expected_gap_seconds is not None:
+    if declared_cron is not None:
+        cron, tz = declared_cron
+        dated_beats = sorted(utc(e.at) for e in beats if e.at is not None)
+        span_ticks: list[datetime] = []
+        if len(dated_beats) >= 2:
+            try:
+                span_ticks = ticks(cron, tz, dated_beats[0], dated_beats[-1])
+            except TooManyTicksError:
+                span_ticks = []
+        tick_gap, _ = median_gap(span_ticks)
+        schedule = GapSchedule(
+            basis="declared",
+            gap_seconds=tick_gap,
+            points=len(dated_beats),
+            cron=cron,
+            tz=tz,
+        )
+    elif expected_gap_seconds is not None:
         schedule = GapSchedule(
             basis="declared",
             gap_seconds=float(expected_gap_seconds),
@@ -310,13 +343,15 @@ def build_timeline(
         "snapshot_missed" if heartbeat.basis == "snapshots" else "missed_run"
     )
     missed_before: dict[str, TimelineEntry] = {}
-    if schedule.missed_after_seconds is not None and schedule.gap_seconds:
+    if schedule.cron is not None or (
+        schedule.missed_after_seconds is not None and schedule.gap_seconds
+    ):
         # Gaps are located over every dated run, so a run an observation names
         # splits a heartbeat interval rather than being counted as missed.
         dated = [(e, utc(e.at)) for e in ordered if e.at is not None]
         for (earlier, early_at), (later, late_at) in itertools.pairwise(dated):
-            span = (late_at - early_at).total_seconds()
-            if span <= schedule.missed_after_seconds:
+            count = _missed_runs(early_at, late_at, schedule)
+            if count == 0:
                 continue
             missed_before[later.run or ""] = TimelineEntry(
                 kind="missed",
@@ -329,7 +364,7 @@ def build_timeline(
                 before_sequence=later.sequence,
                 from_at=earlier.at,
                 to_at=later.at,
-                missed_runs=_missed_runs(span, schedule),
+                missed_runs=count,
             )
 
     entries: list[TimelineEntry] = []
@@ -613,9 +648,20 @@ def _points(timeline: Timeline, items: Iterable[Observation]) -> list[_Point]:
     return points
 
 
-def _missed_runs(span_seconds: float, schedule: GapSchedule) -> int:
-    """The runs a span between two observed runs held, by the schedule."""
+def _missed_runs(early: datetime, late: datetime, schedule: GapSchedule) -> int:
+    """The runs the span between two observed runs held, by the schedule.
 
+    By a declared cron, the ticks after ``early`` up to ``late``, less the one
+    ``late`` fills: a run fills the tick at or before its start.
+    """
+
+    if schedule.cron is not None and schedule.tz is not None:
+        try:
+            fired = len(ticks(schedule.cron, schedule.tz, early, late))
+        except TooManyTicksError:
+            fired = MAX_TICKS + 1
+        return max(0, fired - 1)
+    span_seconds = (utc(late) - utc(early)).total_seconds()
     if (
         schedule.missed_after_seconds is None
         or not schedule.gap_seconds
@@ -665,7 +711,7 @@ def _split_missed(points: list[_Point], schedule: GapSchedule) -> list[_Point]:
         for (lo, lo_run, lo_at), (hi, hi_run, hi_at) in itertools.pairwise(bounds):
             if lo_at is None or hi_at is None:
                 continue
-            count = _missed_runs((utc(hi_at) - utc(lo_at)).total_seconds(), schedule)
+            count = _missed_runs(utc(lo_at), utc(hi_at), schedule)
             if count == 0:
                 continue
             piece = entry.model_copy(
