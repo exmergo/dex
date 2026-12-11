@@ -197,6 +197,9 @@ def derive_schedule(
             f"{path}: the derived changes are not written, since {unwritten}; "
             "they are listed under data.orchestration.entries"
         )
+    elif found is None and not derivation.entries:
+        # Nothing to schedule and no file: a plan writes no empty schedule.
+        report["written"] = False
     elif found is None or new_text != found.content:
         edit = PlanEdit(
             path=path,

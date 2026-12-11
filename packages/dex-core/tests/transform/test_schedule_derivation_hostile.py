@@ -1044,3 +1044,21 @@ def test_the_plans_content_is_lf_with_forward_slashes(tmp_path, monkeypatch):
     assert "/" in edit.path and "\\" not in edit.path
     assert json.dumps(stored.orchestration).count("\\r") == 0
     assert Path(SCHEDULE).as_posix() == SCHEDULE
+
+
+def test_with_no_file_and_nothing_to_schedule_no_empty_file_is_written(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"only": "select 1 as id\n"})
+    gone = plan(
+        root,
+        PlanEdit(path="models/only.sql", op=EditOp.DELETE, kind=EditKind.MODEL_SQL),
+    )
+    assert gone.paths == ["models/only.sql"]
+    assert gone.data()["orchestration"]["written"] is False
+    kept = plan(root, sql("only", "select 2 as id\n"))
+    assert SCHEDULE in kept.paths
