@@ -1232,7 +1232,13 @@ what each field renders into:
 `project_yml`, `profiles_yml`, `semantic_document` (optional on `semantic
 ossie define|update|plan`), or `orchestration_yml` (`dex_schedule.yml` and a
 component's `defs.yaml` under `orchestration.path`, its path written from the
-repository root; see `references/orchestration.md`). Each edit also has an `op`:
+repository root; see `references/orchestration.md`). With `orchestration.vendor`
+set, `transform plan` also derives `dex_schedule.yml` from the declarations
+whenever the plan edits the dbt project, as an `orchestration_yml` edit in the
+same plan, and reports it under `data.orchestration`: one row per entry, the
+reference it was compared with, and the entries edited by hand that stand
+(`divergences`); an entry Dagster would refuse refuses the plan naming the
+model ("Deriving the schedule" in `references/orchestration.md`). Each edit also has an `op`:
 `upsert` (create or update, the default, carrying `content`) or `delete` (remove
 the file, no `content`). A delete is a reviewable diff pinned to the file's hash
 like any other edit, and it is guarded: the plan is refused if any surviving file

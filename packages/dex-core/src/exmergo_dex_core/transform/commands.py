@@ -520,6 +520,12 @@ def plan(
             "skeleton"
         )
 
+    # The schedule is derived from the project as the plan leaves it, in the
+    # same plan, so the two never disagree once it is applied (#1723).
+    schedule = _derive_schedule(engine, edits, orchestration_edits)
+    if schedule is not None and schedule.edit is not None:
+        orchestration_edits = [*orchestration_edits, schedule.edit]
+
     orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
         engine, orchestration_edits
     )
@@ -531,10 +537,14 @@ def plan(
         # Every edit, a rendered declaration included, is already the tree:
         # nothing would change, so no plan is stored and `plan_id` is null, as
         # `transform declare` answers the same no-op.
-        return PlanResult(
-            intent=intent,
-            notes=["every edit matches the tree, so no plan was stored"],
-            warnings=unchanged_notes + scaffold_notes + declaration_notes,
+        return _with_schedule(
+            engine,
+            PlanResult(
+                intent=intent,
+                notes=["every edit matches the tree, so no plan was stored"],
+                warnings=unchanged_notes + scaffold_notes + declaration_notes,
+            ),
+            schedule,
         )
     if not edits:
         # Orchestration files alone: no dbt model, test or parse is involved.
@@ -554,7 +564,7 @@ def plan(
         result.warnings = (
             unchanged_notes + scaffold_notes + declaration_notes + result.warnings
         )
-        return result
+        return _with_schedule(engine, result, schedule)
 
     from . import model_versions as versions_mod
 
@@ -720,6 +730,45 @@ def plan(
     _offer_refactor_comparison(engine, result, edits)
     if toggle_stated is not None:
         _check_toggle(engine, result, toggle_stated)
+    return _with_schedule(engine, result, schedule)
+
+
+def _derive_schedule(
+    engine: DexEngine, edits: list[PlanEdit], orchestration: list[PlanEdit]
+) -> Any:
+    """The schedule the plan's dbt edits give (#1723), or ``None`` where
+    orchestration is off, there is no dbt project, or the plan edits none of
+    it. A plan of orchestration files alone derives nothing."""
+
+    if not engine.config.orchestration.enabled or not edits:
+        return None
+    if not _has_dbt_project(engine):
+        return None
+    from ..dbt_project import load as load_project
+    from .orchestration_schedule_plan import derive_schedule
+
+    return derive_schedule(
+        engine, load_project(engine.project_dir()), edits, orchestration
+    )
+
+
+def _with_schedule(engine: DexEngine, result: PlanResult, schedule: Any) -> PlanResult:
+    """``data.orchestration`` and its warnings on ``result``, and the
+    derivation recorded on the stored plan, so the next plan reads it as what
+    Dex last wrote (#1723). Recording is best-effort, as the refactor offer's
+    is: a plan the store cannot rewrite leaves the next plan to compare with
+    the tree as it stood before it."""
+
+    if schedule is None:
+        return result
+    result.orchestration = schedule.report
+    result.warnings.extend(schedule.warnings)
+    if result.plan_id and schedule.record is not None:
+        with contextlib.suppress(Exception):
+            store = engine.require_full_store("recording the derived schedule")
+            stored = store.load_plan(result.plan_id)
+            stored.orchestration = schedule.record
+            store.save_plan(stored)
     return result
 
 
@@ -2391,6 +2440,7 @@ def _propagate(
         notes=outcome.notes,
         decisions=planned.decisions,
         refactor_comparison_offer=planned.refactor_comparison_offer,
+        orchestration=planned.orchestration,
     )
 
 
@@ -2702,6 +2752,7 @@ def declare(
         # dimension left out for its domain says so only here.
         monitors=planned.monitors,
         pii_tags=planned.pii_tags,
+        orchestration=planned.orchestration,
         notes=notes + planned.notes,
         **common,
     )

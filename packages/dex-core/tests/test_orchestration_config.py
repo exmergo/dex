@@ -87,11 +87,13 @@ def test_with_no_block_orchestration_is_off_and_every_default_is_the_issues():
         "path": "orchestration",
         "default_schedule": {"cron": "0 5 * * *", "tz": "UTC"},
         "deadline_lead": "2h",
+        "lag_margin": "2h",
         "scheduled_checks_cron": "0 3 * * *",
         "instance": {"url": None, "token_env": None},
         "observation": {"enabled": True, "minimum_interval": "15m"},
     }
     assert orchestration.deadline_lead_seconds == 7200
+    assert orchestration.lag_margin_seconds == 7200
     assert orchestration.observation.minimum_interval_seconds == 900
 
 
@@ -658,3 +660,18 @@ def test_a_model_built_directly_never_renders_the_token_it_refuses(token):
     with pytest.raises(ValidationError) as caught:
         OrchestrationConfig(instance={"token_env": token})
     assert token not in str(caught.value)
+
+
+@pytest.mark.parametrize("margin", ["24h", "1d", "1440m", "2d"])
+def test_a_lag_margin_of_a_day_or_more_is_refused_naming_the_field(margin):
+    refusal = _refusal({"lag_margin": margin})
+    assert "orchestration.lag_margin" in refusal
+    assert "a day or more" in refusal
+
+
+@pytest.mark.parametrize(
+    ("margin", "stored", "seconds"), [("90m", "90m", 5400), ("120m", "2h", 7200)]
+)
+def test_a_lag_margin_under_a_day_loads_normalized(margin, stored, seconds):
+    loaded = _orchestration({"lag_margin": margin})
+    assert (loaded.lag_margin, loaded.lag_margin_seconds) == (stored, seconds)

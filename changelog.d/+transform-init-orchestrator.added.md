@@ -16,8 +16,8 @@ earlier scaffold is kept and named under `data.orchestration.found`. An
 dbt reads any YAML there. It writes no orchestration setting:
 `orchestration.vendor` and `orchestration.path` are proposed as one
 `dex config set` under `data.orchestration.config.command`. The schedule
-is empty and is filled in by hand: deriving it from the declarations is still
-to come.
+starts with no entries: the next `transform plan` that edits the dbt project
+derives them from the declarations.
 
 Nothing is half written either. A write that fails or is interrupted part way
 removes what it made, and puts back a `.dex/config.yml` it replaced; that
