@@ -613,7 +613,10 @@ repository root; any other path, a Python file, a path through a symbolic link,
 a folder Windows reads as a device or cannot hold, and a `{{` in
 `dex_schedule.yml` are refused, `transform classify` reads every document of a
 `defs.yaml` by the component's own allowlist, and with `orchestration.vendor`
-unset the kind is refused). Each kind is confined
+unset the kind is refused; with it set, a plan that edits the dbt project also
+derives `dex_schedule.yml` from the declarations as this kind, in the same plan,
+keeps every entry edited by hand and reports it under
+`data.orchestration.divergences`, #1723). Each kind is confined
 to its own path family, and `schema_yml` is accepted beside a snapshot, a seed, a
 test or an analysis as well as beside a model. A singular test and an analysis
 build no relation and nothing can `ref()` either, so neither is a node: neither

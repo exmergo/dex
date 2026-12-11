@@ -12,11 +12,11 @@ test's asset (see "The diagnosis sensor"), and the run-history reader
 (see "Reading Dagster's run history") reads the instance the block names,
 though no command calls it yet. A plan can write the orchestration project's
 files, as edits of kind `orchestration_yml` (see "Orchestration edits"
-below). Deriving the schedule file from declarations, and `maintain` reading
-run history as an incident source, are still to come. Setting
-`vendor: dagster` turns that edit kind on; beyond it, the setting and a
-schedule in the block change what the skill wrappers install and nothing
-else.
+below), and a plan that edits the dbt project derives the schedule file from
+the declarations in the same plan (see "Deriving the schedule"). `maintain`
+reading run history as an incident source is still to come. Setting
+`vendor: dagster` turns that edit kind and the derivation on; beyond them, the
+setting changes what the skill wrappers install and nothing else.
 
 ## The `orchestration:` block
 
@@ -46,7 +46,7 @@ orchestration:
 | `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off, and the skill wrappers install the `[dagster]` extra only where it is `dagster`. |
 | `path` | `orchestration` | The orchestration project's folder, relative to the repository. |
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
-| `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered. |
+| `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the checks tagged to run on a schedule, rather than on every build, run. |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
@@ -69,6 +69,13 @@ What each refuses, and why:
   longer than the smallest interval between a deadline's ticks, which is a day
   for any daily or weekday deadline, and it refuses it when the code location
   loads in production. So `24h` (or `1d`) is refused here, and `23h` loads.
+  The derivation adds a zone's largest shift to the lead where the clocks
+  change within it, so a lead near 24h that this check accepts still refuses
+  every daily deadline in a zone with DST when the schedule is derived:
+  `1410m` (23h30m) on a 07:00 daily deadline in `Europe/Rome` is a
+  `lower_bound_delta` of 24h30m, longer than the day between its ticks, and
+  the plan is refused naming the model, where the same deadline in `UTC`
+  derives.
 - **`path` stays inside the repository's own folders.** An absolute path,
   `..`, a backslash and a glob are refused, and so are the repository root
   (`.`) and anything under `.dex/` or `.git/`, in any case (`.GIT/hooks` is
@@ -225,6 +232,137 @@ anything else; a value for `partitions`; and any `{{` in the file, comments
 included, since nothing renders it. Only structure refuses: whether a trigger
 reaches its window is judged at plan and at verify.
 `exmergo_dex_core.orchestration_schedule` is the reader, and needs no Dagster.
+
+## Deriving the schedule
+
+With `orchestration.vendor` set, `transform plan` derives `dex_schedule.yml`
+whenever the plan edits the dbt project, from the project as the plan leaves
+it, and writes it in the same plan as an `orchestration_yml` edit of
+`<orchestration.path>/dex_schedule.yml`, so a declaration and the schedule
+never disagree once the plan is applied. The derivation reads the static
+reference index, since a plan is not yet applied (`references/project.md`,
+"Which graph answers what"); the component that applies the file derives
+nothing. A plan of orchestration files alone derives nothing, and a payload
+that writes `dex_schedule.yml` itself is not derived over
+(`data.orchestration.derived: false`).
+
+| Declared | Entry |
+|---|---|
+| a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead`, in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
+| `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence shorter than the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
+| `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `none`, with a plan warning that nothing runs it |
+| nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
+| nothing, and nothing below declares one | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
+| a source with `loaded_at_field` (the table's, else the source's) | `trigger: observation` with `probe: {rung, column: <loaded_at_field>}` |
+| a source without one | no entry, and a note naming the cron its nearest consumer runs on |
+
+A model is named by its node id: a version by its label (`orders.v2`), each
+version its own entry. An ephemeral model has no entry, and the edges through
+it join its parents to its children, as dagster-dbt's graph draws them; a
+disabled model (`config(enabled=false)`, `enabled: false` in its YAML, or the
+manifest's `disabled` section) has none. A model an installed package defines
+has an entry where the project reads it; a package model of the project's own
+name is the project's one model. A source nothing reads has no entry.
+
+**Deadlines.**
+
+- The trigger keeps the deadline's minute and its days, shifted back a day
+  where the lead crosses midnight: a 01:00 weekday deadline with a 2h lead
+  triggers `"0 23 * * 0-4"`, Monday's tick moving to Sunday. The policy keeps
+  the declared days. A lead with seconds is taken to the whole minute, since a
+  cron ticks on the minute, with a note.
+- `lower_bound_delta` is the lead. Where the lead before the deadline holds a
+  change of the clocks in the deadline's zone on any applicable day of the
+  coming year, it is the lead plus that zone's largest shift over the year
+  (an hour in `Europe/Rome`, 30 minutes on `Australia/Lord_Howe`, none in
+  `UTC`, `Asia/Kolkata` or `America/Sao_Paulo`, which has kept no DST since
+  2019), with a note naming the first such day. Europe's changes fall on
+  Sundays, so a weekday deadline never takes the shift.
+- A `lower_bound_delta` longer than the deadline's smallest interval between
+  ticks (a day for any daily or weekday deadline, measured as Dagster measures
+  it), or under a minute, refuses the plan, naming the model: Dagster would
+  refuse it when the code location loads.
+- Dagster ticks a local time the clocks skip at the first time after the gap,
+  and a time that happens twice once, at the second; a deadline or a trigger
+  at such a time gets a note naming the day.
+- The coming year runs from when the plan is made, so a plan made on 31
+  December reads the next year's changes.
+- A zone is written as the IANA database lists it (`Europe/Rome`, and a
+  deprecated alias such as `US/Eastern` as written): `europe/rome`, which one
+  platform's `zoneinfo` finds and another's refuses, refuses the plan naming
+  the model, and a `default_schedule.tz` spelled so refuses naming the setting.
+
+**The basis.** A deadline derives the same policy on either basis and records
+the basis in its evidence. A business-basis deadline carries a plan warning:
+Dex's data check warns every day the load carries the previous day's events,
+and the fix is a deadline on a capture column.
+
+**Lags.** A capture lag's cadence is the longest a cron keeps regular that is
+shorter than the lag: a step of minutes that divides an hour, of hours that
+divides a day, or a day (`6h` is every 4 hours, `7h` every 6, `30m` every 20
+minutes, `25h` every day). A step of an hour or more is a wall-clock step,
+which the clocks changing lengthens by the zone's largest shift, so in a zone
+with DST that shift is added before the step is compared; a step of minutes
+keeps its length, since Dagster ticks both passes of a repeated hour. What
+the cadence leaves the policy is written as `margin` (applied to nothing). A
+lag no cadence fits under is triggered every minute, with a warning; one under
+a minute refuses the plan.
+
+**One policy per asset.** Of several freshness declarations on one model, the
+entry carries the highest-ranked: capture deadline, business deadline, capture
+lag, business lag; ties go to the earlier deadline, else the column name. The
+rest are listed under `not_carried` (as `columns.<column>.freshness.<field>`,
+and in `data.orchestration` with `reason: one_policy_per_asset`), with a plan
+warning for each whose own trigger would need to run more often than the
+carried one's.
+
+**The probe rung.** `metadata` where no model at or below the source's readers
+carries a capture-basis policy. Otherwise `pruned` where the catalog shows the
+source partitioned on its `loaded_at_field`, or clustered with it first, and
+`scan` where it shows anything else: unpartitioned, partitioned on another
+column or on ingestion time, clustered on other columns. The catalog is read
+where the connector keeps partitioning in its metadata (BigQuery's
+`tables.get`, which reads no row and bills nothing), only for a source that
+needs it. A catalog with no such table, a read that fails, and a connector
+with no partition metadata (DuckDB, and every other connector in this release)
+are `scan`: the rung is never guessed cheaper than the catalog shows. The row
+in `data.orchestration` says why (`probe_reason`).
+
+**Hand edits stand.** The file on disk is compared, entry by entry, with what
+Dex last wrote: the derivation recorded on the newest applied plan that
+derived one, else, where no plan recorded one (the plans are scratch state),
+the derivation of the tree as it stood before the plan. Line endings, a
+trailing comment and the entry's indentation are set aside; anything else
+that differs is a hand edit.
+
+- An entry that reads as Dex wrote it is re-derived, or removed where nothing
+  derives it any more.
+- An edited entry stands, byte for byte, and is listed under
+  `data.orchestration.divergences` (`reason: edited`) with what the
+  declarations give, where that differs from it.
+- An entry Dex wrote that is gone from the file was removed by hand, and is
+  not put back (`removed`); with no record of what Dex wrote, nothing shows it
+  was removed, so it is added.
+- An entry nothing derived is a hand-added one and stands (`added`, or
+  `not_derived` for a model the derivation gives no entry, with a warning,
+  since the component refuses to load an entry naming a model the manifest
+  lacks).
+
+The new file is the old one with only Dex's own entries replaced, removed or
+added, so comments, other entries and `jobs` keep their bytes; the file's line
+endings are the edit kind's (read as LF, written in the platform's). Entries
+written as one flow sequence, or a flow mapping Dex would change, cannot be
+spliced: the derivation is reported and not written. A file the schedule
+reader refuses refuses the plan and is never overwritten. With no file and
+nothing to schedule, no file is written. The same declarations, catalog and
+file give the same bytes, whatever order the models are read in.
+
+`data.orchestration` on the plan holds the file's path, whether it was
+`derived` and `written`, the `reference` it was compared with (`last_plan`
+with its `plan_id`, `tree_before_plan` or `no_file`), one row per entry with
+its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
+`hand_removal_stands`) and its `notes` and `warnings`, and the
+`divergences`.
 
 ## The Dex dbt component
 
