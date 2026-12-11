@@ -97,6 +97,8 @@ class SnapshotResult(Result):
             "schedule": layer.schedule,
             "entry_count": len(layer.entries),
             "definition_count": len(layer.definitions),
+            "definitions_unread": list(layer.definitions_unread),
+            "definitions_complete": layer.definitions_complete,
             "unread": layer.unread,
         }
 

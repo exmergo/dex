@@ -148,7 +148,28 @@ def orchestration_drift(engine: DexEngine, snap: Snapshot) -> OrchestrationDrift
     else:
         current = orchestration_layer(engine.config, engine.repo_root)
         if current is not None:
-            findings.extend(_definitions(pinned.definitions, current.definitions))
+            unread = set(pinned.definitions_unread) | set(current.definitions_unread)
+            findings.extend(
+                _definitions(
+                    {p: h for p, h in pinned.definitions.items() if p not in unread},
+                    {p: h for p, h in current.definitions.items() if p not in unread},
+                )
+            )
+            if unread:
+                warnings.append(
+                    "orchestration axis: "
+                    + ", ".join(sorted(unread))
+                    + " could not be read at the snapshot or now, so "
+                    + ("it was" if len(unread) == 1 else "they were")
+                    + " not compared"
+                )
+            if not (pinned.definitions_complete and current.definitions_complete):
+                warnings.append(
+                    "orchestration axis: the defs.yaml files under "
+                    f"{engine.config.orchestration.path} were not all fingerprinted "
+                    "(past the file cap or the depth limit), so a change to one left "
+                    "out is not reported"
+                )
 
     from ..transform.commands import _has_dbt_project
 
@@ -191,6 +212,7 @@ def orchestration_drift(engine: DexEngine, snap: Snapshot) -> OrchestrationDrift
             f"{comparison.path} and no snapshot pinned it, so no entry can be told "
             "stale from hand-edited; re-run `maintain snapshot`"
         )
+    warnings.extend(f"orchestration axis: {m}" for m in comparison.refused)
     findings.extend(_stale(row, comparison.path) for row in comparison.stale)
     findings.extend(_hand(row, comparison.path) for row in comparison.hand_edited)
     return OrchestrationDrift(findings, warnings, comparison)

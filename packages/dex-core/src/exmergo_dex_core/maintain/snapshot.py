@@ -429,6 +429,12 @@ class OrchestrationLayer(BaseModel):
     definitions: dict[str, str] = Field(default_factory=dict)
     #: Why the schedule file was not fingerprinted, where it was not.
     unread: str | None = None
+    #: Each ``defs.yaml`` found that could not be read, so it is never
+    #: compared as removed.
+    definitions_unread: list[str] = Field(default_factory=list)
+    #: ``False`` where the walk stopped short of the whole folder (the file
+    #: cap, or the depth limit), so an absent change proves nothing.
+    definitions_complete: bool = True
 
 
 class Snapshot(BaseModel):
@@ -491,22 +497,28 @@ def orchestration_layer(config: Any, repo_root: Any) -> OrchestrationLayer | Non
         layer.unread = "absent"
     if folder.is_dir():
         found: dict[str, str] = {}
+        unread: list[str] = []
         for current, dirs, files in os.walk(folder):
             depth = len(Path(current).relative_to(folder).parts)
-            dirs[:] = sorted(
-                d
-                for d in dirs
-                if not d.startswith(".")
-                and d not in _DEFS_SKIPPED
-                and depth < _DEFS_DEPTH
+            kept = sorted(
+                d for d in dirs if not d.startswith(".") and d not in _DEFS_SKIPPED
             )
-            if "defs.yaml" in files and len(found) < _MAX_DEFINITIONS:
-                path = Path(current) / "defs.yaml"
-                try:
-                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                except OSError:
-                    continue
-                found[path.relative_to(root).as_posix()] = digest
+            if depth >= _DEFS_DEPTH and kept:
+                layer.definitions_complete = False
+                kept = []
+            dirs[:] = kept
+            if "defs.yaml" not in files:
+                continue
+            path = Path(current) / "defs.yaml"
+            relative = path.relative_to(root).as_posix()
+            if len(found) + len(unread) >= _MAX_DEFINITIONS:
+                layer.definitions_complete = False
+                continue
+            try:
+                found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                unread.append(relative)
+        layer.definitions_unread = sorted(unread)
         layer.definitions = dict(sorted(found.items()))
     return layer
 

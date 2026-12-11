@@ -97,6 +97,8 @@ def test_the_snapshot_fingerprints_the_schedule_and_each_defs_yaml(
         "schedule": SCHEDULE,
         "entry_count": 2,  # the model and its source
         "definition_count": 1,
+        "definitions_unread": [],
+        "definitions_complete": True,
         "unread": None,
     }
 
@@ -296,3 +298,95 @@ def test_the_reconcile_hint_names_the_orchestration_plan(tmp_path, monkeypatch):
         )
     data = envelope.data
     assert data["orchestration_plan_id"] in data["hint"]
+
+
+# --- review fixes -------------------------------------------------------------------
+
+
+def _warnings(root: Path) -> list[str]:
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.check().warnings
+
+
+def test_a_declaration_the_derivation_refuses_keeps_its_entry(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    _snapshot(root)
+    (root / "analytics" / "models" / "schema.yml").write_text(
+        schema(
+            {"stg_shipments": {"loaded_at": {"max_lag": "30s", "basis": "capture"}}}
+        ),
+        encoding="utf-8",
+    )
+    found = {(f["code"], f["identifier"]) for f in _check(root)}
+    # Never read as an entry the declarations drop.
+    assert ("orchestration_stale", "stg_shipments") not in found
+    assert any("kept as written" in w for w in _warnings(root))
+    result = _reconcile(root)
+    plan_id = result.data().get("orchestration_plan_id")
+    if plan_id is not None:  # the source's probe is re-derived
+        apply(root, plan_id)
+    assert 'cron: "0 5 * * 1-5"' in schedule_text(root)
+
+
+def test_a_missing_schedule_is_recreated_without_the_entries_removed_by_hand(
+    tmp_path, monkeypatch
+):
+    root = _repo(tmp_path, monkeypatch)
+    _snapshot(root)
+    (root / SCHEDULE).unlink()
+    declared = {
+        "deadline": "07:00",
+        "timezone": ROME,
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "basis": "capture",
+    }
+    (root / "analytics" / "models" / "stg_other.sql").write_text(
+        "select 1 as id\n", encoding="utf-8"
+    )
+    (root / "analytics" / "models" / "schema.yml").write_text(
+        schema(
+            {
+                "stg_shipments": {"loaded_at": dict(declared)},
+                "stg_other": {"loaded_at": dict(declared)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    found = {(f["code"], f["identifier"], f["data"]["reason"]) for f in _check(root)}
+    assert ("schedule_hand_edited", "stg_shipments", "removed") in found
+    assert ("orchestration_stale", "stg_other", "not_written") in found
+    apply(root, _reconcile(root).data()["orchestration_plan_id"])
+    after = schedule_text(root)
+    assert "model: stg_other" in after
+    assert "model: stg_shipments" not in after  # removed by hand, kept removed
+
+
+def test_definitions_left_out_or_unread_are_said_never_read_as_removed(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.maintain import snapshot as snapshot_mod
+
+    root = _repo(tmp_path, monkeypatch)
+    for name in ("a", "b"):
+        defs = root / ORCH / "src" / "shop" / "defs" / name
+        defs.mkdir(parents=True)
+        (defs / "defs.yaml").write_text("type: x\n", encoding="utf-8")
+    _snapshot(root)
+
+    unreadable = f"{ORCH}/src/shop/defs/a/defs.yaml"
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self.as_posix().endswith(unreadable):
+            raise PermissionError(unreadable)
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert _check(root) == []  # not a removal
+    assert any(unreadable in w and "not compared" in w for w in _warnings(root))
+
+    monkeypatch.setattr(Path, "read_bytes", real)
+    monkeypatch.setattr(snapshot_mod, "_MAX_DEFINITIONS", 1)
+    layer = _snapshot(root)["orchestration_layer"]
+    assert layer["definitions_complete"] is False
+    assert any("not all fingerprinted" in w for w in _warnings(root))

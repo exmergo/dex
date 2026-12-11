@@ -2908,8 +2908,9 @@ def _reconcile_orchestration(
         elif finding.code == "schedule_hand_edited":
             action = (
                 f"the entry for {finding.identifier} was edited by hand and is kept: "
-                "review it against its derivation, or remove it so the next plan "
-                "derives it"
+                "review it against its derivation; to hand it back to Dex, write "
+                "it as its derivation gives it (the finding names the fields that "
+                "differ), never remove it, which reads as a hand removal"
             )
         else:
             action = f"review {finding.identifier}, which changed since the snapshot"
@@ -2959,7 +2960,7 @@ def _reconcile_orchestration(
             result.warnings.extend(planned.warnings)
             if planned.plan_id is not None:
                 # What Dex wrote, for the next plan and the next check.
-                with contextlib.suppress(Exception):
+                try:
                     store = engine.require_full_store("recording the derived schedule")
                     stored = store.load_plan(planned.plan_id)
                     stored.orchestration = {
@@ -2967,6 +2968,15 @@ def _reconcile_orchestration(
                         "derived": comparison.derived,
                     }
                     store.save_plan(stored)
+                except Exception as exc:  # the plan stands; its record does not
+                    result.warnings.append(
+                        f"plan {planned.plan_id} was stored, but the derivation it "
+                        f"writes was not recorded on it ({type(exc).__name__}): once "
+                        "applied, the next check compares the schedule against the "
+                        "derivation before it and reads the re-derived entries as "
+                        "hand edits; re-plan the schedule with `transform plan` to "
+                        "record it"
+                    )
                 still = {row["name"] for row in comparison.stale}
                 for proposal in stale:
                     if proposal.identifier in still:
