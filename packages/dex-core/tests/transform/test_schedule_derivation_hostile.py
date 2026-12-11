@@ -1446,3 +1446,8 @@ def test_declare_and_rename_carry_data_orchestration(tmp_path, monkeypatch):
         )
         assert declared.plan_id
         assert declared.data()["orchestration"]["derived"] is True
+
+
+def test_a_sunday_only_0330_rome_deadline_takes_the_shift_a_monday_one_none():
+    assert _delta(_derive({"m": [deadline("03:30", days=("sun",))]})) == "3h"
+    assert _delta(_derive({"m": [deadline("03:30", days=("mon",))]})) == "2h"
