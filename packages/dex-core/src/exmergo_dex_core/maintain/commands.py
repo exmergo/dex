@@ -751,6 +751,11 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         cache_updated_at=cache_updated_at,
         transform_layer=transform_layer,
         semantic_layer=semantic_layer,
+        orchestration_layer=(
+            snapshot_mod.orchestration_layer(config, engine.repo_root)
+            if engine.repo_root is not None
+            else None
+        ),
     )
     # Said at the moment of pinning, not only at detection: this is the command a
     # host wires to "accept current state", and a thin or aging cache makes that
@@ -2578,6 +2583,13 @@ def check(
             ],
         )
 
+    # The orchestration layer (#1736): free, so on both paths.
+    from .orchestration_drift import orchestration_drift
+
+    orchestration = orchestration_drift(engine, snap)
+    if orchestration is not None:
+        warnings.extend(orchestration.warnings)
+
     # Identical warnings on both paths: what bounds the settled answer bounds the
     # free one too, and the unconfirmed call is the one a session opens with.
     warnings = warnings + _baseline_warnings(
@@ -2592,6 +2604,8 @@ def check(
         }
         if project_available:
             by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+        if orchestration is not None:
+            by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
         axis_results = _record_axes(
             store,
             snap,
@@ -2632,6 +2646,8 @@ def check(
     }
     if project_available:
         by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+    if orchestration is not None:
+        by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
     axis_results = _record_axes(
         store,
         snap,
@@ -2703,8 +2719,17 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             for finding in result.findings
         ]
     )
+    # The orchestration layer's findings take their own route (#1736): its
+    # stale entries re-derived into a plan of their own, hand edits advisory.
+    orchestration_findings = [f for f in findings if f.axis == "orchestration"]
+    findings = [f for f in findings if f.axis != "orchestration"]
     if not findings:
-        return ReconcileResult(warnings=warnings)
+        result = ReconcileResult(warnings=warnings)
+        if orchestration_findings:
+            _reconcile_orchestration(
+                engine, snap, orchestration_findings, drift_class, result
+            )
+        return result
 
     # One construction for the whole command, reused for the write tier and the
     # declarations below. Three separate reads is three loads of the same
@@ -2845,7 +2870,110 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         _reconcile_semantic(
             engine, semantic_source, semantic_findings, drift_class, result
         )
+    if orchestration_findings:
+        _reconcile_orchestration(
+            engine, snap, orchestration_findings, drift_class, result
+        )
     return result
+
+
+def _reconcile_orchestration(
+    engine: DexEngine,
+    snap: snapshot_mod.Snapshot,
+    findings: list[drift_mod.DriftFinding],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> None:
+    """The schedule's stale entries re-derived as a plan of their own (#1736).
+
+    The derivation is read again rather than taken from the report, since a
+    plan is pinned to the file as it is now; it is free (the catalog's
+    partitioning is metadata). Only the entries Dex wrote move: every hand
+    edit is kept as written and proposed as advisory, as is a ``defs.yaml``
+    change, which the derivation does not write.
+    """
+
+    from ..transform.commands import _make_plan
+    from ..transform.plans import EditKind, EditOp, PlanEdit
+    from .orchestration_drift import orchestration_drift
+    from .reconcile import Proposal
+
+    proposals: list[Proposal] = []
+    for finding in findings:
+        if finding.code == "orchestration_stale":
+            action = (
+                f"re-derive the schedule entry for {finding.identifier} from the "
+                "declarations and the catalog"
+            )
+        elif finding.code == "schedule_hand_edited":
+            action = (
+                f"the entry for {finding.identifier} was edited by hand and is kept: "
+                "review it against its derivation, or remove it so the next plan "
+                "derives it"
+            )
+        else:
+            action = f"review {finding.identifier}, which changed since the snapshot"
+        proposals.append(
+            Proposal(
+                axis=finding.axis,
+                kind="advisory",
+                finding_code=finding.code,
+                identifier=finding.identifier,
+                action=action,
+                finding=finding,
+            )
+        )
+    stale = [p for p in proposals if p.finding_code == "orchestration_stale"]
+    drift = orchestration_drift(engine, snap) if stale else None
+    comparison = drift.comparison if drift is not None else None
+    if stale and (comparison is None or not comparison.stale):
+        result.warnings.append(
+            "the schedule's stale entries were not re-derived: the schedule now "
+            "matches its derivation, or could not be compared; re-run `maintain "
+            "check`"
+        )
+    elif stale and comparison is not None and comparison.text is None:
+        result.warnings.append(
+            f"{comparison.path}: the stale entries were not re-derived, since "
+            f"{comparison.unwritten}"
+        )
+    elif stale and comparison is not None and comparison.text is not None:
+        intent = (
+            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
+        )
+        edit = PlanEdit(
+            path=comparison.path,
+            kind=EditKind.ORCHESTRATION_YML,
+            op=EditOp.UPSERT,
+            new_content=comparison.text,
+        )
+        try:
+            planned = _make_plan(engine, intent, [], orchestration=[edit])
+        except (DexError, ValueError) as exc:
+            result.warnings.append(
+                f"the re-derived schedule was refused, so no plan is stored: {exc}"
+            )
+        else:
+            result.orchestration_plan_id = planned.plan_id
+            result.diffs = [*result.diffs, *planned.diffs]
+            result.warnings.extend(planned.warnings)
+            if planned.plan_id is not None:
+                # What Dex wrote, for the next plan and the next check.
+                with contextlib.suppress(Exception):
+                    store = engine.require_full_store("recording the derived schedule")
+                    stored = store.load_plan(planned.plan_id)
+                    stored.orchestration = {
+                        "schedule": comparison.path,
+                        "derived": comparison.derived,
+                    }
+                    store.save_plan(stored)
+                still = {row["name"] for row in comparison.stale}
+                for proposal in stale:
+                    if proposal.identifier in still:
+                        proposal.kind = "mechanical"
+                        proposal.paths = [comparison.path]
+                        proposal.plan_id = planned.plan_id
+    result.proposals = _mechanical_first([*result.proposals, *proposals])
 
 
 def _reconcile_semantic(
@@ -3112,7 +3240,15 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     if not result.proposals:
         scope = f" for the '{drift_class}' axis" if drift_class else ""
         return to_envelope(result, hints={"hint": f"no drift{scope} to reconcile"})
-    plan_ids = [p for p in (result.plan_id, result.semantic_plan_id) if p]
+    plan_ids = [
+        p
+        for p in (
+            result.plan_id,
+            result.semantic_plan_id,
+            result.orchestration_plan_id,
+        )
+        if p
+    ]
     if plan_ids:
         applies = " and ".join(f"`transform apply {p}`" for p in plan_ids)
         hint = (

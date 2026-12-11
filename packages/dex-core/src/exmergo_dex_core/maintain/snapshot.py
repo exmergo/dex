@@ -412,6 +412,25 @@ class SemanticLayerSnapshot(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
+class OrchestrationLayer(BaseModel):
+    """The orchestration project's fingerprint (#1736), the third project layer.
+
+    ``entries`` holds each entry of ``dex_schedule.yml`` by its identity
+    (``model:<name>``, ``source:<name>``) and the sha256 of its text as compared,
+    which is what Dex last wrote where no plan recorded a derivation since.
+    ``definitions`` holds each ``defs.yaml`` under ``orchestration.path`` by its
+    path from the repository root and its sha256. Read from the files alone:
+    no derivation, no connection.
+    """
+
+    schedule: str
+    schedule_sha256: str | None = None
+    entries: dict[str, str] = Field(default_factory=dict)
+    definitions: dict[str, str] = Field(default_factory=dict)
+    #: Why the schedule file was not fingerprinted, where it was not.
+    unread: str | None = None
+
+
 class Snapshot(BaseModel):
     """The whole baseline in `.dex/snapshot.json`.
 
@@ -429,6 +448,67 @@ class Snapshot(BaseModel):
     cache_updated_at: str | None = None
     transform_layer: TransformLayer | None = None
     semantic_layer: SemanticLayerSnapshot | None = None
+    #: ``None`` where orchestration is off, or the baseline predates #1736.
+    orchestration_layer: OrchestrationLayer | None = None
+
+
+#: Folders a ``defs.yaml`` is never looked for in, and how deep it is looked for.
+_DEFS_SKIPPED = frozenset({"node_modules", "__pycache__", "build", "dist"})
+_DEFS_DEPTH = 8
+_MAX_DEFINITIONS = 500
+
+
+def orchestration_layer(config: Any, repo_root: Any) -> OrchestrationLayer | None:
+    """Fingerprint the orchestration project ``config`` names under
+    ``repo_root``, or ``None`` where orchestration is off."""
+
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from ..orchestration_schedule import SCHEDULE_FILE, ScheduleFileError, load_schedule
+    from ..transform.orchestration_schedule_plan import entry_hash
+
+    orchestration = getattr(config, "orchestration", None)
+    if orchestration is None or not getattr(orchestration, "vendor", None):
+        return None
+    root = Path(repo_root)
+    folder = root / orchestration.path
+    layer = OrchestrationLayer(schedule=f"{orchestration.path}/{SCHEDULE_FILE}")
+    schedule = folder / SCHEDULE_FILE
+    if schedule.is_file():
+        try:
+            raw = schedule.read_bytes()
+            text = raw.decode("utf-8")
+            layer.schedule_sha256 = hashlib.sha256(raw).hexdigest()
+            layer.entries = {
+                f"{e.kind}:{e.name}": entry_hash(e.text)
+                for e in load_schedule(text).entries
+            }
+        except (OSError, UnicodeDecodeError, ScheduleFileError):
+            layer.unread = "unreadable"
+    else:
+        layer.unread = "absent"
+    if folder.is_dir():
+        found: dict[str, str] = {}
+        for current, dirs, files in os.walk(folder):
+            depth = len(Path(current).relative_to(folder).parts)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and d not in _DEFS_SKIPPED
+                and depth < _DEFS_DEPTH
+            )
+            if "defs.yaml" in files and len(found) < _MAX_DEFINITIONS:
+                path = Path(current) / "defs.yaml"
+                try:
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+                found[path.relative_to(root).as_posix()] = digest
+        layer.definitions = dict(sorted(found.items()))
+    return layer
 
 
 def warehouse_from_cache(cache: DexCache) -> WarehouseBaseline:

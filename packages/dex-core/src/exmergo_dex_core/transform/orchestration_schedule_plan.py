@@ -830,3 +830,186 @@ def _content_lines(text: str) -> int:
     while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
         lines.pop()
     return max(len(lines), 1)
+
+
+# --- the schedule against its derivation, for maintain (#1736) --------------------
+
+
+def entry_hash(text: str) -> str:
+    """An entry's fingerprint: the sha256 of its text as compared."""
+
+    import hashlib
+
+    return hashlib.sha256(_normalized(text).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ScheduleComparison:
+    """``dex_schedule.yml`` held to what the declarations and the catalog give
+    now.
+
+    ``stale`` are the entries Dex wrote (they match the reference) that the
+    derivation would now write differently, or would add or drop; each names
+    the ``fields`` that differ. ``hand_edited`` are the entries that differ from
+    the reference, which a person owns. ``text`` is the file with the stale
+    entries re-derived and every hand edit kept, ``None`` where nothing is
+    stale or the file cannot be spliced (``unwritten`` says why), and
+    ``derived`` the whole derivation, recorded on a plan that writes ``text``.
+    """
+
+    path: str
+    reference: str
+    stale: list[dict[str, Any]]
+    hand_edited: list[dict[str, Any]]
+    text: str | None
+    derived: str
+    unwritten: str | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+def _fields(value: Any, prefix: str = "") -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        found: dict[str, Any] = {}
+        for key, item in value.items():
+            found.update(_fields(item, f"{prefix}{key}."))
+        return found
+    return {prefix.rstrip("."): value}
+
+
+def _entry_fields(text: str) -> dict[str, Any]:
+    loaded: Any = None
+    with contextlib.suppress(yaml.YAMLError):
+        loaded = yaml.safe_load(_normalized(text))
+    if isinstance(loaded, list) and len(loaded) == 1:
+        loaded = loaded[0]
+    return _fields(loaded) if isinstance(loaded, Mapping) else {}
+
+
+def _differing(written: str, derived: str) -> list[str]:
+    """The keys, dotted, whose values differ between two entries."""
+
+    before, after = _entry_fields(written), _entry_fields(derived)
+    return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+
+
+def compare_schedule(
+    engine: Any,
+    view: Any,
+    *,
+    fallback: Mapping[tuple[str, str], str] | None = None,
+    catalog: Callable[[od.SourceNode], od.PartitionReading] | None = None,
+) -> ScheduleComparison | None:
+    """The schedule file on disk against the derivation of the project as it
+    stands, or ``None`` where orchestration is off.
+
+    The reference, what Dex last wrote, is the derivation the newest applied
+    plan recorded (as ``transform plan`` reads it), else ``fallback``: each
+    entry's :func:`entry_hash` as ``maintain snapshot`` pinned it. With neither,
+    no entry can be told stale from hand-edited, and ``reference`` is ``none``.
+    Raises :class:`ScheduleFileError` where the file does not load.
+    """
+
+    from .orchestration_edits import SCHEDULE_FILE, orchestration_surface
+
+    surface = orchestration_surface(engine.config, engine.require_repo_root("reading"))
+    if surface is None:
+        return None
+    path = f"{surface.path}/{SCHEDULE_FILE}"
+    settings = _settings(engine)
+    if catalog is None:
+        catalog = _catalog(engine, view)
+    derivation = od.derive(_graph(view, []).graph, settings, catalog)
+    derived = {e.identity: e for e in derivation.entries}
+    found = surface.read(path)
+    on_disk = load_schedule(found.content) if found is not None else None
+    disk = {(e.kind, e.name): e for e in on_disk.entries} if on_disk else {}
+
+    kind, reference_texts, _plan = _reference(engine, path)
+    hashes: dict[tuple[str, str], str] = {}
+    if reference_texts is not None:
+        hashes = {k: entry_hash(v) for k, v in reference_texts.items()}
+    elif fallback is not None:
+        kind, hashes = "snapshot", dict(fallback)
+    else:
+        kind = "none"
+
+    stale: list[dict[str, Any]] = []
+    hand: list[dict[str, Any]] = []
+    for identity in sorted(set(disk) | set(derived)):
+        entry = derived.get(identity)
+        written = disk.get(identity)
+        rendered = "\n".join(entry.lines()) if entry is not None else None
+        extra = derivation.rows.get(identity, {})
+        base = {"kind": identity[0], "name": identity[1]}
+        if written is not None:
+            text = _normalized(written.text)
+            if rendered is not None and text == rendered:
+                continue
+            base["line"] = written.line
+            if kind == "none":
+                continue
+            if hashes.get(identity) == entry_hash(written.text):
+                if entry is None:
+                    stale.append({**base, "reason": "not_derived", "fields": []})
+                else:
+                    row = {
+                        **base,
+                        "reason": "changed",
+                        "fields": _differing(written.text, rendered or ""),
+                    }
+                    if any(f.startswith("probe") for f in row["fields"]):
+                        row["rung"] = dict(entry.probe or ()).get("rung")
+                        if extra.get("probe_reason"):
+                            row["probe_reason"] = extra["probe_reason"]
+                    stale.append(row)
+            else:
+                hand.append(
+                    {
+                        **base,
+                        "reason": "edited" if identity in hashes else "added",
+                        "fields": (
+                            _differing(written.text, rendered)
+                            if rendered is not None
+                            else []
+                        ),
+                    }
+                )
+        elif entry is not None:
+            if identity in hashes:
+                hand.append({**base, "line": None, "reason": "removed", "fields": []})
+            else:
+                stale.append(
+                    {**base, "line": None, "reason": "not_written", "fields": []}
+                )
+
+    text: str | None = None
+    unwritten: str | None = None
+    if stale:
+        if on_disk is None or found is None:
+            text = derivation.text()
+        else:
+            # The splice replaces what matches its reference: the entries the
+            # comparison found Dex's own, by text, so a snapshot's hashes reach
+            # it too.
+            mine = {
+                identity: _normalized(written.text)
+                for identity, written in disk.items()
+                if hashes.get(identity) == entry_hash(written.text)
+            }
+            # An entry the reference holds and the file does not was removed
+            # by hand: present in ``mine`` so the splice keeps it removed.
+            mine.update({identity: "" for identity in hashes if identity not in disk})
+            spliced, _rows, _div, unwritten = _splice(
+                found.content, on_disk, mine, derivation, record=True
+            )
+            text = None if unwritten is not None else spliced
+    return ScheduleComparison(
+        path=path,
+        reference=kind,
+        stale=stale,
+        hand_edited=hand,
+        text=text,
+        derived=derivation.text(),
+        unwritten=unwritten,
+        warnings=list(derivation.warnings),
+    )

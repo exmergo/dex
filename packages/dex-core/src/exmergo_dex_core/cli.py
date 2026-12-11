@@ -1962,7 +1962,13 @@ def _build_parser() -> argparse.ArgumentParser:
                     sp.add_argument(
                         "drift_class",
                         nargs="?",
-                        choices=["schema", "volume", "grain", "semantic"],
+                        choices=[
+                            "schema",
+                            "volume",
+                            "grain",
+                            "semantic",
+                            "orchestration",
+                        ],
                         default=None,
                         help="reconcile only this drift class (default: all)",
                     )
