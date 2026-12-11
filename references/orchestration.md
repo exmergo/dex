@@ -177,13 +177,17 @@ that, committed or not, and so is a defs module that is a file. Adoption does
 not write `dex_schedule.yml`; where it is absent, a warning says the component
 refuses to load until it exists.
 
-**What it proposes.** `.dex/config.yml` is never written. The
+**What it proposes.** The orchestration settings are never written. The
 `orchestration.vendor` and `orchestration.path` the project needs are proposed
 as one `dex config set` under `data.orchestration.config.command`, which
 writes only once run with `--confirm`. A key the file already writes is shown
-under `written` and left out of the proposal. Where the file holds a YAML anchor
-or alias, which `dex config set` does not edit, no command is proposed:
-`by_hand` is true and a warning names the keys to add.
+under `written` and left out of the proposal. With the flag alone, which edits
+no config, a file holding a YAML anchor or alias, which `dex config set` does
+not edit, gets no command: `by_hand` is true and a warning names the keys to
+add. With a name, init writes the new dbt project's keys into
+`.dex/config.yml`, as plain `transform init` does, and refuses a file holding
+an anchor or alias before anything is written; write the anchored values out
+in full, then run it again.
 
 `dex init` lists the same command as an optional next step, under
 `data.orchestration` (`offer: listed`), beside the Elementary install, and

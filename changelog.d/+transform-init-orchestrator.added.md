@@ -13,9 +13,9 @@ again, and the component's `defs.yaml` is the one file written. A component
 file already in the component's folder is refused, and a file of a partial
 earlier scaffold is kept and named under `data.orchestration.found`. An
 `orchestration.path` inside one of the dbt project's paths is refused, since
-dbt reads any YAML there. It writes no config: `orchestration.vendor` and
-`orchestration.path` are proposed as one `dex config set` under
-`data.orchestration.config.command`. The schedule
+dbt reads any YAML there. It writes no orchestration setting:
+`orchestration.vendor` and `orchestration.path` are proposed as one
+`dex config set` under `data.orchestration.config.command`. The schedule
 is empty and is filled in by hand: deriving it from the declarations is still
 to come.
 

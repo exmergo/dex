@@ -720,6 +720,26 @@ def test_an_anchored_config_gets_the_keys_to_add_by_hand_and_no_command(
     assert rc != 0 and "anchor or alias" in refused["errors"][0]
 
 
+def test_with_a_name_an_anchored_config_is_refused_before_anything_is_written(
+    tmp_path, capsys, no_warehouse
+):
+    """With a name, init writes the dbt project's keys into the config, so the
+    anchor guard refuses the file first, as plain `transform init` does; the
+    by-hand proposal is the flag alone's."""
+
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(
+        "connector: duckdb\nduckdb: &warehouse\n  path: w.duckdb\n",
+        encoding="utf-8",
+    )
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, *_COMBINED)
+    assert rc != 0
+    assert "anchor or alias" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
 # --- orchestration.vendor where the skill wrapper receives it -------------------
 
 
