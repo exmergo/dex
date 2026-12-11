@@ -15,6 +15,7 @@ consumer and a business lag; one with a capture lag.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -185,6 +186,31 @@ def lag_load(built, tmp_path_factory):
         yield fixture, text, report, load_definitions(fixture)
     finally:
         monkeypatch.undo()
+
+
+#: What a ``deployment`` load pins in ``os.environ`` for its process (#1720).
+_PINNED = ("DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _unpin_after_the_module():
+    """Put back what a deployment load pinned, once this module is done.
+
+    The two loads are module-scoped fixtures, so the conftest's per-test
+    restore runs inside them and reads the pinned values as the "before".
+    Without this, values-free mode leaks into every module that runs after
+    this one in the session, and a later CLI call is refused with
+    command_not_values_free. Autouse, so it is set up before the loads and
+    torn down after them.
+    """
+
+    before = {name: os.environ.get(name) for name in _PINNED}
+    yield
+    for name, value in before.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def _specs(definitions) -> dict:

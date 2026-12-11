@@ -1498,6 +1498,10 @@ def _scaffolded(tmp_path, monkeypatch, capsys, *, take_the_proposal: bool):
     from exmergo_dex_core.cli import main
 
     pin_clock(monkeypatch)
+    # The CLI reads a values-free pin from the environment, which a Dagster
+    # deployment load sets for its process; this test is about the CLI.
+    monkeypatch.delenv("DEX_RESULT_MODE", raising=False)
+    monkeypatch.delenv("DEX_SESSION_CEILING_CAP", raising=False)
     root = repo(tmp_path, {"stg_a": "select * from {{ source('shop', 'orders') }}\n"})
     config = root / ".dex" / "config.yml"
     document = yaml.safe_load(config.read_text(encoding="utf-8"))
