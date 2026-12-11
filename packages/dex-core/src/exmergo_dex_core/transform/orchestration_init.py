@@ -397,10 +397,12 @@ def _dg_project(root: Path, path: str, name: str) -> dict[str, Any]:
         or dg.get("directory_type") != "project"
         or not isinstance(project, dict)
         or not isinstance(project.get("root_module"), str)
+        or not isinstance(project.get("defs_module", ""), str)
     ):
         raise RequestError(
             f"{path}/{name} is not a dg project (no `directory_type = "
-            '"project"` with a `root_module`), and transform init neither '
+            '"project"` with a string `root_module`, and a string `defs_module` '
+            "where one is set), and transform init neither "
             "scaffolds over it nor adopts it, since adoption adds a component "
             "to a Dagster Components project; name another folder as "
             "orchestration.path"

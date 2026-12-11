@@ -1840,3 +1840,25 @@ def test_adoption_refuses_a_project_file_whose_tool_is_not_a_table(
     assert envelope["reason"] == "request"
     assert "orchestration/pyproject.toml is not a dg project" in envelope["errors"][0]
     assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("value", ["1", '["a"]', "{ a = 1 }"])
+def test_adoption_refuses_a_dg_project_whose_defs_module_is_not_a_string(
+    tmp_path, capsys, value
+):
+    """`defs_module` is read as a module name; any other value is refused as
+    `root_module`'s is, rather than failing as it is split into folders."""
+
+    _dbt_project(tmp_path, config=_adopting())
+    _dg_project(tmp_path)
+    pyproject = tmp_path / "orchestration/pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + f"defs_module = {value}\n",
+        encoding="utf-8",
+    )
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    assert "orchestration/pyproject.toml is not a dg project" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
