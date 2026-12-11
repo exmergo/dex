@@ -480,14 +480,10 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
 
     from .build import _CHILD_ENV_WITHHELD
 
-    dropped = {*PINNED_VARIABLES, *DBT_PATH_VARIABLES}
-    # By exact spelling too: `motherduck_token` is withheld as itself.
-    withheld = set(_CHILD_ENV_WITHHELD)
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper() not in dropped and k not in withheld and k.upper() not in withheld
-    }
+    # Matched without case, so `motherduck_token` goes with `MOTHERDUCK_TOKEN`.
+    withheld = {name.upper() for name in _CHILD_ENV_WITHHELD}
+    dropped = {*PINNED_VARIABLES, *DBT_PATH_VARIABLES, *withheld}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = os.pathsep.join(
         [str(location / "src"), *([existing] if existing else [])]
