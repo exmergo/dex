@@ -788,6 +788,85 @@ def _versioned_graph(consumer_deps, extra=()) -> dict:
     )
 
 
+def test_a_disagreement_two_edges_below_a_downstream_entry_refuses_it(
+    tmp_path, monkeypatch, load
+):
+    """stg_a runs downstream of mid, which runs on its own deadline, and of
+    mart below it. The edge mid -> mart is the derivation's alone: mid's entry
+    is not downstream, but stg_a's reaches through it."""
+
+    from .schedule_helpers import schema, yml
+
+    models = {
+        "stg_a": MODELS["stg_a"],
+        "mid": "select id from {{ ref('stg_a') }}\n",
+        "mart": "select id from {{ ref('mid') }}\n",
+    }
+    root = _repo(tmp_path, monkeypatch, models)
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mid", f"model.{PROJECT}.mid", ["stg_a"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["mid_elsewhere"]),
+        ]
+    )
+    declared = yml(
+        schema(
+            {
+                "mid": {
+                    "id": {
+                        "deadline": "07:00",
+                        "timezone": "Europe/Rome",
+                        "basis": "capture",
+                    }
+                }
+            }
+        )
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, declared)
+    message = str(raised.value)
+    assert "the downstream entry for model stg_a" in message
+    assert "mid -> mart is on the derivation's only" in message
+
+
+def test_an_extra_edge_to_the_bare_name_beside_the_right_one_refuses(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch, VERSIONED)
+    load.graph = _versioned_graph(["dim_c_v2", "dim_c"], extra=[_asset("dim_c", None)])
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, VERSIONS_YML)
+    message = str(raised.value)
+    assert "the downstream entry for model dim_c.v2" in message
+    assert "names no node (bare_name)" in message
+
+
+def test_an_entry_naming_the_bare_base_name_is_its_latest_version(
+    tmp_path, monkeypatch, load
+):
+    """A hand-written entry naming the versioned model's base name applies to
+    its latest version, as the component applies it; an edge the component
+    adds out of that version reaches it."""
+
+    root = _repo(tmp_path, monkeypatch, VERSIONED)
+    load.graph = _versioned_graph(["dim_c_v2"])
+    for asset in load.graph["assets"]:
+        if asset["key"] == "mart":
+            asset["deps"] = ["stg_a", "dim_c_v2"]
+    schedule = (
+        "version: 1\nentries:\n"
+        "  - model: dim_c\n    trigger: downstream\n"
+        "  - model: cnt\n    trigger: on_cron\n"
+        '    cron: "0 5 * * *"\n    tz: UTC\n'
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, VERSIONS_YML, _schedule_edit(schedule))
+    message = str(raised.value)
+    assert "the downstream entry for model dim_c" in message
+    assert "dim_c.v2 -> mart is on the component's only" in message
+
+
 def test_a_versioned_models_bare_name_on_one_side_is_listed_and_refuses(
     tmp_path, monkeypatch, load
 ):

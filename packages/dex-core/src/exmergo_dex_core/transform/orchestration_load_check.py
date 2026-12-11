@@ -796,8 +796,7 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
                 f"one graph holds and the other does not ({_describe(row)})"
                 for name, row in refused
             )
-            + ". The disagreement is listed by `dex transform graph-check`; fix the "
-            "ref() or the version it names, then plan again"
+            + ". Fix the ref() or the version the edge names, then plan again"
         )
     report: dict[str, Any] = {
         "graph_check": {
