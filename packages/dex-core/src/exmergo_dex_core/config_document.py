@@ -16,6 +16,7 @@ validator and the loader cannot disagree about whether a file is usable.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import difflib
 import functools
@@ -358,14 +359,21 @@ class ConfigDocument:
         """Replace the file atomically, keeping its permissions.
 
         A config half-written by a crash would fail every command in the repo,
-        so the new text goes to a sibling file first and is moved into place.
+        so the new text goes to a sibling file first and is moved into place. A
+        write that fails before the move removes that sibling, so the file is
+        left as it was and nothing else is left beside it.
         """
 
         temporary = path.with_name(f".{path.name}.dex-edit")
-        temporary.write_bytes(self.text.encode("utf-8"))
-        if path.exists():
-            shutil.copymode(path, temporary)
-        temporary.replace(path)
+        try:
+            temporary.write_bytes(self.text.encode("utf-8"))
+            if path.exists():
+                shutil.copymode(path, temporary)
+            temporary.replace(path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
+            raise
 
     # --- what the file says ---------------------------------------------------
 

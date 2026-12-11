@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -336,11 +337,31 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
                 if previous is None:
                     destination.unlink(missing_ok=True)
                 else:
-                    destination.write_bytes(previous)
+                    _restore(destination, previous)
         for directory in reversed(made_dirs):
             with contextlib.suppress(OSError):
                 directory.rmdir()
         raise
+
+
+def _restore(destination: Path, previous: bytes) -> None:
+    """Put ``previous`` back at ``destination``. A file that still holds those
+    bytes is not rewritten, and one that does not is replaced through a sibling
+    file, so a restore that fails never leaves it cut short."""
+
+    with contextlib.suppress(OSError):
+        if destination.read_bytes() == previous:
+            return
+    temporary = destination.with_name(f".{destination.name}.dex-restore")
+    try:
+        temporary.write_bytes(previous)
+        if destination.exists():
+            shutil.copymode(destination, temporary)
+        temporary.replace(destination)
+    finally:
+        # Gone already where the replace went through.
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
 
 
 # Attributes init writes back onto an existing connector block. A model

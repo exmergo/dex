@@ -20,7 +20,8 @@ to come.
 Nothing is half written either. A write that fails or is interrupted part way
 removes what it made, and puts back a `.dex/config.yml` it replaced; that
 holds for a plain `transform init` too, which used to leave the files written
-before the failure, so that running it again was refused.
+before the failure, so that running it again was refused. A config the failed
+write did not replace is left as it was, never rewritten.
 
 The component names the committed `dbt_prod_target` as its dbt target, or
 `{{ env.DBT_TARGET }}` where none is committed, so a deployment sets

@@ -3,6 +3,7 @@ file that changes only when a person has seen the diff and confirmed it."""
 
 from __future__ import annotations
 
+import errno
 import json
 import subprocess
 import sys
@@ -206,6 +207,41 @@ def test_a_confirmed_set_writes_that_line_and_keeps_every_other(tmp_path, capsys
     )
     assert envelope["data"]["changed"] is False
     assert envelope["diffs"] == []
+
+
+def test_a_confirmed_set_whose_write_fails_leaves_the_file_and_nothing_beside_it(
+    tmp_path, capsys, monkeypatch
+):
+    """The new text goes to a sibling file first. A write that fails there (a
+    full disk) leaves the config as it was and takes the sibling away."""
+
+    path = _repo(tmp_path)
+    before = path.read_bytes()
+    real = Path.write_bytes
+
+    def write_bytes(self, data):
+        if self.name == ".config.yml.dex-edit":
+            with self.open("wb") as handle:
+                handle.write(data[: len(data) // 2])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert rc != 0, envelope
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["config.yml"]
+
+
+def test_a_confirmed_set_leaves_nothing_beside_the_file(tmp_path, capsys):
+    path = _repo(tmp_path)
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert (rc, envelope["status"]) == (0, "ok")
+    assert sorted(p.name for p in path.parent.iterdir()) == ["config.yml"]
 
 
 def test_settings_that_are_only_valid_together_are_set_together(tmp_path, capsys):

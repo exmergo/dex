@@ -9,6 +9,7 @@ orchestration fixture (`tests/orchestration/test_init_scaffold.py`).
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import re
@@ -1572,3 +1573,157 @@ def test_an_interrupted_orchestration_write_takes_its_files_back(tmp_path):
         scaffold_mod.write(tmp_path, scaffold)
     assert _tree(tmp_path) == before
     assert _dirs(tmp_path) == folders
+
+
+# --- the config write, and what a rollback does to it -------------------------------
+
+_OURS = "# ours\nconnector: duckdb\nduckdb:\n  path: w.duckdb\n"
+_COMBINED = (
+    "analytics",
+    "--connector",
+    "duckdb",
+    "--path",
+    "w.duckdb",
+    "--orchestrator",
+    "dagster",
+)
+
+
+def _short_writes(monkeypatch, *names: str) -> list[str]:
+    """Make ``Path.write_bytes`` on a file named one of ``names`` write half its
+    bytes and raise ENOSPC, as a full disk does. Returns the name of every file
+    ``write_bytes`` is called on."""
+
+    real = Path.write_bytes
+    called: list[str] = []
+
+    def write_bytes(self, data):
+        called.append(self.name)
+        if self.name in names:
+            with self.open("wb") as handle:
+                handle.write(data[: len(data) // 2])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    return called
+
+
+def _interrupted_after_the_swap(monkeypatch) -> dict[str, bytes]:
+    """Raise KeyboardInterrupt just after the new config is swapped in. What
+    the swap left is returned under ``"swapped"``."""
+
+    real = Path.replace
+    seen: dict[str, bytes] = {}
+
+    def replace(self, target):
+        result = real(self, target)
+        if self.name == ".config.yml.dex-edit":
+            seen["swapped"] = Path(target).read_bytes()
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "replace", replace)
+    return seen
+
+
+def _beside_the_config(root: Path) -> list[str]:
+    return sorted(p.name for p in (root / ".dex").iterdir())
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["existing", "new"])
+def test_a_config_write_that_fails_leaves_no_trace(
+    tmp_path, capsys, no_warehouse, monkeypatch, existing
+):
+    """The config's own write fails before the swap: an existing config keeps
+    its bytes, and nothing is left beside it; a new one leaves no `.dex/`."""
+
+    if existing:
+        (tmp_path / ".dex").mkdir()
+        (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    called = _short_writes(monkeypatch, ".config.yml.dex-edit")
+    rc, _ = _init(tmp_path, capsys, *_COMBINED)
+    assert rc != 0
+    assert ".config.yml.dex-edit" in called
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+def test_a_config_the_failed_write_left_alone_is_not_rewritten(
+    tmp_path, capsys, no_warehouse, monkeypatch
+):
+    """A rollback that wrote the config back would truncate it first, and a
+    write that fails there (a file size limit, a full disk) would leave it cut
+    short. A config that still holds its bytes is not written at all."""
+
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
+    before = _tree(tmp_path)
+    called = _short_writes(
+        monkeypatch, ".config.yml.dex-edit", "config.yml", ".config.yml.dex-restore"
+    )
+    rc, _ = _init(tmp_path, capsys, *_COMBINED)
+    assert rc != 0
+    assert _tree(tmp_path) == before
+    assert not {"config.yml", ".config.yml.dex-restore"} & set(called)
+
+
+def test_an_init_interrupted_after_the_config_swap_puts_the_config_back(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    seen = _interrupted_after_the_swap(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert seen["swapped"] != before[".dex/config.yml"]
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+def test_a_restore_that_fails_leaves_a_whole_config_and_nothing_beside_it(
+    tmp_path, monkeypatch
+):
+    """Putting the config back goes through a sibling file: where that fails,
+    the config holds the old text or the new one, never a part of either."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
+    seen = _interrupted_after_the_swap(monkeypatch)
+    _short_writes(monkeypatch, "config.yml", ".config.yml.dex-restore")
+    with pytest.raises(KeyboardInterrupt):
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    config = (tmp_path / ".dex/config.yml").read_bytes()
+    assert config in {_OURS.encode("utf-8"), seen["swapped"]}
+    assert _beside_the_config(tmp_path) == ["config.yml"]
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["unchanged", "amended"])
+def test_a_successful_init_keeps_a_crlf_bom_config_as_written(tmp_path, complete):
+    from exmergo_dex_core.transform import init as init_mod
+
+    ours = chr(0xFEFF) + _OURS.replace("\n", "\r\n")
+    if complete:
+        ours += "dbt_project_dir: analytics\r\ndbt_target: dev\r\n"
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_bytes(ours.encode("utf-8"))
+    init_mod.init_project("analytics", "duckdb", path="w.duckdb", repo_root=tmp_path)
+    written = (tmp_path / ".dex/config.yml").read_bytes().decode("utf-8")
+    if complete:
+        assert written == ours
+    else:
+        assert written.startswith(ours)
+        assert "\n" not in written.replace("\r\n", "")
+        assert "dbt_project_dir: analytics\r\n" in written
+    assert _beside_the_config(tmp_path) == ["config.yml"]
+
