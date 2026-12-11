@@ -307,8 +307,14 @@ def parse_value(key: str, text: str) -> Any:
 def remove_temporary(path: Path) -> None:
     """Remove a sibling file a replace did not take, quietly. ``copymode`` may
     have made it read-only, and Windows removes no read-only file, so it is
-    made writable first."""
+    made writable first. Only a regular file is touched, read without
+    following a link: a folder or a link at that name is left as it was."""
 
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return
+    except OSError:
+        return
     with contextlib.suppress(OSError):
         path.chmod(stat.S_IREAD | stat.S_IWRITE)
     with contextlib.suppress(OSError):

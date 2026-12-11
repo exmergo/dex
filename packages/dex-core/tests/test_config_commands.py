@@ -236,6 +236,53 @@ def test_a_confirmed_set_whose_write_fails_leaves_the_file_and_nothing_beside_it
     assert sorted(p.name for p in path.parent.iterdir()) == ["config.yml"]
 
 
+def test_a_folder_at_the_sibling_name_is_left_as_it_was(tmp_path, capsys):
+    """The write cannot go to a folder, and the cleanup touches only a regular
+    file: the folder keeps its mode and what it holds."""
+
+    path = _repo(tmp_path)
+    before = path.read_bytes()
+    folder = path.parent / ".config.yml.dex-edit"
+    folder.mkdir()
+    (folder / "theirs.txt").write_text("theirs\n", encoding="utf-8")
+    folder.chmod(0o755)
+    mode = folder.stat().st_mode
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert rc != 0, envelope
+    assert path.read_bytes() == before
+    assert folder.is_dir()
+    assert folder.stat().st_mode == mode
+    assert (folder / "theirs.txt").read_text(encoding="utf-8") == "theirs\n"
+
+
+def test_a_stale_file_at_the_sibling_name_goes_when_the_write_fails(
+    tmp_path, capsys, monkeypatch
+):
+    path = _repo(tmp_path)
+    before = path.read_bytes()
+    stale = path.parent / ".config.yml.dex-edit"
+    stale.write_text("stale\n", encoding="utf-8")
+    real = Path.write_bytes
+    failed: list[str] = []
+
+    def write_bytes(self, data):
+        if self.name == ".config.yml.dex-edit":
+            failed.append(self.name)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert failed == [".config.yml.dex-edit"]
+    assert rc != 0, envelope
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["config.yml"]
+
+
 def test_a_set_over_a_read_only_config_leaves_nothing_beside_it(tmp_path, capsys):
     """The sibling file takes the config's mode, read-only included. Windows
     neither replaces a read-only file nor removes one, so there the write fails
