@@ -134,8 +134,7 @@ def derive_schedule(
             reference_kind = "tree_before_plan"
             baseline = od.derive(_graph(view, []).graph, settings, catalog)
             reference = {
-                e.identity: _normalized("\n".join(e.lines()))
-                for e in baseline.entries
+                e.identity: _normalized("\n".join(e.lines())) for e in baseline.entries
             }
     else:
         on_disk = None
@@ -158,14 +157,11 @@ def derive_schedule(
 
     if on_disk is None:
         new_text = derivation.text()
-        rows = [
-            _row(entry, derivation, "added")
-            for entry in derivation.entries
-        ]
+        rows = [_row(entry, derivation, "added") for entry in derivation.entries]
         divergences: list[dict[str, Any]] = []
         unwritten = None
     else:
-        assert found is not None and reference is not None
+        assert found is not None and reference is not None  # noqa: S101
         new_text, rows, divergences, unwritten = _splice(
             found.content,
             on_disk,
@@ -187,13 +183,13 @@ def derive_schedule(
             + " and differ from what the declarations give; listed under "
             "data.orchestration.divergences"
         )
-    for divergence in divergences:
-        if divergence["derived"] is None and divergence.get("kind") == "model":
-            warnings.append(
-                f"{path}: the hand-kept entry for model {divergence['name']} names "
-                "a model the project no longer schedules; the Dex component "
-                "refuses to load an entry naming a model the manifest lacks"
-            )
+    warnings.extend(
+        f"{path}: the hand-kept entry for model {divergence['name']} names a model "
+        "the derivation gives no entry (deleted, disabled or ephemeral); where the "
+        "manifest lacks it, the Dex component refuses to load the file"
+        for divergence in divergences
+        if divergence["derived"] is None and divergence.get("kind") == "model"
+    )
     edit: PlanEdit | None = None
     if unwritten is not None:
         report["written"] = False
@@ -237,9 +233,7 @@ def _settings(engine: Any) -> od.Settings:
     )
 
 
-def _catalog(
-    engine: Any, view: Any
-) -> Callable[[od.SourceNode], od.PartitionReading]:
+def _catalog(engine: Any, view: Any) -> Callable[[od.SourceNode], od.PartitionReading]:
     """Each source's partitioning from the connector's catalog, read once and
     only where a rung needs it. A read that fails is ``unreadable``."""
 
@@ -266,7 +260,7 @@ def _catalog(
                     partitioned_on=raw.get("partitioned_on"),
                     clustered_on=tuple(raw.get("clustered_on") or ()),
                 )
-        except Exception:  # noqa: BLE001 - any failure is an unreadable catalog
+        except Exception:
             reading = od.PartitionReading(status="unreadable")
         readings[source.relation] = reading
         return reading
@@ -427,8 +421,8 @@ def _sources(
         for node in (manifest.get("sources") or {}).values():
             if isinstance(node, Mapping) and isinstance(node.get("relation_name"), str):
                 key = f"{node.get('source_name')}.{node.get('name')}"
-                manifest_relations[key] = node["relation_name"].replace("`", "").replace(
-                    '"', ""
+                manifest_relations[key] = (
+                    node["relation_name"].replace("`", "").replace('"', "")
                 )
     for path in sorted(files):
         if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
@@ -444,7 +438,9 @@ def _sources(
                 continue
             source_field = _loaded_at(source)
             for table in source.get("tables") or []:
-                if not isinstance(table, dict) or not isinstance(table.get("name"), str):
+                if not isinstance(table, dict) or not isinstance(
+                    table.get("name"), str
+                ):
                     continue
                 name = f"{source['name']}.{table['name']}"
                 if name in found:
@@ -639,18 +635,30 @@ def _splice(
     for key_node, value in getattr(root, "value", []) or []:
         if getattr(key_node, "value", None) == "entries":
             entries_key, entries_node = key_node, value
-    if isinstance(entries_node, yaml.SequenceNode) and entries_node.flow_style and (
-        entries_node.value
+    if (
+        isinstance(entries_node, yaml.SequenceNode)
+        and entries_node.flow_style
+        and (entries_node.value)
     ):
-        return content, rows, divergences, (
-            "its entries are written as one flow sequence, which a derivation "
-            "cannot splice into"
+        return (
+            content,
+            rows,
+            divergences,
+            (
+                "its entries are written as one flow sequence, which a derivation "
+                "cannot splice into"
+            ),
         )
     for identity in [*replace, *remove]:
         if disk[identity].text.lstrip().startswith("{"):
-            return content, rows, divergences, (
-                f"the entry for {identity[0]} {identity[1]} is a flow mapping, "
-                "which a derivation cannot splice into"
+            return (
+                content,
+                rows,
+                divergences,
+                (
+                    f"the entry for {identity[0]} {identity[1]} is a flow mapping, "
+                    "which a derivation cannot splice into"
+                ),
             )
 
     # (first line index, line count, replacement lines), applied bottom up.

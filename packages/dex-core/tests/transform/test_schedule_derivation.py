@@ -266,7 +266,11 @@ def test_an_undeclared_mart_derives_the_default_schedule_and_its_parent_downstre
         default_tz="America/Chicago",
     )
     mart = entry(derivation, "fct_orders")
-    assert (mart.trigger, mart.cron, mart.tz) == ("on_cron", "15 4 * * *", "America/Chicago")
+    assert (mart.trigger, mart.cron, mart.tz) == (
+        "on_cron",
+        "15 4 * * *",
+        "America/Chicago",
+    )
     assert dict(mart.evidence) == {"kind": "default"}
     parent = entry(derivation, "stg_orders")
     assert (parent.trigger, parent.cron, parent.tz) == ("downstream", None, None)
@@ -388,9 +392,7 @@ def test_the_refusal_refuses_the_plan_naming_the_model(tmp_path, monkeypatch):
         {"fct_daily": "select 1 as id\n"},
         orchestration={"deadline_lead": "1410m"},
     )
-    daily = {
-        "loaded_at": {"deadline": "07:00", "timezone": ROME, "basis": "capture"}
-    }
+    daily = {"loaded_at": {"deadline": "07:00", "timezone": ROME, "basis": "capture"}}
     with pytest.raises(PlanError, match=r"model fct_daily: lower_bound_delta 1470m"):
         plan(root, yml(schema({"fct_daily": daily})))
     utc = {"loaded_at": {"deadline": "07:00", "timezone": "UTC", "basis": "capture"}}

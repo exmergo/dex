@@ -180,7 +180,9 @@ def yml(content: str, path: str = "models/schema.yml") -> PlanEdit:
 
 
 def sql(name: str, content: str) -> PlanEdit:
-    return PlanEdit(path=f"models/{name}.sql", new_content=content, kind=EditKind.MODEL_SQL)
+    return PlanEdit(
+        path=f"models/{name}.sql", new_content=content, kind=EditKind.MODEL_SQL
+    )
 
 
 def plan(root: Path, *edits: PlanEdit, **kwargs: Any):

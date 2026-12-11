@@ -10,15 +10,18 @@ an ``orchestration_yml`` edit (:mod:`.transform.orchestration_schedule_plan`).
 
 **The table.**
 
-| Declared | Entry |
-|---|---|
-| ``freshness.deadline`` | ``on_cron`` at the deadline minus ``deadline_lead``, in the deadline's zone; ``materialized_by`` |
-| ``freshness.max_lag``, capture | ``on_cron`` at a cadence below the lag; ``materialized_within`` with ``fail_window`` |
-| ``freshness.max_lag``, business | ``materialized_within`` warning at the lag; no trigger of its own |
-| nothing, a model below declares a trigger | ``downstream`` |
-| nothing, nothing below declares one | ``on_cron`` from ``default_schedule``, ``evidence: default`` |
-| a source with ``loaded_at_field`` | ``observation`` with a ``probe`` |
-| a source without one | no entry, and a note naming the cron its nearest consumer runs on |
+- ``freshness.deadline``: ``on_cron`` at the deadline less ``deadline_lead``,
+  in the deadline's zone, and a ``materialized_by`` policy.
+- ``freshness.max_lag``, capture basis: ``on_cron`` at a cadence below the
+  lag, and a ``materialized_within`` policy failing at the lag.
+- ``freshness.max_lag``, business basis: a ``materialized_within`` policy
+  warning at the lag, and no trigger of its own.
+- nothing declared, and a model below declares a trigger: ``downstream``.
+- nothing declared, and nothing below declares one: ``on_cron`` from
+  ``default_schedule``, with ``evidence: default``.
+- a source with ``loaded_at_field``: ``observation``, with a ``probe``.
+- a source without one: no entry, and a note naming the cron its nearest
+  consumer runs on.
 
 **Deadlines.** The trigger keeps the deadline's minute and takes its days
 shifted when the lead crosses midnight (a 01:00 weekday deadline with a 2h lead
@@ -378,7 +381,7 @@ def _zone_shifts(
                     low = mid
                 else:
                     high = mid
-            assert after is not None and offset is not None
+            assert after is not None and offset is not None  # noqa: S101
             out.append(
                 (high.replace(microsecond=0), int((after - offset).total_seconds()))
             )
@@ -505,7 +508,7 @@ def derive(
         if ranked:
             try:
                 planned[name] = _from_declaration(name, ranked[0], settings)
-            except _Refusal as refusal:
+            except _RefusedError as refusal:
                 refused[name] = str(refusal)
                 planned[name] = None
         else:
@@ -558,7 +561,7 @@ def derive(
             row["notes"].extend(plan.notes)
             row["warnings"].extend(plan.warnings)
             kept = carried[name]
-            assert kept is not None
+            assert kept is not None  # noqa: S101
             row["carried"] = {
                 "column": kept.column,
                 "field": kept.field,
@@ -591,7 +594,9 @@ def derive(
     entries_by_name = {e.name: e for e in derivation.entries}
     for source_name in sorted(graph.sources):
         source = graph.sources[source_name]
-        readers = sorted(c for c in graph.children.get(source_name, ()) if c in graph.models)
+        readers = sorted(
+            c for c in graph.children.get(source_name, ()) if c in graph.models
+        )
         if not readers:
             derivation.notes.append(
                 f"source {source_name}: no model reads it, so the schedule observes "
@@ -631,17 +636,17 @@ def derive(
     return derivation
 
 
-class _Refusal(Exception):
+class _RefusedError(Exception):
     pass
 
 
 def _from_declaration(name: str, declared: Declared, settings: Settings) -> _Plan:
     if declared.kind == "deadline":
         return _deadline(name, declared, settings)
-    assert declared.lag_seconds is not None
+    assert declared.lag_seconds is not None  # noqa: S101
     lag = declared.lag_seconds
     if lag < _MINIMUM_WINDOW:
-        raise _Refusal(
+        raise _RefusedError(
             f"model {name}: {declared.path} is {normalized_lag(lag)}, and Dagster "
             "refuses a freshness window under a minute"
         )
@@ -739,11 +744,11 @@ def _cadence_cron(cadence: int) -> str:
 
 
 def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
-    assert declared.deadline is not None and declared.timezone is not None
+    assert declared.deadline is not None and declared.timezone is not None  # noqa: S101
     tz = declared.timezone
     problem = zone_problem(tz)
     if problem is not None:
-        raise _Refusal(f"model {name}: {declared.path}: timezone {problem}")
+        raise _RefusedError(f"model {name}: {declared.path}: timezone {problem}")
     hour, minute = declared.deadline
     # A cron ticks on the minute: a lead with seconds is taken to the next
     # whole minute, so the trigger is never later than the lead says.
@@ -752,11 +757,7 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
     trigger_minutes = deadline_minutes - lead // 60
     day_shift = math.floor(trigger_minutes / 1440)
     trigger_minutes %= 1440
-    days = (
-        None
-        if declared.days is None
-        else {_CRON_DAY[day] for day in declared.days}
-    )
+    days = None if declared.days is None else {_CRON_DAY[day] for day in declared.days}
     trigger_days = None if days is None else {(d + day_shift) % 7 for d in days}
     cron = (
         f"{trigger_minutes % 60} {trigger_minutes // 60} * * "
@@ -799,7 +800,10 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
             f"so lower_bound_delta is the lead plus the zone's largest shift "
             f"({normalized_lag(largest)})"
         )
-    for which, minutes in (("deadline", deadline_minutes), ("trigger", trigger_minutes)):
+    for which, minutes in (
+        ("deadline", deadline_minutes),
+        ("trigger", trigger_minutes),
+    ):
         if which in skipped:
             notes.append(
                 f"the {which} time {_clock(minutes)} does not exist in {tz} on "
@@ -819,16 +823,20 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
         )
     interval = _smallest_interval(days)
     if delta > interval:
-        raise _Refusal(
+        raise _RefusedError(
             f"model {name}: lower_bound_delta {normalized_lag(delta)} (deadline_lead "
             f"{normalized_lag(lead)}"
-            + (f" plus {tz}'s largest shift, {normalized_lag(largest)}" if spans else "")
+            + (
+                f" plus {tz}'s largest shift, {normalized_lag(largest)}"
+                if spans
+                else ""
+            )
             + f") is longer than the {normalized_lag(interval)} between its "
             f"deadline's ticks ({deadline_cron}), which Dagster refuses; shorten "
             "orchestration.deadline_lead"
         )
     if delta < _MINIMUM_WINDOW:
-        raise _Refusal(
+        raise _RefusedError(
             f"model {name}: lower_bound_delta {normalized_lag(delta)} is under a "
             "minute, which Dagster refuses; set orchestration.deadline_lead to a "
             "minute or more"
@@ -885,7 +893,7 @@ def _faster(
         if declared.kind == "deadline":
             needed = 7 if declared.days is None else len(declared.days)
         else:
-            assert declared.lag_seconds is not None
+            assert declared.lag_seconds is not None  # noqa: S101
             shift = _largest_shift(
                 zone_shifts(settings.default_tz, settings.now, settings.now + _YEAR)
             )
@@ -999,7 +1007,10 @@ def _rung(
     if reading.status != "read":
         return "scan", "catalog_missing"
     column = (source.loaded_at_field or "").lower()
-    if reading.partition_kind == "column" and (reading.partitioned_on or "").lower() == column:
+    if (
+        reading.partition_kind == "column"
+        and (reading.partitioned_on or "").lower() == column
+    ):
         return "pruned", "partitioned_on_column"
     if reading.clustered_on and reading.clustered_on[0].lower() == column:
         return "pruned", "clustered_on_column"
