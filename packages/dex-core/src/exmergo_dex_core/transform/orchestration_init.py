@@ -376,38 +376,46 @@ def _component_folder_refusal(root: Path, folder: str) -> None:
             )
 
 
-def _dbt_paths_refusal(
-    root: Path,
-    path: str,
-    location: Path,
-    dbt_project_dir: str,
-    dbt_project_text: str | None,
-) -> None:
-    """Refuse an ``orchestration.path`` at or under one of the dbt project's
-    paths, read by the rule ``transform plan`` holds an ``orchestration_yml``
-    edit to: dbt reads any YAML there, and the plan route to the schedule file
-    would be refused."""
+def _dbt_path_families(
+    root: Path, dbt_project_dir: str, dbt_project_text: str | None
+) -> list[tuple[str, list[str]]] | None:
+    """The dbt project's path families, read by the rule ``transform plan``
+    holds an ``orchestration_yml`` edit to: from ``dbt_project_text`` where
+    the project is about to be written, else from its ``dbt_project.yml`` on
+    disk. ``None`` where neither can be read."""
 
-    from .plans import overlapping_path_family, path_families_in
+    from ..dbt_project import PROJECT_FILE
+    from .plans import path_families_in
 
-    project = root / dbt_project_dir
-    families: list[tuple[str, list[str]]] | None
-    if dbt_project_text is not None:
-        families = path_families_in(dbt_project_text)
-    else:
-        from ..dbt_project import DbtProjectError, load
-
+    if dbt_project_text is None:
         try:
-            families = load(project, read_manifest=False).path_families()
-        except DbtProjectError:
-            families = None
+            dbt_project_text = (root / dbt_project_dir / PROJECT_FILE).read_text(
+                encoding="utf-8"
+            )
+        except (OSError, UnicodeDecodeError):
+            return None
+    return path_families_in(dbt_project_text)
+
+
+def _dbt_paths_refusal(
+    name: str,
+    location: Path,
+    project: Path,
+    families: list[tuple[str, list[str]]] | None,
+) -> None:
+    """Refuse ``location`` (``name`` as it is reported) at or under one of the
+    dbt project's paths: dbt reads any YAML there, and ``transform plan``
+    refuses an ``orchestration_yml`` edit there."""
+
+    from .plans import overlapping_path_family
+
     if not families:
         return
     overlap = overlapping_path_family(location, project, families)
     if overlap is not None:
         family, configured = overlap
         raise RequestError(
-            f"{path} is inside the dbt project's {family} paths ({configured}), "
+            f"{name} is inside the dbt project's {family} paths ({configured}), "
             "which dbt reads, and transform plan refuses an orchestration_yml "
             "edit there; orchestration.path must not overlap the dbt project's "
             "paths: name a folder outside them, such as the default "
@@ -539,7 +547,9 @@ def prepare(
             f"{path} is a file; orchestration.path names the folder the "
             "orchestration project lives in"
         )
-    _dbt_paths_refusal(root, path, location, dbt_project_dir, dbt_project_text)
+    dbt_project = root / dbt_project_dir
+    families = _dbt_path_families(root, dbt_project_dir, dbt_project_text)
+    _dbt_paths_refusal(path, location, dbt_project, families)
     package, renamed_reason = package_name(dbt_name)
     component = package
     target = _target(config)
@@ -624,6 +634,9 @@ def prepare(
             )
     for rel in scaffold.files:
         _inside(root, rel)
+        # A dbt path can sit inside orchestration.path too (`model-paths:
+        # [src]` with the project's own folder as orchestration.path).
+        _dbt_paths_refusal(rel, root / rel, dbt_project, families)
     if target["source"] == "environment":
         scaffold.warnings.append(
             "no dbt_prod_target is committed, so the component names its target "

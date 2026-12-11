@@ -2149,3 +2149,58 @@ def test_the_default_orchestration_path_beside_the_dbt_project_is_accepted(
     rc, envelope = _init(tmp_path, capsys, *argv)
     assert rc == 0, envelope
     assert (tmp_path / "orchestration/pyproject.toml").is_file()
+
+
+def _dbt_project_with(root: Path, paths: str, orchestration: str) -> None:
+    """A dbt project at `analytics` whose dbt_project.yml writes ``paths``, and
+    the config naming it and ``orchestration`` as orchestration.path."""
+
+    _dbt_project(
+        root,
+        config=(
+            "connector: duckdb\nduckdb:\n  path: w.duckdb\n"
+            f"dbt_project_dir: analytics\norchestration:\n  path: {orchestration}\n"
+        ),
+    )
+    (root / "analytics/dbt_project.yml").write_text(
+        "name: analytics\nprofile: analytics\n" + paths, encoding="utf-8"
+    )
+
+
+def test_a_null_or_string_path_key_is_read_as_dbt_reads_it(tmp_path, capsys):
+    """A null key is dbt's default and a string is one path, as `transform
+    plan` reads them: the flag alone scaffolds beside such a project."""
+
+    _dbt_project_with(
+        tmp_path, "seed-paths:\nmodel-paths: models\n", orchestration="orchestration"
+    )
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc == 0, envelope
+    assert (tmp_path / "orchestration/pyproject.toml").is_file()
+
+
+def test_an_orchestration_path_under_a_string_model_path_is_refused(tmp_path, capsys):
+    _dbt_project_with(
+        tmp_path, "model-paths: models\n", orchestration="analytics/models/orch"
+    )
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert "inside the dbt project's model paths (models)" in envelope["errors"][0]
+    assert _tree(tmp_path) == before
+
+
+def test_a_dbt_path_inside_orchestration_path_is_refused_by_the_file_it_would_hold(
+    tmp_path, capsys
+):
+    """With the dbt project's own folder as orchestration.path and `src` as its
+    model path, the scaffold's package would land in dbt's model path."""
+
+    _dbt_project_with(tmp_path, "model-paths: [src]\n", orchestration="analytics")
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    error = envelope["errors"][0]
+    assert error.startswith("analytics/src/")
+    assert "inside the dbt project's model paths (src)" in error
+    assert _tree(tmp_path) == before
