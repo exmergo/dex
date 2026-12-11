@@ -1843,6 +1843,33 @@ def test_a_link_restore_that_fails_leaves_nothing_beside_the_config_and_says_so(
     assert not (tmp_path / "analytics").exists()
 
 
+def test_a_link_restore_never_removes_a_link_it_did_not_make(tmp_path, monkeypatch):
+    """Where the link restore's name is already taken, making the link fails;
+    the rollback says so and leaves what holds that name alone."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    link = tmp_path / ".dex/config.yml"
+    _file_symlink(link, tmp_path / "elsewhere.yml")
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_text("KEEP\n", encoding="utf-8")
+    taken = tmp_path / ".dex/.config.yml.0000000000000000.dex-restore"
+    _file_symlink(taken, unrelated)
+    monkeypatch.setattr(init_mod.secrets, "token_hex", lambda n: "0" * (2 * n))
+    seen = _interrupted_after_the_swap(monkeypatch)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert "swapped" in seen
+    assert taken.is_symlink()
+    assert taken.readlink() == unrelated
+    assert unrelated.read_text(encoding="utf-8") == "KEEP\n"
+    notes = getattr(raised.value, "__notes__", [])
+    assert any(".dex/config.yml could not be put back" in note for note in notes)
+
+
 def test_a_restore_never_writes_through_a_link_at_a_restore_name(tmp_path, monkeypatch):
     """A link sitting at the restore file's old fixed name is left as it is,
     and so is the file it points to; the config is put back as a regular file."""
