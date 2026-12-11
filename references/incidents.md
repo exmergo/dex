@@ -198,6 +198,13 @@ many. With a derived schedule a gap must also exceed an hour, for the same reaso
 the staleness allowance does: builds run by hand seconds apart are not a schedule.
 A declared schedule has no floor.
 
+A schedule can also be declared as a cron and its zone (#1733), as
+`dex_schedule.yml` declares one. It is then read by its ticks rather than by a
+gap: a run fills the tick at or before its start, and a tick no run fills is a
+missed run, so runs started by hand between two ticks never stand for a
+schedule and never shrink it. A local time the zone skips (a clock moved
+forward) does not fire, and one it repeats fires once.
+
 ### Order and commits
 
 Runs are ordered by invocation, never by clock. Each run carries its commit and
@@ -432,6 +439,24 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   A run Elementary did not record follows Elementary's window where it started
   after the window's newest run, and is otherwise left out of the fold
   (`unplaced`, with a warning).
+- **The runs are held to the declared schedule** (#1733), under
+  `data.sources.dagster.schedule`. `file` says whether `dex_schedule.yml` at
+  the root of `orchestration.path` was `read`, `absent` or `unreadable`. The
+  Dagster runs are the timeline's `orchestrator` heartbeat (`heartbeat`), whose
+  schedule is `declared` where every `on_cron` model entry of the file states
+  one cron and zone, and `derived` otherwise; `missed_runs` counts the runs its
+  gaps held, and is `unchecked` (`too_few_runs`) where fewer than two runs are
+  on it, as where Elementary's window holds every run. Each `on_cron` model entry is then held to its own cron under
+  `models`: the runs that materialized its model (the asset the graph file
+  records for the entry, else the one asset key whose last segment is the
+  model's name; a run naming no asset selection is every asset of its job),
+  the `ticks` from the one its oldest run fills up to the last tick fifteen
+  minutes before the read, the `missed_runs` (ticks no run filled) and
+  `on_time`, the share of ticks a run started within fifteen minutes of. Each
+  is a count or a share with its denominator: a history that was not read
+  (`unreachable`, `token_refused`, ...) reads `unchecked` with that reason, a
+  model with no run read `no_runs`, and none reads `0` missed runs for a
+  history nobody saw.
 
 ### `dex maintain incidents`
 
