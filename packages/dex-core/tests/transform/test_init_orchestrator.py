@@ -1804,3 +1804,39 @@ def test_a_failed_init_leaves_a_dangling_link_at_the_config_path(
     assert link.is_symlink()
     assert not (tmp_path / "analytics").exists()
 
+
+# --- a project file whose `tool` is not a table --------------------------------------
+
+_TOOL_NOT_A_TABLE = ["tool = []\n", 'tool = "x"\n', "tool = 1\n", "[tool]\ndg = []\n"]
+
+
+def _project_file_with(root: Path, top: str) -> None:
+    (root / "orchestration").mkdir()
+    (root / "orchestration/pyproject.toml").write_text(
+        top + "\n[project]\nname = 'plain'\n", encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("top", _TOOL_NOT_A_TABLE)
+def test_dex_init_says_a_project_file_whose_tool_is_not_a_table_is_occupied(
+    tmp_path, capsys, top
+):
+    _project_file_with(tmp_path, top)
+    envelope = _dex_init(tmp_path, capsys)
+    offer = envelope["data"]["orchestration"]
+    assert offer["reason_code"] == "occupied"
+    assert "is not a dg project" in offer["detail"]
+
+
+@pytest.mark.parametrize("top", _TOOL_NOT_A_TABLE)
+def test_adoption_refuses_a_project_file_whose_tool_is_not_a_table(
+    tmp_path, capsys, top
+):
+    _dbt_project(tmp_path, config=_adopting())
+    _project_file_with(tmp_path, top)
+    before = _tree(tmp_path)
+    rc, envelope = _init(tmp_path, capsys, "--orchestrator", "dagster")
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    assert "orchestration/pyproject.toml is not a dg project" in envelope["errors"][0]
+    assert _tree(tmp_path) == before

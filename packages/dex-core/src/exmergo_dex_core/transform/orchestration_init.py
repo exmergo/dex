@@ -385,7 +385,12 @@ def _dg_project(root: Path, path: str, name: str) -> dict[str, Any]:
         document = tomllib.loads(location.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise RequestError(f"{path}/{name} cannot be read as TOML") from exc
-    dg = document if name == "dg.toml" else document.get("tool", {}).get("dg", {})
+    if name == "dg.toml":
+        dg = document
+    else:
+        # `tool = []` is valid TOML: only a table holds a `dg` table.
+        tool = document.get("tool", {})
+        dg = tool.get("dg", {}) if isinstance(tool, dict) else None
     project = dg.get("project") if isinstance(dg, dict) else None
     if (
         not isinstance(dg, dict)
