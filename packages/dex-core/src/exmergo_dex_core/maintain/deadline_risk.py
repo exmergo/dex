@@ -43,6 +43,7 @@ from ..readings import Count, Percentile
 from ..semantic_declarations import normalized_lag
 from .dagster_runs import DagsterRun
 from .schedule_adherence import (
+    ASSET_AMBIGUOUS,
     ON_TIME_GRACE_SECONDS,
     _asset_key,
     _named_key,
@@ -287,7 +288,14 @@ def deadline_risks(
             held.append(_unchecked(entry, key, Count.unchecked(code), code))
             continue
         if key is None:
-            key = _named_key(entry.name, runs)
+            key, ambiguous = _named_key(entry.name, runs)
+            if ambiguous:
+                held.append(
+                    _unchecked(
+                        entry, None, Count.unchecked(ASSET_AMBIGUOUS), ASSET_AMBIGUOUS
+                    )
+                )
+                continue
         done = sorted(
             (
                 run

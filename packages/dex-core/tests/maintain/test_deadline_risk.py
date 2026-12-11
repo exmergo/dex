@@ -171,6 +171,15 @@ def test_runs_the_earlier_cron_triggered_count_from_their_own_start():
     assert risk.late == Count(6)  # they did end after 07:00
 
 
+def test_several_assets_with_the_model_s_name_are_unchecked():
+    runs = _runs(timedelta(hours=3), key="a/stg_orders") + _runs(
+        timedelta(hours=3), key="b/stg_orders"
+    )
+    risk = _one(runs)
+    assert risk.transit.reason_code == "asset_ambiguous"
+    assert not risk.at_risk
+
+
 def test_a_history_not_read_is_unchecked_with_its_reason():
     risk = _one(None, reason_code="unreachable")
     assert risk.transit.reason_code == "unreachable"
