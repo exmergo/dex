@@ -1359,8 +1359,9 @@ class OrchestrationConfig(BaseModel):
     delay: the target is that the largest gap between its ticks plus the margin
     is at most the lag (#1723), under a day as the lead is. Where no cadence
     meets it (a 2h lag with the default 2h margin), the planner warns, naming
-    the model, and triggers the longest cadence under the lag, which leaves the
-    policy less margin than this one, or none.
+    the model, and triggers the longest cadence under the lag (every minute for
+    a lag of one minute, which no cadence is under), which leaves the policy
+    less margin than this one, or none.
     ``scheduled_checks_cron`` runs the checks tagged to run on a schedule rather
     than on every build. ``instance`` is the orchestrator's API and the variable
     its token is read from. ``observation`` is how often an observed source is
