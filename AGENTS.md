@@ -617,7 +617,12 @@ a folder Windows reads as a device or cannot hold, and a `{{` in
 unset the kind is refused; with it set, a plan that edits the dbt project also
 derives `dex_schedule.yml` from the declarations as this kind, in the same plan,
 keeps every entry edited by hand and reports it under
-`data.orchestration.divergences`, #1723). Each kind is confined
+`data.orchestration.divergences`, #1723; such a plan, and one carrying this
+kind, runs `dg check defs` on a copy of the tree it leaves before it is
+stored, is refused in the component's words where the location does not
+load, and lists where the component's graph and the derivation's disagree
+under `data.orchestration.graph_disagreements`, refusing one a `downstream`
+entry depends on; `--no-parse` skips both, #1724). Each kind is confined
 to its own path family, and `schema_yml` is accepted beside a snapshot, a seed, a
 test or an analysis as well as beside a model. A singular test and an analysis
 build no relation and nothing can `ref()` either, so neither is a node: neither

@@ -69,6 +69,7 @@ _EXPORTS = {
     "CeilingRequiredError": "guards.cost_guard",
     "ClusterDependencyError": "explore.cluster",
     "ClusterError": "explore.cluster",
+    "CodeLocationLoadError": "transform.orchestration_load_check",
     "ColumnProfile": "cache",
     "ConfigEditError": "config_document",
     "ConfigurationError": "errors",
@@ -284,6 +285,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .transform.expected_change import ExpectationError
     from .transform.model_versions import ModelVersionError
     from .transform.orchestration_eject import EjectError
+    from .transform.orchestration_load_check import CodeLocationLoadError
     from .transform.package_repair import RepairRefusedError
     from .transform.plans import PlanError, PlanNotFoundError
     from .transform.portable import PlanDigestMismatchError, PlanDocumentError
@@ -316,6 +318,7 @@ __all__ = [
     "CeilingRequiredError",
     "ClusterDependencyError",
     "ClusterError",
+    "CodeLocationLoadError",
     "ColumnProfile",
     "ConfigEditError",
     "ConfigurationError",

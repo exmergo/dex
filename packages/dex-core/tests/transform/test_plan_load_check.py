@@ -1,0 +1,1051 @@
+"""``transform plan`` loads the code location and compares the graphs (#1724).
+
+Everything here runs without starting Dagster: the copy the load reads, the
+reason a failed load is refused with, the time cap and the environment (on a
+stand-in loader run as a real process), when the check runs, and the graph
+comparison, fed the graph file the Dex component writes. The load itself, with
+``dg check defs`` on the orchestration fixture, is held in
+``tests/orchestration/test_plan_load_check.py``.
+
+Each guarantee is a pair: a case built to break it, which must fail or be
+refused, and one built to hold it, which must pass.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from exmergo_dex_core import DexEngine
+from exmergo_dex_core.dagster_dependency import DagsterDependencyError
+from exmergo_dex_core.edits import EditOp
+from exmergo_dex_core.orchestration_templates import DEX_COMPONENT_TYPE
+from exmergo_dex_core.transform import orchestration_load_check as olc
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+from .schedule_helpers import ORCH, SCHEDULE, pin_clock, repo, sql
+
+PROJECT = "t"
+ROOT_MODULE = "pkg"
+DEFS = f"{ORCH}/src/{ROOT_MODULE}/defs/analytics/defs.yaml"
+
+MODELS = {
+    "stg_a": "select 1 as id from {{ source('shop', 'orders') }}\n",
+    "mart": "select * from {{ ref('stg_a') }}\n",
+}
+#: An edit to the dbt project that leaves its graph as it was.
+MART_EDIT = sql("mart", "select id from {{ ref('stg_a') }}\n")
+
+
+# --- a repository with a Dagster project ------------------------------------------
+
+
+def _dg_project(root: Path, component: str = DEX_COMPONENT_TYPE) -> None:
+    location = root / ORCH
+    (location / "pyproject.toml").write_text(
+        "[project]\nname = 'pkg'\nversion = '0.0.0'\n\n[tool.dg]\n"
+        "directory_type = 'project'\n\n[tool.dg.project]\n"
+        f"root_module = '{ROOT_MODULE}'\n",
+        encoding="utf-8",
+    )
+    defs = root / DEFS
+    defs.parent.mkdir(parents=True)
+    defs.write_text(
+        yaml.safe_dump({"type": component, "attributes": {"target": "prod"}}),
+        encoding="utf-8",
+    )
+
+
+def _repo(tmp_path: Path, monkeypatch, models=None, **kwargs) -> Path:
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, models or MODELS, **kwargs)
+    _dg_project(root)
+    return root
+
+
+def _asset(key: str, unique_id: str | None, deps=()) -> dict:
+    return {"key": key, "unique_id": unique_id, "deps": list(deps)}
+
+
+def _graph(assets, sources=("orders", "items")) -> dict:
+    """The graph file the Dex component writes, for this repository."""
+
+    return {
+        "version": 1,
+        "schedule": {"file": "dex_schedule.yml", "sha256": "0" * 64},
+        "ignored_sources": [],
+        "assets": list(assets),
+        "sources": [
+            {
+                "key": f"shop/{table}",
+                "unique_id": f"source.{PROJECT}.shop.{table}",
+                "entry": None,
+            }
+            for table in sources
+        ],
+        "jobs": [],
+    }
+
+
+AGREEING = _graph(
+    [
+        _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+        _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+    ]
+)
+
+
+class _Load:
+    """A stand-in for ``run_load``: what it saw, and what it gives."""
+
+    def __init__(
+        self,
+        graph: dict | None = None,
+        *,
+        returncode: int = 0,
+        output: bytes = b"All definitions loaded successfully.\n",
+        manifest: dict | None = None,
+    ) -> None:
+        self.graph = graph
+        self.returncode = returncode
+        self.output = output
+        self.manifest = manifest
+        self.calls: list[Path] = []
+        self.seen: dict[str, str | None] = {}
+
+    def __call__(self, location: Path, scratch: Path, *, timeout: float):
+        self.calls.append(location)
+        root = location.parent
+        schedule = location / "dex_schedule.yml"
+        self.seen["schedule"] = (
+            schedule.read_text(encoding="utf-8") if schedule.is_file() else None
+        )
+        self.seen["graph_before"] = str((location / olc.GRAPH_FILE).is_file())
+        self.seen["files"] = "\n".join(
+            sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+        )
+        if self.graph is not None and self.returncode == 0:
+            (location / olc.GRAPH_FILE).write_text(
+                json.dumps(self.graph), encoding="utf-8"
+            )
+        if self.manifest is not None:
+            target = root / "analytics" / "target"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "manifest.json").write_text(
+                json.dumps(self.manifest), encoding="utf-8"
+            )
+        output = scratch / "load.out"
+        output.write_bytes(self.output)
+        return olc.LoadOutcome(
+            returncode=self.returncode, timed_out=False, output=output
+        )
+
+
+@pytest.fixture
+def load(monkeypatch):
+    """The stand-in load, with the ``[dagster]`` extra taken as installed."""
+
+    stand_in = _Load(AGREEING)
+    monkeypatch.setattr(olc, "run_load", stand_in)
+    monkeypatch.setattr(olc, "_require_dagster", lambda path: None)
+    return stand_in
+
+
+def _plan(root: Path, *edits: PlanEdit, no_parse: bool = False):
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.plan("load check", edits=list(edits), no_parse=no_parse)
+
+
+def _schedule_edit(text: str) -> PlanEdit:
+    return PlanEdit(path=SCHEDULE, new_content=text, kind=EditKind.ORCHESTRATION_YML)
+
+
+# --- when it runs -------------------------------------------------------------------
+
+
+def test_with_orchestration_off_no_load_runs(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch, orchestration={"vendor": None})
+    planned = _plan(root, MART_EDIT)
+    assert planned.plan_id
+    assert load.calls == []
+    assert "load" not in (planned.orchestration or {})
+
+
+def test_with_it_on_a_dbt_edit_loads_the_location_once(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    planned = _plan(root, MART_EDIT)
+    assert planned.plan_id
+    assert len(load.calls) == 1
+    assert planned.orchestration["load"] == {
+        "status": "loaded",
+        "command": "dg check defs",
+    }
+
+
+def test_an_orchestration_edit_alone_loads_it_too(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    planned = _plan(root, _schedule_edit("version: 1\nentries: []\n"))
+    assert planned.plan_id
+    assert len(load.calls) == 1
+    assert load.seen["schedule"] == "version: 1\nentries: []\n"
+
+
+def test_no_parse_runs_neither_and_says_so(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    planned = _plan(root, MART_EDIT, no_parse=True)
+    assert load.calls == []
+    report = planned.orchestration
+    assert report["load"] == {"status": "not_run", "reason_code": "no_parse"}
+    assert report["graph_check"] == {"status": "not_checked", "reason_code": "no_parse"}
+    assert "graph_disagreements" not in report
+    assert any(w.startswith("dg check defs not run") for w in planned.warnings)
+
+
+def test_without_no_parse_both_run(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+    assert planned.orchestration["graph_disagreements"] == []
+
+
+def test_without_the_dagster_extra_the_plan_is_refused_naming_it_and_no_parse(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core import dagster_dependency
+
+    root = _repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        dagster_dependency, "missing_distributions", lambda: ["dagster-dg-cli"]
+    )
+    with pytest.raises(DagsterDependencyError) as raised:
+        _plan(root, MART_EDIT)
+    assert "[dagster]" in str(raised.value)
+    assert "--no-parse" in str(raised.value)
+    with DexEngine.from_repo(str(root)) as engine:
+        assert engine.plans().plans == []
+
+
+def test_with_the_extra_present_the_same_plan_is_stored(tmp_path, monkeypatch, load):
+    from exmergo_dex_core import dagster_dependency
+
+    root = _repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(dagster_dependency, "missing_distributions", lambda: [])
+    assert _plan(root, MART_EDIT).plan_id
+
+
+def test_a_location_with_no_dagster_project_is_refused_by_name(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    (root / ORCH / "pyproject.toml").write_text(
+        "[project]\nname = 'pkg'\n", encoding="utf-8"
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT)
+    assert "no Dagster project at orchestration" in str(raised.value)
+    assert load.calls == []
+
+
+# --- the copy -----------------------------------------------------------------------
+
+
+def _copied(load: _Load) -> set[str]:
+    return set((load.seen["files"] or "").splitlines())
+
+
+def test_the_copy_holds_only_config_from_dex_and_no_stale_state(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    (root / ".dex" / "cache.json").write_text("{}", encoding="utf-8")
+    (root / ".dex" / "plans").mkdir()
+    (root / ".dex" / "plans" / "x.json").write_text("{}", encoding="utf-8")
+    state = root / ORCH / "src" / ROOT_MODULE / "defs" / ".local_defs_state"
+    state.mkdir(parents=True)
+    (state / "state").write_text("stale", encoding="utf-8")
+    (root / ORCH / olc.GRAPH_FILE).write_text("{}", encoding="utf-8")
+    (root / "analytics" / "target").mkdir()
+    (root / "analytics" / "target" / "manifest.json").write_text("{}", "utf-8")
+    (root / "analytics" / "dbt_packages" / "p").mkdir(parents=True)
+    (root / "analytics" / "dbt_packages" / "p" / "dbt_project.yml").write_text(
+        "name: p\n", encoding="utf-8"
+    )
+    _plan(root, MART_EDIT)
+    files = _copied(load)
+    assert ".dex/config.yml" in files
+    assert not [f for f in files if f.startswith(".dex/") and f != ".dex/config.yml"]
+    assert not [f for f in files if ".local_defs_state" in f]
+    assert load.seen["graph_before"] == "False"
+    assert "analytics/target" not in files
+    assert "analytics/dbt_packages/p/dbt_project.yml" in files
+    # The plan's own edits are in it.
+    assert "analytics/models/mart.sql" in files
+    assert f"{ORCH}/dex_schedule.yml" in files
+
+
+def test_the_copy_overlays_edits_and_deletes(tmp_path):
+    root = tmp_path / "repo"
+    (root / "dbt" / "models").mkdir(parents=True)
+    (root / "dbt" / "models" / "gone.sql").write_text("select 1\n", "utf-8")
+    (root / "dbt" / "models" / "kept.sql").write_text("select 2\n", "utf-8")
+    (root / ORCH).mkdir()
+    (root / ".dex").mkdir()
+    (root / ".dex" / "config.yml").write_text("connector: duckdb\n", "utf-8")
+    dbt_edits = [
+        PlanEdit(path="models/gone.sql", op=EditOp.DELETE, kind=EditKind.MODEL_SQL),
+        PlanEdit(
+            path="models/new.sql", new_content="select 3\n", kind=EditKind.MODEL_SQL
+        ),
+    ]
+    orchestration_edits = [_schedule_edit("version: 1\nentries: []\n")]
+    with olc.post_plan_copy(
+        root, root / "dbt", ORCH, dbt_edits, orchestration_edits
+    ) as copy:
+        assert not (copy.dbt_dir / "models" / "gone.sql").exists()
+        assert (copy.dbt_dir / "models" / "new.sql").read_text("utf-8") == "select 3\n"
+        assert (copy.dbt_dir / "models" / "kept.sql").is_file()
+        assert (copy.root / SCHEDULE).read_text("utf-8").startswith("version: 1")
+    assert (root / "dbt" / "models" / "gone.sql").is_file()
+    assert not (root / "dbt" / "models" / "new.sql").exists()
+    assert not (root / SCHEDULE).exists()
+
+
+@pytest.mark.parametrize("dbt_at_root", [True, False])
+def test_the_copy_keeps_the_layout_at_the_root_and_in_a_subfolder(
+    tmp_path, dbt_at_root
+):
+    root = tmp_path / "repo"
+    dbt = root if dbt_at_root else root / "warehouse" / "dbt"
+    (dbt / "models").mkdir(parents=True)
+    (dbt / "dbt_project.yml").write_text("name: t\n", "utf-8")
+    (dbt / "models" / "m.sql").write_text("select 1\n", "utf-8")
+    (dbt / "target").mkdir()
+    (dbt / "target" / "manifest.json").write_text("{}", "utf-8")
+    (root / ORCH / "src").mkdir(parents=True)
+    (root / ORCH / "src" / "x.py").write_text("", "utf-8")
+    (root / ".dex").mkdir()
+    (root / ".dex" / "config.yml").write_text("connector: duckdb\n", "utf-8")
+    (root / ".dex" / "spend.jsonl").write_text("", "utf-8")
+    with olc.post_plan_copy(root, dbt, ORCH, [], []) as copy:
+        relative = dbt.relative_to(root).as_posix()
+        assert copy.dbt_dir == copy.root / relative
+        assert (copy.dbt_dir / "models" / "m.sql").is_file()
+        assert not (copy.dbt_dir / "target").exists()
+        assert (copy.root / ORCH / "src" / "x.py").is_file()
+        assert sorted(p.name for p in (copy.root / ".dex").iterdir()) == ["config.yml"]
+
+
+def test_a_repository_path_with_a_space_and_a_long_temporary_folder(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "a repo with spaces"
+    (root / "dbt" / "models").mkdir(parents=True)
+    (root / "dbt" / "models" / "m.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    long = tmp_path / ("t" * 60) / ("u" * 60)
+    long.mkdir(parents=True)
+    monkeypatch.setattr("tempfile.tempdir", str(long))
+    with olc.post_plan_copy(root, root / "dbt", ORCH, [], []) as copy:
+        assert (copy.dbt_dir / "models" / "m.sql").is_file()
+        # The copy sits under a short name, whatever the folder's own length.
+        assert len(copy.root.name) <= 2
+
+
+def _link(link: Path, target: Path, *, directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (OSError, NotImplementedError):
+        pytest.skip("this host cannot create a symbolic link")
+
+
+def test_a_link_out_of_the_repository_is_never_copied_or_written_through(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("not for the copy", "utf-8")
+    (outside / "dir").mkdir()
+    (outside / "dir" / "inner.txt").write_text("nor this", "utf-8")
+    root = tmp_path / "repo"
+    (root / "dbt" / "models").mkdir(parents=True)
+    (root / ORCH).mkdir(parents=True)
+    _link(root / ORCH / "dex_schedule.yml", outside / "secret.txt")
+    _link(root / "dbt" / "models" / "far", outside / "dir", directory=True)
+    edits = [_schedule_edit("version: 1\nentries: []\n")]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, [], edits) as copy:
+        written = copy.root / SCHEDULE
+        assert written.read_text("utf-8") == "version: 1\nentries: []\n"
+        assert not written.is_symlink()
+        assert not (copy.dbt_dir / "models" / "far").exists()
+        assert sorted(copy.skipped_links) == [
+            "dbt/models/far",
+            f"{ORCH}/dex_schedule.yml",
+        ]
+        held = [p for p in copy.root.rglob("*") if p.is_symlink()]
+        assert held == []
+    assert (outside / "secret.txt").read_text("utf-8") == "not for the copy"
+
+
+def test_a_link_inside_the_repository_is_copied_as_what_it_points_at(tmp_path):
+    root = tmp_path / "repo"
+    (root / "dbt" / "models").mkdir(parents=True)
+    (root / "shared").mkdir()
+    (root / "shared" / "m.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    _link(root / "dbt" / "models" / "m.sql", root / "shared" / "m.sql")
+    with olc.post_plan_copy(root, root / "dbt", ORCH, [], []) as copy:
+        copied = copy.dbt_dir / "models" / "m.sql"
+        assert copied.read_text("utf-8") == "select 1\n"
+        assert not copied.is_symlink()
+        assert copy.skipped_links == []
+
+
+# --- the reason ---------------------------------------------------------------------
+
+COMPONENT_REFUSAL = (
+    "exmergo_dex_core.orchestration_templates.DexComponentError: dex_schedule.yml: "
+    "model ghost (line 38) names a model the dbt project's manifest does not have"
+)
+
+
+def _reason(tmp_path: Path, output: bytes) -> str:
+    path = tmp_path / "load.out"
+    path.write_bytes(output)
+    return olc.read_reason(path, tmp_path / "copy")
+
+
+def test_a_component_refusal_is_carried_without_the_stack_trace(tmp_path):
+    output = (
+        "Validation failed for code location dex_demo:\n"
+        "Stack Trace:\n"
+        '  File "/venv/site-packages/dagster/x.py", line 8, in defs\n'
+        "The above exception was caused by the following exception:\n"
+        f"{COMPONENT_REFUSAL}\n"
+        "Stack Trace:\n"
+        '  File "/venv/exmergo_dex_core/dagster/component.py", line 1179\n'
+    ).encode()
+    reason = _reason(tmp_path, output)
+    assert reason.startswith("dex_schedule.yml: model ghost (line 38) names a model")
+    assert "Stack Trace" not in reason
+    assert "File " not in reason
+
+
+def test_a_refusal_printed_inside_a_repr_is_read_up_to_its_line_break(tmp_path):
+    output = (
+        "Message: 'Validation failed:\\n\\n" + COMPONENT_REFUSAL + "\\n\\nStack "
+        'Trace:\\n  File "x.py", line 1\'\n'
+    ).encode()
+    assert _reason(tmp_path, output).endswith("manifest does not have")
+
+
+def test_colour_codes_bytes_that_are_not_utf8_and_megabytes_leave_it_short(tmp_path):
+    noise = b"\x1b[31mINFO\x1b[0m " + bytes(range(128, 256)) + b"\n"
+    output = (
+        noise * 20000
+        + b"x" * (3 << 20)
+        + b"\n\x1b[1;31m"
+        + COMPONENT_REFUSAL.encode()
+        + b"\x1b[0m\n"
+        + noise * 1000
+    )
+    assert len(output) > 5 << 20
+    reason = _reason(tmp_path, output)
+    assert reason.startswith("dex_schedule.yml: model ghost")
+    assert "\x1b" not in reason
+    assert len(reason) <= 400
+
+
+def test_a_reason_past_the_cap_is_cut(tmp_path):
+    long = "DexComponentError: " + "y" * 5000 + "\n"
+    assert len(_reason(tmp_path, long.encode())) == 400
+
+
+def test_a_failure_in_the_teams_own_file_names_it_and_withholds_its_message(
+    tmp_path,
+):
+    copy = tmp_path / "copy"
+    team = copy / ORCH / "src" / ROOT_MODULE / "defs" / "team" / "defs.py"
+    output = (
+        "RuntimeError: the password is hunter2\n"
+        "Stack Trace:\n"
+        f'  File "{copy / ORCH / "src" / ROOT_MODULE / "definitions.py"}", line 8\n'
+        "  [20 dagster system frames hidden]\n"
+        f'  File "{team}", line 3, in <module>\n'
+        '    raise RuntimeError("the password is hunter2")\n'
+    ).encode()
+    reason = _reason(tmp_path, output)
+    assert reason.startswith(
+        f"RuntimeError at {ORCH}/src/{ROOT_MODULE}/defs/team/defs.py line 3"
+    )
+    assert "hunter2" not in reason
+    assert str(copy) not in reason
+
+
+def test_a_defs_yaml_dagster_refuses_names_the_file(tmp_path):
+    copy = tmp_path / "copy"
+    bad = copy / ORCH / "src" / ROOT_MODULE / "defs" / "bad" / "defs.yaml"
+    output = (
+        f"{bad}:1 -  Component type 'dagster.Nope' not found.\n"
+        "   1 | type: dagster.Nope\n"
+    ).encode()
+    reason = _reason(tmp_path, output)
+    assert f"{ORCH}/src/{ROOT_MODULE}/defs/bad/defs.yaml line 1" in reason
+    assert "Nope" not in reason
+
+
+def test_a_malformed_defs_yaml_names_the_file(tmp_path):
+    copy = tmp_path / "copy"
+    bad = copy / ORCH / "src" / ROOT_MODULE / "defs" / "bad" / "defs.yaml"
+    output = (
+        "Traceback (most recent call last):\n"
+        '  File "/venv/dagster_dg_cli/cli/check.py", line 200, in check\n'
+        "yaml.parser.ParserError: while parsing a flow sequence\n"
+        f'  in "{bad}", line 2, column 13\n'
+    ).encode()
+    reason = _reason(tmp_path, output)
+    assert reason.startswith(
+        f"ParserError at {ORCH}/src/{ROOT_MODULE}/defs/bad/defs.yaml line 2"
+    )
+
+
+def test_output_with_no_reason_says_so(tmp_path):
+    assert "no reason Dex reads" in _reason(tmp_path, b"\x00\x01 nothing here\n")
+
+
+def test_the_copys_own_path_never_reaches_a_component_refusal(tmp_path):
+    copy = tmp_path / "copy"
+    output = f"DexComponentError: no .dex/config.yml at {copy}\n".encode()
+    reason = _reason(tmp_path, output)
+    assert reason == "no .dex/config.yml at ."
+
+
+def test_a_load_that_fails_refuses_the_plan_with_the_components_reason(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    load.returncode = 1
+    load.output = (
+        'Stack Trace:\n  File "x.py", line 1\n' + COMPONENT_REFUSAL + "\n"
+    ).encode()
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT)
+    message = str(raised.value)
+    assert message.startswith(
+        "the code location at orchestration does not load as the plan leaves it: "
+        "dex_schedule.yml: model ghost"
+    )
+    assert "Stack Trace" not in message
+    with DexEngine.from_repo(str(root)) as engine:
+        assert engine.plans().plans == []
+
+
+# --- the process: its cap, its environment, its dg ---------------------------------
+
+
+def _stand_in(tmp_path: Path, body: str, monkeypatch) -> None:
+    script = tmp_path / "stand_in.py"
+    script.write_text(textwrap.dedent(body), encoding="utf-8")
+    monkeypatch.setattr(olc, "load_argv", lambda: [sys.executable, str(script)])
+
+
+def test_a_load_past_its_cap_is_stopped_with_the_tree_it_started(tmp_path, monkeypatch):
+    pid_file = tmp_path / "child.pid"
+    _stand_in(
+        tmp_path,
+        f"""
+        import subprocess, sys, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        open({str(pid_file)!r}, "w").write(str(child.pid))
+        time.sleep(120)
+        """,
+        monkeypatch,
+    )
+    location = tmp_path / "loc"
+    location.mkdir()
+    started = time.monotonic()
+    outcome = olc.run_load(location, tmp_path / "s", timeout=5)
+    assert outcome.timed_out
+    assert time.monotonic() - started < 60
+    child = int(pid_file.read_text())
+    assert not _alive(child)
+
+
+def _alive(pid: int) -> bool:
+    if os.name == "nt":
+        listed = subprocess.run(  # noqa: S603 - a fixed argv and a pid
+            ["tasklist", "/FI", f"PID eq {pid}"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        return str(pid) in listed
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    return stat.split()[2] != "Z"
+
+
+def test_a_load_within_its_cap_finishes(tmp_path, monkeypatch):
+    _stand_in(tmp_path, "print('All definitions loaded successfully.')\n", monkeypatch)
+    location = tmp_path / "loc"
+    location.mkdir()
+    outcome = olc.run_load(location, tmp_path / "s", timeout=60)
+    assert (outcome.returncode, outcome.timed_out) == (0, False)
+
+
+def test_a_cap_run_past_refuses_the_plan_naming_it(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+
+    def timed_out(location, scratch, *, timeout):
+        output = scratch / "load.out"
+        output.write_bytes(b"")
+        return olc.LoadOutcome(returncode=None, timed_out=True, output=output)
+
+    monkeypatch.setattr(olc, "run_load", timed_out)
+    monkeypatch.setattr(olc, "LOAD_TIMEOUT_SECONDS", 7)
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT)
+    assert "within the 7s cap" in str(raised.value)
+
+
+def test_the_load_never_inherits_dexs_own_pins_and_runs_on_its_own_home(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("DEX_RESULT_MODE", "values_free")
+    monkeypatch.setenv("DEX_SESSION_CEILING_CAP", "not a cap")
+    monkeypatch.setenv("PYTHONPATH", "elsewhere")
+    seen = tmp_path / "seen.json"
+    _stand_in(
+        tmp_path,
+        f"""
+        import json, os
+        keys = ["DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP", "PYTHONPATH",
+                "DAGSTER_HOME", "DO_NOT_TRACK", "DBT_SEND_ANONYMOUS_USAGE_STATS"]
+        json.dump({{k: os.environ.get(k) for k in keys}}, open({str(seen)!r}, "w"))
+        """,
+        monkeypatch,
+    )
+    location = tmp_path / "loc"
+    location.mkdir()
+    outcome = olc.run_load(location, tmp_path / "s", timeout=60)
+    assert outcome.returncode == 0
+    env = json.loads(seen.read_text())
+    assert env["DEX_RESULT_MODE"] is None
+    assert env["DEX_SESSION_CEILING_CAP"] is None
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(location / "src"), "elsewhere"]
+    home = Path(env["DAGSTER_HOME"])
+    assert home.parent == tmp_path / "s"
+    assert "enabled: false" in (home / "dagster.yaml").read_text("utf-8")
+    assert env["DO_NOT_TRACK"] == "1"
+    assert env["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "False"
+
+
+def test_an_http_request_the_load_makes_reaches_only_the_closed_loopback_port(
+    tmp_path, monkeypatch
+):
+    """dbt's `--version`, which dagster-dbt runs, asks PyPI for the latest
+    release with requests. In the load, that request goes to the closed
+    loopback port and nowhere else; the code server's loopback is left alone."""
+
+    seen = tmp_path / "seen.json"
+    _stand_in(
+        tmp_path,
+        f"""
+        import json, os, socket
+        import requests
+        attempted = []
+        connect = socket.socket.connect
+        def recording(self, address):
+            attempted.append(list(address[:2]))
+            return connect(self, address)
+        socket.socket.connect = recording
+        try:
+            requests.get("https://pypi.org/pypi/dbt-core/json", timeout=2)
+            outcome = "answered"
+        except requests.RequestException as error:
+            outcome = type(error).__name__
+        bypass = requests.utils.should_bypass_proxies("http://127.0.0.1:4000", None)
+        json.dump({{"attempted": attempted, "outcome": outcome, "bypass": bypass,
+                   "grpc": os.environ.get("no_grpc_proxy")}}, open({str(seen)!r}, "w"))
+        """,
+        monkeypatch,
+    )
+    location = tmp_path / "loc"
+    location.mkdir()
+    assert olc.run_load(location, tmp_path / "s", timeout=60).returncode == 0
+    found = json.loads(seen.read_text())
+    assert found["outcome"] != "answered"
+    assert found["attempted"] == [["127.0.0.1", 9]]
+    assert found["bypass"] is True
+    assert "127.0.0.1" in found["grpc"]
+
+
+def test_the_dg_is_the_one_beside_the_interpreter_never_one_on_path(
+    tmp_path, monkeypatch
+):
+    impostor = tmp_path / "bin"
+    impostor.mkdir()
+    (impostor / ("dg.exe" if os.name == "nt" else "dg")).write_text("", "utf-8")
+    monkeypatch.setenv("PATH", str(impostor) + os.pathsep + os.environ["PATH"])
+    argv = olc.load_argv()
+    assert Path(argv[0]).parent == Path(sys.executable).parent
+    assert argv[1:] == ["check", "defs", "--use-active-venv"]
+
+
+# --- the graph comparison -----------------------------------------------------------
+
+
+def _rows(planned) -> list[dict]:
+    return planned.orchestration["graph_disagreements"]
+
+
+def test_agreeing_graphs_report_no_disagreement_and_the_plan_is_stored(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
+    assert planned.plan_id
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+    assert _rows(planned) == []
+
+
+def test_an_edge_reaching_a_downstream_entry_on_one_side_refuses_the_plan(
+    tmp_path, monkeypatch, load
+):
+    # stg_a runs downstream of mart; the component's mart reads a key nothing
+    # builds, so the edge stg_a -> mart is the derivation's alone.
+    root = _repo(tmp_path, monkeypatch)
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a_elsewhere"]),
+        ]
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
+    message = str(raised.value)
+    assert "the downstream entry for model stg_a" in message
+    assert "stg_a -> mart is on the derivation's only" in message
+
+
+def test_a_disagreement_reaching_no_downstream_entry_is_listed_and_stored(
+    tmp_path, monkeypatch, load
+):
+    # mart runs on its own cron; the component also reads shop.items into it.
+    root = _repo(tmp_path, monkeypatch)
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a", "shop/items"]),
+        ]
+    )
+    planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
+    assert planned.plan_id
+    assert planned.orchestration["graph_check"]["status"] == "disagree"
+    assert _rows(planned) == [
+        {
+            "code": "only_in_graph",
+            "parent": "shop.items",
+            "child": "mart",
+            "kind": "source",
+        }
+    ]
+    assert any("graph_disagreements" in w for w in planned.warnings)
+
+
+VERSIONED = {
+    **MODELS,
+    "dim_c_v1": "select 1 as id from {{ ref('stg_a') }}\n",
+    "dim_c_v2": "select 2 as id from {{ ref('stg_a') }}\n",
+    "cnt": "select count(*) as n from {{ ref('dim_c') }}\n",
+}
+VERSIONS_YML = PlanEdit(
+    path="models/dim_c.yml",
+    new_content="version: 2\nmodels:\n  - name: dim_c\n    latest_version: 2\n"
+    "    versions:\n      - v: 1\n      - v: 2\n",
+    kind=EditKind.SCHEMA_YML,
+)
+
+
+def _versioned_graph(consumer_deps, extra=()) -> dict:
+    return _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+            _asset("dim_c_v1", f"model.{PROJECT}.dim_c.v1", ["stg_a"]),
+            _asset("dim_c_v2", f"model.{PROJECT}.dim_c.v2", ["stg_a"]),
+            _asset("cnt", f"model.{PROJECT}.cnt", consumer_deps),
+            *extra,
+        ]
+    )
+
+
+def test_a_versioned_models_bare_name_on_one_side_is_listed_and_refuses(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch, VERSIONED)
+    load.graph = _versioned_graph(["dim_c"], extra=[_asset("dim_c", None)])
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, VERSIONS_YML)
+    message = str(raised.value)
+    assert "the downstream entry for model dim_c.v2" in message
+
+
+def test_the_same_project_with_both_graphs_agreeing_is_stored(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch, VERSIONED)
+    load.graph = _versioned_graph(["dim_c_v2"])
+    planned = _plan(root, VERSIONS_YML)
+    assert planned.plan_id
+    assert _rows(planned) == []
+    downstream = [
+        e["model"]
+        for e in planned.orchestration["entries"]
+        if e["trigger"] == "downstream"
+    ]
+    assert "dim_c.v2" in downstream
+
+
+def test_the_bare_name_alone_is_listed_with_its_reason(tmp_path, monkeypatch):
+    # The comparison on its own, as compare_project reads it.
+    from exmergo_dex_core import graph_check
+    from exmergo_dex_core.dbt_project import load as load_project
+
+    root = repo(tmp_path, VERSIONED)
+    (root / "analytics" / "models" / "dim_c.yml").write_text(
+        VERSIONS_YML.new_content, encoding="utf-8"
+    )
+    view = load_project(root / "analytics", read_manifest=False)
+    graph = olc.component_graph(
+        _versioned_graph(["dim_c"], extra=[_asset("dim_c", None)])
+    )
+    rows = olc.graph_disagreements(graph_check.compare_project(view, graph=graph))
+    assert {
+        "code": "unresolved",
+        "side": "graph",
+        "parent": "dim_c",
+        "child": "cnt",
+        "endpoint": "parent",
+        "reason_code": "bare_name",
+    } in rows
+    assert {
+        "code": "only_in_index",
+        "parent": "dim_c.v2",
+        "child": "cnt",
+        "kind": "ref",
+        "reason": "child_unresolved_in_graph",
+    } in rows
+
+
+def test_an_ephemeral_model_dbt_inlines_is_drawn_through(tmp_path, monkeypatch, load):
+    models = {
+        **MODELS,
+        "eph": "{{ config(materialized='ephemeral') }}\nselect * from "
+        "{{ ref('stg_a') }}\n",
+        "mart2": "select * from {{ ref('eph') }}\n",
+    }
+    root = _repo(tmp_path, monkeypatch, models)
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+            _asset("mart2", f"model.{PROJECT}.mart2", ["stg_a"]),
+        ]
+    )
+    planned = _plan(root, MART_EDIT)
+    assert _rows(planned) == []
+
+
+def _manifest(nodes: dict, disabled: dict | None = None) -> dict:
+    return {
+        "metadata": {"project_name": PROJECT},
+        "nodes": nodes,
+        "sources": {
+            f"source.{PROJECT}.shop.{t}": {
+                "resource_type": "source",
+                "source_name": "shop",
+                "name": t,
+                "package_name": PROJECT,
+            }
+            for t in ("orders", "items")
+        },
+        "disabled": disabled or {},
+    }
+
+
+def _model(name: str, deps=(), package: str = PROJECT, **config) -> dict:
+    return {
+        "resource_type": "model",
+        "name": name,
+        "package_name": package,
+        "config": {"materialized": "view", **config},
+        "depends_on": {"nodes": list(deps)},
+    }
+
+
+def test_a_disabled_model_is_listed_as_disabled_and_never_refuses(
+    tmp_path, monkeypatch, load
+):
+    models = {**MODELS, "dis": "{{ config(enabled=false) }}\nselect 1 as id\n"}
+    root = _repo(tmp_path, monkeypatch, models)
+    load.manifest = _manifest(
+        {
+            f"model.{PROJECT}.stg_a": _model(
+                "stg_a", [f"source.{PROJECT}.shop.orders"]
+            ),
+            f"model.{PROJECT}.mart": _model("mart", [f"model.{PROJECT}.stg_a"]),
+        },
+        disabled={
+            f"model.{PROJECT}.dis": [_model("dis", enabled=False)],
+        },
+    )
+    planned = _plan(root, MART_EDIT)
+    assert planned.plan_id
+    assert {
+        "code": "node_only_in_index",
+        "id": "dis",
+        "kind": "model",
+        "reason": "disabled",
+    } in _rows(planned)
+
+
+def test_a_package_model_the_component_lists_is_out_of_scope(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    package_model = "model.pkgx.helper"
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+            _asset("helper", package_model, []),
+        ]
+    )
+    load.manifest = _manifest(
+        {
+            f"model.{PROJECT}.stg_a": _model(
+                "stg_a", [f"source.{PROJECT}.shop.orders"]
+            ),
+            f"model.{PROJECT}.mart": _model("mart", [f"model.{PROJECT}.stg_a"]),
+            package_model: _model("helper", package="pkgx"),
+        }
+    )
+    planned = _plan(root, MART_EDIT)
+    assert _rows(planned) == []
+
+
+def test_a_source_edge_on_one_side_is_listed_as_a_source_edge(tmp_path):
+    from exmergo_dex_core import graph_check
+    from exmergo_dex_core.dbt_project import load as load_project
+
+    root = repo(tmp_path, MODELS)
+    view = load_project(root / "analytics", read_manifest=False)
+    graph = olc.component_graph(
+        _graph(
+            [
+                _asset("stg_a", f"model.{PROJECT}.stg_a", []),
+                _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+            ]
+        )
+    )
+    rows = olc.graph_disagreements(graph_check.compare_project(view, graph=graph))
+    assert rows == [
+        {
+            "code": "only_in_index",
+            "parent": "shop.orders",
+            "child": "stg_a",
+            "kind": "source",
+        }
+    ]
+
+
+def test_disagreements_hold_codes_and_identifiers_only(tmp_path, monkeypatch, load):
+    monkeypatch.setenv("DEX_RESULT_MODE", "values_free")
+    root = _repo(tmp_path, monkeypatch, VERSIONED)
+    load.graph = _versioned_graph(
+        ["dim_c_v2", "shop/items"], extra=[_asset("orphan", f"model.{PROJECT}.orphan")]
+    )
+    planned = _plan(root, VERSIONS_YML)
+    rows = _rows(planned)
+    assert rows
+    keys = {
+        "code",
+        "parent",
+        "child",
+        "kind",
+        "reason",
+        "side",
+        "endpoint",
+        "reason_code",
+        "id",
+        "index_kind",
+        "graph_kind",
+    }
+    identifier = r"^[A-Za-z_][A-Za-z0-9_.]*$"
+    import re
+
+    for row in rows:
+        assert set(row) <= keys
+        for value in row.values():
+            assert isinstance(value, str) and re.match(identifier, value), row
+
+
+# --- what the load leaves -----------------------------------------------------------
+
+
+def test_a_graph_the_load_did_not_write_is_not_checked_never_agreement(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    # A graph from an earlier load sits in the real tree; this load writes none.
+    (root / ORCH / olc.GRAPH_FILE).write_text(json.dumps(AGREEING), "utf-8")
+    load.graph = None
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "graph_not_written",
+    }
+    assert "graph_disagreements" not in planned.orchestration
+    assert any("was not compared" in w for w in planned.warnings)
+
+
+def test_a_graph_that_does_not_read_is_not_checked(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    load.graph = {"version": 2}
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["reason_code"] == "graph_unreadable"
+
+
+def test_an_ejected_location_loads_and_is_not_compared(tmp_path, monkeypatch, load):
+    root = _repo(tmp_path, monkeypatch)
+    (root / ORCH / "dex_ejected.yml").write_text("version: 1\n", "utf-8")
+    planned = _plan(root, MART_EDIT)
+    assert len(load.calls) == 1
+    assert planned.orchestration["load"]["status"] == "loaded"
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "ejected",
+    }
+
+
+def test_a_plain_dbt_project_component_loads_and_is_not_compared(
+    tmp_path, monkeypatch, load
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, MODELS)
+    _dg_project(root, component="dagster_dbt.DbtProjectComponent")
+    planned = _plan(root, MART_EDIT)
+    assert len(load.calls) == 1
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "no_dex_component",
+    }

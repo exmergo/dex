@@ -488,6 +488,70 @@ its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
 `hand_removal_stands`) and its `notes` and `warnings`, and the
 `divergences`.
 
+## Loading the code location before a plan is stored
+
+With `orchestration.vendor` set, a plan that derives the schedule (it edits the
+dbt project) or edits files under `orchestration.path` is loaded by Dagster
+before it is stored (#1724). With orchestration off, no `dg` runs.
+
+- **The copy.** A throwaway copy of the repository as the plan leaves it: the
+  dbt project, the code location at `orchestration.path`, and
+  `.dex/config.yml` alone from `.dex`, at the same relative places, with every
+  edit of the plan, the derived `dex_schedule.yml` included, overlaid. It leaves
+  out what dbt's parse copy leaves out (`.git`, `.venv`, warehouse files, the dbt
+  project's `target/` and `logs/`), keeps `dbt_packages/`, and leaves out
+  Dagster's local state (`.local_defs_state`) and every `dex_schedule.graph.json`,
+  so the load reads the plan and the comparison reads only the graph this load
+  wrote. (Every `dg` command sets `DAGSTER_IS_DEV_CLI`, so the load refreshes the
+  dbt component's state anyway; a stale state is never what it reads.) A
+  symbolic link is copied as what it points at where that is inside the
+  repository and left out, and named, where it is not; the copy holds no link,
+  so nothing written into it reaches outside it.
+- **The load.** `dg check defs --use-active-venv` in the copy's code location,
+  with the `dg` installed beside the interpreter running Dex (never one found on
+  `PATH`) and the location's `src` on `PYTHONPATH`. The load gets its own
+  `DAGSTER_HOME` with telemetry off, none of `DEX_RESULT_MODE` or
+  `DEX_SESSION_CEILING_CAP`, and runs offline: every HTTP and gRPC proxy
+  variable points at a closed loopback port, loopback excepted (dbt's
+  `--version`, which dagster-dbt runs, otherwise asks PyPI for its latest
+  release). It runs for at most 600 seconds, and its process tree is stopped
+  past that.
+- **A load that fails** refuses the plan. Where the component refused, the
+  refusal carries the component's own message (`DexComponentError`), never
+  Dagster's stack trace. Where something else failed (a Python error in a
+  team's own defs file, a `defs.yaml` Dagster refuses), the refusal names the
+  file, the line and the exception's type, and withholds its message, which is
+  the team's code and may hold anything. A location with no Dagster project (no
+  `pyproject.toml` with `[tool.dg]`, no `dg.toml`) is refused by name. Without
+  the `[dagster]` extra the plan is refused, naming the extra and `--no-parse`.
+- **A load that succeeds** leaves the graph the Dex component wrote. It is
+  compared with the index of the copy through `graph_check.compare_project`
+  ("Which graph answers what" in `references/project.md`), the component's
+  asset keys read back to the dbt nodes behind them. Each edge one side holds
+  and the other does not (`only_in_index`, `only_in_graph`), each edge naming no
+  node (`unresolved`, such as a versioned model's bare name), each node one
+  side lists alone (`node_only_in_index`, `node_only_in_graph`) and each kind
+  the two disagree on (`kind_differs`) is listed under
+  `data.orchestration.graph_disagreements`, as codes and identifiers.
+- **A `downstream` entry** of the schedule the plan leaves, whose reaching
+  edges (the edges out of it and out of every model below it, on either side)
+  hold an edge one side lacks or names no node, refuses the plan: it would be
+  derived on one graph and run on the other. A disagreement no `downstream`
+  entry reaches is listed and warned about, and the plan is stored.
+- **Not compared, never agreement.** Where no graph is written, the comparison
+  is reported `not_checked` with its `reason_code` and never refuses: `ejected`
+  (an ejected location writes no graph file), `no_dex_component` (only the
+  plain `dagster_dbt.DbtProjectComponent`), `graph_not_written` (the
+  component's write failed, or its schedule is elsewhere), `graph_unreadable`.
+  `graph_disagreements` is then absent.
+- **`--no-parse`** runs neither the load nor the comparison, and says so in the
+  plan's warnings (`load.status: not_run`, `reason_code: no_parse`).
+
+`data.orchestration` adds `load` (`status`: `loaded` or `not_run`, and any
+`skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
+`not_checked`, with its `reason_code`, `counts` and `limits`), and
+`graph_disagreements`.
+
 ## The Dex dbt component
 
 `exmergo_dex_core.dagster.DexDbtProjectComponent` (the `[dagster]` extra) is

@@ -1458,8 +1458,15 @@ def test_an_unwritten_derivation_is_not_recorded_as_what_dex_last_wrote(
 
 def test_declare_and_rename_carry_data_orchestration(tmp_path, monkeypatch):
     from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.transform import orchestration_load_check
 
     pin_clock(monkeypatch)
+    # The repository holds no Dagster project to load; what is held here is the
+    # report the two verbs carry. The load they run is held in
+    # tests/transform/test_plan_load_check.py (#1724).
+    monkeypatch.setattr(
+        orchestration_load_check, "check_code_location", lambda *a, **k: None
+    )
     root = repo(
         tmp_path,
         {"stg_a": "select 1 as id\n", "mart": "select * from {{ ref('stg_a') }}\n"},

@@ -43,6 +43,21 @@ DEFS_YAML = f"{DEFS_DIR}/{COMPONENT}/defs.yaml"
 SCHEDULE_PATH = f"{ORCHESTRATION_DIR}/{SCHEDULE}"
 
 
+@pytest.fixture(autouse=True)
+def _no_load_check(monkeypatch):
+    """No load check here: what these tests hold is the edit kind as
+    the component applies it, and each would otherwise pay a load of its own.
+    The check, `dg check defs` on a copy of the tree the plan leaves (#1724),
+    has its own tests in tests/orchestration/test_plan_load_check.py and
+    tests/transform/test_plan_load_check.py."""
+
+    from exmergo_dex_core.transform import orchestration_load_check
+
+    monkeypatch.setattr(
+        orchestration_load_check, "check_code_location", lambda *a, **k: None
+    )
+
+
 def _copy(fixture: OrchestrationFixture, into: Path) -> OrchestrationFixture:
     """A copy of a built fixture, the warehouse included, so the engine the kind
     plans with opens the same configuration the fixture committed."""

@@ -1,0 +1,954 @@
+"""``transform plan`` loads the code location as the plan leaves it (#1724).
+
+Where orchestration is on, a plan that derives the schedule (it edits the dbt
+project) or edits files under ``orchestration.path`` is checked by Dagster's
+own loader before it is stored:
+
+1. **The copy.** A throwaway copy of the repository as the plan leaves it: the
+   dbt project, the code location at ``orchestration.path``, and
+   ``.dex/config.yml`` alone from ``.dex``, at the same relative places, with
+   every edit of the plan overlaid (a dbt edit at the dbt project's root, an
+   ``orchestration_yml`` edit at the repository's). It leaves out what
+   :func:`~.build.shadow_project` leaves out (``.git``, ``.venv``, ``.dex``,
+   warehouse files, the dbt project's ``target/`` and ``logs/``), keeps
+   ``dbt_packages/``, and leaves out Dagster's local state
+   (``.local_defs_state``) and every ``dex_schedule.graph.json``: the load
+   reads the plan, never a snapshot an earlier load left, and the comparison
+   reads only the graph file this load wrote. A symbolic link is copied as
+   what it points at where that is inside the repository, and left out where
+   it is not, so the copy holds no link and nothing written into it reaches
+   anything outside it.
+2. **The load.** ``dg check defs --use-active-venv`` in the copy's code
+   location, the ``dg`` beside this interpreter (never one found on ``PATH``),
+   with the location's ``src`` on ``PYTHONPATH``. The child is given its own
+   ``DAGSTER_HOME`` (telemetry off) and none of the variables that pin Dex's
+   own process (``DEX_RESULT_MODE``, ``DEX_SESSION_CEILING_CAP``). It runs
+   under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
+   past it.
+3. **A load that fails** refuses the plan with the component's own reason
+   (a ``DexComponentError``'s message), never Dagster's stack trace. A failure
+   outside the component is refused with a short reason naming the file and
+   the exception's type; its message is withheld, since it is the team's code
+   and may hold anything.
+4. **A load that succeeds** leaves the graph file the Dex component wrote in
+   the copy. It is read as a :class:`~..graph_check.GraphFile` and compared
+   with the index of the copy through :func:`~..graph_check.compare_project`.
+   Each edge one side holds and the other does not, each edge an endpoint of
+   which names no node (a versioned model's bare name), each node one side
+   lists alone and each kind the two disagree on is listed under
+   ``data.orchestration.graph_disagreements``, as codes and identifiers. A
+   ``downstream`` entry whose reaching edges (the edges out of it and out of
+   every model below it, on either side) hold such an edge refuses the plan:
+   it would be derived on one graph and run on the other.
+
+Where no graph file is written (an ejected location, which writes none; the
+plain ``dagster_dbt.DbtProjectComponent``; a write that failed), the comparison
+is reported ``not_checked`` with its reason, and never refuses.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import yaml
+
+from ..edits import EditOp
+from .plans import PlanEdit, PlanError
+
+__all__ = [
+    "LOAD_TIMEOUT_SECONDS",
+    "CodeLocationLoadError",
+    "LoadCheck",
+    "LoadOutcome",
+    "check_code_location",
+    "component_graph",
+    "graph_disagreements",
+    "post_plan_copy",
+    "read_reason",
+    "should_check",
+]
+
+#: How long the load may run before it is killed and the plan refused.
+LOAD_TIMEOUT_SECONDS = 600
+
+#: The graph file the Dex component writes beside the schedule file.
+GRAPH_FILE = "dex_schedule.graph.json"
+#: Dagster's local defs state folder, inside the defs module.
+LOCAL_STATE_DIR = ".local_defs_state"
+#: The variables that pin Dex's own process, never handed to the load.
+PINNED_VARIABLES = ("DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP")
+
+#: Where the load's HTTP and gRPC clients are sent: a loopback port nothing
+#: listens on, so a request to the network fails at once and goes nowhere.
+CLOSED_PROXY = "http://127.0.0.1:9"
+LOOPBACK = "localhost,127.0.0.1,::1"
+_PROXY_VARIABLES = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "grpc_proxy",
+)
+_NO_PROXY_VARIABLES = ("NO_PROXY", "no_proxy", "no_grpc_proxy")
+
+#: Left out of the copy wherever they are.
+_SKIPPED_NAMES = (
+    ".git",
+    ".venv",
+    ".dex",
+    "__pycache__",
+    LOCAL_STATE_DIR,
+    GRAPH_FILE,
+    "*.duckdb",
+    "*.duckdb.wal",
+    "*.db",
+)
+#: Left out of the copy at the dbt project's root only.
+_SKIPPED_AT_DBT_ROOT = ("target", "logs")
+
+#: The longest reason a refusal carries.
+_REASON_CAP = 400
+#: The longest line read from the loader's output at a time.
+_LINE_CAP = 1 << 20
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+#: The component's refusal, as Dagster prints it: on a line of its own, or
+#: inside a repr where line breaks are written ``\n``.
+_COMPONENT_ERROR = re.compile(r"DexComponentError: (.*?)(?:\\n|\n|$)")
+_EXCEPTION_LINE = re.compile(
+    r"^(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w*(?:Error|Exception|Exit|Warning)): "
+)
+_FILE_REF = re.compile(r'File "([^"]+)", line (\d+)')
+_YAML_REF = re.compile(r'in "([^"]+)", line (\d+)')
+#: Dagster's own component-file check: ``<path>:<line> - <message>``.
+_SCHEMA_REF = re.compile(r"^(\S.*?\.ya?ml):(\d+) - ")
+
+
+class CodeLocationLoadError(PlanError):
+    """The code location does not load as the plan leaves it; the message
+    says why, in the component's words where the component refused."""
+
+
+@dataclass
+class LoadCopy:
+    """A copy of the repository as the plan leaves it."""
+
+    root: Path
+    dbt_dir: Path
+    orchestration_dir: Path
+    #: Links left out, each a repository-relative path, because they point
+    #: outside the repository.
+    skipped_links: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LoadOutcome:
+    """What one run of the loader gave: its exit code, whether it ran past
+    its cap, and where its output is."""
+
+    returncode: int | None
+    timed_out: bool
+    output: Path
+
+
+@dataclass
+class LoadCheck:
+    """What the check adds to ``data.orchestration``, and its warnings."""
+
+    report: dict[str, Any]
+    warnings: list[str] = field(default_factory=list)
+
+
+# --- when it runs -------------------------------------------------------------------
+
+
+def should_check(
+    engine: Any, schedule: Any, orchestration_edits: Sequence[PlanEdit]
+) -> bool:
+    """Whether a plan loads the code location: orchestration is on, and the
+    plan derives the schedule (it edits the dbt project) or edits files under
+    ``orchestration.path``. With orchestration off, no ``dg`` runs."""
+
+    if not engine.config.orchestration.enabled:
+        return False
+    return schedule is not None or bool(orchestration_edits)
+
+
+# --- the copy -----------------------------------------------------------------------
+
+
+def _relative(path: Path, root: Path) -> str:
+    return path.resolve().relative_to(root.resolve()).as_posix()
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _skipped(name: str) -> bool:
+    return any(fnmatch.fnmatch(name, pattern) for pattern in _SKIPPED_NAMES)
+
+
+def _is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction is not None and is_junction())
+
+
+class _Copier:
+    """Copies folders of the repository into the copy, holding no link."""
+
+    def __init__(self, repo_root: Path, copy_root: Path, dbt_root: Path) -> None:
+        self.given_root = repo_root.absolute()
+        self.repo_root = repo_root.resolve()
+        self.copy_root = copy_root
+        self.dbt_root = dbt_root.resolve()
+        self.skipped_links: list[str] = []
+        self._artifacts: Path | None = None
+        with contextlib.suppress(Exception):
+            from .artifact_runtime import shared_target_dir
+
+            configured = shared_target_dir(self.dbt_root).resolve()
+            if configured != self.dbt_root and _inside(configured, self.dbt_root):
+                self._artifacts = configured
+
+    def _left_out(self, source: Path) -> bool:
+        if _skipped(source.name):
+            return True
+        parent = source.parent.resolve()
+        if parent == self.dbt_root and source.name in _SKIPPED_AT_DBT_ROOT:
+            return True
+        return self._artifacts is not None and source.resolve() == self._artifacts
+
+    def copy(self, source: Path, destination: Path, seen: frozenset[Path]) -> None:
+        """``source`` (a real folder of the repository) into ``destination``."""
+
+        real = source.resolve()
+        if real in seen:
+            return
+        seen = seen | {real}
+        destination.mkdir(parents=True, exist_ok=True)
+        for entry in sorted(source.iterdir(), key=lambda p: p.name):
+            if self._left_out(entry):
+                continue
+            target = destination / entry.name
+            if _is_link(entry):
+                self._copy_link(entry, target, seen)
+            elif entry.is_dir():
+                self.copy(entry, target, seen)
+            elif entry.is_file():
+                shutil.copyfile(entry, target)
+
+    def _copy_link(self, link: Path, target: Path, seen: frozenset[Path]) -> None:
+        """A link as what it points at, where that is inside the repository;
+        otherwise left out and named."""
+
+        where = link.absolute().as_posix()
+        for root in (self.given_root, self.repo_root):
+            with contextlib.suppress(ValueError):
+                where = link.absolute().relative_to(root).as_posix()
+                break
+        try:
+            pointed = link.resolve(strict=True)
+        except (OSError, RuntimeError):
+            self.skipped_links.append(where)
+            return
+        if not _inside(pointed, self.repo_root) or _skipped(pointed.name):
+            self.skipped_links.append(where)
+            return
+        if pointed.is_dir():
+            self.copy(pointed, target, seen)
+        elif pointed.is_file():
+            shutil.copyfile(pointed, target)
+
+
+def _outer_folders(folders: Iterable[str]) -> list[str]:
+    """The folders to copy: each named one, less any inside another."""
+
+    parts = sorted({PurePosixPath(f).parts for f in folders}, key=len)
+    kept: list[tuple[str, ...]] = []
+    for candidate in parts:
+        if not any(candidate[: len(k)] == k for k in kept):
+            kept.append(candidate)
+    return [PurePosixPath(*k).as_posix() if k else "." for k in kept]
+
+
+def _write_into(root: Path, relative: str, content: str | None) -> None:
+    """One edit into the copy, refusing a path outside it. The copy holds no
+    link, so a path that resolves inside it is written inside it."""
+
+    path = (root / relative).resolve()
+    if not _inside(path, root.resolve()):
+        raise PlanError(f"'{relative}' resolves outside the copy the load reads")
+    if content is None:
+        if path.is_file():
+            path.unlink()
+        return
+    if _is_link(path):
+        path.unlink()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as out:
+        out.write(content)
+
+
+@contextlib.contextmanager
+def post_plan_copy(
+    repo_root: Path,
+    dbt_dir: Path,
+    orchestration_path: str,
+    dbt_edits: Sequence[PlanEdit],
+    orchestration_edits: Sequence[PlanEdit],
+) -> Iterator[LoadCopy]:
+    """A throwaway copy of the repository as the plan leaves it, yielded."""
+
+    repo = Path(repo_root).resolve()
+    dbt_relative = _relative(Path(dbt_dir), repo)
+    orchestration_relative = PurePosixPath(orchestration_path).as_posix()
+    # A short name under the temporary folder, so a deep path inside the copy
+    # stays short where the folder's own path is long.
+    with tempfile.TemporaryDirectory(prefix="dexl-") as held:
+        root = Path(held) / "r"
+        root.mkdir()
+        copier = _Copier(repo, root, repo / dbt_relative)
+        try:
+            for folder in _outer_folders([dbt_relative, orchestration_relative]):
+                source = repo / folder
+                if source.is_dir():
+                    copier.copy(source, root / folder, frozenset())
+            config = repo / ".dex" / "config.yml"
+            if config.is_file():
+                (root / ".dex").mkdir(exist_ok=True)
+                shutil.copyfile(config, root / ".dex" / "config.yml")
+        except OSError as error:
+            raise PlanError(
+                "the copy of the repository the code location is loaded from "
+                f"could not be written ({type(error).__name__}); the plan is not "
+                "stored. Free the temporary folder, or pass --no-parse to store "
+                "it without the load check"
+            ) from None
+        dbt_copy = root / dbt_relative
+        for edit in dbt_edits:
+            _write_into(
+                dbt_copy,
+                edit.path,
+                None if edit.op is EditOp.DELETE else edit.new_content,
+            )
+        for edit in orchestration_edits:
+            _write_into(
+                root,
+                edit.path,
+                None if edit.op is EditOp.DELETE else edit.new_content,
+            )
+        yield LoadCopy(
+            root=root,
+            dbt_dir=dbt_copy,
+            orchestration_dir=root / orchestration_relative,
+            skipped_links=copier.skipped_links,
+        )
+
+
+# --- the load -----------------------------------------------------------------------
+
+
+def dg_executable() -> Path:
+    """The ``dg`` installed beside this interpreter."""
+
+    return Path(sys.executable).with_name("dg.exe" if os.name == "nt" else "dg")
+
+
+def load_argv() -> list[str]:
+    """The command the load runs: this environment's ``dg``, by full path,
+    on the active environment."""
+
+    return [str(dg_executable()), "check", "defs", "--use-active-venv"]
+
+
+def _environment(location: Path, home: Path) -> dict[str, str]:
+    """The load's environment: this process's, less Dex's own pins, with the
+    location importable, its own Dagster home and no telemetry."""
+
+    env = {k: v for k, v in os.environ.items() if k not in PINNED_VARIABLES}
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(location / "src"), *([existing] if existing else [])]
+    )
+    env["DAGSTER_HOME"] = str(home)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["NO_COLOR"] = "1"
+    env["DO_NOT_TRACK"] = "1"
+    env["DBT_SEND_ANONYMOUS_USAGE_STATS"] = "False"
+    # Offline: every HTTP client the load starts (dbt's `--version`, which
+    # dagster-dbt calls, asks PyPI for the latest release and has no opt-out)
+    # and gRPC are pointed at a closed loopback port, loopback excepted, so the
+    # code server the load starts on this host is still reached.
+    for name in _PROXY_VARIABLES:
+        env[name] = CLOSED_PROXY
+    for name in _NO_PROXY_VARIABLES:
+        env[name] = LOOPBACK
+    return env
+
+
+def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        with contextlib.suppress(OSError):
+            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],  # noqa: S607
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=30)
+
+
+def run_load(location: Path, scratch: Path, *, timeout: float) -> LoadOutcome:
+    """``dg check defs`` in ``location``, its output into a file under
+    ``scratch``. Never raises for what the loader does."""
+
+    home = scratch / "dagster_home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "dagster.yaml").write_text("telemetry:\n  enabled: false\n", "utf-8")
+    output = scratch / "load.out"
+    argv = load_argv()
+    options: dict[str, Any] = {}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    with output.open("wb") as sink:
+        process = subprocess.Popen(  # noqa: S603 - a fixed argv naming this venv's dg
+            argv,
+            cwd=location,
+            env=_environment(location, home),
+            stdin=subprocess.DEVNULL,
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            **options,
+        )
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(process)
+            return LoadOutcome(returncode=None, timed_out=True, output=output)
+    return LoadOutcome(returncode=returncode, timed_out=False, output=output)
+
+
+# --- the reason ---------------------------------------------------------------------
+
+
+def _lines(path: Path) -> Iterator[str]:
+    """The loader's output, line by line, decoded and without colour codes;
+    a very long line is read in parts."""
+
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.readline(_LINE_CAP)
+            if not chunk:
+                return
+            yield _ANSI.sub("", chunk.decode("utf-8", errors="replace")).rstrip("\r\n")
+
+
+def _short(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= _REASON_CAP else text[: _REASON_CAP - 3] + "..."
+
+
+def _within(raw: str, copy_root: Path) -> str | None:
+    """``raw`` (a path the loader printed) relative to the copy, or None
+    where it is not inside it."""
+
+    candidate = raw.replace("\\\\", "\\")
+    for root in {str(copy_root), str(copy_root.resolve())}:
+        for spelled in (root, root.replace("\\", "/")):
+            folded = candidate.replace("\\", "/")
+            prefix = spelled.replace("\\", "/").rstrip("/") + "/"
+            if os.name == "nt":
+                if folded.lower().startswith(prefix.lower()):
+                    return folded[len(prefix) :]
+            elif folded.startswith(prefix):
+                return folded[len(prefix) :]
+    return None
+
+
+def _scrub(text: str, copy_root: Path) -> str:
+    """The copy's own path taken out of a message, so it reads from the
+    repository's root: ``<copy>/x`` as ``x``, the copy alone as ``.``."""
+
+    spellings: set[str] = set()
+    for root in (str(copy_root), str(copy_root.resolve())):
+        spellings.update({root, root.replace("\\", "/"), root.replace("\\", "\\\\")})
+    for spelled in sorted(spellings, key=len, reverse=True):
+        separator = r"(?:\\\\|\\|/)"
+        text = re.sub(re.escape(spelled) + separator, "", text, flags=re.IGNORECASE)
+        text = re.sub(re.escape(spelled), ".", text, flags=re.IGNORECASE)
+    return text
+
+
+def read_reason(output: Path, copy_root: Path) -> str:
+    """Why the load failed, short: the component's own refusal where it
+    refused; else the last exception's type and the last file of the
+    repository the failure names; else the exit, said plainly."""
+
+    component: str | None = None
+    exception: str | None = None
+    where: str | None = None
+    for line in _lines(output):
+        for found in _COMPONENT_ERROR.finditer(line):
+            message = found.group(1).strip().strip("'\"")
+            if message:
+                component = message
+        stripped = line.strip()
+        matched = _EXCEPTION_LINE.match(stripped)
+        if matched:
+            exception = matched.group(1)
+        for pattern in (_FILE_REF, _YAML_REF):
+            for ref in pattern.finditer(line):
+                inside = _within(ref.group(1), copy_root)
+                if inside is not None:
+                    where = f"{inside} line {ref.group(2)}"
+        schema = _SCHEMA_REF.match(stripped)
+        if schema:
+            inside = _within(schema.group(1), copy_root)
+            if inside is not None:
+                where = f"{inside} line {schema.group(2)}"
+                exception = exception or "a component file Dagster's check refuses"
+    if component is not None:
+        return _short(_scrub(component, copy_root))
+    if where is not None:
+        kind = exception or "an error"
+        return _short(
+            f"{kind} at {where}; its message is withheld, since it comes from the "
+            "code location's own files: run `dg check defs` there to read it"
+        )
+    if exception is not None:
+        return _short(
+            f"{exception} while loading; its message is withheld: run `dg check "
+            "defs` in the code location to read it"
+        )
+    return "dg check defs failed and printed no reason Dex reads"
+
+
+# --- the graph comparison -----------------------------------------------------------
+
+_DBT_KINDS = {"model": "model", "seed": "seed", "snapshot": "snapshot"}
+
+
+def component_graph(document: Mapping[str, Any]) -> Any:
+    """The graph file the Dex component writes, as a
+    :class:`~..graph_check.GraphFile`: each dbt asset and source by its dbt
+    unique id, its dependencies translated from asset keys to the unique ids
+    behind them. A dependency on a key no dbt node carries is kept as
+    written, so the check names it (a versioned model's bare name, an
+    asset nothing builds). Raises :class:`~..graph_check.GraphFileError`
+    for a document that is not the component's."""
+
+    from ..graph_check import GraphFile, GraphFileError, GraphNode
+
+    if not isinstance(document, Mapping) or document.get("version") != 1:
+        raise GraphFileError("not a graph file the Dex component writes (version 1)")
+    assets = document.get("assets")
+    sources = document.get("sources")
+    if not isinstance(assets, list) or not isinstance(sources, list):
+        raise GraphFileError("the component's graph file holds no assets and sources")
+    by_key: dict[str, str] = {}
+    for item in [*assets, *sources]:
+        if (
+            isinstance(item, Mapping)
+            and isinstance(item.get("key"), str)
+            and isinstance(item.get("unique_id"), str)
+        ):
+            by_key[item["key"]] = item["unique_id"]
+    nodes: list[Any] = [
+        GraphNode(item["unique_id"], "source", ())
+        for item in sources
+        if isinstance(item, Mapping) and isinstance(item.get("unique_id"), str)
+    ]
+    for item in assets:
+        if not isinstance(item, Mapping):
+            continue
+        unique_id = item.get("unique_id")
+        if not isinstance(unique_id, str):
+            continue
+        kind = _DBT_KINDS.get(unique_id.split(".", 1)[0])
+        if kind is None:
+            continue
+        deps = item.get("deps") or []
+        nodes.append(
+            GraphNode(
+                unique_id,
+                kind,
+                tuple(by_key.get(d, d) for d in deps if isinstance(d, str) and d),
+            )
+        )
+    return GraphFile(
+        project=None,
+        writer="exmergo_dex_core.dagster.DexDbtProjectComponent",
+        generated_at=str((document.get("schedule") or {}).get("sha256") or "load"),
+        nodes=tuple(nodes),
+    )
+
+
+def graph_disagreements(found: Any) -> list[dict[str, Any]]:
+    """Each disagreement of a :class:`~..graph_check.GraphCheck`, as codes and
+    identifiers only."""
+
+    rows: list[dict[str, Any]] = []
+    for code, listed in (
+        ("only_in_index", found.only_in_index),
+        ("only_in_graph", found.only_in_graph),
+    ):
+        rows.extend({"code": code, **row} for row in listed)
+    rows.extend(
+        {
+            "code": "unresolved",
+            "side": "index" if row.get("side") == "index" else "graph",
+            "parent": row.get("parent"),
+            "child": row.get("child"),
+            "endpoint": row.get("endpoint"),
+            "reason_code": row.get("reason_code"),
+        }
+        for row in found.unresolved
+    )
+    for code, listed in (
+        ("node_only_in_index", found.nodes_only_in_index),
+        ("node_only_in_graph", found.nodes_only_in_graph),
+    ):
+        rows.extend({"code": code, **row} for row in listed)
+    rows.extend({"code": "kind_differs", **row} for row in found.kind_differs)
+    return rows
+
+
+def _edges(side: Any) -> dict[str, set[str]]:
+    children: dict[str, set[str]] = {}
+    for parent, child, _kind in side.edges:
+        children.setdefault(parent.lower(), set()).add(child.lower())
+    return children
+
+
+def _below(start: str, children: Mapping[str, set[str]]) -> set[str]:
+    found: set[str] = set()
+    stack = [start]
+    while stack:
+        node = stack.pop()
+        for child in children.get(node, ()):
+            if child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
+
+
+def _downstream_entries(schedule_text: str | None) -> list[str]:
+    if schedule_text is None:
+        return []
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+
+    try:
+        loaded = load_schedule(schedule_text)
+    except ScheduleFileError:
+        return []
+    return [
+        entry.name
+        for entry in loaded.entries
+        if entry.kind == "model" and entry.trigger == "downstream"
+    ]
+
+
+def _refused_by(
+    entries: Sequence[str],
+    rows: Sequence[Mapping[str, Any]],
+    index_side: Any,
+    graph_side: Any,
+    ids: Any,
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """Each ``downstream`` entry with a disagreement among its reaching edges:
+    the edges out of it and out of each model below it, on either side."""
+
+    from ..node_ids import base_of
+
+    children: dict[str, set[str]] = {}
+    for side in (index_side, graph_side):
+        for parent, kids in _edges(side).items():
+            children.setdefault(parent, set()).update(kids)
+    refused: list[tuple[str, Mapping[str, Any]]] = []
+    for name in entries:
+        # A bare versioned base is its latest version, as the component applies
+        # an entry naming it.
+        resolved = ids.for_edge(name)
+        label = (resolved.label or name).lower()
+        reach = {label} | _below(label, children)
+        bases = {base_of(node) for node in reach}
+        for row in rows:
+            if row["code"] not in ("only_in_index", "only_in_graph", "unresolved"):
+                continue
+            parent = str(row.get("parent") or "").lower()
+            bare = row.get("reason_code") == "bare_name" and parent in bases
+            if parent in reach or bare:
+                refused.append((name, row))
+                break
+    return refused
+
+
+def _describe(row: Mapping[str, Any]) -> str:
+    if row["code"] == "unresolved":
+        return (
+            f"the {row.get('side')} side's edge {row.get('parent')} -> "
+            f"{row.get('child')} names no node ({row.get('reason_code')})"
+        )
+    side = "derivation's" if row["code"] == "only_in_index" else "component's"
+    return f"the edge {row.get('parent')} -> {row.get('child')} is on the {side} only"
+
+
+def _not_checked(reason: str, why: str) -> LoadCheck:
+    return LoadCheck(
+        report={"graph_check": {"status": "not_checked", "reason_code": reason}},
+        warnings=[
+            f"the derivation's graph was not compared with the component's: {why}"
+        ],
+    )
+
+
+def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
+    """The comparison after a load that succeeded, or why it was not run."""
+
+    from .. import graph_check
+    from ..dbt_project import load as load_project
+    from ..node_ids import NodeIds
+    from ..orchestration_templates import DEX_COMPONENT_TYPE
+    from ..references import ReferenceIndex
+    from .orchestration_eject import read_marker
+
+    location = copy.orchestration_dir
+    if read_marker(location) is not None:
+        return _not_checked(
+            "ejected",
+            "the location is ejected, and an ejected location writes no graph file",
+        )
+    if not _holds_component(location, DEX_COMPONENT_TYPE):
+        return _not_checked(
+            "no_dex_component",
+            "no defs.yaml loads the Dex component (a plain "
+            "dagster_dbt.DbtProjectComponent writes no graph file)",
+        )
+    graph_path = copy.root / PurePosixPath(schedule_path).parent / GRAPH_FILE
+    if not graph_path.is_file():
+        return _not_checked(
+            "graph_not_written",
+            f"the load wrote no {GRAPH_FILE} beside {schedule_path} (a write that "
+            "failed, or a component whose schedule is elsewhere)",
+        )
+    try:
+        document = json.loads(graph_path.read_text(encoding="utf-8"))
+        graph = component_graph(document)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return _not_checked(
+            "graph_unreadable", f"the {GRAPH_FILE} the load wrote does not read"
+        )
+
+    view = load_project(copy.dbt_dir, read_manifest=False)
+    manifest = graph_check._optional_manifest(copy.dbt_dir)
+    found = graph_check.compare_project(view, manifest=manifest, graph=graph)
+    rows = graph_disagreements(found)
+
+    files = {path: source.content for path, source in view.files.items()}
+    ids = NodeIds.from_files(files, view.model_paths, package=view.project_name)
+    if manifest is not None:
+        ids = ids.merge(NodeIds.from_manifest(manifest))
+    index_side = graph_check.from_index(ReferenceIndex(view))
+    graph_side = graph_check.from_graph_file(graph, ids)
+    schedule_file = copy.root / schedule_path
+    text = (
+        schedule_file.read_text(encoding="utf-8") if schedule_file.is_file() else None
+    )
+    refused = _refused_by(_downstream_entries(text), rows, index_side, graph_side, ids)
+    if refused:
+        raise CodeLocationLoadError(
+            "the derived schedule would run on a graph other than the one it was "
+            "derived on: "
+            + "; ".join(
+                f"the downstream entry for model {name} is reached through an edge "
+                f"one graph holds and the other does not ({_describe(row)})"
+                for name, row in refused
+            )
+            + ". The disagreement is listed by `dex transform graph-check`; fix the "
+            "ref() or the version it names, then plan again"
+        )
+    report: dict[str, Any] = {
+        "graph_check": {
+            "status": "agree" if found.agrees else "disagree",
+            "counts": found.counts(),
+        },
+        "graph_disagreements": rows,
+    }
+    if found.limits:
+        report["graph_check"]["limits"] = list(found.limits)
+    warnings: list[str] = []
+    if rows:
+        warnings.append(
+            f"the component's graph and the derivation's disagree on {len(rows)} "
+            "entr" + ("y" if len(rows) == 1 else "ies") + ", none reaching a "
+            "downstream entry; listed under data.orchestration.graph_disagreements"
+        )
+    return LoadCheck(report=report, warnings=warnings)
+
+
+def _is_dg_project(location: Path) -> bool:
+    """Whether ``location`` is a project ``dg`` loads: a ``dg.toml``, or a
+    ``pyproject.toml`` holding a ``[tool.dg]`` table."""
+
+    import tomllib
+
+    if (location / "dg.toml").is_file():
+        return True
+    pyproject = location / "pyproject.toml"
+    if not pyproject.is_file():
+        return False
+    try:
+        document = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    tool = document.get("tool")
+    return isinstance(tool, dict) and isinstance(tool.get("dg"), dict)
+
+
+def _holds_component(location: Path, component_type: str) -> bool:
+    for path in sorted(location.rglob("defs.y*ml")):
+        if path.name not in ("defs.yaml", "defs.yml"):
+            continue
+        try:
+            documents = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if any(
+            isinstance(d, Mapping) and d.get("type") == component_type
+            for d in documents
+        ):
+            return True
+    return False
+
+
+# --- the check ----------------------------------------------------------------------
+
+
+def _require_dagster(path: str) -> None:
+    from ..dagster_dependency import DagsterDependencyError, missing_distributions
+
+    missing = missing_distributions()
+    if missing or not dg_executable().is_file():
+        named = ", ".join(missing) if missing else f"dg ({dg_executable().name})"
+        raise DagsterDependencyError(
+            f"transform plan loads the code location at {path} with `dg check "
+            f"defs`, and this install lacks the [dagster] extra ({named}): install "
+            '"exmergo-dex-core[dagster]", or pass --no-parse to store the plan '
+            "without the load check"
+        )
+
+
+def check_code_location(
+    engine: Any,
+    dbt_edits: Sequence[PlanEdit],
+    orchestration_edits: Sequence[PlanEdit],
+    *,
+    no_parse: bool,
+) -> LoadCheck:
+    """Load the code location as the plan leaves it, and compare the graphs.
+
+    Raises :class:`CodeLocationLoadError` where the load fails or a
+    ``downstream`` entry's reaching edges disagree, and
+    :class:`~..dagster_dependency.DagsterDependencyError` where the
+    ``[dagster]`` extra is missing."""
+
+    from .orchestration_edits import SCHEDULE_FILE
+
+    path = engine.config.orchestration.path
+    if no_parse:
+        return LoadCheck(
+            report={
+                "load": {"status": "not_run", "reason_code": "no_parse"},
+                "graph_check": {"status": "not_checked", "reason_code": "no_parse"},
+            },
+            warnings=[
+                "dg check defs not run: the plan was stored with no_parse, so the "
+                f"code location at {path} was not loaded as the plan leaves it, and "
+                "the derivation's graph was not compared with the component's"
+            ],
+        )
+    _require_dagster(path)
+    repo_root = Path(engine.require_repo_root("loading the code location"))
+    dbt_dir = Path(engine.project_dir())
+    schedule_path = f"{path}/{SCHEDULE_FILE}"
+    with post_plan_copy(
+        repo_root, dbt_dir, path, dbt_edits, orchestration_edits
+    ) as copy:
+        if not _is_dg_project(copy.orchestration_dir):
+            raise CodeLocationLoadError(
+                f"there is no Dagster project at {path} (orchestration.path) to "
+                "load: no pyproject.toml with a [tool.dg] table, and no dg.toml. "
+                "`dex transform init --orchestrator dagster` writes one"
+            )
+        scratch = copy.root.parent / "s"
+        scratch.mkdir()
+        outcome = run_load(
+            copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
+        )
+        if outcome.timed_out:
+            raise CodeLocationLoadError(
+                f"the code location at {path} did not load within the "
+                f"{LOAD_TIMEOUT_SECONDS:g}s cap `dg check defs` runs under, and was "
+                "stopped; the plan is not stored"
+            )
+        if outcome.returncode != 0:
+            reason = read_reason(outcome.output, copy.root)
+            raise CodeLocationLoadError(
+                f"the code location at {path} does not load as the plan leaves it: "
+                f"{reason}"
+            )
+        compared = _compare(copy, schedule_path)
+        report = {"load": {"status": "loaded", "command": "dg check defs"}}
+        report.update(compared.report)
+        warnings = list(compared.warnings)
+        if copy.skipped_links:
+            report["load"]["skipped_links"] = sorted(copy.skipped_links)
+            warnings.append(
+                "the load's copy left out links pointing outside the repository: "
+                + ", ".join(sorted(copy.skipped_links))
+            )
+        return LoadCheck(report=report, warnings=warnings)
+
+
+def attach(result: Any, check: LoadCheck | None) -> Any:
+    """The check's report under ``data.orchestration``, and its warnings."""
+
+    if check is None:
+        return result
+    merged = dict(result.orchestration or {})
+    merged.update(check.report)
+    result.orchestration = merged
+    result.warnings.extend(check.warnings)
+    return result
