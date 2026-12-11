@@ -21,7 +21,9 @@ Nothing is half written either. A write that fails or is interrupted part way
 removes what it made, and puts back a `.dex/config.yml` it replaced; that
 holds for a plain `transform init` too, which used to leave the files written
 before the failure, so that running it again was refused. A config the failed
-write did not replace is left as it was, never rewritten. A link already at a
+write did not replace is left as it was, never rewritten, and a link it found
+at `.dex/config.yml` is put back as a link. Where the config cannot be put
+back, the error raised says so and names it. A link already at a
 path the dbt project would be written to, dangling or not, is refused like any
 other existing file.
 

@@ -23,7 +23,9 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import secrets
 import shutil
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -313,8 +315,8 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
 
     root = Path(repo_root)
     # Per destination: whether anything was there (a link included, dangling
-    # or not), and the bytes of a regular file that was.
-    replaced: list[tuple[Path, bool, bytes | None]] = []
+    # or not), the bytes of a regular file that was, and a link's target.
+    replaced: list[tuple[Path, bool, bytes | None, Path | None]] = []
     made_dirs: list[Path] = []
     try:
         for rel, content in scaffold.files.items():
@@ -332,19 +334,32 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
                     destination,
                     os.path.lexists(destination),
                     destination.read_bytes() if destination.is_file() else None,
+                    destination.readlink() if destination.is_symlink() else None,
                 )
             )
             if rel == f"{DEX_DIR}/{CONFIG_FILE}":
                 ConfigDocument(content, repo_root=root).write(destination)
             else:
                 write_project_file(destination, content)
-    except BaseException:
-        for destination, existed, previous in reversed(replaced):
-            with contextlib.suppress(OSError):
-                if not existed:
+    except BaseException as exc:
+        for destination, existed, previous, link in reversed(replaced):
+            if not existed:
+                with contextlib.suppress(OSError):
                     destination.unlink(missing_ok=True)
+                continue
+            try:
+                if link is not None:
+                    _restore_link(destination, link)
                 elif previous is not None:
                     _restore(destination, previous)
+            except OSError as failure:
+                # The rest of the rollback goes on, and the error that started
+                # it is the one raised: this says what it could not put back.
+                exc.add_note(
+                    f"{destination.relative_to(root).as_posix()} could not be put "
+                    f"back as it was ({type(failure).__name__}); it still holds "
+                    "what this init wrote"
+                )
         for directory in reversed(made_dirs):
             with contextlib.suppress(OSError):
                 directory.rmdir()
@@ -354,12 +369,17 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
 def _restore(destination: Path, previous: bytes) -> None:
     """Put ``previous`` back at ``destination``. A file that still holds those
     bytes is not rewritten, and one that does not is replaced through a sibling
-    file, so a restore that fails never leaves it cut short."""
+    file this call creates under a name of its own, so a restore that fails
+    never leaves it cut short and never writes through a file already there."""
 
     with contextlib.suppress(OSError):
         if destination.read_bytes() == previous:
             return
-    temporary = destination.with_name(f".{destination.name}.dex-restore")
+    handle, name = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.", suffix=".dex-restore"
+    )
+    os.close(handle)
+    temporary = Path(name)
     try:
         temporary.write_bytes(previous)
         if destination.exists():
@@ -368,6 +388,24 @@ def _restore(destination: Path, previous: bytes) -> None:
     finally:
         # Gone already where the replace went through.
         remove_temporary(temporary)
+
+
+def _restore_link(destination: Path, target: Path) -> None:
+    """Put back the link init found at ``destination``, pointing where it did,
+    unless it is still there."""
+
+    if destination.is_symlink() and destination.readlink() == target:
+        return
+    temporary = destination.with_name(
+        f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
+    )
+    temporary.symlink_to(target)  # refuses a name already taken
+    try:
+        temporary.replace(destination)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
 
 
 # Attributes init writes back onto an existing connector block. A model

@@ -12,6 +12,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import re
 import shlex
 import sys
@@ -1589,24 +1590,41 @@ _COMBINED = (
 )
 
 
-def _short_writes(monkeypatch, *names: str) -> list[str]:
-    """Make ``Path.write_bytes`` on a file named one of ``names`` write half its
-    bytes and raise ENOSPC, as a full disk does. Returns the name of every file
-    ``write_bytes`` is called on."""
+_RESTORE_SUFFIX = ".dex-restore"
+
+
+def _is_restore(name: str) -> bool:
+    return name.startswith(".config.yml.") and name.endswith(_RESTORE_SUFFIX)
+
+
+class _Writes:
+    """What a fault injector saw: every file ``write_bytes`` was called on, and
+    each one it made fail."""
+
+    def __init__(self) -> None:
+        self.called: list[str] = []
+        self.failed: list[str] = []
+
+
+def _short_writes(monkeypatch, *names: str, restores: bool = False) -> _Writes:
+    """Make ``Path.write_bytes`` on a file named one of ``names`` (and, with
+    ``restores``, on any restore file, whatever its name) write half its bytes
+    and raise ENOSPC, as a full disk does."""
 
     real = Path.write_bytes
-    called: list[str] = []
+    writes = _Writes()
 
     def write_bytes(self, data):
-        called.append(self.name)
-        if self.name in names:
+        writes.called.append(self.name)
+        if self.name in names or (restores and _is_restore(self.name)):
             with self.open("wb") as handle:
                 handle.write(data[: len(data) // 2])
+            writes.failed.append(self.name)
             raise OSError(errno.ENOSPC, "No space left on device")
         return real(self, data)
 
     monkeypatch.setattr(Path, "write_bytes", write_bytes)
-    return called
+    return writes
 
 
 def _interrupted_after_the_swap(monkeypatch) -> dict[str, bytes]:
@@ -1642,10 +1660,10 @@ def test_a_config_write_that_fails_leaves_no_trace(
         (tmp_path / ".dex").mkdir()
         (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
     before, folders = _tree(tmp_path), _dirs(tmp_path)
-    called = _short_writes(monkeypatch, ".config.yml.dex-edit")
+    writes = _short_writes(monkeypatch, ".config.yml.dex-edit")
     rc, _ = _init(tmp_path, capsys, *_COMBINED)
     assert rc != 0
-    assert ".config.yml.dex-edit" in called
+    assert writes.failed == [".config.yml.dex-edit"]
     assert _tree(tmp_path) == before
     assert _dirs(tmp_path) == folders
 
@@ -1660,13 +1678,15 @@ def test_a_config_the_failed_write_left_alone_is_not_rewritten(
     (tmp_path / ".dex").mkdir()
     (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
     before = _tree(tmp_path)
-    called = _short_writes(
-        monkeypatch, ".config.yml.dex-edit", "config.yml", ".config.yml.dex-restore"
+    writes = _short_writes(
+        monkeypatch, ".config.yml.dex-edit", "config.yml", restores=True
     )
     rc, _ = _init(tmp_path, capsys, *_COMBINED)
     assert rc != 0
+    assert writes.failed == [".config.yml.dex-edit"]
     assert _tree(tmp_path) == before
-    assert not {"config.yml", ".config.yml.dex-restore"} & set(called)
+    assert "config.yml" not in writes.called
+    assert not [name for name in writes.called if _is_restore(name)]
 
 
 def test_an_init_interrupted_after_the_config_swap_puts_the_config_back(
@@ -1678,34 +1698,103 @@ def test_an_init_interrupted_after_the_config_swap_puts_the_config_back(
     (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
     before, folders = _tree(tmp_path), _dirs(tmp_path)
     seen = _interrupted_after_the_swap(monkeypatch)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt) as raised:
         init_mod.init_project(
             "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
         )
     assert seen["swapped"] != before[".dex/config.yml"]
     assert _tree(tmp_path) == before
     assert _dirs(tmp_path) == folders
+    assert not getattr(raised.value, "__notes__", [])
 
 
-def test_a_restore_that_fails_leaves_a_whole_config_and_nothing_beside_it(
-    tmp_path, monkeypatch
-):
+def test_a_restore_that_fails_leaves_a_whole_config_and_says_so(tmp_path, monkeypatch):
     """Putting the config back goes through a sibling file: where that fails,
-    the config holds the old text or the new one, never a part of either."""
+    the config holds the old text or the new one, never a part of either,
+    nothing is left beside it, and the error raised names the config."""
 
     from exmergo_dex_core.transform import init as init_mod
 
     (tmp_path / ".dex").mkdir()
     (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
     seen = _interrupted_after_the_swap(monkeypatch)
-    _short_writes(monkeypatch, "config.yml", ".config.yml.dex-restore")
+    writes = _short_writes(monkeypatch, "config.yml", restores=True)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert [name for name in writes.failed if _is_restore(name)], (
+        "the restore write never failed"
+    )
+    config = (tmp_path / ".dex/config.yml").read_bytes()
+    assert config in {_OURS.encode("utf-8"), seen["swapped"]}
+    assert _beside_the_config(tmp_path) == ["config.yml"]
+    notes = getattr(raised.value, "__notes__", [])
+    assert any(".dex/config.yml could not be put back" in note for note in notes)
+    assert not (tmp_path / "analytics").exists()
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["dangling", "live"])
+def test_an_init_interrupted_after_the_swap_puts_a_config_link_back(
+    tmp_path, monkeypatch, live
+):
+    """The swap replaces a link at the config's path with a regular file; a
+    rollback puts the link back, pointing where it did, and the file it points
+    to is untouched."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    target = tmp_path / "elsewhere.yml"
+    if live:
+        target.write_text(_OURS, encoding="utf-8")
+    link = tmp_path / ".dex/config.yml"
+    _file_symlink(link, target)
+    recorded = link.readlink()
+    seen = _interrupted_after_the_swap(monkeypatch)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert "swapped" in seen
+    assert link.is_symlink()
+    assert link.readlink() == recorded
+    if live:
+        assert target.read_text(encoding="utf-8") == _OURS
+    else:
+        assert not target.exists()
+    assert _beside_the_config(tmp_path) == ["config.yml"]
+    assert not (tmp_path / "analytics").exists()
+    assert not getattr(raised.value, "__notes__", [])
+
+
+def test_a_restore_never_writes_through_a_link_at_a_restore_name(tmp_path, monkeypatch):
+    """A link sitting at the restore file's old fixed name is left as it is,
+    and so is the file it points to; the config is put back as a regular file."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_text("KEEP\n", encoding="utf-8")
+    planted = tmp_path / ".dex/.config.yml.dex-restore"
+    _file_symlink(planted, unrelated)
+    seen = _interrupted_after_the_swap(monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         init_mod.init_project(
             "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
         )
-    config = (tmp_path / ".dex/config.yml").read_bytes()
-    assert config in {_OURS.encode("utf-8"), seen["swapped"]}
-    assert _beside_the_config(tmp_path) == ["config.yml"]
+    assert "swapped" in seen
+    assert unrelated.read_text(encoding="utf-8") == "KEEP\n"
+    assert planted.is_symlink()
+    assert planted.readlink() == unrelated
+    config = tmp_path / ".dex/config.yml"
+    assert not config.is_symlink()
+    assert config.read_text(encoding="utf-8") == _OURS
+    assert _beside_the_config(tmp_path) == sorted(
+        ["config.yml", ".config.yml.dex-restore"]
+    )
 
 
 @pytest.mark.parametrize("complete", [True, False], ids=["unchanged", "amended"])
@@ -1792,16 +1881,28 @@ def test_a_failed_init_leaves_a_dangling_link_at_the_config_path(
     tmp_path, capsys, no_warehouse, monkeypatch
 ):
     """The config path is not a scaffold collision (init amends a config), so a
-    dangling link there is admitted; a rollback leaves it as it found it."""
+    dangling link there is admitted; a rollback leaves it as it found it,
+    without making it again."""
 
     (tmp_path / ".dex").mkdir()
     link = tmp_path / ".dex/config.yml"
     _file_symlink(link, tmp_path / "elsewhere.yml")
-    called = _short_writes(monkeypatch, ".config.yml.dex-edit")
+    recorded = link.readlink()
+    writes = _short_writes(monkeypatch, ".config.yml.dex-edit")
+    real_symlink = os.symlink
+    made: list[str] = []
+
+    def symlink(src, dst, *args, **kwargs):
+        made.append(str(dst))
+        return real_symlink(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", symlink)
     rc, _ = _init(tmp_path, capsys, *_COMBINED)
     assert rc != 0
-    assert ".config.yml.dex-edit" in called
+    assert writes.failed == [".config.yml.dex-edit"]
     assert link.is_symlink()
+    assert link.readlink() == recorded
+    assert made == []
     assert not (tmp_path / "analytics").exists()
 
 
