@@ -41,7 +41,10 @@ UNOBSERVED = ("shop/order_items", "shop/orders")
 #: Settings off their defaults (``2h``, ``"0 5 * * *"`` in UTC).
 LEAD = "90m"
 DEFAULT_CRON = "15 4 * * *"
-#: Off its default (``2h``): with it, a 6h lag in Chicago takes every 3 hours.
+#: Off its default (``2h``). The lag is chosen so that each reading gives its
+#: own cadence in Chicago: with this margin and the clocks' 1h stretch, every
+#: 4 hours; with the default margin, every 3; with the stretch left out, every 6.
+LAG = "400m"
 MARGIN = "30m"
 #: A model whose only freshness is a business lag, reading stg_shipments.
 LAGGED = "shipment_days"
@@ -166,7 +169,7 @@ def deadline_load(built, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def lag_load(built, tmp_path_factory):
-    """The second load: a six-hour capture lag on ``stg_shipments``."""
+    """The second load: a capture lag of 400m (6h40m) on ``stg_shipments``."""
 
     monkeypatch = pytest.MonkeyPatch()
     try:
@@ -174,7 +177,7 @@ def lag_load(built, tmp_path_factory):
         edits = [
             PlanEdit(
                 path=SHIPMENTS_YML,
-                new_content=_shipments(fixture, {"max_lag": "6h", "basis": "capture"}),
+                new_content=_shipments(fixture, {"max_lag": LAG, "basis": "capture"}),
                 kind=EditKind.SCHEMA_YML,
             )
         ]
@@ -328,8 +331,8 @@ def test_evidence_and_not_carried_reach_the_graph_file_as_written(deadline_load)
 def test_a_capture_lag_reaches_its_cadence_in_the_default_zone_and_margin(lag_load):
     _, _, _, definitions = lag_load
     # Chicago changes its clocks, so a several-hour step stretches by an hour:
-    # with the 30m margin, 4h + 1h + 30m is within 6h (the default 2h would
-    # take 3h).
+    # 4h + 1h + the 30m margin is within 400m and 6h + 1h + 30m is not. The
+    # default 2h margin would give every 3 hours, and no stretch every 6.
     assert _specs(definitions)["stg_shipments"].automation_condition == _on_cron(
         "0 */4 * * *", CHICAGO
     )
@@ -340,6 +343,7 @@ def test_a_capture_lag_reaches_a_failing_window_and_its_margin_the_graph(lag_loa
 
     fixture, _, _, definitions = lag_load
     assert _specs(definitions)["stg_shipments"].freshness_policy == (
-        dg.FreshnessPolicy.time_window(fail_window=timedelta(hours=6))
+        dg.FreshnessPolicy.time_window(fail_window=timedelta(minutes=400))
     )
-    assert "margin: 1h" in _entry_text(fixture, "stg_shipments")  # 6h - 5h
+    # 400m less the largest gap, 4h plus the 1h stretch.
+    assert "margin: 100m" in _entry_text(fixture, "stg_shipments")
