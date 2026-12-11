@@ -326,6 +326,13 @@ def test_a_declaration_the_derivation_refuses_keeps_its_entry(tmp_path, monkeypa
     if plan_id is not None:  # the source's probe is re-derived
         apply(root, plan_id)
     assert 'cron: "0 5 * * 1-5"' in schedule_text(root)
+    assert plan_id is not None  # a plan recorded the derivation while refused
+
+    # Valid again: the entry Dex wrote is still Dex's, so it is stale.
+    _write_schema(root, "08:00")
+    found = {(f["code"], f["identifier"], f["data"]["reason"]) for f in _check(root)}
+    assert ("orchestration_stale", "stg_shipments", "changed") in found
+    assert not any(code == "schedule_hand_edited" for code, _i, _r in found)
 
 
 def test_a_missing_schedule_is_recreated_without_the_entries_removed_by_hand(
@@ -390,3 +397,11 @@ def test_definitions_left_out_or_unread_are_said_never_read_as_removed(
     layer = _snapshot(root)["orchestration_layer"]
     assert layer["definitions_complete"] is False
     assert any("not all fingerprinted" in w for w in _warnings(root))
+
+    # A walk cut short never reads a path it did not reach as added or removed.
+    assert _check(root) == []
+    monkeypatch.setattr(snapshot_mod, "_MAX_DEFINITIONS", 50)
+    assert _check(root) == []  # the second file is not "added"
+    _snapshot(root)
+    monkeypatch.setattr(snapshot_mod, "_MAX_DEFINITIONS", 1)
+    assert _check(root) == []  # nor "removed" when the walk is cut now
