@@ -56,7 +56,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from ..cron import MAX_TICKS, TooManyTicksError, ticks
+from ..cron import TooManyTicksError, count_ticks, ticks
 from .commit_history import CommitHistory, HistoryKind, HistoryUnreadableError
 from .observations import (
     UNKNOWN,
@@ -656,10 +656,9 @@ def _missed_runs(early: datetime, late: datetime, schedule: GapSchedule) -> int:
     """
 
     if schedule.cron is not None and schedule.tz is not None:
-        try:
-            fired = len(ticks(schedule.cron, schedule.tz, early, late))
-        except TooManyTicksError:
-            fired = MAX_TICKS + 1
+        # Counted, never listed: a long gap on a frequent cron is still an
+        # exact count, never the tick limit.
+        fired = count_ticks(schedule.cron, schedule.tz, early, late)
         return max(0, fired - 1)
     span_seconds = (utc(late) - utc(early)).total_seconds()
     if (

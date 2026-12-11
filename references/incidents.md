@@ -202,8 +202,13 @@ A schedule can also be declared as a cron and its zone (#1733), as
 `dex_schedule.yml` declares one. It is then read by its ticks rather than by a
 gap: a run fills the tick at or before its start, and a tick no run fills is a
 missed run, so runs started by hand between two ticks never stand for a
-schedule and never shrink it. A local time the zone skips (a clock moved
-forward) does not fire, and one it repeats fires once.
+schedule and never shrink it. The clocks changing are read as Dagster reads
+them: a local time the zone skips (a clock moved forward) fires at the first
+instant after the gap, and one it repeats fires once, at its second
+occurrence, except on a cron firing every hour, which fires on both passes. The
+two day fields combine as cron's: where either is written from `*` (`*/2`
+included), a day fires where both match, otherwise where either does. A gap
+is counted tick by tick, never capped.
 
 ### Order and commits
 
@@ -449,14 +454,18 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   on it, as where Elementary's window holds every run. Each `on_cron` model entry is then held to its own cron under
   `models`: the runs that materialized its model (the asset the graph file
   records for the entry, else the one asset key whose last segment is the
-  model's name; a run naming no asset selection is every asset of its job),
-  the `ticks` from the one its oldest run fills up to the last tick fifteen
-  minutes before the read, the `missed_runs` (ticks no run filled) and
+  model's name), the `ticks` from the one its oldest run fills up to the last
+  tick fifteen minutes before the read (each filled only by a run starting
+  before the next tick, past the read too), the `missed_runs` (ticks no run
+  filled) and
   `on_time`, the share of ticks a run started within fifteen minutes of. Each
   is a count or a share with its denominator: a history that was not read
   (`unreachable`, `token_refused`, ...) reads `unchecked` with that reason, a
   model with no run read `no_runs`, and none reads `0` missed runs for a
-  history nobody saw.
+  history nobody saw. A run naming no asset selection ran every asset of a job
+  the history does not name, so it is credited to no model: where one started
+  in the ticks counted, `missed_runs` and `on_time` are `unchecked`
+  (`job_membership_unknown`).
 
 ### `dex maintain incidents`
 

@@ -51,18 +51,61 @@ def _refs(times: list[datetime]) -> tuple[RunRef, ...]:
 # --- cron ticks --------------------------------------------------------------------
 
 
-def test_ticks_are_read_in_the_entry_s_zone_and_skip_a_skipped_local_time():
-    rome = ticks(
+def test_ticks_read_the_clocks_changing_as_dagster_does():
+    skipped = ticks(
         "30 2 * * *",
         "Europe/Rome",
         datetime(2026, 3, 28, tzinfo=UTC),
         datetime(2026, 3, 31, tzinfo=UTC),
     )
-    # 02:30 does not exist in Rome on 29 March 2026: the clocks skip it.
-    assert rome == [
+    # 02:30 does not exist in Rome on 29 March 2026: it fires at the first
+    # instant after the gap, 03:00 CEST.
+    assert skipped == [
         datetime(2026, 3, 28, 1, 30, tzinfo=UTC),
+        datetime(2026, 3, 29, 1, 0, tzinfo=UTC),
         datetime(2026, 3, 30, 0, 30, tzinfo=UTC),
     ]
+    repeated = ticks(
+        "30 2 * * *",
+        "Europe/Rome",
+        datetime(2026, 10, 25, tzinfo=UTC),
+        datetime(2026, 10, 26, tzinfo=UTC),
+    )
+    # 02:30 happens twice on 25 October 2026: it fires once, at the second.
+    assert repeated == [datetime(2026, 10, 25, 1, 30, tzinfo=UTC)]
+    hourly = ticks(
+        "30 * * * *",
+        "Europe/Rome",
+        datetime(2026, 10, 24, 23, 59, tzinfo=UTC),
+        datetime(2026, 10, 25, 1, 59, tzinfo=UTC),
+    )
+    # An hourly cron fires on both passes of the repeated hour.
+    assert hourly == [
+        datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
+        datetime(2026, 10, 25, 1, 30, tzinfo=UTC),
+    ]
+
+
+def test_a_stepped_day_field_keeps_its_steps():
+    fired = ticks(
+        "0 5 */2 * *",
+        "UTC",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 1, 10, tzinfo=UTC),
+    )
+    assert [t.day for t in fired] == [1, 3, 5, 7, 9]
+
+
+def test_a_long_gap_is_counted_exactly_never_at_the_tick_limit():
+    from exmergo_dex_core.cron import count_ticks
+
+    counted = count_ticks(
+        "* * * * *",
+        "UTC",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 4, 1, tzinfo=UTC),
+    )
+    assert counted == 129600
 
 
 def test_ticks_match_either_day_where_both_are_restricted():
@@ -167,19 +210,60 @@ def test_each_model_s_missed_runs_are_a_count_and_on_time_a_ratio():
     }
 
 
-def test_a_run_naming_no_selection_is_every_asset_s_and_the_graph_names_the_asset():
+def test_the_graph_names_the_asset_and_a_run_naming_no_selection_is_unknown():
     schedule = load_schedule(DAILY)
     (entry,) = schedule.models()
     graph = {"assets": [{"key": "shop/stg_orders", "entry": entry.text}]}
     runs = [
-        _run("a", _at(1), keys=None),
         _run("b", _at(2), keys=("shop/stg_orders",)),
         _run("c", _at(3), keys=("stg_orders",)),  # not the graph's asset
     ]
     (row,) = model_adherence(runs, schedule, graph=graph, now=_at(3, 12))
     assert row.asset_key == "shop/stg_orders"
-    assert row.runs.value == 2
-    assert row.missed_runs.value == 1
+    assert (row.runs.value, row.missed_runs.value) == (1, 1)
+
+    # A run naming no selection ran every asset of a job the history does not
+    # name: credited to no model, it leaves the counts unknown.
+    unselected = [*runs, _run("a", _at(3, 5, 2), keys=None)]
+    (row,) = model_adherence(unselected, schedule, graph=graph, now=_at(3, 12))
+    assert row.runs.value == 1
+    assert row.missed_runs.reason_code == "job_membership_unknown"
+    assert row.on_time.reason_code == "job_membership_unknown"
+
+
+def test_the_first_tick_counts_once_its_grace_has_passed():
+    schedule = load_schedule(DAILY)
+    first = datetime(2026, 6, 1, 5, 10, tzinfo=UTC)
+    (row,) = model_adherence(
+        [_run("a", first)], schedule, now=datetime(2026, 6, 1, 5, 20, tzinfo=UTC)
+    )
+    assert (row.ticks.value, row.missed_runs.value) == (1, 0)
+    assert row.on_time.to_json() == {"numerator": 1, "denominator": 1}
+
+
+def test_the_last_tick_counted_is_bounded_by_the_next_one():
+    schedule = load_schedule(DAILY.replace('"0 5 * * *"', '"*/5 * * * *"'))
+    noon = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    now = noon + timedelta(minutes=22)
+    late = [_run("a", noon), _run("b", noon + timedelta(minutes=10))]
+    (row,) = model_adherence(late, schedule, now=now)
+    assert (row.ticks.value, row.missed_runs.value) == (2, 1)
+    assert row.on_time.to_json() == {"numerator": 1, "denominator": 2}
+
+    filled = [_run("a", noon), _run("b", noon + timedelta(minutes=6))]
+    (row,) = model_adherence(filled, schedule, now=now)
+    assert row.missed_runs.value == 0
+
+
+def test_a_tick_more_than_a_year_back_is_found():
+    schedule = load_schedule(DAILY.replace('"0 5 * * *"', '"0 5 29 2 *"'))
+    (row,) = model_adherence(
+        [_run("a", datetime(2026, 6, 1, 5, tzinfo=UTC))],
+        schedule,
+        now=datetime(2026, 6, 2, tzinfo=UTC),
+    )
+    assert (row.ticks.value, row.missed_runs.value) == (1, 0)  # 29 Feb 2024
+    assert row.on_time.to_json() == {"numerator": 0, "denominator": 1}
 
 
 def test_an_unread_history_is_unchecked_never_zero_missed_runs():

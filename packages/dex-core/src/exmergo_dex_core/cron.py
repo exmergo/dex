@@ -19,6 +19,7 @@ Stdlib only, so the config model can validate a cron without an extra.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -176,18 +177,30 @@ def _values(field: str, low: int, high: int, names: dict[str, int]) -> set[int]:
     return found
 
 
-def ticks(cron: str, tz: str, start: datetime, end: datetime) -> list[datetime]:
-    """The moments ``cron`` fires in zone ``tz`` after ``start`` and at or before
-    ``end``, in UTC and in order.
+def _gap_end(local: datetime) -> datetime:
+    """The first instant after the gap the zone's clocks skip ``local`` in,
+    in UTC: Dagster ticks a skipped time there."""
 
-    Day of month and day of week match as cron reads them: where both are
-    restricted, a day matching either fires; ``7`` is Sunday, as ``0`` is. A
-    local time the zone skips (a clock moved forward) does not fire, and one it
-    repeats (moved back) fires once, at its first occurrence, which is how
-    Dagster's schedules read a cron. More than :data:`MAX_TICKS` ticks raise
-    :class:`TooManyTicksError`.
-    """
+    zone = local.tzinfo
+    low = local.replace(fold=1).astimezone(UTC)  # read at the offset after
+    high = local.replace(fold=0).astimezone(UTC)  # read at the offset before
+    after = high.astimezone(zone).utcoffset()  # type: ignore[arg-type]
+    # The transition lies between the two readings; find its minute.
+    while (high - low) > timedelta(minutes=1):
+        middle = low + (high - low) / 2
+        middle = middle.replace(second=0, microsecond=0)
+        if middle <= low:
+            break
+        if middle.astimezone(zone).utcoffset() == after:  # type: ignore[arg-type]
+            high = middle
+        else:
+            low = middle
+    return high
 
+
+def _iter_ticks(
+    cron: str, tz: str, start: datetime, end: datetime
+) -> Iterator[datetime]:
     text = valid_cron("cron", cron)
     fields = text.split()
     minutes, hours, days, months, weekdays = (
@@ -196,41 +209,71 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> list[datetime]:
     )
     if 7 in weekdays:
         weekdays = (weekdays - {7}) | {0}
-    any_day = fields[2] == "*" or fields[2].startswith("*/")
-    any_weekday = fields[4] == "*" or fields[4].startswith("*/")
+    # As cron reads the two day fields: where either is written from `*`
+    # (`*`, `*/2`), a day fires where both match; otherwise where either does.
+    either = not (fields[2].startswith("*") or fields[4].startswith("*"))
+    every_hour = len(hours) == 24
     zone = ZoneInfo(tz)
     lo, hi = start.astimezone(UTC), end.astimezone(UTC)
-    found: list[datetime] = []
     day: date = lo.astimezone(zone).date() - timedelta(days=1)
     last: date = hi.astimezone(zone).date() + timedelta(days=1)
     clock = sorted((hour, minute) for hour in hours for minute in minutes)
     while day <= last:
         weekday = (day.weekday() + 1) % 7
-        if any_day and any_weekday:
-            fires = True
-        elif any_day:
-            fires = weekday in weekdays
-        elif any_weekday:
-            fires = day.day in days
-        else:
-            fires = day.day in days or weekday in weekdays
+        by_day, by_weekday = day.day in days, weekday in weekdays
+        fires = (by_day or by_weekday) if either else (by_day and by_weekday)
         if fires and day.month in months:
+            moments: list[datetime] = []
             for hour, minute in clock:
                 local = datetime.combine(day, time(hour, minute), tzinfo=zone)
-                moment = local.astimezone(UTC)
-                if moment.astimezone(zone).replace(tzinfo=None) != local.replace(
+                first = local.astimezone(UTC)
+                if first.astimezone(zone).replace(tzinfo=None) != local.replace(
                     tzinfo=None
                 ):
-                    continue  # a local time the zone skips
-                if lo < moment <= hi:
-                    found.append(moment)
-                    if len(found) > MAX_TICKS:
-                        raise TooManyTicksError(
-                            f"the window holds more than {MAX_TICKS} ticks"
-                        )
+                    moments.append(_gap_end(local))  # a time the zone skips
+                    continue
+                second = local.replace(fold=1).astimezone(UTC)
+                if second == first:
+                    moments.append(first)
+                elif every_hour:
+                    moments.extend((first, second))  # both passes of the hour
+                else:
+                    moments.append(second)  # a repeated time fires at the second
+            seen: set[datetime] = set()
+            for moment in sorted(moments):
+                if moment not in seen and lo < moment <= hi:
+                    seen.add(moment)
+                    yield moment
         day += timedelta(days=1)
-    found.sort()
-    return found
 
 
-__all__ = ["MAX_TICKS", "TooManyTicksError", "ticks", "valid_cron"]
+def ticks(cron: str, tz: str, start: datetime, end: datetime) -> list[datetime]:
+    """The moments ``cron`` fires in zone ``tz`` after ``start`` and at or before
+    ``end``, in UTC and in order.
+
+    Day of month and day of week match as cron reads them: where either field
+    is written from ``*`` (``*``, ``*/2``), a day matching both fires; where
+    both are restricted otherwise, a day matching either fires; ``7`` is
+    Sunday, as ``0`` is. The clocks changing are read as Dagster's schedules
+    read them: a local time the zone skips fires at the first instant after the
+    gap, and one it repeats fires once, at its second occurrence, except on a
+    cron firing every hour, which fires on both passes of the repeated hour.
+    More than :data:`MAX_TICKS` ticks raise :class:`TooManyTicksError`.
+    """
+
+    found: list[datetime] = []
+    for moment in _iter_ticks(cron, tz, start, end):
+        found.append(moment)
+        if len(found) > MAX_TICKS:
+            raise TooManyTicksError(f"the window holds more than {MAX_TICKS} ticks")
+    return sorted(found)
+
+
+def count_ticks(cron: str, tz: str, start: datetime, end: datetime) -> int:
+    """How many times :func:`ticks` says ``cron`` fires in the window, counted
+    without listing them, so no window is too long to count."""
+
+    return sum(1 for _ in _iter_ticks(cron, tz, start, end))
+
+
+__all__ = ["MAX_TICKS", "TooManyTicksError", "count_ticks", "ticks", "valid_cron"]
