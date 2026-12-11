@@ -12,10 +12,10 @@ the scaffold that writes the orchestration project, and one library reader:
 schedule file in it (see "The Dex dbt component"), its sensor writes each
 failing dbt test's cause onto the test's asset (see "The diagnosis sensor"),
 and the run-history reader (see "Reading Dagster's run history") reads the
-instance the block names, though no command calls it yet. A plan can write
-the orchestration project's files, as edits of kind `orchestration_yml` (see
-"Orchestration edits" below). Deriving the schedule file from declarations,
-and `maintain` reading run history as an incident source, are still to come.
+instance the block names, the history `maintain incidents` reads as an
+incident source. A plan can write the orchestration project's files, as edits of kind
+`orchestration_yml` (see "Orchestration edits" below). Deriving the schedule
+file from declarations is still to come.
 Setting `vendor: dagster` turns that edit kind on; beyond it, the setting and
 a schedule in the block change what the skill wrappers install and nothing
 else.
@@ -251,9 +251,10 @@ nothing else: no result holds it.
 ## The schedule file, `dex_schedule.yml`
 
 The schedule file is what an orchestration project applies: one entry per
-model and per source, plus `jobs`. It is generated at plan time from the
-declarations, and a person may edit it; the component applies it as it stands
-and derives nothing. Version 1:
+model and per source, plus `jobs`. Until deriving it from the declarations
+ships, a person writes it, by hand or as a plan's `orchestration_yml` edit (see
+"Orchestration edits" below); the component applies it as it stands and
+derives nothing. Version 1:
 
 ```yaml
 version: 1
