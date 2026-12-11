@@ -45,20 +45,47 @@
     {%- for column in adapter.get_columns_in_relation(model)
         if column.name | lower == dex_name | lower -%}
         {#- A number is read as `maintain verify` reads one
-            (`explore/profile.py::is_numeric_type`): a numeric hint in the type,
-            and no boolean or temporal one. `NUMBER` is Snowflake's spelling in
-            dbt's metadata, where verify reads `FIXED`. dbt's own `is_number()`
-            is not used: it reads `DECIMAL(2,1)`, `FLOAT64` and `NUMBER(38,0)`
-            as no number. -#}
-        {%- set dtype = column.dtype | upper -%}
+            (`explore/profile.py::is_numeric_type`): a composite spelling
+            (a list, struct, map, range, row or tuple, under a
+            `Nullable(...)`/`LowCardinality(...)` wrapper or not) is not a
+            number, then a numeric hint in the type, and no boolean or
+            temporal one. `NUMBER` is Snowflake's spelling in dbt's
+            metadata, where verify reads `FIXED`: the hint list carries
+            it, which is the one place this read and `is_numeric_type`
+            differ. dbt's own `is_number()` is not used: it reads
+            `DECIMAL(2,1)`, `FLOAT64` and `NUMBER(38,0)` as no number. -#}
+        {%- set dtype = column.dtype | upper | trim -%}
+        {%- set inner = namespace(value=dtype) -%}
+        {%- for step in [1, 2, 3] -%}
+            {%- if inner.value.startswith('NULLABLE(')
+                and inner.value.endswith(')') -%}
+                {%- set inner.value = inner.value[9:-1] | trim -%}
+            {%- elif inner.value.startswith('LOWCARDINALITY(')
+                and inner.value.endswith(')') -%}
+                {%- set inner.value = inner.value[15:-1] | trim -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- set dtype = inner.value -%}
+        {%- set composite = namespace(on=false) -%}
+        {%- if '[' in dtype or dtype.endswith('RANGE') -%}
+            {%- set composite.on = true -%}
+        {%- endif -%}
+        {%- for hint in ['STRUCT', 'ARRAY', 'MAP', 'LIST', 'UNION', 'JSON',
+            'VARIANT', 'OBJECT', 'GEOGRAPHY', 'GEOMETRY', 'INTERVAL', 'BLOB',
+            'BYTEA', 'BINARY', 'VARBINARY', 'BYTES', 'RECORD', 'ROW', 'TUPLE']
+            if dtype.startswith(hint) -%}
+            {%- set composite.on = true -%}
+        {%- endfor -%}
         {%- set numeric = namespace(on=false) -%}
-        {%- for hint in ['INT', 'DECIMAL', 'NUMERIC', 'NUMBER', 'DOUBLE', 'FLOAT',
-            'REAL', 'HUGEINT', 'FIXED'] if hint in dtype -%}
-            {%- set numeric.on = true -%}
-        {%- endfor -%}
-        {%- for hint in ['BOOL', 'DATE', 'TIME', 'INTERVAL'] if hint in dtype -%}
-            {%- set numeric.on = false -%}
-        {%- endfor -%}
+        {%- if not composite.on -%}
+            {%- for hint in ['INT', 'DECIMAL', 'NUMERIC', 'NUMBER', 'DOUBLE',
+                'FLOAT', 'REAL', 'HUGEINT', 'FIXED'] if hint in dtype -%}
+                {%- set numeric.on = true -%}
+            {%- endfor -%}
+            {%- for hint in ['BOOL', 'DATE', 'TIME', 'INTERVAL'] if hint in dtype -%}
+                {%- set numeric.on = false -%}
+            {%- endfor -%}
+        {%- endif -%}
         {%- if not numeric.on -%}
             {%- set checked.on = false -%}
         {%- endif -%}
