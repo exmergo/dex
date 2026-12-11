@@ -231,7 +231,9 @@ def prepare_project(
         files[f"{project_prefix}macros/generate_schema_name.sql"] = macro_edit(
             "generate_schema_name", "macros"
         ).new_content
-    collisions = sorted(rel for rel in files if (root / rel).exists())
+    # A link counts as there, dangling or not: writing through it would put the
+    # file at its target, and a rollback could not tell it from a file made here.
+    collisions = sorted(rel for rel in files if os.path.lexists(root / rel))
     if collisions and not resume:
         raise InitError(
             "refusing to overwrite existing files: "
@@ -241,7 +243,9 @@ def prepare_project(
 
     if resume:
         files = {
-            rel: content for rel, content in files.items() if not (root / rel).exists()
+            rel: content
+            for rel, content in files.items()
+            if not os.path.lexists(root / rel)
         }
         if (root / f"{project_prefix}dependencies.yml").is_file():
             # The project moved its package list to dependencies.yml, and dbt
@@ -308,7 +312,9 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
     raises as it came."""
 
     root = Path(repo_root)
-    replaced: list[tuple[Path, bytes | None]] = []
+    # Per destination: whether anything was there (a link included, dangling
+    # or not), and the bytes of a regular file that was.
+    replaced: list[tuple[Path, bool, bytes | None]] = []
     made_dirs: list[Path] = []
     try:
         for rel, content in scaffold.files.items():
@@ -324,6 +330,7 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
             replaced.append(
                 (
                     destination,
+                    os.path.lexists(destination),
                     destination.read_bytes() if destination.is_file() else None,
                 )
             )
@@ -332,11 +339,11 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
             else:
                 write_project_file(destination, content)
     except BaseException:
-        for destination, previous in reversed(replaced):
+        for destination, existed, previous in reversed(replaced):
             with contextlib.suppress(OSError):
-                if previous is None:
+                if not existed:
                     destination.unlink(missing_ok=True)
-                else:
+                elif previous is not None:
                     _restore(destination, previous)
         for directory in reversed(made_dirs):
             with contextlib.suppress(OSError):

@@ -1727,3 +1727,80 @@ def test_a_successful_init_keeps_a_crlf_bom_config_as_written(tmp_path, complete
         assert "dbt_project_dir: analytics\r\n" in written
     assert _beside_the_config(tmp_path) == ["config.yml"]
 
+
+# --- links at a path the dbt scaffold writes ----------------------------------------
+
+
+def _file_symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("this host cannot create a symbolic link")
+
+
+@pytest.mark.parametrize(
+    "rel", ["analytics/dbt_project.yml", "analytics/models/staging/.gitkeep"]
+)
+def test_a_dangling_link_at_a_scaffold_path_is_refused_and_kept(
+    tmp_path, capsys, no_warehouse, rel
+):
+    """A dangling link reads as absent to ``exists()``. Admitted, the write goes
+    through it, and a rollback takes the person's link away."""
+
+    link = tmp_path / rel
+    link.parent.mkdir(parents=True)
+    _file_symlink(link, tmp_path / "outside" / "target")
+    rc, envelope = _init(
+        tmp_path, capsys, "analytics", "--connector", "duckdb", "--path", "w.duckdb"
+    )
+    assert rc != 0
+    assert "refusing to overwrite existing files" in envelope["errors"][0]
+    assert rel in envelope["errors"][0]
+    assert link.is_symlink()
+    assert not (tmp_path / "outside").exists()
+
+
+def test_a_plain_repository_scaffolds(tmp_path, capsys, no_warehouse):
+    rc, envelope = _init(
+        tmp_path, capsys, "analytics", "--connector", "duckdb", "--path", "w.duckdb"
+    )
+    assert rc == 0, envelope
+    assert (tmp_path / "analytics/dbt_project.yml").is_file()
+    assert (tmp_path / "analytics/models/staging/.gitkeep").is_file()
+
+
+def test_a_resumed_init_skips_a_dangling_link_rather_than_writing_through_it(
+    tmp_path,
+):
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / "analytics").mkdir()
+    (tmp_path / "analytics/dbt_project.yml").write_text(
+        "name: analytics\nprofile: analytics\n", encoding="utf-8"
+    )
+    _file_symlink(
+        tmp_path / "analytics/profiles.yml", tmp_path / "outside/profiles.yml"
+    )
+    scaffold = init_mod.prepare_project(
+        "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path, resume=True
+    )
+    assert "analytics/profiles.yml" not in scaffold.files
+    assert "analytics/models/staging/.gitkeep" in scaffold.files
+
+
+def test_a_failed_init_leaves_a_dangling_link_at_the_config_path(
+    tmp_path, capsys, no_warehouse, monkeypatch
+):
+    """The config path is not a scaffold collision (init amends a config), so a
+    dangling link there is admitted; a rollback leaves it as it found it."""
+
+    (tmp_path / ".dex").mkdir()
+    link = tmp_path / ".dex/config.yml"
+    _file_symlink(link, tmp_path / "elsewhere.yml")
+    called = _short_writes(monkeypatch, ".config.yml.dex-edit")
+    rc, _ = _init(tmp_path, capsys, *_COMBINED)
+    assert rc != 0
+    assert ".config.yml.dex-edit" in called
+    assert link.is_symlink()
+    assert not (tmp_path / "analytics").exists()
+
