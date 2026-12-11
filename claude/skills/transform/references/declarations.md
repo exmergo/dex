@@ -1126,8 +1126,11 @@ models:
   Otherwise every monitor is `not_rendered` with `package_not_installed`.
 - **Only where it will run.** A monitor runs where production runs, so the
   repository's `dbt_project.yml` (as the plan leaves it) is read for
-  `models: elementary: +enabled` at the package root, else `+enabled` at the
-  root of `models:`, which dbt applies to a package's models too:
+  `+enabled` (or `enabled`) along `models` -> `elementary` -> `edr` ->
+  `data_monitoring` -> `data_monitoring` -> `data_monitoring_metrics` (where
+  the monitors' models live; the deepest setting wins, falling back to
+  `models: elementary:` and `+enabled` at the root of `models:`, which dbt
+  applies to a package's models too):
 
   | `+enabled` | Production |
   |---|---|
