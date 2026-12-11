@@ -454,7 +454,8 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   on it, as where Elementary's window holds every run. Each `on_cron` model entry is then held to its own cron under
   `models`: the runs that materialized its model (the asset the graph file
   records for the entry, else the one asset key whose last segment is the
-  model's name), the `ticks` from the one its oldest run fills up to the last
+  model's name; where several are, every count reads `unchecked`
+  (`asset_ambiguous`)), the `ticks` from the one its oldest run fills up to the last
   tick fifteen minutes before the read (each filled only by a run starting
   before the next tick, past the read too), the `missed_runs` (ticks no run
   filled) and

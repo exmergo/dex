@@ -218,6 +218,10 @@ def _iter_ticks(
     day: date = lo.astimezone(zone).date() - timedelta(days=1)
     last: date = hi.astimezone(zone).date() + timedelta(days=1)
     clock = sorted((hour, minute) for hour in hours for minute in minutes)
+    # A skipped time moved past its gap can land on the next day's first tick:
+    # each instant fires once, across days too. Every later day's ticks are at
+    # or after such an instant, so the latest one yielded is enough to compare.
+    latest: datetime | None = None
     while day <= last:
         weekday = (day.weekday() + 1) % 7
         by_day, by_weekday = day.day in days, weekday in weekdays
@@ -239,10 +243,11 @@ def _iter_ticks(
                     moments.extend((first, second))  # both passes of the hour
                 else:
                     moments.append(second)  # a repeated time fires at the second
-            seen: set[datetime] = set()
             for moment in sorted(moments):
-                if moment not in seen and lo < moment <= hi:
-                    seen.add(moment)
+                if latest is not None and moment <= latest:
+                    continue
+                if lo < moment <= hi:
+                    latest = moment
                     yield moment
         day += timedelta(days=1)
 
