@@ -23,6 +23,8 @@ name: Orchestration
 #   - transform/classify.py, which the hostile-input tests (#1743) exercise,
 #     and transform/orchestration_edits.py, the orchestration_yml edit kind
 #     whose files the fixture loads (#1721);
+#   - transform/orchestration_init.py, the project `transform init
+#     --orchestrator dagster` writes, which the fixture loads (#1722);
 #   - orchestration_derivation.py and transform/orchestration_schedule_plan.py,
 #     which derive the schedule file the fixture loads from the declarations
 #     (#1723);
@@ -57,6 +59,7 @@ on:
       - "packages/dex-core/src/exmergo_dex_core/model_versions.py"
       - "packages/dex-core/src/exmergo_dex_core/errors.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/classify.py"
+      - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_init.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_edits.py"
       - "packages/dex-core/src/exmergo_dex_core/orchestration_derivation.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_schedule_plan.py"

@@ -20,8 +20,12 @@ shipped connector renders.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import secrets
+import shutil
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,7 +43,7 @@ from ..config import (
     SnowflakeTarget,
     load_config,
 )
-from ..config_document import ABSENT, ConfigDocument
+from ..config_document import ABSENT, ConfigDocument, remove_temporary
 from ..dbt_project import (
     PROFILES_FILE,
     PROJECT_FILE,
@@ -229,7 +233,9 @@ def prepare_project(
         files[f"{project_prefix}macros/generate_schema_name.sql"] = macro_edit(
             "generate_schema_name", "macros"
         ).new_content
-    collisions = sorted(rel for rel in files if (root / rel).exists())
+    # A link counts as there, dangling or not: writing through it would put the
+    # file at its target, and a rollback could not tell it from a file made here.
+    collisions = sorted(rel for rel in files if os.path.lexists(root / rel))
     if collisions and not resume:
         raise InitError(
             "refusing to overwrite existing files: "
@@ -239,7 +245,9 @@ def prepare_project(
 
     if resume:
         files = {
-            rel: content for rel, content in files.items() if not (root / rel).exists()
+            rel: content
+            for rel, content in files.items()
+            if not os.path.lexists(root / rel)
         }
         if (root / f"{project_prefix}dependencies.yml").is_file():
             # The project moved its package list to dependencies.yml, and dbt
@@ -295,14 +303,122 @@ def init_project(
         in_place=in_place,
         project=project,
     )
-    for rel, content in scaffold.files.items():
-        destination = Path(repo_root) / rel
-        if rel == f"{DEX_DIR}/{CONFIG_FILE}":
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            ConfigDocument(content, repo_root=Path(repo_root)).write(destination)
-        else:
-            write_project_file(destination, content)
+    write_scaffold(repo_root, scaffold)
     return scaffold.result
+
+
+def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
+    """Write the files :func:`prepare_project` rendered, the config through the
+    in-place editor, or none: a write that fails or is interrupted part way puts
+    back each file it replaced, removes each file and folder it made, and
+    raises as it came."""
+
+    root = Path(repo_root)
+    # Per destination: whether anything was there (a link included, dangling
+    # or not), the bytes of a regular file that was, and a link's target as
+    # the link spells it (a Path would drop a trailing slash, which decides
+    # whether the link resolves).
+    replaced: list[tuple[Path, bool, bytes | None, str | None]] = []
+    made_dirs: list[Path] = []
+    try:
+        for rel, content in scaffold.files.items():
+            destination = root / rel
+            missing = []
+            parent = destination.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for directory in reversed(missing):
+                directory.mkdir()
+                made_dirs.append(directory)
+            replaced.append(
+                (
+                    destination,
+                    os.path.lexists(destination),
+                    destination.read_bytes() if destination.is_file() else None,
+                    os.readlink(destination)  # noqa: PTH115 (its text, not a Path)
+                    if destination.is_symlink()
+                    else None,
+                )
+            )
+            if rel == f"{DEX_DIR}/{CONFIG_FILE}":
+                ConfigDocument(content, repo_root=root).write(destination)
+            else:
+                write_project_file(destination, content)
+    except BaseException as exc:
+        for destination, existed, previous, link in reversed(replaced):
+            if not existed:
+                with contextlib.suppress(OSError):
+                    destination.unlink(missing_ok=True)
+                continue
+            try:
+                if link is not None:
+                    _restore_link(destination, link)
+                elif previous is not None:
+                    _restore(destination, previous)
+            except OSError as failure:
+                # The rest of the rollback goes on, and the error that started
+                # it is the one raised: this says what it could not put back.
+                exc.add_note(
+                    f"{destination.relative_to(root).as_posix()} could not be put "
+                    f"back as it was before this init ({type(failure).__name__}); "
+                    "check it before running init again"
+                )
+        for directory in reversed(made_dirs):
+            with contextlib.suppress(OSError):
+                directory.rmdir()
+        raise
+
+
+def _restore(destination: Path, previous: bytes) -> None:
+    """Put ``previous`` back at ``destination``. A file that still holds those
+    bytes is not rewritten, and one that does not is replaced through a sibling
+    file this call creates under a name of its own, so a restore that fails
+    never leaves it cut short and never writes through a file already there."""
+
+    with contextlib.suppress(OSError):
+        if destination.read_bytes() == previous:
+            return
+    temporary: Path | None = None
+    try:
+        handle, name = tempfile.mkstemp(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".dex-restore",
+        )
+        temporary = Path(name)
+        # Through the handle mkstemp opened, never the name again.
+        with os.fdopen(handle, "wb") as out:
+            out.write(previous)
+        if destination.exists():
+            shutil.copymode(destination, temporary)
+        temporary.replace(destination)
+    finally:
+        # Gone already where the replace went through.
+        if temporary is not None:
+            remove_temporary(temporary)
+
+
+def _restore_link(destination: Path, target: str) -> None:
+    """Put back the link init found at ``destination``, pointing where it did,
+    unless it is still there. ``target`` is the link's text, kept exactly."""
+
+    if destination.is_symlink() and os.readlink(destination) == target:  # noqa: PTH115
+        return
+    temporary = destination.with_name(
+        f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
+    )
+    made = False
+    try:
+        # The text as recorded, and a name already taken is refused.
+        os.symlink(target, temporary)  # noqa: PTH211
+        made = True
+        temporary.replace(destination)
+    except BaseException:
+        if made:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        raise
 
 
 # Attributes init writes back onto an existing connector block. A model

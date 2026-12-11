@@ -1479,3 +1479,77 @@ def test_declare_and_rename_carry_data_orchestration(tmp_path, monkeypatch):
 def test_a_sunday_only_0330_rome_deadline_takes_the_shift_a_monday_one_none():
     assert _delta(_derive({"m": [deadline("03:30", days=("sun",))]})) == "3h"
     assert _delta(_derive({"m": [deadline("03:30", days=("mon",))]})) == "2h"
+
+
+# --- the seam with `transform init --orchestrator dagster` (#1722) ------------------
+
+
+def _scaffolded(tmp_path, monkeypatch, capsys, *, take_the_proposal: bool):
+    """A repository whose orchestration project `transform init --orchestrator
+    dagster` wrote, with its empty schedule, and its proposed settings taken or
+    left untaken."""
+
+    import json
+    import shlex
+    import shutil
+
+    import yaml
+
+    from exmergo_dex_core.cli import main
+
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg_a": "select * from {{ source('shop', 'orders') }}\n"})
+    config = root / ".dex" / "config.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document.pop("orchestration")
+    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    shutil.rmtree(root / "orchestration")
+
+    def run(*argv: str) -> dict:
+        assert main(["--repo-root", str(root), *argv]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    scaffold = run("transform", "init", "--orchestrator", "dagster")
+    if take_the_proposal:
+        command = scaffold["data"]["orchestration"]["config"]["command"]
+        run(*shlex.split(command)[1:], "--confirm")
+    return root
+
+
+_ROME_0700 = {"loaded_at": {"deadline": "07:00", "timezone": ROME, "basis": "capture"}}
+
+
+def test_a_plan_after_the_scaffold_derives_into_its_empty_schedule(
+    tmp_path, monkeypatch, capsys
+):
+    from exmergo_dex_core.transform.orchestration_init import EMPTY_SCHEDULE
+
+    root = _scaffolded(tmp_path, monkeypatch, capsys, take_the_proposal=True)
+    assert schedule_text(root) == EMPTY_SCHEDULE
+    result = plan(root, yml(schema({"stg_a": _ROME_0700})))
+    report = result.data()["orchestration"]
+    assert report["reference"]["kind"] == "tree_before_plan"
+    rows = {r.get("model") or r.get("source"): r for r in report["entries"]}
+    assert rows["stg_a"]["status"] == "added"
+    assert rows["stg_a"]["cron"] == "0 5 * * *"
+    assert report["divergences"] == []
+    apply(root, result.plan_id)
+    text = schedule_text(root)
+    schedule = load_schedule(text)
+    assert [e.name for e in schedule.entries] == ["stg_a", "shop.orders"]
+    # The scaffold's comment and its `jobs` keep their bytes.
+    assert text.startswith(EMPTY_SCHEDULE.split("version: 1")[0])
+    assert text.endswith("jobs: []\n")
+
+
+def test_without_orchestration_vendor_the_scaffolds_schedule_is_not_derived(
+    tmp_path, monkeypatch, capsys
+):
+    from exmergo_dex_core.transform.orchestration_init import EMPTY_SCHEDULE
+
+    root = _scaffolded(tmp_path, monkeypatch, capsys, take_the_proposal=False)
+    result = plan(root, yml(schema({"stg_a": _ROME_0700})))
+    assert "orchestration" not in result.data()
+    assert result.paths == ["models/schema.yml"]
+    apply(root, result.plan_id)
+    assert schedule_text(root) == EMPTY_SCHEDULE

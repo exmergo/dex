@@ -16,12 +16,14 @@ validator and the loader cannot disagree about whether a file is usable.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import difflib
 import functools
 import itertools
 import re
 import shutil
+import stat
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -302,6 +304,23 @@ def parse_value(key: str, text: str) -> Any:
     return parsed
 
 
+def remove_temporary(path: Path) -> None:
+    """Remove a sibling file a replace did not take, quietly. ``copymode`` may
+    have made it read-only, and Windows removes no read-only file, so it is
+    made writable first. Only a regular file is touched, read without
+    following a link: a folder or a link at that name is left as it was."""
+
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return
+    except OSError:
+        return
+    with contextlib.suppress(OSError):
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
 class ConfigDocument:
     """The text of ``.dex/config.yml``, with what it says and what is wrong with it.
 
@@ -358,14 +377,20 @@ class ConfigDocument:
         """Replace the file atomically, keeping its permissions.
 
         A config half-written by a crash would fail every command in the repo,
-        so the new text goes to a sibling file first and is moved into place.
+        so the new text goes to a sibling file first and is moved into place. A
+        write that fails before the move removes that sibling, so the file is
+        left as it was and nothing else is left beside it.
         """
 
         temporary = path.with_name(f".{path.name}.dex-edit")
-        temporary.write_bytes(self.text.encode("utf-8"))
-        if path.exists():
-            shutil.copymode(path, temporary)
-        temporary.replace(path)
+        try:
+            temporary.write_bytes(self.text.encode("utf-8"))
+            if path.exists():
+                shutil.copymode(path, temporary)
+            temporary.replace(path)
+        except BaseException:
+            remove_temporary(temporary)
+            raise
 
     # --- what the file says ---------------------------------------------------
 
