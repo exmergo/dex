@@ -1256,3 +1256,193 @@ def test_a_refused_entry_edited_by_hand_stands_rather_than_refusing_the_plan(
         "the entry edited by hand stands in its place: model fct_daily" in w
         for w in result.warnings
     )
+
+
+# --- the cold review's cases -------------------------------------------------------
+
+
+def test_an_hourly_cadence_keeps_its_length_in_a_zone_with_dst():
+    derived = entry(_derive({"m": [lag(2 * 3600)]}, default_tz=ROME), "m")
+    assert derived.cron == "0 * * * *"
+    assert dict(derived.freshness or ())["margin"] == "1h"
+
+
+def test_a_folder_disabled_in_dbt_project_yml_gives_its_models_no_entry(
+    tmp_path, monkeypatch
+):
+    root = _graph_repo(
+        tmp_path,
+        monkeypatch,
+        {"kept": "select 1 as id\n"},
+        {"models/legacy/old.sql": "select 1 as id\n"},
+    )
+    project = root / "analytics" / "dbt_project.yml"
+    project.write_text(
+        project.read_text(encoding="utf-8")
+        + "models:\n  t:\n    legacy:\n      +enabled: false\n",
+        encoding="utf-8",
+    )
+    entries = _entries(plan(root, sql("kept", "select 2 as id\n")))
+    assert "old" not in entries
+    assert "kept" in entries
+
+
+def test_a_model_enabled_over_its_folders_disable_keeps_its_entry(
+    tmp_path, monkeypatch
+):
+    root = _graph_repo(
+        tmp_path,
+        monkeypatch,
+        {"kept": "select 1 as id\n"},
+        {"models/legacy/back.sql": "{{ config(enabled=true) }}\nselect 1 as id\n"},
+    )
+    project = root / "analytics" / "dbt_project.yml"
+    project.write_text(
+        project.read_text(encoding="utf-8")
+        + "models:\n  t:\n    legacy:\n      +enabled: false\n",
+        encoding="utf-8",
+    )
+    assert "back" in _entries(plan(root, sql("kept", "select 2 as id\n")))
+
+
+def test_a_commented_out_config_is_read_as_nothing_and_a_nested_call_is_read(
+    tmp_path, monkeypatch
+):
+    root = _graph_repo(
+        tmp_path,
+        monkeypatch,
+        {
+            "jinja_comment": "{# {{ config(enabled=false) }} #}\nselect 1 as id\n",
+            "sql_comment": "-- {{ config(enabled=false) }}\nselect 1 as id\n",
+            "nested": (
+                "{{ config(tags=['a'], meta={'k': fn('x')}, enabled=false) }}\n"
+                "select 1 as id\n"
+            ),
+        },
+    )
+    entries = _entries(plan(root, sql("sql_comment", "select 2 as id\n")))
+    assert "jinja_comment" in entries and "sql_comment" in entries
+    assert "nested" not in entries
+
+
+def test_a_snapshot_between_models_is_drawn_through(tmp_path, monkeypatch):
+    snapshot = (
+        "{% snapshot snap %}\n{{ config(unique_key='id', strategy='check', "
+        "check_cols='all', target_schema='s') }}\n"
+        "select * from {{ ref('stg') }}\n{% endsnapshot %}\n"
+    )
+    root = _graph_repo(
+        tmp_path,
+        monkeypatch,
+        {
+            "stg": "select * from {{ source('shop', 'orders') }}\n",
+            "mart": "select * from {{ ref('snap') }}\n",
+        },
+        {"snapshots/snap.sql": snapshot},
+    )
+    deadline_yml = schema(
+        {
+            "mart": {
+                "loaded_at": {"deadline": "07:00", "timezone": ROME, "basis": "capture"}
+            }
+        }
+    )
+    entries = _entries(plan(root, yml(deadline_yml)))
+    assert "snap" not in entries
+    assert entries["stg"]["trigger"] == "downstream"
+    assert entries["shop.orders"]["probe"]["rung"] == "scan"
+
+
+def test_a_package_model_the_project_reads_gets_no_entry_and_a_note(
+    tmp_path, monkeypatch
+):
+    root = _graph_repo(
+        tmp_path,
+        monkeypatch,
+        {"mart": "select * from {{ ref('pkg_events') }}\n"},
+        {
+            "dbt_packages/pkg/dbt_project.yml": 'name: pkg\nversion: "1"\n',
+            "dbt_packages/pkg/models/pkg_events.sql": "select 1 as id\n",
+        },
+    )
+    result = plan(
+        root, sql("mart", "select *, 1 as one from {{ ref('pkg_events') }}\n")
+    )
+    report = result.data()["orchestration"]
+    assert "pkg_events" not in _entries(result)
+    assert any(
+        "model pkg_events: an installed package's model" in n for n in report["notes"]
+    )
+
+
+def test_a_source_outside_the_allowlist_is_not_read_for_its_partitioning():
+    from exmergo_dex_core.transform import orchestration_schedule_plan as osp
+
+    asked: list[str] = []
+
+    class _Adapter:
+        def in_scope(self, namespace):
+            return namespace == "p.allowed"
+
+        def partitioning(self, relation):
+            asked.append(relation)
+            return {
+                "status": "read",
+                "partition_kind": "column",
+                "partitioned_on": "loaded_at",
+            }
+
+    class _Engine:
+        def _adapter(self, command):
+            return _Adapter()
+
+    read = osp._catalog(_Engine(), None)
+    outside = read(od.SourceNode("shop.o", "loaded_at", "p.other.orders"))
+    inside = read(od.SourceNode("shop.i", "loaded_at", "p.allowed.items"))
+    assert outside.status == "outside_allowlist"
+    assert inside.status == "read"
+    assert asked == ["p.allowed.items"]
+    derivation = _derive(
+        {"stg": [deadline()]},
+        [("shop.orders", "stg")],
+        {"shop.orders": "loaded_at"},
+        catalog=lambda _source: outside,
+        partition_metadata=True,
+    )
+    assert row(derivation, "shop.orders")["probe_reason"] == "outside_allowlist"
+
+
+def test_an_unwritten_derivation_is_not_recorded_as_what_dex_last_wrote(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg_a": "select 1 as id\n", "stg_b": "select 1 as id\n"})
+    flow = "version: 1\nentries: [{model: stg_a, trigger: none}]\n"
+    (root / SCHEDULE).write_text(flow, encoding="utf-8")
+    result = plan(root, sql("stg_b", "select 2 as id\n"))
+    assert result.data()["orchestration"]["written"] is False
+    from exmergo_dex_core import DexEngine
+
+    with DexEngine.from_repo(str(root)) as engine:
+        stored = engine.require_full_store("t").load_plan(result.plan_id)
+    assert stored.orchestration is None
+
+
+def test_declare_and_rename_carry_data_orchestration(tmp_path, monkeypatch):
+    from exmergo_dex_core import DexEngine
+
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"stg_a": "select 1 as id\n", "mart": "select * from {{ ref('stg_a') }}\n"},
+    )
+    with DexEngine.from_repo(str(root)) as engine:
+        renamed = engine.rename("model", "mart", "fct_mart")
+        report = renamed.data()["orchestration"]
+        assert [r["model"] for r in report["entries"]] == ["fct_mart", "stg_a"]
+        assert "divergences" in report
+        declared = engine.declare(
+            ["stg_a"], declarations=[{"model": "stg_a", "description": "One row."}]
+        )
+        assert declared.plan_id
+        assert declared.data()["orchestration"]["derived"] is True

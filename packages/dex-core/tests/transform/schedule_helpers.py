@@ -122,7 +122,7 @@ def repo(
     project = root / "analytics"
     (project / "models").mkdir(parents=True)
     (project / "dbt_project.yml").write_text(
-        'name: t\nversion: "1"\nprofile: t\nmodel-paths: ["models"]\n',
+        'name: t\nversion: "1.0.0"\nprofile: t\nmodel-paths: ["models"]\n',
         encoding="utf-8",
     )
     (project / "profiles.yml").write_text(

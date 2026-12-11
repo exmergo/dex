@@ -54,10 +54,13 @@ from .plans import EditKind, PlanEdit, PlanError
 
 __all__ = ["ScheduleOutcome", "derive_schedule", "now"]
 
-#: A model's own ``config(enabled=false)``: dbt builds nothing for it.
-_DISABLED_CONFIG = re.compile(
-    r"config\s*\([^)]*\benabled\s*=\s*False\b", re.IGNORECASE | re.DOTALL
-)
+#: A model's ``{{ config(...) }}`` call, its arguments in group 1.
+_CONFIG_CALL = re.compile(r"\{\{-?\s*config\s*\((.*?)\)\s*-?\}\}", re.DOTALL)
+#: What the derivation reads in it: ``enabled=false``, ``materialized='ephemeral'``.
+_DISABLED_ARG = re.compile(r"\benabled\s*=\s*False\b", re.IGNORECASE)
+_EPHEMERAL_ARG = re.compile(r"\bmaterialized\s*=\s*['\"]ephemeral['\"]", re.IGNORECASE)
+#: Comments, which hold no config dbt reads: Jinja's, and SQL's.
+_COMMENTS = re.compile(r"\{#.*?#\}|/\*.*?\*/|--[^\n]*", re.DOTALL)
 
 #: The connectors whose catalog metadata Dex reads partitioning from.
 PARTITION_METADATA = frozenset({"bigquery"})
@@ -222,7 +225,13 @@ def derive_schedule(
         edit=edit,
         report=report,
         warnings=warnings,
-        record={"schedule": path, "derived": derivation.text()},
+        # What Dex wrote, for the next plan: nothing, where the derivation was
+        # not written, so the last derivation written stays the reference.
+        record=(
+            None
+            if unwritten is not None
+            else {"schedule": path, "derived": derivation.text()}
+        ),
     )
 
 
@@ -261,7 +270,13 @@ def _catalog(engine: Any, view: Any) -> Callable[[od.SourceNode], od.PartitionRe
                 opened.append(engine._adapter("transform plan"))
             adapter = opened[0]
             reader = getattr(adapter, "partitioning", None)
-            if reader is None:
+            in_scope = getattr(adapter, "in_scope", None)
+            namespace = source.relation.rsplit(".", 1)[0]
+            if in_scope is not None and not in_scope(namespace):
+                # The source allowlist is a cost boundary: a relation outside
+                # it is not read, even for free metadata.
+                reading = od.PartitionReading(status="outside_allowlist")
+            elif reader is None:
                 reading = od.PartitionReading(status="unreadable")
             else:
                 raw = reader(source.relation)
@@ -299,17 +314,30 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     files = post_change_files(view, edits)
     side = graph_check.from_index(index)
     manifest = getattr(view, "manifest", None) or None
-    ephemeral, _limits = graph_check.ephemeral_nodes(index, None)
-    if manifest is not None:
-        from_manifest, _ = graph_check.ephemeral_nodes(index, manifest)
-        ephemeral |= from_manifest
-    graph_check.contract_ephemeral(side, ephemeral, keep=set())
+    nodes = node_files(index.view)
+    ephemeral = _configured(index, nodes, files, manifest, "ephemeral")
+    # A seed or a snapshot is an asset the schedule file has no entry for, and
+    # an ephemeral model builds nothing: each is drawn through, its parents
+    # joined to its children, so a consumer below one still counts above it.
+    through = ephemeral | {
+        key
+        for key, (_id, kind, _scope) in side.nodes.items()
+        if kind in ("seed", "snapshot")
+    }
+    graph_check.contract_ephemeral(side, through, keep=set())
 
-    disabled = _disabled(index, node_files(index.view), files, manifest)
+    disabled = _configured(index, nodes, files, manifest, "disabled")
     notes: list[str] = []
     models: dict[str, od.ModelNode] = {}
-    for key, (node_id, kind, _scope) in sorted(side.nodes.items()):
+    for key, (node_id, kind, scope) in sorted(side.nodes.items()):
         if kind != "model" or key in disabled:
+            continue
+        if scope != "project":
+            notes.append(
+                f"model {node_id}: an installed package's model, which the "
+                "derivation reads no declaration or graph for, so it has no entry "
+                "and keeps the component's own spec"
+            )
             continue
         if not _MODEL_NAME.fullmatch(node_id):
             notes.append(
@@ -334,23 +362,69 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     )
 
 
-def _disabled(
-    index: Any, nodes: Mapping[str, Any], files: Mapping[str, str], manifest: Any
+def _configured(
+    index: Any,
+    nodes: Mapping[str, Any],
+    files: Mapping[str, str],
+    manifest: Any,
+    which: str,
 ) -> set[str]:
-    """Node ids, case-folded, that dbt builds nothing for: a model's own
-    ``config(enabled=false)``, a YAML entry's ``config: {enabled: false}``, and
-    the manifest's ``disabled`` section where one was read."""
+    """Node ids, case-folded, of the models ``disabled`` (dbt builds nothing for
+    them) or ``ephemeral`` (dbt inlines them), read with dbt's precedence: the
+    model's own ``{{ config(...) }}`` (comments read as nothing), else its YAML
+    entry's ``config``, else the folder config of ``dbt_project.yml``; and the
+    manifest's own answer where one was read."""
 
     from ..dbt_project import node_name
     from ..node_ids import manifest_node_label
 
+    key, wanted = (
+        ("enabled", False) if which == "disabled" else ("materialized", "ephemeral")
+    )
+    pattern = _DISABLED_ARG if which == "disabled" else _EPHEMERAL_ARG
+    entries = _yaml_configs(files)
+    project = _project_configs(files)
     found: set[str] = set()
     for path, source in nodes.items():
-        content = files.get(path, getattr(source, "content", ""))
-        if _DISABLED_CONFIG.search(content or ""):
-            label = index.version_label_of_file(path) or node_name(path)
+        if not path.endswith(".sql"):
+            continue
+        content = _COMMENTS.sub(
+            "", files.get(path, getattr(source, "content", "")) or ""
+        )
+        label = index.version_label_of_file(path) or node_name(path)
+        calls = [m.group(1) for m in _CONFIG_CALL.finditer(content)]
+        stated = [c for c in calls if re.search(rf"\b{key}\s*=", c, re.IGNORECASE)]
+        if stated:
+            value = bool(pattern.search(stated[-1]))
+        elif key in entries.get(node_name(path), {}):
+            value = entries[node_name(path)][key] == wanted
+        else:
+            value = project(path, key) == wanted
+        if value:
             found.add(label.lower())
-    for path, text in files.items():
+    if isinstance(manifest, Mapping):
+        if which == "disabled":
+            for unique_id, nodes_of in (manifest.get("disabled") or {}).items():
+                for node in nodes_of if isinstance(nodes_of, list) else []:
+                    if (
+                        isinstance(node, Mapping)
+                        and node.get("resource_type") == "model"
+                    ):
+                        found.add(
+                            manifest_node_label(str(unique_id), dict(node)).lower()
+                        )
+        else:
+            from .. import graph_check
+
+            found |= graph_check.ephemeral_nodes(index, manifest)[0]
+    return found
+
+
+def _yaml_configs(files: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+    """Each model's YAML ``config``, by model name."""
+
+    out: dict[str, dict[str, Any]] = {}
+    for path, text in sorted(files.items()):
         if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
             continue
         try:
@@ -362,14 +436,53 @@ def _disabled(
             if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                 continue
             config = entry.get("config")
-            if isinstance(config, dict) and config.get("enabled") is False:
-                found.add(entry["name"].lower())
-    if isinstance(manifest, Mapping):
-        for unique_id, nodes_of in (manifest.get("disabled") or {}).items():
-            for node in nodes_of if isinstance(nodes_of, list) else []:
-                if isinstance(node, Mapping) and node.get("resource_type") == "model":
-                    found.add(manifest_node_label(str(unique_id), dict(node)).lower())
-    return found
+            if isinstance(config, dict):
+                out.setdefault(entry["name"], dict(config))
+    return out
+
+
+def _project_configs(files: Mapping[str, str]) -> Callable[[str, str], Any]:
+    """A reader of ``dbt_project.yml``'s ``models:`` folder config: for a model
+    file's path, the value of ``key`` its deepest folder sets (``+key`` or
+    ``key``), under the project's own name or the block itself."""
+
+    try:
+        project = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
+    except yaml.YAMLError:
+        project = {}
+    project = project if isinstance(project, dict) else {}
+    models = project.get("models") if isinstance(project.get("models"), dict) else {}
+    paths = project.get("model-paths") or ["models"]
+    paths = [p.strip("/") for p in paths if isinstance(p, str)]
+    name = project.get("name")
+
+    def setting(block: Mapping[str, Any], key: str) -> Any:
+        for spelled in (f"+{key}", key):
+            if spelled in block and not isinstance(block[spelled], dict):
+                return block[spelled]
+        return None
+
+    def read(path: str, key: str) -> Any:
+        folders = path.split("/")[:-1]
+        for root in paths:
+            if folders[: len(root.split("/"))] == root.split("/"):
+                folders = folders[len(root.split("/")) :]
+                break
+        value = setting(models, key)
+        block = models.get(name) if isinstance(models.get(name), dict) else None
+        for part in [None, *folders]:
+            if block is None:
+                break
+            if part is not None:
+                block = block.get(part) if isinstance(block.get(part), dict) else None
+                if block is None:
+                    break
+            found = setting(block, key)
+            if found is not None:
+                value = found
+        return value
+
+    return read
 
 
 def _declared(

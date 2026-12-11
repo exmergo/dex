@@ -39,9 +39,10 @@ skip at the first time after the gap, and a time that happens twice once, at
 the second. A deadline or a trigger at such a time gets a note saying so.
 
 **Lags.** A capture lag's cadence is the longest a cron can keep regular that
-is shorter than the lag, in ``default_schedule``'s zone; a cadence of an hour
-or more stretches by that zone's largest shift when the clocks change, so the
-shift is added before it is compared. What it leaves the policy is written as
+is shorter than the lag, in ``default_schedule``'s zone; a cadence of several
+hours, or a day, stretches by that zone's largest shift when the clocks
+change, so the shift is added before it is compared. What it leaves the
+policy is written as
 ``margin``. A business lag fails at twice the lag and warns at the lag, as the
 schedule file's own example does: Dagster's window takes a ``fail_window`` and
 a ``warn_window`` shorter than it.
@@ -179,8 +180,9 @@ class SourceNode:
 class PartitionReading:
     """What the catalog says about a source's partitioning.
 
-    ``status`` is ``read``, ``missing`` (no relation to read, or none found) or
-    ``unreadable`` (the read failed). ``partition_kind`` is ``column``,
+    ``status`` is ``read``, ``missing`` (no relation to read, or none found),
+    ``outside_allowlist`` (the source allowlist does not reach it, so it was not
+    read) or ``unreadable`` (the read failed). ``partition_kind`` is ``column``,
     ``ingestion_time`` or ``None`` (not partitioned); ``clustered_on`` lists the
     clustering columns in order.
     """
@@ -705,7 +707,7 @@ def _from_declaration(name: str, declared: Declared, settings: Settings) -> _Pla
         ),
         notes=(
             [
-                f"a cadence of an hour or more in {settings.default_tz} stretches by "
+                f"a cadence of several hours in {settings.default_tz} stretches by "
                 f"{normalized_lag(stretch)} when the clocks change, which the margin "
                 "allows for"
             ]
@@ -720,14 +722,15 @@ def _from_declaration(name: str, declared: Declared, settings: Settings) -> _Pla
 
 def _cadence(lag: int, shift: int) -> tuple[int | None, int]:
     """The longest cadence whose largest gap between ticks is under ``lag``,
-    and how far that gap stretches past the cadence: a step of an hour or more
-    is a wall-clock step, which the clocks changing lengthens by ``shift``; a
-    step of minutes keeps its length (Dagster ticks both passes of a repeated
-    hour)."""
+    and how far that gap stretches past the cadence: a step of several hours,
+    or a day, is a wall-clock step, which the clocks changing lengthens by
+    ``shift``; an hourly step and a step of minutes keep their length (Dagster
+    ticks both passes of a repeated hour, and the first time after a skipped
+    one)."""
 
     best: tuple[int | None, int] = (None, 0)
     for cadence in CADENCES:
-        stretch = shift if cadence >= 3600 else 0
+        stretch = shift if cadence > 3600 else 0
         if cadence + stretch < lag:
             best = (cadence, stretch)
     return best
@@ -774,7 +777,7 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
     start = settings.now.astimezone(ZoneInfo(tz)).date()
     for offset in range(366):
         day = start + timedelta(days=offset)
-        if days is not None and _CRON_DAY[day.strftime("%a").lower()] not in days:
+        if days is not None and (day.weekday() + 1) % 7 not in days:
             continue
         tick = _tick(day, hour, minute, tz)
         if tick.placed == "skipped":
@@ -1004,6 +1007,8 @@ def _rung(
     )
     if reading.status == "unreadable":
         return "scan", "catalog_unreadable"
+    if reading.status == "outside_allowlist":
+        return "scan", "outside_allowlist"
     if reading.status != "read":
         return "scan", "catalog_missing"
     column = (source.loaded_at_field or "").lower()

@@ -257,12 +257,18 @@ that writes `dex_schedule.yml` itself is not derived over
 | a source without one | no entry, and a note naming the cron its nearest consumer runs on |
 
 A model is named by its node id: a version by its label (`orders.v2`), each
-version its own entry. An ephemeral model has no entry, and the edges through
-it join its parents to its children, as dagster-dbt's graph draws them; a
-disabled model (`config(enabled=false)`, `enabled: false` in its YAML, or the
-manifest's `disabled` section) has none. A model an installed package defines
-has an entry where the project reads it; a package model of the project's own
-name is the project's one model. A source nothing reads has no entry.
+version its own entry. An ephemeral model, a seed and a snapshot have no entry
+(the file names models and sources only), and the edges through them join
+their parents to their children, as dagster-dbt's graph draws an ephemeral
+model, so a consumer below one still counts above it. A disabled model has
+none. Both are read with dbt's precedence: the model's own `{{ config(...) }}`
+(a commented-out one is read as nothing), else its YAML entry's `config`,
+else the folder config of `dbt_project.yml` (`+enabled: false`,
+`+materialized: ephemeral`), and the manifest's own answer where one was
+read. A model an installed package defines has no entry, since the
+derivation reads no declaration or graph for it, and keeps the component's
+own spec; a note names it. A package model of the project's own name is the
+project's one model. A source nothing reads has no entry.
 
 **Deadlines.**
 
@@ -300,10 +306,11 @@ and the fix is a deadline on a capture column.
 **Lags.** A capture lag's cadence is the longest a cron keeps regular that is
 shorter than the lag: a step of minutes that divides an hour, of hours that
 divides a day, or a day (`6h` is every 4 hours, `7h` every 6, `30m` every 20
-minutes, `25h` every day). A step of an hour or more is a wall-clock step,
-which the clocks changing lengthens by the zone's largest shift, so in a zone
-with DST that shift is added before the step is compared; a step of minutes
-keeps its length, since Dagster ticks both passes of a repeated hour. What
+minutes, `25h` every day). A step of several hours, or a day, is a wall-clock
+step, which the clocks changing lengthens by the zone's largest shift, so in a
+zone with DST that shift is added before the step is compared; an hourly step
+and a step of minutes keep their length, since Dagster ticks both passes of a
+repeated hour and the first time after a skipped one. What
 the cadence leaves the policy is written as `margin` (applied to nothing). A
 lag no cadence fits under is triggered every minute, with a warning; one under
 a minute refuses the plan.
@@ -323,9 +330,11 @@ source partitioned on its `loaded_at_field`, or clustered with it first, and
 column or on ingestion time, clustered on other columns. The catalog is read
 where the connector keeps partitioning in its metadata (BigQuery's
 `tables.get`, which reads no row and bills nothing), only for a source that
-needs it. A catalog with no such table, a read that fails, and a connector
-with no partition metadata (DuckDB, and every other connector in this release)
-are `scan`: the rung is never guessed cheaper than the catalog shows. The row
+needs it, and only inside the source allowlist, which is a cost boundary
+even for free metadata. A catalog with no such table, a source outside the
+allowlist, a read that fails, and a connector with no partition metadata
+(DuckDB, and every other connector in this release) are `scan`: the rung is
+never guessed cheaper than the catalog shows. The row
 in `data.orchestration` says why (`probe_reason`).
 
 **Hand edits stand.** The file on disk is compared, entry by entry, with what
@@ -347,6 +356,15 @@ that differs is a hand edit.
   `not_derived` for a model the derivation gives no entry, with a warning,
   since the component refuses to load an entry naming a model the manifest
   lacks).
+
+An inline comment added to an entry is part of it, so it makes the entry a
+hand edit. A plan whose derivation was not written (see below) records
+nothing, so the last derivation written stays the reference; a file reverted
+through git, or written by a plan applied in another checkout, reads as hand
+edits where it differs from the reference this checkout holds. To give an
+entry edited or removed by hand back to Dex, write it as the derivation gives
+it (each divergence carries it, under `derived`), and the next plan re-derives
+it from then on.
 
 The new file is the old one with only Dex's own entries replaced, removed or
 added, so comments, other entries and `jobs` keep their bytes; the file's line

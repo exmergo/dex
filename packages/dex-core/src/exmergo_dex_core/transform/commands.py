@@ -2294,6 +2294,7 @@ def _propagate(
         notes=outcome.notes,
         decisions=planned.decisions,
         refactor_comparison_offer=planned.refactor_comparison_offer,
+        orchestration=planned.orchestration,
     )
 
 
@@ -2605,6 +2606,7 @@ def declare(
         # dimension left out for its domain says so only here.
         monitors=planned.monitors,
         pii_tags=planned.pii_tags,
+        orchestration=planned.orchestration,
         notes=notes + planned.notes,
         **common,
     )
