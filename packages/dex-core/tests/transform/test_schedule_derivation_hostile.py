@@ -1599,6 +1599,43 @@ def test_empty_entries_inline_list_keeps_trailing_comment(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize(
+    ("schedule_doc", "expected_header", "expected_tail"),
+    [
+        (
+            "version: 1\nentries: []# keep\njobs: []\n",
+            "entries: # keep\n",
+            "jobs: []\n",
+        ),
+        (
+            "\ufeffentries: []\nversion: 1\njobs: []\n",
+            "\ufeffentries:\n",
+            "jobs: []\n",
+        ),
+        (
+            "version: 1\njobs: &empty []\nentries: *empty # keep\n",
+            "entries: # keep\n",
+            None,
+        ),
+    ],
+)
+def test_empty_entries_edge_cases_bom_no_space_comment_and_alias(
+    tmp_path, monkeypatch, schedule_doc, expected_header, expected_tail
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg_a": "select 1 as id\n"})
+    (root / SCHEDULE).write_text(schedule_doc, encoding="utf-8", newline="\n")
+    apply(root, plan(root, sql("stg_a", "select 2 as id\n")).plan_id)
+    text = schedule_text(root)
+    assert expected_header in text
+    assert [e.name for e in load_schedule(text).entries] == ["stg_a"]
+    if expected_tail is not None:
+        assert text.endswith(expected_tail)
+    else:
+        assert "jobs: &empty []\n" in text
+        assert "*empty" not in text
+
+
+@pytest.mark.parametrize(
     ("entries_block", "expected_header"),
     [
         ("entries:\n  []\n", "entries:\n"),
