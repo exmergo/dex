@@ -562,6 +562,21 @@ attributes:
 
 A `translation` set in the component still has the last word on both.
 
+**Code references** (#1754). Each asset carries a code reference to the file
+dbt reads it from (a model's `.sql`, a seed's `.csv`, a source's YAML), as
+dagster-dbt's do, pointed at that file in the repository: under the
+`project_dir` the `defs.yaml` names, not under the copy of the dbt project
+Dagster keeps as the component's state (`.local_defs_state/`), which is not in
+git. Dagster adds a second reference of its own, to the component's
+`defs.yaml`. On by default; dagster-dbt's own setting turns them off:
+
+```yaml
+attributes:
+  # ...
+  translation_settings:
+    enable_code_references: false
+```
+
 **The graph file.** At load the component writes `dex_schedule.graph.json`
 beside the schedule file: each asset's key, its dependency keys (a `ref()` of a
 versioned model is the latest version's key), its entry's text as the schedule
@@ -827,8 +842,9 @@ the orchestration fixture the ejected code location loads the same asset keys,
 dependencies, automation conditions, freshness policies and check blocking as
 the component (`tests/orchestration/test_eject.py`): each entry's condition and
 policy, every dbt test's check blocking on `error` severity, the owners from
-`meta.owner` and the groups from folders, code references on
-(as a dbt component has them), the op named after the dbt project, the refusal
+`meta.owner` and the groups from folders, code references to each model's
+file in the repository (on unless `translation_settings` sets
+`enable_code_references: false`, the one translation setting it carries), the op named after the dbt project, the refusal
 of a dev target Dex builds into, read from `.dex/config.yml` where the module
 loads as well as the ones the eject read (and of a load naming no target), the
 `dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
@@ -860,7 +876,8 @@ load on (`no_target`, `target_twice`, `dev_target`, `no_schedule`, a `template_*
 code the template rule refuses, a component file holding another document,
 `several_documents`), anything it cannot write as the same Python
 (`unsupported_attribute` for `translation`, `cli_args`, `op`,
-`include_metadata`, `translation_settings` and the rest; `unsupported_project`
+`include_metadata`, any `translation_settings` key but
+`enable_code_references`, and the rest; `unsupported_project`
 for a remote project), no component or more than one (`no_component`,
 `several_components`, which `--component <folder>` settles,
 `component_not_found`; only the component chosen has to load, so another

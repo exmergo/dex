@@ -1208,3 +1208,36 @@ def test_without_group_by_folder_the_groups_are_dagster_dbts(loaded):
     _, definitions = loaded("scheduled")
     groups = {spec.group_name for spec in _specs(definitions).values()}
     assert groups == {"default"}
+
+
+# code references (#1754)
+
+
+def _model_files(spec) -> list[Path]:
+    """The files an asset's code references name, less the component's own
+    defs.yaml, which Dagster references on every asset a component builds."""
+
+    value = spec.metadata.get("dagster/code_references")
+    references = value.code_references if value is not None else []
+    return [
+        Path(reference.file_path).resolve()
+        for reference in references
+        if Path(reference.file_path).name != "defs.yaml"
+    ]
+
+
+def test_each_asset_references_its_model_file_in_the_repository(loaded):
+    fixture, definitions = loaded("scheduled")
+    specs = _specs(definitions)
+    for name, path in (
+        ("stg_orders", "models/staging/stg_orders.sql"),
+        (CHILD_MODEL, f"models/marts/{CHILD_MODEL}.sql"),
+    ):
+        assert _model_files(specs[name]) == [(fixture.dbt_dir / path).resolve()]
+
+
+def test_code_references_turned_off_leave_none(built, tmp_path):
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, translation_settings={"enable_code_references": False})
+    specs = _specs(load_definitions(fixture))
+    assert all(_model_files(spec) == [] for spec in specs.values())

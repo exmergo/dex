@@ -267,6 +267,34 @@ def test_group_by_folder_is_carried_to_the_translator(tmp_path, grouping):
     assert "owners_and_groups" in result.data()["eject"]["carried"]
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_code_references_on_or_off_are_carried_to_the_translator(tmp_path, enabled):
+    root = _repo(
+        tmp_path,
+        {
+            "project": "../dbt",
+            "schedule": "dex_schedule.yml",
+            "target": "prod",
+            "translation_settings": {"enable_code_references": enabled},
+        },
+    )
+    module = _module(DexEngine.from_repo(root).orchestration("eject"))
+    assert ("code_references=False)" in module) is not enabled
+
+
+def test_any_other_translation_setting_is_refused(tmp_path):
+    root = _repo(
+        tmp_path,
+        {
+            "project": "../dbt",
+            "schedule": "dex_schedule.yml",
+            "target": "prod",
+            "translation_settings": {"enable_asset_checks": False},
+        },
+    )
+    assert _refused(root).code == "unsupported_attribute"
+
+
 def test_a_group_by_folder_that_is_not_true_or_false_is_refused(tmp_path):
     root = _repo(
         tmp_path,

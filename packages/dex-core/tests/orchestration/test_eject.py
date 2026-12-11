@@ -61,6 +61,24 @@ def _eject(fixture: OrchestrationFixture) -> dict[str, Any]:
     return result.data()["eject"]
 
 
+def _reference_paths(spec) -> list[str]:
+    """The files an asset's code references name (#1754), from the fixture's
+    ``demo_project`` folder down, so the two copies compare; less the
+    component's own defs.yaml, which only a component's assets reference. A
+    reference into the component's state copy keeps its extra folders, and
+    differs."""
+
+    value = spec.metadata.get("dagster/code_references")
+    if value is None:
+        return []
+    paths = []
+    for reference in value.code_references:
+        parts = Path(reference.file_path).parts
+        if parts[-1] != "defs.yaml":
+            paths.append("/".join(parts[parts.index("demo_project") :]))
+    return paths
+
+
 def _signature(definitions) -> dict[str, Any]:
     """What the acceptance compares: each asset's key, dependencies, condition,
     freshness policy and the rest of its spec, and each check's blocking."""
@@ -78,6 +96,7 @@ def _signature(definitions) -> dict[str, Any]:
                 "owners": spec.owners,
                 "description": spec.description,
                 "metadata": sorted(set(spec.metadata) - _COMPONENT_ONLY_METADATA),
+                "code_references": _reference_paths(spec),
             }
         for check in assets_def.check_specs:
             assets[f"{check.asset_key.to_user_string()}:{check.name}"] = {
