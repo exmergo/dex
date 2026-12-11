@@ -41,7 +41,7 @@ from ..config import (
     SnowflakeTarget,
     load_config,
 )
-from ..config_document import ABSENT, ConfigDocument
+from ..config_document import ABSENT, ConfigDocument, remove_temporary
 from ..dbt_project import (
     PROFILES_FILE,
     PROJECT_FILE,
@@ -367,8 +367,7 @@ def _restore(destination: Path, previous: bytes) -> None:
         temporary.replace(destination)
     finally:
         # Gone already where the replace went through.
-        with contextlib.suppress(OSError):
-            temporary.unlink(missing_ok=True)
+        remove_temporary(temporary)
 
 
 # Attributes init writes back onto an existing connector block. A model

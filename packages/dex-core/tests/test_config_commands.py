@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import errno
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -233,6 +234,29 @@ def test_a_confirmed_set_whose_write_fails_leaves_the_file_and_nothing_beside_it
     assert rc != 0, envelope
     assert path.read_bytes() == before
     assert sorted(p.name for p in path.parent.iterdir()) == ["config.yml"]
+
+
+def test_a_set_over_a_read_only_config_leaves_nothing_beside_it(tmp_path, capsys):
+    """The sibling file takes the config's mode, read-only included. Windows
+    neither replaces a read-only file nor removes one, so there the write fails
+    and its read-only sibling has to be made writable to go."""
+
+    path = _repo(tmp_path)
+    before = path.read_bytes()
+    path.chmod(stat.S_IREAD)
+    try:
+        rc, envelope = _run(
+            capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+        )
+        beside = sorted(p.name for p in path.parent.iterdir())
+        after = path.read_bytes()
+    finally:
+        for leftover in path.parent.iterdir():
+            leftover.chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert beside == ["config.yml"]
+    if sys.platform == "win32":
+        assert rc != 0, envelope
+        assert after == before
 
 
 def test_a_confirmed_set_leaves_nothing_beside_the_file(tmp_path, capsys):
