@@ -52,6 +52,7 @@ __all__ = [
     "MAX_NESTING_DEPTH",
     "REFUSED_FILE_KEYS",
     "DexComponentError",
+    "DexPoolError",
     "TemplateProblem",
     "attribute_problems",
     "component_file_problems",
@@ -100,6 +101,13 @@ class DexComponentError(DexError):
     Defined here, with no Dagster import, so a host can catch it, and import
     it from the package root, on an install without the ``[dagster]`` extra.
     """
+
+
+class DexPoolError(DexComponentError):
+    """A run of the Dex dbt component refused before dbt started, because the
+    orchestrator's instance does not hold the concurrency pool's limit the
+    connector or ``orchestration.pool.limit`` requires (#1753). The message
+    names the pool, the limit and the command that sets it."""
 
 
 @dataclass(frozen=True)

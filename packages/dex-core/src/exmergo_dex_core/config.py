@@ -1346,6 +1346,63 @@ class OrchestrationObservation(BaseModel):
         return lag_seconds(self.minimum_interval)
 
 
+#: How many dbt runs may write to a connector's warehouse at once, where the
+#: warehouse itself sets the number: a DuckDB file takes one writer. A connector
+#: not listed takes as many as its warehouse queues, and a project may cap that
+#: with ``orchestration.pool.limit``. Read without a connection, so an
+#: orchestrator's code location derives its pool at load (#1753).
+CONNECTOR_WRITER_LIMITS: dict[str, int] = {"duckdb": 1}
+
+
+class OrchestrationPool(BaseModel):
+    """The orchestrator's concurrency pool the project's dbt runs join.
+
+    ``name`` is the pool's name, ``dex/<connector>`` where it is left out.
+    ``limit`` is how many of the pool's runs may run dbt at once; unset, the
+    connector's own writer limit applies (one on DuckDB), else none. The limit
+    is held on the orchestrator's instance; the Dex component refuses to run
+    dbt where the instance holds none, or a larger one.
+    """
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    name: str | None = None
+    limit: int | None = None
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _check_name(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                "orchestration.pool.name is the pool's name written as text, "
+                "such as 'dex/warehouse'; leave it out for dex/<connector>"
+            )
+        name = value.strip()
+        if any(char.isspace() or not char.isprintable() for char in name):
+            raise ValueError(
+                "orchestration.pool.name holds a space or a control character; "
+                "a pool's name is typed on the command line that sets its limit, "
+                "so write it as one word, such as 'dex/warehouse'"
+            )
+        return name
+
+    @field_validator("limit", mode="before")
+    @classmethod
+    def _check_limit(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(
+                "orchestration.pool.limit is how many dbt runs may run at once, a "
+                "whole number of at least 1; leave it out for no limit"
+            )
+        return value
+
+
 class OrchestrationConfig(BaseModel):
     """Where the project's orchestration lives, and the defaults it is derived
     with.
@@ -1358,7 +1415,7 @@ class OrchestrationConfig(BaseModel):
     ``scheduled_checks_cron`` runs the checks tagged to run on a schedule rather
     than on every build. ``instance`` is the orchestrator's API and the variable
     its token is read from. ``observation`` is how often an observed source is
-    probed.
+    probed. ``pool`` is the concurrency pool the dbt runs join, and its limit.
 
     The block holds no store. What dex runs inside an orchestrator run (its
     checks and probes, which go through the cost gate) spends through the
@@ -1387,6 +1444,7 @@ class OrchestrationConfig(BaseModel):
     observation: OrchestrationObservation = Field(
         default_factory=OrchestrationObservation
     )
+    pool: OrchestrationPool = Field(default_factory=OrchestrationPool)
 
     @field_validator("vendor", mode="before")
     @classmethod
@@ -2546,6 +2604,23 @@ class DexConfig(BaseModel):
                 "project's production runs use"
             )
         self.dbt_prod_target = prod
+        return self
+
+    @model_validator(mode="after")
+    def _check_pool_limit(self) -> DexConfig:
+        """A pool limit above what the warehouse takes is refused (#1753): on
+        DuckDB, whose file takes one writer, a second concurrent dbt run fails
+        on the file's lock rather than queuing."""
+
+        writers = CONNECTOR_WRITER_LIMITS.get(self.connector)
+        limit = self.orchestration.pool.limit
+        if writers is not None and limit is not None and limit > writers:
+            raise ValueError(
+                f"orchestration.pool.limit: {limit} dbt runs at once on "
+                f"{self.connector}, whose warehouse takes {writers} "
+                f"writer{'s' if writers != 1 else ''}; "
+                f"write {writers} or leave it out"
+            )
         return self
 
 

@@ -90,6 +90,7 @@ def test_with_no_block_orchestration_is_off_and_every_default_is_the_issues():
         "scheduled_checks_cron": "0 3 * * *",
         "instance": {"url": None, "token_env": None},
         "observation": {"enabled": True, "minimum_interval": "15m"},
+        "pool": {"name": None, "limit": None},
     }
     assert orchestration.deadline_lead_seconds == 7200
     assert orchestration.observation.minimum_interval_seconds == 900
@@ -229,6 +230,65 @@ def test_the_observation_interval_takes_the_same_grammar():
     assert loaded.observation.enabled is False
     assert loaded.observation.minimum_interval == "1h"
     assert loaded.observation.minimum_interval_seconds == 3600
+
+
+# --- pool (#1753) --------------------------------------------------------------
+
+
+def test_a_pool_name_and_limit_load_as_written():
+    loaded = DexConfig.model_validate(
+        {
+            "connector": "snowflake",
+            "orchestration": {"pool": {"name": " dex/warehouse ", "limit": 4}},
+        }
+    ).orchestration.pool
+    assert (loaded.name, loaded.limit) == ("dex/warehouse", 4)
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.5, "two", True])
+def test_a_pool_limit_that_is_not_a_positive_whole_number_is_refused(limit):
+    refused = _refusal({"pool": {"limit": limit}})
+    assert "orchestration.pool.limit" in refused
+
+
+@pytest.mark.parametrize("name", ["", "   ", "dex warehouse", "dex\twarehouse", 3])
+def test_a_pool_name_that_is_not_one_word_is_refused(name):
+    refused = _refusal({"pool": {"name": name}})
+    assert "orchestration.pool.name" in refused
+
+
+def test_a_duckdb_pool_limit_above_one_writer_is_refused():
+    with pytest.raises(ValidationError) as caught:
+        DexConfig.model_validate(
+            {"connector": "duckdb", "orchestration": {"pool": {"limit": 2}}}
+        )
+    assert "takes 1 writer" in str(caught.value)
+    assert (
+        DexConfig.model_validate(
+            {"connector": "duckdb", "orchestration": {"pool": {"limit": 1}}}
+        ).orchestration.pool.limit
+        == 1
+    )
+
+
+def test_config_set_writes_a_pool_limit_and_validate_reads_it(tmp_path, capsys):
+    _repo(tmp_path)
+    rc, envelope, _ = _run(
+        capsys, tmp_path, "config", "set", "orchestration.pool.limit", "2"
+    )
+    assert envelope["status"] == "error", envelope
+    rc, envelope, _ = _run(
+        capsys,
+        tmp_path,
+        "config",
+        "set",
+        "orchestration.pool.limit",
+        "1",
+        "--confirm",
+    )
+    assert rc == 0, envelope
+    rc, envelope, _ = _run(capsys, tmp_path, "config", "validate")
+    assert rc == 0, envelope
 
 
 # --- path ---------------------------------------------------------------------

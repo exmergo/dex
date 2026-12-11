@@ -30,7 +30,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,15 +197,27 @@ def materialize(
     )
 
 
+#: The pool limits an operator sets for the fixture (#1753): the DuckDB
+#: warehouse takes one writer, and the Dex component refuses to run dbt where
+#: the instance holds no such limit for ``dex/duckdb``.
+DUCKDB_POOLS: Mapping[str, int] = {"dex/duckdb": 1}
+
+
 @contextmanager
-def persistent_instance(home: Path) -> Iterator[dg.DagsterInstance]:
+def persistent_instance(
+    home: Path, pools: Mapping[str, int] = DUCKDB_POOLS
+) -> Iterator[dg.DagsterInstance]:
     """A Dagster instance whose run history is kept under ``home``: the same
-    storage a ``dagster-webserver`` started with ``DAGSTER_HOME=home`` reads."""
+    storage a ``dagster-webserver`` started with ``DAGSTER_HOME=home`` reads.
+    ``pools`` are the concurrency limits set on it, as
+    ``dagster instance concurrency set`` sets them."""
 
     import dagster as dg
 
     home.mkdir(parents=True, exist_ok=True)
     with dg.DagsterInstance.local_temp(tempdir=str(home)) as instance:
+        for pool, limit in pools.items():
+            instance.event_log_storage.set_concurrency_slots(pool, limit)
         yield instance
 
 
