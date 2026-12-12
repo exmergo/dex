@@ -150,7 +150,9 @@ def _git_head(repo_root: Path, path: str) -> str | None:
     if done.returncode != 0:
         return None
     try:
-        return done.stdout.decode("utf-8")
+        # As Dex reads a file: universal newlines, so a blob git stored with
+        # CRLF hashes as the same text read from disk.
+        return done.stdout.decode("utf-8").replace("\r\n", "\n")
     except UnicodeDecodeError:
         return None
 
