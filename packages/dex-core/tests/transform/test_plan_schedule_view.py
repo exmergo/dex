@@ -548,6 +548,14 @@ def test_a_cron_restricting_both_days_ticks_on_either():
     assert only == {"2027-02-01"}
 
 
+def test_a_range_ticks_on_every_day_it_spans():
+    # 2027-02-01 is a Monday: Monday to Friday is five ticks, never one.
+    week = (_utc(2027, 2, 1), _utc(2027, 2, 8))
+    days = [t.day for t in view.ticks("0 5 * * 1-5", "UTC", *week)]
+    assert days == [1, 2, 3, 4, 5]
+    assert [t.day for t in view.ticks("0 5 1-3 * *", "UTC", *week)] == [1, 2, 3]
+
+
 def test_names_and_a_sunday_written_seven_read_as_numbers():
     window = (_utc(2027, 2, 1), _utc(2027, 2, 15))
     assert list(view.ticks("0 5 * FEB MON-FRI", "UTC", *window)) == list(
