@@ -265,7 +265,10 @@ class Unverified(BaseModel):
     ``unattributed_high_finding`` (a high-severity finding on a model the
     plan edited that no baseline places before the plan) or
     ``downstream_population_changed`` (an unedited model below the plan's edits
-    whose rows or keys moved with nothing recording that population, #1231).
+    whose rows or keys moved with nothing recording that population, #1231),
+    or, on a build through Dagster (#1726), ``orchestration_disagrees`` (its
+    events and dbt's run results tell a model apart) or
+    ``orchestration_not_built`` (a selected model the run did not build).
     """
 
     model: str
@@ -419,6 +422,41 @@ class ImpactSummary(BaseModel):
     reason_code: str | None = None
 
 
+class OrchestrationModel(BaseModel):
+    """One selected model, as a build through Dagster ran it (#1726).
+
+    ``status`` is ``built`` (Dagster materialized it and the run's dbt says
+    ``success``), ``skipped``, ``failed``, ``not_run``, ``not_an_asset`` (no
+    asset stands for it, such as an ephemeral model) or ``disagrees`` (Dagster's
+    events and dbt's run results tell it apart). ``blocking_failed`` names each
+    blocking check that failed on it, by its dbt test's name.
+    """
+
+    model: str
+    status: str
+    checks_passed: int = 0
+    blocking_failed: list[str] = Field(default_factory=list)
+
+
+class OrchestrationSummary(BaseModel):
+    """What a build through Dagster did, in codes, counts and manifest names
+    (#1726): the mode it ran in (``dev_build`` as the run's materializations,
+    else its stored tag, say it; ``mixed`` or ``unproven`` where they do not),
+    the run's state (``succeeded``, ``failed``,
+    ``interrupted``, ``timed_out`` or ``not_run``), and a record per selected
+    model. ``agrees`` is false where a materialization and the run's dbt results
+    disagree about a model. ``counts`` keeps every status however many models
+    the budget leaves named."""
+
+    mode: str
+    run: str
+    selected: int = 0
+    materialized: int = 0
+    agrees: bool = True
+    counts: dict[str, int] = Field(default_factory=dict)
+    models: list[OrchestrationModel] = Field(default_factory=list)
+
+
 class BuildCompletion(BaseModel):
     """The bounded lead of a build payload. See the module docstring."""
 
@@ -438,6 +476,8 @@ class BuildCompletion(BaseModel):
     obligations: Obligations = Field(default_factory=Obligations)
     refactor_comparison: list[ComparisonState] | None = None
     cold: ColdSummary | None = None
+    #: A build that went through Dagster (#1726); absent on every other build.
+    orchestration: OrchestrationSummary | None = None
     details: list[str] = Field(default_factory=lambda: list(_DETAILS))
     elided: dict[str, int] = Field(default_factory=dict)
 
@@ -1025,6 +1065,7 @@ def summarize_completion(
     repair: Mapping[str, Any] | None = None,
     population_accepted: Mapping[str, Any] | None = None,
     unchecked_tests: Mapping[str, str] | None = None,
+    orchestration: Mapping[str, Any] | None = None,
     budget: int = COMPLETION_BUDGET_BYTES,
 ) -> BuildCompletion:
     """Reduce a build's evidence to the bounded block that leads its payload.
@@ -1121,9 +1162,26 @@ def summarize_completion(
     completion.obligations.repair = (
         _repair_obligations(repair, evidence, graph, verification, cold) or None
     )
+    completion.orchestration = _orchestration_summary(orchestration)
     completion.unverified = (
         _unverified(completion, comparisons, verification, evidence) or None
     )
+    if completion.orchestration is not None:
+        disagreeing = [
+            Unverified(model=m.model, reason="orchestration_disagrees")
+            for m in completion.orchestration.models
+            if m.status == "disagrees"
+        ]
+        # A selected model the run did not build leaves the change unfinished
+        # however dbt exited: a schedule-only plan's deliverables are
+        # undetermined, so this is where its models are held to it.
+        disagreeing += [
+            Unverified(model=m.model, reason="orchestration_not_built", detail=m.status)
+            for m in completion.orchestration.models
+            if m.status in _ORCHESTRATION_UNBUILT
+        ]
+        if disagreeing:
+            completion.unverified = [*(completion.unverified or []), *disagreeing]
     if completion.unverified and completion.outcome == BuildOutcome.VALIDATED.value:
         completion.outcome = BUILT_UNVERIFIED
     if prerequisites:
@@ -1134,6 +1192,47 @@ def summarize_completion(
         completion.details = [*completion.details, "data.offer"]
     _fit(completion, budget)
     return completion
+
+
+#: The order a build through Dagster lists its models in: what is not done
+#: first, so a cut to the budget keeps it (#1726).
+_ORCHESTRATION_ORDER = {
+    "disagrees": 0,
+    "failed": 1,
+    "skipped": 2,
+    "not_run": 3,
+    "not_an_asset": 4,
+    "built": 5,
+}
+
+
+#: The statuses of a selected model the run did not build.
+_ORCHESTRATION_UNBUILT = frozenset({"failed", "skipped", "not_run"})
+
+
+def _orchestration_summary(
+    record: Mapping[str, Any] | None,
+) -> OrchestrationSummary | None:
+    """The ``orchestration`` block of a build through Dagster, its models
+    ordered unfinished first, every status counted."""
+
+    if not record:
+        return None
+    models = [
+        OrchestrationModel.model_validate(m)
+        for m in record.get("models") or []
+        if isinstance(m, Mapping)
+    ]
+    models.sort(key=lambda m: (_ORCHESTRATION_ORDER.get(m.status, 0), m.model))
+    return OrchestrationSummary(
+        mode=str(record.get("mode") or ""),
+        run=str(record.get("run") or ""),
+        selected=int(record.get("selected") or 0),
+        materialized=int(record.get("materialized") or 0),
+        agrees=bool(record.get("agrees", True)),
+        counts=dict(sorted(Counter(m.status for m in models).items())),
+        models=models,
+    )
 
 
 def _conversion_obligations(
@@ -1664,6 +1763,9 @@ def _fit(completion: BuildCompletion, budget: int) -> None:
             _NAMES,
             "assurance.unchecked_tests",
         )
+    if completion.orchestration is not None:
+        # The counts stay whole; the records, unfinished first, are cut (#1726).
+        cap_list(completion.orchestration, "models", _NAMES, "orchestration.models")
     completion.elided = dict(elided)
     if completion.size() <= budget:
         return
@@ -1731,6 +1833,19 @@ def _fit(completion: BuildCompletion, budget: int) -> None:
         cap_list(
             completion.deliverables, "blocked", max(keep, 1), "deliverables.blocked"
         )
+        if completion.orchestration is not None:
+            cap_list(
+                completion.orchestration,
+                "models",
+                max(keep, 1),
+                "orchestration.models",
+            )
+            for model in completion.orchestration.models:
+                if len(model.blocking_failed) > max(keep, 1):
+                    elided["orchestration.blocking_failed"] += len(
+                        model.blocking_failed
+                    ) - max(keep, 1)
+                    model.blocking_failed = model.blocking_failed[: max(keep, 1)]
         if completion.refactor_comparison is not None:
             cap_list(completion, "refactor_comparison", keep, "refactor_comparison")
         if completion.cold is not None:

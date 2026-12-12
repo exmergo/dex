@@ -35,6 +35,10 @@ name: Orchestration
 #     orchestration_probe.py, which order the rows, list the orphans and a
 #     trigger outside its window, and price the probes of the schedule the
 #     fixture's plans derive (#1724);
+#   - transform/orchestration_build.py, which decides which builds go through
+#     Dagster, what they select and what data.completion says of the run, and
+#     dagster/dev_build.py (under dagster/ above), which loads and runs it
+#     (#1726);
 #   - demo/: the warehouse and dbt project the fixture is built from;
 #   - config.py, which reads the orchestration block the fixture writes;
 #   - maintain/dagster_runs.py, the run-history reader (#1731), and readings.py,
@@ -74,6 +78,7 @@ on:
       - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_schedule_view.py"
       - "packages/dex-core/src/exmergo_dex_core/transform/probe_cost.py"
       - "packages/dex-core/src/exmergo_dex_core/orchestration_probe.py"
+      - "packages/dex-core/src/exmergo_dex_core/transform/orchestration_build.py"
       - "packages/dex-core/src/exmergo_dex_core/graph_check.py"
       - "packages/dex-core/src/exmergo_dex_core/demo/**"
       - "packages/dex-core/src/exmergo_dex_core/config.py"
@@ -101,7 +106,9 @@ jobs:
   fixture:
     name: orchestration fixture (DuckDB)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Builds through Dagster (#1726) run dbt for real, each in its own copy of
+    # the fixture.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: packages/dex-core

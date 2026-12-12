@@ -646,6 +646,26 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      what verification
                                      ran and suppressed, the declared obligations by status, and where the
                                      full evidence is, so a truncated read still has the answer.
+                                     A plan that touched orchestration (orchestration.vendor set, an
+                                     orchestration_yml edit) builds through Dagster (#1726): after
+                                     assert_dev_target, --cold-deps, a missing [dagster] extra and an
+                                     ejected, plain-dbt or component-less code location are refused
+                                     before anything is built or Dagster imported; pricing and the
+                                     handshake are a dbt build's; then Dex loads the code location in
+                                     the component's dev_build mode on the dev target, in its own
+                                     process on an ephemeral instance, and materializes the models
+                                     the plan edits and those whose schedule entry it adds or
+                                     changes, narrowed by --select (a --select naming none of them is
+                                     refused). data.completion.orchestration then holds the mode
+                                     (dev_build, read from each materialization's dex/load_mode), the
+                                     run's state, counts, and one record per model (built, skipped,
+                                     failed, not_run, not_an_asset, disagrees; the checks passed and
+                                     the blocking checks failed); a disagreement between Dagster's
+                                     events and dbt's run results is built_unverified
+                                     (orchestration_disagrees), and a selected model the run did not
+                                     build is built_unverified too (orchestration_not_built); a team's
+                                     own asset check and include_metadata do not run. See
+                                     references/orchestration.md.
                                      With --verify and a plan carrying a toggle (#1113),
                                      data.verification.toggle judges the built relations' columns from
                                      metadata at the value this build gave the flag: every model when
@@ -2223,7 +2243,10 @@ default, or a filter or operator after it is refused. A key naming a location
   was ready, an undeclared population change apply did not accept, or a
   high-severity finding the plan introduced (or, with no baseline, one on a
   model it edited), or an unedited model below the plan's edits whose rows or
-  keys moved with nothing recording that population (#1231). It is set on
+  keys moved with nothing recording that population (#1231), or, on a build
+  through Dagster, a model Dagster's materializations and dbt's run results
+  disagree about (`orchestration_disagrees`) or did not build
+  (`orchestration_not_built`, #1726). It is set on
   `data.outcome` and `data.completion.outcome`;
   `data.evidence.outcome` keeps `validated`, since a host recomputes that one
   from the evidence alone. `data.evidence` is where the
