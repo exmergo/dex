@@ -181,14 +181,17 @@ class ScheduleEntry:
 
 @dataclass(frozen=True)
 class Job:
-    """A scheduled job the file names. Read and checked here; what runs it
-    arrives with the scheduled-checks job (#1725)."""
+    """A scheduled job the file names (#1725): the Dex component builds a job of
+    the held-out checks its ``select`` reaches
+    (:mod:`exmergo_dex_core.check_cadence`) and a schedule on its ``cron`` in its
+    ``tz``. ``line`` is where the file writes it."""
 
     name: str
     cron: str
     tz: str
     select: str
     text: str
+    line: int = 0
 
 
 @dataclass(frozen=True)
@@ -676,6 +679,7 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
         raise ScheduleFileError(f"{SCHEDULE_FILE}: `jobs` is a list of jobs")
     found: list[Job] = []
     names: set[str] = set()
+    exact: set[str] = set()
     for index, item in enumerate(raw):
         node = nodes[index] if index < len(nodes) else None
         line, text = _as_written(node, lines)
@@ -689,9 +693,21 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
             )
         label = f"job {name}"
         _refuse_unknown(item, _JOB_KEYS, label)
-        if name in names:
-            raise ScheduleFileError(f"{SCHEDULE_FILE}: {label} is named twice")
-        names.add(name)
+        if name.startswith("__"):
+            # Dagster's own jobs (its implicit `__ASSET_JOB`) take this prefix.
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label}: a name beginning with '__' is one "
+                "Dagster reserves for its own jobs"
+            )
+        if name.casefold() in names:
+            # Case alone does not tell two jobs apart to a reader, or to a
+            # file system that folds case.
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label} is named twice"
+                + ("" if name in exact else ", differing only by case")
+            )
+        names.add(name.casefold())
+        exact.add(name)
         for key in ("cron", "tz", "select"):
             if item.get(key) is None:
                 raise ScheduleFileError(f"{SCHEDULE_FILE}: {label} needs a {key}")
@@ -699,13 +715,36 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
             raise ScheduleFileError(
                 f"{SCHEDULE_FILE}: {label}: `select` is a dbt selection, as text"
             )
+        if not item["select"].strip():
+            # An empty selection is no selection: dbt would read it as every
+            # node.
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label}: `select` is empty; name what the job "
+                "runs (for example 'tag:dex_scheduled')"
+            )
+        tz = _tz(label, "tz", item["tz"])
+        listed = _listed_zone_problem(tz)
+        if listed is not None:
+            raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: tz: {listed}")
         found.append(
             Job(
                 name=name,
                 cron=_cron(label, "cron", item["cron"]),
-                tz=_tz(label, "tz", item["tz"]),
+                tz=tz,
                 select=item["select"],
                 text=text,
+                line=line,
             )
         )
     return tuple(found)
+
+
+def _listed_zone_problem(tz: str) -> str | None:
+    """Why a job's zone is not written as the IANA database lists it, or
+    ``None``: ``europe/rome`` names a zone on a disk that folds case and none on
+    one that does not, so a job's schedule would run on one host and refuse on
+    another."""
+
+    from .orchestration_derivation import zone_problem
+
+    return zone_problem(tz)

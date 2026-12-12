@@ -17,8 +17,8 @@ what a reviewer of the plan needs beside the entries:
   runs it when such a model's condition does. A model with no entry, an entry
   whose trigger is ``none``, or a ``downstream`` entry with no ``on_cron``
   entry below it is an orphan, with a warning naming the declaration that
-  would schedule it. The file's ``jobs`` reach no model, since the component
-  applies none in this release. A source is never an orphan: nothing
+  would schedule it. The file's ``jobs`` reach no model: a job runs checks
+  alone (#1725). A source is never an orphan: nothing
   materializes a source, and one that is not observed is already said by the
   derivation's notes and the divergences.
 - **A trigger outside its window** (``reason: outside_window`` under
@@ -261,6 +261,21 @@ def written_by_payload(
         path=path,
         now=settings.now,
         hand_kept=hand_kept,
+    )
+    # Not derived over, so the file's job stands as written: one the settings
+    # have moved past since the last plan wrote it is said (#1725).
+    from . import orchestration_jobs_plan as jobs_plan
+    from .declarations import post_change_files
+
+    job = jobs_plan.derived_job(engine)
+    rows, said = jobs_plan.left_behind(
+        text, job, jobs_plan.reference_jobs(engine, path)
+    )
+    warnings.extend(said)
+    warnings.extend(
+        jobs_plan.report_jobs(
+            engine, report, rows, post_change_files(view, edits), now=settings.now
+        )
     )
     return ScheduleOutcome(edit=None, report=report, warnings=warnings)
 

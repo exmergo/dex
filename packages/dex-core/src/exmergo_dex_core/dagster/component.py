@@ -25,10 +25,19 @@ What it applies, per entry the schedule file holds
 - ``none``: no condition.
 - ``freshness``: ``FreshnessPolicy.cron`` for ``materialized_by``, in the
   entry's zone, and ``FreshnessPolicy.time_window`` for ``materialized_within``.
-- every dbt test's check is blocking exactly when the test's severity is
-  ``error``, so the ``all_deps_blocking_checks_passed()`` in a child's
-  ``on_cron`` stops the child after the test fails, and a ``warn`` test never
-  does.
+- every dbt test's check is blocking exactly when the test's severity reads
+  as ``error`` (:func:`~exmergo_dex_core.check_cadence.blocks`, the rule
+  ``dbt_tests`` reads a severity by), so the ``all_deps_blocking_checks_passed()``
+  in a child's ``on_cron`` stops the child after the test fails, and a ``warn``
+  test never does; a test Dex marks as a monitor (the ``dex_monitor`` tag or
+  the ``meta.dex.monitor`` marker) never blocks, whatever its severity (#1725).
+
+Per ``jobs:`` entry (#1725, :mod:`.ejected`): a Dagster job of the
+held-out checks its ``select`` reaches (``dex_scheduled`` tests and monitors,
+:mod:`~exmergo_dex_core.check_cadence`) and a schedule running it on the
+entry's cron in its zone. A materializing run excludes every held-out test
+from its ``dbt build``, so a held-out test runs only in a job, and a job runs
+checks alone, so it never materializes a model.
 
 On every node, entry or not (#1752): ``meta.owner`` (an email or
 ``team:<name>``, or a list) becomes its owners, and with ``group_by_folder:
@@ -97,6 +106,7 @@ from ..orchestration_schedule import (
     ScheduleFile,
     read_schedule,
 )
+from ..check_cadence import blocks
 from ..orchestration_templates import (
     ENV_TEMPLATE_ATTRIBUTES,
     MAX_EXPANDED_VALUES,
@@ -114,7 +124,13 @@ from ..session_cap import (
     parse_session_ceiling_cap,
 )
 from ..values_free import ResultMode
-from .ejected import Ownership
+from .ejected import (
+    Ownership,
+    Placement,
+    build_jobs,
+    materialization_args,
+    placement,
+)
 from .reader import CheckTarget
 from .sensor import Diagnoser, diagnosis_sensor, sensor_name
 
@@ -584,6 +600,15 @@ class DexDbtProjectComponent(DbtProjectComponent):
         with _job_environment(context.run_id):
             yield from super().execute(context, dbt)
 
+    def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:
+        """The dbt arguments, with the held-out tests excluded from a run that
+        materializes (#1725): they run only in a ``jobs:`` entry's job."""
+
+        return [
+            *super().get_cli_args(context),
+            *materialization_args(context, getattr(self, "_placement", None)),
+        ]
+
     def _stamp_commit(self, context: dg.AssetExecutionContext) -> None:
         if COMMIT_TAG in context.run.tags:
             return
@@ -794,8 +819,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
         if spec is None:
             return None
         test = manifest.get("nodes", {}).get(unique_id, {})
-        severity = str(test.get("config", {}).get("severity") or "error")
-        return spec._replace(blocking=severity.lower() == "error")
+        return spec._replace(blocking=blocks(test))
 
     def build_defs_from_state(
         self, context: dg.ComponentLoadContext, state_path: Path | None
@@ -804,6 +828,21 @@ class DexDbtProjectComponent(DbtProjectComponent):
         manifest = validate_manifest(project.manifest_path)
         self._applied = self._apply(manifest, project)
         definitions = super().build_defs_from_state(context, state_path)
+        self._placement: Placement = placement(definitions, manifest)
+        self._jobs_built = build_jobs(
+            self._schedule_file, manifest, self._placement, project=project
+        )
+        unscheduled = set(self._placement.held_out) - {
+            test for job in self._jobs_built for test in job.tests
+        }
+        if unscheduled:
+            _LOG.warning(
+                "%d held-out test(s) are reached by no job in %s, so they run "
+                "nowhere; the graph file lists them under "
+                "scheduled_checks.unscheduled",
+                len(unscheduled),
+                Path(self.schedule).name,
+            )
         self._write_graph(definitions, manifest, project)
         diagnoser = Diagnoser(
             engine=self._diagnosis_engine,
@@ -811,9 +850,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
             targets=_check_targets(definitions, manifest),
         )
         name = sensor_name((manifest.get("metadata") or {}).get("project_name"))
+        built = [job for job in self._jobs_built if job.built]
         return dg.Definitions.merge(
             definitions,
-            dg.Definitions(sensors=[diagnosis_sensor(diagnoser, name=name)]),
+            dg.Definitions(
+                sensors=[diagnosis_sensor(diagnoser, name=name)],
+                jobs=[job.definition for job in built],
+                schedules=[job.schedule for job in built],
+            ),
         )
 
     def _diagnosis_engine(self) -> "DexEngine":
@@ -919,6 +963,29 @@ class DexDbtProjectComponent(DbtProjectComponent):
             "assets": sorted(assets, key=lambda a: a["key"]),
             "sources": sorted(sources, key=lambda s: s["key"]),
             "jobs": [job.text for job in self._schedule_file.jobs],
+            # Where each held-out test runs, and what each job holds (#1725).
+            "scheduled_checks": self._scheduled_checks_record(manifest),
+        }
+
+    def _scheduled_checks_record(self, manifest: Mapping[str, Any]) -> dict[str, Any]:
+        where: Placement | None = getattr(self, "_placement", None)
+        if where is None:
+            return {"held_out": [], "not_checks": [], "jobs": []}
+        jobs = getattr(self, "_jobs_built", [])
+        reached = {test for job in jobs for test in job.tests}
+        return {
+            "held_out": [
+                {
+                    "unique_id": unique_id,
+                    "check": key.to_user_string(),
+                    "in_jobs": sorted(j.job.name for j in jobs if unique_id in j.tests),
+                }
+                for unique_id, key in where.held_out.items()
+            ],
+            # A held-out test no job reaches runs nowhere: said, never silent.
+            "unscheduled": sorted(set(where.held_out) - reached),
+            "not_checks": list(where.not_checks),
+            "jobs": [job.record() for job in jobs],
         }
 
     def _write_graph(

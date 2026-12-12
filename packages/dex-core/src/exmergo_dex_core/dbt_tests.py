@@ -182,9 +182,20 @@ def generic_test_name(test: dict[str, Any]) -> str:
 
 
 def test_severity(test: dict[str, Any]) -> str:
-    """The configured severity, lowercased: dbt writes ``ERROR`` by default."""
+    """The configured severity, lowercased: dbt writes ``ERROR`` by default.
 
-    severity = str((test.get("config") or {}).get("severity") or "error").lower()
+    The one rule for a severity (#1725), which the Dex component's checks block
+    by too (:func:`~exmergo_dex_core.check_cadence.blocks`): ``warn`` in any
+    case, padded or not, is ``warn``; anything else, absent, blank, or a value
+    dbt does not know (dbt refuses one at parse, so only a file read before dbt
+    renders it holds one), is dbt's own default, ``error``. Read as ``error``
+    rather than as not blocking, since a check that wrongly blocks stops a child
+    until someone looks, while one that wrongly does not lets it build on rows
+    a failed test flagged.
+    """
+
+    severity = str((test.get("config") or {}).get("severity") or "error")
+    severity = severity.strip().lower()
     return severity if severity in {"error", "warn"} else "error"
 
 

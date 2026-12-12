@@ -13,11 +13,28 @@ What the copy applies is what :class:`~.component.DexDbtProjectComponent`
 applies, read from the same ``dex_schedule.yml`` through the same reader
 (:func:`exmergo_dex_core.orchestration_schedule.read_schedule`): the conditions,
 the freshness policies, the blocking checks, the owners and groups
-(:class:`Ownership`, #1752), the commit stamp and the run named to dbt. The
-schedule file stays Dex's, so the copy imports its reader, and the error its
-refusals are, and nothing else from Dex.
+(:class:`Ownership`, #1752), the commit stamp and the run named to dbt, and the
+scheduled-checks split (#1725): the held-out tests excluded from a run that
+materializes, and each ``jobs:`` entry as a job of checks with its schedule.
+The schedule file stays Dex's, so the copy imports its reader, the error its
+refusals are, and the rule that says where a test runs and whether its check
+blocks (:mod:`exmergo_dex_core.check_cadence`), and nothing else from Dex.
 
-The component imports :class:`Ownership` from here, so the two apply one rule.
+The component imports :class:`Ownership` and the scheduled-checks split from
+here, so the two apply one rule.
+
+**The scheduled-checks split** (#1725). A run that materializes any asset runs
+dbt with the held-out tests (``dex_scheduled``, monitors) excluded, by their
+fully qualified names, beside whatever the run selected; dagster-dbt folds a
+runtime ``--exclude`` into the run's own selection. A held-out check such a run
+selected anyway (a launch from the UI selects every check of an asset) gets no
+result in it. Each ``jobs:`` entry is a Dagster job of checks only and a
+schedule running it on the entry's cron in its zone, running by default. Its
+checks are the held-out ones its ``select`` reaches, read with dbt's own
+selection over the manifest: a model, seed or snapshot it reaches, and a test
+the materialization runs, are left out and counted, so a job never
+materializes anything. A job that reaches no check is not built, nor its
+schedule, and the load says so.
 """
 
 # ejected: begins
@@ -26,7 +43,8 @@ import os
 import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -37,10 +55,13 @@ from dagster_dbt import (
     DbtCliResource,
     DbtProject,
 )
+from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 
+from exmergo_dex_core.check_cadence import blocks, held_out, runs_per_day
 from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.orchestration_schedule import (
     SCHEDULE_FILE,
+    Job,
     ScheduleEntry,
     ScheduleFile,
 )
@@ -231,8 +252,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
         if spec is None:
             return None
         test = manifest.get("nodes", {}).get(unique_id, {})
-        severity = str(test.get("config", {}).get("severity") or "error")
-        return spec._replace(blocking=severity.lower() == "error")
+        # A monitor never blocks; any other test blocks at error severity (#1725).
+        return spec._replace(blocking=blocks(test))
 
     def applied(
         self, manifest: Mapping[str, Any], project: DbtProject | None
@@ -477,13 +498,222 @@ def job_environment(run_id: str) -> Iterator[None]:
 
 
 def run_dbt(
-    context: dg.AssetExecutionContext, dbt: DbtCliResource, commit: str | None
+    context: dg.AssetExecutionContext,
+    dbt: DbtCliResource,
+    commit: str | None,
+    where: "Placement | None" = None,
 ) -> Iterator[Any]:
-    """`dbt build` for the selected assets, as the Dex component runs it."""
+    """`dbt build` for the selected assets, as the Dex component runs it: the
+    held-out tests excluded where the run materializes (#1725)."""
 
     stamp_commit(context, commit)
     with job_environment(context.run_id):
-        yield from dbt.cli(["build"], context=context).stream()
+        yield from dbt.cli(
+            ["build", *materialization_args(context, where)], context=context
+        ).stream()
+
+
+# --- the scheduled-checks split (#1725) ------------------------------------------
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where each dbt test the component turned into a check runs.
+
+    ``held_out`` maps each held-out test's ``unique_id`` to its check key;
+    ``exclude`` is the dbt selection a materialization excludes them by (each
+    test's fully qualified name); ``not_checks`` lists each test carrying a
+    held-out tag that is not a check, and so runs where dbt runs it.
+    """
+
+    held_out: Mapping[str, dg.AssetCheckKey]
+    exclude: tuple[str, ...]
+    not_checks: tuple[str, ...]
+
+
+def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Placement:
+    """The held-out checks among ``definitions``' dbt checks."""
+
+    nodes = manifest.get("nodes") or {}
+    checks: dict[str, dg.AssetCheckKey] = {}
+    for assets_def in definitions.assets or ():
+        if not isinstance(assets_def, dg.AssetsDefinition):
+            continue
+        for spec in assets_def.check_specs:
+            test = spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
+            if isinstance(test, str) and test in nodes:
+                checks[test] = spec.key
+    held = {
+        unique_id: key
+        for unique_id, key in sorted(checks.items())
+        if held_out(nodes[unique_id])
+    }
+    exclude = tuple(
+        sorted(
+            ".".join(str(part) for part in nodes[unique_id].get("fqn") or ())
+            or str(nodes[unique_id].get("name"))
+            for unique_id in held
+        )
+    )
+    not_checks = tuple(
+        sorted(
+            unique_id
+            for unique_id, node in nodes.items()
+            if node.get("resource_type") in ("test", "unit_test")
+            and unique_id not in checks
+            and held_out(node)
+        )
+    )
+    return Placement(held_out=held, exclude=exclude, not_checks=not_checks)
+
+
+def schedule_name(job: str) -> str:
+    """The schedule running ``job``."""
+
+    return f"{job}_schedule"
+
+
+@dataclass(frozen=True)
+class JobBuilt:
+    """One ``jobs:`` entry as the component applied it, for the graph file."""
+
+    job: Job
+    checks: tuple[dg.AssetCheckKey, ...]
+    tests: tuple[str, ...]
+    left_out: Mapping[str, int] = field(default_factory=dict)
+    definition: Any = None
+    schedule: Any = None
+    never_fires: bool = False
+
+    @property
+    def built(self) -> bool:
+        return self.definition is not None
+
+    def record(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.job.name,
+            "text": self.job.text,
+            "built": self.built,
+            "schedule": schedule_name(self.job.name) if self.built else None,
+            "cron": self.job.cron,
+            "tz": self.job.tz,
+            "tests": list(self.tests),
+            "left_out": dict(sorted(self.left_out.items())),
+            "never_fires": self.never_fires,
+        }
+        if not self.built:
+            out["reason"] = "reaches_no_check"
+        return out
+
+
+def build_jobs(
+    schedule: ScheduleFile,
+    manifest: Mapping[str, Any],
+    where: Placement,
+    *,
+    project: Any,
+    now: datetime | None = None,
+) -> list[JobBuilt]:
+    """Each ``jobs:`` entry of ``schedule`` as a job of the held-out checks its
+    ``select`` reaches, with its schedule. A ``select`` dbt cannot read refuses
+    the load, naming the job."""
+
+    from dagster_dbt.utils import select_unique_ids
+
+    nodes = manifest.get("nodes") or {}
+    built: list[JobBuilt] = []
+    for job in schedule.jobs:
+        try:
+            reached = set(select_unique_ids(job.select, "", "", project, manifest))
+        except Exception as error:
+            raise ScheduleRefusedError(
+                f"{SCHEDULE_FILE}: job {job.name} (line {job.line}): dbt cannot "
+                f"read its select ({type(error).__name__})"
+            ) from None
+        tests = sorted(u for u in reached if u in where.held_out)
+        left_out: dict[str, int] = {}
+        for unique_id in reached:
+            if unique_id in where.held_out:
+                continue
+            node = nodes.get(unique_id) or (manifest.get("sources") or {}).get(
+                unique_id
+            )
+            kind = str((node or {}).get("resource_type") or "other")
+            if kind in ("test", "unit_test"):
+                kind = (
+                    "test_not_a_check"
+                    if unique_id in where.not_checks
+                    else "test_run_by_materialization"
+                )
+            left_out[kind] = left_out.get(kind, 0) + 1
+        never = runs_per_day(job.cron, job.tz, now or datetime.now(UTC)) == 0
+        if never:
+            _LOG.warning(
+                "%s: job %s runs on '%s' in %s, which never fires in the coming "
+                "year; its schedule is built and never ticks",
+                SCHEDULE_FILE,
+                job.name,
+                job.cron,
+                job.tz,
+            )
+        checks = tuple(where.held_out[u] for u in tests)
+        if not checks:
+            _LOG.warning(
+                "%s: job %s reaches no held-out check (select '%s'), so it is not "
+                "built: a job of no checks would run nothing on every tick",
+                SCHEDULE_FILE,
+                job.name,
+                job.select,
+            )
+            built.append(
+                JobBuilt(
+                    job=job,
+                    checks=(),
+                    tests=(),
+                    left_out=left_out,
+                    never_fires=never,
+                )
+            )
+            continue
+        try:
+            definition = dg.define_asset_job(
+                name=job.name, selection=dg.AssetSelection.checks(*checks)
+            )
+            trigger = dg.ScheduleDefinition(
+                name=schedule_name(job.name),
+                job=definition,
+                cron_schedule=job.cron,
+                execution_timezone=job.tz,
+                default_status=dg.DefaultScheduleStatus.RUNNING,
+            )
+        except Exception as error:  # Dagster's own name or cron refusal
+            raise ScheduleRefusedError(
+                f"{SCHEDULE_FILE}: job {job.name} (line {job.line}): Dagster "
+                f"refuses it: {error}"
+            ) from None
+        built.append(
+            JobBuilt(
+                job=job,
+                checks=checks,
+                tests=tuple(tests),
+                left_out=left_out,
+                definition=definition,
+                schedule=trigger,
+                never_fires=never,
+            )
+        )
+    return built
+
+
+def materialization_args(context: Any, where: "Placement | None") -> list[str]:
+    """The ``--exclude`` a run adds: the held-out tests, where the run
+    materializes any asset; nothing for a run of checks alone (a job's)."""
+
+    if where is None or not where.exclude:
+        return []
+    if not context.selected_asset_keys:
+        return []
+    return ["--exclude", " ".join(where.exclude)]
 
 
 # ejected: ends
