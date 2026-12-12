@@ -317,11 +317,37 @@ def test_many_openings_one_closing_closes_are_read_in_linear_time():
     # One `}}` closes every opening: each opening is matched in place, never
     # by copying the rest of the span (#1785 and #1787, CodeRabbit's third
     # pass). A copy per opening takes seconds here.
-    attributes = {"target": "{{" * 262_144 + "}}"}
-    problems = _quick(lambda: attribute_problems(attributes))
-    assert len(problems) == 262_144
+    class TrackedText(str):
+        def __new__(cls, value):
+            instance = super().__new__(cls, value)
+            instance.copied_chars = 0
+            instance.searched_chars = 0
+            return instance
+
+        def __getitem__(self, key):
+            result = super().__getitem__(key)
+            if isinstance(key, slice):
+                self.copied_chars += len(result)
+            return result
+
+        def find(self, sub, start=None, end=None):
+            found = super().find(sub, start, end)
+            if sub == "}}":
+                low, high, _ = slice(start, end).indices(len(self))
+                stop = high if found < 0 else found + len(sub)
+                self.searched_chars += max(0, stop - low)
+            return found
+
+    depth = 2_048
+    text = TrackedText("{{" * depth + "}}")
+    attributes = {"target": text}
+    problems = attribute_problems(attributes)
+    assert len(problems) == depth
     assert set(problems) == {TemplateProblem("target", "not_allowed")}
-    assert _quick(lambda: without_allowed_templates(attributes)) == attributes
+    assert without_allowed_templates(attributes) == attributes
+    budget = 4 * len(text)
+    assert text.copied_chars <= budget
+    assert 0 < text.searched_chars <= budget
 
 
 def test_closed_and_unclosed_templates_keep_their_verdicts():
