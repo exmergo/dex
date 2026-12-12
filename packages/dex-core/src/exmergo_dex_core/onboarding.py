@@ -313,7 +313,11 @@ def initialize(
     """
 
     require_allowed(engine.result_mode, "init")
-    from .transform.init import VALID_CONNECTORS, prepare_project, sanitize_project_name
+    from .transform.init import (
+        VALID_CONNECTORS,
+        normalize_project_name,
+        prepare_project,
+    )
 
     root = Path(engine.require_repo_root("initializing a project")).resolve()
     if not root.is_dir():
@@ -354,7 +358,7 @@ def initialize(
     if project_dir and not (root / selected / "dbt_project.yml").is_file():
         raise RequestError("--project-dir must name an existing dbt project")
     if name and name not in {".", "./"}:
-        requested = sanitize_project_name(name)
+        requested = normalize_project_name(name)
         if requested in facts["projects"]:
             selected = requested
     mode = (
@@ -397,7 +401,11 @@ def initialize(
                 }
             )
             return result
-        if name and name not in {".", "./"} and sanitize_project_name(name) != selected:
+        if (
+            name
+            and name not in {".", "./"}
+            and normalize_project_name(name) != selected
+        ):
             raise RequestError(
                 f"existing project {selected} differs from requested {name}; "
                 "adopt it with --project-dir or use a separate repository"
