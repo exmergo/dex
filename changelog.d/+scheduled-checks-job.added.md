@@ -4,8 +4,8 @@ job.** In a Dagster orchestration project, the Dex component leaves the
 a `transform build` dev build through Dagster included, each excluded by a
 selector that reaches that test alone, and builds a job of checks, with its
 schedule, from each `jobs:` entry of `dex_schedule.yml`, named in Dagster
-after the entry and the dbt project
-(`dex_scheduled_checks_<project>`, and `_schedule` after it), so two
+after the entry, the dbt project and a digest of the two
+(`dex_scheduled_checks_<project>_<digest>`, and `_schedule` after it), so two
 components in one code location load together. A job runs checks alone, so
 it never materializes a model,
 whatever its `select` reaches; one that reaches no held-out check is not built,

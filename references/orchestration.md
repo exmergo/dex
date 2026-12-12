@@ -953,14 +953,18 @@ it does today.
 
 **The job.** Each `jobs:` entry is a Dagster job of checks only and a schedule
 running it on the entry's `cron` in its `tz`, running by default as the
-diagnosis sensor does. Dagster's names carry the dbt project, as the sensor's
-do, so two components in one code location never build two jobs of one name:
-the job is `<name>_<dbt project>` and its schedule
-`<name>_<dbt project>_schedule` (the derived entry on a project named
-`analytics`: `dex_scheduled_checks_analytics` and
-`dex_scheduled_checks_analytics_schedule`). A project name Dagster would
-refuse is normalized and given a digest of the name as written. The entry's
-`name` in `dex_schedule.yml` stays as written. Its checks are the held-out ones its
+diagnosis sensor does. Dagster's names carry the dbt project and a digest of
+the entry's name and the project together, so two components in one code
+location never build two jobs of one name: the job is
+`<name>_<dbt project>_<digest>` and its schedule
+`<name>_<dbt project>_<digest>_schedule`, where each run of characters
+Dagster refuses in the project's name is written `_` and the digest is the
+first eight hexadecimal digits of the SHA-256 of `["<name>","<dbt project>"]`
+(compact JSON, both names as written). The derived entry on a project named
+`analytics` is `dex_scheduled_checks_analytics_e2eef67b` and
+`dex_scheduled_checks_analytics_e2eef67b_schedule`. Without the digest,
+`audit_daily` of the project `sales` and `audit` of `daily_sales` would both
+be `audit_daily_sales`. The entry's `name` in `dex_schedule.yml` stays as written. Its checks are the held-out ones its
 `select` reaches, read with dbt's own selection over the manifest. dbt's `tag:`
 adds every test of a model it selects (and, read with `fnmatch`, folds case on
 Windows and treats `*` and `?` as wildcards), and a graph

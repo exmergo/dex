@@ -36,12 +36,14 @@ selection over the manifest: a model, seed or snapshot it reaches, and a test
 the materialization runs, are left out and counted, so a job never
 materializes anything. A job that reaches no check is not built, nor its
 schedule, and the load says so. Dagster's name for an entry's job carries the
-dbt project (:func:`job_name`), as the diagnosis sensor's does, so two
-components in one code location never build two jobs of one name.
+dbt project and a digest of the entry's name and the project together
+(:func:`job_name`), so two components in one code location never build two
+jobs of one name.
 """
 
 # ejected: begins
 import hashlib
+import json
 import logging
 import os
 import re
@@ -654,18 +656,20 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
 
 def job_name(job: str, project: str | None) -> str:
     """Dagster's name for the ``jobs:`` entry ``job`` of the dbt project
-    ``project``: ``<job>_<project>``, the way the diagnosis sensor is named, so
-    two components in one code location never build two jobs of one name.
-    A project name Dagster would refuse is normalized, with a digest of the
-    name as written, so two projects never share a job; no project name
-    leaves the entry's name as written."""
+    ``project``: ``<job>_<project>_<digest>``, the project with each run of
+    characters Dagster refuses written as ``_``, and the digest the first eight
+    hexadecimal digits of the SHA-256 of ``["<job>","<project>"]`` (compact
+    JSON, the names as written). ``<job>_<project>`` alone joins two pairs into
+    one name (``audit_daily`` of ``sales`` and ``audit`` of ``daily_sales``),
+    and the digest of the pair tells them apart, so two components in one code
+    location never build two jobs of one name. No project name leaves the
+    entry's name as written."""
 
     if not project:
         return job
-    if re.fullmatch(r"[A-Za-z0-9_]+", project):
-        return f"{job}_{project}"
     part = re.sub(r"[^A-Za-z0-9_]+", "_", project)
-    digest = hashlib.sha256(project.encode("utf-8")).hexdigest()[:8]
+    pair = json.dumps([job, project], separators=(",", ":"))
+    digest = hashlib.sha256(pair.encode("utf-8")).hexdigest()[:8]
     return f"{job}_{part}_{digest}"
 
 

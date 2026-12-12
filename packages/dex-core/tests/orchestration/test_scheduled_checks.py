@@ -104,8 +104,9 @@ IN_MATERIALIZATION = {
 #: Tagged dex_scheduled, and not a check: stay where dbt runs them.
 NOT_CHECKS = {UNIT_SCHEDULED, SINGULAR_SCHEDULED, SOURCE_SCHEDULED}
 #: Dagster's names for the derived entry's job and schedule: the entry's
-#: name and the fixture's dbt project.
-DAGSTER_JOB = f"{SCHEDULED_JOB}_{PROJECT_NAME}"
+#: name, the fixture's dbt project, and the digest of the two
+#: (:func:`exmergo_dex_core.dagster.ejected.job_name`).
+DAGSTER_JOB = "dex_scheduled_checks_analytics_e2eef67b"
 DAGSTER_SCHEDULE = f"{DAGSTER_JOB}_schedule"
 
 
@@ -368,11 +369,14 @@ def test_the_settings_reach_the_schedule_through_the_plans_job(
 def test_a_job_that_reaches_no_held_out_check_is_not_built(
     cadenced, built, tmp_path, select
 ):
+    from exmergo_dex_core.dagster.ejected import job_name
+
     fixture = _copy(built("cadenced"), tmp_path)
     _with_jobs(fixture, _job("odd", select))
     definitions = load_definitions(fixture, refresh=False)
     assert not list(definitions.schedules or [])
-    assert not {j.name for j in definitions.jobs or []} & {"odd", "odd_analytics"}
+    names = {j.name for j in definitions.jobs or []}
+    assert not names & {"odd", job_name("odd", PROJECT_NAME)}
     (record,) = _split(fixture)["jobs"]
     assert record["built"] is False and record["reason"] == "reaches_no_check"
     if select.startswith("+"):
@@ -686,11 +690,11 @@ def test_one_components_job_and_schedule_carry_its_dbt_project(cadenced):
     from exmergo_dex_core.dagster.ejected import job_name
 
     fixture, definitions = cadenced
-    assert DAGSTER_JOB == "dex_scheduled_checks_analytics"
+    assert job_name(SCHEDULED_JOB, PROJECT_NAME) == DAGSTER_JOB
     assert definitions.resolve_job_def(DAGSTER_JOB).name == DAGSTER_JOB
     schedule = definitions.resolve_schedule_def(DAGSTER_SCHEDULE)
     assert schedule.job_name == DAGSTER_JOB
-    assert DAGSTER_SCHEDULE == "dex_scheduled_checks_analytics_schedule"
+    assert DAGSTER_SCHEDULE == "dex_scheduled_checks_analytics_e2eef67b_schedule"
     (record,) = _split(fixture)["jobs"]
     # The entry keeps the name dex_schedule.yml gives it.
     assert record["name"] == SCHEDULED_JOB
@@ -746,12 +750,78 @@ def test_two_components_in_one_code_location_load_together(
     if named_by_project:
         dg.Definitions.validate_loadable(location)
         assert {job.dagster_name for job in built_jobs} == {
-            "dex_scheduled_checks_analytics",
-            "dex_scheduled_checks_finance",
+            "dex_scheduled_checks_analytics_e2eef67b",
+            "dex_scheduled_checks_finance_e352ef46",
         }
     else:
         with pytest.raises(Exception, match="dex_scheduled_checks"):
             dg.Definitions.validate_loadable(location)
+
+
+#: Two (project, job) pairs ``<job>_<project>`` joins into one name.
+JOINED_ALIKE = (("sales", "audit_daily"), ("daily_sales", "audit"))
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_two_pairs_that_join_alike_load_together_with_distinct_names(
+    cadenced, monkeypatch, tmp_path, joined
+):
+    """The job ``audit_daily`` of the dbt project ``sales`` and the job
+    ``audit`` of ``daily_sales``, merged into one code location, load with
+    distinct names. The pair: named ``<job>_<project>``, both jobs are
+    ``audit_daily_sales`` and Dagster refuses the location."""
+
+    import dagster as dg
+
+    from exmergo_dex_core.dagster import ejected
+    from exmergo_dex_core.orchestration_schedule import read_schedule
+
+    fixture, definitions = cadenced
+    if joined:
+        monkeypatch.setattr(
+            ejected, "job_name", lambda job, project: f"{job}_{project}"
+        )
+    manifest = json.loads(
+        (fixture.dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8")
+    )
+    where = ejected.placement(definitions, manifest)
+    built_jobs = []
+    for project, job in JOINED_ALIKE:
+        path = tmp_path / project / "dex_schedule.yml"
+        path.parent.mkdir()
+        path.write_text(
+            SCHEDULE_TEXT + _job(job, "tag:dex_scheduled tag:dex_monitor"),
+            encoding="utf-8",
+            newline="\n",
+        )
+        named = {
+            **manifest,
+            "metadata": {**manifest["metadata"], "project_name": project},
+        }
+        built_jobs += [
+            job
+            for job in ejected.build_jobs(
+                read_schedule(path), named, where, project=None
+            )
+            if job.built
+        ]
+    location = dg.Definitions(
+        assets=list(definitions.assets or []),
+        jobs=[job.definition for job in built_jobs],
+        schedules=[job.schedule for job in built_jobs],
+    )
+    if joined:
+        with pytest.raises(Exception, match="audit_daily_sales"):
+            dg.Definitions.validate_loadable(location)
+        return
+    dg.Definitions.validate_loadable(location)
+    assert [job.dagster_name for job in built_jobs] == [
+        "audit_daily_sales_fa014521",
+        "audit_daily_sales_c6b0a619",
+    ]
+    assert len({job.schedule.name for job in built_jobs}) == 2
+    # Each entry keeps the name dex_schedule.yml gives it.
+    assert [job.job.name for job in built_jobs] == ["audit_daily", "audit"]
 
 
 # --- the exclusion reaches the held-out tests alone ------------------------------
