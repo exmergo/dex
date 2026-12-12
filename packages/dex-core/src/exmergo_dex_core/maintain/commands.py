@@ -751,6 +751,11 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         cache_updated_at=cache_updated_at,
         transform_layer=transform_layer,
         semantic_layer=semantic_layer,
+        orchestration_layer=(
+            snapshot_mod.orchestration_layer(config, engine.repo_root)
+            if engine.repo_root is not None
+            else None
+        ),
     )
     # Said at the moment of pinning, not only at detection: this is the command a
     # host wires to "accept current state", and a thin or aging cache makes that
@@ -2578,6 +2583,13 @@ def check(
             ],
         )
 
+    # The orchestration layer (#1736): free, so on both paths.
+    from .orchestration_drift import orchestration_drift
+
+    orchestration = orchestration_drift(engine, snap)
+    if orchestration is not None:
+        warnings.extend(orchestration.warnings)
+
     # Identical warnings on both paths: what bounds the settled answer bounds the
     # free one too, and the unconfirmed call is the one a session opens with.
     warnings = warnings + _baseline_warnings(
@@ -2592,6 +2604,8 @@ def check(
         }
         if project_available:
             by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+        if orchestration is not None:
+            by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
         axis_results = _record_axes(
             store,
             snap,
@@ -2632,6 +2646,8 @@ def check(
     }
     if project_available:
         by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+    if orchestration is not None:
+        by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
     axis_results = _record_axes(
         store,
         snap,
@@ -2703,8 +2719,17 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             for finding in result.findings
         ]
     )
+    # The orchestration layer's findings take their own route (#1736): its
+    # stale entries re-derived into a plan of their own, hand edits advisory.
+    orchestration_findings = [f for f in findings if f.axis == "orchestration"]
+    findings = [f for f in findings if f.axis != "orchestration"]
     if not findings:
-        return ReconcileResult(warnings=warnings)
+        result = ReconcileResult(warnings=warnings)
+        if orchestration_findings:
+            _reconcile_orchestration(
+                engine, snap, orchestration_findings, drift_class, result
+            )
+        return result
 
     # One construction for the whole command, reused for the write tier and the
     # declarations below. Three separate reads is three loads of the same
@@ -2845,7 +2870,399 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         _reconcile_semantic(
             engine, semantic_source, semantic_findings, drift_class, result
         )
+    if orchestration_findings:
+        _reconcile_orchestration(
+            engine, snap, orchestration_findings, drift_class, result
+        )
     return result
+
+
+def _reconcile_orchestration(
+    engine: DexEngine,
+    snap: snapshot_mod.Snapshot,
+    findings: list[drift_mod.DriftFinding],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> None:
+    """The schedule's stale entries re-derived as a plan of their own (#1736).
+
+    The derivation is read again rather than taken from the report, since a
+    plan is pinned to the file as it is now; it is free (the catalog's
+    partitioning is metadata). Only the entries Dex wrote move: every hand
+    edit is kept as written and proposed as advisory, as is a ``defs.yaml``
+    change, which the derivation does not write.
+    """
+
+    from ..transform.commands import _make_plan
+    from ..transform.plans import EditKind, EditOp, PlanEdit
+    from .orchestration_drift import orchestration_drift
+    from .reconcile import Proposal
+
+    proposals: list[Proposal] = []
+    for finding in findings:
+        if finding.code == "orchestration_stale":
+            action = (
+                f"re-derive the schedule entry for {finding.identifier} from the "
+                "declarations and the catalog"
+            )
+        elif finding.code == "schedule_hand_edited":
+            action = (
+                f"the entry for {finding.identifier} was edited by hand and is kept: "
+                "review it against its derivation; to hand it back to Dex, write "
+                "it as its derivation gives it (the finding names the fields that "
+                "differ), never remove it, which reads as a hand removal"
+            )
+        elif finding.code == "deadline_at_risk" and finding.data.get("proposed_lead"):
+            action = (
+                f"give model {finding.identifier}'s deadline its own lead, "
+                f"{finding.data['proposed_lead']}, so its trigger moves earlier"
+            )
+        elif finding.code == "deadline_at_risk":
+            action = (
+                f"model {finding.identifier}'s deadline cannot be met by moving its "
+                f"trigger: revisit "
+                f"{finding.data.get('declaration') or 'its freshness.deadline'}, "
+                "or make its run faster"
+            )
+        elif finding.code == "deadline_unchecked":
+            action = (
+                f"hold model {finding.identifier}'s deadline to its runs once "
+                "Dagster's run history can be read and holds five or more of them"
+            )
+        else:
+            action = f"review {finding.identifier}, which changed since the snapshot"
+        proposals.append(
+            Proposal(
+                axis=finding.axis,
+                kind="advisory",
+                finding_code=finding.code,
+                identifier=finding.identifier,
+                action=action,
+                finding=finding,
+            )
+        )
+    lead_plan = _reconcile_leads(engine, proposals, drift_class, result)
+    stale = [p for p in proposals if p.finding_code == "orchestration_stale"]
+    drift = orchestration_drift(engine, snap) if stale else None
+    comparison = drift.comparison if drift is not None else None
+    if lead_plan is not None and stale:
+        # The lead plan derives the whole schedule again, and a second plan on
+        # the same file would conflict with it. It reads what Dex wrote from
+        # the plans alone, where this comparison may also read the snapshot,
+        # so a stale entry is linked to it only where it writes that entry as
+        # the comparison re-derives it.
+        repaired = _repaired_by(engine, lead_plan, comparison)
+        for proposal in stale:
+            if proposal.identifier in repaired:
+                proposal.kind = "mechanical"
+                proposal.plan_id = lead_plan
+                proposal.paths = [comparison.path]  # type: ignore[union-attr]
+            else:
+                result.warnings.append(
+                    f"the schedule entry for {proposal.identifier} is stale, and "
+                    f"the deadline-lead plan {lead_plan} edits the schedule too "
+                    "without re-deriving it: apply that plan, then re-run "
+                    "`maintain reconcile orchestration`"
+                )
+        stale = []
+    if stale and (comparison is None or not comparison.stale):
+        result.warnings.append(
+            "the schedule's stale entries were not re-derived: the schedule now "
+            "matches its derivation, or could not be compared; re-run `maintain "
+            "check`"
+        )
+    elif stale and comparison is not None and comparison.text is None:
+        result.warnings.append(
+            f"{comparison.path}: the stale entries were not re-derived, since "
+            f"{comparison.unwritten}"
+        )
+    elif stale and comparison is not None and comparison.text is not None:
+        intent = (
+            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
+        )
+        edit = PlanEdit(
+            path=comparison.path,
+            kind=EditKind.ORCHESTRATION_YML,
+            op=EditOp.UPSERT,
+            new_content=comparison.text,
+        )
+        try:
+            planned = _make_plan(engine, intent, [], orchestration=[edit])
+        except (DexError, ValueError) as exc:
+            result.warnings.append(
+                f"the re-derived schedule was refused, so no plan is stored: {exc}"
+            )
+        else:
+            if planned.plan_id is not None:
+                _pin_compared(engine, planned.plan_id, comparison, result)
+            result.orchestration_plan_id = planned.plan_id
+            result.diffs = [*result.diffs, *planned.diffs]
+            result.warnings.extend(planned.warnings)
+            if planned.plan_id is not None:
+                # What Dex wrote, for the next plan and the next check.
+                try:
+                    store = engine.require_full_store("recording the derived schedule")
+                    stored = store.load_plan(planned.plan_id)
+                    stored.orchestration = {
+                        "schedule": comparison.path,
+                        "derived": comparison.derived,
+                    }
+                    store.save_plan(stored)
+                except Exception as exc:  # the plan stands; its record does not
+                    result.warnings.append(
+                        f"plan {planned.plan_id} was stored, but the derivation it "
+                        f"writes was not recorded on it ({type(exc).__name__}): once "
+                        "applied, the next check compares the schedule against the "
+                        "derivation before it and reads the re-derived entries as "
+                        "hand edits; re-plan the schedule with `transform plan` to "
+                        "record it"
+                    )
+                still = {row["name"] for row in comparison.stale}
+                for proposal in stale:
+                    if proposal.identifier in still:
+                        proposal.kind = "mechanical"
+                        proposal.paths = [comparison.path]
+                        proposal.plan_id = planned.plan_id
+    result.proposals = _mechanical_first([*result.proposals, *proposals])
+
+
+def _pin_compared(
+    engine: DexEngine, plan_id: str, comparison: Any, result: ReconcileResult
+) -> None:
+    """Pin the stored plan's schedule edit to the bytes the comparison read.
+
+    The plan reads the file again when it is stored, and pins what it finds:
+    a file edited between the two reads would be overwritten with a splice of
+    the older bytes. Pinned to the comparison's, apply refuses it instead.
+    """
+
+    try:
+        store = engine.require_full_store("pinning the re-derived schedule")
+        stored = store.load_plan(plan_id)
+        for at, edit in enumerate(stored.edits):
+            if edit.path == comparison.path:
+                if edit.old_content_hash != comparison.sha256:
+                    result.warnings.append(
+                        f"{comparison.path} changed while the reconcile read it: "
+                        f"plan {plan_id} is pinned to the file as compared, so "
+                        "applying it conflicts; re-run `maintain reconcile "
+                        "orchestration`"
+                    )
+                    stored.edits[at] = edit.model_copy(
+                        update={"old_content_hash": comparison.sha256}
+                    )
+                    store.save_plan(stored)
+                return
+    except Exception as exc:  # the plan stands; say it was not pinned
+        result.warnings.append(
+            f"plan {plan_id} could not be pinned to the schedule as compared "
+            f"({type(exc).__name__}); review its diff before applying it"
+        )
+
+
+def _repaired_by(engine: DexEngine, plan_id: str, comparison: Any) -> set[str]:
+    """The stale entries plan ``plan_id`` writes as ``comparison`` re-derives
+    them: their text alike in both files, or absent from both."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+    from ..transform.orchestration_schedule_plan import entry_hash
+
+    if comparison is None or comparison.text is None:
+        return set()
+    try:
+        stored = engine.require_full_store("reading the deadline-lead plan")
+        plan = stored.load_plan(plan_id)
+        written = next(
+            (e.new_content for e in plan.edits if e.path == comparison.path), None
+        )
+        if written is None:
+            return set()
+        planned = {(e.kind, e.name): e.text for e in load_schedule(written).entries}
+        wanted = {
+            (e.kind, e.name): e.text for e in load_schedule(comparison.text).entries
+        }
+    except (DexError, ScheduleFileError, OSError, ValueError):
+        return set()
+    repaired: set[str] = set()
+    for row in comparison.stale:
+        identity = (row["kind"], row["name"])
+        mine, theirs = planned.get(identity), wanted.get(identity)
+        if (mine is None and theirs is None) or (
+            mine is not None
+            and theirs is not None
+            and entry_hash(mine) == entry_hash(theirs)
+        ):
+            repaired.add(row["name"])
+    return repaired
+
+
+def _deadline_cron_of(declared: Any) -> tuple[str, str] | None:
+    """A column declaration's deadline as the derivation writes it: its
+    ``deadline_cron`` and zone, or ``None`` where it declares none that reads."""
+
+    from .. import orchestration_derivation as od
+    from ..semantic_declarations import Freshness
+
+    raw = (declared or {}).get("freshness") if isinstance(declared, Mapping) else None
+    try:
+        freshness = Freshness.model_validate(raw)
+    except Exception:  # an unreadable declaration matches no measured deadline
+        return None
+    if freshness.deadline is None or freshness.timezone is None:
+        return None
+    hour, minute = (int(p) for p in freshness.deadline.split(":"))
+    days = None if not freshness.days else {od._CRON_DAY[day] for day in freshness.days}
+    return f"{minute} {hour} * * {od._days_field(days)}", freshness.timezone
+
+
+def _lead_columns(
+    columns: list[str], stated: Mapping[str, Any], deadline_cron: Any, tz: Any
+) -> list[str]:
+    """Of the columns declaring a deadline, the ones whose deadline is the one
+    the schedule entry measured: the same time of day, zone and days. A single
+    column is held to it too: a deadline declared again since the check names
+    another, and a lead for the old one would be planned on the new one."""
+
+    return [
+        column
+        for column in columns
+        if _deadline_cron_of(stated.get(column)) == (str(deadline_cron), str(tz))
+    ]
+
+
+def _reconcile_leads(
+    engine: DexEngine,
+    proposals: list[Any],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> str | None:
+    """Each proposed lead (#1734) as the deadline's own ``lead``, declared on
+    the model's column through ``transform plan``, which derives the schedule
+    again in the same plan. Never applied; returns the plan's id."""
+
+    from ..semantic_declarations import ColumnDeclaration
+    from ..transform import commands as transform_commands
+    from ..transform.drafting import read_declared
+    from .orchestration_drift import deadline_columns
+
+    wanted = [
+        p
+        for p in proposals
+        if p.finding_code == "deadline_at_risk"
+        and p.finding is not None
+        and p.finding.data.get("proposed_lead")
+    ]
+    if not wanted:
+        return None
+    from ..dbt_project import load as load_project
+    from ..transform.declarations import post_change_files
+
+    try:
+        files = post_change_files(load_project(engine.project_dir()), [])
+    except Exception as exc:  # a project that does not read: nothing to declare on
+        result.warnings.append(
+            f"the proposed deadline leads were not planned: the project does not "
+            f"read ({type(exc).__name__})"
+        )
+        return None
+    declarations: list[dict[str, Any]] = []
+    planned: list[Any] = []
+    for proposal in wanted:
+        data = proposal.finding.data
+        model = proposal.identifier
+        stated = read_declared(files, model).get("columns") or {}
+        declaring = deadline_columns(engine, model)
+        columns = _lead_columns(
+            declaring, stated, data.get("deadline_cron"), data.get("tz")
+        )
+        if len(columns) != 1:
+            changed = len(declaring) == 1 and not columns
+            result.warnings.append(
+                f"model {model}: "
+                + (
+                    "its deadline was declared again since the runs were measured "
+                    "against the schedule entry, so no lead is proposed for it; "
+                    "re-run `maintain check`"
+                    if changed
+                    else "no one column declares the deadline its schedule entry "
+                    "holds, so no lead is proposed for it"
+                )
+            )
+            continue
+        column = columns[0]
+        declared = dict(stated.get(column) or {})
+        declared = {
+            k: v for k, v in declared.items() if k in ColumnDeclaration.model_fields
+        }
+        declared["freshness"] = {
+            **dict(declared.get("freshness") or {}),
+            "lead": data["proposed_lead"],
+        }
+        declarations.append({"model": model, "columns": {column: declared}})
+        planned.append(proposal)
+    if not declarations:
+        return None
+    intent = (
+        f"maintain reconcile {drift_class}: deadline leads"
+        if drift_class
+        else "maintain reconcile: deadline leads"
+    )
+    try:
+        plan = transform_commands.plan(engine, intent, declarations=declarations)
+    except (DexError, ValueError) as exc:
+        result.warnings.append(
+            f"the proposed deadline leads were refused, so no plan is stored: {exc}"
+        )
+        return None
+    result.warnings.extend(plan.warnings)
+    if plan.plan_id is None:
+        return None
+    paths = sorted({str(d["path"]) for d in plan.diffs})
+    # Plans are applied one at a time, each pinned to the files as they were:
+    # two editing one file conflict, so the lead plan is offered only where
+    # the project's own reconcile plan leaves its files alone.
+    taken = sorted(
+        {str(d["path"]) for d in result.diffs if result.plan_id is not None}
+        & set(paths)
+    )
+    if taken:
+        result.warnings.append(
+            f"the deadline-lead plan {plan.plan_id} edits "
+            + ", ".join(taken)
+            + f", which plan {result.plan_id} edits too, so it is not offered: "
+            f"apply {result.plan_id}, then re-run `maintain reconcile "
+            "orchestration` to plan the leads again"
+        )
+        return None
+    result.deadline_plan_id = plan.plan_id
+    result.diffs = [*result.diffs, *plan.diffs]
+    # A lead moves the trigger only where the plan re-derives the entry: one
+    # edited by hand stands, and the declaration alone moves nothing.
+    entries = {
+        str(row.get("model")): row
+        for row in ((plan.orchestration or {}).get("entries") or [])
+        if row.get("model") is not None
+    }
+    for proposal in planned:
+        row = entries.get(proposal.identifier) or {}
+        moved = row.get("status") in ("changed", "added") and row.get(
+            "cron"
+        ) != proposal.finding.data.get("cron")
+        if not moved:
+            why = (
+                "its schedule entry was edited by hand and stands"
+                if row.get("status") == "hand_edit_stands"
+                else "the plan does not move its trigger"
+            )
+            proposal.action += (
+                f"; plan {plan.plan_id} declares the lead, but {why}: write the "
+                "entry's cron by hand, or hand the entry back to Dex"
+            )
+            continue
+        proposal.kind = "mechanical"
+        proposal.plan_id = plan.plan_id
+        proposal.paths = paths
+    return plan.plan_id
 
 
 def _reconcile_semantic(
@@ -3112,7 +3529,16 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     if not result.proposals:
         scope = f" for the '{drift_class}' axis" if drift_class else ""
         return to_envelope(result, hints={"hint": f"no drift{scope} to reconcile"})
-    plan_ids = [p for p in (result.plan_id, result.semantic_plan_id) if p]
+    plan_ids = [
+        p
+        for p in (
+            result.plan_id,
+            result.semantic_plan_id,
+            result.orchestration_plan_id,
+            result.deadline_plan_id,
+        )
+        if p
+    ]
     if plan_ids:
         applies = " and ".join(f"`transform apply {p}`" for p in plan_ids)
         hint = (

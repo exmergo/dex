@@ -343,7 +343,7 @@ that writes `dex_schedule.yml` itself is not derived over
 
 | Declared | Entry |
 |---|---|
-| a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead`, in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
+| a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead` (or the deadline's own `lead`), in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
 | `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence whose largest gap plus `lag_margin` is at most the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
 | `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `on_cron` from `default_schedule` with `evidence: {kind: default}` |
 | nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
@@ -704,6 +704,60 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 `skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
 `not_checked`, with its `reason_code`, `counts` and `limits`), and
 `graph_disagreements`.
+
+### When the schedule drifts
+
+`maintain snapshot` fingerprints the schedule file and each `defs.yaml` as the
+third project layer, and `maintain check` holds the file to what the
+declarations and the catalog give now (#1736). An entry Dex wrote that would
+now be derived differently is `orchestration_stale`, naming the fields (and,
+for a probe, the `rung` it would take and why); an entry edited by hand is
+`schedule_hand_edited`. `maintain reconcile orchestration` re-derives the stale
+entries as a plan and keeps every hand edit. See
+`skills/maintain/references/axes.md`.
+
+### When a deadline is at risk
+
+A deadline met today can be missed next month as a model's runs grow. Where
+`orchestration.instance` names a Dagster instance, `maintain check` holds each
+`materialized_by` entry to its model's successful runs among the instance's
+newest 100 (#1734): a run's transit is the time from the trigger tick at or
+before its start to its end (from its own start where it started more than 15
+minutes after that tick, so the runs an earlier cron triggered are not
+measured from a new lead's tick), and the lead is the time the schedule as it
+stands leaves from a trigger tick to the next deadline tick. A run answers the
+deadline after the tick it follows, however late it started (a run started at
+07:05 for a 05:00 tick misses a 07:00 deadline, never meets the next day's),
+and only the first successful run after a tick counts: a later one is a rerun. Where the 95th percentile of the transits exceeds the
+lead the finding is `deadline_at_risk` (medium), high where a run already ended
+after its deadline. Below five successful runs, or with the history unread, it
+is `deadline_unchecked` (low), never clean. With no instance configured, a
+warning says the deadlines were not held to their runs.
+
+`maintain reconcile orchestration` proposes a longer lead as a plan
+(`data.deadline_plan_id`, never applied): the percentile rounded up past itself
+to the next 15 minutes, declared as the deadline's own `lead` on the model's
+column, which the same plan derives into the entry's trigger and
+`lower_bound_delta`. A lead is never proposed at or past the deadline's
+smallest interval between ticks, or a day, since the run would then start
+before the previous deadline: there the finding says the deadline cannot be met
+by moving the trigger and names the declaration.
+
+The lead is declared only on a column whose deadline is the one the runs were
+measured against (the same time, zone and days): a deadline declared again
+since `maintain check` gets no lead, with a warning to check again. The
+proposal is mechanical only where the plan moves the entry's trigger: an entry
+edited by hand stands, the declaration alone moves nothing, and the proposal
+stays advisory and says so. A lead plan that would edit a file the project's
+own reconcile plan edits is not offered, since the two would conflict: apply
+that plan, then reconcile again. The same plan re-derives the schedule's stale
+entries only where it writes each as the comparison does; any other stale
+entry waits for the lead plan to be applied. Each re-derived schedule plan is
+pinned to the file as the comparison read it, so a file edited in between
+conflicts at apply rather than being overwritten. With no record of what Dex
+wrote (no applied plan, no snapshot entry), an entry the file lacks is not
+added, since it may have been removed by hand; with no file at all, the whole
+derivation is written.
 
 ## The Dex dbt component
 
