@@ -705,6 +705,17 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 `not_checked`, with its `reason_code`, `counts` and `limits`), and
 `graph_disagreements`.
 
+### When the schedule drifts
+
+`maintain snapshot` fingerprints the schedule file and each `defs.yaml` as the
+third project layer, and `maintain check` holds the file to what the
+declarations and the catalog give now (#1736). An entry Dex wrote that would
+now be derived differently is `orchestration_stale`, naming the fields (and,
+for a probe, the `rung` it would take and why); an entry edited by hand is
+`schedule_hand_edited`. `maintain reconcile orchestration` re-derives the stale
+entries as a plan and keeps every hand edit. See
+`skills/maintain/references/axes.md`.
+
 ## The Dex dbt component
 
 `exmergo_dex_core.dagster.DexDbtProjectComponent` (the `[dagster]` extra) is
