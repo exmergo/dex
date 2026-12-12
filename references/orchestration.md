@@ -485,8 +485,90 @@ file give the same bytes, whatever order the models are read in.
 `derived` and `written`, the `reference` it was compared with (`last_plan`
 with its `plan_id`, `tree_before_plan` or `no_file`), one row per entry with
 its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
-`hand_removal_stands`) and its `notes` and `warnings`, and the
-`divergences`.
+`hand_removal_stands`) and its `notes` and `warnings`, the `divergences`, the
+`orphans` and the `probe_cost` (below).
+
+### What the plan shows of the schedule it leaves
+
+Read from the file as the plan leaves it: the derived file, or, where the
+derivation could not be written, the file on disk (#1724).
+
+- **The rows, changed first.** Every row whose `status` is not `unchanged`
+  comes first, then the unchanged ones; within each group, models before
+  sources, each by name, so the order is the same whatever order the models
+  were read in. A row carries no `partitions`: the derivation writes none,
+  and the schedule reader refuses a non-null one, since time partitions are
+  not applied in this release.
+- **Orphans** (`data.orchestration.orphans`). A model no trigger reaches,
+  which only a hand edit (or a derivation that could not be written) leaves:
+  the derivation gives every model an entry. A model is reached by an
+  `on_cron` entry of its own, or by a `downstream` entry with a model below
+  it, at any depth, that has one, since `any_downstream_conditions()` runs it
+  when that model's condition does. Each orphan carries its `reason`
+  (`no_entry`, `trigger_none`, `no_scheduled_model_below`), its `trigger` in
+  the file, what the declarations give it (`derived`), and the `declaration`
+  that would schedule it: its own carried freshness
+  (`columns.<column>.freshness.<field>`), else that of the first consumer
+  below it that has one, else `orchestration.default_schedule`; a plan
+  warning names it. An entry naming a versioned model's bare base name is
+  read as reaching every version. The file's `jobs` reach no model, since the
+  component applies none in this release, and a source is never an orphan:
+  nothing materializes a source, and one not observed is said by the notes
+  and the divergences.
+- **A trigger outside its window** (`reason: outside_window` under
+  `data.orchestration.divergences`, beside the entry's own `edited`, `added`
+  or `not_derived`). An `on_cron` entry kept as a hand edit whose ticks miss
+  its own freshness policy on some day of the coming year, the clocks'
+  changes included, naming the `policy`, the first such `day` and a
+  `detail`. For `materialized_by`, a deadline tick with no trigger tick in
+  `[deadline - lower_bound_delta, deadline)`: a trigger at the deadline
+  itself starts a run that ends after it, which is how a trigger at a time
+  the clocks skip lands on a deadline at the gap's end on the day the clocks
+  go forward. For `materialized_within`, two ticks further apart than
+  `fail_window`, such as `0 */6 * * *` against a `6h` window in
+  `Europe/Rome`, 7h apart on the day the clocks go back. Ticks are placed as
+  Dagster places them ("Deadlines", above), and a cron whose hour field is
+  `*` ticks at both passes of a repeated hour. An entry Dex wrote is not
+  judged.
+
+### The probe price
+
+Each `observation` entry of the file is a probe the source observation sensor
+runs in production every `orchestration.observation.minimum_interval`. The
+plan prices it in the shape of the generated tests' cost
+(`references/command-contract.md`), from the read the probe makes at its rung,
+defined once in `exmergo_dex_core.orchestration_probe`, which the sensor
+imports:
+
+| Rung | What it reads | What one tick costs |
+|---|---|---|
+| `metadata` | the relation's catalog entry, no statement over its rows | the connector's own declaration, read off its adapter with no connection: `0` on DuckDB and BigQuery (`tables.get`), and on a provisioned Redshift cluster; the 60-second billing minimum on Redshift Serverless; unknown (`rung_cost_unknown`) where a connector declares nothing, never zero |
+| `pruned` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation> WHERE <column> >= <the last value seen>` | unknown (`rung_cost_unknown`): its bound moves every tick, and no connector in this release prices that read before it runs |
+| `scan` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation>` | the connector's size-based price for that statement (`size_estimate`), over the size production's catalog shows for each relation the statement reads, read from metadata alone, never a row |
+
+Two costs are kept apart: the probe's own, per tick, and Dex's own read to
+price it. A `metadata` probe needs no read; a `scan` probe's size is read only
+inside the source allowlist (`outside_allowlist`), and not where reading the
+catalog bills (`metadata_read_billed`: Redshift Serverless, decided before any
+connection, or an adapter whose `catalog_read_billed()` says so). Each
+observed source's row carries `cost`: its `rung`, and `status: estimated` with
+`per_tick`, `unit`, `relation` and, for a `scan`, the `statement` priced, or
+`status: unknown` with a `reason` (`prod_unset`, `relation_not_found`,
+`no_size_in_metadata`, `outside_allowlist`, `metadata_read_billed`,
+`connection_unavailable`, `rung_cost_unknown`, and the generated tests' own
+`metadata_unreadable`, `no_size_estimator` and `estimate_failed`). With
+`<connector>.prod` unset, every probe is `prod_unset`, with a warning naming
+the key.
+
+`data.orchestration.probe_cost` holds the `basis` (`prod`, `paradigm`, `unit`,
+`read_at`, and a `note` that each estimate is per tick at today's size),
+`minimum_interval_seconds`, each source's record under `sources`, and
+`per_day`: `ticks`, the most ticks one day holds (a day over the interval,
+rounded up: 96 at `15m`, 206 at `7m`, 1 at `1d` or longer), and the sum of
+each priced source's per-tick estimate times it, with how many sources were
+`estimated` and `unknown`, and `complete` only where every source was priced.
+A total is summed within one unit: where sources are priced in more than one,
+`estimate` is null and `by_unit` gives each unit's.
 
 ## Loading the code location before a plan is stored
 

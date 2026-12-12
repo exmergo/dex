@@ -221,6 +221,25 @@ def derive_schedule(
         report["written"] = True
     else:
         report["written"] = False
+    # The rows changed first, the orphans, a trigger outside its window and the
+    # probe price, read from the file as the plan leaves it (#1724).
+    from .orchestration_schedule_view import complete
+
+    warnings.extend(
+        complete(
+            engine,
+            report,
+            after.graph,
+            derivation,
+            (
+                edit.new_content
+                if edit is not None
+                else (found.content if found is not None else None)
+            ),
+            path=path,
+            now=settings.now,
+        )
+    )
     return ScheduleOutcome(
         edit=edit,
         report=report,

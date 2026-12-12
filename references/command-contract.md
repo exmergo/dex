@@ -1238,7 +1238,14 @@ whenever the plan edits the dbt project, as an `orchestration_yml` edit in the
 same plan, and reports it under `data.orchestration`: one row per entry, the
 reference it was compared with, and the entries edited by hand that stand
 (`divergences`); an entry Dagster would refuse refuses the plan naming the
-model ("Deriving the schedule" in `references/orchestration.md`). Such a
+model ("Deriving the schedule" in `references/orchestration.md`). The changed
+rows come first; a model no trigger reaches is listed under `orphans`, and a
+hand-kept trigger outside its freshness window as an `outside_window`
+divergence, each with a warning; and each observed source's probe is priced
+per tick under its row's `cost` and per day under `probe_cost`, `estimated`
+or `unknown` with a reason, `complete` only where every source was priced
+("What the plan shows of the schedule it leaves" and "The probe price" in
+`references/orchestration.md`). Such a
 plan, and one carrying an `orchestration_yml` edit, runs `dg check defs` on a
 throwaway copy of the tree it leaves before it is stored (a plan whose every
 edit already matches the tree stores nothing and loads nothing, so its
