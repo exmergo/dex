@@ -34,12 +34,16 @@ checks are the held-out ones its ``select`` reaches, read with dbt's own
 selection over the manifest: a model, seed or snapshot it reaches, and a test
 the materialization runs, are left out and counted, so a job never
 materializes anything. A job that reaches no check is not built, nor its
-schedule, and the load says so.
+schedule, and the load says so. Dagster's name for an entry's job carries the
+dbt project (:func:`job_name`), as the diagnosis sensor's does, so two
+components in one code location never build two jobs of one name.
 """
 
 # ejected: begins
+import hashlib
 import logging
 import os
+import re
 import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -571,8 +575,25 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
     return Placement(held_out=held, exclude=exclude, not_checks=not_checks)
 
 
+def job_name(job: str, project: str | None) -> str:
+    """Dagster's name for the ``jobs:`` entry ``job`` of the dbt project
+    ``project``: ``<job>_<project>``, the way the diagnosis sensor is named, so
+    two components in one code location never build two jobs of one name.
+    A project name Dagster would refuse is normalized, with a digest of the
+    name as written, so two projects never share a job; no project name
+    leaves the entry's name as written."""
+
+    if not project:
+        return job
+    if re.fullmatch(r"[A-Za-z0-9_]+", project):
+        return f"{job}_{project}"
+    part = re.sub(r"[^A-Za-z0-9_]+", "_", project)
+    digest = hashlib.sha256(project.encode("utf-8")).hexdigest()[:8]
+    return f"{job}_{part}_{digest}"
+
+
 def schedule_name(job: str) -> str:
-    """The schedule running ``job``."""
+    """The schedule running the Dagster job ``job`` (:func:`job_name`)."""
 
     return f"{job}_schedule"
 
@@ -584,6 +605,8 @@ class JobBuilt:
     job: Job
     checks: tuple[dg.AssetCheckKey, ...]
     tests: tuple[str, ...]
+    #: Dagster's name for the job (:func:`job_name`).
+    dagster_name: str = ""
     left_out: Mapping[str, int] = field(default_factory=dict)
     definition: Any = None
     schedule: Any = None
@@ -598,7 +621,8 @@ class JobBuilt:
             "name": self.job.name,
             "text": self.job.text,
             "built": self.built,
-            "schedule": schedule_name(self.job.name) if self.built else None,
+            "dagster_job": self.dagster_name if self.built else None,
+            "schedule": schedule_name(self.dagster_name) if self.built else None,
             "cron": self.job.cron,
             "tz": self.job.tz,
             "tests": list(self.tests),
@@ -625,8 +649,10 @@ def build_jobs(
     from dagster_dbt.utils import select_unique_ids
 
     nodes = manifest.get("nodes") or {}
+    project_name = (manifest.get("metadata") or {}).get("project_name")
     built: list[JobBuilt] = []
     for job in schedule.jobs:
+        name = job_name(job.name, project_name)
         try:
             reached = set(select_unique_ids(job.select, "", "", project, manifest))
         except Exception as error:
@@ -676,6 +702,7 @@ def build_jobs(
                     job=job,
                     checks=(),
                     tests=(),
+                    dagster_name=name,
                     left_out=left_out,
                     never_fires=never,
                 )
@@ -683,10 +710,10 @@ def build_jobs(
             continue
         try:
             definition = dg.define_asset_job(
-                name=job.name, selection=dg.AssetSelection.checks(*checks)
+                name=name, selection=dg.AssetSelection.checks(*checks)
             )
             trigger = dg.ScheduleDefinition(
-                name=schedule_name(job.name),
+                name=schedule_name(name),
                 job=definition,
                 cron_schedule=job.cron,
                 execution_timezone=job.tz,
@@ -702,6 +729,7 @@ def build_jobs(
                 job=job,
                 checks=checks,
                 tests=tuple(tests),
+                dagster_name=name,
                 left_out=left_out,
                 definition=definition,
                 schedule=trigger,

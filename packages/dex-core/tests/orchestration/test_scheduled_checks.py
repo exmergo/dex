@@ -28,6 +28,8 @@ from typing import Any
 import pytest
 import yaml
 
+from exmergo_dex_core.demo.project import PROJECT_NAME
+
 from .fixture import (
     BOTH_CADENCES,
     CHILD_MODEL,
@@ -89,6 +91,10 @@ IN_MATERIALIZATION = {
 }
 #: Tagged dex_scheduled, and not a check: stay where dbt runs them.
 NOT_CHECKS = {UNIT_SCHEDULED, SINGULAR_SCHEDULED, SOURCE_SCHEDULED}
+#: Dagster's names for the derived entry's job and schedule: the entry's
+#: name and the fixture's dbt project.
+DAGSTER_JOB = f"{SCHEDULED_JOB}_{PROJECT_NAME}"
+DAGSTER_SCHEDULE = f"{DAGSTER_JOB}_schedule"
 
 
 @pytest.fixture(scope="module")
@@ -215,7 +221,7 @@ def test_the_job_runs_the_held_out_tests_and_never_a_model(cadenced):
     fixture, definitions = cadenced
     materialize(definitions, [PARENT])
     before = run_results(fixture.root)
-    run = run_job(definitions, SCHEDULED_JOB)
+    run = run_job(definitions, DAGSTER_JOB)
     nodes = nodes_run(fixture.root, before)
     assert _names(nodes) == IN_JOB
     assert all(unique_id.startswith("test.") for unique_id in nodes)
@@ -276,10 +282,10 @@ def test_the_schedule_holds_the_files_cron_and_zone(cadenced):
     import dagster as dg
 
     _, definitions = cadenced
-    schedule = definitions.resolve_schedule_def(f"{SCHEDULED_JOB}_schedule")
+    schedule = definitions.resolve_schedule_def(DAGSTER_SCHEDULE)
     assert schedule.cron_schedule == "0 3 * * *"
     assert schedule.execution_timezone == "Europe/Rome"
-    assert schedule.job_name == SCHEDULED_JOB
+    assert schedule.job_name == DAGSTER_JOB
     assert schedule.default_status == dg.DefaultScheduleStatus.RUNNING
 
 
@@ -301,9 +307,7 @@ def test_the_settings_reach_the_schedule_through_the_plans_job(built, tmp_path):
     with DexEngine.from_repo(fixture.root) as engine:
         job = jp.derived_job(engine)
     _with_jobs(fixture, jp.jobs_block(job))
-    schedule = load_definitions(fixture).resolve_schedule_def(
-        f"{SCHEDULED_JOB}_schedule"
-    )
+    schedule = load_definitions(fixture).resolve_schedule_def(DAGSTER_SCHEDULE)
     assert (schedule.cron_schedule, schedule.execution_timezone) == (
         "30 2 * * *",
         "Europe/Rome",
@@ -322,7 +326,7 @@ def test_a_job_that_reaches_no_held_out_check_is_not_built(built, tmp_path, sele
     _with_jobs(fixture, _job("odd", select))
     definitions = load_definitions(fixture)
     assert not list(definitions.schedules or [])
-    assert "odd" not in {job.name for job in definitions.jobs or []}
+    assert not {j.name for j in definitions.jobs or []} & {"odd", "odd_analytics"}
     (record,) = _split(fixture)["jobs"]
     assert record["built"] is False and record["reason"] == "reaches_no_check"
     if select.startswith("+"):
@@ -335,7 +339,8 @@ def test_a_hand_job_runs_what_its_select_reaches_and_the_rest_is_said(built, tmp
     fixture = _copy(built("cadenced"), tmp_path)
     _with_jobs(fixture, _job("monitors_only", "tag:dex_monitor", "0 4 * * 0"))
     definitions = load_definitions(fixture)
-    assert definitions.resolve_job_def("monitors_only").name == "monitors_only"
+    name = f"monitors_only_{PROJECT_NAME}"
+    assert definitions.resolve_job_def(name).name == name
     split = _split(fixture)
     (record,) = split["jobs"]
     assert _names(record["tests"]) == {MONITOR_STAND_IN, TAG_ONLY, MONITOR_AT_ERROR}
@@ -362,9 +367,8 @@ def test_a_cron_on_a_day_that_exists_is_built_and_its_next_tick_recorded(
     fixture = _copy(built("cadenced"), tmp_path)
     _with_jobs(fixture, _job("leap", "tag:dex_scheduled", "0 3 29 2 *"))
     definitions = load_definitions(fixture)
-    assert definitions.resolve_schedule_def("leap_schedule").cron_schedule == (
-        "0 3 29 2 *"
-    )
+    schedule = definitions.resolve_schedule_def(f"leap_{PROJECT_NAME}_schedule")
+    assert schedule.cron_schedule == "0 3 29 2 *"
     (record,) = _split(fixture)["jobs"]
     # Whether the coming year holds a 29 February depends on today.
     assert record["never_fires"] is (
@@ -394,7 +398,8 @@ def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
     (record,) = _split(fixture)["jobs"]
     # One test per version, each a check of its own version's asset.
     assert record["built"] is True and len(record["tests"]) == 2
-    assert definitions.resolve_job_def("versions").name == "versions"
+    name = f"versions_{PROJECT_NAME}"
+    assert definitions.resolve_job_def(name).name == name
 
 
 def test_a_job_name_dagster_reserves_refuses_the_load(built, tmp_path):
@@ -448,7 +453,7 @@ def test_a_failed_error_severity_scheduled_test_does_not_stop_the_child(
 
     def steps(instance) -> None:
         materialize(definitions, [PARENT], instance)
-        job = run_job(definitions, SCHEDULED_JOB, instance)
+        job = run_job(definitions, DAGSTER_JOB, instance)
         (failed,) = (c for c in job.checks if c.check == SCHEDULED_FAILS)
         assert not failed.passed
         assert failed.blocking is scheduled_blocks
@@ -486,7 +491,7 @@ def test_a_failing_monitor_never_blocks_the_child(
 
     def steps(instance) -> None:
         materialize(definitions, [PARENT], instance)
-        job = run_job(definitions, SCHEDULED_JOB, instance)
+        job = run_job(definitions, DAGSTER_JOB, instance)
         failed = {c.check for c in job.checks if not c.passed}
         assert {MONITOR_STAND_IN, TAG_ONLY, MONITOR_AT_ERROR} <= failed
         assert {
@@ -517,7 +522,7 @@ def test_an_error_severity_unique_test_blocks_the_child(built, tmp_path):
 
     def steps(instance) -> None:
         materialize(definitions, [PARENT], instance)
-        run_job(definitions, SCHEDULED_JOB, instance)
+        run_job(definitions, DAGSTER_JOB, instance)
 
     assert _child_requested(definitions, steps) == 0
 
@@ -545,11 +550,86 @@ def test_a_held_out_check_never_blocks_so_a_parent_re_run_does_not_stop_the_chil
 
     def steps(instance) -> None:
         materialize(definitions, [PARENT], instance)
-        job = run_job(definitions, SCHEDULED_JOB, instance)
+        job = run_job(definitions, DAGSTER_JOB, instance)
         assert job.checks and all(c.passed for c in job.checks)
         materialize(definitions, [PARENT], instance)
 
     assert _child_requested(definitions, steps) == (0 if held_out_blocks else 1)
+
+
+# --- Dagster's names --------------------------------------------------------------
+
+
+def test_one_components_job_and_schedule_carry_its_dbt_project(cadenced):
+    from exmergo_dex_core.dagster.ejected import job_name
+
+    fixture, definitions = cadenced
+    assert DAGSTER_JOB == "dex_scheduled_checks_analytics"
+    assert definitions.resolve_job_def(DAGSTER_JOB).name == DAGSTER_JOB
+    schedule = definitions.resolve_schedule_def(DAGSTER_SCHEDULE)
+    assert schedule.job_name == DAGSTER_JOB
+    assert DAGSTER_SCHEDULE == "dex_scheduled_checks_analytics_schedule"
+    (record,) = _split(fixture)["jobs"]
+    # The entry keeps the name dex_schedule.yml gives it.
+    assert record["name"] == SCHEDULED_JOB
+    assert (record["dagster_job"], record["schedule"]) == (
+        DAGSTER_JOB,
+        DAGSTER_SCHEDULE,
+    )
+    # A project name Dagster would refuse is normalized, with a digest.
+    odd = job_name(SCHEDULED_JOB, "shop-analytics")
+    assert odd.startswith("dex_scheduled_checks_shop_analytics_")
+    assert odd != job_name(SCHEDULED_JOB, "shop_analytics")
+    assert job_name(SCHEDULED_JOB, None) == SCHEDULED_JOB
+
+
+@pytest.mark.parametrize("named_by_project", [True, False])
+def test_two_components_in_one_code_location_load_together(
+    cadenced, monkeypatch, named_by_project
+):
+    """Two Dex components, over the dbt projects ``analytics`` and ``finance``,
+    each build the derived job: their definitions merged into one code
+    location load. The pair: named as dex_schedule.yml writes the entry, the
+    two jobs share a name and Dagster refuses the location."""
+
+    import dagster as dg
+
+    from exmergo_dex_core.dagster import ejected
+    from exmergo_dex_core.orchestration_schedule import read_schedule
+
+    fixture, definitions = cadenced
+    if not named_by_project:
+        monkeypatch.setattr(ejected, "job_name", lambda job, project: job)
+    manifest = json.loads(
+        (fixture.dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8")
+    )
+    where = ejected.placement(definitions, manifest)
+    schedule = read_schedule(fixture.schedule)
+    built_jobs = []
+    for project in ("analytics", "finance"):
+        named = {
+            **manifest,
+            "metadata": {**manifest["metadata"], "project_name": project},
+        }
+        built_jobs += [
+            job
+            for job in ejected.build_jobs(schedule, named, where, project=None)
+            if job.built
+        ]
+    location = dg.Definitions(
+        assets=list(definitions.assets or []),
+        jobs=[job.definition for job in built_jobs],
+        schedules=[job.schedule for job in built_jobs],
+    )
+    if named_by_project:
+        dg.Definitions.validate_loadable(location)
+        assert {job.dagster_name for job in built_jobs} == {
+            "dex_scheduled_checks_analytics",
+            "dex_scheduled_checks_finance",
+        }
+    else:
+        with pytest.raises(Exception, match="dex_scheduled_checks"):
+            dg.Definitions.validate_loadable(location)
 
 
 # --- the eject -------------------------------------------------------------------
@@ -567,12 +647,12 @@ def test_an_ejected_location_holds_the_same_split(cadenced, built, tmp_path):
     }
     selected = {}
     for name, side in (("component", component), ("ejected", definitions)):
-        schedule = side.resolve_schedule_def(f"{SCHEDULED_JOB}_schedule")
+        schedule = side.resolve_schedule_def(DAGSTER_SCHEDULE)
         assert (schedule.cron_schedule, schedule.execution_timezone) == (
             "0 3 * * *",
             "Europe/Rome",
         )
-        job = side.resolve_job_def(SCHEDULED_JOB)
+        job = side.resolve_job_def(DAGSTER_JOB)
         selected[name] = sorted(
             key.to_user_string() for key in job.asset_layer.asset_graph.asset_check_keys
         )

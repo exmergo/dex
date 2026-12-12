@@ -933,9 +933,16 @@ in any case is warn, anything else, absent or unknown, is dbt's default
 `error`). The generated YAML is unchanged, so a plain `dbt build` behaves as
 it does today.
 
-**The job.** Each `jobs:` entry is a Dagster job of checks only and a schedule,
-`<name>_schedule`, running it on the entry's `cron` in its `tz`, running by
-default as the diagnosis sensor does. Its checks are the held-out ones its
+**The job.** Each `jobs:` entry is a Dagster job of checks only and a schedule
+running it on the entry's `cron` in its `tz`, running by default as the
+diagnosis sensor does. Dagster's names carry the dbt project, as the sensor's
+do, so two components in one code location never build two jobs of one name:
+the job is `<name>_<dbt project>` and its schedule
+`<name>_<dbt project>_schedule` (the derived entry on a project named
+`analytics`: `dex_scheduled_checks_analytics` and
+`dex_scheduled_checks_analytics_schedule`). A project name Dagster would
+refuse is normalized and given a digest of the name as written. The entry's
+`name` in `dex_schedule.yml` stays as written. Its checks are the held-out ones its
 `select` reaches, read with dbt's own selection over the manifest. dbt's `tag:`
 adds every test of a model it selects (and, read with `fnmatch`, folds case on
 Windows and treats `*` and `?` as wildcards), and a graph
@@ -951,8 +958,8 @@ logged as never firing. A name Dagster refuses refuses the load, naming the
 job. The graph file records the split under `scheduled_checks`: each
 held-out check and the jobs it is in, `unscheduled` (held out and reached by no
 job: a monitor carrying the marker alone, or anything a hand-edited `select`
-dropped), `not_checks`, and per job its tests, what it left out and whether it
-was built.
+dropped), `not_checks`, and per job its tests, what it left out, whether it
+was built, and, built, its Dagster names (`dagster_job`, `schedule`).
 
 **The derived job.** Where `transform plan` derives the schedule, it derives one
 `jobs:` entry:

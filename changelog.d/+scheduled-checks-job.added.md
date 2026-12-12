@@ -2,7 +2,10 @@
 job.** In a Dagster orchestration project, the Dex component leaves the
 `dex_scheduled` tests and the monitors out of every materializing `dbt build`,
 and builds a job of checks, with its schedule, from each `jobs:` entry of
-`dex_schedule.yml`. A job runs checks alone, so it never materializes a model,
+`dex_schedule.yml`, named in Dagster after the entry and the dbt project
+(`dex_scheduled_checks_<project>`, and `_schedule` after it), so two
+components in one code location load together. A job runs checks alone, so
+it never materializes a model,
 whatever its `select` reaches; one that reaches no held-out check is not built,
 and the load says so. A held-out check (a monitor or a `dex_scheduled` test)
 never blocks a child, since it runs only in the job; its failure is a failed
