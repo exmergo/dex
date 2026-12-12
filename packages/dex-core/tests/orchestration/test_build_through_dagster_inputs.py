@@ -32,6 +32,7 @@ from .build_through import (
     build,
     by_model,
     copy_fixture,
+    dg_check_defs,
     fresh_build,
     model_edit,
     run_results,
@@ -70,7 +71,6 @@ STG_ORDERS_V2 = (
     "select order_id, customer_id, status, order_total, placed_at\n"
     "from {{ source('shop', 'orders') }}\n-- v2\n"
 )
-SENTINEL = "stale: written before the build, by nobody it reads\n"
 
 
 def _tree(path: Path) -> dict[str, tuple[int, int]]:
@@ -107,6 +107,13 @@ def receivers(built, tmp_path_factory):
             output["path"] = relative
     profiles.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
+    # A deployment load in place, before the plan: the defs state, the graph
+    # file and target/manifest.json a developer's `dg check defs` leaves, on
+    # the deployment's target and without the plan's new model.
+    loaded = dg_check_defs(fixture)
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    assert (fixture.orchestration_dir / GRAPH).is_file()
+    assert PROBE not in (fixture.orchestration_dir / GRAPH).read_text("utf-8")
     plan_id = applied_plan(
         fixture,
         model_edit(PROBE, PROBE_SQL, folder="marts"),
@@ -114,16 +121,9 @@ def receivers(built, tmp_path_factory):
         schedule_edit(fixture, SCHEDULE_TEXT + PROBE_ENTRY),
     )
 
-    state = fixture.orchestration_dir / ".local_defs_state"
-    (state / "stale").mkdir(parents=True)
-    (state / "stale" / "state").write_text(SENTINEL, encoding="utf-8")
+    (state,) = fixture.orchestration_dir.rglob(".local_defs_state")
+    assert _tree(state), "the deployment load left no defs state"
     graph = fixture.orchestration_dir / GRAPH
-    graph.write_text(SENTINEL, encoding="utf-8")
-    (dbt_dir / "target").mkdir(exist_ok=True)
-    (dbt_dir / "target" / "manifest.json").write_text(
-        json.dumps({"metadata": {"project_name": "stale"}, "nodes": {}}),
-        encoding="utf-8",
-    )
     artifacts = resolve_build_artifact_dir(dbt_dir, "isolated")
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "run_results.json").write_text(
@@ -145,6 +145,7 @@ def receivers(built, tmp_path_factory):
     before = {
         "home": _tree(home),
         "state": _tree(state),
+        "orchestration": _tree(fixture.orchestration_dir),
         "graph": graph.read_bytes(),
         "target_root": sorted(p.name for p in (dbt_dir / "target").iterdir()),
         "manifest": (dbt_dir / "target" / "manifest.json").read_bytes(),
@@ -203,6 +204,8 @@ def test_the_run_writes_nothing_under_dagster_home(receivers):
 def test_the_real_tree_is_left_as_the_build_found_it(receivers):
     before = receivers["before"]
     assert _tree(receivers["state"]) == before["state"]
+    # Nothing else under the orchestration project moved either.
+    assert _tree(receivers["fixture"].orchestration_dir) == before["orchestration"]
     assert receivers["graph"].read_bytes() == before["graph"]
     target = receivers["fixture"].root / DBT_DIR / "target"
     assert (target / "manifest.json").read_bytes() == before["manifest"]
@@ -606,3 +609,125 @@ def test_a_versioned_model_is_named_by_its_label(built, tmp_path):
     models = by_model(result.completion)
     assert models["dim_customers.v2"].status == "built"
     assert "dim_customers.v2" in result.completion.deliverables.built.names
+
+
+# --- a dbt that hangs ---------------------------------------------------------------
+
+#: Stands in for dbt under Dagster: answers `--version` as the pinned dbt
+#: does, then ignores SIGINT and SIGTERM and sleeps, writing `finished` only if
+#: nothing stopped it.
+_HANGING_DBT = """\
+#!{python}
+import os, signal, sys, time
+from pathlib import Path
+if "--version" in sys.argv:
+    print("Core:\\n  - installed: 1.12.5")
+    sys.exit(0)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+marker = Path({marker!r})
+marker.write_text(str(os.getpid()))
+time.sleep(90)
+marker.write_text("finished")
+"""
+
+posix_only = pytest.mark.skipif(
+    os.name == "nt", reason="the stand-in dbt is a POSIX script"
+)
+
+
+def _hanging_dbt(monkeypatch, tmp_path: Path) -> Path:
+    """Run the stand-in in place of dbt for the Dagster run only (Dex's own
+    `dbt ls` before the load is the real one). Returns its marker file."""
+
+    import sys
+
+    from exmergo_dex_core.dagster import component
+
+    marker = tmp_path / "hanging.marker"
+    script = tmp_path / "dbt"
+    script.write_text(
+        _HANGING_DBT.format(python=sys.executable, marker=str(marker)),
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    real = component.DevBuild
+
+    def with_hanging_dbt(**fields):
+        return real(**{**fields, "dbt_executable": str(script)})
+
+    monkeypatch.setattr(component, "DevBuild", with_hanging_dbt)
+    return marker
+
+
+@posix_only
+def test_a_hanging_dbt_is_stopped_at_the_cap(built, tmp_path, monkeypatch):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    marker = _hanging_dbt(monkeypatch, tmp_path)
+    traces = _captured_trace(monkeypatch)
+    monkeypatch.setattr(ob, "DEFAULT_TIMEOUT_SECONDS", 30.0)
+    result = build(fixture, plan_id)
+    assert result.completion.orchestration.run == "timed_out"
+    (trace,) = traces
+    assert trace.processes
+    assert all(p.poll() is not None for p in trace.processes)
+    assert marker.read_text(encoding="utf-8") != "finished"
+
+
+@posix_only
+def test_a_dbt_that_ignores_the_interrupt_does_not_outlive_the_build(
+    built, tmp_path, monkeypatch
+):
+    import _thread
+
+    from dagster_dbt.core.dbt_cli_invocation import DbtCliInvocation
+
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    marker = _hanging_dbt(monkeypatch, tmp_path)
+    traces = _captured_trace(monkeypatch)
+    real = DbtCliInvocation.run.__func__
+
+    def started(cls, *args, **kwargs):
+        invocation = real(cls, *args, **kwargs)
+        threading.Timer(3.0, _thread.interrupt_main).start()
+        return invocation
+
+    monkeypatch.setattr(DbtCliInvocation, "run", classmethod(started))
+    result = build(fixture, plan_id)
+    assert result.completion.orchestration.run == "interrupted"
+    (trace,) = traces
+    assert all(p.poll() is not None for p in trace.processes)
+    assert marker.read_text(encoding="utf-8") != "finished"
+
+
+def test_a_plain_dbt_component_the_build_did_not_load_is_refused_at_load():
+    from dagster_dbt import DbtProjectComponent
+
+    from exmergo_dex_core.dagster.component import DevBuild
+    from exmergo_dex_core.dagster.dev_build import _foreign_dbt_component
+
+    request = DevBuild(
+        target="dev",
+        target_path=Path(),
+        profiles_dir=Path(),
+        project_dir=Path(),
+        dbt_executable="dbt",
+        environ={},
+    )
+    plain = object.__new__(DbtProjectComponent)
+
+    class _Tree:
+        def __init__(self, components):
+            self.components = components
+
+        def get_all_components(self, of_type):
+            return [c for c in self.components if isinstance(c, of_type)]
+
+    refused = _foreign_dbt_component(_Tree([plain]), request)
+    assert refused is not None
+    assert "DbtProjectComponent" in refused
+    held = object.__new__(DbtProjectComponent)
+    held._dev_build = request
+    assert _foreign_dbt_component(_Tree([held]), request) is None

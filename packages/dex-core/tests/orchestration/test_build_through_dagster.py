@@ -241,6 +241,9 @@ def test_a_failing_blocking_test_skips_its_children(built, tmp_path):
     statuses = {r["unique_id"]: r["status"] for r in run_results(fixture)["results"]}
     assert statuses[f"model.analytics.{CHILD_MODEL}"] == "skipped"
     assert result.completion.orchestration.agrees is True
+    # The two entries the plan changed, read against the schedule apply
+    # recorded before it wrote the plan's, and nothing else.
+    assert result.completion.orchestration.selected == 2
 
 
 def test_with_the_test_at_warn_its_children_are_built(built, tmp_path):
@@ -255,3 +258,4 @@ def test_with_the_test_at_warn_its_children_are_built(built, tmp_path):
     statuses = {r["unique_id"]: r["status"] for r in run_results(fixture)["results"]}
     assert statuses[f"model.analytics.{CHILD_MODEL}"] == "success"
     assert result.completion.orchestration.materialized == 2
+    assert result.completion.orchestration.selected == 2
