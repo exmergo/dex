@@ -500,6 +500,8 @@ def test_a_dbt_that_outlives_the_cap_is_stopped_and_the_build_says_so(
     monkeypatch.setattr(ob, "DEFAULT_TIMEOUT_SECONDS", 1.0)
     result = build(fixture, plan_id)
     assert result.completion.orchestration.run == "timed_out"
+    # Stopped as it started: it built nothing.
+    assert result.completion.orchestration.materialized == 0
     assert result.summary["success"] is False
     (trace,) = traces
     assert trace.processes, "the run started no dbt"
@@ -762,3 +764,25 @@ def test_the_load_runs_dbt_as_a_plain_build_does_whatever_defs_yaml_says(tmp_pat
     assert args.profile is None
     assert args.packaged_project_dir is None
     assert args.install_deps is False
+
+
+def test_a_target_read_from_the_environment_is_replaced_for_the_run_only(
+    built, tmp_path, monkeypatch
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    path = _defs_yaml(fixture)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["attributes"]["target"] = "{{ env.DBT_TARGET }}"
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    monkeypatch.setenv("DBT_TARGET", "prod")
+    plan_id = _orchestration_plan(fixture)
+    result = build(fixture, plan_id)
+    assert result.summary["success"] is True, result.summary
+    # The run's dbt ran on Dex's dev target, read from its own run results.
+    assert run_results(fixture)["args"]["target"] == "dev"
+    # And the override held for that run only: a deployment load beside it
+    # still loads, on the target the environment names.
+    loaded = dg_check_defs(fixture)
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    graph = json.loads((fixture.orchestration_dir / GRAPH).read_text("utf-8"))
+    assert graph["assets"], "the deployment load wrote no graph"
