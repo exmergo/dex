@@ -212,9 +212,11 @@ def _motherduck_mirror_profile(
     try:
         return profile_path.resolve() == mirror.resolve()
     except OSError:
-        return os.path.normcase(str(profile_path.absolute())) == os.path.normcase(
-            str(mirror.absolute())
-        )
+        # ``resolve`` failed (a symlink loop, say): compare the lexical paths.
+        def lexical(path: Path) -> str:
+            return os.path.normcase(os.path.normpath(path.absolute()))
+
+        return lexical(profile_path) == lexical(mirror)
 
 
 def _connector_conflict(
@@ -256,6 +258,7 @@ def _adopt(
             resolved.name, chosen, prod=getattr(config, "dbt_prod_target", None)
         )
         fields = target_identifiers(root / project_dir, resolved.name)
+        mirror = False
         if connector and connector != resolved.type:
             mirror = _motherduck_mirror_profile(
                 connector, resolved.type, config, root, project_dir, fields
@@ -265,9 +268,11 @@ def _adopt(
         elif connector is None:
             connector = resolved.type
         config.dbt_target = resolved.name
-        if connector == "motherduck":
+        if mirror:
             # The profile is the local mirror Dex rendered, and the MotherDuck
             # target is already configured; nothing to map from its fields.
+            # A ``motherduck``-typed profile is not this case: it falls through
+            # to the mapping below, which refuses it as unsupported.
             return connector, problems
         mapping = {
             "bigquery": {"project": "project", "dataset": "dev_dataset"},
