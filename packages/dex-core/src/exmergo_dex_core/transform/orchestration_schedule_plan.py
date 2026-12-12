@@ -133,7 +133,11 @@ def derive_schedule(
             ) from None
         if reference is None:
             reference_kind = "tree_before_plan"
-            baseline = od.derive(_graph(view, []).graph, settings, catalog)
+            baseline = od.derive(
+                _graph(view, [], cached_declared=after.declared_snapshot).graph,
+                settings,
+                catalog,
+            )
             reference = {
                 e.identity: _normalized("\n".join(e.lines())) for e in baseline.entries
             }
@@ -316,9 +320,24 @@ def _catalog(engine: Any, view: Any) -> Callable[[od.SourceNode], od.PartitionRe
 class _Read:
     graph: od.ProjectGraph
     notes: list[str]
+    declared_snapshot: tuple[Any, Callable[[str], Mapping[str, Any]]] | None = None
 
 
-def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
+def _decl_snapshot_key(
+    files: Mapping[str, str],
+) -> tuple[frozenset[tuple[str, str]], frozenset[str]]:
+    return (
+        frozenset((p, c) for p, c in files.items() if p.endswith((".yml", ".yaml"))),
+        frozenset(files),
+    )
+
+
+def _graph(
+    view: Any,
+    edits: list[PlanEdit],
+    *,
+    cached_declared: tuple[Any, Callable[[str], Mapping[str, Any]]] | None = None,
+) -> _Read:
     """The project ``edits`` leave, as the derivation reads it: models by node
     id (a version by its label), sources, and each node's children, ephemeral
     models contracted and disabled ones left out."""
@@ -344,7 +363,14 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     }
     graph_check.contract_ephemeral(side, through, keep=set())
 
+    from .drafting import index_declared
+
     disabled = _configured(index, nodes, files, manifest, "disabled")
+    decl_key = _decl_snapshot_key(files)
+    if cached_declared is not None and cached_declared[0] == decl_key:
+        declared_of = cached_declared[1]
+    else:
+        declared_of = index_declared(files)
     notes: list[str] = []
     models: dict[str, od.ModelNode] = {}
     for key, (node_id, kind, scope) in sorted(side.nodes.items()):
@@ -363,7 +389,7 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             )
             continue
         models[node_id] = od.ModelNode(
-            name=node_id, declared=_declared(files, node_id, notes)
+            name=node_id, declared=_declared(declared_of, node_id, notes)
         )
     sources = _sources(files, manifest, view)
     children: dict[str, set[str]] = {}
@@ -377,6 +403,7 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             children={k: frozenset(v) for k, v in children.items()},
         ),
         notes=notes,
+        declared_snapshot=(decl_key, declared_of),
     )
 
 
@@ -504,15 +531,14 @@ def _project_configs(files: Mapping[str, str]) -> Callable[[str, str], Any]:
 
 
 def _declared(
-    files: Mapping[str, str], label: str, notes: list[str]
+    declared_of: Callable[[str], Mapping[str, Any]], label: str, notes: list[str]
 ) -> tuple[od.Declared, ...]:
     """The freshness declarations of one model's columns, as the plan leaves
     its YAML. A block the declaration grammar refuses is named and left out."""
 
     from ..semantic_declarations import Freshness
-    from .drafting import read_declared
 
-    stated = read_declared(files, label)
+    stated = declared_of(label)
     out: list[od.Declared] = []
     for column, declared in sorted((stated.get("columns") or {}).items()):
         raw = declared.get("freshness") if isinstance(declared, dict) else None
