@@ -544,6 +544,32 @@ def test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so(
     assert any("interrupted" in n for n in result.notes)
 
 
+def test_ctrl_c_before_any_step_runs_stops_the_build_and_the_build_says_so(
+    built, tmp_path, monkeypatch
+):
+    # Inside a step Dagster turns Ctrl-C into a failed step (the test above);
+    # one landing in the run's own machinery, before or between steps, comes
+    # out of the run as KeyboardInterrupt, and the build catches it there.
+    import dagster as dg
+
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    traces = _captured_trace(monkeypatch)
+
+    def interrupted(self, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(dg.JobDefinition, "execute_in_process", interrupted)
+    result = build(fixture, plan_id)
+    assert result.completion.orchestration.run == "interrupted"
+    assert result.completion.orchestration.materialized == 0
+    assert result.summary["success"] is False
+    assert result.completion.verification.ran is False
+    (trace,) = traces
+    assert trace.processes == []
+    assert any("interrupted" in n for n in result.notes)
+
+
 # --- the mode in a thread -----------------------------------------------------------
 
 
@@ -585,11 +611,24 @@ def test_the_mode_is_reset_when_the_load_raises(tmp_path):
     from exmergo_dex_core.dagster.component import (
         _DEV_BUILD,
         DEPLOYMENT,
+        DEV_BUILD,
+        DevBuild,
         _dev_build_load,
         load_mode,
     )
 
-    with pytest.raises(RuntimeError), _dev_build_load():
+    # A request, not the default None, so a request left behind would show.
+    request = DevBuild(
+        target="dev",
+        target_path=tmp_path,
+        profiles_dir=tmp_path,
+        project_dir=tmp_path,
+        dbt_executable="dbt",
+        environ={},
+    )
+    with pytest.raises(RuntimeError), _dev_build_load(request):
+        assert load_mode() == DEV_BUILD
+        assert _DEV_BUILD.get() is request
         raise RuntimeError("the load broke")
     assert load_mode() == DEPLOYMENT
     assert _DEV_BUILD.get() is None
@@ -691,7 +730,7 @@ def test_a_hanging_dbt_is_stopped_at_the_cap(built, tmp_path, monkeypatch):
 def test_a_dbt_that_ignores_the_interrupt_does_not_outlive_the_build(
     built, tmp_path, monkeypatch
 ):
-    import _thread
+    import signal
 
     from dagster_dbt.core.dbt_cli_invocation import DbtCliInvocation
 
@@ -700,16 +739,36 @@ def test_a_dbt_that_ignores_the_interrupt_does_not_outlive_the_build(
     marker = _hanging_dbt(monkeypatch, tmp_path)
     traces = _captured_trace(monkeypatch)
     real = DbtCliInvocation.run.__func__
+    main = threading.main_thread().ident
+
+    def ctrl_c() -> None:
+        # A real SIGINT, as a terminal sends: `_thread.interrupt_main` only
+        # sets a flag, which a thread blocked reading the silent stand-in's
+        # stdout does not see until the stand-in exits.
+        signal.pthread_kill(main, signal.SIGINT)
 
     def started(cls, *args, **kwargs):
         invocation = real(cls, *args, **kwargs)
-        threading.Timer(3.0, _thread.interrupt_main).start()
+        # Dagster forwards the interrupt and waits this long for dbt to stop
+        # (25 s by default) before giving up; past that, stopping it is Dex's.
+        invocation.termination_timeout_seconds = 3
+        timer = threading.Timer(3.0, ctrl_c)
+        timers.append(timer)
+        timer.start()
         return invocation
 
+    timers: list[threading.Timer] = []
     monkeypatch.setattr(DbtCliInvocation, "run", classmethod(started))
-    result = build(fixture, plan_id)
+    try:
+        result = build(fixture, plan_id)
+    finally:
+        for timer in timers:
+            timer.cancel()
     assert result.completion.orchestration.run == "interrupted"
     (trace,) = traces
+    assert trace.processes, "the run started no dbt"
+    # Stopped by the build, not left running and not let finish: the
+    # stand-in ignores SIGINT and SIGTERM and would sleep on for 90 s.
     assert all(p.poll() is not None for p in trace.processes)
     assert marker.read_text(encoding="utf-8") != "finished"
 
