@@ -391,7 +391,9 @@ def test_a_hand_job_runs_what_its_select_reaches_and_the_rest_is_said(
     fixture = _copy(built("cadenced"), tmp_path)
     _with_jobs(fixture, _job("monitors_only", "tag:dex_monitor", "0 4 * * 0"))
     definitions = load_definitions(fixture, refresh=False)
-    name = f"monitors_only_{PROJECT_NAME}"
+    from exmergo_dex_core.dagster.ejected import job_name
+
+    name = job_name("monitors_only", PROJECT_NAME)
     assert definitions.resolve_job_def(name).name == name
     split = _split(fixture)
     (record,) = split["jobs"]
@@ -415,11 +417,14 @@ def test_a_cron_on_a_day_that_exists_is_built_and_its_next_tick_recorded(
     cadenced, built, tmp_path
 ):
     from exmergo_dex_core.check_cadence import runs_per_day
+    from exmergo_dex_core.dagster.ejected import job_name, schedule_name
 
     fixture = _copy(built("cadenced"), tmp_path)
     _with_jobs(fixture, _job("leap", "tag:dex_scheduled", "0 3 29 2 *"))
     definitions = load_definitions(fixture, refresh=False)
-    schedule = definitions.resolve_schedule_def(f"leap_{PROJECT_NAME}_schedule")
+    schedule = definitions.resolve_schedule_def(
+        schedule_name(job_name("leap", PROJECT_NAME))
+    )
     assert schedule.cron_schedule == "0 3 29 2 *"
     (record,) = _split(fixture)["jobs"]
     # Whether the coming year holds a 29 February depends on today.
@@ -450,7 +455,9 @@ def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
     (record,) = _split(fixture)["jobs"]
     # One test per version, each a check of its own version's asset.
     assert record["built"] is True and len(record["tests"]) == 2
-    name = f"versions_{PROJECT_NAME}"
+    from exmergo_dex_core.dagster.ejected import job_name
+
+    name = job_name("versions", PROJECT_NAME)
     assert definitions.resolve_job_def(name).name == name
 
 
