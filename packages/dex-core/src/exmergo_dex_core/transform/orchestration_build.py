@@ -562,6 +562,12 @@ class OrchestratedBuild:
             returncode = trace.returncodes[-1]
         else:
             returncode = 0 if self.run.success else 1
+        if not self.run.success and returncode == 0:
+            # dbt exited 0 and the run failed after it: the build fails with
+            # the run, whatever dbt's own code says.
+            returncode = 1
+            if not (self.run.interrupted or self.run.timed_out):
+                self.notes.append("the Dagster run failed after dbt exited 0")
         if self.run.interrupted or self.run.timed_out:
             returncode = returncode or 1
             self.notes.append(

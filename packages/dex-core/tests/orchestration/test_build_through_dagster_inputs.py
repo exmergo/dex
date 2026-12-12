@@ -570,6 +570,55 @@ def test_ctrl_c_before_any_step_runs_stops_the_build_and_the_build_says_so(
     assert any("interrupted" in n for n in result.notes)
 
 
+def _step_after_dbt(monkeypatch, *, fails: bool) -> None:
+    """The run's dbt step as it runs, raising once dbt has exited if ``fails``.
+
+    Every event dbt sends is passed on and dbt's exit code recorded first, so
+    a failure here is one Dagster reports after dbt itself exited 0.
+    """
+
+    from exmergo_dex_core.dagster import dev_build
+
+    real = dev_build.execute_dev_build
+
+    def step(component, context, dbt, build_request):
+        yield from real(component, context, dbt, build_request)
+        if fails:
+            raise RuntimeError("the step failed after dbt exited")
+
+    monkeypatch.setattr(dev_build, "execute_dev_build", step)
+
+
+def test_a_run_that_fails_after_dbt_exits_0_is_a_failed_build(
+    built, tmp_path, monkeypatch
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    traces = _captured_trace(monkeypatch)
+    _step_after_dbt(monkeypatch, fails=True)
+    result = build(fixture, plan_id)
+    (trace,) = traces
+    assert trace.returncodes == [0], "dbt did not exit 0 before the step failed"
+    assert result.completion.orchestration.run == "failed"
+    assert result.summary["success"] is False
+    assert any("failed after dbt exited 0" in n for n in result.notes)
+
+
+def test_a_run_that_succeeds_after_dbt_exits_0_is_a_successful_build(
+    built, tmp_path, monkeypatch
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    traces = _captured_trace(monkeypatch)
+    _step_after_dbt(monkeypatch, fails=False)
+    result = build(fixture, plan_id)
+    (trace,) = traces
+    assert trace.returncodes == [0]
+    assert result.completion.orchestration.run == "succeeded"
+    assert result.summary["success"] is True
+    assert not any("failed after dbt exited 0" in n for n in result.notes)
+
+
 # --- the mode in a thread -----------------------------------------------------------
 
 
