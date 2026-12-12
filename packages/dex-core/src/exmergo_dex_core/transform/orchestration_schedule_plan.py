@@ -169,6 +169,7 @@ def derive_schedule(
     from . import orchestration_jobs_plan as jobs_plan
 
     job = jobs_plan.derived_job(engine)
+    job_reference = None
     if on_disk is None:
         new_text = derivation.text() + jobs_plan.jobs_block(job)
         rows = [_row(entry, derivation, "added") for entry in derivation.entries]
@@ -185,10 +186,11 @@ def derive_schedule(
             record=reference_kind == "last_plan",
         )
         # The job, by the entries' rule, spliced into the text they leave.
+        job_reference = jobs_plan.reference_jobs(engine, path)
         new_text, job_rows, job_divergences, job_unwritten = jobs_plan.splice_jobs(
             new_text if unwritten is None else found.content,
             job,
-            jobs_plan.reference_jobs(engine, path),
+            job_reference,
             record=reference_kind == "last_plan",
         )
         if unwritten is not None:
@@ -273,6 +275,12 @@ def derive_schedule(
     # The job's next ticks and its per-day price (#1725).
     from .declarations import post_change_files
 
+    left = (
+        edit.new_content
+        if edit is not None
+        else (found.content if found is not None else None)
+    )
+
     warnings.extend(
         jobs_plan.report_jobs(
             engine,
@@ -294,7 +302,8 @@ def derive_schedule(
             if unwritten is not None
             else {
                 "schedule": path,
-                "derived": derivation.text() + jobs_plan.jobs_block(job),
+                "derived": derivation.text()
+                + jobs_plan.recorded_block(left, job, job_reference),
             }
         ),
     )

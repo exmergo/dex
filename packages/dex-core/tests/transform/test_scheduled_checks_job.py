@@ -578,7 +578,13 @@ def test_the_jobs_price_per_day_with_every_test_priced(tmp_path, monkeypatch):
     assert row["tests"] == 2 and price["tests"] == 2
     assert price["paradigm"] == "free_local"
     assert price["per_run"]["complete"] is True
-    assert price["per_day"] == {"estimate": 0.0, "runs": 1, "complete": True}
+    assert price["per_day"] == {
+        "estimate": 0.0,
+        "runs": 1,
+        "average": 0.0,
+        "average_runs": 1.0,
+        "complete": True,
+    }
 
 
 def test_one_unpriced_test_makes_the_price_partial(tmp_path, monkeypatch):
@@ -701,3 +707,180 @@ def test_a_monitor_with_the_marker_alone_is_said_unscheduled(tmp_path, monkeypat
     assert row["unscheduled"] == ["marker_only"]
     assert row["tests"] == 1
     assert any("without the dex_monitor tag" in w for w in result.warnings)
+
+
+# --- the cold review's cases ------------------------------------------------------
+
+
+def test_a_job_the_plan_could_not_write_is_not_recorded_as_written(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = _repo(tmp_path)
+    path = root / SCHEDULE
+    flow = 'jobs: [{name: weekly, cron: "0 4 * * 0", tz: UTC, select: "tag:x"}]\n'
+    path.write_text("version: 1\nentries: []\n" + flow, encoding="utf-8", newline="\n")
+    first = plan(root, sql("stg_a", "select 3 as id\n"))
+    assert first.data()["orchestration"]["jobs_written"] is False
+    apply(root, first.plan_id)
+    # The person rewrites the flow list as a block list: the job was never
+    # written, so it is added, not read as removed by hand.
+    block = (
+        'jobs:\n  - name: weekly\n    cron: "0 4 * * 0"\n    tz: UTC\n'
+        '    select: "tag:x"\n'
+    )
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text[: text.index("jobs:")] + block, encoding="utf-8", newline="\n")
+    second = plan(root, sql("stg_a", "select 4 as id\n"))
+    assert _jobs(second)[JOB.name]["status"] == "added"
+
+
+COLUMN_TAGGED_YML = """\
+version: 2
+models:
+  - name: stg_a
+    columns:
+      - name: id
+        tags: [dex_scheduled]
+        data_tests: [unique]
+"""
+
+
+def test_a_columns_tags_reach_its_tests_as_dbt_gives_them(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = _priced(tmp_path)
+    result = plan(root, yml(COLUMN_TAGGED_YML), sql("stg_a", "select 2 as id\n"))
+    assert _jobs(result)[JOB.name]["tests"] == 1
+    # The pair: the model's own tags do not reach its tests.
+    model_tagged = COLUMN_TAGGED_YML.replace(
+        "    columns:\n      - name: id\n        tags: [dex_scheduled]\n",
+        "    config: {tags: [dex_scheduled]}\n    columns:\n      - name: id\n",
+    )
+    result = plan(root, yml(model_tagged), sql("stg_a", "select 3 as id\n"))
+    assert _jobs(result)[JOB.name]["tests"] == 0
+
+
+def test_a_projects_data_tests_tags_reach_its_tests():
+    files = {
+        "dbt_project.yml": (
+            "name: t\ndata_tests:\n  t:\n    staging:\n      +tags: [dex_scheduled]\n"
+        ),
+        "models/staging/s.yml": "version: 2\nmodels:\n  - name: a\n    data_tests:\n"
+        "      - not_null: {arguments: {column_name: id}}\n",
+        "models/marts/m.yml": "version: 2\nmodels:\n  - name: b\n    data_tests:\n"
+        "      - not_null: {arguments: {column_name: id}}\n",
+    }
+    held = jp.held_out_tests(files)
+    assert [(t["model"], t["test"]) for t in held] == [("a", "not_null")]
+
+
+def _fake_price(captured: list, estimate: float = 100.0):
+    def fake(engine, report, **_):
+        report["cost"] = {"paradigm": "bytes_scanned", "unit": "bytes", "prod": "p"}
+        for row in report["tests"]:
+            captured.append(list(row.reads))
+            row["cost"] = {"status": "estimated", "estimate": estimate}
+        return []
+
+    return fake
+
+
+def test_a_test_reading_another_relation_is_priced_over_both(monkeypatch):
+    from exmergo_dex_core.transform import test_cost
+
+    captured: list = []
+    monkeypatch.setattr(test_cost, "price", _fake_price(captured))
+    files = {
+        "models/s.yml": "version: 2\nmodels:\n  - name: a\n    columns:\n"
+        "      - name: b_id\n        data_tests:\n          - relationships:\n"
+        "              arguments: {to: \"ref('b')\", field: id}\n"
+        "              config: {tags: [dex_scheduled]}\n"
+        "          - dex_parent_population:\n"
+        "              arguments: {parent: some_other_text}\n"
+        "              config: {tags: [dex_scheduled]}\n"
+    }
+    row: dict = {"name": JOB.name, "runs_per_day": 1}
+    jp._price(object(), row, jp.held_out_tests(files))
+    assert {"relation": "ref('b')"} in captured[0]
+    by = {t["test"]: t["cost"] for t in row["price"]["by_test"]}
+    # The pair: an argument that is no ref() leaves the test unknown, never
+    # priced on its model alone.
+    assert by["dex_parent_population"]["reason"] == jp.READS_UNREAD
+    assert by["relationships"]["status"] == "estimated"
+    assert row["price"]["per_run"]["complete"] is False
+
+
+def test_a_hand_edited_select_is_not_priced_as_the_derived_one(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = _priced(tmp_path)
+    apply(
+        root, plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n")).plan_id
+    )
+    path = root / SCHEDULE
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "tag:dex_scheduled tag:dex_monitor", "tag:dex_scheduled"
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    row = _jobs(plan(root, sql("stg_a", "select 3 as id\n")))[JOB.name]
+    assert row["status"] == "hand_edit_stands"
+    assert row["price"]["status"] == "not_priced"
+    assert "tests" not in row
+
+
+def test_a_weekly_jobs_average_day_is_a_seventh_of_its_busiest(monkeypatch):
+    from exmergo_dex_core.transform import test_cost
+
+    monkeypatch.setattr(test_cost, "price", _fake_price([]))
+    now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+    rows = [{**JOB.row(), "cron": "0 3 * * 1", "status": "added", "derived": True}]
+    report: dict = {}
+    files = {"models/s.yml": SCHEDULED_YML}
+    jp.report_jobs(object(), report, rows, files, now=now)
+    per_day = report["jobs"][0]["price"]["per_day"]
+    assert per_day["runs"] == 1
+    # One priced test (the monitor is unknown on a billed connector), one run
+    # on its busiest day.
+    assert per_day["estimate"] == 100.0
+    assert per_day["average_runs"] == round(52 / 366, 4) or per_day[
+        "average_runs"
+    ] == round(53 / 366, 4)
+    assert per_day["average"] == pytest.approx(100.0 * per_day["average_runs"])
+
+
+@pytest.mark.parametrize("where", ["append", "replace"])
+def test_a_crlf_file_with_no_final_newline_keeps_crlf_throughout(where):
+    other = (
+        'jobs:\r\n  - name: w\r\n    cron: "0 4 * * 0"\r\n    tz: UTC\r\n'
+        '    select: "tag:x"'
+    )
+    content = HEAD.replace("\n", "\r\n") + other
+    reference = None
+    if where == "replace":
+        content = content.replace("name: w", f"name: {JOB.name}")
+        reference = _reference_of(content)
+    text, _, _, unwritten = jp.splice_jobs(content, JOB, reference, record=True)
+    assert unwritten is None
+    assert text.endswith("\r\n")
+    assert "\n" not in text.replace("\r\n", "") and "\r" not in text.replace("\r\n", "")
+    assert JOB.name in {j.name for j in load_schedule(text).jobs}
+
+
+def test_a_comment_on_the_jobs_line_is_kept():
+    text, _, _, _ = jp.splice_jobs(
+        HEAD + "jobs: []  # none yet\n", JOB, None, record=False
+    )
+    assert "jobs:  # none yet\n" in text
+    assert load_schedule(text).jobs[0].name == JOB.name
+
+
+def test_a_job_quoted_otherwise_with_the_same_values_is_unchanged():
+    content = HEAD + (
+        "jobs:\n  - name: dex_scheduled_checks\n    tz: 'UTC'\n    cron: '0 3 * * *'\n"
+        "    select: 'tag:dex_scheduled tag:dex_monitor'\n"
+    )
+    text, rows, divergences, _ = jp.splice_jobs(content, JOB, None, record=False)
+    assert rows[0]["status"] == "unchanged" and divergences == []
+    assert text == content

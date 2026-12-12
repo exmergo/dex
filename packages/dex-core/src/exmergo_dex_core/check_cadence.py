@@ -25,9 +25,12 @@ a ``jobs:`` entry's job whose ``select`` reaches it. So:
 - a test carrying both cadence tags runs in the materialization, the place
   where a failure stops a child;
 - ``DEX_SCHEDULED`` or ``Dex_Scheduled`` is not Dex's tag and runs in the
-  materialization, though dbt's own ``tag:`` selection matches it in any case;
-- a model's own tags (on the model, or a folder's ``+tags``) never move its
-  tests: dbt gives a test only the tags written on the test;
+  materialization, whatever dbt's own ``tag:`` selection matches (it reads a
+  tag with ``fnmatch``, which folds case on Windows only);
+- the tags a test carries are the ones dbt 1.12 writes on its node: its own,
+  its column's, and the ``data_tests: +tags`` of ``dbt_project.yml``; a
+  model's own tags (on the model, or a folder's ``models: +tags``) never reach
+  its tests;
 - a tag written as a template is read as written, since dbt 1.12 renders no
   template in a test's tags, on any target;
 - a test that is not an asset check (a unit test, a singular test reading more
@@ -72,6 +75,7 @@ __all__ = [
     "is_monitor",
     "next_ticks",
     "own_tags",
+    "runs_in_year",
     "runs_per_day",
 ]
 
@@ -154,8 +158,20 @@ def next_ticks(cron: str, tz: str, now: datetime, count: int = 3) -> list[str]:
 
 
 #: The longest each month runs, February in a leap year.
-_MONTH_DAYS = {1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30, 7: 31, 8: 31, 9: 30, 10: 31,
-               11: 30, 12: 31}
+_MONTH_DAYS = {
+    1: 31,
+    2: 29,
+    3: 31,
+    4: 30,
+    5: 31,
+    6: 30,
+    7: 31,
+    8: 31,
+    9: 30,
+    10: 31,
+    11: 30,
+    12: 31,
+}
 
 
 def impossible_day(cron: str) -> str | None:
@@ -179,6 +195,15 @@ def impossible_day(cron: str) -> str | None:
         f"'{cron}' names no day that exists (day {fields[2]} of month "
         f"{fields[3]}), so it never fires, and Dagster refuses a schedule on it"
     )
+
+
+def runs_in_year(cron: str, tz: str, now: datetime) -> int:
+    """How many runs the coming year (366 days) holds."""
+
+    from .transform.orchestration_schedule_view import ticks
+
+    start = now.astimezone(UTC)
+    return sum(1 for _ in ticks(cron, tz, start, start + _YEAR))
 
 
 def runs_per_day(cron: str, tz: str, now: datetime) -> int:

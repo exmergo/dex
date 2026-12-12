@@ -896,11 +896,12 @@ test excluded, by its fully qualified name, beside what the run selected; a
 held-out check such a run selected anyway (a launch from the UI selects every
 check of an asset) records no evaluation in it. So:
 
-- a test's own tags decide, as `is_generated` reads them: `config.tags` or
-  top-level `tags`, a string or a list, exact and case-sensitive. dbt 1.12
-  gives a test only the tags written on it, never its model's or its folder's
-  `+tags`, so a model tagged `dex_scheduled` keeps its tests in its build.
-  `DEX_SCHEDULED` is not Dex's tag, and the test runs in the materialization;
+- the tags dbt writes on the test's node decide, read as `is_generated` reads
+  them: `config.tags` or `tags`, a string or a list, exact and case-sensitive.
+  dbt 1.12 gives a test its own tags, its column's, and `dbt_project.yml`'s
+  `data_tests: +tags`, never its model's or a folder's `models: +tags`, so a
+  model tagged `dex_scheduled` keeps its tests in its build. `DEX_SCHEDULED`
+  is not Dex's tag, and the test runs in the materialization;
 - a test carrying both cadence tags runs in the materialization only, the place
   where its failure stops a child;
 - a monitor is held out by either mark: one left in the materialization at
@@ -927,7 +928,8 @@ unknown, is dbt's default `error`). The generated YAML is unchanged, so a plain
 `<name>_schedule`, running it on the entry's `cron` in its `tz`, running by
 default as the diagnosis sensor does. Its checks are the held-out ones its
 `select` reaches, read with dbt's own selection over the manifest. dbt's `tag:`
-matches in any case and adds every test of a model it selects, and a graph
+adds every test of a model it selects (and, read with `fnmatch`, folds case on
+Windows and treats `*` and `?` as wildcards), and a graph
 operator reaches models: whatever else the `select` reaches (a model, a seed, a
 snapshot, a test the materialization runs, a test that is not a check) is left
 out and counted, so a job never materializes anything, and dagster-dbt runs it
@@ -971,18 +973,29 @@ schedule file reads neither.
 `data.orchestration.jobs` lists each job with its `status` (`added`, `changed`,
 `unchanged`, `hand_edit_stands`, `hand_removal_stands`, `hand_added`,
 `left_behind`), its next three ticks in its zone, the most runs one day of the
-coming year holds (`runs_per_day`) and `never_fires`, with a warning for a cron
-that never ticks in it. A `scheduled_checks_cron` naming no day that exists
-refuses the plan, naming the setting. The derived job also carries `tests`, the held-out tests the
-YAML as the plan leaves it lists for it, `unscheduled` for a monitor its
-`select` does not reach, and its price.
+coming year holds (`runs_per_day`), the coming year's average
+(`runs_per_day_average`) and `never_fires`, with a warning for a cron that
+never ticks in it. A `scheduled_checks_cron` naming no day that exists refuses
+the plan, naming the setting. A job is compared by its values, so one quoted
+or ordered otherwise is unchanged. The derived job also carries `tests`, the
+held-out tests the YAML as the plan leaves it lists for it (a column's tags
+and the project's `data_tests: +tags` included), `unscheduled` for a monitor
+its `select` does not reach, and its price; with its `select` edited by hand
+it is not priced (`not_priced`, `select_edited`), since the plan does not
+evaluate a dbt selection. What a plan records as Dex's job is the job the file
+holds as derived, else the one the last plan recorded, so a job the plan could
+not write is never read later as removed by hand.
 
 **The price.** Dagster runs the job on its cron, so the plan prices it per day
 before it is approved: each test's per-run estimate from `test_cost`
-(`data.generated_tests.cost`'s model: one statement over the model's production
-relation), summed, times `runs_per_day`, under `price.per_run` and
-`price.per_day`, each `complete` only where every test in the job is priced,
-with `by_test` saying why one is not. A monitor on a connector that bills is
+(`data.generated_tests.cost`'s model: one statement over the production
+relations of the model and every `ref()` or `source()` the test's arguments
+name), summed, under `price.per_run`; times `runs_per_day` (the busiest day)
+under `price.per_day.estimate`, and times `runs_per_day_average` under
+`price.per_day.average`, a weekly job's average being a seventh of its busiest
+day. Each is `complete` only where every test in the job is priced, with
+`by_test` saying why one is not; a test reading another relation its arguments
+do not name as a `ref()` or `source()` is unknown (`reads_unread`). A monitor on a connector that bills is
 unknown (`monitor_unpriced`): an Elementary monitor reads its own run history
 beside the model, which no size-based estimate covers. A singular test is
 unknown (`singular_test`). A job holding no test is priced at zero. `transform

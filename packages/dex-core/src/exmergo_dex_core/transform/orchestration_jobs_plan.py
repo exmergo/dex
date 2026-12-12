@@ -13,8 +13,8 @@ derives one ``jobs:`` entry too,
 ``cron`` is ``orchestration.scheduled_checks_cron``, ``tz`` is
 ``orchestration.default_schedule.tz`` (there is no setting of the job's own),
 and ``select`` reaches every held-out test
-(:mod:`~exmergo_dex_core.check_cadence`): dbt's ``tag:`` selection matches a tag
-in any case and adds a selected model's tests, and the Dex component keeps only
+(:mod:`~exmergo_dex_core.check_cadence`): dbt's ``tag:`` selection adds a
+selected model's tests (and folds case on Windows), and the Dex component keeps only
 the held-out checks a job's ``select`` reaches, so the job runs exactly the
 tests every materialization leaves out.
 
@@ -46,14 +46,21 @@ mapping that would change, or a ``jobs`` block holding a YAML anchor or alias
 is not spliced: the derivation is reported and not written.
 
 **What the plan shows** per job (``data.orchestration.jobs``): its status, its
-next three ticks in its zone, the most runs one day of the coming year holds,
-``never_fires`` (with a warning) for a cron that never ticks, and for the
-derived job its price.
+next three ticks in its zone, the most runs one day of the coming year holds
+and the coming year's average, ``never_fires`` (with a warning) for a cron
+that never ticks, and for the derived job its price; a job whose ``select`` is
+hand-edited is not priced (``not_priced``, ``select_edited``), since the plan
+does not evaluate a dbt selection.
 
 **The price.** Dagster runs the job on its cron, so the plan prices it per day
 before it is approved, from :mod:`.test_cost`'s per-run figure for each test the
-job holds, read from the YAML as the plan leaves it: the per-run sum times the
-runs per day. ``complete`` only where every test in it is priced. A monitor on
+job holds, read from the YAML as the plan leaves it (a column's tags and the
+project's ``data_tests: +tags`` included), each over its model and every
+``ref()`` or ``source()`` its arguments name: the per-run sum times the runs
+on the busiest day (``per_day.estimate``) and times the coming year's average
+(``per_day.average``). ``complete`` only where every test in it is priced; a
+test that reads another relation its arguments do not name as a ``ref()`` or
+``source()`` is unknown (``reads_unread``). A monitor on
 a connector that bills is unknown (``monitor_unpriced``): an Elementary monitor
 reads its own run history beside the model, which no size-based estimate
 covers. A singular test is unknown (``singular_test``), since the YAML does not
@@ -79,22 +86,36 @@ from ..check_cadence import (
     MONITOR_TAG,
     SCHEDULED_CHECKS_JOB,
     next_ticks,
+    runs_in_year,
     runs_per_day,
 )
 from ..generated_tests import EVERY_RUN, SCHEDULED
 
 __all__ = [
     "MONITOR_UNPRICED",
+    "READS_UNREAD",
     "SINGULAR_TEST",
     "DerivedJob",
     "derived_job",
     "left_behind",
+    "recorded_block",
     "reference_jobs",
     "report_jobs",
     "splice_jobs",
 ]
 
 MONITOR_UNPRICED = "monitor_unpriced"
+READS_UNREAD = "reads_unread"
+
+
+class _Row(dict):
+    """A price row :mod:`.test_cost` reads the relations of from ``reads``."""
+
+    def __init__(self, values: Mapping[str, Any], *, reads: list[dict[str, Any]]):
+        super().__init__(values)
+        self.reads = reads
+
+
 SINGULAR_TEST = "singular_test"
 
 #: The keys a test lists under in a model's (or a column's) YAML.
@@ -200,23 +221,22 @@ def splice_jobs(
     """``content`` with Dex's job brought up to ``job``: the new text, a row per
     job, the divergences, and why it could not be written (or ``None``).
     ``record`` says ``reference`` is what a plan recorded, so a job missing
-    from the file was removed by hand."""
+    from the file was removed by hand. A job is compared by its values, so one
+    quoted or ordered otherwise is the same job."""
 
     from ..orchestration_schedule import load_schedule
-    from .orchestration_schedule_plan import _content_lines, _normalized
+    from .orchestration_schedule_plan import _content_lines
 
     on_disk = load_schedule(content)
-    rendered = job.text()
     mine = (reference or {}).get(job.name)
     rows: list[dict[str, Any]] = []
     divergences: list[dict[str, Any]] = []
     action: str | None = None  # "add" or "replace"
     written = next((j for j in on_disk.jobs if j.name == job.name), None)
     if written is not None:
-        text = _normalized(written.text)
-        if text == rendered:
+        if _values(written) == _values(job):
             rows.append({**job.row(), "status": "unchanged", "derived": True})
-        elif mine is not None and text == mine:
+        elif mine is not None and _values(written) == _reference_values(mine):
             action = "replace"
             rows.append({**job.row(), "status": "changed", "derived": True})
         else:
@@ -254,8 +274,6 @@ def splice_jobs(
 
     if action is None:
         return content, rows, divergences, None
-    root = yaml.compose(content, Loader=yaml.SafeLoader)
-    key_node, value_node = _jobs_nodes(root)
     if _aliased(content):
         return (
             content,
@@ -265,8 +283,14 @@ def splice_jobs(
             "cannot splice into",
         )
     crlf = "\r\n" in content
-    lines = content.split("\n")
     end = "\r" if crlf else ""
+    # Work on the text ending in a line break, so every line spliced or kept
+    # ends in the file's own; a file with no final newline gains one.
+    if content and not content.endswith("\n"):
+        content = content + end + "\n"
+    root = yaml.compose(content, Loader=yaml.SafeLoader)
+    key_node, value_node = _jobs_nodes(root)
+    lines = content.split("\n")
     new = [f"  {line}{end}" for line in job.lines()]
     if action == "replace":
         assert written is not None  # noqa: S101
@@ -287,12 +311,7 @@ def splice_jobs(
         return "\n".join(lines), rows, divergences, None
     # add
     if key_node is None:
-        at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
-        if at == len(lines) and lines:
-            # A file with no final newline: end its last line first.
-            lines[-1] = lines[-1] + end
-            lines.append("")
-            at = len(lines) - 1
+        at = len(lines) - 1  # before the empty string the final break leaves
         lines[at:at] = [f"jobs:{end}", *new]
         return "\n".join(lines), rows, divergences, None
     assert value_node is not None  # noqa: S101
@@ -310,14 +329,72 @@ def splice_jobs(
         indent = len(lines[last.line - 1]) - len(lines[last.line - 1].lstrip())
         lines[at:at] = [" " * indent + line.removeprefix("  ") for line in new]
         return "\n".join(lines), rows, divergences, None
-    # `jobs:`, `jobs: null`, `jobs: ~` or `jobs: []`: the key's lines become the block.
+    # `jobs:`, `jobs: null`, `jobs: ~` or `jobs: []`: the key's lines become the
+    # block, a comment after the value kept on the key's line.
     first = key_node.start_mark.line
     last_line = max(value_node.end_mark.line, first)
+    after = ""
     if value_node.end_mark.column == 0 and value_node.end_mark.line > first:
         last_line -= 1
+    else:
+        rest = lines[last_line][value_node.end_mark.column :].rstrip("\r")
+        if rest.strip().startswith("#"):
+            after = rest
     prefix = lines[first][: key_node.start_mark.column]
-    lines[first : last_line + 1] = [f"{prefix}jobs:{end}", *new]
+    lines[first : last_line + 1] = [f"{prefix}jobs:{after}{end}", *new]
     return "\n".join(lines), rows, divergences, None
+
+
+def recorded_block(
+    text: str | None, job: DerivedJob, reference: Mapping[str, str] | None
+) -> str:
+    """The ``jobs:`` block a plan records as what Dex wrote: the derived job
+    where the file as the plan leaves it holds it, else the job the last plan
+    recorded (a job Dex once wrote, kept by hand or removed), else none. A job
+    the plan could not write is never recorded as written."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+
+    if text is not None:
+        try:
+            held = load_schedule(text).jobs
+        except ScheduleFileError:
+            held = ()
+        if any(j.name == job.name and _values(j) == _values(job) for j in held):
+            return jobs_block(job)
+    mine = (reference or {}).get(job.name)
+    if mine is None:
+        return ""
+    lines = mine.split("\n")
+    if not lines[0].lstrip().startswith("-"):
+        lines = [f"- {lines[0]}", *(f"  {line}" for line in lines[1:])]
+    return "jobs:\n" + "".join(f"  {line}\n" for line in lines)
+
+
+def _values(job: Any) -> tuple[str, str, str]:
+    """A job's cron, zone and selection, as values: quoting, key order and
+    the cron's spacing set aside."""
+
+    from ..cron import valid_cron
+
+    return (valid_cron("cron", job.cron), job.tz, job.select)
+
+
+def _reference_values(text: str) -> tuple[str, str, str] | None:
+    """The values of a recorded job's text, or ``None`` where it does not read."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+
+    lines = text.split("\n")
+    if not lines[0].lstrip().startswith("-"):
+        # A job's text starts at its mapping, after the list's dash.
+        lines = [f"- {lines[0]}", *(f"  {line}" for line in lines[1:])]
+    indented = "".join(f"  {line}\n" for line in lines)
+    try:
+        (job,) = load_schedule("version: 1\nentries: []\njobs:\n" + indented).jobs
+    except (ScheduleFileError, ValueError):
+        return None
+    return _values(job)
 
 
 def _disk_row(job: Any) -> dict[str, Any]:
@@ -389,7 +466,6 @@ def left_behind(
     is ``left_behind``, with a warning."""
 
     from ..orchestration_schedule import ScheduleFileError, load_schedule
-    from .orchestration_schedule_plan import _normalized
 
     if content is None:
         return [], []
@@ -406,10 +482,9 @@ def left_behind(
                 {**_disk_row(written), "status": "hand_added", "derived": False}
             )
             continue
-        text = _normalized(written.text)
-        if text == job.text():
+        if _values(written) == _values(job):
             status = "unchanged"
-        elif mine is not None and text == mine:
+        elif mine is not None and _values(written) == _reference_values(mine):
             status = "left_behind"
             warnings.append(
                 f"job {job.name} is as the last plan wrote it, and the settings now "
@@ -446,6 +521,7 @@ def report_jobs(
         cron, tz = str(row["cron"]), str(row["tz"])
         row["next_ticks"] = next_ticks(cron, tz, now)
         row["runs_per_day"] = runs_per_day(cron, tz, now)
+        row["runs_per_day_average"] = round(runs_in_year(cron, tz, now) / 366, 4)
         row["never_fires"] = row["runs_per_day"] == 0
         if row["never_fires"]:
             warnings.append(
@@ -460,7 +536,20 @@ def report_jobs(
         ),
         None,
     )
-    if derived is not None and files is not None:
+    if (
+        derived is not None
+        and files is not None
+        and derived["select"] != DERIVED_SELECT
+    ):
+        # A hand-edited select reaches what dbt's selection says, which the plan
+        # does not evaluate: its reach and price are not guessed.
+        derived["price"] = {
+            "status": "not_priced",
+            "reason": "select_edited",
+            "detail": "the job's select is not the derived one, and the plan does "
+            "not evaluate a dbt selection",
+        }
+    elif derived is not None and files is not None:
         held = held_out_tests(files)
         tests = [t for t in held if t["reached"]]
         derived["tests"] = len(tests)
@@ -488,6 +577,7 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
     component reads (dbt 1.12 renders no template in a test's tags)."""
 
     found: list[dict[str, Any]] = []
+    project = _project_test_tags(files)
     for path in sorted(files):
         if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
             continue
@@ -497,16 +587,20 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
             continue
         if not isinstance(parsed, dict):
             continue
+        folder = project(path)
         for block in _NODE_BLOCKS:
             for node in parsed.get(block) or []:
                 if not isinstance(node, dict) or not isinstance(node.get("name"), str):
                     continue
-                listed = [*_listed(node)]
+                listed = [(test, folder) for test in _listed(node)]
                 for column in node.get("columns") or []:
                     if isinstance(column, dict):
-                        listed.extend(_listed(column))
-                for test in listed:
-                    found.extend(_held(test, node["name"], path))
+                        # dbt gives a column's tests the column's tags.
+                        listed.extend(
+                            (test, folder | _tags(column)) for test in _listed(column)
+                        )
+                for test, inherited in listed:
+                    found.extend(_held(test, node["name"], path, inherited))
         for test in parsed.get("data_tests") or []:
             if isinstance(test, dict) and isinstance(test.get("name"), str):
                 tags = _tags(test)
@@ -532,15 +626,22 @@ def _listed(block: Mapping[str, Any]) -> list[Any]:
     return out
 
 
-def _held(test: Any, model: str, path: str) -> list[dict[str, Any]]:
-    if not isinstance(test, Mapping) or len(test) != 1:
+def _held(
+    test: Any, model: str, path: str, inherited: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
+    if isinstance(test, str):
+        # `- unique`: a test with no body, which a column's tags still reach.
+        name, body = test, {}
+    elif isinstance(test, Mapping) and len(test) == 1:
+        name, body = next(iter(test.items()))
+    else:
         return []
-    name, body = next(iter(test.items()))
     if not isinstance(body, Mapping):
         return []
-    tags = _tags(body)
+    tags = _tags(body) | inherited
     if not _is_held(tags, body):
         return []
+    relations = _relations(body)
     return [
         {
             "test": str(body.get("name") or name),
@@ -549,8 +650,99 @@ def _held(test: Any, model: str, path: str) -> list[dict[str, Any]]:
             # The derived select reaches a monitor by its tag only.
             "reached": MONITOR_TAG in tags or SCHEDULED in tags,
             "path": path,
+            "relations": relations,
+            # A test that reads another relation whose argument does not read
+            # as a ref() or source() is not priced on its model alone.
+            "unread": str(name) in _READS_OTHERS and not relations,
         }
     ]
+
+
+#: The tests that read a relation beside their model, named in an argument.
+_READS_OTHERS = frozenset(
+    {
+        "relationships",
+        "dex_parent_population",
+        "dex_join_coverage",
+        "dex_temporal_contract",
+    }
+)
+_NOT_ARGUMENTS = frozenset({"config", "name", "tags", "meta", "description"})
+
+
+def _relations(body: Mapping[str, Any]) -> list[str]:
+    """Each ``ref()`` or ``source()`` a test's arguments name, as written."""
+
+    from .test_cost import _REF, _SOURCE
+
+    found: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, str):
+            if _REF.match(value) or _SOURCE.match(value):
+                found.append(value.strip())
+        elif isinstance(value, Mapping):
+            for inner in value.values():
+                walk(inner)
+        elif isinstance(value, list):
+            for inner in value:
+                walk(inner)
+
+    for key, value in body.items():
+        if key not in _NOT_ARGUMENTS:
+            walk(value)
+    return sorted(set(found))
+
+
+def _project_test_tags(files: Mapping[str, str]) -> Any:
+    """A reader of ``dbt_project.yml``'s ``data_tests:`` (or ``tests:``) tags:
+    for a properties file's path, every ``+tags`` (or ``tags``) its folders and
+    the project set, which dbt adds to each test the file declares."""
+
+    try:
+        document = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
+    except yaml.YAMLError:
+        document = {}
+    document = document if isinstance(document, dict) else {}
+    block = document.get("data_tests") or document.get("tests") or {}
+    block = block if isinstance(block, dict) else {}
+    paths = [
+        p.strip("/")
+        for p in (document.get("model-paths") or ["models"])
+        if isinstance(p, str)
+    ]
+    name = document.get("name")
+
+    def tags_of(level: Mapping[str, Any]) -> frozenset[str]:
+        out: set[str] = set()
+        for key in ("+tags", "tags"):
+            value = level.get(key)
+            if isinstance(value, str):
+                out.add(value)
+            elif isinstance(value, list):
+                out.update(v for v in value if isinstance(v, str))
+        return frozenset(out)
+
+    def read(path: str) -> frozenset[str]:
+        folders = path.split("/")[:-1]
+        for root in paths:
+            parts = root.split("/")
+            if folders[: len(parts)] == parts:
+                folders = folders[len(parts) :]
+                break
+        found = set(tags_of(block))
+        level = block.get(name) if isinstance(block.get(name), dict) else None
+        for part in [None, *folders]:
+            if level is None:
+                break
+            if part is not None:
+                level = level.get(part) if isinstance(level.get(part), dict) else None
+                if level is None:
+                    break
+            found |= tags_of(level)
+        return frozenset(found)
+
+    return read
 
 
 def _tags(body: Mapping[str, Any]) -> frozenset[str]:
@@ -603,12 +795,18 @@ def _price(
         }
         return []
     rows = [
-        {
-            "model": t["model"],
-            "test": t["test"],
-            "cadence": SCHEDULED,
-            "status": "already_listed",
-        }
+        _Row(
+            {
+                "model": t["model"],
+                "test": t["test"],
+                "cadence": SCHEDULED,
+                "status": "already_listed",
+            },
+            reads=[
+                {"model": t["model"]},
+                *({"relation": r} for r in t.get("relations") or ()),
+            ],
+        )
         for t in tests
         if t["model"] is not None
     ]
@@ -634,7 +832,16 @@ def _price(
             }
         else:
             estimate = dict(next(priced).get("cost") or {"status": "unknown"})
-            if test["monitor"] and paradigm != "free_local":
+            if test.get("unread"):
+                estimate = {
+                    "status": "unknown",
+                    "reason": READS_UNREAD,
+                    "detail": (
+                        "the test reads a relation beside its model that its "
+                        "arguments do not name as a ref() or source()"
+                    ),
+                }
+            elif test["monitor"] and paradigm != "free_local":
                 estimate = {
                     "status": "unknown",
                     "reason": MONITOR_UNPRICED,
@@ -655,6 +862,7 @@ def _price(
     complete = len(known) == len(per_test)
     per_run = sum(c.get("estimate") or 0 for c in known) if known else None
     runs = int(row.get("runs_per_day") or 0)
+    average = float(row.get("runs_per_day_average") or 0.0)
     row["price"] = {
         "tests": len(per_test),
         "prod": cost.get("prod"),
@@ -666,9 +874,13 @@ def _price(
             "unknown": len(per_test) - len(known),
             "complete": complete,
         },
+        # The busiest day, and the coming year's average: a weekly job's busiest
+        # day is one run, its average a seventh.
         "per_day": {
             "estimate": None if per_run is None else per_run * runs,
             "runs": runs,
+            "average": None if per_run is None else per_run * average,
+            "average_runs": average,
             "complete": complete,
         },
         "by_test": per_test,
