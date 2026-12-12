@@ -926,8 +926,8 @@ drift, and a child held back by every anomaly would never run. A
 latest result targets the parent's latest materialization, and a check that
 runs only in the job no longer does once the parent rebuilds, so a blocking
 one would stop the child after every parent run, a passed check included.
-A held-out check's failure is still a failed check in the job's run, where
-`maintain incidents` reads it. Every check the materialization runs blocks
+A held-out check's failure is still a failed check in the job's run, for
+`maintain` to read. Every check the materialization runs blocks
 exactly when its severity reads as `error` (`dbt_tests.test_severity`: `warn`
 in any case is warn, anything else, absent or unknown, is dbt's default
 `error`). The generated YAML is unchanged, so a plain `dbt build` behaves as
