@@ -533,9 +533,11 @@ and each probe's cost is under `probe_cost.sources`.
   between two ticks, such as `0 */6 * * *` against a `6h` window in
   `Europe/Rome`, 7h apart on the day the clocks go back; from the last tick
   before the plan (else from the plan) to the first after it; or after the
-  year's last tick. The `day` is the one on which the window passes. A
-  `fail_window` longer than a year is not judged, and an entry the judge
-  cannot read is said in a warning as not judged, never a refusal. Ticks are placed as
+  year's last tick, each only where the window passes within the coming
+  year. The `day` is the one on which the window passes. An entry whose
+  `fail_window` is longer than a year is not judged, and a warning names it
+  and says why; any other entry the judge cannot read is said in a warning
+  as not judged. Neither is a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
   repeated hour. A day field is restricted unless it is a bare `*`, so
@@ -555,7 +557,7 @@ for the sensor to import:
 
 | Rung | What it reads | What one tick costs |
 |---|---|---|
-| `metadata` | the relation's catalog entry, no statement over its rows | the connector's own declaration, read off its adapter with no connection: `0` on DuckDB and BigQuery (`tables.get`), and on a provisioned Redshift cluster; the 60-second billing minimum on Redshift Serverless; unknown (`rung_cost_unknown`) where a connector declares nothing, never zero |
+| `metadata` | the relation's catalog entry, no statement over its rows | the connector's own declaration, read off its adapter with no connection: `0` on DuckDB and BigQuery (`tables.get`), and on a provisioned Redshift cluster; the 60-second billing minimum on Redshift Serverless; unknown (`rung_cost_unknown`) where a connector declares nothing, or where the Redshift deployment cannot be told (no settings resolve, or the connection is a host's), never zero |
 | `pruned` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation> WHERE <column> >= <the last value seen>` | unknown (`rung_cost_unknown`): its bound moves every tick, and no connector in this release prices that read before it runs |
 | `scan` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation>` | the connector's size-based price for that statement (`size_estimate`), over the size production's catalog shows for each relation the statement reads, read from metadata alone, never a row |
 

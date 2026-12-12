@@ -526,9 +526,40 @@ def test_a_window_longer_than_the_year_is_not_judged_and_never_raises():
     import time
 
     began = time.monotonic()
-    assert view.judge(_lag_entry("* * * * *", "1000000d"), NOW) is None
-    assert view.judge(_lag_entry("* * * * *", "10000d"), NOW) is None
+    for window in ("1000000d", "10000d", "367d"):
+        with pytest.raises(view.WindowNotJudged, match="longer than the year"):
+            view.judge(_lag_entry("* * * * *", window), NOW)
     assert time.monotonic() - began < 5
+
+
+def test_a_leap_day_cron_against_a_two_year_window_is_said_as_not_judged():
+    # The 2024-02-29 run expires on 2026-02-28, within the year from
+    # 2025-03-01: the judge does not read it, and the plan says so.
+    entry = _lag_entry("0 0 29 2 *", "730d", tz="UTC")
+    schedule = SimpleNamespace(models=lambda: [entry])
+    found, warnings = view.outside_window(
+        schedule,
+        [{"kind": "model", "name": "m", "reason": "edited"}],
+        od.Derivation(entries=[]),
+        path=SCHEDULE,
+        now=datetime(2025, 3, 1, tzinfo=UTC),
+    )
+    assert found == []
+    (warning,) = warnings
+    assert "model m" in warning and "was not judged" in warning
+    assert "fail_window of 730d is longer than the year" in warning
+    # A window the year holds is judged, and its miss listed: the 2024 run
+    # expires against 366d on 2025-03-01 itself.
+    inside = _lag_entry("0 0 29 2 *", "366d", tz="UTC")
+    judged, said = view.outside_window(
+        SimpleNamespace(models=lambda: [inside]),
+        [{"kind": "model", "name": "m", "reason": "edited"}],
+        od.Derivation(entries=[]),
+        path=SCHEDULE,
+        now=datetime(2025, 3, 1, tzinfo=UTC),
+    )
+    assert [d["day"] for d in judged] == ["2025-03-01"]
+    assert not any("was not judged" in w for w in said)
 
 
 def test_an_entry_the_judge_cannot_read_is_warned_about_never_a_refusal(
@@ -587,6 +618,25 @@ def test_a_gap_past_the_window_is_dated_the_day_it_passes():
     assert missed is not None
     assert missed["day"] == "2027-11-28"  # 2027-02-01 plus 300 days
     assert view.judge(_lag_entry("0 0 1 2 *", "366d", tz="UTC"), NOW) is None
+
+
+def test_a_window_that_passes_after_the_year_is_no_miss_within_it():
+    # From 2027-01-10 the year ends 2028-01-11. Against 365d, the gap after
+    # 2028-01-01 (to 2029-01-01, 366 days) passes on 2028-12-31: no miss.
+    late = _lag_entry("0 0 1 1 *", "365d", tz="UTC")
+    assert view.judge(late, NOW) is None
+    # Against 300d the gap after 2027-01-01 passes on 2027-10-28, within it.
+    early = view.judge(_lag_entry("0 0 1 1 *", "300d", tz="UTC"), NOW)
+    assert early is not None and early["day"] == "2027-10-28"
+
+
+def test_a_gap_after_the_last_tick_that_passes_after_the_year_is_no_miss():
+    # From 2027-03-10 the year's one 29 February tick is 2028-02-29, 356 days
+    # on; against 365d its window passes on 2029-02-28, after the year ends on
+    # 2028-03-11. Against 1d from 2028-02-28 it passes within the year
+    # (test_a_gap_after_the_years_last_tick_is_judged).
+    spring = datetime(2027, 3, 10, tzinfo=UTC)
+    assert view.judge(_lag_entry("0 0 29 2 *", "365d", tz="UTC"), spring) is None
 
 
 def test_a_gap_after_the_years_last_tick_is_judged():
@@ -918,6 +968,30 @@ def test_a_redshift_deployment_that_cannot_be_told_is_unknown_never_zero(
     cost = _costs(report)["shop.orders"]
     assert (cost["status"], cost["reason"]) == ("unknown", "rung_cost_unknown")
     assert report["probe_cost"]["per_day"]["complete"] is False
+
+
+def test_a_redshift_connection_a_host_supplies_prices_no_probe():
+    engine = _engine(
+        "redshift",
+        prod="analytics",
+        host="c.abc.us-east-1.redshift.amazonaws.com",
+        dbname="d",
+    )
+    engine.connection = object()
+    report, warnings = _price(
+        engine,
+        _observed(**{"shop.orders": "metadata", "shop.items": "scan"}),
+        relations={"shop.orders": "d.raw.orders", "shop.items": "d.raw.items"},
+    )
+    costs = _costs(report)
+    assert (costs["shop.orders"]["status"], costs["shop.orders"]["reason"]) == (
+        "unknown",
+        "rung_cost_unknown",
+    )
+    assert "host supplies" in costs["shop.orders"]["detail"]
+    assert costs["shop.items"]["reason"] == "metadata_read_billed"
+    assert report["probe_cost"]["per_day"]["complete"] is False
+    assert any("is partial" in w for w in warnings)
 
 
 def test_a_connector_that_declares_no_metadata_cost_is_unknown_never_zero():

@@ -138,7 +138,8 @@ def price(
         return _finish(report, basis, records, interval, ticks, warnings)
 
     compute = _redshift_compute(engine, target) if connector == "redshift" else None
-    serverless = compute == "serverless"
+    # A host's connection may be Serverless: a scan is not read through it.
+    serverless = compute in ("serverless", "host")
     dialect = _dialect(connector)
     pending: list[tuple[Any, str]] = []
     for entry in entries:
@@ -160,6 +161,17 @@ def price(
                 "the Redshift deployment could not be told from the settings "
                 "(Serverless or a provisioned cluster), and a metadata read "
                 "costs the 60-second minimum on one and nothing more on the other",
+                identifier,
+            )
+            continue
+        if rung == "metadata" and connector == "redshift" and compute == "host":
+            records[entry.name] = _unknown(
+                entry,
+                RUNG_COST_UNKNOWN,
+                "the connection a host supplies carries no compute facts, so the "
+                "Redshift deployment is not known, and a metadata read costs the "
+                "60-second minimum on Serverless and nothing more on a "
+                "provisioned cluster",
                 identifier,
             )
             continue
@@ -416,12 +428,15 @@ def _finish(
 
 def _redshift_compute(engine: Any, target: Any) -> str | None:
     """``serverless`` or ``provisioned``, told without a connection as
-    :func:`.test_cost._redshift_serverless` tells it, or ``None`` where the
-    settings resolve no connection, so the deployment is not known."""
+    :func:`.test_cost._redshift_serverless` tells it; ``host`` for a
+    connection a host supplies, which carries no compute facts; or ``None``
+    where the settings resolve no connection. Neither of the last two tells
+    the deployment."""
 
     if getattr(engine, "connection", None) is not None:
-        # A host's connection carries no compute facts, and may be Serverless.
-        return "serverless"
+        # A host's connection carries no compute facts: it may be Serverless,
+        # so nothing is read through it, and its deployment is not known.
+        return "host"
     if getattr(target, "workgroup", None):
         return "serverless"
     import os
