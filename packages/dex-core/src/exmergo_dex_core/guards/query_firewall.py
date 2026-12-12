@@ -501,13 +501,20 @@ def assert_query_shape(sql: str, *, dialect: str = "duckdb") -> exp.Expression:
     """
 
     try:
+        root = sqlglot.parse_one(sql, dialect=dialect)
+    except sqlglot.errors.ParseError as exc:
+        raise QueryRefusedError(f"could not parse query: {exc}") from exc
+    # A table function called directly in FROM returns rows the cache never
+    # profiled, so it is refused here, by name, before any later check can
+    # give a different reason for the same statement.
+    _refuse_table_functions(root, dialect)
+    try:
         assert_select_only(sql, dialect=dialect)
     except NotSelectOnlyError as exc:
         raise QueryRefusedError(str(exc)) from exc
     except sqlglot.errors.ParseError as exc:
         raise QueryRefusedError(f"could not parse query: {exc}") from exc
 
-    root = sqlglot.parse_one(sql, dialect=dialect)
     if not isinstance(root, _QUERY_ROOTS):
         raise QueryRefusedError(
             f"only SELECT queries may run here, got {type(root).__name__}; use "
@@ -1368,30 +1375,117 @@ def _unnest_source(
     return key, {name.lower(): set(taint) for name in columns if name}
 
 
-def _refuse_table_function(node: exp.Table, dialect: str) -> None:
-    """Refuse ``TABLE(fn(...))`` by name.
+#: Table functions that generate a series of rows, a date spine: their rows
+#: are calendar values, not relations the cache profiled.
+_DATE_SPINE_TABLE_FUNCTIONS = frozenset(
+    {
+        "generate_series",
+        "range",
+        "series",
+        "date_series",
+    }
+)
 
-    sqlglot parses the standard table-function call as a table whose body is an
-    anonymous ``TABLE`` call. It was already refused as an unnest of nothing
-    permitted, which is the right decision for the wrong reason: the refusal has
-    to say what was actually asked. On Trino the table functions include
-    ``system.query``, which sends its argument to a federated database as opaque
-    SQL, and the polymorphic ones that reshape a whole relation, so none of them
-    is a source the cache profiled. A Postgres set-returning function in FROM is
-    a different shape (the function itself is the table body) and is not
-    touched here.
+
+def _refuse_table_function(node: exp.Table, dialect: str) -> None:
+    """Refuse a table-function call by name.
+
+    sqlglot parses a table function called directly in FROM (``duckdb_tables()``)
+    as a table whose body is the function call itself, and the standard spelling
+    ``TABLE(fn(...))`` as a table whose body is an anonymous ``TABLE`` call. Both
+    return rows the exploration cache never profiled, and some pass their
+    argument to another database unread, so neither is a source the cache
+    profiled. On Trino the table functions include ``system.query``, which sends
+    its argument to a federated database as opaque SQL, and the polymorphic
+    ones that reshape a whole relation, so none of them is a source the cache
+    profiled. A call the dialect admits as an unnest over a column (a JSON or
+    array call) is left to the unnest rules, which say more.
     """
 
     body = node.this
-    if not (isinstance(body, exp.Anonymous) and str(body.this).upper() == "TABLE"):
-        return
-    called = body.expressions[0].sql(dialect=dialect) if body.expressions else ""
-    name = called.split("(", 1)[0] or "TABLE(...)"
-    raise QueryRefusedError(
-        f"table function {name} is not permitted: TABLE(...) returns rows the "
-        "exploration cache never profiled, and some table functions pass their "
-        "argument to another database unread. Query cached tables and views, or "
-        "unnest a column of one with UNNEST(...)"
+    if isinstance(body, exp.Anonymous) and str(body.this).upper() == "TABLE":
+        called = body.expressions[0].sql(dialect=dialect) if body.expressions else ""
+        name = called.split("(", 1)[0] or "TABLE(...)"
+        raise QueryRefusedError(
+            f"table function {name} is not permitted: TABLE(...) returns rows "
+            "the exploration cache never profiled, and some table functions "
+            "pass their argument to another database unread. Query cached "
+            "tables and views, or unnest a column of one with UNNEST(...)"
+        )
+    if isinstance(body, exp.Func) and not _is_unnest_call(body, dialect):
+        raise QueryRefusedError(_table_function_refusal(_func_call_name(body)))
+
+
+def _refuse_table_functions(root: exp.Expression, dialect: str) -> None:
+    """Refuse every table function called in FROM position, by name.
+
+    A bare function call in FROM (``FROM duckdb_tables()``) and the standard
+    ``TABLE(fn(...))`` spelling both parse to a table whose body is a
+    function call, so one pass over the tables finds each shape. A call that
+    the dialect admits as an unnest (a JSON/array function over a column) is
+    left to the unnest rules, which say more.
+    """
+
+    for table in root.find_all(exp.Table):
+        if not _is_bare_table_function_call(table):
+            continue
+        if not _is_unnest_call(table.this, dialect):
+            _refuse_table_function(table, dialect)
+
+
+def _is_bare_table_function_call(node: exp.Table) -> bool:
+    """Whether the table's body is a function call outside the TABLE(...)
+    spelling: a bare call such as ``FROM duckdb_tables()``."""
+
+    body = node.this
+    if not isinstance(body, exp.Func):
+        return False
+    return not (isinstance(body, exp.Anonymous) and str(body.this).upper() == "TABLE")
+
+
+def _is_unnest_call(node: exp.Func, dialect: str) -> bool:
+    """Whether the function call is one the dialect admits in FROM as an
+    unnest source over a column (JSON/array calls)."""
+
+    classes, names = _UNNEST_FUNCS.get(dialect, ((), frozenset()))
+    return isinstance(node, classes) or (
+        isinstance(node, exp.Anonymous) and str(node.this).lower() in names
+    )
+
+
+def _func_call_name(node: exp.Func) -> str:
+    """The name a FROM-position function call was written by, lowercase."""
+
+    if isinstance(node, exp.Anonymous):
+        return str(node.this).lower()
+    if isinstance(node, exp.GenerateSeries):
+        return "range" if node.args.get("is_end_exclusive") else "generate_series"
+    sql_name = getattr(node, "sql_name", None)
+    if callable(sql_name):
+        return str(sql_name()).lower()
+    return type(node).__name__.lower()
+
+
+def _table_function_refusal(name: str) -> str:
+    """The refusal for a table function called directly in FROM.
+
+    The message names the function, then says why it is not a source and
+    which command or project object answers for what it would have returned.
+    Catalog functions enumerate the warehouse's relations, so the message
+    points at the inventory commands; a date spine generates rows, so it
+    points at a model or a calendar table.
+    """
+
+    if name in _DATE_SPINE_TABLE_FUNCTIONS:
+        hint = "A model or a calendar table for date spines."
+    else:
+        hint = (
+            "Use `explore inventory` or `explore map` to see the cached "
+            "tables and views."
+        )
+    return (
+        f"table function {name} is not permitted: it returns rows the "
+        "exploration cache never profiled. " + hint
     )
 
 
