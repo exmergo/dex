@@ -22,11 +22,13 @@ from exmergo_dex_core.cache import ColumnProfile, Dataset, PIICategory, PIIFlag
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.explore.cumulative import (
     CumulativeCandidate,
+    CumulativeFraction,
     cumulative_measure_notes,
     find_candidate,
     measure_fractions,
     probe_sql,
     probe_statements,
+    reads_cumulative,
 )
 
 
@@ -219,7 +221,7 @@ def test_probe_sql_never_projects_a_measure_value_only_lag_and_compare():
     assert "PARTITION BY" in sql and "ORDER BY" in sql
     # Only COUNT/CASE WHEN comparisons leave the WITH clause; no bare SELECT
     # of a measure column outside the lag computation.
-    assert sql.count("COUNT(") == 4  # obs + dec, per measure
+    assert sql.count("COUNT(") == 8  # obs + dec + inc + distinct, per measure
     assert '"balance"' in sql and '"mrr"' in sql
 
 
@@ -288,12 +290,29 @@ class _StubAdapter:
 def test_measure_fractions_omits_a_measure_with_zero_observations():
     candidate = CumulativeCandidate("account_id", "snapshot_date", ["balance", "delta"])
     adapter = _StubAdapter(
-        columns=["obs_0", "dec_0", "obs_1", "dec_1"],
-        row=[100, 3, 0, 0],
+        columns=[
+            "obs_0",
+            "dec_0",
+            "inc_0",
+            "max_inc_0",
+            "max_distinct_0",
+            "obs_1",
+            "dec_1",
+            "inc_1",
+            "max_inc_1",
+            "max_distinct_1",
+        ],
+        row=[100, 3, 97, 40, 41, 0, 0, 0, 0, 0],
     )
     fractions = measure_fractions(adapter, "db.main.balances", candidate)
     assert set(fractions) == {"balance"}
-    assert fractions["balance"] == (0.03, 100)
+    assert fractions["balance"] == CumulativeFraction(
+        0.03,
+        100,
+        increases=97,
+        max_distinct_per_entity=41,
+        max_increases_per_entity=40,
+    )
 
 
 @pytest.mark.parametrize(
@@ -321,6 +340,75 @@ def test_cumulative_measure_notes_decisions(fraction, observations, expect_note)
 def test_cumulative_measure_notes_silent_for_a_measure_with_no_evidence():
     candidate = CumulativeCandidate("account_id", "snapshot_date", ["balance"])
     assert cumulative_measure_notes(candidate, {}) == []
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        # A flat fee that stepped up once, 59 to 63: 83 within-entity changes,
+        # none a decrease, but no entity ever holds more than the two values
+        # or rises more than once (#1862).
+        CumulativeFraction(
+            0.0,
+            83,
+            increases=83,
+            max_distinct_per_entity=2,
+            max_increases_per_entity=1,
+        ),
+        # A 0/1 flag that flips 0 to 1 per entity and stays there.
+        CumulativeFraction(
+            0.0,
+            25,
+            increases=25,
+            max_distinct_per_entity=2,
+            max_increases_per_entity=1,
+        ),
+        # Two steps per entity is still stepping, not accumulating.
+        CumulativeFraction(
+            0.0,
+            60,
+            increases=60,
+            max_distinct_per_entity=3,
+            max_increases_per_entity=2,
+        ),
+    ],
+)
+def test_a_measure_that_never_accumulates_within_an_entity_is_not_cumulative(result):
+    candidate = CumulativeCandidate("customer_id", "ordered_at", ["card_fee_cents"])
+    assert cumulative_measure_notes(candidate, {"card_fee_cents": result}) == []
+    assert (
+        reads_cumulative(
+            result.fraction,
+            result.observations,
+            increases=result.increases,
+            max_distinct_per_entity=result.max_distinct_per_entity,
+            max_increases_per_entity=result.max_increases_per_entity,
+        )
+        is False
+    )
+
+
+def test_a_measure_that_accumulates_within_an_entity_is_cumulative():
+    candidate = CumulativeCandidate("customer_id", "ordered_at", ["balance"])
+    result = CumulativeFraction(
+        0.0,
+        330,
+        increases=330,
+        max_distinct_per_entity=12,
+        max_increases_per_entity=11,
+    )
+    notes = cumulative_measure_notes(candidate, {"balance": result})
+    assert len(notes) == 1
+    assert (
+        reads_cumulative(
+            result.fraction,
+            result.observations,
+            increases=result.increases,
+            max_distinct_per_entity=result.max_distinct_per_entity,
+            max_increases_per_entity=result.max_increases_per_entity,
+        )
+        is True
+    )
 
 
 # --- end-to-end: a real DuckDB table, genuine cumulative vs. incrementing ----
@@ -538,3 +626,69 @@ def test_sparse_daily_counts_with_ties_not_flagged_as_cumulative(tmp_path: Path)
 
     assert any(n.startswith("running_clicks ") for n in measure_notes)
     assert not any(n.startswith("clicks ") for n in measure_notes)
+
+
+def test_a_stepped_flat_fee_and_a_zero_one_flag_are_not_cumulative(tmp_path: Path):
+    """A per-order fee that stepped 59 to 63 once, and a 0/1 attempt flag
+    that flips once per customer, each show only increases among their
+    within-entity changes yet never accumulate (#1862). A genuine running
+    total on the same rows still flags."""
+    duckdb = pytest.importorskip("duckdb")
+    db_path = tmp_path / "payments.duckdb"
+    conn = duckdb.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE payments ("
+        "payment_id INTEGER, customer_id INTEGER, ordered_at DATE, "
+        "card_fee_cents INTEGER, payment_attempts INTEGER, cumulative_paid INTEGER)"
+    )
+    rows = []
+    payment_id = 1
+    for customer in range(1, 31):
+        for day in range(12):
+            step = day >= 6
+            rows.append(
+                (
+                    payment_id,
+                    customer,
+                    date(2026, 1, 1) + timedelta(days=day),
+                    63 if step else 59,
+                    1 if step else 0,
+                    day * 10,
+                )
+            )
+            payment_id += 1
+    conn.executemany("INSERT INTO payments VALUES (?, ?, ?, ?, ?, ?)", rows)
+    conn.close()
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+    from exmergo_dex_core.explore.profile import profile as run_profile
+
+    adapter = DuckDBAdapter(db_path)
+    try:
+        identifiers = [m.identifier for m in adapter.list_objects()]
+        [dataset] = run_profile(adapter, identifiers)
+        # The candidate is stated rather than found: `card_fee_cents` is
+        # PII-flagged by name in a profile, so `find_candidate` would leave
+        # it out of an explore check entirely. The declared-additivity path
+        # in maintain verify states its candidate the same way, and it is
+        # that path's verdict this guards (#1862).
+        candidate = CumulativeCandidate(
+            "customer_id",
+            "ordered_at",
+            ["card_fee_cents", "payment_attempts", "cumulative_paid"],
+        )
+        fractions = measure_fractions(adapter, dataset.identifier, candidate)
+        measure_notes = cumulative_measure_notes(candidate, fractions)
+    finally:
+        adapter.close()
+
+    # The evidence the verdict rested on: one increase and two distinct
+    # values per customer for the fee and the flag (#1862).
+    fee = fractions["card_fee_cents"]
+    assert fee.observations == 30
+    assert fee.max_increases_per_entity == 1
+    assert fee.max_distinct_per_entity == 2
+    assert fractions["payment_attempts"].max_increases_per_entity == 1
+    assert not any(n.startswith("card_fee_cents ") for n in measure_notes)
+    assert not any(n.startswith("payment_attempts ") for n in measure_notes)
+    assert any(n.startswith("cumulative_paid ") for n in measure_notes)

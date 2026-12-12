@@ -1963,12 +1963,12 @@ def _population_finding(
 
 def _judge_additivity(
     probe: _Probe,
-    fractions: dict[str, tuple[float, int]],
+    fractions: dict[str, Any],
     result: DeclaredFactsResult,
     checked: dict[str, int],
     prepared: Prepared,
 ) -> None:
-    from ..explore.cumulative import MIN_OBSERVATIONS, reads_cumulative
+    from ..explore.cumulative import MIN_OBSERVATIONS, cumulative_verdict
 
     model = probe.model.model
     candidate = probe.cumulative
@@ -1977,8 +1977,9 @@ def _judge_additivity(
     any_verdict = False
     for probed in candidate.measures:
         measure = probe.spellings.get(probed, probed)
-        fraction, observations = fractions.get(probed, (0.0, 0))
-        verdict = reads_cumulative(fraction, observations)
+        probed_result = fractions.get(probed, (0.0, 0))
+        fraction, observations = probed_result[0], probed_result[1]
+        verdict = cumulative_verdict(probed_result)
         if verdict is None:
             result.notes.append(
                 f"the declared additivity of {model}.{measure} was not checked: "
@@ -1990,6 +1991,22 @@ def _judge_additivity(
         any_verdict = True
         if not verdict:
             continue
+        data = {
+            "model": model,
+            "column": measure,
+            "entity": entity,
+            "ordered_by": temporal,
+            "observations": observations,
+            "decrease_fraction": fraction,
+        }
+        for evidence in (
+            "increases",
+            "max_distinct_per_entity",
+            "max_increases_per_entity",
+        ):
+            value = getattr(probed_result, evidence, None)
+            if value is not None:
+                data[evidence] = value
         result.findings.append(
             DriftFinding(
                 axis="declaration",
@@ -2006,14 +2023,7 @@ def _judge_additivity(
                     "value. Declare it semi_additive, or derive the per-row "
                     "increment"
                 ),
-                data={
-                    "model": model,
-                    "column": measure,
-                    "entity": entity,
-                    "ordered_by": temporal,
-                    "observations": observations,
-                    "decrease_fraction": fraction,
-                },
+                data=data,
             )
         )
     if any_verdict:
