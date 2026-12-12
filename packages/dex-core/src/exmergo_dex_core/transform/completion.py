@@ -265,7 +265,10 @@ class Unverified(BaseModel):
     ``unattributed_high_finding`` (a high-severity finding on a model the
     plan edited that no baseline places before the plan) or
     ``downstream_population_changed`` (an unedited model below the plan's edits
-    whose rows or keys moved with nothing recording that population, #1231).
+    whose rows or keys moved with nothing recording that population, #1231),
+    or, on a build through Dagster (#1726), ``orchestration_disagrees`` (its
+    events and dbt's run results tell a model apart) or
+    ``orchestration_not_built`` (a selected model the run did not build).
     """
 
     model: str
@@ -437,7 +440,9 @@ class OrchestrationModel(BaseModel):
 
 class OrchestrationSummary(BaseModel):
     """What a build through Dagster did, in codes, counts and manifest names
-    (#1726): the mode it ran in, the run's state (``succeeded``, ``failed``,
+    (#1726): the mode it ran in (``dev_build`` as the run's materializations,
+    else its stored tag, say it; ``mixed`` or ``unproven`` where they do not),
+    the run's state (``succeeded``, ``failed``,
     ``interrupted``, ``timed_out`` or ``not_run``), and a record per selected
     model. ``agrees`` is false where a materialization and the run's dbt results
     disagree about a model. ``counts`` keeps every status however many models
@@ -1167,6 +1172,14 @@ def summarize_completion(
             for m in completion.orchestration.models
             if m.status == "disagrees"
         ]
+        # A selected model the run did not build leaves the change unfinished
+        # however dbt exited: a schedule-only plan's deliverables are
+        # undetermined, so this is where its models are held to it.
+        disagreeing += [
+            Unverified(model=m.model, reason="orchestration_not_built", detail=m.status)
+            for m in completion.orchestration.models
+            if m.status in _ORCHESTRATION_UNBUILT
+        ]
         if disagreeing:
             completion.unverified = [*(completion.unverified or []), *disagreeing]
     if completion.unverified and completion.outcome == BuildOutcome.VALIDATED.value:
@@ -1191,6 +1204,10 @@ _ORCHESTRATION_ORDER = {
     "not_an_asset": 4,
     "built": 5,
 }
+
+
+#: The statuses of a selected model the run did not build.
+_ORCHESTRATION_UNBUILT = frozenset({"failed", "skipped", "not_run"})
 
 
 def _orchestration_summary(

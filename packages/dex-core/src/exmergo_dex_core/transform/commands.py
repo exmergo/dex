@@ -6705,6 +6705,7 @@ def build(
         for_plan=for_plan,
         for_plan_document=for_plan_document,
         cold_deps=cold_deps,
+        select=select,
     )
     kwargs: dict[str, Any] = {
         "target": target,
@@ -6974,6 +6975,9 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        # An interrupted run through Dagster stops here: no sweep, no priced
+        # phase after it (#1726).
+        verify = verify and not _interrupted(orchestrated)
         # Before the shaping on both paths, so the two read the same way; here
         # there is no gate to outlive, on the billed path below there is.
         try:
@@ -7131,6 +7135,9 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        # An interrupted run through Dagster stops here: no sweep, no priced
+        # phase after it (#1726).
+        verify = verify and not _interrupted(orchestrated)
         if unpriced_codes:
             # The finished build answers as the ask did: the same codes, and
             # the quality `Cost` derives from them.
@@ -7255,6 +7262,13 @@ def _build_project(
             orchestrated=orchestrated,
         ),
     )
+
+
+def _interrupted(orchestrated: Any) -> bool:
+    """Whether a build through Dagster was interrupted (Ctrl-C) mid-run."""
+
+    run = getattr(orchestrated, "run", None)
+    return bool(getattr(run, "interrupted", False))
 
 
 def _orchestrated_runner(

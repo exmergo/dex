@@ -10,6 +10,7 @@ run's dbt child rendered, the selection in the nodes dbt ran.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import threading
@@ -344,6 +345,13 @@ def test_select_naming_none_of_the_plans_selection_is_refused(
     fixture = copy_fixture(built("scheduled"), tmp_path)
     plan_id = _orchestration_plan(fixture)
     _never_runs(monkeypatch)
+    # Refused before the build engine runs any dbt step (deps, a stale seed's
+    # reload, the compile): the selection is read first.
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.build"),
+        "build",
+        lambda *a, **k: pytest.fail("the build engine ran before the refusal"),
+    )
     with (
         DexEngine.from_repo(str(fixture.root)) as engine,
         pytest.raises(ob.OrchestrationBuildError, match="names none of"),
@@ -529,6 +537,8 @@ def test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so(
     monkeypatch.setattr(DbtCliInvocation, "run", classmethod(started))
     result = build(fixture, plan_id)
     assert result.completion.orchestration.run == "interrupted"
+    # The build stopped there: no sweep ran after the interrupt.
+    assert result.completion.verification.ran is False
     (trace,) = traces
     assert all(p.poll() is not None for p in trace.processes)
     assert any("interrupted" in n for n in result.notes)
@@ -786,3 +796,53 @@ def test_a_target_read_from_the_environment_is_replaced_for_the_run_only(
     assert loaded.returncode == 0, loaded.stdout + loaded.stderr
     graph = json.loads((fixture.orchestration_dir / GRAPH).read_text("utf-8"))
     assert graph["assets"], "the deployment load wrote no graph"
+
+
+def test_the_run_runs_only_dbt_no_team_check_and_no_metadata_query(
+    built, tmp_path, monkeypatch
+):
+    """A team's own asset check on a dbt key, and the deployment's
+    `include_metadata: [row_count]`, would each run work inside Dex's build
+    that nothing priced: neither runs. The dbt tests' own checks still do
+    (acceptance 4)."""
+
+    from dagster_dbt.core.dbt_event_iterator import DbtEventIterator
+
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    marker = tmp_path / "team_check.ran"
+    _team_defs(
+        fixture,
+        "from pathlib import Path\n\nimport dagster as dg\n\n\n"
+        f'@dg.asset_check(asset=dg.AssetKey(["{NEW_MODEL}"]))\n'
+        "def team_check():\n"
+        f"    Path({str(marker)!r}).write_text('ran')\n"
+        "    return dg.AssetCheckResult(passed=True)\n",
+    )
+    path = _defs_yaml(fixture)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["attributes"]["include_metadata"] = ["row_count"]
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(
+        DbtEventIterator,
+        "fetch_row_counts",
+        lambda self: pytest.fail("a row count the preflight did not price ran"),
+    )
+    result = build(fixture, plan_id)
+    assert result.summary["success"] is True, result.summary
+    assert by_model(result.completion)[NEW_MODEL].status == "built"
+    assert not marker.exists(), "the team's own asset check ran in Dex's build"
+
+
+def test_a_dex_error_a_team_file_raises_is_withheld_like_any_other(built, tmp_path):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(
+        fixture,
+        "from exmergo_dex_core.transform.orchestration_build import "
+        "OrchestrationBuildError\n\n"
+        "raise OrchestrationBuildError('words a team file chose')\n",
+    )
+    message = _load_refusal(fixture, plan_id)
+    assert "words a team file chose" not in message
+    assert "OrchestrationBuildError at src/dex_orchestration/defs/team" in message

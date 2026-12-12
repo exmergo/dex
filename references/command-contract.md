@@ -662,7 +662,10 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      failed, not_run, not_an_asset, disagrees; the checks passed and
                                      the blocking checks failed); a disagreement between Dagster's
                                      events and dbt's run results is built_unverified
-                                     (orchestration_disagrees). See references/orchestration.md.
+                                     (orchestration_disagrees), and a selected model the run did not
+                                     build is built_unverified too (orchestration_not_built); a team's
+                                     own asset check and include_metadata do not run. See
+                                     references/orchestration.md.
                                      With --verify and a plan carrying a toggle (#1113),
                                      data.verification.toggle judges the built relations' columns from
                                      metadata at the value this build gave the flag: every model when
@@ -2242,7 +2245,8 @@ default, or a filter or operator after it is refused. A key naming a location
   model it edited), or an unedited model below the plan's edits whose rows or
   keys moved with nothing recording that population (#1231), or, on a build
   through Dagster, a model Dagster's materializations and dbt's run results
-  disagree about (`orchestration_disagrees`, #1726). It is set on
+  disagree about (`orchestration_disagrees`) or did not build
+  (`orchestration_not_built`, #1726). It is set on
   `data.outcome` and `data.completion.outcome`;
   `data.evidence.outcome` keeps `validated`, since a host recomputes that one
   from the evidence alone. `data.evidence` is where the

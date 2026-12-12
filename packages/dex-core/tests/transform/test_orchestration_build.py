@@ -308,6 +308,7 @@ def _run(**fields):
         "checks": (),
         "not_assets": (),
         "modes": ("dev_build",),
+        "run_mode": "dev_build",
         "interrupted": False,
         "timed_out": False,
     }
@@ -626,3 +627,55 @@ def test_a_model_with_many_failed_checks_stays_named_with_the_rest_counted():
     assert completion.elided["orchestration.blocking_failed"] == 200 - len(
         named.blocking_failed
     )
+
+
+@pytest.mark.parametrize(
+    ("run_mode", "mode"),
+    [("dev_build", "dev_build"), (None, "unproven")],
+    ids=["run-tag-read-back", "nothing-proves-it"],
+)
+def test_with_nothing_materialized_the_mode_is_the_runs_or_unproven(run_mode, mode):
+    record = ob.completion_input(
+        _orchestrated(
+            ["model.p.a"], _run(materialized=(), modes=(), run_mode=run_mode)
+        ),
+        _nodes(**{"model.p.a": "error"}),
+    )
+    assert record["mode"] == mode
+
+
+def test_a_build_that_never_ran_proves_no_mode():
+    record = ob.completion_input(_orchestrated([], None), _nodes())
+    assert record["mode"] == "unproven"
+
+
+@pytest.mark.parametrize("status", ["skipped", "error"])
+def test_a_selected_model_the_run_did_not_build_leaves_the_change_unfinished(status):
+    statuses = {"model.p.a": "success", "model.p.b": status}
+    record = ob.completion_input(
+        _orchestrated(
+            ["model.p.a", "model.p.b"],
+            _run(materialized=("model.p.a",)),
+            labels={"model.p.a": "a", "model.p.b": "b"},
+        ),
+        _nodes(**statuses),
+    )
+    completion = summarize_completion(
+        _evidence({"model.p.a": "success"}), None, orchestration=record
+    )
+    assert completion.outcome == "built_unverified"
+    assert [(u.model, u.reason) for u in completion.unverified] == [
+        ("b", "orchestration_not_built")
+    ]
+
+
+def test_every_selected_model_built_leaves_nothing_unfinished():
+    record = ob.completion_input(
+        _orchestrated(["model.p.a"], _run(materialized=("model.p.a",))),
+        _nodes(**{"model.p.a": "success"}),
+    )
+    completion = summarize_completion(
+        _evidence({"model.p.a": "success"}), None, orchestration=record
+    )
+    assert completion.unverified is None
+    assert completion.outcome != "built_unverified"

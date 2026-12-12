@@ -910,8 +910,10 @@ it stood before the plan: what `transform apply` recorded, else the file on
 disk (an unapplied plan) or git's `HEAD` blob, where either hashes to the
 plan's preimage; where none reads, every model entry the plan's schedule holds
 counts, and a note says so. That set is narrowed to what `dbt ls` lists on the
-dev target for `--select` (the project's own default selection without it). A
-`--select` that leaves nothing of it is refused, never built as everything; a
+dev target for `--select` (the project's own default selection without it),
+read before the build runs any dbt step (deps, a stale seed's reload, the
+compile `guards.approved_functions` asks for). A `--select` that leaves nothing
+of it is refused there, with nothing built, never built as everything; a
 model of the plan outside `--select`, or a node `--select` names outside the
 plan, is left out and said. A plan whose model the dev target's manifest lacks
 (an unapplied plan) selects nothing of it, and says so; the build reads the
@@ -924,13 +926,22 @@ its own process inside `dev_build`, with `ComponentTree.for_project` and
 manifest in that directory, writes its run's artifacts there, runs the `dbt`
 and the `profiles.yml` folder a plain build runs, installs no package
 (`transform build` installs, or refuses to with `--no-install-deps`, before
-the load), and refuses a `project` naming another dbt project. It reads no defs state, refreshes
-none, and writes no graph file. A load that fails is refused with the
-component's own words, or the error and the project file it was raised from (a
-duplicate asset key names each file defining it), never a traceback.
+the load), and refuses a `project` naming another dbt project. It reads no
+defs state, refreshes none, and writes no graph file. A load that fails is
+refused with the component's own words where Dex's own code refused; a
+duplicate asset key names the key and each file defining it; anything a
+project file raises (one of Dex's own error types included) names its type,
+the file and the line, its message withheld as the plan's load check withholds
+it. Never a traceback. The load is the first thing the run does, after the cost
+preflight, which refuses before Dagster is imported; a load refusal therefore
+comes after Dex's own dbt steps (deps, a stale seed's reload).
 
 **The run.** The selected assets run with the implicit global asset job on
-`DagsterInstance.ephemeral()`; `DAGSTER_HOME` is not read or written. dbt runs
+`DagsterInstance.ephemeral()`, with exactly the checks of their own dbt tests:
+a team's own asset check on a dbt key does not run in Dex's build, and the
+deployment's `include_metadata` (row counts, column metadata), each a warehouse
+statement the preflight did not price, is not run either. `DAGSTER_HOME` is not
+read or written. dbt runs
 `build` with the build's own flags (`--full-refresh`; the component's
 `cli_args` are the deployment's), under the environment Dex's own dbt child
 gets: `_CHILD_ENV_WITHHELD` left out (MotherDuck, forge and agent tokens), usage
@@ -938,7 +949,8 @@ tracking off, the per-statement caps a billed connector sets. Dagster's console
 logger is held silent and dagster-dbt's echo of dbt's output is kept off the
 command's stdout. A dbt still running at the build's 600-second cap, or one
 running when the build is interrupted, is stopped, and no dbt process outlives
-the build.
+the build. An interrupted build stops there: it runs no `--verify` sweep and no
+priced phase after the run.
 
 **Flags.** `--select` narrows the selection, as above. `--full-refresh` is
 passed to the run's dbt (`run_results.json` records it). `--no-install-deps`
@@ -951,14 +963,20 @@ manifest into the build's artifact directory, and its structured events are the
 command's output, so the summary, `data.evidence`, `data.verification` and
 `data.completion` read that run as they read a plain build. Beside them,
 `data.completion.orchestration` holds the mode (`dev_build`, read from the
-`dex/load_mode` metadata each materialization carries), the run's state
+`dex/load_mode` metadata each materialization carries, or, where nothing was
+materialized, from the run's own tag as the instance stored it; `unproven` where
+neither says, `mixed` where a materialization carries another), the run's state
 (`succeeded`, `failed`, `interrupted`, `timed_out`, `not_run`), the counts, and a
 record per selected model: `built` (Dagster materialized it and dbt says
 `success`), `skipped`, `failed`, `not_run`, `not_an_asset` (an ephemeral model)
 or `disagrees`, with the checks that passed and each blocking check that failed,
 by its dbt test's name. A model Dagster and dbt disagree about, or a
 materialization the selection did not ask for, is `disagrees`, `agrees` is
-false, and the outcome is `built_unverified` (`orchestration_disagrees`). The
+false, and the outcome is `built_unverified` (`orchestration_disagrees`). A
+selected model the run did not build (`failed`, `skipped`, `not_run`) leaves the
+change unfinished too (`orchestration_not_built`), however dbt exited, since a
+schedule-only plan's deliverables are undetermined. A change to the schedule's
+`jobs:` selects nothing: the component applies no job in this release. The
 records keep the 4096-byte budget: unfinished models first, the rest cut and
 counted under `data.completion.elided`, the counts whole.
 

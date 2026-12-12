@@ -110,6 +110,8 @@ class DevBuildRun:
     #: The load mode each materialization carries (``dex/load_mode``), read
     #: back from the run's events.
     modes: tuple[str, ...] = ()
+    #: The run's own ``dex/load_mode`` tag, read back from the instance.
+    run_mode: str | None = None
     interrupted: bool = False
     timed_out: bool = False
 
@@ -130,10 +132,25 @@ def _importable(orchestration_dir: Path, root_module: str | None) -> Iterator[No
     finally:
         if src in sys.path:
             sys.path.remove(src)
+        root = Path(src).resolve()
         for name in [m for m in sys.modules if m not in before]:
-            if root_module and name.split(".")[0] == root_module:
+            if (root_module and name.split(".")[0] == root_module) or _under(
+                sys.modules.get(name), root
+            ):
                 del sys.modules[name]
         importlib.invalidate_caches()
+
+
+def _under(module: Any, root: Path) -> bool:
+    """Whether ``module`` was imported from a file under ``root``."""
+
+    found = getattr(module, "__file__", None)
+    if not found:
+        return False
+    try:
+        return Path(found).resolve().is_relative_to(root)
+    except (OSError, ValueError):
+        return False
 
 
 def _root_module(orchestration_dir: Path) -> str | None:
@@ -163,7 +180,9 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
         chain.append(seen)
         seen = seen.__cause__ or seen.__context__
     for found in chain:
-        if isinstance(found, DexError):
+        # Dex's own refusal, raised in Dex's code: a project file raising one
+        # of Dex's error types is a project file, and its words are withheld.
+        if isinstance(found, DexError) and _raised_by_dex(found):
             return str(found)
     duplicated = next((k for k in map(_duplicate_key, chain) if k), None)
     if duplicated is not None:
@@ -177,6 +196,24 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
         "files: run `dg check defs` there to read it"
     )
     return f"{kind} at {where}; {withheld}" if where else f"{kind}; {withheld}"
+
+
+#: The installed engine's own folder: a frame there is Dex's code.
+_DEX_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _raised_by_dex(error: BaseException) -> bool:
+    """Whether ``error`` was raised from a frame in Dex's own package."""
+
+    import traceback
+
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return False
+    try:
+        return Path(frames[-1].filename).resolve().is_relative_to(_DEX_ROOT)
+    except (OSError, ValueError):
+        return False
 
 
 def _raised_in(chain: Sequence[BaseException], orchestration_dir: Path) -> str | None:
@@ -212,6 +249,7 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
     from dagster.components.core.component_tree import ComponentTree
 
     reason: str | None = None
+    tree = None
     with (
         _importable(orchestration_dir, _root_module(orchestration_dir)),
         _dev_build_load(build),
@@ -223,7 +261,7 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
         except Exception as error:
             reason = _reason(error, orchestration_dir)
             duplicated = _duplicate_key(error)
-            if duplicated is not None:
+            if duplicated is not None and tree is not None:
                 definers = _definers(tree, orchestration_dir, duplicated)
                 if definers:
                     reason = f"{reason} (defined in {', '.join(definers)})"
@@ -398,10 +436,14 @@ def materialize(
             dg.DagsterInstance.ephemeral() as instance,
             contextlib.redirect_stdout(sink),
         ):
-            job = definitions.resolve_implicit_global_asset_job_def()
+            job = definitions.resolve_implicit_global_asset_job_def().get_subset(
+                asset_selection=set(selected),
+                asset_check_selection={
+                    key for key in tests if key.asset_key in set(selected)
+                },
+            )
             result = job.execute_in_process(
                 instance=instance,
-                asset_selection=selected,
                 raise_on_error=False,
                 tags={LOAD_MODE_METADATA_KEY: DEV_BUILD},
                 # Dagster's console logger would print dbt's own error text;
@@ -450,9 +492,20 @@ def materialize(
         checks=checks,
         not_assets=not_assets,
         modes=tuple(modes),
+        run_mode=_run_mode(result),
         interrupted=interrupted or _was_interrupted(result),
         timed_out=trace.expired.is_set(),
     )
+
+
+def _run_mode(result: Any) -> str | None:
+    """The ``dex/load_mode`` tag of the run as the instance stored it."""
+
+    try:
+        value = result.dagster_run.tags.get(LOAD_MODE_METADATA_KEY)
+    except AttributeError:
+        return None
+    return value if isinstance(value, str) and value else None
 
 
 def _mode_of(event: Any) -> str:
@@ -570,11 +623,10 @@ def execute_dev_build(
                 project=invocation.project,
             )
 
+    # `include_metadata` (row counts, column metadata) is the deployment's:
+    # each is a warehouse statement the build's preflight did not price, so a
+    # dev build runs none of them.
     iterator: Any = DbtEventIterator(events(), invocation)
-    if "column_metadata" in component.include_metadata:
-        iterator = iterator.fetch_column_metadata()
-    if "row_count" in component.include_metadata:
-        iterator = iterator.fetch_row_counts()
     try:
         for event in iterator:
             if isinstance(event, (dg.Output, dg.AssetMaterialization)):

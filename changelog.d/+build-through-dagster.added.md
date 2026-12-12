@@ -18,6 +18,10 @@ prices a dbt build. `data.completion.orchestration` says the build ran in
 carries) and holds each selected model as Dagster and dbt ran it (`built`,
 `skipped`, `failed`, `not_run`, `not_an_asset`, `disagrees`) with the blocking
 checks that failed; a disagreement between Dagster's events and dbt's run
-results makes the build `built_unverified` (`orchestration_disagrees`). A dbt
-still running at the build's cap, or when the build is interrupted, is stopped.
-Every other build runs as it always has.
+results makes the build `built_unverified` (`orchestration_disagrees`), and so
+does a selected model the run did not build (`orchestration_not_built`). Only
+the selected dbt assets and their own dbt tests' checks run: a team's own asset
+check on a dbt key, and the deployment's `include_metadata` queries, do not. A
+dbt still running at the build's cap, or when the build is interrupted, is
+stopped, and an interrupted build runs nothing after it. Every other build runs
+as it always has.

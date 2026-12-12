@@ -320,6 +320,18 @@ def _listed(stdout: str) -> set[str]:
     return listed
 
 
+def _listing(dbt: str, flags: Sequence[str], select: str | None) -> list[str]:
+    """``dbt ls`` of the buildable nodes ``select`` names, as unique ids."""
+
+    argv = [dbt, "ls", "--quiet"]
+    for kind in _BUILDABLE:
+        argv += ["--resource-type", kind]
+    argv += ["--output", "json", "--output-keys", "unique_id", *flags]
+    if select:
+        argv += ["--select", select]
+    return argv
+
+
 def _by_label(manifest: Mapping[str, Any]) -> dict[str, str]:
     """Each buildable node's unique id by every name a plan may give it: its
     label (``dim_customers.v2``), and a versioned model's bare name for the
@@ -356,6 +368,7 @@ class OrchestratedBuild:
     labels: dict[str, str] = field(default_factory=dict)
     run: Any = None
     loaded: bool = False
+    preselected: bool = False
 
     def runner(
         self,
@@ -385,53 +398,15 @@ class OrchestratedBuild:
 
         return run
 
-    def _build(
-        self,
-        argv: list[str],
-        default: Callable[[list[str]], subprocess.CompletedProcess],
-        environ: Mapping[str, str],
-    ) -> subprocess.CompletedProcess:
-        from .artifact_runtime import artifact_paths, clear_run_results
+    def select_from(
+        self, listed: set[str], manifest: Mapping[str, Any], select: str | None
+    ) -> None:
+        """The plan's selection, narrowed to ``listed`` (what ``dbt ls``
+        listed for ``--select``), with its notes; refuses a ``--select`` that
+        leaves nothing of it."""
 
-        target = _flag(argv, "--target")
-        artifacts = _flag(argv, "--target-path")
-        profiles = _flag(argv, "--profiles-dir")
-        project = _flag(argv, "--project-dir")
-        select = _flag(argv, "--select")
-        if not (target and artifacts and profiles and project):
-            raise OrchestrationBuildError(
-                "the build's dbt command lacks a target, a target path, a profiles "
-                "folder or a project; nothing was built"
-            )
-        flags = [
-            "--target",
-            target,
-            "--project-dir",
-            project,
-            "--profiles-dir",
-            profiles,
-            "--log-format",
-            "json",
-            "--target-path",
-            artifacts,
-        ]
-        listing = [argv[0], "ls", "--quiet"]
-        for kind in _BUILDABLE:
-            listing += ["--resource-type", kind]
-        listing += ["--output", "json", "--output-keys", "unique_id", *flags]
-        if select:
-            listing += ["--select", select]
-        listed_run = default(listing)
-        if listed_run.returncode != 0:
-            # The project does not parse on the dev target: the build fails as
-            # a plain build fails, with dbt's own words.
-            return listed_run
-        listed = _listed(listed_run.stdout)
-        manifest: Mapping[str, Any] = {}
-        with contextlib.suppress(OSError, ValueError):
-            manifest = json.loads(
-                artifact_paths(artifacts).manifest.read_text(encoding="utf-8")
-            )
+        from ..node_ids import manifest_node_label
+
         by_label = _by_label(manifest)
         wanted = list(dict.fromkeys([*self.edited, *self.scheduled]))
         unknown = [name for name in wanted if name not in by_label]
@@ -465,12 +440,103 @@ class OrchestratedBuild:
                     "selection only"
                 )
         self.selected = selected
-        from ..node_ids import manifest_node_label
-
         nodes = manifest.get("nodes") or {}
         # dbt's own label, as the rest of data.completion names a node: a
         # versioned model by `name.vN`, never the bare name that also finds it.
         self.labels = {u: manifest_node_label(u, nodes.get(u)) for u in planned}
+
+    def preselect(
+        self, *, target: str, select: str | None, timeout: float = 300.0
+    ) -> None:
+        """The selection, read before any dbt step of the build runs: a free
+        ``dbt ls`` on the dev target into a throwaway folder. Where it cannot
+        run, the build reads the selection from its own ``dbt ls`` instead."""
+
+        import tempfile
+
+        from .build import _child_environ, _dbt_executable, profiles_dir
+
+        project = Path(self.project_dir).resolve()
+        with tempfile.TemporaryDirectory(prefix="dex-select-") as scratch:
+            flags = [
+                "--target",
+                target,
+                "--project-dir",
+                str(project),
+                "--profiles-dir",
+                str(profiles_dir(project).resolve()),
+                "--log-format",
+                "json",
+                "--target-path",
+                scratch,
+            ]
+            try:
+                done = subprocess.run(  # noqa: S603 - an engine-built dbt argv
+                    _listing(_dbt_executable(), flags, select),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                    cwd=str(project),
+                    env=_child_environ(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                return
+            if done.returncode != 0:
+                return
+            manifest: Mapping[str, Any] = {}
+            with contextlib.suppress(OSError, ValueError):
+                manifest = json.loads(
+                    (Path(scratch) / "manifest.json").read_text(encoding="utf-8")
+                )
+        if not manifest:
+            return
+        self.select_from(_listed(done.stdout), manifest, select)
+        self.preselected = True
+
+    def _build(
+        self,
+        argv: list[str],
+        default: Callable[[list[str]], subprocess.CompletedProcess],
+        environ: Mapping[str, str],
+    ) -> subprocess.CompletedProcess:
+        from .artifact_runtime import artifact_paths, clear_run_results
+
+        target = _flag(argv, "--target")
+        artifacts = _flag(argv, "--target-path")
+        profiles = _flag(argv, "--profiles-dir")
+        project = _flag(argv, "--project-dir")
+        select = _flag(argv, "--select")
+        if not (target and artifacts and profiles and project):
+            raise OrchestrationBuildError(
+                "the build's dbt command lacks a target, a target path, a profiles "
+                "folder or a project; nothing was built"
+            )
+        flags = [
+            "--target",
+            target,
+            "--project-dir",
+            project,
+            "--profiles-dir",
+            profiles,
+            "--log-format",
+            "json",
+            "--target-path",
+            artifacts,
+        ]
+        listed_run = default(_listing(argv[0], flags, select))
+        if listed_run.returncode != 0:
+            # The project does not parse on the dev target: the build fails as
+            # a plain build fails, with dbt's own words.
+            return listed_run
+        if not self.preselected:
+            manifest: Mapping[str, Any] = {}
+            with contextlib.suppress(OSError, ValueError):
+                manifest = json.loads(
+                    artifact_paths(artifacts).manifest.read_text(encoding="utf-8")
+                )
+            self.select_from(_listed(listed_run.stdout), manifest, select)
+        selected = self.selected
         clear_run_results(artifacts)
 
         from ..dagster.component import DevBuild
@@ -514,6 +580,7 @@ def prepare(
     for_plan: str | None,
     for_plan_document: Any,
     cold_deps: bool,
+    select: str | None = None,
 ) -> OrchestratedBuild | None:
     """The build through Dagster this command is, or ``None`` for a plain one.
 
@@ -564,7 +631,7 @@ def prepare(
                 .baseline_sources
             )
     scheduled, notes = schedule_changes(list(edits), recorded, repo_root)
-    return OrchestratedBuild(
+    orchestrated = OrchestratedBuild(
         orchestration_dir=orchestration_dir,
         orchestration_path=path,
         project_dir=project,
@@ -573,6 +640,11 @@ def prepare(
         notes=notes,
         timeout=DEFAULT_TIMEOUT_SECONDS,
     )
+    # Ahead of every dbt step the build runs (deps, a stale seed's reload, the
+    # compile), so a `--select` naming none of the plan refuses with nothing
+    # built.
+    orchestrated.preselect(target=target or config.dbt_target or "dev", select=select)
+    return orchestrated
 
 
 # --- what data.completion says ------------------------------------------------------
@@ -601,7 +673,7 @@ def completion_input(
         labels.setdefault(node.unique_id, node.name)
     if run is None:
         return {
-            "mode": MODE,
+            "mode": "unproven",
             "run": "not_run",
             "selected": len(orchestrated.selected),
             "materialized": 0,
@@ -668,8 +740,15 @@ def completion_input(
         for model in models:
             if model["status"] == "built":
                 model["status"] = "disagrees"
+    modes = set(getattr(run, "modes", ()) or ())
+    if modes:
+        mode = MODE if stamped else "mixed"
+    else:
+        # Nothing materialized: the mode is the one the stored run carries,
+        # else nothing proves it.
+        mode = MODE if getattr(run, "run_mode", None) == MODE else "unproven"
     return {
-        "mode": MODE if stamped else "mixed",
+        "mode": mode,
         "run": state,
         "selected": len(orchestrated.selected),
         "materialized": len(materialized),

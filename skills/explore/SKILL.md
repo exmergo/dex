@@ -129,7 +129,7 @@ the project edits, migrations and dev builds described below.
    reason (`comparison_not_run`, `comparison_contradicted`,
    `undeclared_population_change`, `introduced_high_finding`,
    `unattributed_high_finding`, `downstream_population_changed`,
-   `orchestration_disagrees`). It is not done.
+   `orchestration_disagrees`, `orchestration_not_built`). It is not done.
    A plan that touched orchestration builds through Dagster in the component's
    `dev_build` mode on the dev target: `data.completion.orchestration` holds
    each selected model as Dagster and dbt ran it (`built`, `skipped`,
