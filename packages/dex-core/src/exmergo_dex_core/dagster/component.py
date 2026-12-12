@@ -98,6 +98,7 @@ from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
+from ..check_cadence import blocks
 from ..config import CONFIG_FILE, DEX_DIR, DexConfig, load_config
 from ..errors import DexError
 from ..orchestration_schedule import (
@@ -106,7 +107,6 @@ from ..orchestration_schedule import (
     ScheduleFile,
     read_schedule,
 )
-from ..check_cadence import blocks
 from ..orchestration_templates import (
     ENV_TEMPLATE_ATTRIBUTES,
     MAX_EXPANDED_VALUES,

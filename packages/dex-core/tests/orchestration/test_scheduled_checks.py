@@ -17,10 +17,13 @@ cannot install Elementary offline.
 
 from __future__ import annotations
 
+import json
 import shutil
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -29,21 +32,30 @@ from .fixture import (
     BOTH_CADENCES,
     CHILD_MODEL,
     CHILD_TEST,
+    DISABLED,
     DUPLICATED_KEY_TEST,
     EVERY_RUN_TEST,
+    GRAPH,
     MARKER_ONLY,
     MONITOR_AT_ERROR,
     MONITOR_STAND_IN,
+    SCHEDULE_TEXT,
     SCHEDULED_FAILS,
     SCHEDULED_JOB,
     SCHEDULED_PASSES,
     SCHEDULED_WARNS,
+    SINGULAR_SCHEDULED,
+    SOURCE_SCHEDULED,
     STAGING_YML,
     TAG_ONLY,
+    TEMPLATED,
+    UNIT_SCHEDULED,
+    VERSIONED_MODEL,
     OrchestrationFixture,
     requires_orchestration,
 )
 from .harness import (
+    FixtureLoadError,
     load_definitions,
     materialize,
     nodes_run,
@@ -63,8 +75,9 @@ HELD_OUT = {
     TAG_ONLY,
     MONITOR_AT_ERROR,
     MARKER_ONLY,
+    TEMPLATED,
 }
-#: The held-out tests the derived job's select reaches: a monitor by its tag.
+#: The held-out tests the job's select reaches: a monitor by its tag.
 IN_JOB = HELD_OUT - {MARKER_ONLY}
 #: The tests on the parent that run in its materialization, by name.
 IN_MATERIALIZATION = {
@@ -73,6 +86,8 @@ IN_MATERIALIZATION = {
     DUPLICATED_KEY_TEST,
     "not_null_stg_order_items_order_item_id",
 }
+#: Tagged dex_scheduled, and not a check: stay where dbt runs them.
+NOT_CHECKS = {UNIT_SCHEDULED, SINGULAR_SCHEDULED, SOURCE_SCHEDULED}
 
 
 @pytest.fixture(scope="module")
@@ -89,16 +104,84 @@ def _check_specs(definitions) -> dict:
     }
 
 
-def _names(nodes: dict[str, str]) -> set[str]:
-    """Test and model names from ``run_results.json`` unique ids."""
+def _name(unique_id: str) -> str:
+    """A node's name from its unique id: a unit test's is the last part."""
 
-    return {unique_id.split(".")[2] for unique_id in nodes}
+    parts = unique_id.split(".")
+    return parts[-1] if unique_id.startswith("unit_test.") else parts[2]
+
+
+def _names(nodes: Any) -> set[str]:
+    return {_name(unique_id) for unique_id in nodes}
+
+
+def _graph(fixture: OrchestrationFixture) -> dict[str, Any]:
+    return json.loads((fixture.orchestration_dir / GRAPH).read_text(encoding="utf-8"))
+
+
+def _split(fixture: OrchestrationFixture) -> dict[str, Any]:
+    return _graph(fixture)["scheduled_checks"]
 
 
 def _copy(fixture: OrchestrationFixture, into: Path) -> OrchestrationFixture:
     root = into / "copy"
     shutil.copytree(fixture.root, root, ignore=shutil.ignore_patterns("*.duckdb*"))
     return replace(fixture, root=root)
+
+
+def _with_jobs(
+    fixture: OrchestrationFixture, jobs: str, entries: str | None = None
+) -> None:
+    fixture.schedule.write_text(
+        (SCHEDULE_TEXT if entries is None else entries) + jobs,
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _job(name: str, select: str, cron: str = "0 3 * * *") -> str:
+    return (
+        f'jobs:\n  - name: {name}\n    cron: "{cron}"\n    tz: UTC\n'
+        f'    select: "{select}"\n'
+    )
+
+
+def _edit_parent(fixture: OrchestrationFixture, change: Callable[[dict], None]):
+    """Apply ``change`` to ``stg_order_items``' YAML entry."""
+
+    path = fixture.dbt_dir / STAGING_YML
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    (model,) = (m for m in document["models"] if m["name"] == PARENT)
+    change(model)
+    path.write_text(
+        "version: 2\n\n" + yaml.safe_dump({"models": document["models"]}),
+        encoding="utf-8",
+    )
+
+
+def _child_requested(definitions, steps: Callable[[Any], None]) -> int:
+    """Run ``steps`` on one instance between two evaluations of the child's
+    condition across its 06:30 Europe/Rome tick; how often it was requested."""
+
+    import dagster as dg
+
+    selection = dg.AssetSelection.assets(CHILD_MODEL)
+    with dg.DagsterInstance.ephemeral() as instance:
+        before = dg.evaluate_automation_conditions(
+            defs=definitions,
+            instance=instance,
+            asset_selection=selection,
+            evaluation_time=datetime(2026, 1, 5, 5, 0, tzinfo=UTC),
+        )
+        steps(instance)
+        after = dg.evaluate_automation_conditions(
+            defs=definitions,
+            instance=instance,
+            asset_selection=selection,
+            evaluation_time=datetime(2026, 1, 5, 5, 45, tzinfo=UTC),
+            cursor=before.cursor,
+        )
+        return after.get_num_requested(dg.AssetKey(CHILD_MODEL))
 
 
 # --- where each test runs ---------------------------------------------------------
@@ -112,10 +195,9 @@ def test_a_held_out_test_does_not_run_in_a_materialization(cadenced):
     assert PARENT in ran
     assert not ran & HELD_OUT
     assert not {c.check for c in run.checks} & HELD_OUT
-    # The pair: the every-run tests, and Dex's own every-run one on shipments
-    # below, run in the same materialization.
-    assert IN_MATERIALIZATION <= ran
-    assert IN_MATERIALIZATION <= {c.check for c in run.checks}
+    # The pair: the parent's every-run tests run in the same materialization.
+    assert ran >= IN_MATERIALIZATION
+    assert {c.check for c in run.checks} >= IN_MATERIALIZATION
 
 
 def test_a_dex_every_run_test_runs_in_the_materialization(cadenced):
@@ -130,6 +212,7 @@ def test_a_dex_every_run_test_runs_in_the_materialization(cadenced):
 
 def test_the_job_runs_the_held_out_tests_and_never_a_model(cadenced):
     fixture, definitions = cadenced
+    materialize(definitions, [PARENT])
     before = run_results(fixture.root)
     run = run_job(definitions, SCHEDULED_JOB)
     nodes = nodes_run(fixture.root, before)
@@ -137,10 +220,166 @@ def test_the_job_runs_the_held_out_tests_and_never_a_model(cadenced):
     assert all(unique_id.startswith("test.") for unique_id in nodes)
     assert run.materialized == ()
     assert {c.check for c in run.checks} == IN_JOB
-    # The job's select reaches order_item_lines (tagged dex_scheduled) and its
-    # own test, by dbt's eager selection: neither runs in the job.
-    assert CHILD_MODEL not in _names(nodes)
-    assert CHILD_TEST not in _names(nodes)
+    # The select reaches order_item_lines (tagged dex_scheduled), its own test,
+    # and the tests that are not checks, by dbt's eager selection: none runs.
+    assert not _names(nodes) & {CHILD_MODEL, CHILD_TEST, *NOT_CHECKS}
+    (record,) = _split(fixture)["jobs"]
+    assert record["built"] is True
+    assert record["left_out"]["model"] >= 1
+    assert record["left_out"]["test_not_a_check"] == len(NOT_CHECKS)
+
+
+def test_a_model_tagged_dex_scheduled_keeps_its_own_tests_in_its_build(cadenced):
+    fixture, definitions = cadenced
+    materialize(definitions, [PARENT])
+    before = run_results(fixture.root)
+    run = materialize(definitions, [CHILD_MODEL])
+    ran = _names(nodes_run(fixture.root, before))
+    assert {CHILD_MODEL, CHILD_TEST, UNIT_SCHEDULED} <= ran
+    assert CHILD_MODEL in run.materialized
+
+
+def test_a_test_that_is_not_a_check_stays_where_dbt_runs_it(cadenced):
+    fixture, definitions = cadenced
+    split = _split(fixture)
+    assert _names(split["not_checks"]) == NOT_CHECKS
+    checks = _check_specs(definitions)
+    assert not NOT_CHECKS & set(checks)
+    # A disabled test is neither a check nor run anywhere.
+    assert DISABLED not in checks
+    assert DISABLED not in json.dumps(split)
+    # The one held-out test no job reaches: a monitor with the marker alone.
+    assert _names(split["unscheduled"]) == {MARKER_ONLY}
+
+
+def test_a_tag_rendered_on_the_deployment_target_is_read_as_rendered(cadenced):
+    from exmergo_dex_core.transform.orchestration_jobs_plan import held_out_tests
+
+    fixture, _ = cadenced
+    held = _names(h["unique_id"] for h in _split(fixture)["held_out"])
+    assert TEMPLATED in held
+    # The plan reads the YAML as written, so it counts the template as no tag.
+    files = {STAGING_YML: (fixture.dbt_dir / STAGING_YML).read_text(encoding="utf-8")}
+    assert TEMPLATED not in {t["test"] for t in held_out_tests(files)}
+
+
+# --- the job and its schedule ---------------------------------------------------
+
+
+def test_the_schedule_holds_the_files_cron_and_zone(cadenced):
+    import dagster as dg
+
+    _, definitions = cadenced
+    schedule = definitions.resolve_schedule_def(f"{SCHEDULED_JOB}_schedule")
+    assert schedule.cron_schedule == "0 3 * * *"
+    assert schedule.execution_timezone == "Europe/Rome"
+    assert schedule.job_name == SCHEDULED_JOB
+    assert schedule.default_status == dg.DefaultScheduleStatus.RUNNING
+
+
+def test_the_settings_reach_the_schedule_through_the_plans_job(built, tmp_path):
+    from dagster._utils.schedules import cron_string_iterator
+
+    from exmergo_dex_core import check_cadence
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.transform import orchestration_jobs_plan as jp
+
+    fixture = _copy(built("cadenced"), tmp_path)
+    config = fixture.root / ".dex" / "config.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document["orchestration"].update(
+        scheduled_checks_cron="30 2 * * *",
+        default_schedule={"cron": "0 5 * * *", "tz": "Europe/Rome"},
+    )
+    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    with DexEngine.from_repo(fixture.root) as engine:
+        job = jp.derived_job(engine)
+    _with_jobs(fixture, jp.jobs_block(job))
+    schedule = load_definitions(fixture).resolve_schedule_def(
+        f"{SCHEDULED_JOB}_schedule"
+    )
+    assert (schedule.cron_schedule, schedule.execution_timezone) == (
+        "30 2 * * *",
+        "Europe/Rome",
+    )
+    # Dagster's own ticks across Rome's spring-forward day are the plan's.
+    start = datetime(2027, 3, 27, 12, 0, tzinfo=UTC)
+    ticks = cron_string_iterator(start.timestamp(), "30 2 * * *", "Europe/Rome")
+    assert [next(ticks).isoformat() for _ in range(3)] == check_cadence.next_ticks(
+        "30 2 * * *", "Europe/Rome", start
+    )
+
+
+@pytest.mark.parametrize("select", ["+stg_orders", "tag:nothing_here"])
+def test_a_job_that_reaches_no_held_out_check_is_not_built(built, tmp_path, select):
+    fixture = _copy(built("cadenced"), tmp_path)
+    _with_jobs(fixture, _job("odd", select))
+    definitions = load_definitions(fixture)
+    assert not list(definitions.schedules or [])
+    assert "odd" not in {job.name for job in definitions.jobs or []}
+    (record,) = _split(fixture)["jobs"]
+    assert record["built"] is False and record["reason"] == "reaches_no_check"
+    if select.startswith("+"):
+        # The graph operator reaches a model and its tests: left out, counted.
+        assert record["left_out"]["model"] == 1
+        assert record["left_out"]["test_run_by_materialization"] >= 2
+
+
+def test_a_hand_job_runs_what_its_select_reaches_and_the_rest_is_said(built, tmp_path):
+    fixture = _copy(built("cadenced"), tmp_path)
+    _with_jobs(fixture, _job("monitors_only", "tag:dex_monitor", "0 4 * * 0"))
+    definitions = load_definitions(fixture)
+    assert definitions.resolve_job_def("monitors_only").name == "monitors_only"
+    split = _split(fixture)
+    (record,) = split["jobs"]
+    assert _names(record["tests"]) == {MONITOR_STAND_IN, TAG_ONLY, MONITOR_AT_ERROR}
+    # Nothing reaches the other held-out tests now: said, never silent.
+    assert {SCHEDULED_FAILS, SCHEDULED_PASSES, MARKER_ONLY} <= _names(
+        split["unscheduled"]
+    )
+
+
+def test_a_cron_that_never_fires_is_built_and_recorded(built, tmp_path):
+    fixture = _copy(built("cadenced"), tmp_path)
+    _with_jobs(fixture, _job("never", "tag:dex_scheduled", "0 3 31 2 *"))
+    definitions = load_definitions(fixture)
+    schedule = definitions.resolve_schedule_def("never_schedule")
+    assert schedule.cron_schedule == "0 3 31 2 *"
+    (record,) = _split(fixture)["jobs"]
+    assert record["never_fires"] is True
+
+
+def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
+    fixture = _copy(built("versioned"), tmp_path)
+    path = fixture.dbt_dir / f"models/marts/{VERSIONED_MODEL}.yml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["models"][0]["data_tests"] = [
+        {
+            "not_null": {
+                "arguments": {"column_name": "customer_id"},
+                "config": {"tags": ["dex_scheduled"]},
+            }
+        }
+    ]
+    path.write_text("version: 2\n\n" + yaml.safe_dump(document), encoding="utf-8")
+    _with_jobs(
+        fixture,
+        _job("versions", "tag:dex_scheduled"),
+        entries="version: 1\nentries: []\n",
+    )
+    definitions = load_definitions(fixture)
+    (record,) = _split(fixture)["jobs"]
+    # One test per version, each a check of its own version's asset.
+    assert record["built"] is True and len(record["tests"]) == 2
+    assert definitions.resolve_job_def("versions").name == "versions"
+
+
+def test_a_job_name_dagster_reserves_refuses_the_load(built, tmp_path):
+    fixture = _copy(built("cadenced"), tmp_path)
+    _with_jobs(fixture, _job("__ASSET_JOB", "tag:dex_scheduled"))
+    with pytest.raises(FixtureLoadError) as raised:
+        load_definitions(fixture)
+    assert "Dagster reserves" in str(raised.value)
 
 
 # --- blocking ------------------------------------------------------------------
@@ -153,27 +392,96 @@ def test_a_monitor_never_blocks_and_an_error_severity_test_does(cadenced):
         assert not checks[monitor].blocking, monitor
     assert checks["not_null_stg_order_items_order_item_id"].blocking
     assert checks[EVERY_RUN_TEST].blocking
+    assert not checks[DUPLICATED_KEY_TEST].blocking  # warn in this variant
+
+
+def _only_monitors_fail(model: dict) -> None:
+    """Every held-out test that is not a monitor at warn, so a failing monitor
+    is the only failure the job records that could block."""
+
+    for test in model["data_tests"]:
+        body = test["always"]
+        if "dex_scheduled" in body["config"].get("tags", []):
+            body["config"]["severity"] = "warn"
+
+
+@pytest.mark.parametrize("monitors_block", [False, True])
+def test_a_failing_monitor_never_blocks_the_child(
+    built, tmp_path, monkeypatch, monitors_block
+):
+    from exmergo_dex_core import dbt_tests
+    from exmergo_dex_core.dagster import component
+
+    if monitors_block:
+        # The break: blocking by severity alone, monitors included.
+        monkeypatch.setattr(
+            component,
+            "blocks",
+            lambda node: dbt_tests.test_severity(dict(node)) == "error",
+        )
+    fixture = _copy(built("cadenced"), tmp_path)
+    _edit_parent(fixture, _only_monitors_fail)
+    definitions = load_definitions(fixture)
+
+    def steps(instance) -> None:
+        materialize(definitions, [PARENT], instance)
+        job = run_job(definitions, SCHEDULED_JOB, instance)
+        failed = {c.check for c in job.checks if not c.passed}
+        assert {MONITOR_STAND_IN, TAG_ONLY, MONITOR_AT_ERROR} <= failed
+        assert {
+            c.blocking for c in job.checks if c.check in (MONITOR_STAND_IN, TAG_ONLY)
+        } == {monitors_block}
+
+    assert _child_requested(definitions, steps) == (0 if monitors_block else 1)
+
+
+def test_an_error_severity_unique_test_blocks_the_child(built, tmp_path):
+    # The acceptance's other half, on the same variant: a failing every-run
+    # error-severity unique test stops the child, its monitors failing too.
+    fixture = _copy(built("cadenced"), tmp_path)
+
+    def change(model: dict) -> None:
+        _only_monitors_fail(model)
+        (column,) = model["columns"]
+        column["data_tests"] = [
+            {"unique": {"config": {"severity": "error"}}}
+            if t == "unique" or (isinstance(t, dict) and "unique" in t)
+            else t
+            for t in column["data_tests"]
+        ]
+
+    _edit_parent(fixture, change)
+    definitions = load_definitions(fixture)
+    assert _check_specs(definitions)[DUPLICATED_KEY_TEST].blocking
+
+    def steps(instance) -> None:
+        materialize(definitions, [PARENT], instance)
+        run_job(definitions, SCHEDULED_JOB, instance)
+
+    assert _child_requested(definitions, steps) == 0
 
 
 @pytest.mark.parametrize("held_out_blocks", [True, False])
-def test_probe_a_held_out_blocking_check_after_a_passing_job(
+def test_a_blocking_held_out_check_stops_the_child_once_its_parent_re_runs(
     built, tmp_path, monkeypatch, held_out_blocks
 ):
-    """Probe: with every held-out test passing, run the job, then materialize
-    the parent, then ask whether the child runs on its tick."""
-
-    import dagster as dg
+    """Dagster counts a check's latest evaluation only where it targets the
+    parent's latest materialization. A held-out check runs only in the job, so
+    once the parent re-runs it no longer does: blocking, it stops the child
+    though it passed. Whether a held-out check blocks is open (#1725)."""
 
     from exmergo_dex_core import check_cadence
     from exmergo_dex_core.dagster import component
 
-    if not held_out_blocks:
-        monkeypatch.setattr(
-            component,
-            "blocks",
-            lambda node: check_cadence.blocks(node)
-            and not check_cadence.held_out(node),
-        )
+    monkeypatch.setattr(
+        component,
+        "blocks",
+        check_cadence.blocks
+        if held_out_blocks
+        else (
+            lambda node: check_cadence.blocks(node) and not check_cadence.held_out(node)
+        ),
+    )
     fixture = _copy(built("cadenced"), tmp_path)
     path = fixture.dbt_dir / STAGING_YML
     path.write_text(
@@ -181,26 +489,44 @@ def test_probe_a_held_out_blocking_check_after_a_passing_job(
         encoding="utf-8",
     )
     definitions = load_definitions(fixture)
-    selection = dg.AssetSelection.assets(CHILD_MODEL)
-    with dg.DagsterInstance.ephemeral() as instance:
-        before = dg.evaluate_automation_conditions(
-            defs=definitions,
-            instance=instance,
-            asset_selection=selection,
-            evaluation_time=datetime(2026, 1, 5, 5, 0, tzinfo=UTC),
-        )
+
+    def steps(instance) -> None:
         materialize(definitions, [PARENT], instance)
         job = run_job(definitions, SCHEDULED_JOB, instance)
+        assert job.checks and all(c.passed for c in job.checks)
         materialize(definitions, [PARENT], instance)
-        after = dg.evaluate_automation_conditions(
-            defs=definitions,
-            instance=instance,
-            asset_selection=selection,
-            evaluation_time=datetime(2026, 1, 5, 5, 45, tzinfo=UTC),
-            cursor=before.cursor,
+
+    assert _child_requested(definitions, steps) == (0 if held_out_blocks else 1)
+
+
+# --- the eject -------------------------------------------------------------------
+
+
+def test_an_ejected_location_holds_the_same_split(cadenced, built, tmp_path):
+    from .test_eject import _eject
+
+    _, component = cadenced
+    ejected = _copy(built("cadenced"), tmp_path)
+    _eject(ejected)
+    definitions = load_definitions(ejected)
+    assert {n: c.blocking for n, c in _check_specs(definitions).items()} == {
+        n: c.blocking for n, c in _check_specs(component).items()
+    }
+    selected = {}
+    for name, side in (("component", component), ("ejected", definitions)):
+        schedule = side.resolve_schedule_def(f"{SCHEDULED_JOB}_schedule")
+        assert (schedule.cron_schedule, schedule.execution_timezone) == (
+            "0 3 * * *",
+            "Europe/Rome",
         )
-        out = Path("C:/Users/danay/AppData/Local/Temp/claude/s/053956142516/scratchpad")
-        (out / f"probe_{held_out_blocks}.txt").write_text(
-            f"REQUESTED {after.get_num_requested(dg.AssetKey(CHILD_MODEL))}\n"
-            f"JOB { [(c.check, c.passed, c.blocking) for c in job.checks] }\n"
+        job = side.resolve_job_def(SCHEDULED_JOB)
+        selected[name] = sorted(
+            key.to_user_string() for key in job.asset_layer.asset_graph.asset_check_keys
         )
+    assert selected["component"] == selected["ejected"]
+    # The materialization leaves the held-out tests out, as the component's does.
+    before = run_results(ejected.root)
+    materialize(definitions, [PARENT])
+    ran = _names(nodes_run(ejected.root, before))
+    assert PARENT in ran and not ran & HELD_OUT
+    assert ran >= IN_MATERIALIZATION

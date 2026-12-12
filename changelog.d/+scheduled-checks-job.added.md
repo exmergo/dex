@@ -1,0 +1,15 @@
+**Cadence tags split the checks between each materialization and a scheduled
+job.** In a Dagster orchestration project, the Dex component leaves the
+`dex_scheduled` tests and the monitors out of every materializing `dbt build`,
+and builds a job of checks, with its schedule, from each `jobs:` entry of
+`dex_schedule.yml`. A job runs checks alone, so it never materializes a model,
+whatever its `select` reaches; one that reaches no held-out check is not built,
+and the load says so. A monitor's check never blocks a child. `transform plan`
+derives the `dex_scheduled_checks` job on `orchestration.scheduled_checks_cron`
+in `orchestration.default_schedule.tz`, splices it into the schedule file with
+the rest of the file kept byte for byte (a hand-edited job stands and is
+reported), and shows its next ticks and its per-day price under
+`data.orchestration.jobs`. The schedule reader now refuses a job name beginning
+with `__`, two job names differing only by case, an empty `select`, and a job
+zone not written as the IANA database lists it. An ejected location holds the
+same split.

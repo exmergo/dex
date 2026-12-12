@@ -601,8 +601,15 @@ MARKER_ONLY = "marker_only_monitor"
 TAG_ONLY = "tag_only_monitor"
 MONITOR_AT_ERROR = "monitor_at_error"
 CHILD_TEST = "child_every_run"
+DISABLED = "scheduled_disabled"
+TEMPLATED = "templated_cadence"
+UNIT_SCHEDULED = "unit_scheduled"
+SINGULAR_SCHEDULED = "singular_scheduled"
+SOURCE_SCHEDULED = "source_scheduled"
 SCHEDULED_JOB = "dex_scheduled_checks"
 _MARKER = {"dex": {"monitor": {"vendor": "elementary", "field": "columns.x.role"}}}
+#: A cadence tag dbt renders for the target it parses for.
+_ON_PROD = "{{ 'dex_scheduled' if target.name == 'prod' else 'dex_every_run' }}"
 
 
 def _always(name: str, *, fail: bool, **config: Any) -> dict[str, Any]:
@@ -646,8 +653,38 @@ def _cadenced(dbt: Files, orchestration: Files) -> None:
             meta=_MARKER,
             severity="error",
         ),
+        _always(DISABLED, fail=True, tags=["dex_scheduled"], enabled=False),
+        # Rendered on the target dbt parses for: held out on the deployment's.
+        _always(
+            TEMPLATED,
+            fail=False,
+            tags=[_ON_PROD],
+        ),
     ]
     dbt[STAGING_YML] = "version: 2\n\n" + _dump({"models": document["models"]})
+    sources = yaml.safe_load(dbt[SOURCES_YML])
+    (orders,) = (t for t in sources["sources"][0]["tables"] if t["name"] == "orders")
+    orders["data_tests"] = [
+        {
+            "not_null": {
+                "name": SOURCE_SCHEDULED,
+                "arguments": {"column_name": "order_id"},
+                "config": {"tags": ["dex_scheduled"]},
+            }
+        }
+    ]
+    dbt[SOURCES_YML] = "version: 2\n\n" + _dump({"sources": sources["sources"]})
+    dbt[f"tests/{SINGULAR_SCHEDULED}.sql"] = (
+        "select 1 as failed from {{ ref('stg_order_items') }} i\n"
+        "join {{ ref('stg_orders') }} o on false\n"
+    )
+    dbt[f"tests/{SINGULAR_SCHEDULED}.yml"] = "version: 2\n\n" + _dump(
+        {
+            "data_tests": [
+                {"name": SINGULAR_SCHEDULED, "config": {"tags": ["dex_scheduled"]}}
+            ]
+        }
+    )
     dbt[f"models/marts/_{CHILD_MODEL}.yml"] = "version: 2\n\n" + _dump(
         {
             "models": [
@@ -656,7 +693,21 @@ def _cadenced(dbt: Files, orchestration: Files) -> None:
                     "config": {"tags": ["dex_scheduled"]},
                     "data_tests": [_always(CHILD_TEST, fail=False)],
                 }
-            ]
+            ],
+            "unit_tests": [
+                {
+                    "name": UNIT_SCHEDULED,
+                    "model": CHILD_MODEL,
+                    "config": {"tags": ["dex_scheduled"]},
+                    "given": [
+                        {
+                            "input": "ref('stg_order_items')",
+                            "rows": [{"order_item_id": 1, "quantity": 2}],
+                        }
+                    ],
+                    "expect": {"rows": [{"order_item_id": 1, "quantity": 2}]},
+                }
+            ],
         }
     )
     orchestration[SCHEDULE] = SCHEDULE_TEXT + CADENCED_JOBS

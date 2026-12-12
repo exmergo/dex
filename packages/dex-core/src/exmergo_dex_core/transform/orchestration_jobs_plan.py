@@ -1,7 +1,8 @@
 """The scheduled-checks job a plan derives into ``dex_schedule.yml`` (#1725).
 
 Where :mod:`.orchestration_schedule_plan` derives the schedule's entries, it
-derives one ``jobs:`` entry too, :data:`~exmergo_dex_core.check_cadence.SCHEDULED_CHECKS_JOB`::
+derives one ``jobs:`` entry too,
+:data:`~exmergo_dex_core.check_cadence.SCHEDULED_CHECKS_JOB`::
 
     jobs:
       - name: dex_scheduled_checks
@@ -239,9 +240,11 @@ def splice_jobs(
     else:
         action = "add"
         rows.append({**job.row(), "status": "added", "derived": True})
-    for other in on_disk.jobs:
-        if other.name != job.name:
-            rows.append({**_disk_row(other), "status": "hand_added", "derived": False})
+    rows.extend(
+        {**_disk_row(other), "status": "hand_added", "derived": False}
+        for other in on_disk.jobs
+        if other.name != job.name
+    )
 
     if action is None:
         return content, rows, divergences, None

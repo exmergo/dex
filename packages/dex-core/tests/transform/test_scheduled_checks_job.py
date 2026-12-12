@@ -189,7 +189,7 @@ def _file(jobs: str) -> str:
             "`select` is empty",
         ),
         (
-            "jobs:\n  - {name: n, cron: \"0 3 * * *\", tz: europe/rome, select: x}\n",
+            'jobs:\n  - {name: n, cron: "0 3 * * *", tz: europe/rome, select: x}\n',
             "europe/rome",
         ),
         (
@@ -280,7 +280,7 @@ def test_a_jobs_block_the_splice_cannot_edit_is_reported_not_written(jobs, says)
 
 
 def test_the_alias_detector_reads_only_the_jobs_block():
-    assert jp._aliased('jobs: &x []\n')
+    assert jp._aliased("jobs: &x []\n")
     assert jp._aliased("a: &x 1\njobs:\n  - *x\n")
     assert not jp._aliased("a: &x 1\nb: *x\njobs: []\n")
 
@@ -357,7 +357,7 @@ def test_a_second_job_added_by_hand_stands_and_the_derived_one_lands_after_it():
 
 def test_a_flow_mapping_job_that_must_change_is_not_written():
     content = HEAD + (
-        "jobs:\n  - {name: dex_scheduled_checks, cron: \"0 3 * * *\", tz: UTC, "
+        'jobs:\n  - {name: dex_scheduled_checks, cron: "0 3 * * *", tz: UTC, '
         'select: "tag:dex_scheduled tag:dex_monitor"}\n'
     )
     moved = jp.DerivedJob(JOB.name, "0 4 * * *", "UTC", JOB.select)
@@ -638,3 +638,45 @@ def test_a_plan_in_values_free_mode_refuses_before_any_price(tmp_path, monkeypat
     assert '"command_not_values_free"' in out.getvalue()
     monkeypatch.delenv("DEX_RESULT_MODE")
     assert "DEX_RESULT_MODE" not in os.environ
+
+
+def test_a_job_zone_not_written_as_listed_is_refused_wherever_zoneinfo_finds_it(
+    monkeypatch,
+):
+    # A disk that folds case finds `europe/rome`; the listing rule refuses it
+    # there too. The platform's own lookup set aside, the rule alone holds it.
+    from exmergo_dex_core import orchestration_schedule
+
+    monkeypatch.setattr(orchestration_schedule, "valid_timezone", lambda value: value)
+    job = '  - {name: n, cron: "0 3 * * *", tz: %s, select: x}\n'
+    with pytest.raises(ScheduleFileError) as raised:
+        load_schedule(_file("jobs:\n" + job % "europe/rome"))
+    assert "as the IANA database lists it" in str(raised.value)
+    (read,) = load_schedule(_file("jobs:\n" + job % "Europe/Rome")).jobs
+    assert read.tz == "Europe/Rome"
+
+
+MARKER_ONLY_YML = """\
+version: 2
+models:
+  - name: stg_a
+    data_tests:
+      - not_null:
+          arguments: {column_name: id}
+          config: {tags: [dex_scheduled]}
+      - accepted_values:
+          name: marker_only
+          arguments: {column_name: id, values: [1]}
+          config:
+            meta: {dex: {monitor: {vendor: elementary, field: columns.id.role}}}
+"""
+
+
+def test_a_monitor_with_the_marker_alone_is_said_unscheduled(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = _priced(tmp_path)
+    result = plan(root, yml(MARKER_ONLY_YML), sql("stg_a", "select 2 as id\n"))
+    row = _jobs(result)[JOB.name]
+    assert row["unscheduled"] == ["marker_only"]
+    assert row["tests"] == 1
+    assert any("without the dex_monitor tag" in w for w in result.warnings)
