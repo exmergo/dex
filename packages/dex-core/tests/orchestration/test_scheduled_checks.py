@@ -30,8 +30,19 @@ import yaml
 
 from exmergo_dex_core.demo.project import PROJECT_NAME
 
+from .build_through import (
+    FIXED_SQL,
+    NEW_ENTRY,
+    NEW_MODEL,
+    applied_plan,
+    build,
+    copy_fixture,
+    model_edit,
+    schedule_edit,
+)
 from .fixture import (
     BOTH_CADENCES,
+    CADENCED_JOBS,
     CHILD_MODEL,
     CHILD_TEST,
     DISABLED,
@@ -590,6 +601,81 @@ def test_a_held_out_check_never_blocks_so_a_parent_re_run_does_not_stop_the_chil
 
     # The pair: the passed check blocking, the parent's re-run stops the child.
     assert _child_requested(sides, steps) == {"ruled": 1, "held_out_blocks": 0}
+
+
+# --- a dev build leaves the held-out tests out ----------------------------------
+
+
+@pytest.fixture(scope="module")
+def dev_build_plan(built, tmp_path_factory):
+    """A copy of the cadenced fixture with its own warehouse and an applied
+    plan that edits ``stg_order_items``, whose held-out tests fail at error
+    severity (``scheduled_fails``, the monitors), so ``transform build
+    --for-plan`` materializes it through Dagster in ``dev_build``."""
+
+    fixture = copy_fixture(built("cadenced"), tmp_path_factory.mktemp("dev_build"))
+    staging = fixture.dbt_dir / "models" / "staging"
+    # stg_orders too: the singular test, which is no check and runs where dbt
+    # runs it, reads both, and the copy's dev target has built neither.
+    rebuilt = [
+        model_edit(
+            name, (staging / f"{name}.sql").read_text(encoding="utf-8") + "-- rebuilt\n"
+        )
+        for name in (PARENT, "stg_orders")
+    ]
+    plan_id = applied_plan(
+        fixture,
+        *rebuilt,
+        model_edit(NEW_MODEL, FIXED_SQL),
+        schedule_edit(fixture, SCHEDULE_TEXT + NEW_ENTRY + CADENCED_JOBS),
+    )
+    return fixture, plan_id
+
+
+def _dev_build_ran(fixture: OrchestrationFixture) -> dict[str, str]:
+    """Each node the dev build's dbt ran, by name, with its status: read from
+    the ``run_results.json`` it wrote into Dex's artifact directory."""
+
+    (found,) = (fixture.dbt_dir / "target" / "dex").glob("*/run_results.json")
+    document = json.loads(found.read_text(encoding="utf-8"))
+    return {_name(r["unique_id"]): r["status"] for r in document["results"]}
+
+
+def _not_passed(result) -> list[tuple[str, str]]:
+    return [
+        (node["name"], node["status"])
+        for node in result.summary["nodes"]
+        if node["status"] not in ("success", "pass")
+    ]
+
+
+def test_a_dev_build_leaves_the_held_out_tests_out(dev_build_plan):
+    fixture, plan_id = dev_build_plan
+    result = build(fixture, plan_id)
+    assert result.summary["success"] is True, _not_passed(result)
+    assert result.completion.orchestration.mode == "dev_build"
+    ran = _dev_build_ran(fixture)
+    assert ran[PARENT] == "success"
+    assert not set(ran) & HELD_OUT
+    # The parent's every-run tests run in the same build.
+    assert set(ran) >= IN_MATERIALIZATION
+
+
+def test_a_dev_build_without_the_exclusion_fails_on_a_held_out_test(
+    dev_build_plan, monkeypatch
+):
+    """The pair: the same build with the exclusion removed runs the held-out
+    tests, and their failures fail it, a non-blocking check's included."""
+
+    from exmergo_dex_core.dagster import dev_build
+
+    monkeypatch.setattr(dev_build, "materialization_args", lambda context, where: [])
+    fixture, plan_id = dev_build_plan
+    result = build(fixture, plan_id)
+    assert result.summary["success"] is False
+    ran = _dev_build_ran(fixture)
+    assert ran[SCHEDULED_FAILS] == "fail"
+    assert ran[MONITOR_AT_ERROR] == "fail"
 
 
 # --- Dagster's names --------------------------------------------------------------

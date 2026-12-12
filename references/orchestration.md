@@ -897,10 +897,11 @@ materialization and a scheduled job (#1725).
 **Where a test runs.** A dbt test that is an asset check runs inside each
 materializing `dbt build` of its asset, as dbt runs it today, unless it is
 *held out*: it is a monitor, or its own tags hold `dex_scheduled` and not
-`dex_every_run`. A run that materializes any asset runs dbt with every held-out
-test excluded, by its fully qualified name, beside what the run selected; a
-held-out check such a run selected anyway (a launch from the UI selects every
-check of an asset) records no evaluation in it. So:
+`dex_every_run`. A run that materializes any asset, a `transform build` dev
+build through Dagster included, runs dbt with every held-out test excluded,
+by its fully qualified name, beside what the run selected; a held-out check
+such a run selected anyway (a launch from the UI selects every check of an
+asset) records no evaluation in it, so its failure never fails the run. So:
 
 - the tags dbt writes on the test's node decide, read as `is_generated` reads
   them: `config.tags` or `tags`, a string or a list, exact and case-sensitive.
@@ -1093,10 +1094,13 @@ deployment's `include_metadata` (row counts, column metadata), each a warehouse
 statement the preflight did not price, is not run either. `DAGSTER_HOME` is not
 read or written. dbt runs
 `build` with the build's own flags (`--full-refresh`; the component's
-`cli_args` are the deployment's), under the environment Dex's own dbt child
-gets: `_CHILD_ENV_WITHHELD` left out (MotherDuck, forge and agent tokens), usage
-tracking off, the per-statement caps a billed connector sets. Dagster's console
-logger is held silent and dagster-dbt's echo of dbt's output is kept off the
+`cli_args` are the deployment's) and the held-out tests excluded, as in every
+materialization (see "Scheduled checks" above): a failing `dex_scheduled`
+test or monitor runs only in its job, so it never fails the build, under the
+environment Dex's own dbt child gets: `_CHILD_ENV_WITHHELD` left out
+(MotherDuck, forge and agent tokens), usage tracking off, the per-statement
+caps a billed connector sets. Dagster's console logger is held silent and
+dagster-dbt's echo of dbt's output is kept off the
 command's stdout. A dbt still running at the build's 600-second cap, or one
 running when the build is interrupted, is stopped, and no dbt process outlives
 the build. An interrupted build stops there: it runs no `--verify` sweep and no

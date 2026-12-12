@@ -1,8 +1,9 @@
 **Cadence tags split the checks between each materialization and a scheduled
 job.** In a Dagster orchestration project, the Dex component leaves the
 `dex_scheduled` tests and the monitors out of every materializing `dbt build`,
-and builds a job of checks, with its schedule, from each `jobs:` entry of
-`dex_schedule.yml`, named in Dagster after the entry and the dbt project
+a `transform build` dev build through Dagster included, and builds a job of
+checks, with its schedule, from each `jobs:` entry of `dex_schedule.yml`,
+named in Dagster after the entry and the dbt project
 (`dex_scheduled_checks_<project>`, and `_schedule` after it), so two
 components in one code location load together. A job runs checks alone, so
 it never materializes a model,
