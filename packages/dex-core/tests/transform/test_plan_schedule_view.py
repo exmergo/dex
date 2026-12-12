@@ -366,6 +366,8 @@ def test_a_hand_edit_that_leaves_a_mart_unscheduled_is_listed_on_the_plan(
     report = result.data()["orchestration"]
     assert "mart" in [o["model"] for o in report["orphans"]]
     assert any("model mart is not scheduled" in w for w in result.warnings)
+    # A downstream entry has no window of its own: it is not judged.
+    assert not any("was not judged" in w for w in result.warnings)
 
 
 def test_the_same_project_fully_scheduled_lists_no_orphans_on_the_plan(
@@ -547,6 +549,29 @@ def test_an_entry_the_judge_cannot_read_is_warned_about_never_a_refusal(
     )
     assert found == []
     assert any("was not judged" in w and "OverflowError" in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["- model: m", "  trigger: downstream"],
+        ["- model: m", "  trigger: none"],
+        ["- model: m", "  trigger: on_cron", '  cron: "0 5 * * *"', "  tz: UTC"],
+    ],
+    ids=["downstream", "none", "no_policy"],
+)
+def test_a_hand_kept_entry_with_no_trigger_or_policy_is_neither_judged_nor_warned(
+    lines,
+):
+    schedule = SimpleNamespace(models=lambda: [_entry(lines)])
+    found, warnings = view.outside_window(
+        schedule,
+        [{"kind": "model", "name": "m", "reason": "edited"}],
+        od.Derivation(entries=[]),
+        path=SCHEDULE,
+        now=NOW,
+    )
+    assert (found, warnings) == ([], [])
 
 
 def test_a_cron_that_ticks_once_a_year_misses_a_one_day_window():
