@@ -55,7 +55,6 @@ from .. import orchestration_derivation as od
 from ..semantic_declarations import normalized_lag
 
 __all__ = [
-    "WindowNotJudged",
     "complete",
     "judge",
     "ordered",
@@ -75,11 +74,6 @@ _HAND_KEPT = ("edited", "added", "not_derived")
 #: How far ahead a window is judged: the coming year, a leap day included, as
 #: the derivation reads it.
 _YEAR = timedelta(days=366)
-
-
-class WindowNotJudged(Exception):  # noqa: N818 - a reason, said in a warning
-    """An entry the judge does not read: its message says why, and the plan
-    says so in a warning, never a refusal."""
 
 
 #: How far before a deadline a trigger tick can count: longer than any
@@ -475,12 +469,6 @@ def outside_window(
             continue
         try:
             missed = judge(entry, now)
-        except WindowNotJudged as error:
-            warnings.append(
-                f"{path}: the entry for model {entry.name}, kept as edited by "
-                f"hand, was not judged against its freshness window: {error}"
-            )
-            continue
         except Exception as error:
             # A hand edit is warned about, never a refusal: one the judge
             # cannot read is said as not judged.
@@ -491,6 +479,13 @@ def outside_window(
             )
             continue
         if missed is None:
+            continue
+        if "not_judged" in missed:
+            warnings.append(
+                f"{path}: the entry for model {entry.name}, kept as edited by "
+                f"hand, was not judged against its freshness window: "
+                f"{missed['not_judged']}"
+            )
             continue
         identity = (entry.kind, entry.name)
         found.append(
@@ -518,8 +513,9 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
     ``materialized_within``, the gap from the last tick before ``now`` (else
     from ``now``) to the first after it, each gap between two ticks, and the
     gap after the year's last tick are judged, each a miss only where the
-    window passes within the year. A ``fail_window`` longer than the year
-    raises :class:`WindowNotJudged`."""
+    window passes within the year. A ``fail_window`` longer than the year is
+    not judged: the answer is ``{"not_judged": <why>}``, which the plan says in
+    a warning."""
 
     tz = entry.tz or "UTC"
     freshness = entry.freshness
@@ -549,9 +545,11 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
         # The judge reads a year of ticks either side of the coming year, and a
         # sparse cron can still miss a longer window within it: said, never
         # taken as met.
-        raise WindowNotJudged(
-            f"its fail_window of {stated} is longer than the year the judge reads"
-        )
+        return {
+            "not_judged": (
+                f"its fail_window of {stated} is longer than the year the judge reads"
+            )
+        }
     found = sorted(set(ticks(entry.cron, tz, start - window, end + window)))
     # From the last tick before the year starts, else from its start: a gap
     # before the first tick, between two, and after the last are each judged.

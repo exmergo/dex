@@ -527,8 +527,9 @@ def test_a_window_longer_than_the_year_is_not_judged_and_never_raises():
 
     began = time.monotonic()
     for window in ("1000000d", "10000d", "367d"):
-        with pytest.raises(view.WindowNotJudged, match="longer than the year"):
-            view.judge(_lag_entry("* * * * *", window), NOW)
+        answer = view.judge(_lag_entry("* * * * *", window), NOW)
+        assert answer is not None
+        assert "longer than the year" in answer["not_judged"]
     assert time.monotonic() - began < 5
 
 
