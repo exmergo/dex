@@ -6695,6 +6695,18 @@ def build(
     )
     if select is not None and not isinstance(select, str):
         select = " ".join(select)
+    from .orchestration_build import prepare as orchestration_prepare
+
+    # A plan that touched orchestration materializes through Dagster (#1726);
+    # its refusals come here, before anything is built or Dagster imported.
+    orchestrated = orchestration_prepare(
+        engine,
+        target=target,
+        for_plan=for_plan,
+        for_plan_document=for_plan_document,
+        cold_deps=cold_deps,
+        select=select,
+    )
     kwargs: dict[str, Any] = {
         "target": target,
         "select": select,
@@ -6704,6 +6716,7 @@ def build(
         "dependencies": dependencies,
         "full_refresh": full_refresh,
         "artifacts": artifacts,
+        "orchestrated": orchestrated,
     }
     if not cold_deps:
         return _build_project(engine, **kwargs)
@@ -6798,8 +6811,13 @@ def _build_project(
     artifacts: str | None = None,
     cold: Any = None,
     cold_report: dict[str, Any] | None = None,
+    orchestrated: Any = None,
 ) -> BuildResult:
     """Run ``dbt build`` against the dev target, cost-surfaced first.
+
+    ``orchestrated`` is an :class:`~.orchestration_build.OrchestratedBuild`: the
+    same gates and pricing, with ``dbt build`` materialized through Dagster in
+    the component's ``dev_build`` mode (#1726).
 
     ``verify`` folds the correctness sweep onto the run, scoped to the nodes it
     touched: dbt reports that it executed, and this reports whether what it
@@ -6952,8 +6970,14 @@ def _build_project(
             ),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
+            runner=_orchestrated_runner(
+                orchestrated, connector, paradigm, ceiling, project
+            ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        # An interrupted run through Dagster stops here: no sweep, no priced
+        # phase after it (#1726).
+        verify = verify and not _interrupted(orchestrated)
         # Before the shaping on both paths, so the two read the same way; here
         # there is no gate to outlive, on the billed path below there is.
         try:
@@ -7023,6 +7047,7 @@ def _build_project(
                 checkout,
                 cold_report,
                 previous_run=previous_run,
+                orchestrated=orchestrated,
             ),
         )
 
@@ -7105,8 +7130,14 @@ def _build_project(
             approved_functions=frozenset(config.guards.approved_functions),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
+            runner=_orchestrated_runner(
+                orchestrated, connector, paradigm, ceiling, project
+            ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        # An interrupted run through Dagster stops here: no sweep, no priced
+        # phase after it (#1726).
+        verify = verify and not _interrupted(orchestrated)
         if unpriced_codes:
             # The finished build answers as the ask did: the same codes, and
             # the quality `Cost` derives from them.
@@ -7228,7 +7259,28 @@ def _build_project(
             checkout,
             cold_report,
             previous_run=previous_run,
+            orchestrated=orchestrated,
         ),
+    )
+
+
+def _interrupted(orchestrated: Any) -> bool:
+    """Whether a build through Dagster was interrupted (Ctrl-C) mid-run."""
+
+    run = getattr(orchestrated, "run", None)
+    return bool(getattr(run, "interrupted", False))
+
+
+def _orchestrated_runner(
+    orchestrated: Any, connector: Any, paradigm: Any, ceiling: Any, project: Path
+) -> Any:
+    """The runner a build through Dagster hands the engine, or ``None`` for a
+    plain build (#1726)."""
+
+    if orchestrated is None:
+        return None
+    return orchestrated.runner(
+        connector=connector, paradigm=paradigm, ceiling=ceiling, cwd=project
     )
 
 
@@ -8652,9 +8704,14 @@ def _attach_completion(
     """
 
     from .completion import ChangeRef, ComparisonState, summarize_completion
+    from .orchestration_build import completion_input
 
     inputs = inputs or {}
     result.cold_verification = _cold_with_outcome(result, inputs.get("cold"))
+    orchestrated = inputs.get("orchestrated")
+    if orchestrated is not None:
+        # What the selection and the run said, beside the record's codes.
+        result.notes.extend(orchestrated.notes)
     if result.evidence is None:
         return
     try:
@@ -8692,6 +8749,7 @@ def _attach_completion(
             repair=inputs.get("repair"),
             population_accepted=inputs.get("population_accepted"),
             unchecked_tests=_unchecked_tests(inputs),
+            orchestration=completion_input(orchestrated, result.evidence),
         )
         # The list may be capped, or cut whole by the budget: the count is
         # what was listed plus what the cut took.
@@ -8818,13 +8876,18 @@ def _completion_inputs(
     cold_report: dict[str, Any] | None = None,
     *,
     previous_run: dict[str, Any] | None = None,
+    orchestrated: Any = None,
 ) -> dict[str, Any]:
     """What the completion block reads beyond the result: the change it was
     asked to validate, the manifest's dependency edges (a skip's cause, a
     test's model), and the plan's recorded refactor comparisons. Each is
     best-effort; a missing one leaves its part of the block unnamed."""
 
-    inputs: dict[str, Any] = {"project": project, "previous_run": previous_run}
+    inputs: dict[str, Any] = {
+        "project": project,
+        "previous_run": previous_run,
+        "orchestrated": orchestrated,
+    }
     if cold_report is not None:
         inputs["cold"] = cold_report
     if for_plan:

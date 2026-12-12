@@ -90,6 +90,7 @@ _EXPORTS = {
     "DemoDependencyError": "demo",
     "DemoError": "demo",
     "DemoPathError": "demo",
+    "DevBuildLoadError": "transform.orchestration_build",
     "DemoTargetExistsError": "demo",
     "DexCache": "cache",
     "DexConfig": "config",
@@ -124,6 +125,7 @@ _EXPORTS = {
     "NoBaselineError": "maintain.commands",
     "NoConnectorSelectedError": "errors",
     "OssieDependencyError": "ossie.loader",
+    "OrchestrationBuildError": "transform.orchestration_build",
     "OverCeilingError": "guards.cost_guard",
     "LineageSelectorError": "explore.lineage_select",
     "GraphFileError": "graph_check",
@@ -284,6 +286,10 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .transform.evidence import BuildEvidenceError
     from .transform.expected_change import ExpectationError
     from .transform.model_versions import ModelVersionError
+    from .transform.orchestration_build import (
+        DevBuildLoadError,
+        OrchestrationBuildError,
+    )
     from .transform.orchestration_eject import EjectError
     from .transform.orchestration_load_check import CodeLocationLoadError
     from .transform.package_repair import RepairRefusedError
@@ -339,6 +345,7 @@ __all__ = [
     "DemoError",
     "DemoPathError",
     "DemoTargetExistsError",
+    "DevBuildLoadError",
     "DexCache",
     "DexComponentError",
     "DexConfig",
@@ -376,6 +383,7 @@ __all__ = [
     "MotherDuckTokenMissingError",
     "NoBaselineError",
     "NoConnectorSelectedError",
+    "OrchestrationBuildError",
     "OssieDependencyError",
     "OverCeilingError",
     "Paradigm",

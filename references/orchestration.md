@@ -16,9 +16,11 @@ instance the block names, the history `maintain incidents` reads as an
 incident source. A plan can write the orchestration project's files, as edits
 of kind `orchestration_yml` (see "Orchestration edits" below), and a plan that
 edits the dbt project derives the schedule file from the declarations in the
-same plan (see "Deriving the schedule"). Setting `vendor: dagster` turns that
-edit kind and the derivation on; beyond them, the setting changes what the
-skill wrappers install and nothing else. `dex transform orchestration eject`
+same plan (see "Deriving the schedule"). `transform build --for-plan` on such
+a plan materializes it through Dagster on the dev target (see "Building
+through Dagster on the dev target"). Setting `vendor: dagster` turns that
+edit kind, the derivation and that build on; beyond them, the setting changes
+what the skill wrappers install and nothing else. `dex transform orchestration eject`
 writes the component out as Python a team owns (see "Ejecting the component").
 
 ## The `orchestration:` block
@@ -867,9 +869,12 @@ host's.
 server load, refuses when the dbt target is a dev target Dex builds into (`dev`
 or `dbt_target`), so a production deployment cannot write into Dex's dev
 namespace, and refuses a load that names no target, since a profile's default
-may be that dev target. `dev_build` requires the dev target (as `transform
-build` does) and is selected only in-process by Dex's own build; no attribute,
-environment variable or flag selects it. In either mode the target checked is
+may be that dev target. `dev_build` sets the dev target `transform build`
+passed for that load only, whatever `defs.yaml` names, and holds it to
+`assert_dev_target`; it is selected only in-process by Dex's own build (see
+[Building through Dagster](#building-through-dagster-on-the-dev-target)); no
+attribute, environment variable or flag selects it, and a thread or a process
+the build did not enter it in loads in `deployment`. In either mode the target checked is
 the one dbt runs on: the definitions and each run's dbt resource are built
 from the project carrying it, so dbt is passed `--target` and never falls
 back to the profile's default or to `DBT_TARGET`. That includes the
@@ -1022,6 +1027,114 @@ priced there.
 **An ejected location** holds the same split: the copied module imports the
 same rule, leaves the held-out tests out of each materialization, and builds
 each `jobs:` entry's job and schedule.
+
+## Building through Dagster on the dev target
+
+`transform build --target dev --for-plan <id>` (or `--for-plan-file`) on a plan
+that touched orchestration materializes the plan's selection through Dagster,
+in the component's `dev_build` mode, so an orchestration change is shown to
+work before anyone merges it (#1726). Every other build runs as it always has.
+
+**Which plans.** `orchestration.vendor` is set and the plan holds an
+`orchestration_yml` edit: it writes the schedule or a component's `defs.yaml`.
+With orchestration on, a plan that edits the dbt project derives the schedule
+and holds that edit wherever the derived file differs from the one on disk. A
+plan with orchestration off, or one whose edits leave every file under
+`orchestration.path` as it is, builds as a plain build.
+
+**What is refused, before anything is built and before Dagster is imported:**
+a target `assert_dev_target` refuses (first, as on every build); `--cold-deps`
+(the component builds the dbt project its `defs.yaml` names, never a
+reinstalled copy); a missing `[dagster]` extra, named; an orchestration project
+that is not a `dg` project, is ejected (`dex_ejected.yml`: the Python module
+has no `dev_build` mode), holds a plain `dagster_dbt.DbtProjectComponent`
+(which runs dbt on its own target) or holds no Dex component. The cost
+preflight then prices the run exactly as it prices a dbt build, with the same
+handshake: an estimate over the ceiling is refused before Dagster is imported.
+
+**The selection.** The models the plan edits (each model file it writes, by
+its label, `dim_customers.v2` for a version), with each model whose
+`dex_schedule.yml` entry the plan adds or changes. An entry is compared, by
+what it applies (trigger, cron, zone, freshness, probe), with the schedule as
+it stood before the plan: what `transform apply` recorded, else the file on
+disk (an unapplied plan) or git's `HEAD` blob, where either hashes to the
+plan's preimage; where none reads, every model entry the plan's schedule holds
+counts, and a note says so. That set is narrowed to what `dbt ls` lists on the
+dev target for `--select` (the project's own default selection without it),
+read before the build runs any dbt step (deps, a stale seed's reload, the
+compile `guards.approved_functions` asks for). A `--select` that leaves nothing
+of it is refused there, with nothing built, never built as everything; a
+model of the plan outside `--select`, or a node `--select` names outside the
+plan, is left out and said. A plan whose model the dev target's manifest lacks
+(an unapplied plan) selects nothing of it, and says so; the build reads the
+working tree, as every build does.
+
+**The load.** Dex parses the project on the dev target into the build's
+artifact directory (the `dbt ls` above), then constructs the code location in
+its own process inside `dev_build`, with `ComponentTree.for_project` and
+`build_defs`. For that load only, the component sets the dev target, reads the
+manifest in that directory, writes its run's artifacts there, runs the `dbt`
+and the `profiles.yml` folder a plain build runs, installs no package
+(`transform build` installs, or refuses to with `--no-install-deps`, before
+the load), and refuses a `project` naming another dbt project. It reads no
+defs state, refreshes none, and writes no graph file. A load that fails is
+refused with the component's own words where Dex's own code refused; a
+duplicate asset key names the key and each file defining it; anything a
+project file raises (one of Dex's own error types included) names its type,
+the file and the line, its message withheld as the plan's load check withholds
+it. Never a traceback. The load is the first thing the run does, after the cost
+preflight, which refuses before Dagster is imported; a load refusal therefore
+comes after Dex's own dbt steps (deps, a stale seed's reload).
+
+**The run.** The selected assets run with the implicit global asset job on
+`DagsterInstance.ephemeral()`, with exactly the checks of their own dbt tests:
+a team's own asset check on a dbt key does not run in Dex's build, and the
+deployment's `include_metadata` (row counts, column metadata), each a warehouse
+statement the preflight did not price, is not run either. `DAGSTER_HOME` is not
+read or written. dbt runs
+`build` with the build's own flags (`--full-refresh`; the component's
+`cli_args` are the deployment's), under the environment Dex's own dbt child
+gets: `_CHILD_ENV_WITHHELD` left out (MotherDuck, forge and agent tokens), usage
+tracking off, the per-statement caps a billed connector sets. Dagster's console
+logger is held silent and dagster-dbt's echo of dbt's output is kept off the
+command's stdout. A dbt still running at the build's 600-second cap, or one
+running when the build is interrupted, is stopped, and no dbt process outlives
+the build. An interrupted build stops there: it runs no `--verify` sweep and no
+priced phase after the run.
+
+**Flags.** `--select` narrows the selection, as above. `--full-refresh` is
+passed to the run's dbt (`run_results.json` records it). `--no-install-deps`
+is applied where Dex installs: a declared package not installed is refused
+before the load, and the component installs nothing either way. `--verify`
+sweeps what the run built, as on a plain build. `--cold-deps` is refused.
+
+**What the build reads back.** The run's dbt writes `run_results.json` and its
+manifest into the build's artifact directory, and its structured events are the
+command's output, so the summary, `data.evidence`, `data.verification` and
+`data.completion` read that run as they read a plain build. Beside them,
+`data.completion.orchestration` holds the mode (`dev_build`, read from the
+`dex/load_mode` metadata each materialization carries, or, where nothing was
+materialized, from the run's own tag as the instance stored it; `unproven` where
+neither says, `mixed` where a materialization carries another), the run's state
+(`succeeded`, `failed`, `interrupted`, `timed_out`, `not_run`), the counts, and a
+record per selected model: `built` (Dagster materialized it and dbt says
+`success`), `skipped`, `failed`, `not_run`, `not_an_asset` (an ephemeral model)
+or `disagrees`, with the checks that passed and each blocking check that failed,
+by its dbt test's name. A model Dagster and dbt disagree about, or a
+materialization the selection did not ask for, is `disagrees`, `agrees` is
+false, and the outcome is `built_unverified` (`orchestration_disagrees`). A
+selected model the run did not build (`failed`, `skipped`, `not_run`) leaves the
+change unfinished too (`orchestration_not_built`), however dbt exited, since a
+schedule-only plan's deliverables are undetermined. A change to the schedule's
+`jobs:` selects nothing: the component applies no job in this release. The
+records keep the 4096-byte budget: unfinished models first, the rest cut and
+counted under `data.completion.elided`, the counts whole.
+
+**What it writes into the repository.** Only what a plain build writes: the
+build's artifact directory under `target/dex/`. `dex_schedule.graph.json`, the
+component's `.local_defs_state`, the rest of `target/` and `DAGSTER_HOME` are
+left as the build found them. A profile whose dev output is the deployment's
+warehouse file builds into it, as `dev_target_check` lets a plain build.
 
 ## The diagnosis sensor
 
