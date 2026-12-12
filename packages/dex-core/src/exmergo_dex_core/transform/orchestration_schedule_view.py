@@ -33,8 +33,8 @@ what a reviewer of the plan needs beside the entries:
   clocks skip at the first time after the gap, a time that happens twice at
   the second, and, for a cron that ticks every hour however written, at both
   passes of a repeated hour; a day field is restricted unless it is a bare
-  ``*``, as Dagster's iterator reads it. Entries Dex wrote are not judged: the derivation places
-  their triggers inside their windows by construction.
+  ``*``, as Dagster's iterator reads it. Entries Dex wrote are not judged:
+  the derivation places their triggers inside their windows by construction.
 - **The probe price** (:mod:`.probe_cost`).
 
 A payload that writes the schedule file itself is not derived over
