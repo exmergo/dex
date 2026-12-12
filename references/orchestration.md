@@ -899,9 +899,21 @@ materializing `dbt build` of its asset, as dbt runs it today, unless it is
 *held out*: it is a monitor, or its own tags hold `dex_scheduled` and not
 `dex_every_run`. A run that materializes any asset, a `transform build` dev
 build through Dagster included, runs dbt with every held-out test excluded,
-by its fully qualified name, beside what the run selected; a held-out check
-such a run selected anyway (a launch from the UI selects every check of an
-asset) records no evaluation in it, so its failure never fails the run. So:
+beside what the run selected; a held-out check such a run selected anyway (a
+launch from the UI selects every check of an asset) records no evaluation in
+it, so its failure never fails the run. Each test is excluded by a selector
+that reaches it alone, `fqn:<its fqn>,resource_type:test` with the last
+character of its name written as a one-character class
+(`fqn:analytics.staging.scheduled_fail[s],resource_type:test`): dbt's `fqn`
+method matches a selector that begins a node's fully qualified name, so the
+bare `analytics.staging.scheduled_fails` would also take a model at
+`models/staging/scheduled_fails/`, and that model's tests with it.
+Past a wildcard dbt compares the rest of the name with `fnmatch`, which
+matches the whole string, and `resource_type:test` keeps out every node that
+is not a data test. A held-out test sharing its fully qualified name with a
+test that is not held out (dbt allows two tests of one name) cannot be
+reached alone by any selector: it runs in the materialization, and the load
+logs it. So:
 
 - the tags dbt writes on the test's node decide, read as `is_generated` reads
   them: `config.tags` or `tags`, a string or a list, exact and case-sensitive.

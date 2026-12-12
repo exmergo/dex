@@ -24,9 +24,10 @@ The component imports :class:`Ownership` and the scheduled-checks split from
 here, so the two apply one rule.
 
 **The scheduled-checks split** (#1725). A run that materializes any asset runs
-dbt with the held-out tests (``dex_scheduled``, monitors) excluded, by their
-fully qualified names, beside whatever the run selected; dagster-dbt folds a
-runtime ``--exclude`` into the run's own selection. A held-out check such a run
+dbt with the held-out tests (``dex_scheduled``, monitors) excluded, each by a
+selector that reaches that test alone (:func:`selector_for_test`), beside whatever
+the run selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
+selection. A held-out check such a run
 selected anyway (a launch from the UI selects every check of an asset) gets no
 result in it. Each ``jobs:`` entry is a Dagster job of checks only and a
 schedule running it on the entry's cron in its zone, running by default. Its
@@ -49,6 +50,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -527,14 +529,70 @@ class Placement:
     """Where each dbt test the component turned into a check runs.
 
     ``held_out`` maps each held-out test's ``unique_id`` to its check key;
-    ``exclude`` is the dbt selection a materialization excludes them by (each
-    test's fully qualified name); ``not_checks`` lists each test carrying a
+    ``exclude`` is the dbt selection a materialization excludes them by (one
+    :func:`selector_for_test` per test); ``not_checks`` lists each test carrying a
     held-out tag that is not a check, and so runs where dbt runs it.
     """
 
     held_out: Mapping[str, dg.AssetCheckKey]
     exclude: tuple[str, ...]
     not_checks: tuple[str, ...]
+    #: Held-out tests no selector can reach apart from a test that is not held
+    #: out (two tests of one fully qualified name): left in the
+    #: materialization, and logged, never excluded with that test.
+    inseparable: tuple[str, ...] = ()
+
+
+#: The characters dbt's ``fqn`` method reads as wildcards.
+_WILDCARDS = "*?[]"
+
+
+def selector_for_test(fqn: Any, name: Any = None) -> str:
+    """The dbt selector reaching the test whose fully qualified name is
+    ``fqn``, and nothing it is a prefix of.
+
+    dbt-core's ``fqn`` method matches when the selector's parts begin the
+    node's (or the node's without its project), so a bare ``shop.staging.audit``
+    also reaches a model at ``models/staging/audit/customers.sql``. From the
+    first part holding a wildcard, dbt compares the rest of the name with
+    ``fnmatch``, which matches the whole string, so the leaf's last character is
+    written as a one-character class (``audi[t]``): no longer name matches.
+    Each wildcard character of a part is written as its own class, and a space
+    or a comma, which dbt reads as a union or an intersection before any
+    value, as ``?``. ``resource_type:test`` keeps every node but a data test
+    out."""
+
+    parts = [str(part) for part in fqn or ()] or [str(name)]
+    written = []
+    for part in parts:
+        out = ""
+        for char in part:
+            if char in _WILDCARDS:
+                out += f"[{char}]"
+            elif char in " ,":
+                out += "?"
+            else:
+                out += char
+        written.append(out)
+    leaf = written[-1]
+    if leaf and not leaf.endswith(("]", "?")):
+        written[-1] = f"{leaf[:-1]}[{leaf[-1]}]"
+    return f"fqn:{'.'.join(written)},resource_type:test"
+
+
+def _selects(selector: str, fqn: Any) -> bool:
+    """Whether dbt's ``fqn`` part of ``selector`` can reach a node of ``fqn``,
+    or of ``fqn`` without its project: ``fnmatch`` over the whole name, which
+    matches wherever dbt does (dbt compares the parts before the first wildcard
+    exactly, and ``fnmatch`` folds case only where the platform does)."""
+
+    pattern = selector.removeprefix("fqn:").rsplit(",", 1)[0]
+    parts = [str(part) for part in fqn or ()]
+    return any(
+        fnmatch(".".join(p for part in scope for p in part.split(".")), pattern)
+        for scope in (parts, parts[1:])
+        if scope
+    )
 
 
 def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Placement:
@@ -554,13 +612,27 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
         for unique_id, key in sorted(checks.items())
         if held_out(nodes[unique_id])
     }
-    exclude = tuple(
-        sorted(
-            ".".join(str(part) for part in nodes[unique_id].get("fqn") or ())
-            or str(nodes[unique_id].get("name"))
-            for unique_id in held
-        )
-    )
+    others = [
+        node.get("fqn")
+        for unique_id, node in nodes.items()
+        if node.get("resource_type") == "test" and unique_id not in held
+    ]
+    selectors: dict[str, str] = {}
+    inseparable: list[str] = []
+    for unique_id in held:
+        node = nodes[unique_id]
+        selector = selector_for_test(node.get("fqn"), node.get("name"))
+        if any(_selects(selector, fqn) for fqn in others):
+            inseparable.append(unique_id)
+            _LOG.warning(
+                "%s shares its fully qualified name with a test that is not held "
+                "out, so no dbt selector can exclude it alone: it runs in each "
+                "materialization of its asset",
+                unique_id,
+            )
+            continue
+        selectors[unique_id] = selector
+    exclude = tuple(sorted(selectors.values()))
     # A unit test sits apart from the nodes, under `unit_tests`.
     tests = {**nodes, **(manifest.get("unit_tests") or {})}
     not_checks = tuple(
@@ -572,7 +644,12 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
             and held_out(node)
         )
     )
-    return Placement(held_out=held, exclude=exclude, not_checks=not_checks)
+    return Placement(
+        held_out=held,
+        exclude=exclude,
+        not_checks=not_checks,
+        inseparable=tuple(inseparable),
+    )
 
 
 def job_name(job: str, project: str | None) -> str:

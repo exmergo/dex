@@ -17,6 +17,7 @@ cannot install Elementary offline.
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 from collections.abc import Callable
@@ -751,6 +752,171 @@ def test_two_components_in_one_code_location_load_together(
     else:
         with pytest.raises(Exception, match="dex_scheduled_checks"):
             dg.Definitions.validate_loadable(location)
+
+
+# --- the exclusion reaches the held-out tests alone ------------------------------
+
+#: A model in a folder named as a held-out test of the folder above
+#: (``models/staging/scheduled_fails/``), so its fqn begins with the test's.
+UNDER_A_TEST = "under_a_test_name"
+UNDER_A_TEST_CHECK = "under_a_test_name_passes"
+#: A model of the held-out test's own name in the test's folder: its fqn is
+#: the test's (``analytics.staging.scheduled_fails``).
+SAME_FQN_MODEL = f"model.{PROJECT_NAME}.{SCHEDULED_FAILS}"
+
+
+@pytest.fixture(scope="module")
+def colliding(built, tmp_path_factory):
+    """The cadenced fixture with :data:`UNDER_A_TEST` and an every-run test of
+    its own, under ``models/staging/scheduled_fails/``: the test
+    ``scheduled_fails`` (``models/staging/_staging.yml``) has the fqn
+    ``analytics.staging.scheduled_fails``, which begins the model's. Beside
+    them, :data:`SAME_FQN_MODEL`, a model of that fqn exactly."""
+
+    fixture = _copy(built("cadenced"), tmp_path_factory.mktemp("colliding"))
+    folder = fixture.dbt_dir / "models" / "staging" / SCHEDULED_FAILS
+    folder.mkdir()
+    (folder.parent / f"{SCHEDULED_FAILS}.sql").write_text(
+        "select 1 as id\n", encoding="utf-8"
+    )
+    (folder / f"{UNDER_A_TEST}.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (folder / f"_{UNDER_A_TEST}.yml").write_text(
+        "version: 2\n\n"
+        + yaml.safe_dump(
+            {
+                "models": [
+                    {
+                        "name": UNDER_A_TEST,
+                        "data_tests": [
+                            {
+                                "always": {
+                                    "name": UNDER_A_TEST_CHECK,
+                                    "arguments": {"fail": False},
+                                }
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return fixture, load_definitions(fixture)
+
+
+def _tests_run(nodes: dict[str, str]) -> set[str]:
+    return {_name(u) for u in nodes if not u.startswith("model.")}
+
+
+def test_a_model_under_a_held_out_tests_name_is_still_built(colliding):
+    fixture, definitions = colliding
+    before = run_results(fixture.root)
+    run = materialize(definitions, [PARENT, UNDER_A_TEST, SCHEDULED_FAILS])
+    nodes = nodes_run(fixture.root, before)
+    assert {PARENT, UNDER_A_TEST, UNDER_A_TEST_CHECK} <= _names(nodes)
+    assert SAME_FQN_MODEL in nodes
+    assert {UNDER_A_TEST, SCHEDULED_FAILS} <= set(run.materialized)
+    # The held-out test is still left out.
+    assert not _tests_run(nodes) & HELD_OUT
+
+
+def test_a_bare_fqn_exclusion_drops_the_model_under_the_test(colliding, monkeypatch):
+    """The pair: excluded by its bare fqn, as dbt reads a dotted selector, the
+    test takes the model under it and that model's every-run test with it,
+    and the model of its own fqn."""
+
+    from exmergo_dex_core.dagster import ejected
+
+    fixture, _ = colliding
+    monkeypatch.setattr(
+        ejected,
+        "selector_for_test",
+        lambda fqn, name=None: ".".join(str(part) for part in fqn),
+    )
+    definitions = load_definitions(fixture, refresh=False)
+    before = run_results(fixture.root)
+    materialize(definitions, [PARENT, UNDER_A_TEST, SCHEDULED_FAILS])
+    nodes = nodes_run(fixture.root, before)
+    assert PARENT in _names(nodes)
+    assert not _names(nodes) & {UNDER_A_TEST, UNDER_A_TEST_CHECK}
+    assert SAME_FQN_MODEL not in nodes
+
+
+def test_a_selector_reaches_its_test_alone_as_dbt_reads_it():
+    """Read with dbt-core's own ``fqn`` matcher: the selector reaches the
+    test's fqn and neither a longer one nor a sibling, a wildcard character in
+    a name is matched as itself, and a space or a comma, which dbt reads as a
+    union or an intersection, never reaches the selection string. The pair is
+    the bare fqn, which reaches the longer one."""
+
+    from dbt.graph.selector_methods import is_selected_node
+
+    from exmergo_dex_core.dagster.ejected import selector_for_test
+
+    def reaches(selector: str, fqn: list[str]) -> bool:
+        value = selector.removeprefix("fqn:").removesuffix(",resource_type:test")
+        return is_selected_node(fqn, value, False)
+
+    audit = selector_for_test(["shop", "staging", "audit"])
+    assert audit == "fqn:shop.staging.audi[t],resource_type:test"
+    assert reaches(audit, ["shop", "staging", "audit"])
+    assert not reaches(audit, ["shop", "staging", "audit", "customers"])
+    assert not reaches(audit, ["shop", "staging", "audit_daily"])
+    assert reaches("fqn:shop.staging.audit", ["shop", "staging", "audit", "x"])
+    starred = selector_for_test(["shop", "my dir,x", "a*b"])
+    assert " " not in starred and starred.count(",") == 1
+    assert reaches(starred, ["shop", "my dir,x", "a*b"])
+    assert not reaches(starred, ["shop", "my dir,x", "aXb"])
+
+
+def _twinned(fixture: OrchestrationFixture) -> tuple[dict, str, str]:
+    """The fixture's manifest with a test that is not held out whose fqn,
+    without its project, is ``scheduled_fails``' fqn: dbt allows two tests of
+    one name, and its ``fqn`` method also matches a node's fqn without its
+    first part."""
+
+    manifest = json.loads(
+        (fixture.dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8")
+    )
+    (held,) = (
+        u for u, n in manifest["nodes"].items() if n.get("name") == SCHEDULED_FAILS
+    )
+    twin = copy.deepcopy(manifest["nodes"][held])
+    twin_id = f"{held}0"
+    twin["unique_id"] = twin_id
+    twin["fqn"] = [PROJECT_NAME, *twin["fqn"]]
+    twin["tags"] = []
+    twin["config"]["tags"] = []
+    manifest["nodes"][twin_id] = twin
+    manifest["child_map"][twin_id] = []
+    return manifest, held, twin_id
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_a_held_out_test_no_selector_can_reach_alone_is_left_in(
+    cadenced, monkeypatch, guarded
+):
+    """Read with dbt's own selection over the manifest: the exclusion reaches
+    the held-out tests it names and nothing else; one sharing its fqn with a
+    test that is not held out is left in the materialization. The pair:
+    without that guard, its selector reaches the other test too."""
+
+    from dagster_dbt.utils import select_unique_ids
+
+    from exmergo_dex_core.dagster import ejected
+
+    fixture, definitions = cadenced
+    if not guarded:
+        monkeypatch.setattr(ejected, "_selects", lambda selector, fqn: False)
+    manifest, held, twin = _twinned(fixture)
+    where = ejected.placement(definitions, manifest)
+    reached = set(select_unique_ids(" ".join(where.exclude), "", "", None, manifest))
+    if guarded:
+        assert where.inseparable == (held,)
+        assert reached == set(where.held_out) - {held}
+        return
+    assert where.inseparable == ()
+    assert twin in reached
 
 
 # --- the eject -------------------------------------------------------------------
