@@ -183,6 +183,55 @@ def _config_text(root: Path, config: DexConfig, before: str | None) -> str:
     return document.text
 
 
+def _motherduck_mirror_profile(
+    connector: str | None,
+    profile_type: str,
+    config: DexConfig,
+    root: Path,
+    project_dir: str,
+    fields: dict[str, str],
+) -> bool:
+    """Whether a ``duckdb`` profile Dex rendered for a MotherDuck project points
+    at the configured mirror, so adopting it keeps the ``motherduck`` connector
+    (#1855). A ``duckdb`` profile on any other file is a real mismatch."""
+
+    if connector != "motherduck" or profile_type != "duckdb":
+        return False
+    target = config.motherduck
+    if target is None:
+        return False
+    from .connect import _profile_scalar
+
+    raw = _profile_scalar(fields.get("path"), os.environ)
+    if not raw:
+        return False
+    profile_path = Path(raw)
+    if not profile_path.is_absolute():
+        profile_path = root / project_dir / profile_path
+    mirror = root / target.mirror_relative
+    try:
+        return profile_path.resolve() == mirror.resolve()
+    except OSError:
+        return os.path.normcase(str(profile_path.absolute())) == os.path.normcase(
+            str(mirror.absolute())
+        )
+
+
+def _connector_conflict(
+    connector: str,
+    profile_type: str,
+    fields: dict[str, str],
+) -> RequestError:
+    from .connect import _profile_scalar
+
+    path = _profile_scalar(fields.get("path"), os.environ)
+    detail = f"; profile path {path}" if path else ""
+    return RequestError(
+        f"connector {connector} conflicts with existing profile type "
+        f"{profile_type}{detail}; select the matching connector"
+    )
+
+
 def _adopt(
     config: DexConfig,
     root: Path,
@@ -206,14 +255,20 @@ def _adopt(
         assert_dev_target(
             resolved.name, chosen, prod=getattr(config, "dbt_prod_target", None)
         )
-        if connector and connector != resolved.type:
-            raise RequestError(
-                f"connector {connector} conflicts with existing profile type "
-                f"{resolved.type}; select the matching connector"
-            )
-        connector = resolved.type
-        config.dbt_target = resolved.name
         fields = target_identifiers(root / project_dir, resolved.name)
+        if connector and connector != resolved.type:
+            mirror = _motherduck_mirror_profile(
+                connector, resolved.type, config, root, project_dir, fields
+            )
+            if not mirror:
+                raise _connector_conflict(connector, resolved.type, fields)
+        elif connector is None:
+            connector = resolved.type
+        config.dbt_target = resolved.name
+        if connector == "motherduck":
+            # The profile is the local mirror Dex rendered, and the MotherDuck
+            # target is already configured; nothing to map from its fields.
+            return connector, problems
         mapping = {
             "bigquery": {"project": "project", "dataset": "dev_dataset"},
             "snowflake": {
