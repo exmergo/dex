@@ -28,6 +28,7 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -90,9 +91,8 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
-def sanitize_project_name(raw: str) -> str:
-    """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+def normalize_project_name(raw: str) -> str:
+    """Normalize an identifier without applying dbt package-name restrictions."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -101,6 +101,34 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
+    return name
+
+
+def sanitize_project_name(raw: str) -> str:
+    """Normalize a new dbt project name and refuse installed package names."""
+    name = normalize_project_name(raw)
+    reserved = {"dbt"}
+    try:
+        includes = resources.files("dbt.include")
+    except ModuleNotFoundError:
+        # dbt is optional until a connector is installed, but its own package
+        # name is always reserved.
+        includes = None
+    if includes is not None:
+        for directory in includes.iterdir():
+            project = directory.joinpath(PROJECT_FILE)
+            if project.is_file():
+                # Read only the name node: dbt also ships a starter template
+                # whose Jinja mapping keys cannot be constructed by safe_load.
+                metadata = yaml.compose(project.read_text(encoding="utf-8"))
+                if isinstance(metadata, yaml.MappingNode):
+                    for key, value in metadata.value:
+                        if key.value == "name" and isinstance(value, yaml.ScalarNode):
+                            reserved.add(value.value)
+    if name in reserved:
+        raise InitError(
+            f"reserved dbt project name '{name}'; choose another project name"
+        )
     return name
 
 

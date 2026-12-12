@@ -26,6 +26,21 @@ def config(root):
     return yaml.safe_load((root / ".dex/config.yml").read_text(encoding="utf-8"))
 
 
+def test_adopting_a_valid_project_in_a_reserved_directory(
+    tmp_path, capsys, duckdb_file
+):
+    project = tmp_path / "dbt"
+    project.mkdir()
+    _adoptable(project, duckdb_file)
+    original = (project / "dbt_project.yml").read_text(encoding="utf-8")
+    for _ in range(2):
+        code, result = run(tmp_path, capsys, "dbt", "--no-elementary")
+        assert code == 0, result
+        assert result["data"]["mode"] == "adopt"
+        assert config(tmp_path)["dbt_project_dir"] == "dbt"
+        assert (project / "dbt_project.yml").read_text(encoding="utf-8") == original
+
+
 def test_noninteractive_empty_setup_is_actionable_without_writes(tmp_path, capsys):
     code, result = run(tmp_path, capsys)
     assert code == 1
