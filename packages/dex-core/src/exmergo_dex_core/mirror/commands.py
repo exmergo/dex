@@ -446,6 +446,65 @@ def _next_steps(
     return steps
 
 
+def _require_workspace_database(connection: Any, database: str) -> None:
+    """Fail unless the workspace exposes a database by the configured name.
+
+    A share attached to the workspace under an alias is exposed by that
+    alias, so a config naming a share alias resolves only through the
+    workspace attach.
+    """
+
+    names = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT database_name FROM duckdb_databases()"
+        ).fetchall()
+    }
+    if database not in names:
+        raise writer.MirrorRequestError(
+            f"could not attach MotherDuck database '{database}' read-only: "
+            f"'{database}' is not an owned database and no share is attached "
+            "to the workspace under that alias"
+        )
+
+
+def _attach_source(connection: Any, target: str, database: str) -> str:
+    """Attach the source read-only, and return the catalog its tables live under.
+
+    A target that attaches (a path, or ``md:<db>`` for an owned database) is
+    attached under :data:`writer.SOURCE_ALIAS`. A target that does not is one
+    that names a share attached to the workspace under an alias: the
+    workspace is attached instead, and the database is read under the name
+    the workspace gives it.
+    """
+
+    try:
+        writer.attach_source(connection, target)
+    except Exception:
+        if not target.startswith("md:"):
+            raise writer.MirrorRequestError(
+                f"could not attach MotherDuck database '{database}' "
+                "read-only; check that the token can read it (a share must "
+                "first be attached to the workspace under an alias)"
+            ) from None
+        try:
+            writer.attach_source(connection, "md:")
+        except Exception:
+            raise writer.MirrorRequestError(
+                "could not attach the MotherDuck workspace 'md:' read-only; "
+                "check that the token can read it (a share must first be "
+                "attached to the workspace under an alias)"
+            ) from None
+        _require_workspace_database(connection, database)
+        return database
+    if target == "md:":
+        # The workspace is attached, but its catalogs are named as the
+        # workspace names them, not under SOURCE_ALIAS.
+        _require_workspace_database(connection, database)
+        return database
+    return writer.SOURCE_ALIAS
+
+
 def _copy_and_publish(
     engine: Any,
     target: Any,
@@ -483,15 +542,8 @@ def _copy_and_publish(
     tables_out: list[dict[str, Any]] = []
     billed_started = False
     try:
-        try:
-            writer.attach_source(connection, attach_target)
-        except Exception:
-            raise writer.MirrorRequestError(
-                f"could not attach MotherDuck database '{target.database}' "
-                "read-only; check that the token can read it (a share must first "
-                "be attached to the workspace under an alias)"
-            ) from None
-        found = inventory(connection, target.database, schemas)
+        source_catalog = _attach_source(connection, attach_target, target.database)
+        found = inventory(connection, target.database, schemas, source_catalog)
         missing = [s for s in schemas if s.lower() not in found.schemas_present]
         if explicit and missing:
             raise writer.MirrorRequestError(
@@ -537,7 +589,7 @@ def _copy_and_publish(
                 # watchdog can honour the fraction, so it never runs past what
                 # the ceiling leaves after the tail.
                 cap = min(cap, max(0.001, ceiling - billed - tail))
-            statement, select = copy_statement(table, local)
+            statement, select = copy_statement(table, local, source_catalog)
             billed_started = True
             try:
                 seconds = writer.copy_table(connection, statement, cap)
