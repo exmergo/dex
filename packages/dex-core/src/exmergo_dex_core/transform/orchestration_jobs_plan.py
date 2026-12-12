@@ -42,8 +42,10 @@ reads neither.
 []`` (as ``transform init`` writes it) and ``jobs: null`` each gain the block;
 a block list gains or changes one item; line endings stay the file's own. A
 ``jobs`` value written as a non-empty flow list, a job written as a flow
-mapping that would change, or a ``jobs`` block holding a YAML anchor or alias
-is not spliced: the derivation is reported and not written.
+mapping that would change, a ``jobs`` block holding a YAML anchor or alias,
+or a file written as one flow mapping (``{version: 1, entries: [], jobs:
+[]}``, where a block would break the mapping) is not spliced: the derivation
+is reported and not written.
 
 **What the plan shows** per job (``data.orchestration.jobs``): its status, its
 next three ticks in its zone, the most runs one day of the coming year holds
@@ -282,6 +284,7 @@ def splice_jobs(
             "its jobs block holds a YAML anchor or alias, which a derivation "
             "cannot splice into",
         )
+    original = content
     crlf = "\r\n" in content
     end = "\r" if crlf else ""
     # Work on the text ending in a line break, so every line spliced or kept
@@ -289,6 +292,15 @@ def splice_jobs(
     if content and not content.endswith("\n"):
         content = content + end + "\n"
     root = yaml.compose(content, Loader=yaml.SafeLoader)
+    if isinstance(root, yaml.MappingNode) and root.flow_style:
+        # A block spliced into a flow mapping would end the mapping early.
+        return (
+            original,
+            rows,
+            divergences,
+            "the file is written as one flow mapping, which a derivation "
+            "cannot splice into",
+        )
     key_node, value_node = _jobs_nodes(root)
     lines = content.split("\n")
     new = [f"  {line}{end}" for line in job.lines()]

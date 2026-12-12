@@ -971,8 +971,9 @@ byte, and is listed under `data.orchestration.divergences` with `kind: job` and
 what the settings give; one Dex wrote that is gone from the file stays gone;
 any other job stands. No `jobs` key, `jobs: []` and `jobs: null` each gain the
 block, and every other byte of the file is kept; a non-empty flow list, a flow
-mapping that would change, or an anchor or alias in the block is reported and
-not written. A changed `scheduled_checks_cron` or zone reaches the file at the
+mapping that would change, an anchor or alias in the block, or a file written
+as one flow mapping (`{version: 1, entries: [], jobs: []}`, which a block
+would break) is reported and not written. A changed `scheduled_checks_cron` or zone reaches the file at the
 next plan that derives the schedule, which is the next plan editing the dbt
 project. A plan whose payload writes the schedule file itself lists Dex's job
 as `left_behind` where it reads as the last plan wrote it and the settings

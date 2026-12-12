@@ -297,6 +297,56 @@ def test_a_jobs_block_the_splice_cannot_edit_is_reported_not_written(jobs, says)
     assert text == content
 
 
+FLOW_JOB = (
+    '{name: dex_scheduled_checks, cron: "0 3 * * *", tz: UTC, '
+    'select: "tag:dex_scheduled tag:dex_monitor"}'
+)
+
+
+@pytest.mark.parametrize(
+    ("flow", "block", "reference"),
+    [
+        # No jobs key, and an empty jobs list: the job would be added.
+        ("{version: 1, entries: []}\n", "version: 1\nentries: []\n", False),
+        (
+            "{version: 1, entries: [], jobs: []}\n",
+            "version: 1\nentries: []\njobs: []\n",
+            False,
+        ),
+        (
+            "{version: 1, entries: [{model: stg_a, trigger: none}], jobs: []}\n",
+            "version: 1\nentries:\n  - {model: stg_a, trigger: none}\njobs: []\n",
+            False,
+        ),
+        # Dex's job, as the last plan wrote it, moved by the settings.
+        (
+            "{version: 1, entries: [], jobs: [" + FLOW_JOB + "]}\n",
+            "version: 1\nentries: []\njobs:\n  - name: dex_scheduled_checks\n"
+            '    cron: "0 3 * * *"\n    tz: UTC\n'
+            '    select: "tag:dex_scheduled tag:dex_monitor"\n',
+            True,
+        ),
+    ],
+)
+def test_a_flow_style_root_is_reported_not_written(flow, block, reference):
+    """A block spliced into a file written as one flow mapping would end the
+    mapping early. The pair: the same values written in block style take
+    the splice."""
+
+    moved = jp.DerivedJob(JOB.name, "0 4 * * *", "UTC", JOB.select)
+    for content, written in ((flow, False), (block, True)):
+        assert load_schedule(content).version == 1  # the reader accepts both
+        mine = _reference_of(content) if reference else None
+        text, _, _, unwritten = jp.splice_jobs(content, moved, mine, record=False)
+        if written:
+            assert unwritten is None, content
+            (job,) = load_schedule(text).jobs
+            assert (job.name, job.cron) == (JOB.name, "0 4 * * *")
+        else:
+            assert unwritten is not None and "one flow mapping" in unwritten
+            assert text == content
+
+
 def test_the_alias_detector_reads_only_the_jobs_block():
     assert jp._aliased("jobs: &x []\n")
     assert jp._aliased("a: &x 1\njobs:\n  - *x\n")
