@@ -83,6 +83,9 @@ class RunTrace:
     processes: list[subprocess.Popen] = field(default_factory=list)
     returncodes: list[int] = field(default_factory=list)
     invoked: int = 0
+    #: Set once the build's cap has passed: a dbt the run starts after it
+    #: is stopped as it starts.
+    expired: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass(frozen=True)
@@ -150,10 +153,12 @@ def _root_module(orchestration_dir: Path) -> str | None:
     return name if isinstance(name, str) else None
 
 
-def _reason(error: BaseException) -> str:
+def _reason(error: BaseException, orchestration_dir: Path) -> str:
     """The innermost message that says what was wrong, without a traceback:
     a component tree wraps the component's own refusal in errors that only
-    say where. A Dex refusal is taken as it stands."""
+    say where. A Dex refusal is taken as it stands; anything else names the
+    last file of the project it was raised from, relative to the project,
+    with its line."""
 
     chain: list[BaseException] = []
     seen: BaseException | None = error
@@ -166,7 +171,30 @@ def _reason(error: BaseException) -> str:
     innermost = chain[-1]
     text = str(innermost).strip().splitlines()
     first = text[0] if text else ""
-    return f"{type(innermost).__name__}: {first}"[:400]
+    reason = f"{type(innermost).__name__}: {first}"[:400]
+    where = _raised_in(chain, orchestration_dir)
+    return f"{where}: {reason}" if where else reason
+
+
+def _raised_in(chain: Sequence[BaseException], orchestration_dir: Path) -> str | None:
+    """The last frame inside the orchestration project any error in ``chain``
+    passed through, as ``<path relative to the project>:<line>``."""
+
+    import traceback
+
+    root = orchestration_dir.resolve()
+    for error in reversed(chain):
+        found = None
+        for frame in traceback.extract_tb(error.__traceback__):
+            try:
+                path = Path(frame.filename).resolve()
+            except (OSError, ValueError):
+                continue
+            if path.is_relative_to(root):
+                found = f"{path.relative_to(root).as_posix()}:{frame.lineno}"
+        if found is not None:
+            return found
+    return None
 
 
 def load(orchestration_dir: Path, build: DevBuild) -> Any:
@@ -180,19 +208,97 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
     import dagster as dg
     from dagster.components.core.component_tree import ComponentTree
 
-    try:
-        with (
-            _importable(orchestration_dir, _root_module(orchestration_dir)),
-            _dev_build_load(build),
-        ):
+    reason: str | None = None
+    with (
+        _importable(orchestration_dir, _root_module(orchestration_dir)),
+        _dev_build_load(build),
+    ):
+        try:
             tree = ComponentTree.for_project(orchestration_dir)
             definitions = tree.build_defs()
             dg.Definitions.validate_loadable(definitions)
-    except Exception as error:
+        except Exception as error:
+            reason = _reason(error, orchestration_dir)
+            duplicated = _duplicate_key(error)
+            if duplicated is not None:
+                definers = _definers(tree, orchestration_dir, duplicated)
+                if definers:
+                    reason = f"{reason} (defined in {', '.join(definers)})"
+        else:
+            reason = _foreign_dbt_component(tree, build)
+    if reason is not None:
         raise DevBuildLoadError(
-            f"the code location did not load in dev_build: {_reason(error)}"
-        ) from None
+            f"the code location did not load in dev_build: {reason}"
+        )
     return definitions
+
+
+def _duplicate_key(error: BaseException) -> str | None:
+    """The asset key a duplicate-key refusal names, as Dagster wrote it."""
+
+    import re
+
+    found = re.search(r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error))
+    return found.group(1) if found else None
+
+
+def _definers(tree: Any, orchestration_dir: Path, key: str) -> list[str]:
+    """Each entry of the defs folder that defines ``key`` when built alone,
+    followed down to the file (or the component's folder) that does, relative
+    to the project: what a duplicate key names."""
+
+    try:
+        defs_dir = Path(tree.defs_module_path)
+    except Exception:
+        return []
+    root = orchestration_dir.resolve()
+    found: list[str] = []
+    pending = [defs_dir]
+    while pending:
+        folder = pending.pop()
+        for child in sorted(folder.iterdir()):
+            if child.name.startswith(("_", ".")) or child.suffix not in {"", ".py"}:
+                continue
+            if not _defines(tree, child, key):
+                continue
+            leaf = child.is_file() or any(
+                (child / name).is_file()
+                for name in ("defs.yaml", "defs.yml", "component.yaml")
+            )
+            if not leaf:
+                pending.append(child)
+                continue
+            with contextlib.suppress(ValueError):
+                found.append(child.resolve().relative_to(root).as_posix())
+    return sorted(found)
+
+
+def _defines(tree: Any, path: Path, key: str) -> bool:
+    import dagster as dg
+
+    built = None
+    with contextlib.suppress(Exception):
+        built = tree.build_defs_at_path(path)
+    if not isinstance(built, dg.Definitions):
+        return False
+    return key in {repr(k) for k in built.resolve_all_asset_keys()}
+
+
+def _foreign_dbt_component(tree: Any, build: DevBuild) -> str | None:
+    """A dbt component this load did not set on the dev target, if any: a
+    plain ``DbtProjectComponent`` runs dbt on its own target, so the build
+    refuses to run beside one."""
+
+    from dagster_dbt import DbtProjectComponent
+
+    for component in tree.get_all_components(of_type=DbtProjectComponent):
+        if getattr(component, "_dev_build", None) is not build:
+            return (
+                f"it holds a {type(component).__name__} that is not the Dex "
+                "component loaded for this build, which would run dbt on its own "
+                "target"
+            )
+    return None
 
 
 # --- the run ---------------------------------------------------------------------
@@ -270,10 +376,9 @@ def materialize(
             not_assets=not_assets,
         )
     by_key = {key: unique_id for unique_id, key in keys.items()}
-    timed_out = threading.Event()
 
     def _expire() -> None:
-        timed_out.set()
+        trace.expired.set()
         for process in list(trace.processes):
             _kill(process)
 
@@ -314,7 +419,7 @@ def materialize(
             checks=(),
             not_assets=not_assets,
             interrupted=interrupted,
-            timed_out=timed_out.is_set(),
+            timed_out=trace.expired.is_set(),
         )
     events = list(result.get_asset_materialization_events())
     materialized = sorted(
@@ -343,7 +448,7 @@ def materialize(
         not_assets=not_assets,
         modes=tuple(modes),
         interrupted=interrupted or _was_interrupted(result),
-        timed_out=timed_out.is_set(),
+        timed_out=trace.expired.is_set(),
     )
 
 
@@ -362,11 +467,19 @@ def _was_interrupted(result: Any) -> bool:
     """Whether a step failed on an interrupt rather than on dbt."""
 
     for event in result.get_step_failure_events():
-        error = getattr(event.event_specific_data, "error", None)
-        if error is not None and "Interrupted" in (
-            getattr(error, "cls_name", "") or ""
-        ):
-            return True
+        # The interrupt may sit behind another error: on Windows, dagster-dbt's
+        # forwarding of SIGINT to dbt raises inside its interrupt handler.
+        pending = [getattr(event.event_specific_data, "error", None)]
+        seen = 0
+        while pending and seen < 20:
+            error = pending.pop()
+            seen += 1
+            if error is None:
+                continue
+            name = getattr(error, "cls_name", "") or ""
+            if "Interrupted" in name or name == "KeyboardInterrupt":
+                return True
+            pending += [getattr(error, "cause", None), getattr(error, "context", None)]
     return False
 
 
@@ -439,6 +552,9 @@ def execute_dev_build(
         )
     trace.invoked += 1
     trace.processes.append(invocation.process)
+    if trace.expired.is_set():
+        # The cap passed while Dagster was starting dbt: it does not run.
+        _kill(invocation.process)
 
     def events() -> Iterator[Any]:
         for event in invocation.stream_raw_events():

@@ -1,0 +1,602 @@
+"""Hostile inputs to a build through Dagster, by channel (#1726).
+
+Each case is a pair where it can be: the input built to break the guarantee,
+and the one that holds it. Real Dagster and real dbt over the orchestration
+fixture, opt-in with ``DEX_TEST_ORCHESTRATION=1``. Every setting the build
+reads is shown where its receiver gets it: the target and the flags in the
+``run_results.json`` the run's dbt wrote, the withheld variables in what the
+run's dbt child rendered, the selection in the nodes dbt ran.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+import duckdb
+import pytest
+import yaml
+
+from exmergo_dex_core import DagsterDependencyError, DexEngine
+from exmergo_dex_core.transform import orchestration_build as ob
+from exmergo_dex_core.transform.artifact_runtime import resolve_build_artifact_dir
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+from .build_through import (
+    FIXED_SQL,
+    NEW_ENTRY,
+    NEW_MODEL,
+    applied_plan,
+    build,
+    by_model,
+    copy_fixture,
+    fresh_build,
+    model_edit,
+    run_results,
+    schedule_edit,
+)
+from .fixture import (
+    COMPONENT,
+    DBT_DIR,
+    GRAPH,
+    ROOT_MODULE,
+    SCHEDULE_TEXT,
+    WAREHOUSE,
+    OrchestrationFixture,
+    requires_orchestration,
+)
+
+pytestmark = requires_orchestration
+
+PROBE = "env_probe"
+PROBE_ENTRY = (
+    f"  - model: {PROBE}\n"
+    "    trigger: on_cron\n"
+    '    cron: "0 7 * * *"\n'
+    "    tz: UTC\n"
+    "    evidence: {kind: default}\n"
+)
+#: Renders, at the run's compile, whether each variable reached dbt's child:
+#: "set" or "unset", never a value.
+PROBE_SQL = """\
+select
+  '{{ "set" if env_var("MOTHERDUCK_TOKEN", "") else "unset" }}' as motherduck,
+  '{{ "set" if env_var("GITHUB_TOKEN", "") else "unset" }}' as github,
+  '{{ "set" if env_var("DEX_PROBE_VISIBLE", "") else "unset" }}' as visible
+"""
+STG_ORDERS_V2 = (
+    "select order_id, customer_id, status, order_total, placed_at\n"
+    "from {{ source('shop', 'orders') }}\n-- v2\n"
+)
+SENTINEL = "stale: written before the build, by nobody it reads\n"
+
+
+def _tree(path: Path) -> dict[str, tuple[int, int]]:
+    """Every file under ``path``, with its size and modification time."""
+
+    if not path.exists():
+        return {}
+    return {
+        p.relative_to(path).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns)
+        for p in path.rglob("*")
+        if p.is_file()
+    }
+
+
+@pytest.fixture(scope="module")
+def receivers(built, tmp_path_factory):
+    """One build through Dagster with every receiver planted.
+
+    Under a path holding a space, with the profile naming the warehouse by a
+    relative path; a stale defs state, graph file and ``target/manifest.json``
+    as a deployment load leaves them; a stale ``run_results.json`` in Dex's
+    artifact directory; ``DAGSTER_HOME`` naming a real instance; two withheld
+    variables and one that is not; ``--select`` that both narrows the plan's
+    selection and names a node outside it; and ``--full-refresh``.
+    """
+
+    fixture = copy_fixture(built("scheduled"), tmp_path_factory.mktemp("with space"))
+    dbt_dir = fixture.root / DBT_DIR
+    profiles = dbt_dir / "profiles.yml"
+    document = yaml.safe_load(profiles.read_text(encoding="utf-8"))
+    relative = os.path.relpath(fixture.root / WAREHOUSE, dbt_dir).replace("\\", "/")
+    for profile in document.values():
+        for output in profile["outputs"].values():
+            output["path"] = relative
+    profiles.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+    plan_id = applied_plan(
+        fixture,
+        model_edit(PROBE, PROBE_SQL, folder="marts"),
+        model_edit("stg_orders", STG_ORDERS_V2),
+        schedule_edit(fixture, SCHEDULE_TEXT + PROBE_ENTRY),
+    )
+
+    state = fixture.orchestration_dir / ".local_defs_state"
+    (state / "stale").mkdir(parents=True)
+    (state / "stale" / "state").write_text(SENTINEL, encoding="utf-8")
+    graph = fixture.orchestration_dir / GRAPH
+    graph.write_text(SENTINEL, encoding="utf-8")
+    (dbt_dir / "target").mkdir(exist_ok=True)
+    (dbt_dir / "target" / "manifest.json").write_text(
+        json.dumps({"metadata": {"project_name": "stale"}, "nodes": {}}),
+        encoding="utf-8",
+    )
+    artifacts = resolve_build_artifact_dir(dbt_dir, "isolated")
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "run_results.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"invocation_id": "stale"},
+                "results": [
+                    {"unique_id": f"model.analytics.{PROBE}", "status": "error"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    home = tmp_path_factory.mktemp("dagster_home")
+    (home / "dagster.yaml").write_text("telemetry:\n  enabled: false\n", "utf-8")
+    (home / "history").mkdir()
+    (home / "history" / "runs.db").write_bytes(b"a run history")
+
+    before = {
+        "home": _tree(home),
+        "state": _tree(state),
+        "graph": graph.read_bytes(),
+        "target_root": sorted(p.name for p in (dbt_dir / "target").iterdir()),
+        "manifest": (dbt_dir / "target" / "manifest.json").read_bytes(),
+    }
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("DAGSTER_HOME", str(home))
+        patch.setenv("MOTHERDUCK_TOKEN", "planted")
+        patch.setenv("GITHUB_TOKEN", "planted")
+        patch.setenv("DEX_PROBE_VISIBLE", "planted")
+        result = build(
+            fixture, plan_id, select=f"{PROBE} stg_order_items", full_refresh=True
+        )
+    return {
+        "fixture": fixture,
+        "result": result,
+        "home": home,
+        "state": state,
+        "graph": graph,
+        "before": before,
+    }
+
+
+def test_dbt_ran_on_the_dev_target_with_the_builds_flags(receivers):
+    args = run_results(receivers["fixture"])["args"]
+    assert args["target"] == "dev"
+    assert args["full_refresh"] is True
+    assert args["select"] == [f"analytics.marts.{PROBE}"]
+
+
+def test_select_narrows_the_plans_selection_and_never_widens_it(receivers):
+    result = receivers["result"]
+    assert result.summary["success"] is True, result.summary
+    orchestration = result.completion.orchestration
+    assert orchestration.selected == 1
+    assert [(m.model, m.status) for m in orchestration.models] == [(PROBE, "built")]
+    ran = {r["unique_id"] for r in run_results(receivers["fixture"])["results"]}
+    assert ran == {f"model.analytics.{PROBE}"}
+    notes = " ".join(result.notes)
+    assert "outside --select" in notes
+    assert "outside the plan's selection" in notes
+
+
+def test_the_dbt_dagster_starts_sees_what_dexs_own_dbt_sees(receivers):
+    path = receivers["fixture"].root / WAREHOUSE
+    with duckdb.connect(str(path), read_only=True) as connection:
+        row = connection.execute(
+            f"select motherduck, github, visible from main.{PROBE}"  # noqa: S608
+        ).fetchone()
+    assert row == ("unset", "unset", "set")
+
+
+def test_the_run_writes_nothing_under_dagster_home(receivers):
+    assert _tree(receivers["home"]) == receivers["before"]["home"]
+
+
+def test_the_real_tree_is_left_as_the_build_found_it(receivers):
+    before = receivers["before"]
+    assert _tree(receivers["state"]) == before["state"]
+    assert receivers["graph"].read_bytes() == before["graph"]
+    target = receivers["fixture"].root / DBT_DIR / "target"
+    assert (target / "manifest.json").read_bytes() == before["manifest"]
+    # Only Dex's own artifact directory, which a plain build writes too.
+    assert sorted(p.name for p in target.iterdir()) == before["target_root"]
+
+
+def test_a_stale_run_results_is_never_read_as_this_runs(receivers):
+    results = run_results(receivers["fixture"])
+    assert results["metadata"]["invocation_id"] != "stale"
+    assert by_model(receivers["result"].completion)[PROBE].status == "built"
+
+
+def test_a_relative_warehouse_path_builds_into_the_file_a_plain_build_would(
+    receivers,
+):
+    root = receivers["fixture"].root
+    stray = [p for p in root.rglob("*.duckdb") if p != root / WAREHOUSE]
+    assert stray == []
+    with duckdb.connect(str(root / WAREHOUSE), read_only=True) as connection:
+        tables = {r[0] for r in connection.execute("show tables").fetchall()}
+    assert PROBE in tables
+
+
+# --- which plans take the path ---------------------------------------------------
+
+
+def test_a_plan_that_touched_no_orchestration_builds_as_it_always_has(built, tmp_path):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    # A first plan brings the schedule to what the declarations derive; a
+    # second edits an existing model's SQL alone, so the schedule it derives
+    # is the one on disk and it writes nothing under orchestration.path.
+    applied_plan(fixture, model_edit("stg_orders", STG_ORDERS_V2))
+    plan_id = applied_plan(fixture, model_edit("stg_orders", STG_ORDERS_V2 + "-- v3\n"))
+    with DexEngine.from_repo(str(fixture.root)) as engine:
+        kinds = {e.kind for e in engine.store.load_plan(plan_id).edits}
+    assert EditKind.ORCHESTRATION_YML not in kinds
+    found = fresh_build(fixture, plan_id, "dev", tmp_path)
+    assert found["outcome"] == "built", found
+    assert found["dagster"] == []
+
+
+def test_a_plan_with_orchestration_off_builds_as_it_always_has(built, tmp_path):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = applied_plan(
+        fixture,
+        model_edit(NEW_MODEL, FIXED_SQL),
+        schedule_edit(fixture, SCHEDULE_TEXT + NEW_ENTRY),
+    )
+    config = fixture.root / ".dex" / "config.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document["orchestration"].pop("vendor")
+    config.write_text(yaml.safe_dump(document), encoding="utf-8")
+    found = fresh_build(fixture, plan_id, "dev", tmp_path)
+    assert found["outcome"] == "built", found
+    assert found["dagster"] == []
+
+
+# --- refused before anything is built ----------------------------------------------
+
+
+def _orchestration_plan(fixture: OrchestrationFixture) -> str:
+    return applied_plan(
+        fixture,
+        model_edit(NEW_MODEL, FIXED_SQL),
+        schedule_edit(fixture, SCHEDULE_TEXT + NEW_ENTRY),
+    )
+
+
+def _never_runs(monkeypatch) -> None:
+    def refuse(*args, **kwargs):
+        raise AssertionError("the Dagster run started")
+
+    monkeypatch.setattr("exmergo_dex_core.dagster.dev_build.run_dev_build", refuse)
+
+
+def _nothing_built(fixture: OrchestrationFixture) -> bool:
+    return not list((fixture.root / DBT_DIR).glob("target/dex/*/run_results.json"))
+
+
+def test_without_the_dagster_extra_the_build_is_refused_naming_it(
+    built, tmp_path, monkeypatch
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _never_runs(monkeypatch)
+    monkeypatch.setattr(
+        "exmergo_dex_core.dagster_dependency.missing_distributions",
+        lambda: ["dagster", "dagster-dbt"],
+    )
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(DagsterDependencyError, match=r"\[dagster\]"),
+    ):
+        engine.build(target="dev", for_plan=plan_id)
+    assert _nothing_built(fixture)
+
+
+def test_cold_deps_is_refused_naming_the_flag(built, tmp_path, monkeypatch):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _never_runs(monkeypatch)
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(ob.OrchestrationBuildError, match="--cold-deps"),
+    ):
+        engine.build(target="dev", for_plan=plan_id, cold_deps=True)
+    assert _nothing_built(fixture)
+
+
+def test_no_install_deps_refuses_a_missing_package_before_dagster(
+    built, tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform.build import DependencyPolicy
+
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    (fixture.root / DBT_DIR / "packages.yml").write_text(
+        "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.3.0\n",
+        encoding="utf-8",
+    )
+    _never_runs(monkeypatch)
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(Exception, match="dbt_utils"),
+    ):
+        engine.build(
+            target="dev", for_plan=plan_id, dependencies=DependencyPolicy.REFUSE
+        )
+    assert _nothing_built(fixture)
+
+
+def test_select_naming_none_of_the_plans_selection_is_refused(
+    built, tmp_path, monkeypatch
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _never_runs(monkeypatch)
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(ob.OrchestrationBuildError, match="names none of"),
+    ):
+        engine.build(target="dev", for_plan=plan_id, select="stg_shipments")
+
+
+# --- the load -----------------------------------------------------------------------
+
+
+def _defs_yaml(fixture: OrchestrationFixture) -> Path:
+    return (
+        fixture.orchestration_dir
+        / "src"
+        / ROOT_MODULE
+        / "defs"
+        / COMPONENT
+        / "defs.yaml"
+    )
+
+
+def _load_refusal(fixture: OrchestrationFixture, plan_id: str) -> str:
+    from exmergo_dex_core.dagster.dev_build import DevBuildLoadError
+
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(DevBuildLoadError) as raised,
+    ):
+        engine.build(target="dev", for_plan=plan_id)
+    message = str(raised.value)
+    for trace in ("Traceback", 'File "', "Stack Trace"):
+        assert trace not in message
+    return message
+
+
+def test_a_defs_yaml_naming_two_targets_is_refused_with_the_components_words(
+    built, tmp_path
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    path = _defs_yaml(fixture)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["attributes"]["project"]["target"] = "dev"
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    assert "the dbt target is named twice" in _load_refusal(fixture, plan_id)
+    assert _nothing_built(fixture)
+
+
+def test_a_component_over_another_dbt_project_is_refused(built, tmp_path):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    other = fixture.root / "other_dbt"
+    import shutil
+
+    shutil.copytree(fixture.root / DBT_DIR, other)
+    path = _defs_yaml(fixture)
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["attributes"]["project"]["project_dir"] = "../../../../../../other_dbt"
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    assert "a dbt project other than the one Dex builds" in _load_refusal(
+        fixture, plan_id
+    )
+
+
+def _team_defs(fixture: OrchestrationFixture, body: str) -> Path:
+    folder = fixture.orchestration_dir / "src" / ROOT_MODULE / "defs" / "team"
+    folder.mkdir()
+    (folder / "__init__.py").write_text("", encoding="utf-8")
+    path = folder / "team_assets.py"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_a_team_defs_file_that_raises_is_refused_naming_the_file(built, tmp_path):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(fixture, "raise RuntimeError('the team file broke')\n")
+    message = _load_refusal(fixture, plan_id)
+    assert "team_assets" in message
+    assert _nothing_built(fixture)
+
+
+def test_a_second_asset_over_a_dbt_key_is_refused(built, tmp_path):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(
+        fixture,
+        "import dagster as dg\n\n\n"
+        '@dg.asset(key=["stg_orders"])\n'
+        "def stg_orders_again():\n"
+        "    return None\n",
+    )
+    message = _load_refusal(fixture, plan_id)
+    assert "stg_orders" in message
+    assert "team_assets" in message, message
+    assert _nothing_built(fixture)
+
+
+# --- the plan and the working tree -------------------------------------------------
+
+
+def test_an_unapplied_plan_builds_the_tree_as_a_plain_build_does_and_says_so(
+    built, tmp_path
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    with DexEngine.from_repo(str(fixture.root)) as engine:
+        plan = engine.plan(
+            "unapplied",
+            edits=[
+                model_edit(NEW_MODEL, FIXED_SQL),
+                schedule_edit(fixture, SCHEDULE_TEXT + NEW_ENTRY),
+            ],
+            no_parse=True,
+        )
+    result = build(fixture, plan.plan_id)
+    orchestration = result.completion.orchestration
+    assert orchestration.selected == 0
+    assert orchestration.run == "not_run"
+    assert any("not in the dev target's manifest" in n for n in result.notes)
+    assert result.completion.deliverables.missing.names == [NEW_MODEL]
+
+
+# --- the run ------------------------------------------------------------------------
+
+
+def _captured_trace(monkeypatch) -> list:
+    """The run's trace, kept so a test can read which dbt processes it began."""
+
+    from exmergo_dex_core.dagster import dev_build
+
+    traces: list = []
+    real = dev_build.run_dev_build
+
+    def keep(orchestration_dir, build_request, unique_ids, *, timeout):
+        traces.append(build_request.trace)
+        return real(orchestration_dir, build_request, unique_ids, timeout=timeout)
+
+    monkeypatch.setattr(dev_build, "run_dev_build", keep)
+    return traces
+
+
+def test_a_dbt_that_outlives_the_cap_is_stopped_and_the_build_says_so(
+    built, tmp_path, monkeypatch
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    traces = _captured_trace(monkeypatch)
+    monkeypatch.setattr(ob, "DEFAULT_TIMEOUT_SECONDS", 1.0)
+    result = build(fixture, plan_id)
+    assert result.completion.orchestration.run == "timed_out"
+    assert result.summary["success"] is False
+    (trace,) = traces
+    assert trace.processes, "the run started no dbt"
+    assert all(p.poll() is not None for p in trace.processes)
+    assert any("cap" in n for n in result.notes)
+
+
+def test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so(
+    built, tmp_path, monkeypatch
+):
+    import _thread
+
+    from dagster_dbt.core.dbt_cli_invocation import DbtCliInvocation
+
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    traces = _captured_trace(monkeypatch)
+    real = DbtCliInvocation.run.__func__
+
+    def started(cls, *args, **kwargs):
+        invocation = real(cls, *args, **kwargs)
+        threading.Timer(1.0, _thread.interrupt_main).start()
+        return invocation
+
+    monkeypatch.setattr(DbtCliInvocation, "run", classmethod(started))
+    result = build(fixture, plan_id)
+    assert result.completion.orchestration.run == "interrupted"
+    (trace,) = traces
+    assert all(p.poll() is not None for p in trace.processes)
+    assert any("interrupted" in n for n in result.notes)
+
+
+# --- the mode in a thread -----------------------------------------------------------
+
+
+def test_a_thread_started_during_a_dev_build_load_loads_in_deployment(tmp_path):
+    from exmergo_dex_core.dagster.component import (
+        _DEV_BUILD,
+        DEPLOYMENT,
+        DEV_BUILD,
+        DevBuild,
+        _dev_build_load,
+        load_mode,
+    )
+
+    request = DevBuild(
+        target="dev",
+        target_path=tmp_path,
+        profiles_dir=tmp_path,
+        project_dir=tmp_path,
+        dbt_executable="dbt",
+        environ={},
+    )
+    seen: dict[str, object] = {}
+
+    def look() -> None:
+        seen["mode"] = load_mode()
+        seen["build"] = _DEV_BUILD.get()
+
+    with _dev_build_load(request):
+        assert load_mode() == DEV_BUILD
+        thread = threading.Thread(target=look)
+        thread.start()
+        thread.join()
+    assert seen == {"mode": DEPLOYMENT, "build": None}
+    assert load_mode() == DEPLOYMENT
+    assert _DEV_BUILD.get() is None
+
+
+def test_the_mode_is_reset_when_the_load_raises(tmp_path):
+    from exmergo_dex_core.dagster.component import (
+        _DEV_BUILD,
+        DEPLOYMENT,
+        _dev_build_load,
+        load_mode,
+    )
+
+    with pytest.raises(RuntimeError), _dev_build_load():
+        raise RuntimeError("the load broke")
+    assert load_mode() == DEPLOYMENT
+    assert _DEV_BUILD.get() is None
+
+
+# --- the versioned model's label -----------------------------------------------------
+
+
+def test_a_versioned_model_is_named_by_its_label(built, tmp_path):
+    fixture = copy_fixture(built("versioned"), tmp_path)
+    schedule = fixture.schedule.read_text(encoding="utf-8")
+    plan_id = applied_plan(
+        fixture,
+        # Its parent too, so a fresh copy has it to read.
+        model_edit("stg_orders", STG_ORDERS_V2),
+        PlanEdit(
+            path="models/marts/dim_customers_v2.sql",
+            new_content=(
+                "select customer_id, count(*) as orders\n"
+                "from {{ ref('stg_orders') }}\ngroup by customer_id\n-- v2\n"
+            ),
+            kind=EditKind.MODEL_SQL,
+        ),
+        schedule_edit(
+            fixture, schedule.replace('cron: "0 6 * * *"', 'cron: "5 6 * * *"')
+        ),
+    )
+    result = build(fixture, plan_id)
+    models = by_model(result.completion)
+    assert models["dim_customers.v2"].status == "built"
+    assert "dim_customers.v2" in result.completion.deliverables.built.names

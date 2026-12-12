@@ -30,8 +30,7 @@ NEW_ENTRY = (
     "    evidence: {kind: default}\n"
 )
 BROKEN_SQL = (
-    "select order_id from {{ source('shop', 'orders') }}\n"
-    "where no_such_column > 0\n"
+    "select order_id from {{ source('shop', 'orders') }}\nwhere no_such_column > 0\n"
 )
 FIXED_SQL = "select order_id from {{ source('shop', 'orders') }}\n"
 PARENT = "stg_order_items"

@@ -22,12 +22,13 @@ its ``defs.yaml`` names, never a reinstalled copy.
 **The selection.** The models the plan edits (each model file it writes, by
 the label :func:`~.evidence.required_nodes` gives it), with each model whose
 ``dex_schedule.yml`` entry the plan adds or changes, read against the schedule
-as it stood before the plan (recorded at apply, else git's ``HEAD`` blob that
-hashes to the plan's preimage; where neither reads, every model entry the plan's
-schedule holds counts, and a note says so). Narrowed to what ``dbt ls`` lists
-on the dev target for ``--select`` (the project's own default selection without
-it). A ``--select`` that leaves nothing of the selection is refused, never built
-as everything; one that names models outside it is narrowed, and said.
+as it stood before the plan (recorded at apply, else the file on disk or git's
+``HEAD`` blob that hashes to the plan's preimage; where none reads, every model
+entry the plan's schedule holds counts, and a note says so). Narrowed to what
+``dbt ls`` lists on the dev target for ``--select`` (the project's own default
+selection without it). A ``--select`` that leaves nothing of the selection is
+refused, never built as everything; one naming models outside it is narrowed,
+and said.
 
 **The run.** :func:`OrchestratedBuild.runner` is the runner ``transform build``
 hands its engine. Every dbt command but ``build`` (deps, the seed check, the
@@ -180,8 +181,9 @@ def schedule_changes(
     """The models whose schedule entry the plan adds or changes, and notes.
 
     Read against the schedule before the plan: what apply recorded, else the
-    ``HEAD`` blob that hashes to the plan's preimage. A plan that creates the
-    file adds every entry it holds. Where the earlier file cannot be read, every
+    file on disk (an unapplied plan) or the ``HEAD`` blob, where either hashes
+    to the plan's preimage. A plan that creates the file adds every entry it
+    holds. Where the earlier file cannot be read, every
     model entry the plan's file holds counts, and a note says so.
     """
 
@@ -204,6 +206,13 @@ def schedule_changes(
         before: dict[str, tuple[Any, ...]] | None = {} if expected is None else None
         if before is None:
             text = (recorded or {}).get(edit.path)
+            if text is None and repo_root is not None:
+                # An unapplied plan: the file on disk is still the one it read.
+                on_disk = None
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    on_disk = (Path(repo_root) / edit.path).read_text(encoding="utf-8")
+                if on_disk is not None and content_hash(on_disk) == expected:
+                    text = on_disk
             if text is None and repo_root is not None:
                 head = _git_head(repo_root, edit.path)
                 if head is not None and content_hash(head) == expected:
@@ -444,7 +453,12 @@ class OrchestratedBuild:
                     "selection only"
                 )
         self.selected = selected
-        self.labels = {u: label for label, u in by_label.items() if u in planned}
+        from ..node_ids import manifest_node_label
+
+        nodes = manifest.get("nodes") or {}
+        # dbt's own label, as the rest of data.completion names a node: a
+        # versioned model by `name.vN`, never the bare name that also finds it.
+        self.labels = {u: manifest_node_label(u, nodes.get(u)) for u in planned}
         clear_run_results(artifacts)
 
         from ..dagster.component import DevBuild
