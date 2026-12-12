@@ -751,8 +751,9 @@ What it applies to each model an entry names:
   deadline's interval) refuses to load, naming the entry.
 - every dbt test's check is blocking exactly when the test's `severity` reads
   as `error` (the default, and any value other than `warn`, by the one rule
-  `dbt_tests` reads a severity by), except a test Dex marks as a monitor, which
-  never blocks (see "Scheduled checks"). `on_cron` alone waits only for a
+  `dbt_tests` reads a severity by), except a held-out test (a monitor, or a
+  `dex_scheduled` test), which never blocks (see "Scheduled checks").
+  `on_cron` alone waits only for a
   parent to update, and a parent whose error-severity test failed has updated,
   so it is the `all_deps_blocking_checks_passed()` in a child's condition that
   stops the child after the failure; a `warn` test never stops it.
@@ -917,12 +918,20 @@ check of an asset) records no evaluation in it. So:
 - every other test, the ones Dex did not generate included, runs in each
   materialization, as before.
 
-**Whether a check blocks.** A monitor's check never blocks, whatever its
-severity: a monitor watches for drift, and a child held back by every anomaly
-would never run. Every other check blocks exactly when its severity reads as `error`
-(`dbt_tests.test_severity`: `warn` in any case is warn, anything else, absent or
-unknown, is dbt's default `error`). The generated YAML is unchanged, so a plain
-`dbt build` behaves as it does today.
+**Whether a check blocks.** A held-out check never blocks, whatever its
+severity: a monitor's, and a `dex_scheduled` test's. A monitor watches for
+drift, and a child held back by every anomaly would never run. A
+`dex_scheduled` test cannot block by its severity either: Dagster's
+`all_deps_blocking_checks_passed()` counts a check as passed only when its
+latest result targets the parent's latest materialization, and a check that
+runs only in the job no longer does once the parent rebuilds, so a blocking
+one would stop the child after every parent run, a passed check included.
+A held-out check's failure is still a failed check in the job's run, where
+`maintain incidents` reads it. Every check the materialization runs blocks
+exactly when its severity reads as `error` (`dbt_tests.test_severity`: `warn`
+in any case is warn, anything else, absent or unknown, is dbt's default
+`error`). The generated YAML is unchanged, so a plain `dbt build` behaves as
+it does today.
 
 **The job.** Each `jobs:` entry is a Dagster job of checks only and a schedule,
 `<name>_schedule`, running it on the entry's `cron` in its `tz`, running by
@@ -1191,7 +1200,8 @@ that imports Dex at run time.
 the orchestration fixture the ejected code location loads the same asset keys,
 dependencies, automation conditions, freshness policies and check blocking as
 the component (`tests/orchestration/test_eject.py`): each entry's condition and
-policy, every dbt test's check blocking on `error` severity and no monitor's,
+policy, every dbt test's check blocking on `error` severity and no held-out
+test's,
 the scheduled-checks split (the held-out tests left out of each
 materialization, and each `jobs:` entry's job and schedule), the owners from
 `meta.owner` and the groups from folders, code references to each model's

@@ -148,6 +148,20 @@ def test_a_monitor_never_blocks_whatever_its_severity(severity):
     assert cc.blocks(plain)
 
 
+@pytest.mark.parametrize("severity", [None, "error", "ERROR"])
+def test_a_scheduled_test_never_blocks_whatever_its_severity(severity):
+    config = {} if severity is None else {"severity": severity}
+    scheduled = _node(tags=["dex_scheduled"], config=config)
+    assert cc.held_out(scheduled)
+    assert not cc.blocks(scheduled)
+    # The pairs: with dex_every_run too it runs in the materialization and its
+    # severity decides; the same tag in another case is not Dex's.
+    for tags in (["dex_scheduled", "dex_every_run"], ["DEX_SCHEDULED"]):
+        node = _node(tags=tags, config=config)
+        assert not cc.held_out(node)
+        assert cc.blocks(node)
+
+
 # --- the cron and the zone -------------------------------------------------------
 
 

@@ -25,12 +25,15 @@ What it applies, per entry the schedule file holds
 - ``none``: no condition.
 - ``freshness``: ``FreshnessPolicy.cron`` for ``materialized_by``, in the
   entry's zone, and ``FreshnessPolicy.time_window`` for ``materialized_within``.
-- every dbt test's check is blocking exactly when the test's severity reads
-  as ``error`` (:func:`~exmergo_dex_core.check_cadence.blocks`, the rule
-  ``dbt_tests`` reads a severity by), so the ``all_deps_blocking_checks_passed()``
-  in a child's ``on_cron`` stops the child after the test fails, and a ``warn``
-  test never does; a test Dex marks as a monitor (the ``dex_monitor`` tag or
-  the ``meta.dex.monitor`` marker) never blocks, whatever its severity (#1725).
+- every dbt test's check the materialization runs is blocking exactly when
+  the test's severity reads as ``error``
+  (:func:`~exmergo_dex_core.check_cadence.blocks`, the rule ``dbt_tests``
+  reads a severity by), so the ``all_deps_blocking_checks_passed()`` in a
+  child's ``on_cron`` stops the child after the test fails, and a ``warn``
+  test never does; a held-out test (a monitor by either mark, or a
+  ``dex_scheduled`` test) never blocks, whatever its severity, since its
+  latest result never targets the parent's latest materialization once the
+  parent rebuilds; its failure is a failed check in the job's run (#1725).
 
 Per ``jobs:`` entry (#1725, :mod:`.ejected`): a Dagster job of the
 held-out checks its ``select`` reaches (``dex_scheduled`` tests and monitors,

@@ -185,7 +185,8 @@ def test_severity(test: dict[str, Any]) -> str:
     """The configured severity, lowercased: dbt writes ``ERROR`` by default.
 
     The one rule for a severity (#1725), which the Dex component's checks block
-    by too (:func:`~exmergo_dex_core.check_cadence.blocks`): ``warn`` in any
+    by too (:func:`~exmergo_dex_core.check_cadence.blocks`, for every test but
+    a held-out one, which never blocks): ``warn`` in any
     case, padded or not, is ``warn``; anything else, absent, blank, or a value
     dbt does not know (dbt refuses one at parse, so only a file read before dbt
     renders it holds one), is dbt's own default, ``error``. Read as ``error``

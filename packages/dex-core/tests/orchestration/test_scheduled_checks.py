@@ -408,14 +408,52 @@ def test_a_job_name_dagster_reserves_refuses_the_load(built, tmp_path):
 # --- blocking ------------------------------------------------------------------
 
 
-def test_a_monitor_never_blocks_and_an_error_severity_test_does(cadenced):
+def test_a_held_out_check_never_blocks_and_an_error_severity_test_does(cadenced):
     _, definitions = cadenced
     checks = _check_specs(definitions)
-    for monitor in (MONITOR_STAND_IN, MARKER_ONLY, TAG_ONLY, MONITOR_AT_ERROR):
-        assert not checks[monitor].blocking, monitor
+    for held in HELD_OUT:
+        assert not checks[held].blocking, held
     assert checks["not_null_stg_order_items_order_item_id"].blocking
     assert checks[EVERY_RUN_TEST].blocking
+    # Both cadences runs in the materialization, so its severity decides.
+    assert checks[BOTH_CADENCES].blocking
     assert not checks[DUPLICATED_KEY_TEST].blocking  # warn in this variant
+
+
+def _by_severity_but_monitors(node) -> bool:
+    """The break: a monitor never blocks, every other test blocks at error
+    severity, a ``dex_scheduled`` test included."""
+
+    from exmergo_dex_core import check_cadence, dbt_tests
+
+    return (
+        not check_cadence.is_monitor(node)
+        and dbt_tests.test_severity(dict(node)) == "error"
+    )
+
+
+@pytest.mark.parametrize("scheduled_blocks", [False, True])
+def test_a_failed_error_severity_scheduled_test_does_not_stop_the_child(
+    built, tmp_path, monkeypatch, scheduled_blocks
+):
+    """A ``dex_scheduled`` test at error severity fails in the 03:00 job: its
+    failure is a failed check in that job's run, and the child still runs on
+    its next tick. The pair: blocking by severity, it stops the child."""
+
+    from exmergo_dex_core.dagster import component
+
+    if scheduled_blocks:
+        monkeypatch.setattr(component, "blocks", _by_severity_but_monitors)
+    definitions = load_definitions(_copy(built("cadenced"), tmp_path))
+
+    def steps(instance) -> None:
+        materialize(definitions, [PARENT], instance)
+        job = run_job(definitions, SCHEDULED_JOB, instance)
+        (failed,) = (c for c in job.checks if c.check == SCHEDULED_FAILS)
+        assert not failed.passed
+        assert failed.blocking is scheduled_blocks
+
+    assert _child_requested(definitions, steps) == (0 if scheduled_blocks else 1)
 
 
 def _only_monitors_fail(model: dict) -> None:
@@ -484,27 +522,19 @@ def test_an_error_severity_unique_test_blocks_the_child(built, tmp_path):
     assert _child_requested(definitions, steps) == 0
 
 
-@pytest.mark.parametrize("held_out_blocks", [True, False])
-def test_a_blocking_held_out_check_stops_the_child_once_its_parent_re_runs(
+@pytest.mark.parametrize("held_out_blocks", [False, True])
+def test_a_held_out_check_never_blocks_so_a_parent_re_run_does_not_stop_the_child(
     built, tmp_path, monkeypatch, held_out_blocks
 ):
     """Dagster counts a check's latest evaluation only where it targets the
     parent's latest materialization. A held-out check runs only in the job, so
-    once the parent re-runs it no longer does: blocking, it stops the child
-    though it passed. Whether a held-out check blocks is open (#1725)."""
+    once the parent re-runs it no longer does: were it blocking, it would stop
+    the child though it passed. Why a held-out check never blocks (#1725)."""
 
-    from exmergo_dex_core import check_cadence
     from exmergo_dex_core.dagster import component
 
-    monkeypatch.setattr(
-        component,
-        "blocks",
-        check_cadence.blocks
-        if held_out_blocks
-        else (
-            lambda node: check_cadence.blocks(node) and not check_cadence.held_out(node)
-        ),
-    )
+    if held_out_blocks:
+        monkeypatch.setattr(component, "blocks", _by_severity_but_monitors)
     fixture = _copy(built("cadenced"), tmp_path)
     path = fixture.dbt_dir / STAGING_YML
     path.write_text(

@@ -196,7 +196,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
     - `downstream`: `any_downstream_conditions()`. `none`: no condition.
     - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
-    - every dbt test's check blocks exactly when the test's severity is `error`.
+    - every dbt test's check the materialization runs blocks exactly when
+      the test's severity is `error`; a held-out test's never does.
 
     - owners from `meta.owner`, and groups from folders with
       `group_by_folder` (:class:`Ownership`).
@@ -252,7 +253,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
         if spec is None:
             return None
         test = manifest.get("nodes", {}).get(unique_id, {})
-        # A monitor never blocks; any other test blocks at error severity (#1725).
+        # A held-out test (a monitor or a dex_scheduled test) never blocks; any
+        # other test blocks at error severity (#1725).
         return spec._replace(blocking=blocks(test))
 
     def applied(

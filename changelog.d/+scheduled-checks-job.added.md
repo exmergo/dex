@@ -4,7 +4,9 @@ job.** In a Dagster orchestration project, the Dex component leaves the
 and builds a job of checks, with its schedule, from each `jobs:` entry of
 `dex_schedule.yml`. A job runs checks alone, so it never materializes a model,
 whatever its `select` reaches; one that reaches no held-out check is not built,
-and the load says so. A monitor's check never blocks a child. `transform plan`
+and the load says so. A held-out check (a monitor or a `dex_scheduled` test)
+never blocks a child, since it runs only in the job; its failure is a failed
+check in the job's run. `transform plan`
 derives the `dex_scheduled_checks` job on `orchestration.scheduled_checks_cron`
 in `orchestration.default_schedule.tz`, splices it into the schedule file with
 the rest of the file kept byte for byte (a hand-edited job stands and is

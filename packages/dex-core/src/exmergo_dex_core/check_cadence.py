@@ -39,12 +39,20 @@ a ``jobs:`` entry's job whose ``select`` reaches it. So:
   of checks cannot reach it; the component's graph file lists each such test
   carrying a held-out tag.
 
-**Whether its check blocks.** One rule, :func:`blocks`: a monitor never blocks
-(:func:`is_monitor`: the ``dex_monitor`` tag, or the ``meta.dex.monitor``
-marker, either one); every other test blocks exactly when its severity reads as
+**Whether its check blocks.** One rule, :func:`blocks`: a held-out test never
+blocks, a monitor (:func:`is_monitor`: the ``dex_monitor`` tag, or the
+``meta.dex.monitor`` marker, either one) or a ``dex_scheduled`` test alike;
+every test the materialization runs blocks exactly when its severity reads as
 ``error`` by :func:`~exmergo_dex_core.dbt_tests.test_severity`, which reads
 ``warn`` (any case, padded or not) as warn and anything else, absent or a value
 dbt does not know, as dbt's own default, ``error``.
+
+A held-out check cannot block by its severity: Dagster's
+``all_deps_blocking_checks_passed()`` counts a check as passed only when its
+latest result targets the parent's latest materialization, and a check that
+runs only in a job never does once the parent rebuilds, so it would stop the
+child after every parent run, whatever it found. Its failure is still a failed
+check in the job's run, for ``maintain`` to read.
 
 **The derived job.** ``transform plan`` derives one ``jobs:`` entry,
 :data:`SCHEDULED_CHECKS_JOB`, selecting :data:`DERIVED_SELECT`. The component
@@ -134,10 +142,11 @@ def held_out(node: Mapping[str, Any]) -> bool:
 
 
 def blocks(node: Mapping[str, Any]) -> bool:
-    """Whether the test's check blocks: never for a monitor, else exactly when
-    its severity reads as ``error``."""
+    """Whether the test's check blocks: never for a held-out test (a monitor,
+    or ``dex_scheduled`` without ``dex_every_run``), else exactly when its
+    severity reads as ``error``."""
 
-    return not is_monitor(node) and test_severity(dict(node)) == "error"
+    return not held_out(node) and test_severity(dict(node)) == "error"
 
 
 def next_ticks(cron: str, tz: str, now: datetime, count: int = 3) -> list[str]:

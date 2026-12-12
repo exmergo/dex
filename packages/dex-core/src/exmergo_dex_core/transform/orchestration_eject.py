@@ -18,7 +18,8 @@ marker at the orchestration project's root.
 
 What the module carries is what the component applies to the assets: each
 entry's condition and freshness policy, every dbt test's check blocking on
-``error`` severity, the refusal of Dex's dev target, the commit stamp and the
+``error`` severity (a held-out test's never), the refusal of Dex's dev
+target, the commit stamp and the
 run named to dbt. What it does not carry is named in the plan's ``data.eject``
 and in the marker: the diagnosis sensor, the graph file, the values-free engine
 and its pins, the template rule, and anything the component's file set that
