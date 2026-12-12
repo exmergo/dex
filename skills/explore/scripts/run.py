@@ -87,6 +87,12 @@ from pathlib import Path
 # _resolve_connector), so a release artifact is connector-neutral.
 DEX_CORE_VERSION = "1.19.5"
 
+#: Where this wrapper's skill lives, handed to the engine so `dex init` can see
+#: the skills even when a shell shim invoked the wrapper and the host set none of
+#: its own variables. Derived from this file rather than inherited, so nobody can
+#: point the engine at another skill tree through the environment.
+SKILL_DIR_ENV = "DEX_SKILL_DIR"
+
 # Connector id -> packaging extra. The engine's connector ids and the pyproject
 # extras share names, so this is the identity set today. An unknown or unset
 # connector falls back to the light DuckDB on-ramp and lets the installed engine
@@ -592,7 +598,9 @@ def _child_env() -> dict[str, str]:
     """
 
     withheld = {*_WITHHELD_FROM_ENGINE, "VIRTUAL_ENV"}
-    return {key: value for key, value in os.environ.items() if key not in withheld}
+    env = {key: value for key, value in os.environ.items() if key not in withheld}
+    env[SKILL_DIR_ENV] = str(Path(__file__).resolve().parent.parent)
+    return env
 
 
 # The first uv release whose vendored CA roots exclude the emSign ones withdrawn

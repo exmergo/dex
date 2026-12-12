@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -10,7 +11,12 @@ import yaml
 from exmergo_dex_core import DexEngine, procedure
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.onboarding import setup_envelope
-from exmergo_dex_core.onboarding_docs import ENTERPRISE, README_BEGIN, README_END
+from exmergo_dex_core.onboarding_docs import (
+    ENTERPRISE,
+    README_BEGIN,
+    README_END,
+    skills_status,
+)
 
 pytestmark = pytest.mark.live_open_adapter
 
@@ -1277,3 +1283,75 @@ def test_a_proposed_prod_target_is_the_one_ask_for_the_allowlist(tmp_path, monke
     assert schema_input["command"] == command
     assert [step["command"] for step in result.next_steps].count(command) == 1
     assert "bigquery.prod" not in json.dumps(result.next_steps)
+
+
+def _write_skills(root: Path) -> None:
+    for skill in ("explore", "transform", "maintain"):
+        directory = root / skill
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "SKILL.md").write_text(
+            f"---\nname: {skill}\n---\n\nExmergo Dex {skill}.\n", encoding="utf-8"
+        )
+
+
+def test_skills_installed_in_the_claude_plugin_cache_are_detected(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    for version in ("1.9.0", "1.10.0"):
+        _write_skills(
+            home / ".claude/plugins/cache/exmergo/dex" / version / "skills"
+        )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for variable in (
+        "CLAUDE_PLUGIN_ROOT",
+        "CODEX_PLUGIN_ROOT",
+        "CLAUDE_SKILL_DIR",
+        "DEX_SKILL_DIR",
+        "CODEX_HOME",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+
+    status = skills_status(tmp_path)
+
+    assert status["missing"] == []
+    assert status["detected"] == ["explore", "transform", "maintain"]
+    assert all("1.10.0" in path for path in status["locations"].values())
+
+
+def test_a_prerelease_plugin_release_does_not_beat_its_release(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    for version in ("1.10.0-beta", "1.10.0"):
+        _write_skills(home / ".claude/plugins/cache/exmergo/dex" / version / "skills")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for variable in (
+        "CLAUDE_PLUGIN_ROOT",
+        "CODEX_PLUGIN_ROOT",
+        "CLAUDE_SKILL_DIR",
+        "DEX_SKILL_DIR",
+        "CODEX_HOME",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+
+    status = skills_status(tmp_path)
+
+    assert status["missing"] == []
+    assert all("/1.10.0/" in path for path in status["locations"].values())
+    assert all("beta" not in path for path in status["locations"].values())
+
+
+def test_the_skill_directory_of_the_running_wrapper_is_detected(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    wrapper_skill = tmp_path / "plugin/skills/explore"
+    _write_skills(tmp_path / "plugin/skills")
+    monkeypatch.setenv("DEX_SKILL_DIR", str(wrapper_skill))
+    monkeypatch.delenv("CLAUDE_SKILL_DIR", raising=False)
+
+    status = skills_status(tmp_path)
+
+    assert status["missing"] == []
+    assert status["detected"] == ["explore", "transform", "maintain"]
