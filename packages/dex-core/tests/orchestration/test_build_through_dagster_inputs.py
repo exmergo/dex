@@ -731,3 +731,34 @@ def test_a_plain_dbt_component_the_build_did_not_load_is_refused_at_load():
     held = object.__new__(DbtProjectComponent)
     held._dev_build = request
     assert _foreign_dbt_component(_Tree([held]), request) is None
+
+
+def test_the_load_runs_dbt_as_a_plain_build_does_whatever_defs_yaml_says(tmp_path):
+    from dagster_dbt.components.dbt_project.component import DbtProjectArgs
+
+    from exmergo_dex_core.dagster.component import DevBuild, _dev_build_args
+
+    project = tmp_path / "dbt"
+    project.mkdir()
+    request = DevBuild(
+        target="dev",
+        target_path=tmp_path / "artifacts",
+        profiles_dir=tmp_path / "profiles",
+        project_dir=project,
+        dbt_executable="dbt",
+        environ={},
+    )
+    named = DbtProjectArgs(
+        project_dir=str(project),
+        target_path="target",
+        profiles_dir="elsewhere",
+        profile="another_profile",
+        packaged_project_dir="packaged",
+        install_deps=True,
+    )
+    args = _dev_build_args(named, request)
+    assert Path(args.target_path) == tmp_path / "artifacts"
+    assert Path(args.profiles_dir) == tmp_path / "profiles"
+    assert args.profile is None
+    assert args.packaged_project_dir is None
+    assert args.install_deps is False

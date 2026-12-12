@@ -58,14 +58,23 @@ pytestmark = requires_orchestration
 # --- acceptance 1: a new schedule entry over a broken model -------------------------
 
 
-def test_a_new_entry_over_a_broken_model_fails_the_build_naming_it(built, tmp_path):
+def test_a_new_entry_over_a_broken_model_fails_the_build_naming_it(
+    built, tmp_path, capfd
+):
     fixture = copy_fixture(built("scheduled"), tmp_path)
     plan_id = applied_plan(
         fixture,
         model_edit(NEW_MODEL, BROKEN_SQL),
         schedule_edit(fixture, SCHEDULE_TEXT + NEW_ENTRY),
     )
+    capfd.readouterr()
     result = build(fixture, plan_id)
+    out, err = capfd.readouterr()
+    # The CLI's stdout is one envelope, and dbt's own words reach no stream:
+    # dagster-dbt's echo is kept off stdout, Dagster's console logger is held
+    # silent, and the build reports dbt's message redacted, as a plain build does.
+    assert NEW_MODEL not in out + err
+    assert "no_such_column" not in out + err
     completion = result.completion
     assert result.summary["success"] is False
     assert [b.node for b in completion.blockers] == [NEW_MODEL]

@@ -506,6 +506,8 @@ def test_many_models_keep_the_block_within_its_budget_with_every_count():
         [s for s in statuses.values() if s == "skipped"]
     )
     assert completion.elided["orchestration.models"] == 400 - len(orchestration.models)
+    # Five named, as every list of the block names five before it is cut.
+    assert len(orchestration.models) == 5
     # What is not done is what stays named.
     assert all(m.status == "skipped" for m in orchestration.models)
 
@@ -597,3 +599,30 @@ def test_over_the_ceiling_a_billed_build_is_refused_before_dagster_is_imported(
     # The ceiling and the connector's paradigm, where the refusal names them.
     assert "the ceiling 1000000000.0 (bytes_scanned)" in found["outcome"]
     assert found["dagster"] == []
+
+
+def test_a_model_with_many_failed_checks_stays_named_with_the_rest_counted():
+    model = "model.analytics.stg_order_items"
+    tests = [
+        f"test.analytics.a_long_and_carefully_named_failing_check_{i:03d}.h{i}"
+        for i in range(200)
+    ]
+    run = _run(
+        success=False,
+        materialized=(model,),
+        checks=tuple(_check(model, t, passed=False) for t in tests),
+    )
+    record = ob.completion_input(
+        _orchestrated([model], run, labels={model: "stg_order_items"}),
+        _nodes(**{model: "success", **dict.fromkeys(tests, "fail")}),
+    )
+    completion = summarize_completion(
+        _evidence({model: "success"}), None, orchestration=record
+    )
+    assert completion.size() <= COMPLETION_BUDGET_BYTES
+    (named,) = completion.orchestration.models
+    assert named.model == "stg_order_items"
+    assert 1 <= len(named.blocking_failed) < 200
+    assert completion.elided["orchestration.blocking_failed"] == 200 - len(
+        named.blocking_failed
+    )

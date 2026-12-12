@@ -1872,12 +1872,6 @@ def _fit(completion: BuildCompletion, budget: int) -> None:
         completion.elided = dict(elided)
         if completion.size() <= budget:
             return
-    if completion.orchestration is not None:
-        # The mode, the run's state and every count stay.
-        cap_list(completion.orchestration, "models", 0, "orchestration.models")
-        completion.elided = dict(elided)
-        if completion.size() <= budget:
-            return
     # Then the introduced findings and the unfinished reasons, last of all:
     # `outcome` still says `built_unverified`, and `elided` counts what went.
     if completion.impact is not None:
