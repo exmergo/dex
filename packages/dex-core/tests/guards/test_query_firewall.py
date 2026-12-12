@@ -201,7 +201,12 @@ def test_a_table_function_is_refused_by_name(sql: str, fragment: str, cache: Dex
         ),
         (
             "SELECT * FROM range(5)",
-            "table function generate_series is not permitted",
+            "table function range is not permitted",
+            "model or a calendar table",
+        ),
+        (
+            "SELECT * FROM DATE_SERIES(1, 5)",
+            "table function date_series is not permitted",
             "model or a calendar table",
         ),
         (

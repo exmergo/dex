@@ -1457,7 +1457,9 @@ def _func_call_name(node: exp.Func) -> str:
     """The name a FROM-position function call was written by, lowercase."""
 
     if isinstance(node, exp.Anonymous):
-        return str(node.this)
+        return str(node.this).lower()
+    if isinstance(node, exp.GenerateSeries):
+        return "range" if node.args.get("is_end_exclusive") else "generate_series"
     sql_name = getattr(node, "sql_name", None)
     if callable(sql_name):
         return str(sql_name()).lower()
