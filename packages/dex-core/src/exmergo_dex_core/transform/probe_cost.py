@@ -1,14 +1,15 @@
 """What watching the observed sources costs, per tick and per day (#1724).
 
-Each ``observation`` entry of the schedule a plan leaves is a probe the
-source observation sensor runs (#1729) every ``observation.minimum_interval``,
-which production pays for, on a warehouse Dex does not run. So the plan that
-writes the schedule says what each probe costs before anyone applies it, in
-the shape :mod:`.test_cost` gives a generated test's cost
-(``data.generated_tests.cost``):
+Each ``observation`` entry of the schedule a plan leaves names a probe that
+a source observation sensor would run every
+``observation.minimum_interval``, which production would pay for, on a
+warehouse Dex does not run. No such sensor is built yet (#1729), and nothing
+here runs a probe. The plan that writes the schedule says what each probe
+would cost before anyone applies it, in the shape :mod:`.test_cost` gives a
+generated test's cost (``data.generated_tests.cost``):
 
 - **What is priced.** The read :mod:`~exmergo_dex_core.orchestration_probe`
-  builds for the entry's rung, the same definition the sensor imports.
+  builds for the entry's rung, defined there for the sensor to import.
 - **Two costs, kept apart.** The probe's own cost per tick, and Dex's own
   read to price it. A ``metadata`` probe needs no read to price: its cost is
   the connector's declaration on its adapter (``metadata_probe_estimate``),
@@ -136,9 +137,8 @@ def price(
         ]
         return _finish(report, basis, records, interval, ticks, warnings)
 
-    serverless = connector == "redshift" and test_cost._redshift_serverless(
-        engine, target
-    )
+    compute = _redshift_compute(engine, target) if connector == "redshift" else None
+    serverless = compute == "serverless"
     dialect = _dialect(connector)
     pending: list[tuple[Any, str]] = []
     for entry in entries:
@@ -153,6 +153,16 @@ def price(
             )
             continue
         identifier = test_cost._identifier(connector, *_three(relation))
+        if rung == "metadata" and connector == "redshift" and compute is None:
+            records[entry.name] = _unknown(
+                entry,
+                RUNG_COST_UNKNOWN,
+                "the Redshift deployment could not be told from the settings "
+                "(Serverless or a provisioned cluster), and a metadata read "
+                "costs the 60-second minimum on one and nothing more on the other",
+                identifier,
+            )
+            continue
         if rung == "metadata":
             estimate = getattr(declarations, "metadata_probe_estimate", None)
             if not callable(estimate):
@@ -196,7 +206,7 @@ def price(
     if unknown:
         warnings.append(
             f"{unknown} of {len(records)} observed source(s) have no probe cost "
-            "estimate (data.orchestration.entries[].cost.reason says why); "
+            "estimate (data.orchestration.probe_cost.sources[].reason says why); "
             "data.orchestration.probe_cost.per_day is partial"
         )
     return _finish(report, basis, records, interval, ticks, warnings)
@@ -402,6 +412,33 @@ def _finish(
         "sources": [{"source": name, **records[name]} for name in sorted(records)],
     }
     return warnings
+
+
+def _redshift_compute(engine: Any, target: Any) -> str | None:
+    """``serverless`` or ``provisioned``, told without a connection as
+    :func:`.test_cost._redshift_serverless` tells it, or ``None`` where the
+    settings resolve no connection, so the deployment is not known."""
+
+    if getattr(engine, "connection", None) is not None:
+        # A host's connection carries no compute facts, and may be Serverless.
+        return "serverless"
+    if getattr(target, "workgroup", None):
+        return "serverless"
+    import os
+
+    from ..config import RedshiftTarget
+    from ..connect import resolve_redshift_connection
+
+    try:
+        _params, _method, compute = resolve_redshift_connection(
+            target or RedshiftTarget(),
+            os.environ,
+            getattr(engine, "repo_root", None) or ".",
+        )
+    except Exception:
+        return None
+    kind = (compute or {}).get("kind")
+    return kind if kind in ("serverless", "provisioned") else None
 
 
 def _declarations(connector: str | None, config: Any) -> Any:

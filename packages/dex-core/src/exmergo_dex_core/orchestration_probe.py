@@ -3,9 +3,9 @@
 An ``observation`` entry of ``dex_schedule.yml`` names its probe by rung
 (:data:`~.orchestration_schedule.PROBE_RUNGS`) and the column it reads, the
 source's ``loaded_at_field``. This module is the one definition of what each
-rung reads. The plan prices the probe from it
-(:mod:`.transform.probe_cost`), and the source observation sensor that runs
-the probe (#1729) imports it, so the statement priced is the statement run.
+rung reads. The plan prices the probe from it (:mod:`.transform.probe_cost`),
+and it is defined for the source observation sensor (#1729, not built yet)
+to import, so the statement priced is the statement that sensor runs.
 
 - ``metadata``: the relation's catalog entry, as the connector keeps it. No
   statement reads the relation's rows. What one such read costs is the

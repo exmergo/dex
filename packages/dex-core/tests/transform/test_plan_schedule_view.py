@@ -272,6 +272,23 @@ def test_a_downstream_chain_whose_scheduled_model_was_removed_names_its_declarat
     assert sum("on model mart would schedule it" in w for w in warnings) == 3
 
 
+def test_a_business_lag_on_the_default_schedule_names_the_setting_not_the_lag():
+    lagged = od.Declared(kind="lag", column="c", basis="business", lag_seconds=6 * 3600)
+    found, warnings = _orphans(
+        {"stg": [], "mart": [lagged]},
+        [("shop.orders", "stg"), ("stg", "mart")],
+        lambda t: _rewrite(t, "model", "mart", ["- model: mart", "  trigger: none"]),
+    )
+    by_model = {o["model"]: o for o in found}
+    assert by_model["mart"]["declaration"] == {
+        "setting": "orchestration.default_schedule"
+    }
+    assert by_model["stg"]["declaration"] == {
+        "setting": "orchestration.default_schedule"
+    }
+    assert not any("freshness.max_lag" in w for w in warnings)
+
+
 def test_a_trigger_set_to_none_by_hand_is_an_orphan():
     found, _ = _orphans(
         CHAIN,
@@ -312,6 +329,22 @@ def test_an_entry_naming_a_versioned_models_bare_name_reaches_its_versions():
     )
     found, _ = view.orphans(g, derivation, load_schedule(text), path=SCHEDULE)
     assert found == []
+
+
+@pytest.mark.parametrize("bare_first", [True, False])
+def test_an_explicit_version_entry_is_read_whatever_the_order_of_a_bare_one(
+    bare_first,
+):
+    g = graph({"orders.v1": [], "orders.v2": []})
+    derivation = od.derive(g, settings())
+    bare = (
+        '  - model: orders\n    trigger: on_cron\n    cron: "0 5 * * *"\n    tz: UTC\n'
+    )
+    explicit = "  - model: orders.v1\n    trigger: none\n"
+    body = bare + explicit if bare_first else explicit + bare
+    schedule = load_schedule("version: 1\nentries:\n" + body)
+    found, _ = view.orphans(g, derivation, schedule, path=SCHEDULE)
+    assert [(o["model"], o["reason"]) for o in found] == [("orders.v1", "trigger_none")]
 
 
 def test_a_hand_edit_that_leaves_a_mart_unscheduled_is_listed_on_the_plan(
@@ -396,15 +429,19 @@ def _misses(entry) -> list[str]:
     """Every day of the coming year the entry misses its window, not only the
     first, read by judging from just after each miss."""
 
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(entry.tz or "UTC")
     days: list[str] = []
     at = NOW
     limit = NOW + timedelta(days=366)
     while (missed := view.judge(entry, at)) is not None:
-        day = datetime.fromisoformat(missed["day"]).replace(tzinfo=UTC)
-        if day > limit:
+        day = datetime.fromisoformat(missed["day"])
+        if day.replace(tzinfo=UTC) > limit:
             break
         days.append(missed["day"])
-        at = day + timedelta(days=2)
+        # The next local midnight, so the day after a miss is judged too.
+        at = (day + timedelta(days=1)).replace(tzinfo=zone)
     return days
 
 
@@ -475,6 +512,68 @@ def test_a_minute_cadence_keeps_both_passes_of_the_repeated_hour():
 def test_a_cron_that_never_ticks_misses_its_lag():
     missed = view.judge(_lag_entry("0 0 30 2 *", "1d"), NOW)
     assert missed is not None and "does not tick" in missed["detail"]
+
+
+def test_the_day_after_a_miss_is_judged_too():
+    # Missed every day: the walker must find 2027-01-12 right after 01-11.
+    entry = _deadline_entry("30 7 * * *", "0 7 * * *", "2h")
+    assert _misses(entry)[:3] == ["2027-01-11", "2027-01-12", "2027-01-13"]
+
+
+def test_a_window_longer_than_the_year_is_not_judged_and_never_raises():
+    import time
+
+    began = time.monotonic()
+    assert view.judge(_lag_entry("* * * * *", "1000000d"), NOW) is None
+    assert view.judge(_lag_entry("* * * * *", "10000d"), NOW) is None
+    assert time.monotonic() - began < 5
+
+
+def test_an_entry_the_judge_cannot_read_is_warned_about_never_a_refusal(
+    monkeypatch,
+):
+    def broken(*_args):
+        raise OverflowError("date value out of range")
+
+    monkeypatch.setattr(view, "judge", broken)
+    entry = _lag_entry("0 */6 * * *", "6h")
+    schedule = SimpleNamespace(models=lambda: [entry])
+    found, warnings = view.outside_window(
+        schedule,
+        [{"kind": "model", "name": "m", "reason": "edited"}],
+        od.Derivation(entries=[]),
+        path=SCHEDULE,
+        now=NOW,
+    )
+    assert found == []
+    assert any("was not judged" in w and "OverflowError" in w for w in warnings)
+
+
+def test_a_cron_that_ticks_once_a_year_misses_a_one_day_window():
+    missed = view.judge(_lag_entry("0 0 1 1 *", "1d", tz="UTC"), NOW)
+    assert missed is not None
+    assert missed["day"] == "2027-01-11"  # the day after the plan
+    assert view.judge(_lag_entry("0 0 * * *", "1d", tz="UTC"), NOW) is None
+
+
+def test_a_gap_past_the_window_is_dated_the_day_it_passes():
+    # Ticks on 1 February: the next is a year on, past a 300-day window.
+    missed = view.judge(_lag_entry("0 0 1 2 *", "300d", tz="UTC"), NOW)
+    assert missed is not None
+    assert missed["day"] == "2027-11-28"  # 2027-02-01 plus 300 days
+    assert view.judge(_lag_entry("0 0 1 2 *", "366d", tz="UTC"), NOW) is None
+
+
+def test_a_gap_after_the_years_last_tick_is_judged():
+    # 29 February ticks once in four years: from 2028-02-28, the one tick in
+    # the year has no successor within a day.
+    eve = datetime(2028, 2, 28, 12, tzinfo=UTC)
+    missed = view.judge(_lag_entry("0 0 29 2 *", "1d", tz="UTC"), eve)
+    assert missed is not None
+    assert missed["day"] == "2028-03-01"
+    assert "no tick in the 1d after" in missed["detail"]
+    daily = _lag_entry("0 0 * * *", "1d", tz="UTC")
+    assert view.judge(daily, eve) is None
 
 
 @pytest.mark.parametrize(
@@ -781,6 +880,21 @@ def test_on_a_provisioned_redshift_cluster_the_metadata_probe_is_free():
     assert _costs(report)["shop.orders"]["per_tick"] == 0.0
 
 
+def test_a_redshift_deployment_that_cannot_be_told_is_unknown_never_zero(
+    monkeypatch,
+):
+    for name in ("REDSHIFT_HOST", "REDSHIFT_WORKGROUP", "PGHOST"):
+        monkeypatch.delenv(name, raising=False)
+    report, _ = _price(
+        _engine("redshift", prod="analytics"),
+        _observed(**{"shop.orders": "metadata"}),
+        relations={"shop.orders": "d.raw.orders"},
+    )
+    cost = _costs(report)["shop.orders"]
+    assert (cost["status"], cost["reason"]) == ("unknown", "rung_cost_unknown")
+    assert report["probe_cost"]["per_day"]["complete"] is False
+
+
 def test_a_connector_that_declares_no_metadata_cost_is_unknown_never_zero():
     report, _ = _price(
         _engine("snowflake", prod="DB.ANALYTICS"),
@@ -850,7 +964,12 @@ def test_each_unknown_reason_beside_an_estimated_probe(case, reason):
         1,
     )
     assert per_day["estimate"] == 1024 * 96
-    assert any("is partial" in w for w in warnings)
+    (partial,) = (w for w in warnings if "is partial" in w)
+    assert "probe_cost.sources[].reason" in partial
+    (items,) = (
+        s for s in report["probe_cost"]["sources"] if s["source"] == "shop.items"
+    )
+    assert items["reason"] == reason
 
 
 class _NoEstimate(_Adapter):
@@ -1245,3 +1364,20 @@ def test_a_payload_moving_a_trigger_past_its_window_is_a_divergence(
     assert (
         plan(root, _schedule_edit(inside)).data()["orchestration"]["divergences"] == []
     )
+
+
+def test_a_payload_written_schedules_unknown_probe_is_pointed_at_where_its_reason_is(
+    tmp_path, monkeypatch
+):
+    root = _payload_repo(tmp_path, monkeypatch)
+    config = root / ".dex" / "config.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document["duckdb"]["prod"] = "analytics"
+    config.write_text(yaml.safe_dump(document), encoding="utf-8")
+    text = schedule_text(root).replace("rung: metadata", "rung: pruned")
+    result = plan(root, _schedule_edit(text))
+    report = result.data()["orchestration"]
+    assert report["entries"] == []
+    (source,) = report["probe_cost"]["sources"]
+    assert source["reason"] == "rung_cost_unknown"
+    assert any("probe_cost.sources[].reason" in w for w in result.warnings)

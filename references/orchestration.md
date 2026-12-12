@@ -495,7 +495,8 @@ derivation could not be written, the file on disk (#1724). A payload that
 writes `dex_schedule.yml` itself, with or without a dbt edit, is not derived
 over (`derived: false`), and the file it writes is read the same way: every
 entry the derivation would not write as it stands is judged against its
-window as a hand edit.
+window as a hand edit. The rows are the derivation's, so such a plan has none,
+and each probe's cost is under `probe_cost.sources`.
 
 - **The rows, changed first.** Every row whose `status` is not `unchanged`
   comes first, then the unchanged ones; within each group, models before
@@ -528,9 +529,13 @@ window as a hand edit.
   `[deadline - lower_bound_delta, deadline)`: a trigger at the deadline
   itself starts a run that ends after it, which is how a trigger at a time
   the clocks skip lands on a deadline at the gap's end on the day the clocks
-  go forward. For `materialized_within`, two ticks further apart than
-  `fail_window`, such as `0 */6 * * *` against a `6h` window in
-  `Europe/Rome`, 7h apart on the day the clocks go back. Ticks are placed as
+  go forward. For `materialized_within`, a gap longer than `fail_window`:
+  between two ticks, such as `0 */6 * * *` against a `6h` window in
+  `Europe/Rome`, 7h apart on the day the clocks go back; from the last tick
+  before the plan (else from the plan) to the first after it; or after the
+  year's last tick. The `day` is the one on which the window passes. A
+  `fail_window` longer than a year is not judged, and an entry the judge
+  cannot read is said in a warning as not judged, never a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
   repeated hour. A day field is restricted unless it is a bare `*`, so
@@ -539,12 +544,14 @@ window as a hand edit.
 
 ### The probe price
 
-Each `observation` entry of the file is a probe the source observation sensor
-runs in production every `orchestration.observation.minimum_interval`. The
-plan prices it in the shape of the generated tests' cost
-(`references/command-contract.md`), from the read the probe makes at its rung,
-defined once in `exmergo_dex_core.orchestration_probe`, which the sensor
-imports:
+Each `observation` entry of the file names a probe that a source observation
+sensor would run in production every
+`orchestration.observation.minimum_interval`. No such sensor is built yet
+(#1729), and nothing in a plan runs a probe: the plan prices what each probe
+would cost, in the shape of the generated tests' cost
+(`references/command-contract.md`), from the read the probe would make at its
+rung. That read is defined once, in `exmergo_dex_core.orchestration_probe`,
+for the sensor to import:
 
 | Rung | What it reads | What one tick costs |
 |---|---|---|

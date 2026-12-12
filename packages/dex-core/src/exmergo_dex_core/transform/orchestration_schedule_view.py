@@ -353,13 +353,17 @@ def orphans(
 def _model_entries(schedule: Any, models: set[str]) -> dict[str, Any]:
     """The file's model entries by the model they name. An entry naming a
     versioned model's bare base name, which the component applies to its
-    latest version, is read as naming every version, so it never makes one an
-    orphan by a guess of which is latest."""
+    latest version, is read as naming every version no entry names exactly,
+    so it never makes one an orphan by a guess of which is latest."""
 
     out: dict[str, Any] = {}
+    # Every entry naming a model exactly first, so a bare name only fills a
+    # version no entry names, whatever order the file writes them in.
     for entry in schedule.models():
         if entry.name in models:
             out.setdefault(entry.name, entry)
+    for entry in schedule.models():
+        if entry.name in models:
             continue
         for name in models:
             if name.startswith(entry.name + ".v"):
@@ -371,28 +375,43 @@ def _declaration(
     name: str, derived: od.Entry | None, derivation: od.Derivation
 ) -> dict[str, Any]:
     """The declaration that schedules ``name`` as the declarations stand: its
-    own carried freshness, else, where it runs downstream, the first consumer
-    below it whose own declaration gives it a trigger, else the default
-    schedule's setting."""
+    own carried freshness where that gives its trigger, else, where it runs
+    downstream, the first consumer below it whose own declaration gives it a
+    trigger, else the default schedule's setting."""
 
     if derived is None:
         return {"model": name, "declare": "freshness.deadline or freshness.max_lag"}
     row = derivation.rows.get(derived.identity, {})
-    carried = row.get("carried")
-    if carried and derived.trigger == "on_cron":
-        return {
-            "model": name,
-            "path": f"columns.{carried['column']}.{carried['field']}",
-        }
+    own = _giving_declaration(derived, row)
+    if own is not None:
+        return {"model": name, "path": own}
     if derived.trigger == "downstream":
+        entries = {e.identity: e for e in derivation.entries}
         for consumer in row.get("consumers") or []:
-            below = derivation.rows.get(("model", consumer), {}).get("carried")
-            if below:
-                return {
-                    "model": consumer,
-                    "path": f"columns.{below['column']}.{below['field']}",
-                }
+            below = entries.get(("model", consumer))
+            path = (
+                _giving_declaration(below, derivation.rows.get(below.identity, {}))
+                if below is not None
+                else None
+            )
+            if path is not None:
+                return {"model": consumer, "path": path}
     return {"setting": "orchestration.default_schedule"}
+
+
+def _giving_declaration(entry: od.Entry, row: Mapping[str, Any]) -> str | None:
+    """The declaration that gives ``entry`` its own trigger, or ``None``: a
+    carried freshness whose evidence is the declaration, never a business lag
+    running on the default schedule (evidence ``default``)."""
+
+    carried = row.get("carried")
+    if (
+        carried
+        and entry.trigger == "on_cron"
+        and dict(entry.evidence).get("kind") == "declaration"
+    ):
+        return f"columns.{carried['column']}.{carried['field']}"
+    return None
 
 
 def _declaration_phrase(declaration: Mapping[str, Any]) -> str:
@@ -447,7 +466,17 @@ def outside_window(
             continue
         if entry.trigger != "on_cron" or entry.freshness is None or not entry.cron:
             continue
-        missed = judge(entry, now)
+        try:
+            missed = judge(entry, now)
+        except Exception as error:
+            # A hand edit is warned about, never a refusal: one the judge
+            # cannot read is said as not judged.
+            warnings.append(
+                f"{path}: the entry for model {entry.name}, kept as edited by "
+                "hand, was not judged against its freshness window "
+                f"({type(error).__name__})"
+            )
+            continue
         if missed is None:
             continue
         identity = (entry.kind, entry.name)
@@ -472,7 +501,11 @@ def outside_window(
 
 def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
     """Where ``entry``'s trigger first misses its own freshness policy in the
-    coming year from ``now``, or ``None`` where it never does."""
+    coming year from ``now``, or ``None`` where it never does. For
+    ``materialized_within``, the gap from the last tick before ``now`` (else
+    from ``now``) to the first after it, each gap between two ticks, and the
+    gap after the year's last tick are judged; a ``fail_window`` longer than
+    the year is not missed within it."""
 
     tz = entry.tz or "UTC"
     freshness = entry.freshness
@@ -497,26 +530,47 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
             }
         return None
     window = timedelta(seconds=freshness.fail_window or 0)
-    previous: datetime | None = None
-    for tick in sorted(set(ticks(entry.cron, tz, start - window, end))):
-        if previous is not None and tick > start and tick - previous > window:
+    if window > _YEAR:
+        # No gap a year of ticks shows can pass a window longer than the year,
+        # and the ticks before it would reach past the calendar.
+        return None
+    stated = normalized_lag(int(window.total_seconds()))
+    found = sorted(set(ticks(entry.cron, tz, start - window, end + window)))
+    # From the last tick before the year starts, else from its start: a gap
+    # before the first tick, between two, and after the last are each judged.
+    previous = max((t for t in found if t <= start), default=start)
+    for tick in found:
+        if tick <= start:
+            continue
+        if tick - previous > window:
             gap = int((tick - previous).total_seconds())
             return {
                 "policy": "materialized_within",
-                "day": _local_day(tick, tz).isoformat(),
+                # The day the window passes, not the day of the late tick.
+                "day": _local_day(previous + window, tz).isoformat(),
                 "detail": (
                     f"{normalized_lag(gap)} between two ticks, longer than its "
-                    f"fail_window of {normalized_lag(int(window.total_seconds()))}"
+                    f"fail_window of {stated}"
                 ),
             }
         previous = tick
-    if previous is None or previous <= start:
+        if previous > end:
+            return None
+    if previous <= start:
         return {
             "policy": "materialized_within",
             "day": _local_day(start, tz).isoformat(),
             "detail": "its cron does not tick in the coming year",
         }
-    return None
+    return {
+        "policy": "materialized_within",
+        "day": _local_day(previous + window, tz).isoformat(),
+        "detail": (
+            f"no tick in the {stated} after the one at "
+            f"{_local_clock(previous, tz)} {tz} on "
+            f"{_local_day(previous, tz).isoformat()}"
+        ),
+    }
 
 
 def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[datetime]:
