@@ -906,8 +906,9 @@ check of an asset) records no evaluation in it. So:
 - a monitor is held out by either mark: one left in the materialization at
   dbt's default severity would fail that `dbt build` and have dbt skip the
   children in it, whatever Dagster's `blocking` says;
-- a tag rendered from a template is read as dbt rendered it for the target the
-  component loaded on;
+- a tag written as a template is read as written: dbt 1.12 renders no
+  template in a test's tags, on any target, so the component and the plan both
+  read it as no cadence tag, and the test runs in the materialization;
 - a test that is not an asset check (a unit test, a singular test reading more
   than one model with no `meta.dagster.ref`, a source's test while source tests
   are not checks) stays where dbt runs it whatever its tags, since a job of
@@ -931,9 +932,12 @@ operator reaches models: whatever else the `select` reaches (a model, a seed, a
 snapshot, a test the materialization runs, a test that is not a check) is left
 out and counted, so a job never materializes anything, and dagster-dbt runs it
 as `dbt build` over those tests alone. A job that reaches no held-out check is
-not built, nor its schedule, and the load logs it. A cron that never fires (`0
-3 31 2 *`) is built and logged. A name Dagster refuses refuses the load, naming
-the job. The graph file records the split under `scheduled_checks`: each
+not built, nor its schedule, and the load logs it. A cron naming no day that
+exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job,
+since Dagster refuses a schedule on the 30th or 31st of February; one naming a
+day that exists with no tick in the coming year (`0 3 29 2 *`) is built and
+logged as never firing. A name Dagster refuses refuses the load, naming the
+job. The graph file records the split under `scheduled_checks`: each
 held-out check and the jobs it is in, `unscheduled` (held out and reached by no
 job: a monitor carrying the marker alone, or anything a hand-edited `select`
 dropped), `not_checks`, and per job its tests, what it left out and whether it
@@ -968,10 +972,10 @@ schedule file reads neither.
 `unchanged`, `hand_edit_stands`, `hand_removal_stands`, `hand_added`,
 `left_behind`), its next three ticks in its zone, the most runs one day of the
 coming year holds (`runs_per_day`) and `never_fires`, with a warning for a cron
-that never ticks. The derived job also carries `tests`, the held-out tests the
-YAML as the plan leaves it lists for it (read as written, so a tag rendered
-from a template is not counted), `unscheduled` for a monitor its `select` does
-not reach, and its price.
+that never ticks in it. A `scheduled_checks_cron` naming no day that exists
+refuses the plan, naming the setting. The derived job also carries `tests`, the held-out tests the
+YAML as the plan leaves it lists for it, `unscheduled` for a monitor its
+`select` does not reach, and its price.
 
 **The price.** Dagster runs the job on its cron, so the plan prices it per day
 before it is approved: each test's per-run estimate from `test_cost`

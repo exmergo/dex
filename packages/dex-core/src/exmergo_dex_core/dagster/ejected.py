@@ -555,10 +555,12 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
             for unique_id in held
         )
     )
+    # A unit test sits apart from the nodes, under `unit_tests`.
+    tests = {**nodes, **(manifest.get("unit_tests") or {})}
     not_checks = tuple(
         sorted(
             unique_id
-            for unique_id, node in nodes.items()
+            for unique_id, node in tests.items()
             if node.get("resource_type") in ("test", "unit_test")
             and unique_id not in checks
             and held_out(node)
@@ -635,8 +637,10 @@ def build_jobs(
         for unique_id in reached:
             if unique_id in where.held_out:
                 continue
-            node = nodes.get(unique_id) or (manifest.get("sources") or {}).get(
-                unique_id
+            node = (
+                nodes.get(unique_id)
+                or (manifest.get("unit_tests") or {}).get(unique_id)
+                or (manifest.get("sources") or {}).get(unique_id)
             )
             kind = str((node or {}).get("resource_type") or "other")
             if kind in ("test", "unit_test"):

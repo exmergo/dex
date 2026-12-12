@@ -28,6 +28,8 @@ a ``jobs:`` entry's job whose ``select`` reaches it. So:
   materialization, though dbt's own ``tag:`` selection matches it in any case;
 - a model's own tags (on the model, or a folder's ``+tags``) never move its
   tests: dbt gives a test only the tags written on the test;
+- a tag written as a template is read as written, since dbt 1.12 renders no
+  template in a test's tags, on any target;
 - a test that is not an asset check (a unit test, a singular test reading more
   than one model with no ``meta.dagster.ref``, a source's test where source
   tests are not checks) stays where dbt runs it, whatever its tags, since a job
@@ -66,6 +68,7 @@ __all__ = [
     "SCHEDULED_CHECKS_JOB",
     "blocks",
     "held_out",
+    "impossible_day",
     "is_monitor",
     "next_ticks",
     "own_tags",
@@ -148,6 +151,34 @@ def next_ticks(cron: str, tz: str, now: datetime, count: int = 3) -> list[str]:
         if len(out) == count:
             break
     return out
+
+
+#: The longest each month runs, February in a leap year.
+_MONTH_DAYS = {1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30, 7: 31, 8: 31, 9: 30, 10: 31,
+               11: 30, 12: 31}
+
+
+def impossible_day(cron: str) -> str | None:
+    """Why ``cron`` names no day that exists, or ``None``: a day of the month no
+    month it names has (``0 3 31 2 *``, ``0 3 31 4,6 *``), with the day of the
+    week a bare ``*`` (a restricted one fires on its weekdays). Dagster refuses
+    a schedule on the 30th or 31st of February when the code location loads; a
+    cron that names a day that exists but has no tick in the coming year (``0 3
+    29 2 *``) is built, and said to never fire."""
+
+    from .transform.orchestration_schedule_view import _CRON_FIELDS, _field
+
+    fields = cron.split()
+    if len(fields) != 5 or fields[2] == "*" or fields[4] != "*":
+        return None
+    days = _field(fields[2], *_CRON_FIELDS[2])
+    months = _field(fields[3], *_CRON_FIELDS[3])
+    if any(day <= _MONTH_DAYS[month] for day in days for month in months):
+        return None
+    return (
+        f"'{cron}' names no day that exists (day {fields[2]} of month "
+        f"{fields[3]}), so it never fires, and Dagster refuses a schedule on it"
+    )
 
 
 def runs_per_day(cron: str, tz: str, now: datetime) -> int:

@@ -722,6 +722,12 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
                 f"{SCHEDULE_FILE}: {label}: `select` is empty; name what the job "
                 "runs (for example 'tag:dex_scheduled')"
             )
+        cron = _cron(label, "cron", item["cron"])
+        from .check_cadence import impossible_day
+
+        never = impossible_day(cron)
+        if never is not None:
+            raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: cron {never}")
         tz = _tz(label, "tz", item["tz"])
         listed = _listed_zone_problem(tz)
         if listed is not None:
@@ -729,7 +735,7 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
         found.append(
             Job(
                 name=name,
-                cron=_cron(label, "cron", item["cron"]),
+                cron=cron,
                 tz=tz,
                 select=item["select"],
                 text=text,

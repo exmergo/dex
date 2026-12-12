@@ -202,6 +202,10 @@ def _file(jobs: str) -> str:
             "written twice",
         ),
         ('jobs:\n  - {name: n, cron: "0 3 * *", tz: UTC, select: x}\n', "cron"),
+        (
+            'jobs:\n  - {name: n, cron: "0 3 31 2 *", tz: UTC, select: x}\n',
+            "names no day that exists",
+        ),
     ],
 )
 def test_a_jobs_entry_the_reader_refuses(jobs, says):
@@ -498,13 +502,30 @@ def test_with_orchestration_off_no_job_is_derived(tmp_path, monkeypatch):
     assert not (root / SCHEDULE).exists()
 
 
-def test_a_cron_that_never_fires_is_reported(tmp_path, monkeypatch):
+def test_a_cron_with_no_tick_in_the_coming_year_is_reported(tmp_path, monkeypatch):
+    # 29 February exists, and the year from the pinned clock holds none.
     pin_clock(monkeypatch)
-    root = _repo(tmp_path, scheduled_checks_cron="0 3 31 2 *")
+    root = _repo(tmp_path, scheduled_checks_cron="0 3 29 2 *")
     result = plan(root, sql("stg_a", "select 2 as id\n"))
     row = _jobs(result)[JOB.name]
     assert row["never_fires"] is True and row["next_ticks"] == []
     assert any("never fires" in w for w in result.warnings)
+
+
+def test_a_scheduled_checks_cron_naming_no_day_that_exists_refuses_the_plan(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform.plans import PlanError
+
+    pin_clock(monkeypatch)
+    root = _repo(tmp_path, scheduled_checks_cron="0 3 31 2 *")
+    with pytest.raises(PlanError) as raised:
+        plan(root, sql("stg_a", "select 2 as id\n"))
+    assert "orchestration.scheduled_checks_cron" in str(raised.value)
+    assert "Dagster refuses" in str(raised.value)
+    # The pair: a day that exists in some month it names is planned.
+    _set(root, scheduled_checks_cron="0 3 31 1,2 *")
+    assert _jobs(plan(root, sql("stg_a", "select 2 as id\n")))[JOB.name]
 
 
 # --- the price ------------------------------------------------------------------

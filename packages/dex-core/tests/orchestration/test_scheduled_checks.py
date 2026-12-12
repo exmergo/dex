@@ -75,7 +75,6 @@ HELD_OUT = {
     TAG_ONLY,
     MONITOR_AT_ERROR,
     MARKER_ONLY,
-    TEMPLATED,
 }
 #: The held-out tests the job's select reaches: a monitor by its tag.
 IN_JOB = HELD_OUT - {MARKER_ONLY}
@@ -85,6 +84,8 @@ IN_MATERIALIZATION = {
     EVERY_RUN_TEST,
     DUPLICATED_KEY_TEST,
     "not_null_stg_order_items_order_item_id",
+    # dbt keeps a templated tag as written, so it is no cadence tag.
+    TEMPLATED,
 }
 #: Tagged dex_scheduled, and not a check: stay where dbt runs them.
 NOT_CHECKS = {UNIT_SCHEDULED, SINGULAR_SCHEDULED, SOURCE_SCHEDULED}
@@ -252,15 +253,20 @@ def test_a_test_that_is_not_a_check_stays_where_dbt_runs_it(cadenced):
     assert _names(split["unscheduled"]) == {MARKER_ONLY}
 
 
-def test_a_tag_rendered_on_the_deployment_target_is_read_as_rendered(cadenced):
+def test_a_templated_tag_is_read_alike_by_the_component_and_the_plan(cadenced):
     from exmergo_dex_core.transform.orchestration_jobs_plan import held_out_tests
 
-    fixture, _ = cadenced
+    fixture, definitions = cadenced
+    # dbt 1.12 renders no template in a test's tags, on any target: the
+    # manifest the component's own load parsed holds it as written.
     held = _names(h["unique_id"] for h in _split(fixture)["held_out"])
-    assert TEMPLATED in held
-    # The plan reads the YAML as written, so it counts the template as no tag.
+    assert TEMPLATED not in held
+    assert TEMPLATED in _check_specs(definitions)
     files = {STAGING_YML: (fixture.dbt_dir / STAGING_YML).read_text(encoding="utf-8")}
     assert TEMPLATED not in {t["test"] for t in held_out_tests(files)}
+    # The pair: a plain dex_scheduled tag on the same file is held out by both.
+    assert SCHEDULED_PASSES in held
+    assert SCHEDULED_PASSES in {t["test"] for t in held_out_tests(files)}
 
 
 # --- the job and its schedule ---------------------------------------------------
@@ -339,14 +345,31 @@ def test_a_hand_job_runs_what_its_select_reaches_and_the_rest_is_said(built, tmp
     )
 
 
-def test_a_cron_that_never_fires_is_built_and_recorded(built, tmp_path):
+def test_a_cron_naming_no_day_that_exists_refuses_the_load(built, tmp_path):
     fixture = _copy(built("cadenced"), tmp_path)
     _with_jobs(fixture, _job("never", "tag:dex_scheduled", "0 3 31 2 *"))
+    with pytest.raises(FixtureLoadError) as raised:
+        load_definitions(fixture)
+    assert "job never" in str(raised.value)
+    assert "names no day that exists" in str(raised.value)
+
+
+def test_a_cron_on_a_day_that_exists_is_built_and_its_next_tick_recorded(
+    built, tmp_path
+):
+    from exmergo_dex_core.check_cadence import runs_per_day
+
+    fixture = _copy(built("cadenced"), tmp_path)
+    _with_jobs(fixture, _job("leap", "tag:dex_scheduled", "0 3 29 2 *"))
     definitions = load_definitions(fixture)
-    schedule = definitions.resolve_schedule_def("never_schedule")
-    assert schedule.cron_schedule == "0 3 31 2 *"
+    assert definitions.resolve_schedule_def("leap_schedule").cron_schedule == (
+        "0 3 29 2 *"
+    )
     (record,) = _split(fixture)["jobs"]
-    assert record["never_fires"] is True
+    # Whether the coming year holds a 29 February depends on today.
+    assert record["never_fires"] is (
+        runs_per_day("0 3 29 2 *", "UTC", datetime.now(UTC)) == 0
+    )
 
 
 def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):

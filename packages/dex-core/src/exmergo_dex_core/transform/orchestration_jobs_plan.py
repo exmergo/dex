@@ -136,7 +136,13 @@ def derived_job(engine: Any) -> DerivedJob:
     """The job ``.dex/config.yml`` gives. The zone is the one the schedule's
     settings already checked (:func:`.orchestration_schedule_plan._settings`)."""
 
+    from ..check_cadence import impossible_day
+    from .plans import PlanError
+
     orchestration = engine.config.orchestration
+    never = impossible_day(orchestration.scheduled_checks_cron)
+    if never is not None:
+        raise PlanError(f"orchestration.scheduled_checks_cron: {never}")
     return DerivedJob(
         name=SCHEDULED_CHECKS_JOB,
         cron=orchestration.scheduled_checks_cron,
@@ -478,8 +484,8 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
     """Each held-out test the YAML of ``files`` lists: a model's, seed's or
     snapshot's (``model`` names it), and a singular test's properties (no
     ``model``). Read with :mod:`~exmergo_dex_core.check_cadence`'s rule on the
-    test's own tags, as written: a tag dbt renders from a template is read as
-    its template, where the component reads what its own parse rendered."""
+    test's own tags, as written, as dbt keeps them in the manifest the
+    component reads (dbt 1.12 renders no template in a test's tags)."""
 
     found: list[dict[str, Any]] = []
     for path in sorted(files):
