@@ -1592,6 +1592,18 @@ def test_a_store_naming_its_variable_plans_and_shows_its_diff(repo):
     assert "DEX_STORE_PW" in json.dumps(planned.diffs)
 
 
+@pytest.mark.parametrize(
+    "backend", ["tenant+eu", "tenant@eu", "a++b", "tenant+", " \ttenant@eu\t "]
+)
+def test_a_registered_store_name_plans_and_shows_its_diff(repo, backend):
+    document = yaml.safe_load(DEX_DEFS)
+    document["attributes"]["store"] = {"backend": backend}
+    content = yaml.safe_dump(document, sort_keys=False)
+    planned = _plan(repo, _edit(DEFS, content))
+    assert planned.paths == [DEFS]
+    assert backend.strip() in planned.diffs[0]["unified"]
+
+
 def test_a_credential_written_after_planning_refuses_the_apply(repo):
     (repo / DEFS).parent.mkdir(parents=True)
     (repo / DEFS).write_text(DEX_DEFS, encoding="utf-8")

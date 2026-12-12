@@ -1052,8 +1052,12 @@ attributes:
 
 `store` names a backend dex ships (`filesystem`, `sqlite`), a dotted path, or
 one an installed plug-in registers; left out, it is the repository's
-`cache.backend`. A plug-in backend whose secret lives in the environment names
-the variable with an option ending in `_env`, for example
+`cache.backend`. `store.backend` accepts nonempty colon-free registered
+identifiers such as `tenant+eu`, `tenant@eu`, `a++b` and `tenant+`, with
+surrounding whitespace stripped. A colon requires the `module:attribute` form.
+The component refuses connection strings. A plug-in backend whose
+secret lives in the environment names the variable with an option ending in
+`_env`, for example
 `{backend: <plug-in>, dsn_env: DEX_STORE_DSN}`; the `[dagster]` extra ships no
 such backend.
 
