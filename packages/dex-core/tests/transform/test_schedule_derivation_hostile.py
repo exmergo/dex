@@ -1572,3 +1572,103 @@ def test_without_orchestration_vendor_the_scaffolds_schedule_is_not_derived(
     assert result.paths == ["models/schema.yml"]
     apply(root, result.plan_id)
     assert schedule_text(root) == EMPTY_SCHEDULE
+
+
+@pytest.mark.parametrize("column", ["loaded_😀", "loaded_é"])
+def test_non_bmp_and_unicode_column_names_round_trip(tmp_path, monkeypatch, column):
+    pin_clock(monkeypatch)
+    sources = (
+        f"version: 2\nsources:\n  - name: shop\n    loaded_at_field: {column}\n"
+        "    tables:\n      - name: orders\n"
+    )
+    root = repo(
+        tmp_path,
+        {"stg_o": "select * from {{ source('shop', 'orders') }}\n"},
+        sources=sources,
+    )
+    result = plan(
+        root,
+        sql("stg_o", "select *, 1 as one from {{ source('shop', 'orders') }}\n"),
+    )
+    reported = _entries(result)["shop.orders"]["probe"]["column"]
+    assert reported == column
+    apply(root, result.plan_id)
+    loaded = load_schedule(schedule_text(root))
+    source_entry = next(e for e in loaded.entries if e.name == "shop.orders")
+    assert source_entry.probe is not None
+    assert source_entry.probe.column == column
+
+
+def test_empty_entries_inline_list_keeps_trailing_comment(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg_a": "select 1 as id\n"})
+    (root / SCHEDULE).write_text(
+        "version: 1\nentries: [] # keep\njobs: []\n", encoding="utf-8", newline="\n"
+    )
+    apply(root, plan(root, sql("stg_a", "select 2 as id\n")).plan_id)
+    text = schedule_text(root)
+    assert "entries: # keep\n" in text
+    assert "[]" not in text.split("jobs:")[0]
+    assert [e.name for e in load_schedule(text).entries] == ["stg_a"]
+    assert text.endswith("jobs: []\n")
+
+
+@pytest.mark.parametrize(
+    ("schedule_doc", "expected_header", "expected_tail"),
+    [
+        (
+            "version: 1\nentries: []# keep\njobs: []\n",
+            "entries: # keep\n",
+            "jobs: []\n",
+        ),
+        (
+            "\ufeffentries: []\nversion: 1\njobs: []\n",
+            "\ufeffentries:\n",
+            "jobs: []\n",
+        ),
+        (
+            "version: 1\njobs: &empty []\nentries: *empty # keep\n",
+            "entries: # keep\n",
+            None,
+        ),
+    ],
+)
+def test_empty_entries_edge_cases_bom_no_space_comment_and_alias(
+    tmp_path, monkeypatch, schedule_doc, expected_header, expected_tail
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg_a": "select 1 as id\n"})
+    (root / SCHEDULE).write_text(schedule_doc, encoding="utf-8", newline="\n")
+    apply(root, plan(root, sql("stg_a", "select 2 as id\n")).plan_id)
+    text = schedule_text(root)
+    assert expected_header in text
+    assert [e.name for e in load_schedule(text).entries] == ["stg_a"]
+    if expected_tail is not None:
+        assert text.endswith(expected_tail)
+    else:
+        assert "jobs: &empty []\n" in text
+        assert "*empty" not in text
+
+
+@pytest.mark.parametrize(
+    ("entries_block", "expected_header"),
+    [
+        ("entries:\n  []\n", "entries:\n"),
+        ("entries: # keep\n  []\n", "entries: # keep\n"),
+        ("entries:\n  [\n  ]\n", "entries:\n"),
+    ],
+)
+def test_empty_entries_on_own_line_gains_entry_and_parses(
+    tmp_path, monkeypatch, entries_block, expected_header
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg_a": "select 1 as id\n"})
+    (root / SCHEDULE).write_text(
+        f"version: 1\n{entries_block}jobs: []\n", encoding="utf-8", newline="\n"
+    )
+    apply(root, plan(root, sql("stg_a", "select 2 as id\n")).plan_id)
+    text = schedule_text(root)
+    assert expected_header in text
+    assert "[]" not in text.split("jobs:")[0]
+    assert [e.name for e in load_schedule(text).entries] == ["stg_a"]
+    assert text.endswith("jobs: []\n")
