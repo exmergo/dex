@@ -419,7 +419,13 @@ def test_a_team_defs_file_that_raises_is_refused_naming_the_file(built, tmp_path
     plan_id = _orchestration_plan(fixture)
     _team_defs(fixture, "raise RuntimeError('the team file broke')\n")
     message = _load_refusal(fixture, plan_id)
-    assert "team_assets" in message
+    assert "RuntimeError at src/dex_orchestration/defs/team/team_assets.py line 1" in (
+        message
+    )
+    # The file's own words may carry anything it holds: withheld, as the
+    # plan's load check withholds them.
+    assert "the team file broke" not in message
+    assert "withheld" in message
     assert _nothing_built(fixture)
 
 

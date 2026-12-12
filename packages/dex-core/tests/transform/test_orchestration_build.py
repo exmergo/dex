@@ -538,3 +538,62 @@ def test_a_build_through_dagster_says_it_ran_in_dev_build():
 def test_every_other_build_carries_no_orchestration_key():
     completion = summarize_completion(_evidence({"model.p.a": "success"}), None)
     assert "orchestration" not in completion.data()
+
+
+# --- the price -----------------------------------------------------------------------
+
+_OVER_CEILING = """\
+import json, sys
+from pathlib import Path
+from exmergo_dex_core.envelope import Paradigm
+from exmergo_dex_core.transform import orchestration_build as ob
+from exmergo_dex_core.transform.build import build
+
+project = Path(sys.argv[1])
+paradigm = Paradigm(sys.argv[2])
+estimate = float(sys.argv[3])
+orchestrated = ob.OrchestratedBuild(
+    orchestration_dir=project, orchestration_path="o", project_dir=project,
+    edited=["a"], scheduled=[],
+)
+runner = orchestrated.runner(
+    connector="bigquery", paradigm=paradigm, ceiling=1e9, cwd=project
+)
+try:
+    build(
+        project, target="dev", paradigm=paradigm, connector="bigquery",
+        estimate=estimate, ceiling=1e9, confirmed=True, runner=runner,
+    )
+    outcome = "ran"
+except Exception as error:
+    outcome = type(error).__name__ + ": " + str(error)
+print(json.dumps({
+    "outcome": outcome,
+    "dagster": sorted(m for m in sys.modules if m.split(".")[0].startswith("dagster")),
+}))
+"""
+
+
+def test_over_the_ceiling_a_billed_build_is_refused_before_dagster_is_imported(
+    tmp_path,
+):
+    import sys
+
+    (tmp_path / "dbt_project.yml").write_text(
+        "name: p\nversion: '1'\nprofile: p\n", encoding="utf-8"
+    )
+    script = tmp_path / "over_ceiling.py"
+    script.write_text(_OVER_CEILING, encoding="utf-8")
+    done = subprocess.run(  # noqa: S603 - this interpreter, a script it wrote
+        [sys.executable, str(script), str(tmp_path), "bytes_scanned", "5e12"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout.strip().splitlines()[-1])
+    assert found["outcome"].startswith("OverCeilingError"), found
+    # The ceiling and the connector's paradigm, where the refusal names them.
+    assert "the ceiling 1000000000.0 (bytes_scanned)" in found["outcome"]
+    assert found["dagster"] == []

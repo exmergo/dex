@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import DexError
+from ..transform.orchestration_build import DevBuildLoadError
 from .component import (
     DEV_BUILD,
     LOAD_MODE_METADATA_KEY,
@@ -62,11 +63,6 @@ __all__ = [
 _DBT_COMMAND = "build"
 #: The run's console logger, held above everything it logs.
 _QUIET = {"log_level": "CRITICAL"}
-
-
-class DevBuildLoadError(DexError):
-    """The code location did not load in ``dev_build``: the reason, with no
-    traceback."""
 
 
 @dataclass
@@ -154,11 +150,12 @@ def _root_module(orchestration_dir: Path) -> str | None:
 
 
 def _reason(error: BaseException, orchestration_dir: Path) -> str:
-    """The innermost message that says what was wrong, without a traceback:
-    a component tree wraps the component's own refusal in errors that only
-    say where. A Dex refusal is taken as it stands; anything else names the
-    last file of the project it was raised from, relative to the project,
-    with its line."""
+    """What was wrong, without a traceback.
+
+    A component tree wraps the component's own refusal in errors that only say
+    where, so the chain is read for it: a Dex refusal is taken as it stands, a
+    duplicate asset key is named, and anything else is its type and the last
+    file of the project it was raised from, its message withheld."""
 
     chain: list[BaseException] = []
     seen: BaseException | None = error
@@ -168,12 +165,18 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
     for found in chain:
         if isinstance(found, DexError):
             return str(found)
-    innermost = chain[-1]
-    text = str(innermost).strip().splitlines()
-    first = text[0] if text else ""
-    reason = f"{type(innermost).__name__}: {first}"[:400]
+    duplicated = next((k for k in map(_duplicate_key, chain) if k), None)
+    if duplicated is not None:
+        return f"duplicate asset key {duplicated}"
+    kind = type(chain[-1]).__name__
     where = _raised_in(chain, orchestration_dir)
-    return f"{where}: {reason}" if where else reason
+    # As the plan's load check reads a team's file (#1724): its message may
+    # carry anything the file holds, so only its type and place are said.
+    withheld = (
+        "its message is withheld, since it comes from the code location's own "
+        "files: run `dg check defs` there to read it"
+    )
+    return f"{kind} at {where}; {withheld}" if where else f"{kind}; {withheld}"
 
 
 def _raised_in(chain: Sequence[BaseException], orchestration_dir: Path) -> str | None:
@@ -191,7 +194,7 @@ def _raised_in(chain: Sequence[BaseException], orchestration_dir: Path) -> str |
             except (OSError, ValueError):
                 continue
             if path.is_relative_to(root):
-                found = f"{path.relative_to(root).as_posix()}:{frame.lineno}"
+                found = f"{path.relative_to(root).as_posix()} line {frame.lineno}"
         if found is not None:
             return found
     return None

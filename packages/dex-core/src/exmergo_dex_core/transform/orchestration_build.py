@@ -53,11 +53,12 @@ from typing import Any
 
 import yaml
 
-from ..errors import RequestError
+from ..errors import DexError, RequestError
 from .plans import EditKind, EditOp
 
 __all__ = [
     "MODE",
+    "DevBuildLoadError",
     "OrchestratedBuild",
     "OrchestrationBuildError",
     "completion_input",
@@ -83,6 +84,14 @@ class OrchestrationBuildError(RequestError):
     """A build through Dagster refused before anything was built."""
 
 
+class DevBuildLoadError(DexError):
+    """The code location did not load in ``dev_build``: the component's own
+    refusal, or the type and place of what a project file raised, with no
+    traceback. Raised by :mod:`exmergo_dex_core.dagster.dev_build`; defined
+    here, where nothing imports Dagster, so a caller can catch it on any
+    install."""
+
+
 # --- which plans -------------------------------------------------------------------
 
 
@@ -103,7 +112,8 @@ def _plan_edits(
 def takes_dagster_path(config: Any, edits: Sequence[Any] | None) -> bool:
     """Whether a build for a plan with ``edits`` goes through Dagster."""
 
-    if not edits or not config.orchestration.enabled:
+    orchestration = getattr(config, "orchestration", None)
+    if not edits or not getattr(orchestration, "enabled", False):
         return False
     return any(getattr(e, "kind", None) is EditKind.ORCHESTRATION_YML for e in edits)
 
@@ -516,6 +526,9 @@ def prepare(
     from .build import assert_dev_target
     from .evidence import required_nodes
 
+    if not for_plan and for_plan_document is None:
+        # No plan named: nothing says the build is for an orchestration change.
+        return None
     config = engine.config
     edits = None
     with contextlib.suppress(Exception):
