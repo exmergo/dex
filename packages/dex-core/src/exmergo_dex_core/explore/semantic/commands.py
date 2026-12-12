@@ -18,7 +18,13 @@ packaging suite installs `[semantic-api]` alone and asserts sqlglot is absent.
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Any
+import contextlib
+import functools
+import io
+import logging
+import threading
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ... import envelope as env
 from ...results import to_envelope
@@ -27,7 +33,98 @@ from ..results import SemanticListResult, SemanticQueryResult, SemanticValuesRes
 if TYPE_CHECKING:
     from ...engine import DexEngine
 
+_ResultT = TypeVar("_ResultT")
 
+
+class _LibraryLogHandler(logging.Handler):
+    """Collect a library's warning records instead of letting them print."""
+
+    def __init__(self, sink: list[str]) -> None:
+        super().__init__(level=logging.WARNING)
+        self._sink = sink
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return
+        if message:
+            self._sink.append(message)
+
+
+def _capture_library_output(call: Callable[[], _ResultT]) -> tuple[_ResultT, list[str]]:
+    """Run ``call`` with library stdout and logging captured.
+
+    MetricFlow writes warnings such as ``fix_proxy_metrics``'s through
+    ``logging`` and, depending on how the host configured logging, that can land
+    on stdout ahead of the JSON envelope. The envelope is the only thing stdout
+    may carry, so the command runs with stdout redirected and the root logger
+    wired to a collecting handler, and every collected line rides back under
+    ``warnings`` (issue #1861).
+    """
+
+    with _capture_lock:
+        stream = io.StringIO()
+        records: list[str] = []
+        handler = _LibraryLogHandler(records)
+        root = logging.getLogger()
+        previous_handlers = root.handlers[:]
+        previous_level = root.level
+        root.handlers = [handler]
+        if previous_level == logging.NOTSET or previous_level > logging.WARNING:
+            root.setLevel(logging.WARNING)
+        try:
+            with contextlib.redirect_stdout(stream):
+                result = call()
+        except Exception as e:
+            # Capture messages before re-raising; the finally block below
+            # will still restore global state, but messages gathered so far
+            # are available to callers.
+            raise
+        finally:
+            root.handlers = previous_handlers
+            root.setLevel(previous_level)
+
+        messages: list[str] = []
+        for line in stream.getvalue().splitlines():
+            line = line.strip()
+            if line:
+                messages.append(line)
+        messages.extend(records)
+        unique: list[str] = []
+        for message in messages:
+            if message not in unique:
+                unique.append(message)
+        return result, unique
+
+
+def _captures_library_output(func: Callable[..., _ResultT]) -> Callable[..., _ResultT]:
+    """Decorate an ``explore semantic`` handler with output capture.
+
+    All three handlers go through this rather than only the CLI shim, so a
+    library caller sees the same warnings the envelope carries and no call site
+    can forget the rule.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> _ResultT:
+        messages: list[str] = []
+        try:
+            result, messages = _capture_library_output(lambda: func(*args, **kwargs))
+        except Exception as exc:
+            # Attach captured messages to the exception so callers can
+            # carry them through the exception-to-envelope path (issue #1861).
+            exc.messages = messages
+            raise
+        for message in messages:
+            if message not in result.warnings:
+                result.warnings.append(message)
+        return result
+
+    return wrapper
+
+
+@_captures_library_output
 def semantic_list(
     engine: DexEngine,
     *,
@@ -222,6 +319,7 @@ def _disclosed(backend: Any, result: Any) -> Any:
     return result
 
 
+@_captures_library_output
 def semantic_values(
     engine: DexEngine,
     dimension: str,
@@ -252,6 +350,7 @@ def semantic_values(
     )
 
 
+@_captures_library_output
 def semantic_query(
     engine: DexEngine,
     metrics: list[str],
@@ -394,4 +493,7 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             )
         )
     except SemanticBackendError as exc:
-        return env.error_for(exc)
+        envelope = env.error_for(exc)
+        if hasattr(exc, "messages") and exc.messages:
+            envelope.warnings.extend(exc.messages)
+        return envelope
