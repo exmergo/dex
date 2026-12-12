@@ -287,7 +287,14 @@ def measure_fractions(
 
     sql = _transpile_probe(probe_sql(identifier, candidate), adapter.dialect)
     result = adapter.run_query(sql, max_rows=1, timeout_seconds=timeout_seconds)
-    values = dict(zip(result.columns, result.cells[0], strict=True))
+    # The probe's aliases are authored lower case, but some connectors fold
+    # unquoted result columns to upper case. Normalize once here so both the
+    # counts and the #1862 accumulation evidence survive the round trip: a
+    # missing evidence field would silently restore the old verdict.
+    values = {
+        str(column).lower(): value
+        for column, value in zip(result.columns, result.cells[0], strict=True)
+    }
     fractions: dict[str, CumulativeFraction] = {}
     for i, measure in enumerate(candidate.measures):
         obs = int(values[f"obs_{i}"] or 0)

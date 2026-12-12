@@ -315,6 +315,27 @@ def test_measure_fractions_omits_a_measure_with_zero_observations():
     )
 
 
+def test_measure_fractions_reads_case_folded_probe_columns():
+    """Connectors that fold unquoted result aliases to upper case still carry
+    the #1862 accumulation evidence: without normalizing the names, the
+    evidence would silently read as unknown and the old false-positive verdict
+    would come back for the same data."""
+
+    candidate = CumulativeCandidate("account_id", "snapshot_date", ["balance"])
+    adapter = _StubAdapter(
+        columns=["OBS_0", "DEC_0", "INC_0", "MAX_INC_0", "MAX_DISTINCT_0"],
+        row=[100, 0, 100, 40, 41],
+    )
+    fractions = measure_fractions(adapter, "db.main.balances", candidate)
+    assert fractions["balance"] == CumulativeFraction(
+        0.0,
+        100,
+        increases=100,
+        max_distinct_per_entity=41,
+        max_increases_per_entity=40,
+    )
+
+
 @pytest.mark.parametrize(
     ("fraction", "observations", "expect_note"),
     [
