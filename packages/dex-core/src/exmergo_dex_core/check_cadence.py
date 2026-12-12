@@ -9,11 +9,18 @@ rule to say what the scheduled-checks job holds. No Dagster import.
 
 **Where a test runs.** A dbt test that is an asset check of the component runs
 inside each materializing ``dbt build`` of its asset, as dbt runs it today,
-unless it is *held out*: its own tags (the test node's ``tags`` and
-``config.tags``, as written, case-sensitive, the way
-:func:`~exmergo_dex_core.generated_tests.is_generated` reads a cadence tag) hold
-``dex_monitor``, or hold ``dex_scheduled`` and not ``dex_every_run``. A held-out
-test runs only in a ``jobs:`` entry's job whose ``select`` reaches it. So:
+unless it is *held out*: it is a monitor (:func:`is_monitor`), or its own tags
+(the test node's ``tags`` and ``config.tags``, as written, case-sensitive, the
+way :func:`~exmergo_dex_core.generated_tests.is_generated` reads a cadence tag)
+hold ``dex_scheduled`` and not ``dex_every_run``. A held-out test runs only in
+a ``jobs:`` entry's job whose ``select`` reaches it. So:
+
+- a monitor is held out by either mark, since one left in the materialization
+  at dbt's default severity would fail that ``dbt build`` and have dbt skip the
+  children in it, whatever Dagster's ``blocking`` says; the derived job's
+  ``select`` reaches a monitor by its tag, so a monitor carrying only the
+  marker is reached by no derived job, and the component lists it as
+  ``unscheduled``;
 
 - a test carrying both cadence tags runs in the materialization, the place
   where a failure stops a child;
@@ -113,10 +120,10 @@ def is_monitor(node: Mapping[str, Any]) -> bool:
 
 def held_out(node: Mapping[str, Any]) -> bool:
     """Whether the test is held out of every materialization, to run only in a
-    job: the ``dex_monitor`` tag, or ``dex_scheduled`` without ``dex_every_run``."""
+    job: a monitor, or ``dex_scheduled`` without ``dex_every_run``."""
 
     tags = own_tags(node)
-    return MONITOR_TAG in tags or (SCHEDULED in tags and EVERY_RUN not in tags)
+    return is_monitor(node) or (SCHEDULED in tags and EVERY_RUN not in tags)
 
 
 def blocks(node: Mapping[str, Any]) -> bool:

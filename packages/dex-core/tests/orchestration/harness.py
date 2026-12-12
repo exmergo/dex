@@ -54,6 +54,8 @@ class CheckEvaluation:
     check: str
     passed: bool
     severity: str
+    #: Whether Dagster held the check as blocking when it evaluated (#1725).
+    blocking: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -191,10 +193,76 @@ def materialize(
                 check=evaluation.check_name,
                 passed=evaluation.passed,
                 severity=evaluation.severity.value,
+                blocking=getattr(evaluation, "blocking", None),
             )
             for evaluation in result.get_asset_check_evaluations()
         ),
     )
+
+
+def _result(result: Any) -> Materialization:
+    return Materialization(
+        run_id=result.run_id,
+        success=result.success,
+        materialized=tuple(
+            sorted(
+                event.asset_key.to_user_string()
+                for event in result.get_asset_materialization_events()
+                if event.asset_key is not None
+            )
+        ),
+        checks=tuple(
+            CheckEvaluation(
+                asset=evaluation.asset_key.to_user_string(),
+                check=evaluation.check_name,
+                passed=evaluation.passed,
+                severity=evaluation.severity.value,
+                blocking=getattr(evaluation, "blocking", None),
+            )
+            for evaluation in result.get_asset_check_evaluations()
+        ),
+    )
+
+
+def run_job(
+    definitions: dg.Definitions,
+    name: str,
+    instance: dg.DagsterInstance | None = None,
+) -> Materialization:
+    """Run the job ``name`` the definitions hold (#1725), on ``instance`` where
+    one is given, else on an ephemeral instance. A failing step does not raise."""
+
+    import dagster as dg
+
+    if instance is None:
+        with dg.DagsterInstance.ephemeral() as ephemeral:
+            return run_job(definitions, name, ephemeral)
+    job = definitions.resolve_job_def(name)
+    return _result(job.execute_in_process(instance=instance, raise_on_error=False))
+
+
+def run_results(root: Path) -> dict[Path, float]:
+    """Every ``run_results.json`` under ``root`` (the fixture, its component's
+    state copy of the dbt project included), with when it was written."""
+
+    return {path: path.stat().st_mtime for path in root.rglob("run_results.json")}
+
+
+def nodes_run(root: Path, before: dict[Path, float]) -> dict[str, str]:
+    """Each node dbt's own ``run_results.json`` lists for the invocations written
+    under ``root`` since ``before`` (:func:`run_results`), with its status: what
+    dbt ran, read from dbt, never from Dex's objects (#1725)."""
+
+    import json
+
+    found: dict[str, str] = {}
+    for path, written in run_results(root).items():
+        if before.get(path) == written:
+            continue
+        document = json.loads(path.read_text(encoding="utf-8"))
+        for result in document.get("results") or []:
+            found[str(result.get("unique_id"))] = str(result.get("status"))
+    return found
 
 
 @contextmanager

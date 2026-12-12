@@ -35,8 +35,9 @@ It needs no network and no credentials, by construction:
 | ``versioned`` | ``scheduled``, plus a versioned ``dim_customers`` and its consumer |
 | ``owned`` | ``scheduled``, plus ``meta.owner`` owners and ``group_by_folder`` |
 | ``packaged`` | ``scheduled``, keeping the demo's package; ``install_deps`` unset |
+| ``cadenced`` | ``scheduled``, plus held-out tests, a stand-in monitor and a job |
 
-The five ``scheduled`` variants load
+The ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
 dbt project, with ``order_item_lines`` reading ``stg_order_items`` so a blocking
 check has a child. ``prod`` is the deployment's target: the same warehouse as
@@ -583,6 +584,84 @@ def _owned(dbt: Files, orchestration: Files) -> None:
     orchestration[path] = _dump(document)
 
 
+#: The ``cadenced`` variant's tests (#1725): a generic test that fails where
+#: told to, and the tests it applies on ``stg_order_items`` and its child.
+ALWAYS_TEST = """\
+{% test always(model, fail=false) %}
+select 1 as failed from {{ model }} where {{ 'true' if fail else 'false' }}
+{% endtest %}
+"""
+SCHEDULED_FAILS = "scheduled_fails"
+SCHEDULED_PASSES = "scheduled_passes"
+SCHEDULED_WARNS = "scheduled_warns"
+BOTH_CADENCES = "both_cadences"
+EVERY_RUN_TEST = "every_run_passes"
+MONITOR_STAND_IN = "monitor_stand_in"
+MARKER_ONLY = "marker_only_monitor"
+TAG_ONLY = "tag_only_monitor"
+MONITOR_AT_ERROR = "monitor_at_error"
+CHILD_TEST = "child_every_run"
+SCHEDULED_JOB = "dex_scheduled_checks"
+_MARKER = {"dex": {"monitor": {"vendor": "elementary", "field": "columns.x.role"}}}
+
+
+def _always(name: str, *, fail: bool, **config: Any) -> dict[str, Any]:
+    return {"always": {"name": name, "arguments": {"fail": fail}, "config": config}}
+
+
+CADENCED_JOBS = """\
+jobs:
+  - name: dex_scheduled_checks
+    cron: "0 3 * * *"
+    tz: Europe/Rome
+    select: "tag:dex_scheduled tag:dex_monitor"
+"""
+
+
+def _cadenced(dbt: Files, orchestration: Files) -> None:
+    """``scheduled``, plus what the scheduled-checks split acts on (#1725): on
+    ``stg_order_items``, held-out tests that fail and pass, one at warn, one
+    carrying both cadences, an every-run one, and stand-in monitors (Dex's two
+    marks, either alone, and both with ``severity: error``), since the fixture
+    cannot install Elementary offline; ``order_item_lines`` tagged
+    ``dex_scheduled`` itself, with an untagged test of its own; and the job."""
+
+    _dex_component(dbt, orchestration)
+    dbt["tests/generic/always.sql"] = ALWAYS_TEST
+    document = yaml.safe_load(dbt[STAGING_YML])
+    (model,) = (m for m in document["models"] if m["name"] == "stg_order_items")
+    model["data_tests"] = [
+        _always(SCHEDULED_FAILS, fail=True, tags=["dex_scheduled"]),
+        _always(SCHEDULED_PASSES, fail=False, tags=["dex_scheduled"]),
+        _always(SCHEDULED_WARNS, fail=True, tags=["dex_scheduled"], severity="warn"),
+        _always(BOTH_CADENCES, fail=False, tags=["dex_every_run", "dex_scheduled"]),
+        _always(EVERY_RUN_TEST, fail=False, tags=["dex_every_run"]),
+        _always(MONITOR_STAND_IN, fail=True, tags=["dex_monitor"], meta=_MARKER),
+        _always(MARKER_ONLY, fail=True, meta=_MARKER),
+        _always(TAG_ONLY, fail=True, tags=["dex_monitor"]),
+        _always(
+            MONITOR_AT_ERROR,
+            fail=True,
+            tags=["dex_monitor"],
+            meta=_MARKER,
+            severity="error",
+        ),
+    ]
+    dbt[STAGING_YML] = "version: 2\n\n" + _dump({"models": document["models"]})
+    dbt[f"models/marts/_{CHILD_MODEL}.yml"] = "version: 2\n\n" + _dump(
+        {
+            "models": [
+                {
+                    "name": CHILD_MODEL,
+                    "config": {"tags": ["dex_scheduled"]},
+                    "data_tests": [_always(CHILD_TEST, fail=False)],
+                }
+            ]
+        }
+    )
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + CADENCED_JOBS
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -612,6 +691,11 @@ VARIANTS: tuple[Variant, ...] = (
         "packaged",
         "the Dex component over the demo with its package declared",
         _packaged,
+    ),
+    Variant(
+        "cadenced",
+        "the Dex component with held-out tests, monitors and a job",
+        _cadenced,
     ),
 )
 

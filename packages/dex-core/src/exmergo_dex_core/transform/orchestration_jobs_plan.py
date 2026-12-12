@@ -452,8 +452,20 @@ def report_jobs(
         None,
     )
     if derived is not None and files is not None:
-        tests = held_out_tests(files)
+        held = held_out_tests(files)
+        tests = [t for t in held if t["reached"]]
         derived["tests"] = len(tests)
+        unscheduled = sorted(t["test"] for t in held if not t["reached"])
+        if unscheduled:
+            # Held out of every materialization and reached by no derived
+            # select: a monitor carrying Dex's marker without its tag.
+            derived["unscheduled"] = unscheduled
+            warnings.append(
+                f"{len(unscheduled)} monitor(s) carry the meta.dex.monitor marker "
+                "without the dex_monitor tag, so every materialization leaves them "
+                f"out and job {derived['name']}'s select does not reach them: "
+                + ", ".join(unscheduled)
+            )
         warnings.extend(_price(engine, derived, tests))
     report["jobs"] = sorted(rows, key=lambda r: (not r.get("derived"), r["name"]))
     return warnings
@@ -494,7 +506,8 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
                         {
                             "test": test["name"],
                             "model": None,
-                            "monitor": MONITOR_TAG in tags,
+                            "monitor": _is_monitor(tags, test),
+                            "reached": MONITOR_TAG in tags or SCHEDULED in tags,
                             "path": path,
                         }
                     )
@@ -523,7 +536,9 @@ def _held(test: Any, model: str, path: str) -> list[dict[str, Any]]:
         {
             "test": str(body.get("name") or name),
             "model": model,
-            "monitor": MONITOR_TAG in tags,
+            "monitor": _is_monitor(tags, body),
+            # The derived select reaches a monitor by its tag only.
+            "reached": MONITOR_TAG in tags or SCHEDULED in tags,
             "path": path,
         }
     ]
@@ -544,8 +559,23 @@ def _tags(body: Mapping[str, Any]) -> frozenset[str]:
 
 
 def _is_held(tags: frozenset[str], body: Mapping[str, Any]) -> bool:
-    del body  # the marker alone never moves a test (check_cadence.held_out)
-    return MONITOR_TAG in tags or (SCHEDULED in tags and EVERY_RUN not in tags)
+    """:func:`~exmergo_dex_core.check_cadence.held_out`, on a YAML entry."""
+
+    return _is_monitor(tags, body) or (SCHEDULED in tags and EVERY_RUN not in tags)
+
+
+def _is_monitor(tags: frozenset[str], body: Mapping[str, Any]) -> bool:
+    if MONITOR_TAG in tags:
+        return True
+    config = body.get("config")
+    for meta in (
+        config.get("meta") if isinstance(config, Mapping) else None,
+        body.get("meta"),
+    ):
+        dex = meta.get("dex") if isinstance(meta, Mapping) else None
+        if isinstance(dex, Mapping) and isinstance(dex.get(MONITOR_MARKER), Mapping):
+            return True
+    return False
 
 
 def _price(
