@@ -640,6 +640,8 @@ def test_an_additive_running_total_is_contradicted(tmp_path: Path):
     assert finding.column == "running_total"
     assert finding.data["entity"] == "customer_id"
     assert finding.data["ordered_by"] == "placed_at"
+    assert finding.data["max_increases_per_entity"] >= 3
+    assert finding.data["max_distinct_per_entity"] >= 3
     assert "semi_additive" in finding.detail
     assert "additivity" not in result.suppressed
 
@@ -682,6 +684,39 @@ def test_sparse_daily_counts_with_ties_not_contradicted_as_running_total(
         table_sql,
     )
     assert not any(f.code == "additivity_contradicted" for f in result.findings)
+
+
+def test_a_stepped_flat_fee_and_a_zero_one_flag_declared_additive_are_not_contradicted(
+    tmp_path: Path,
+):
+    """A flat fee that stepped 59 to 63 once and a 0/1 attempt flag each show
+    only increases within an entity, but neither accumulates there, so
+    neither contradicts an additive declaration (#1862)."""
+    table_sql = (
+        "CREATE TABLE payments AS SELECT i AS payment_id, i % 30 AS customer_id, "
+        "TIMESTAMP '2026-01-01' + to_days(i) AS placed_at, "
+        "CASE WHEN i < 180 THEN 59 ELSE 63 END AS card_fee_cents, "
+        "CASE WHEN i < 180 THEN 0 ELSE 1 END AS payment_attempts "
+        "FROM range(360) t(i)"
+    )
+    result = _run(
+        tmp_path,
+        {
+            "model.p.payments": _model(
+                "payments",
+                dex={"grain": ["payment_id"]},
+                columns=_additive(
+                    "card_fee_cents",
+                    "payment_attempts",
+                    customer_id={"role": "foreign_key"},
+                    placed_at={"role": "time"},
+                ),
+            )
+        },
+        table_sql,
+    )
+    assert not any(f.code == "additivity_contradicted" for f in result.findings)
+    assert "additivity" not in result.suppressed
 
 
 def test_too_few_observations_is_unchecked_not_clean(tmp_path: Path):
