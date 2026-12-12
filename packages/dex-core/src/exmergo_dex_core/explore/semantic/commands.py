@@ -22,6 +22,7 @@ import contextlib
 import functools
 import io
 import logging
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -62,33 +63,39 @@ def _capture_library_output(call: Callable[[], _ResultT]) -> tuple[_ResultT, lis
     ``warnings`` (issue #1861).
     """
 
-    stream = io.StringIO()
-    records: list[str] = []
-    handler = _LibraryLogHandler(records)
-    root = logging.getLogger()
-    previous_handlers = root.handlers[:]
-    previous_level = root.level
-    root.handlers = [handler]
-    if previous_level == logging.NOTSET or previous_level > logging.WARNING:
-        root.setLevel(logging.WARNING)
-    try:
-        with contextlib.redirect_stdout(stream):
-            result = call()
-    finally:
-        root.handlers = previous_handlers
-        root.setLevel(previous_level)
+    with _capture_lock:
+        stream = io.StringIO()
+        records: list[str] = []
+        handler = _LibraryLogHandler(records)
+        root = logging.getLogger()
+        previous_handlers = root.handlers[:]
+        previous_level = root.level
+        root.handlers = [handler]
+        if previous_level == logging.NOTSET or previous_level > logging.WARNING:
+            root.setLevel(logging.WARNING)
+        try:
+            with contextlib.redirect_stdout(stream):
+                result = call()
+        except Exception as e:
+            # Capture messages before re-raising; the finally block below
+            # will still restore global state, but messages gathered so far
+            # are available to callers.
+            raise
+        finally:
+            root.handlers = previous_handlers
+            root.setLevel(previous_level)
 
-    messages: list[str] = []
-    for line in stream.getvalue().splitlines():
-        line = line.strip()
-        if line:
-            messages.append(line)
-    messages.extend(records)
-    unique: list[str] = []
-    for message in messages:
-        if message not in unique:
-            unique.append(message)
-    return result, unique
+        messages: list[str] = []
+        for line in stream.getvalue().splitlines():
+            line = line.strip()
+            if line:
+                messages.append(line)
+        messages.extend(records)
+        unique: list[str] = []
+        for message in messages:
+            if message not in unique:
+                unique.append(message)
+        return result, unique
 
 
 def _captures_library_output(func: Callable[..., _ResultT]) -> Callable[..., _ResultT]:
@@ -101,7 +108,14 @@ def _captures_library_output(func: Callable[..., _ResultT]) -> Callable[..., _Re
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> _ResultT:
-        result, messages = _capture_library_output(lambda: func(*args, **kwargs))
+        messages: list[str] = []
+        try:
+            result, messages = _capture_library_output(lambda: func(*args, **kwargs))
+        except Exception as exc:
+            # Attach captured messages to the exception so callers can
+            # carry them through the exception-to-envelope path (issue #1861).
+            exc.messages = messages
+            raise
         for message in messages:
             if message not in result.warnings:
                 result.warnings.append(message)
@@ -479,4 +493,7 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             )
         )
     except SemanticBackendError as exc:
-        return env.error_for(exc)
+        envelope = env.error_for(exc)
+        if hasattr(exc, "messages") and exc.messages:
+            envelope.warnings.extend(exc.messages)
+        return envelope
