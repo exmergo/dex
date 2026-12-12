@@ -1,0 +1,469 @@
+"""Materialize a plan's selection through Dagster, on the dev target (#1726).
+
+``transform build --for-plan`` on a plan that touched orchestration reaches
+here (:mod:`exmergo_dex_core.transform.orchestration_build` decides which plans
+do, and holds everything that needs no Dagster). Three steps, each in Dex's
+own process:
+
+- :func:`load` constructs the code location the way ``dg`` does
+  (``ComponentTree.for_project``, then ``build_defs``) inside
+  :func:`~.component._dev_build_load`, which selects the component's
+  ``dev_build`` mode for that load only. The component then sets Dex's dev
+  target, reads the manifest Dex parsed into the build's artifact directory
+  and writes no defs state and no graph file. Nothing is refreshed: the state
+  a deployment load left is never read.
+- :func:`materialize` runs the selected assets with the implicit global asset
+  job on an ephemeral instance (``DagsterInstance.ephemeral()``), so nothing is
+  written under ``DAGSTER_HOME``, and reads back what Dagster did: each
+  ``ASSET_MATERIALIZATION``, each ``ASSET_CHECK_EVALUATION``, and whether the
+  run was interrupted or timed out.
+- :func:`execute_dev_build` is what the component's ``execute`` runs under
+  ``dev_build``: dbt ``build`` with the build's own flags, its artifacts in the
+  build's directory, and Dex's own child environment, with each materialization
+  stamped ``dex/load_mode: dev_build``.
+
+Only codes, counts and manifest identifiers leave: the run's dbt events are
+kept as dbt wrote them for the build's own summary (which redacts them as it
+does a plain build's), and nothing here reads a row.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import io
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..errors import DexError
+from .component import (
+    DEV_BUILD,
+    LOAD_MODE_METADATA_KEY,
+    DevBuild,
+    _dev_build_load,
+)
+
+__all__ = [
+    "CheckRecord",
+    "DevBuildLoadError",
+    "DevBuildRun",
+    "RunTrace",
+    "execute_dev_build",
+    "run_dev_build",
+]
+
+#: The dbt command a dev build runs: the one ``transform build`` runs.
+_DBT_COMMAND = "build"
+#: The run's console logger, held above everything it logs.
+_QUIET = {"log_level": "CRITICAL"}
+
+
+class DevBuildLoadError(DexError):
+    """The code location did not load in ``dev_build``: the reason, with no
+    traceback."""
+
+
+@dataclass
+class RunTrace:
+    """What the run's dbt did, filled in while it runs.
+
+    ``events`` are dbt's own structured log events, as it printed them; the
+    build's summary reads them as it reads a plain build's stdout.
+    ``processes`` are the dbt processes the run started, so none outlives the
+    build.
+    """
+
+    events: list[Mapping[str, Any]] = field(default_factory=list)
+    processes: list[subprocess.Popen] = field(default_factory=list)
+    returncodes: list[int] = field(default_factory=list)
+    invoked: int = 0
+
+
+@dataclass(frozen=True)
+class CheckRecord:
+    """One asset check's evaluation: the dbt test it ran, by manifest id."""
+
+    asset: str
+    unique_id: str | None
+    test: str | None
+    passed: bool
+    blocking: bool
+
+
+@dataclass(frozen=True)
+class DevBuildRun:
+    """What one dev build's run did, read from Dagster's events."""
+
+    run_id: str | None
+    success: bool
+    #: The dbt unique id of each asset the run materialized.
+    materialized: tuple[str, ...]
+    checks: tuple[CheckRecord, ...]
+    #: The selected unique ids no asset in the code location stands for (an
+    #: ephemeral model), so nothing was asked to materialize them.
+    not_assets: tuple[str, ...]
+    #: The load mode each materialization carries (``dex/load_mode``), read
+    #: back from the run's events.
+    modes: tuple[str, ...] = ()
+    interrupted: bool = False
+    timed_out: bool = False
+
+
+# --- the load ------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _importable(orchestration_dir: Path, root_module: str | None) -> Iterator[None]:
+    """The project's ``src`` importable for the load, and its modules forgotten
+    after it, so a later load imports the files as they then are."""
+
+    src = str(orchestration_dir / "src")
+    before = set(sys.modules)
+    sys.path.insert(0, src)
+    try:
+        yield
+    finally:
+        if src in sys.path:
+            sys.path.remove(src)
+        for name in [m for m in sys.modules if m not in before]:
+            if root_module and name.split(".")[0] == root_module:
+                del sys.modules[name]
+        importlib.invalidate_caches()
+
+
+def _root_module(orchestration_dir: Path) -> str | None:
+    import tomllib
+
+    try:
+        document = tomllib.loads(
+            (orchestration_dir / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        name = document["tool"]["dg"]["project"]["root_module"]
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        return None
+    return name if isinstance(name, str) else None
+
+
+def _reason(error: BaseException) -> str:
+    """The innermost message that says what was wrong, without a traceback:
+    a component tree wraps the component's own refusal in errors that only
+    say where. A Dex refusal is taken as it stands."""
+
+    chain: list[BaseException] = []
+    seen: BaseException | None = error
+    while seen is not None and seen not in chain:
+        chain.append(seen)
+        seen = seen.__cause__ or seen.__context__
+    for found in chain:
+        if isinstance(found, DexError):
+            return str(found)
+    innermost = chain[-1]
+    text = str(innermost).strip().splitlines()
+    first = text[0] if text else ""
+    return f"{type(innermost).__name__}: {first}"[:400]
+
+
+def load(orchestration_dir: Path, build: DevBuild) -> Any:
+    """The code location's definitions, loaded in ``dev_build``.
+
+    Raises :class:`DevBuildLoadError` for anything that stops the load: a
+    component refusal (its own message), a team's defs file that raises, two
+    assets over one key.
+    """
+
+    import dagster as dg
+    from dagster.components.core.component_tree import ComponentTree
+
+    try:
+        with (
+            _importable(orchestration_dir, _root_module(orchestration_dir)),
+            _dev_build_load(build),
+        ):
+            tree = ComponentTree.for_project(orchestration_dir)
+            definitions = tree.build_defs()
+            dg.Definitions.validate_loadable(definitions)
+    except Exception as error:
+        raise DevBuildLoadError(
+            f"the code location did not load in dev_build: {_reason(error)}"
+        ) from None
+    return definitions
+
+
+# --- the run ---------------------------------------------------------------------
+
+
+def _unique_ids(definitions: Any) -> tuple[dict[str, Any], dict[Any, str]]:
+    """Each dbt asset's key by unique id, and each check's test by check key."""
+
+    import dagster as dg
+    from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+
+    keys: dict[str, Any] = {}
+    tests: dict[Any, str] = {}
+    for assets_def in definitions.assets or ():
+        if not isinstance(assets_def, dg.AssetsDefinition):
+            continue
+        for spec in assets_def.specs:
+            unique_id = spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
+            if isinstance(unique_id, str):
+                keys[unique_id] = spec.key
+        for check in assets_def.check_specs:
+            test = check.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
+            if isinstance(test, str):
+                tests[check.key] = test
+    return keys, tests
+
+
+def _kill(process: subprocess.Popen) -> None:
+    """Stop a dbt process the run started, and its children where the
+    platform keeps them apart (a Windows launcher starts Python beneath it)."""
+
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=30)
+
+
+def materialize(
+    definitions: Any,
+    unique_ids: Sequence[str],
+    trace: RunTrace,
+    *,
+    timeout: float,
+) -> DevBuildRun:
+    """Run the assets standing for ``unique_ids`` on an ephemeral instance.
+
+    A dbt process still running at ``timeout`` seconds is stopped, and the
+    run reads as timed out; one interrupted (Ctrl-C) is stopped and the run
+    reads as interrupted. Every dbt process the run started is stopped on the
+    way out, whatever happened.
+    """
+
+    import dagster as dg
+
+    keys, tests = _unique_ids(definitions)
+    selected = [keys[u] for u in unique_ids if u in keys]
+    not_assets = tuple(u for u in unique_ids if u not in keys)
+    if not selected:
+        return DevBuildRun(
+            run_id=None,
+            success=True,
+            materialized=(),
+            checks=(),
+            not_assets=not_assets,
+        )
+    by_key = {key: unique_id for unique_id, key in keys.items()}
+    timed_out = threading.Event()
+
+    def _expire() -> None:
+        timed_out.set()
+        for process in list(trace.processes):
+            _kill(process)
+
+    watchdog = threading.Timer(timeout, _expire)
+    watchdog.daemon = True
+    interrupted = False
+    result = None
+    # dagster-dbt echoes every dbt event to stdout, and the CLI's stdout is
+    # one JSON envelope; the events themselves are kept in the trace.
+    sink = io.StringIO()
+    watchdog.start()
+    try:
+        with (
+            dg.DagsterInstance.ephemeral() as instance,
+            contextlib.redirect_stdout(sink),
+        ):
+            job = definitions.resolve_implicit_global_asset_job_def()
+            result = job.execute_in_process(
+                instance=instance,
+                asset_selection=selected,
+                raise_on_error=False,
+                tags={LOAD_MODE_METADATA_KEY: DEV_BUILD},
+                # Dagster's console logger would print dbt's own error text;
+                # the build reports dbt's messages redacted, as it always has.
+                run_config={"loggers": {"console": {"config": _QUIET}}},
+            )
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        watchdog.cancel()
+        for process in list(trace.processes):
+            _kill(process)
+    if result is None:
+        return DevBuildRun(
+            run_id=None,
+            success=False,
+            materialized=(),
+            checks=(),
+            not_assets=not_assets,
+            interrupted=interrupted,
+            timed_out=timed_out.is_set(),
+        )
+    events = list(result.get_asset_materialization_events())
+    materialized = sorted(
+        {by_key[event.asset_key] for event in events if event.asset_key in by_key}
+    )
+    # The mode each materialization carries, as Dagster stored it: a code, or
+    # `unstamped` for one that carries none.
+    modes = sorted({_mode_of(event) for event in events})
+    checks = tuple(
+        CheckRecord(
+            asset=by_key.get(
+                evaluation.asset_key, evaluation.asset_key.to_user_string()
+            ),
+            unique_id=tests.get(evaluation.asset_check_key),
+            test=evaluation.check_name,
+            passed=bool(evaluation.passed),
+            blocking=bool(evaluation.blocking),
+        )
+        for evaluation in result.get_asset_check_evaluations()
+    )
+    return DevBuildRun(
+        run_id=result.run_id,
+        success=bool(result.success),
+        materialized=tuple(materialized),
+        checks=checks,
+        not_assets=not_assets,
+        modes=tuple(modes),
+        interrupted=interrupted or _was_interrupted(result),
+        timed_out=timed_out.is_set(),
+    )
+
+
+def _mode_of(event: Any) -> str:
+    """The ``dex/load_mode`` a stored materialization carries, as text."""
+
+    try:
+        value = event.materialization.metadata.get(LOAD_MODE_METADATA_KEY)
+    except AttributeError:
+        return "unstamped"
+    text = getattr(value, "value", value)
+    return text if isinstance(text, str) and text else "unstamped"
+
+
+def _was_interrupted(result: Any) -> bool:
+    """Whether a step failed on an interrupt rather than on dbt."""
+
+    for event in result.get_step_failure_events():
+        error = getattr(event.event_specific_data, "error", None)
+        if error is not None and "Interrupted" in (
+            getattr(error, "cls_name", "") or ""
+        ):
+            return True
+    return False
+
+
+def run_dev_build(
+    orchestration_dir: Path,
+    build: DevBuild,
+    unique_ids: Sequence[str],
+    *,
+    timeout: float,
+) -> DevBuildRun:
+    """Load the code location in ``dev_build`` and materialize ``unique_ids``."""
+
+    from ..dagster_dependency import ensure_available
+
+    ensure_available()
+    definitions = load(orchestration_dir, build)
+    return materialize(definitions, unique_ids, build.trace, timeout=timeout)
+
+
+# --- what the component runs ------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _environ_as(environ: Mapping[str, str]) -> Iterator[None]:
+    """The process environment exactly ``environ`` while dagster-dbt starts
+    dbt, which hands dbt a copy of the process's environment; restored at
+    once, before any of dbt's output is read."""
+
+    saved = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(environ)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+#: The two variables the component sets for Elementary (#1732), kept for the
+#: dbt a dev build starts.
+_JOB_VARIABLES = ("ORCHESTRATOR", "JOB_RUN_ID")
+
+
+def execute_dev_build(
+    component: Any, context: Any, dbt: Any, build: DevBuild
+) -> Iterator[Any]:
+    """dbt ``build`` for the selected assets, as ``transform build`` runs it.
+
+    The command is ``build`` with the build's own flags (the component's
+    ``cli_args`` are the deployment's), the artifacts go to the build's
+    directory, and dbt starts with the environment Dex's own dbt child gets
+    (the variables Dex withholds left out, its usage tracking off, its
+    per-statement caps set). Each materialization carries the mode as
+    ``dex/load_mode: dev_build``.
+    """
+
+    import dagster as dg
+    from dagster_dbt.core.dbt_event_iterator import DbtEventIterator
+
+    trace: RunTrace = build.trace
+    environ = dict(build.environ)
+    for name in _JOB_VARIABLES:
+        if name in os.environ:
+            environ[name] = os.environ[name]
+    with _environ_as(environ):
+        invocation = dbt.cli(
+            [_DBT_COMMAND, *build.cli_args],
+            context=context,
+            target_path=Path(build.target_path),
+        )
+    trace.invoked += 1
+    trace.processes.append(invocation.process)
+
+    def events() -> Iterator[Any]:
+        for event in invocation.stream_raw_events():
+            trace.events.append(event.raw_event)
+            yield from event.to_default_asset_events(
+                manifest=invocation.manifest,
+                dagster_dbt_translator=invocation.dagster_dbt_translator,
+                context=invocation.context,
+                target_path=invocation.target_path,
+                project=invocation.project,
+            )
+
+    iterator: Any = DbtEventIterator(events(), invocation)
+    if "column_metadata" in component.include_metadata:
+        iterator = iterator.fetch_column_metadata()
+    if "row_count" in component.include_metadata:
+        iterator = iterator.fetch_row_counts()
+    try:
+        for event in iterator:
+            if isinstance(event, (dg.Output, dg.AssetMaterialization)):
+                event = event.with_metadata(
+                    {**(event.metadata or {}), LOAD_MODE_METADATA_KEY: DEV_BUILD}
+                )
+            yield event
+    finally:
+        code = invocation.process.poll()
+        if code is not None:
+            trace.returncodes.append(code)

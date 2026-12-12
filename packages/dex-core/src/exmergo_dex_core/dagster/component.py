@@ -128,6 +128,8 @@ __all__ = [
     "DEPLOYMENT",
     "DEV_BUILD",
     "GRAPH_FILE",
+    "LOAD_MODE_METADATA_KEY",
+    "DevBuild",
     "DexComponentError",
     "DexDbtProjectComponent",
 ]
@@ -172,20 +174,56 @@ _LOAD_MODE: ContextVar[str] = ContextVar(
 )
 
 
+@dataclass(frozen=True)
+class DevBuild:
+    """What Dex's own build hands a ``dev_build`` load (#1726).
+
+    ``target`` is the dev target :func:`~..transform.build.assert_dev_target`
+    passed, which the load sets as the component's dbt target for that load
+    only. ``target_path`` is the build's artifact directory, where Dex parsed
+    the project on that target before the load: the definitions read that
+    manifest, and the run's dbt writes its artifacts there, never into the
+    project's ``target/`` or the component's defs state. ``profiles_dir``,
+    ``project_dir`` and ``dbt_executable`` are what a plain ``transform build``
+    passes dbt. ``environ`` is the whole environment Dex's own dbt child gets,
+    which the dbt that Dagster starts gets too. ``cli_args`` are the build's own
+    dbt flags (``--full-refresh``). ``trace`` collects what the run's dbt did.
+    """
+
+    target: str
+    target_path: Path
+    profiles_dir: Path
+    project_dir: Path
+    dbt_executable: str
+    environ: Mapping[str, str]
+    cli_args: tuple[str, ...] = ()
+    trace: Any = None
+
+
+_DEV_BUILD: ContextVar["DevBuild | None"] = ContextVar(
+    "exmergo_dex_core.dagster.dev_build", default=None
+)
+
+
 @contextmanager
-def _dev_build_load() -> Iterator[None]:
+def _dev_build_load(build: DevBuild | None = None) -> Iterator[None]:
     """Load the component in ``dev_build`` mode, for the length of the block.
 
     Dex's own build (#1726) is the one caller: it constructs the code location
     in its own process, on the dev target, to materialize through Dagster. The
     mode is held in a context variable, so a ``dg`` command, a daemon or a code
-    server, which never enters this block, loads in ``deployment``.
+    server, which never enters this block, loads in ``deployment``. ``build``
+    is the build's request (:class:`DevBuild`); without one the load still sets
+    Dex's dev target (``dbt_target``, else ``dev``) and leaves the rest of the
+    component's attributes as they are.
     """
 
     token = _LOAD_MODE.set(DEV_BUILD)
+    held = _DEV_BUILD.set(build)
     try:
         yield
     finally:
+        _DEV_BUILD.reset(held)
         _LOAD_MODE.reset(token)
 
 
@@ -193,6 +231,11 @@ def load_mode() -> str:
     """The mode a load in this context runs in."""
 
     return _LOAD_MODE.get()
+
+
+#: The metadata key a ``dev_build`` run stamps on each materialization, with
+#: the mode as its value: a code, never free text.
+LOAD_MODE_METADATA_KEY = "dex/load_mode"
 
 
 # --- templates ---------------------------------------------------------------------
@@ -480,6 +523,16 @@ class DexDbtProjectComponent(DbtProjectComponent):
         config = load_config(root)
         if config is None:  # pragma: no cover - _repository_root found the file
             raise DexComponentError(f"no {DEX_DIR}/{CONFIG_FILE} at {root}")
+        build = _DEV_BUILD.get() if mode == DEV_BUILD else None
+        args = manager.args
+        if mode == DEV_BUILD:
+            # The dev target for this load only (#1726): whatever `defs.yaml`
+            # names is the deployment's, and `_check_mode` holds this one to
+            # the guard every build passes.
+            target = build.target if build is not None else config.dbt_target or "dev"
+            if build is not None:
+                args = _dev_build_args(args, build)
+                self.dbt_executable = build.dbt_executable
         _check_mode(mode, target, config)
         if self.schedule is None:
             raise DexComponentError(
@@ -489,7 +542,8 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self._config = config
         self._root = root
         self._mode = mode
-        self.project = DbtProjectArgsManager(replace(manager.args, target=target))
+        self._dev_build = build
+        self.project = DbtProjectArgsManager(replace(args, target=target))
         # DbtProjectComponent builds its project manager, and the project that
         # manager returns, from `project` the first time either is read, and
         # caches both; Dagster reads the manager before this runs, for the
@@ -582,6 +636,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         self._stamp_commit(context)
         with _job_environment(context.run_id):
+            build = getattr(self, "_dev_build", None)
+            if build is not None:
+                # Dex's own build (#1726): dbt runs as `transform build` runs
+                # it, its artifacts in the build's directory.
+                from .dev_build import execute_dev_build
+
+                yield from execute_dev_build(self, context, dbt, build)
+                return
             yield from super().execute(context, dbt)
 
     def _stamp_commit(self, context: dg.AssetExecutionContext) -> None:
@@ -797,6 +859,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
         severity = str(test.get("config", {}).get("severity") or "error")
         return spec._replace(blocking=severity.lower() == "error")
 
+    def build_defs(self, context: dg.ComponentLoadContext) -> dg.Definitions:
+        if getattr(self, "_dev_build", None) is not None:
+            # Dex's own build reads the manifest it parsed on the dev target
+            # into its artifact directory, never the defs state a deployment
+            # load left, and writes no state (#1726).
+            return self.build_defs_from_state(context, state_path=None)
+        return super().build_defs(context)
+
     def build_defs_from_state(
         self, context: dg.ComponentLoadContext, state_path: Path | None
     ) -> dg.Definitions:
@@ -804,7 +874,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         manifest = validate_manifest(project.manifest_path)
         self._applied = self._apply(manifest, project)
         definitions = super().build_defs_from_state(context, state_path)
-        self._write_graph(definitions, manifest, project)
+        if getattr(self, "_mode", DEPLOYMENT) != DEV_BUILD:
+            # The graph is the deployment's, read by a plan; a dev_build load
+            # parsed on another target, so it leaves the file as it was.
+            self._write_graph(definitions, manifest, project)
         diagnoser = Diagnoser(
             engine=self._diagnosis_engine,
             manifest=manifest,
@@ -1008,6 +1081,33 @@ def _repository_root(project_dir: Path) -> Path:
         f"no {DEX_DIR}/{CONFIG_FILE} at or above the dbt project; the component "
         "reads the repository's Dex configuration to know the dev target it must "
         "not deploy to"
+    )
+
+
+def _dev_build_args(args: Any, build: DevBuild) -> Any:
+    """The component's project arguments as Dex's own build runs dbt (#1726).
+
+    The dbt project must be the one Dex builds; the profiles folder is the one
+    ``transform build`` passes dbt; the artifacts go to the build's directory;
+    no package is installed (``transform build`` installs, or refuses to,
+    before this load); and no packaged copy or second profile is read, so the
+    run builds into the warehouse a plain build reaches.
+    """
+
+    named = Path(args.project_dir).resolve()
+    if named != Path(build.project_dir).resolve():
+        raise DexComponentError(
+            "attribute `project` names a dbt project other than the one Dex builds "
+            "(the dbt project .dex/config.yml resolves); a dev build materializes "
+            "the project Dex authors"
+        )
+    return replace(
+        args,
+        target_path=os.fspath(build.target_path),
+        profiles_dir=os.fspath(build.profiles_dir),
+        install_deps=False,
+        packaged_project_dir=None,
+        profile=None,
     )
 
 
