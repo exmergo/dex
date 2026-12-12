@@ -6867,8 +6867,8 @@ def _build_project(
     # submodule-path form resolves the module unambiguously.
     from . import dev_target
     from .artifact_runtime import (
+        artifact_directory_label,
         resolve_build_artifact_dir,
-        sanitize_artifact_directory,
     )
     from .build import assert_dev_target, assert_packages_installed
     from .build import (
@@ -6898,11 +6898,13 @@ def _build_project(
         # which readers of "the last build" keep finding.
         artifacts_dir = artifacts_dir / "cold"
         checkout = cold.path
+        cold_label, cold_relative_to = artifact_directory_label(
+            artifacts_dir, project_root=project
+        )
         cold_report = {
             **cold.report,
-            "artifact_directory": sanitize_artifact_directory(
-                artifacts_dir, project_root=project
-            ),
+            "artifact_directory": cold_label,
+            "artifact_directory_relative_to": cold_relative_to,
         }
     # A --connector flag governs this build, so the drift check must compare the
     # profile against that connector's config block, not the committed default.

@@ -592,7 +592,12 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
              [--full-refresh]        model's logic changed: priced as the full rebuild, the
                                      rebuilt nodes named under data.full_refresh, recorded in
                                      data.evidence.invocation.full_refresh. Every dbt invocation
-                                     writes data.artifact_directory, which transform.artifacts
+                                     writes data.artifact_directory, a path relative to the
+                                     dbt project directory (data.artifact_directory_relative_to
+                                     is dbt_project), or only the final directory name when the
+                                     target path is outside the project
+                                     (data.artifact_directory_relative_to is directory_name),
+                                     which transform.artifacts
                                      sets: isolated (default) <target-path>/dex/<dbt-version>,
                                      or shared, refused when another runtime left it incompatible
                                      data.outcome says what the run established, which success cannot:
@@ -2388,8 +2393,19 @@ default, or a filter or operator after it is refused. A key naming a location
   in `dbt_project.yml`, then `target`. A templated `target-path` cannot be
   rendered here and falls back to `target`; setting `DBT_TARGET_PATH` to the
   rendered path points readers and the `shared` policy at the directory dbt
-  uses. `data.artifact_directory` is the project-relative label of
-  the directory written.
+  uses. `data.artifact_directory` is the label of the directory
+  written, relative to the dbt project directory (the directory that
+  holds `dbt_project.yml`), not to the repository root or the process
+  working directory. `data.artifact_directory_relative_to` is
+  `dbt_project` and names that base. When the artifacts sit outside
+  the dbt project (for example a `DBT_TARGET_PATH` that is not under
+  it), only the final directory name is published and
+  `data.artifact_directory_relative_to` is `directory_name`, because
+  the full path is withheld. A path such as
+  `target/dex/dbt-1.12.5` is therefore
+  `<dbt-project>/target/dex/dbt-1.12.5`, even when the project sits
+  in a subdirectory of the repository and the command was run from
+  the repository root.
 
   Readers do not know which tool wrote last. Every manifest, semantic-manifest
   and run-results reader (`maintain verify`, `--use-project`, local
