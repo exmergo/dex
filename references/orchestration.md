@@ -534,9 +534,10 @@ and each probe's cost is under `probe_cost.sources`.
   `Europe/Rome`, 7h apart on the day the clocks go back; from the last tick
   before the plan (else from the plan) to the first after it; or after the
   year's last tick, each only where the window passes within the coming
-  year. The `day` is the one on which the window passes. An entry whose
-  `fail_window` is longer than a year is not judged, and a warning names it
-  and says why; any other entry the judge cannot read is said in a warning
+  year. The `day` is the one on which the window passes. A deadline's
+  triggers are read back its whole `lower_bound_delta`, a monthly one's
+  included. An entry whose `fail_window` or `lower_bound_delta` is longer
+  than a year is not judged, and a warning names it and says why; any other entry the judge cannot read is said in a warning
   as not judged. Neither is a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a

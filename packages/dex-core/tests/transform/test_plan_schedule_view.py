@@ -475,6 +475,27 @@ def test_a_trigger_the_clocks_skip_lands_on_the_deadline_on_the_spring_day_only(
     assert view.judge(earlier, NOW) is None
 
 
+def test_a_monthly_deadline_reads_its_triggers_back_its_whole_window():
+    # A trigger on the 1st inside a 20-day window before the 15th: met, from
+    # 2027-01-10 (past an eight-day lookback) as from 2027-01-08.
+    met = _deadline_entry("0 0 1 * *", "0 7 15 * *", "20d", tz="UTC")
+    assert view.judge(met, NOW) is None
+    assert view.judge(met, datetime(2027, 1, 8, tzinfo=UTC)) is None
+    # Before the 25th, the 1st is 24 days back: missed.
+    missed = view.judge(
+        _deadline_entry("0 0 1 * *", "0 7 25 * *", "20d", tz="UTC"), NOW
+    )
+    assert missed is not None and missed["day"] == "2027-01-25"
+
+
+def test_a_lower_bound_longer_than_the_year_is_not_judged_never_a_false_miss():
+    answer = view.judge(
+        _deadline_entry("0 0 1 1 *", "0 7 15 1 *", "400d", tz="UTC"), NOW
+    )
+    assert answer is not None
+    assert "lower_bound_delta of 400d is longer than the year" in answer["not_judged"]
+
+
 def test_a_lead_crossing_midnight_with_unshifted_weekdays_misses_mondays():
     unshifted = _deadline_entry("0 23 * * 1-5", "0 1 * * 1-5", "2h")
     missed = view.judge(unshifted, NOW)

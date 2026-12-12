@@ -76,9 +76,9 @@ _HAND_KEPT = ("edited", "added", "not_derived")
 _YEAR = timedelta(days=366)
 
 
-#: How far before a deadline a trigger tick can count: longer than any
-#: ``lower_bound_delta`` Dagster loads (under the deadline's smallest interval,
-#: at most a week).
+#: How far before the coming year a trigger tick is read at least: a week and a
+#: day, the longest ``lower_bound_delta`` a weekly deadline allows; a longer
+#: ``lower_bound_delta`` (a monthly deadline's) reads back that far instead.
 _LOOKBACK = timedelta(days=8)
 
 _CRON_FIELDS = (
@@ -524,7 +524,18 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
     if freshness.kind == "materialized_by":
         delta = timedelta(seconds=freshness.lower_bound_delta or 0)
         lead = normalized_lag(int(delta.total_seconds()))
-        triggers = sorted(set(ticks(entry.cron, tz, start - _LOOKBACK, end)))
+        if delta > _YEAR:
+            return {
+                "not_judged": (
+                    f"its lower_bound_delta of {lead} is longer than the year the "
+                    "judge reads"
+                )
+            }
+        # Each deadline's window reaches back lower_bound_delta: the triggers
+        # are read from at least that far before the year starts.
+        triggers = sorted(
+            set(ticks(entry.cron, tz, start - max(_LOOKBACK, delta), end))
+        )
         for deadline in ticks(freshness.deadline_cron, tz, start, end):
             low = deadline - delta
             at = bisect.bisect_left(triggers, low)
