@@ -49,6 +49,7 @@ from .component import (
     DevBuild,
     _dev_build_load,
 )
+from .ejected import materialization_args
 
 __all__ = [
     "CheckRecord",
@@ -590,6 +591,10 @@ def execute_dev_build(
     (the variables Dex withholds left out, its usage tracking off, its
     per-statement caps set). Each materialization carries the mode as
     ``dex/load_mode: dev_build``.
+
+    The held-out tests are excluded as in every materialization
+    (:func:`~.ejected.materialization_args`, #1725): a ``dex_scheduled`` test
+    or a monitor runs only in its job, so its failure never fails the build.
     """
 
     import dagster as dg
@@ -602,7 +607,11 @@ def execute_dev_build(
             environ[name] = os.environ[name]
     with _environ_as(environ):
         invocation = dbt.cli(
-            [_DBT_COMMAND, *build.cli_args],
+            [
+                _DBT_COMMAND,
+                *build.cli_args,
+                *materialization_args(context, getattr(component, "_placement", None)),
+            ],
             context=context,
             target_path=Path(build.target_path),
         )

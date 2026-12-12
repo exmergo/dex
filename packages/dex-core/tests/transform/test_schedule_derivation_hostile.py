@@ -982,9 +982,13 @@ def test_flow_style_entries_are_not_spliced_and_the_derivation_is_reported(
     (root / SCHEDULE).write_text(flow, encoding="utf-8")
     result = plan(root, sql("stg_a", "select 2 as id\n"))
     report = result.data()["orchestration"]
-    # A hand-written entry nothing derived: it stands, and nothing is spliced.
-    assert report["written"] is False or SCHEDULE not in result.paths
-    assert (root / SCHEDULE).read_text(encoding="utf-8") == flow
+    # A hand-written entry nothing derived: it stands, and nothing is spliced
+    # into it; the file gains only the derived job (#1725).
+    assert [d["name"] for d in report["divergences"]] == ["stg_a"]
+    apply(root, result.plan_id)
+    after = (root / SCHEDULE).read_text(encoding="utf-8")
+    assert after.startswith(flow)
+    assert [j.name for j in load_schedule(after).jobs] == ["dex_scheduled_checks"]
 
 
 def test_a_flow_sequence_that_needs_an_entry_added_is_left_as_it_is(
@@ -1229,7 +1233,11 @@ def test_entries_written_at_column_zero_are_re_derived_at_column_zero(
     root = _two_models(tmp_path, monkeypatch)
     lines = schedule_text(root).split("\n")
     at = lines.index("entries:")
-    flat = "\n".join(lines[: at + 1] + [line[2:] for line in lines[at + 1 :]])
+    # The entries flattened; the derived job (#1725) after them as written.
+    jobs = lines.index("jobs:")
+    flat = "\n".join(
+        lines[: at + 1] + [line[2:] for line in lines[at + 1 : jobs]] + lines[jobs:]
+    )
     load_schedule(flat)
     (root / SCHEDULE).write_text(flat, encoding="utf-8", newline="\n")
     result = plan(root, yml(_both("08:00")))
@@ -1249,8 +1257,10 @@ def test_a_new_entry_lands_after_the_last_entry_and_before_the_jobs(
         'jobs:\n  - name: dex_scheduled_checks\n    cron: "0 3 * * *"\n'
         '    tz: UTC\n    select: "tag:dex_scheduled"\n'
     )
+    # The derived job (#1725) replaced by a hand-written one, which stands.
+    derived = schedule_text(root)
     (root / SCHEDULE).write_text(
-        schedule_text(root) + jobs, encoding="utf-8", newline="\n"
+        derived[: derived.index("jobs:\n")] + jobs, encoding="utf-8", newline="\n"
     )
     (root / "analytics/models/stg_c.sql").write_text(
         "select 3 as id\n", encoding="utf-8"
@@ -1556,9 +1566,11 @@ def test_a_plan_after_the_scaffold_derives_into_its_empty_schedule(
     text = schedule_text(root)
     schedule = load_schedule(text)
     assert [e.name for e in schedule.entries] == ["stg_a", "shop.orders"]
-    # The scaffold's comment and its `jobs` keep their bytes.
+    # The scaffold's comment keeps its bytes, and its `jobs: []` becomes the
+    # derived job (#1725).
     assert text.startswith(EMPTY_SCHEDULE.split("version: 1")[0])
-    assert text.endswith("jobs: []\n")
+    assert [j.name for j in schedule.jobs] == ["dex_scheduled_checks"]
+    assert text.endswith('select: "tag:dex_scheduled tag:dex_monitor"\n')
 
 
 def test_without_orchestration_vendor_the_scaffolds_schedule_is_not_derived(
