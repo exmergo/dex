@@ -910,21 +910,29 @@ class _Resolver:
         return Relation(label, identifier=identifier, kind="literal")
 
     def _in_allowlist(self, identifier: str) -> bool:
-        from ..connect import source_scope
+        return in_allowlist(self.connector, self.target, identifier)
 
-        committed = source_scope(self.connector, self.target)
-        if not committed:
-            return True
-        from ..adapters.base import scope_within
 
-        namespace = _namespace(self.connector, identifier)
-        if self.connector == "bigquery":
-            project = getattr(self.target, "project", None)
-            committed = [
-                entry if "." in entry or not project else f"{project}.{entry}"
-                for entry in committed
-            ]
-        return scope_within(namespace, committed)
+def in_allowlist(connector: str, target: Any, identifier: str) -> bool:
+    """Whether the committed source allowlist reaches ``identifier``, a
+    relation spelled as :func:`_identifier` spells it; an empty allowlist
+    reaches everything. The probe's price reads it too (#1724)."""
+
+    from ..connect import source_scope
+
+    committed = source_scope(connector, target)
+    if not committed:
+        return True
+    from ..adapters.base import scope_within
+
+    namespace = _namespace(connector, identifier)
+    if connector == "bigquery":
+        project = getattr(target, "project", None)
+        committed = [
+            entry if "." in entry or not project else f"{project}.{entry}"
+            for entry in committed
+        ]
+    return scope_within(namespace, committed)
 
 
 def _bare(relation: str) -> str:

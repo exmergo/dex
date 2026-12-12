@@ -617,7 +617,11 @@ a folder Windows reads as a device or cannot hold, and a `{{` in
 unset the kind is refused; with it set, a plan that edits the dbt project also
 derives `dex_schedule.yml` from the declarations as this kind, in the same plan,
 keeps every entry edited by hand and reports it under
-`data.orchestration.divergences`, #1723; such a plan, and one carrying this
+`data.orchestration.divergences`, #1723, with the changed rows first, a model
+no trigger reaches under `data.orchestration.orphans`, a hand-kept trigger
+outside its freshness window as an `outside_window` divergence, and each
+observed source's probe priced under `data.orchestration.probe_cost`, #1724;
+such a plan, and one carrying this
 kind, runs `dg check defs` on a copy of the tree it leaves before it is
 stored, is refused in the component's words where the location does not
 load, and lists where the component's graph and the derivation's disagree

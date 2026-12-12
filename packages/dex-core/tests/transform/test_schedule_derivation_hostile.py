@@ -856,7 +856,10 @@ def test_a_hand_kept_entry_for_a_deleted_model_stands_and_warns(tmp_path, monkey
         ),
     )
     report = result.data()["orchestration"]
-    (divergence,) = report["divergences"]
+    # 04:00 is also outside the 2h before its 07:00 deadline (#1724).
+    (divergence,) = [
+        d for d in report["divergences"] if d["reason"] != "outside_window"
+    ]
     assert (divergence["name"], divergence["derived"]) == ("stg_b", None)
     assert any("manifest lacks" in w for w in result.warnings)
 
@@ -1275,7 +1278,12 @@ def test_a_refused_entry_edited_by_hand_stands_rather_than_refusing_the_plan(
     document["orchestration"]["deadline_lead"] = "1410m"
     config.write_text(yaml.safe_dump(document), encoding="utf-8")
     result = plan(root, sql("fct_daily", "select 2 as id\n"))
-    (divergence,) = result.data()["orchestration"]["divergences"]
+    # 04:00 is also outside the 2h before its 07:00 deadline (#1724).
+    (divergence,) = [
+        d
+        for d in result.data()["orchestration"]["divergences"]
+        if d["reason"] != "outside_window"
+    ]
     assert (divergence["name"], divergence["derived"]) == ("fct_daily", None)
     assert any(
         "the entry edited by hand stands in its place: model fct_daily" in w

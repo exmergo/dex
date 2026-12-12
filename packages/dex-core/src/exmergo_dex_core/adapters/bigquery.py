@@ -1359,6 +1359,14 @@ class BigQueryAdapter:
             reserved += 1  # distinct_combination_counts
         return reserved
 
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724):
+        free, since ``tables.get`` reads no row and bills nothing, as
+        :meth:`partitioning` reads it."""
+
+        return 0.0
+
     def size_estimate(self, byte_sizes: Sequence[int]) -> float:
         """The estimate for one statement that scans tables of these byte sizes
         once each, in this connector's unit (#1462): the summed bytes, each

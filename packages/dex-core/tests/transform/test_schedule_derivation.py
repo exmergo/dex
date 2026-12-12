@@ -314,7 +314,11 @@ def test_a_hand_edited_cron_survives_a_later_plan_and_is_a_divergence(
     later = plan(root, yml(_both("08:00")))
     report = later.data()["orchestration"]
     assert report["reference"]["kind"] == "last_plan"
-    (divergence,) = report["divergences"]
+    # 04:45 is also outside the 2h before its 07:00 deadline, a divergence of
+    # its own (#1724), held in test_plan_schedule_view.py.
+    (divergence,) = [
+        d for d in report["divergences"] if d["reason"] != "outside_window"
+    ]
     assert (divergence["kind"], divergence["name"], divergence["reason"]) == (
         "model",
         "stg_a",

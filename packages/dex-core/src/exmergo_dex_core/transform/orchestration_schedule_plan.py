@@ -103,13 +103,11 @@ def derive_schedule(
         return None
     path = f"{surface.path}/{SCHEDULE_FILE}"
     if any(e.path == path for e in orchestration_edits):
-        return ScheduleOutcome(
-            edit=None,
-            report={
-                "schedule": path,
-                "derived": False,
-                "reason": "the payload writes the schedule file itself",
-            },
+        # Not derived over, and read as the plan leaves it (#1724).
+        from .orchestration_schedule_view import written_by_payload
+
+        return written_by_payload(
+            engine, view, edits, orchestration_edits, path, catalog=catalog
         )
 
     settings = _settings(engine)
@@ -221,6 +219,25 @@ def derive_schedule(
         report["written"] = True
     else:
         report["written"] = False
+    # The rows changed first, the orphans, a trigger outside its window and the
+    # probe price, read from the file as the plan leaves it (#1724).
+    from .orchestration_schedule_view import complete
+
+    warnings.extend(
+        complete(
+            engine,
+            report,
+            after.graph,
+            derivation,
+            (
+                edit.new_content
+                if edit is not None
+                else (found.content if found is not None else None)
+            ),
+            path=path,
+            now=settings.now,
+        )
+    )
     return ScheduleOutcome(
         edit=edit,
         report=report,
