@@ -516,6 +516,24 @@ def test_a_time_the_clocks_skip_ticks_after_the_gap_and_a_repeated_one_at_the_se
     assert fall == [_utc(2027, 10, 31, 1, 30)]
 
 
+def test_a_cron_that_ticks_every_hour_however_written_ticks_both_passes():
+    window = (_utc(2027, 10, 30, 22), _utc(2027, 10, 31, 23))
+    every = list(view.ticks("0 * * * *", ROME, *window))
+    assert len(every) == 26  # 2027-10-31 holds 25 hours in Rome
+    for cron in ("0 0-23 * * *", "0 */1 * * *"):
+        assert list(view.ticks(cron, ROME, *window)) == every
+    assert view.judge(_lag_entry("0 0-23 * * *", "1h"), NOW) is None
+
+
+def test_a_stepped_day_of_the_month_is_restricted_and_read_with_the_weekday():
+    days = {
+        t.date().day
+        for t in view.ticks("0 12 */2 * 1", "UTC", _utc(2027, 2, 1), _utc(2027, 2, 28))
+    }
+    # Every odd day, or a Monday (the 1st, 8th, 15th, 22nd).
+    assert days == set(range(1, 28, 2)) | {8, 22}
+
+
 def test_a_cron_restricting_both_days_ticks_on_either():
     days = {
         t.date().isoformat()
@@ -853,6 +871,42 @@ def test_a_size_the_connector_cannot_price_is_unknown_and_never_relays_its_words
     assert "own words" not in cost["detail"]
 
 
+def test_a_relation_whose_statement_does_not_build_is_unknown_beside_one_that_does():
+    adapter = _Adapter({"d.raw.orders": (10, "table")}, name="postgres")
+    report, _ = _price(
+        _engine("postgres", prod="analytics"),
+        _observed(**{"shop.orders": "scan", "shop.items": "scan"}),
+        adapter,
+        {"shop.orders": "d.raw.orders", "shop.items": "d.raw.from"},
+    )
+    costs = _costs(report)
+    assert costs["shop.orders"]["status"] == "estimated"
+    assert (costs["shop.items"]["status"], costs["shop.items"]["reason"]) == (
+        "unknown",
+        "relation_unnamed",
+    )
+
+
+def test_with_no_source_observed_the_day_costs_nothing_and_is_complete():
+    report: dict = {"entries": []}
+    assert probe_cost.price(_engine("bigquery", project="proj"), report, [], {}) == []
+    per_day = report["probe_cost"]["per_day"]
+    assert (per_day["sources"], per_day["estimate"], per_day["complete"]) == (
+        0,
+        0.0,
+        True,
+    )
+
+
+def test_the_basis_names_the_paradigm_of_the_configured_deployment():
+    report, _ = _price(
+        _engine("clickhouse", deployment="cloud"),
+        _observed(**{"shop.orders": "metadata"}),
+    )
+    assert report["probe_cost"]["basis"]["paradigm"] == "compute_time"
+    assert report["probe_cost"]["basis"]["unit"] == "seconds"
+
+
 def test_a_source_outside_the_allowlist_is_never_read_and_one_inside_is():
     adapter = _Adapter(
         {"proj.raw.orders": (1, "table"), "proj.other.items": (1, "table")}
@@ -1112,3 +1166,74 @@ def test_an_engine_pinned_values_free_refuses_the_plan_before_any_price(
     assert calls == []
     plan(root, sql("stg_a", "select 3 as id\n"))
     assert len(calls) == 1
+
+
+# --- a payload that writes the schedule file itself ---------------------------------
+
+
+def _payload_repo(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {
+            "stg_a": "select * from {{ source('shop', 'orders') }}\n",
+            "mart": "select * from {{ ref('stg_a') }}\n",
+        },
+        sources=SOURCES,
+    )
+    apply(
+        root, plan(root, sql("mart", "select * from {{ ref('stg_a') }} -- 1\n")).plan_id
+    )
+    return root
+
+
+def _schedule_edit(text: str):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    return PlanEdit(path=SCHEDULE, new_content=text, kind=EditKind.ORCHESTRATION_YML)
+
+
+@pytest.mark.parametrize("with_dbt", [False, True])
+def test_a_payload_that_writes_the_schedule_shows_its_orphans_and_its_price(
+    tmp_path, monkeypatch, with_dbt
+):
+    root = _payload_repo(tmp_path, monkeypatch)
+    text = _rewrite(
+        schedule_text(root), "model", "mart", ["- model: mart", "  trigger: downstream"]
+    )
+    edits = [_schedule_edit(text)]
+    if with_dbt:
+        edits.append(
+            sql("stg_a", "select * from {{ source('shop', 'orders') }} -- 2\n")
+        )
+    report = plan(root, *edits).data()["orchestration"]
+    assert report["derived"] is False
+    assert "mart" in [o["model"] for o in report["orphans"]]
+    assert report["probe_cost"]["per_day"]["sources"] == 1
+
+
+def test_the_same_payload_writing_the_schedule_as_derived_lists_no_orphan(
+    tmp_path, monkeypatch
+):
+    root = _payload_repo(tmp_path, monkeypatch)
+    text = schedule_text(root) + "# kept by hand\n"
+    report = plan(root, _schedule_edit(text)).data()["orchestration"]
+    assert report["orphans"] == []
+    assert report["divergences"] == []
+
+
+def test_a_payload_moving_a_trigger_past_its_window_is_a_divergence(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg_a": "select 1 as id\n"})
+    declared = schema({"stg_a": {"loaded_at": WEEKDAY_DEADLINE}})
+    apply(root, plan(root, yml(declared)).plan_id)
+    late = schedule_text(root).replace('cron: "0 5 * * 1-5"', 'cron: "30 7 * * 1-5"')
+    report = plan(root, _schedule_edit(late)).data()["orchestration"]
+    (divergence,) = report["divergences"]
+    assert (divergence["name"], divergence["reason"]) == ("stg_a", "outside_window")
+    inside = schedule_text(root).replace('cron: "0 5 * * 1-5"', 'cron: "15 5 * * 1-5"')
+    assert (
+        plan(root, _schedule_edit(inside)).data()["orchestration"]["divergences"] == []
+    )

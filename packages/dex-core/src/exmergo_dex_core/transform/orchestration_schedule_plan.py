@@ -103,13 +103,11 @@ def derive_schedule(
         return None
     path = f"{surface.path}/{SCHEDULE_FILE}"
     if any(e.path == path for e in orchestration_edits):
-        return ScheduleOutcome(
-            edit=None,
-            report={
-                "schedule": path,
-                "derived": False,
-                "reason": "the payload writes the schedule file itself",
-            },
+        # Not derived over, and read as the plan leaves it (#1724).
+        from .orchestration_schedule_view import written_by_payload
+
+        return written_by_payload(
+            engine, view, edits, orchestration_edits, path, catalog=catalog
         )
 
     settings = _settings(engine)

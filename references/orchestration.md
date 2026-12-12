@@ -491,7 +491,11 @@ its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
 ### What the plan shows of the schedule it leaves
 
 Read from the file as the plan leaves it: the derived file, or, where the
-derivation could not be written, the file on disk (#1724).
+derivation could not be written, the file on disk (#1724). A payload that
+writes `dex_schedule.yml` itself, with or without a dbt edit, is not derived
+over (`derived: false`), and the file it writes is read the same way: every
+entry the derivation would not write as it stands is judged against its
+window as a hand edit.
 
 - **The rows, changed first.** Every row whose `status` is not `unchanged`
   comes first, then the unchanged ones; within each group, models before
@@ -527,9 +531,11 @@ derivation could not be written, the file on disk (#1724).
   go forward. For `materialized_within`, two ticks further apart than
   `fail_window`, such as `0 */6 * * *` against a `6h` window in
   `Europe/Rome`, 7h apart on the day the clocks go back. Ticks are placed as
-  Dagster places them ("Deadlines", above), and a cron whose hour field is
-  `*` ticks at both passes of a repeated hour. An entry Dex wrote is not
-  judged.
+  Dagster places them ("Deadlines", above), and a cron that ticks every
+  hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
+  repeated hour. A day field is restricted unless it is a bare `*`, so
+  `0 2 */2 * 1` ticks on every other day of the month or on a Monday, as
+  Dagster's iterator reads it. An entry Dex wrote is not judged.
 
 ### The probe price
 
@@ -556,11 +562,15 @@ observed source's row carries `cost`: its `rung`, and `status: estimated` with
 `status: unknown` with a `reason` (`prod_unset`, `relation_not_found`,
 `no_size_in_metadata`, `outside_allowlist`, `metadata_read_billed`,
 `connection_unavailable`, `rung_cost_unknown`, and the generated tests' own
-`metadata_unreadable`, `no_size_estimator` and `estimate_failed`). With
+`metadata_unreadable`, `no_size_estimator`, `estimate_failed`, and
+`relation_unnamed` where the statement cannot be built for the relation in
+the connector's dialect). With
 `<connector>.prod` unset, every probe is `prod_unset`, with a warning naming
 the key.
 
-`data.orchestration.probe_cost` holds the `basis` (`prod`, `paradigm`, `unit`,
+`data.orchestration.probe_cost`, present wherever the file is read (with no
+source observed, `per_day` is a complete zero), holds the `basis` (`prod`,
+`paradigm` and `unit` of the configured deployment,
 `read_at`, and a `note` that each estimate is per tick at today's size),
 `minimum_interval_seconds`, each source's record under `sources`, and
 `per_day`: `ticks`, the most ticks one day holds (a day over the interval,

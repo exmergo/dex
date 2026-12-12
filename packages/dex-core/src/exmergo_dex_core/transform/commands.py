@@ -751,7 +751,13 @@ def _derive_schedule(
     orchestration is off, there is no dbt project, or the plan edits none of
     it. A plan of orchestration files alone derives nothing."""
 
-    if not engine.config.orchestration.enabled or not edits:
+    if not engine.config.orchestration.enabled:
+        return None
+    # A plan of orchestration files alone that writes the schedule file is
+    # read, not derived over (#1724).
+    from .orchestration_schedule_view import writes_schedule
+
+    if not edits and not writes_schedule(engine, orchestration):
         return None
     if not _has_dbt_project(engine):
         return None

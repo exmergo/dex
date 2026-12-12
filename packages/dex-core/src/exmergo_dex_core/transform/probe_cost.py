@@ -100,15 +100,13 @@ def price(
     connection, by default the engine's own: a seam for tests."""
 
     entries = sorted(observed, key=lambda e: e.name)
-    if not entries:
-        return []
     config = engine.config
     connector = engine.connector or config.connector
     target = getattr(config, connector, None) if connector else None
     from ..connect import prod_target_scope
 
     prod = prod_target_scope(connector, target) if connector else None
-    declarations = _declarations(connector)
+    declarations = _declarations(connector, config)
     paradigm = _value(getattr(declarations, "paradigm", None))
     interval = config.orchestration.observation.minimum_interval_seconds
     ticks = ticks_per_day(interval)
@@ -121,6 +119,8 @@ def price(
     }
     records: dict[str, dict[str, Any]] = {}
 
+    if not entries:
+        return _finish(report, basis, records, interval, ticks, [])
     if prod is None:
         for entry in entries:
             records[entry.name] = _unknown(
@@ -259,7 +259,18 @@ def _price_scans(
     estimator = getattr(adapter, "size_estimate", None)
     basis["read_at"] = datetime.now(UTC).replace(microsecond=0).isoformat()
     for entry, identifier in readable:
-        read = probe_read("scan", identifier, entry.probe.column, dialect=dialect)
+        try:
+            read = probe_read("scan", identifier, entry.probe.column, dialect=dialect)
+        except Exception as exc:
+            # The type and never the words, as for every other failure here.
+            records[entry.name] = _unknown(
+                entry,
+                test_cost.RELATION_UNNAMED,
+                "the probe's statement could not be built for this relation in "
+                f"{connector}'s dialect ({type(exc).__name__})",
+                identifier,
+            )
+            continue
         sizes = [
             test_cost._size(
                 adapter, test_cost.Relation(name, identifier=name, kind="source")
@@ -382,7 +393,7 @@ def _finish(
         )
     else:
         per_day["estimate"] = (
-            sum(r["per_tick"] for r in known) * ticks if known else None
+            sum(r["per_tick"] for r in known) * ticks if known or not records else None
         )
     report["probe_cost"] = {
         "basis": basis,
@@ -393,13 +404,18 @@ def _finish(
     return warnings
 
 
-def _declarations(connector: str | None) -> Any:
+def _declarations(connector: str | None, config: Any) -> Any:
+    """What ``connector`` declares, with the paradigm its configured
+    deployment bills in (ClickHouse's and Trino's are the deployment's)."""
+
     if not connector:
         return None
     from ..adapters import adapter_declarations
+    from ..connect import paradigm_for
 
     try:
-        return adapter_declarations(connector)
+        effective = config.model_copy(update={"connector": connector})
+        return adapter_declarations(connector, paradigm_for(connector, effective))
     except Exception:
         return None
 

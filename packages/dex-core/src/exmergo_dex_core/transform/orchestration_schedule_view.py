@@ -31,10 +31,16 @@ what a reviewer of the plan needs beside the entries:
   ``fail_window``. Ticks are placed as Dagster places them
   (:func:`~exmergo_dex_core.orchestration_derivation._tick`): a time the
   clocks skip at the first time after the gap, a time that happens twice at
-  the second, and, for a cron whose hour field is ``*``, at both passes of a
-  repeated hour. Entries Dex wrote are not judged: the derivation places
+  the second, and, for a cron that ticks every hour however written, at both
+  passes of a repeated hour; a day field is restricted unless it is a bare
+  ``*``, as Dagster's iterator reads it. Entries Dex wrote are not judged: the derivation places
   their triggers inside their windows by construction.
 - **The probe price** (:mod:`.probe_cost`).
+
+A payload that writes the schedule file itself is not derived over
+(:mod:`.orchestration_schedule_plan`), and its file is read the same way
+(:func:`written_by_payload`), with every entry the derivation would not write
+as it stands judged as a hand edit.
 """
 
 from __future__ import annotations
@@ -48,7 +54,16 @@ from zoneinfo import ZoneInfo
 from .. import orchestration_derivation as od
 from ..semantic_declarations import normalized_lag
 
-__all__ = ["complete", "judge", "ordered", "orphans", "outside_window", "ticks"]
+__all__ = [
+    "complete",
+    "judge",
+    "ordered",
+    "orphans",
+    "outside_window",
+    "ticks",
+    "writes_schedule",
+    "written_by_payload",
+]
 
 #: The statuses of a row the plan does not change.
 UNCHANGED = "unchanged"
@@ -115,10 +130,13 @@ def complete(
     *,
     path: str,
     now: datetime,
+    hand_kept: set[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Order ``report``'s rows, and add its orphans, its outside-window
     divergences and its probe price, read from ``text``, the schedule file as
-    the plan leaves it (``None`` where there is none). Returns the warnings."""
+    the plan leaves it (``None`` where there is none). ``hand_kept`` names the
+    entries judged against their windows, by default those ``report``'s
+    divergences keep as hand edits. Returns the warnings."""
 
     from ..orchestration_schedule import ScheduleFileError, load_schedule
     from . import probe_cost
@@ -137,7 +155,9 @@ def complete(
     report["orphans"] = found
     warnings.extend(said)
     divergences = report.setdefault("divergences", [])
-    late, said = outside_window(schedule, divergences, derivation, path=path, now=now)
+    late, said = outside_window(
+        schedule, divergences, derivation, path=path, now=now, hand_kept=hand_kept
+    )
     divergences.extend(late)
     warnings.extend(said)
     if schedule is not None:
@@ -155,6 +175,93 @@ def complete(
             )
         )
     return warnings
+
+
+def writes_schedule(engine: Any, orchestration_edits: Sequence[Any]) -> bool:
+    """Whether ``orchestration_edits`` write the schedule file, where
+    orchestration is on."""
+
+    from .orchestration_edits import SCHEDULE_FILE, orchestration_surface
+
+    surface = orchestration_surface(
+        engine.config, engine.require_repo_root("reading the schedule")
+    )
+    if surface is None:
+        return False
+    path = f"{surface.path}/{SCHEDULE_FILE}"
+    return any(e.path == path for e in orchestration_edits)
+
+
+def written_by_payload(
+    engine: Any,
+    view: Any,
+    edits: list[Any],
+    orchestration_edits: Sequence[Any],
+    path: str,
+    *,
+    catalog: Any = None,
+) -> Any:
+    """What a plan whose payload writes the schedule file itself reports: not
+    derived over, and the file it writes read as :func:`complete` reads a
+    derived one, an entry the derivation would not write as it stands judged
+    against its window as a hand edit."""
+
+    from ..edits import EditOp
+    from .orchestration_schedule_plan import (
+        ScheduleOutcome,
+        _catalog,
+        _graph,
+        _normalized,
+        _settings,
+    )
+    from .plans import PlanError
+
+    report: dict[str, Any] = {
+        "schedule": path,
+        "derived": False,
+        "reason": "the payload writes the schedule file itself",
+    }
+    written = next(e for e in orchestration_edits if e.path == path)
+    if written.op is EditOp.DELETE:
+        return ScheduleOutcome(edit=None, report=report)
+    text = written.new_content
+    try:
+        settings = _settings(engine)
+        after = _graph(view, edits)
+        derivation = od.derive(
+            after.graph,
+            settings,
+            catalog if catalog is not None else _catalog(engine, view),
+        )
+    except PlanError as error:
+        # The derivation is read only to say what the file leaves; a setting
+        # it cannot read refuses nothing here, and is said.
+        report["notes"] = [
+            f"the schedule file was not read beside the derivation: {error}"
+        ]
+        return ScheduleOutcome(edit=None, report=report)
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+
+    derived = {e.identity: "\n".join(e.lines()) for e in derivation.entries}
+    hand_kept: set[tuple[str, str]] = set()
+    try:
+        for entry in load_schedule(text).entries:
+            identity = (entry.kind, entry.name)
+            if _normalized(entry.text) != derived.get(identity):
+                hand_kept.add(identity)
+    except ScheduleFileError:
+        pass
+    warnings = complete(
+        engine,
+        report,
+        after.graph,
+        derivation,
+        text,
+        path=path,
+        now=settings.now,
+        hand_kept=hand_kept,
+    )
+    return ScheduleOutcome(edit=None, report=report, warnings=warnings)
 
 
 # --- the rows -------------------------------------------------------------------
@@ -317,18 +424,21 @@ def outside_window(
     *,
     path: str,
     now: datetime,
+    hand_kept: set[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """A divergence for each ``on_cron`` entry kept as a hand edit whose ticks
     miss its own freshness policy on some day of the coming year from
-    ``now``, and a warning for each."""
+    ``now``, and a warning for each. The hand-kept entries are ``hand_kept``,
+    else those ``divergences`` keep."""
 
     if schedule is None:
         return [], []
-    hand_kept = {
-        (d.get("kind"), d.get("name"))
-        for d in divergences
-        if d.get("reason") in _HAND_KEPT
-    }
+    if hand_kept is None:
+        hand_kept = {
+            (str(d.get("kind")), str(d.get("name")))
+            for d in divergences
+            if d.get("reason") in _HAND_KEPT
+        }
     derived = {e.identity: e for e in derivation.entries}
     found: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -419,9 +529,13 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     )
     weekdays = {0 if d == 7 else d for d in weekdays}
     fields = cron.split()
-    restricted_day = not fields[2].startswith("*")
-    restricted_weekday = not fields[4].startswith("*")
-    both_passes = fields[1] == "*"
+    # As Dagster's iterator reads a cron (croniter's rules): a day field is
+    # restricted unless it is a bare ``*``, so ``*/2`` is; and a cron that
+    # ticks every hour however written (``*``, ``0-23``, ``*/1``) ticks both
+    # passes of a repeated hour.
+    restricted_day = fields[2] != "*"
+    restricted_weekday = fields[4] != "*"
+    both_passes = hours == set(range(24))
     zone = ZoneInfo(tz)
     first = start.astimezone(zone).date() - timedelta(days=1)
     last = end.astimezone(zone).date() + timedelta(days=1)
