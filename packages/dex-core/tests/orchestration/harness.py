@@ -119,8 +119,14 @@ def _chain(error: BaseException) -> list[BaseException]:
     return found
 
 
-def load_definitions(fixture: OrchestrationFixture) -> dg.Definitions:
+def load_definitions(
+    fixture: OrchestrationFixture, *, refresh: bool = True
+) -> dg.Definitions:
     """The fixture's definitions, refreshed and checked to load.
+
+    ``refresh=False`` builds them from the state an earlier load of the same
+    fixture stored, without parsing the dbt project again: for a second load
+    whose dbt project has not changed since (#1725).
 
     Raises :class:`FixtureLoadError` (with the cause chained) for anything that
     stops the code location loading: a ``defs.yaml`` Dagster refuses, a dbt
@@ -138,7 +144,8 @@ def load_definitions(fixture: OrchestrationFixture) -> dg.Definitions:
         with _importable(fixture):
             tree = ComponentTree.for_project(fixture.orchestration_dir)
             for component in tree.get_all_components(of_type=StateBackedComponent):
-                asyncio.run(component.refresh_state(fixture.orchestration_dir))
+                if refresh:
+                    asyncio.run(component.refresh_state(fixture.orchestration_dir))
             definitions = tree.build_defs()
             dg.Definitions.validate_loadable(definitions)
     except Exception as error:
