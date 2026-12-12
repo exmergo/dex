@@ -730,6 +730,30 @@ def recording_store(context):
     return MemoryStore()
 
 
+def test_registered_store_name_with_plus(built, tmp_path, monkeypatch):
+    import importlib.metadata
+
+    RECORDED.clear()
+    group = "exmergo_dex_core.stores"
+    entry = importlib.metadata.EntryPoint(
+        name="tenant+eu",
+        value=f"{__name__}:recording_store",
+        group=group,
+    )
+    real_entry_points = importlib.metadata.entry_points
+
+    def fake_entry_points(*args, **kwargs):
+        if not args and kwargs.get("group") == group:
+            return importlib.metadata.EntryPoints((entry,)).select(**kwargs)
+        return real_entry_points(*args, **kwargs)
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", fake_entry_points)
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, store={"backend": "tenant+eu"})
+    _component(fixture)
+    assert RECORDED == [{}]
+
+
 def test_a_store_names_its_secret_by_variable_and_never_reads_it(
     built, tmp_path, monkeypatch
 ):
