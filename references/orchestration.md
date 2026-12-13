@@ -1322,7 +1322,8 @@ was read and sees what landed meanwhile:
 | `no_committed_budget` | a billed connector with no committed `budget.ceiling`: nothing opens, nothing is spent, and the ledger is unchanged |
 | `over_ceiling`, `spend_lock_timeout`, `ledger_unreachable`, `session_ceiling_undecided` | the cost gate refused the statement before it ran |
 | `refused`, `values_free_refused` | the query firewall refused it |
-| `metadata_unavailable` | a `metadata` rung on a billed connector that keeps no free last-modified time, or a table with none |
+| `metadata_unavailable` | a `metadata` rung on a billed connector that keeps no free last-modified time, or a relation with none for its data (a BigQuery logical view, whose `modified` is its own definition, or an external table) |
+| `metadata_read_billed` | Redshift Serverless, or a Redshift deployment the settings cannot tell: opening the connection and listing the sources wakes a billed workgroup before any statement is admitted, so nothing opens |
 | `source_not_listed`, `column_missing`, `not_temporal` | the connection does not list the source (outside the source allowlist, or not loaded), the probe's column is gone, or it is no date or timestamp |
 | `unreachable`, `warehouse_error`, `unreadable` | the connection did not open, the warehouse failed the statement, or its answer could not be read |
 

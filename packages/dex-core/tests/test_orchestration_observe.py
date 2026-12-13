@@ -600,3 +600,69 @@ def test_each_source_is_read_under_the_ceiling_on_its_own(
     readings = observe(engine, [_bq_source("pruned"), _bq_source("scan")], now=NOW)
     assert [(r.status, r.reason) for r in readings] == [("read", None)] * 2
     assert len(_settlements(tmp_path)) == 2
+
+
+def test_a_view_on_bigquery_gives_no_modified_time_to_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A logical view's `modified` is its own definition: rows landing in its
+    # base tables never move it, so it is never read as the data's time.
+    client = _client(modified=NOW)
+    client.tables[TABLE].table_type = "VIEW"
+    engine = _bq_engine(tmp_path, monkeypatch, client, ceiling=float(500 * MB))
+    [reading] = observe(engine, [_bq_source("metadata")], now=NOW)
+    assert (reading.status, reading.reason) == ("unchecked", "metadata_unavailable")
+
+
+def test_two_changes_in_one_second_are_two_metadata_readings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    client = _client(modified=NOW.replace(microsecond=100_000))
+    engine = _bq_engine(tmp_path, monkeypatch, client, ceiling=float(500 * MB))
+    [before] = observe(engine, [_bq_source("metadata")], now=NOW)
+    client.tables[TABLE].modified = NOW.replace(microsecond=600_000)
+    [after] = observe(engine, [_bq_source("metadata")], now=NOW)
+    assert after.current != before.current
+
+
+def test_a_settlement_that_fails_on_the_way_out_keeps_the_readings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    warehouse = _warehouse(tmp_path)
+    engine = _engine(tmp_path, warehouse)
+    held = engine.close
+
+    def failing() -> None:
+        held()
+        raise RuntimeError("spend lock timed out")
+
+    monkeypatch.setattr(engine, "close", failing)
+    [reading] = observe(engine, [_source()], now=NOW)
+    assert reading.status == "read"
+
+
+def test_redshift_serverless_opens_nothing_for_a_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Opening and listing would wake a billed workgroup before any statement
+    # is admitted, so a tick there reads nothing and says why.
+    from exmergo_dex_core.config import RedshiftTarget
+
+    engine = DexEngine(
+        config=DexConfig(
+            connector="redshift",
+            redshift=RedshiftTarget(workgroup="wg", database="dev"),
+            budget=Budget(ceiling=60.0),
+        ),
+        repo_root=str(tmp_path),
+        result_mode=ResultMode.VALUES_FREE,
+        store=FilesystemStore(tmp_path),
+        confirmed=True,
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(engine, "_adapter", lambda *a, **k: opened.append("x"))
+    readings = observe(engine, [_source("metadata"), _source("scan")], now=NOW)
+    assert {(r.status, r.reason) for r in readings} == {
+        ("unchecked", "metadata_read_billed")
+    }
+    assert opened == []

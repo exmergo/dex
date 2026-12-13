@@ -39,6 +39,7 @@ file lock between ticks.
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -90,6 +91,9 @@ COLUMN_MISSING = "column_missing"
 NOT_TEMPORAL = "not_temporal"
 UNREACHABLE = "unreachable"
 UNREADABLE = "unreadable"
+METADATA_READ_BILLED = "metadata_read_billed"
+
+_LOG = logging.getLogger(__name__)
 
 #: Refusals a statement can end with, by exception class name, as
 #: :mod:`.maintain.diagnose` maps them.
@@ -183,6 +187,13 @@ def observe(
     current_bound = window_bound(moment)
 
     readings: dict[int, ProbeReading] = {}
+    if billed and committed is not None and _catalog_read_billed(engine):
+        # Opening the connection and listing the sources is billed activity
+        # there (a Serverless workgroup wakes, with its minimum), and it would
+        # run before any statement is admitted: nothing opens.
+        for i, source in enumerate(sources):
+            readings[i] = _unchecked(source, source.rung, METADATA_READ_BILLED, common)
+        return [readings[i] for i in range(len(sources))]
     if billed and committed is None:
         # Nothing opens: a metadata read needs a connection too, and the
         # committed ceiling is what admits this process to the warehouse.
@@ -217,8 +228,32 @@ def observe(
             readings.update(_run(engine, adapter, pending, common))
     finally:
         engine.budget = held_budget
-        engine.close()
+        try:
+            engine.close()
+        except Exception as exc:
+            # The readings were read; a settlement that fails on the way out
+            # (a spend lock that timed out) leaves the reservation to the
+            # gate's own rollover and never discards them.
+            _LOG.warning(
+                "observe: settling the probes' spend failed (%s); the readings stand",
+                type(exc).__name__,
+            )
     return [readings[i] for i in range(len(sources))]
+
+
+def _catalog_read_billed(engine: DexEngine) -> bool:
+    """Whether opening the connection and reading the catalog bills before any
+    statement is admitted: Redshift Serverless, or a Redshift deployment that
+    cannot be told from the settings, decided without a connection as the
+    plan's probe price decides it."""
+
+    connector = engine.connector or engine.config.connector
+    if connector != "redshift":
+        return False
+    from .transform.probe_cost import _redshift_compute
+
+    compute = _redshift_compute(engine, getattr(engine.config, "redshift", None))
+    return compute != "provisioned"
 
 
 def _plan(
@@ -250,12 +285,14 @@ def _plan(
                 )
             if modified is None:
                 return _unchecked(source, rung, METADATA_UNAVAILABLE, common)
-            seconds = int(modified.astimezone(UTC).timestamp())
+            # Milliseconds, as BigQuery keeps it: two changes in one second
+            # are two readings.
+            millis = round(modified.astimezone(UTC).timestamp() * 1000)
             # No window: the catalog's time is one reading, compared as it is.
             window = Window(
                 bound=0,
                 rows=0,
-                fingerprint=_digest("metadata", seconds),
+                fingerprint=_digest("metadata", millis),
             )
             return ProbeReading(
                 unique_id=source.unique_id,

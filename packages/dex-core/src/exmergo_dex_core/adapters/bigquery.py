@@ -613,12 +613,17 @@ class BigQueryAdapter:
     def last_modified(self, identifier: str) -> datetime | None:
         """When the table's data last changed, from ``tables.get``'s
         ``modified``: free metadata, never a row (#1729). ``LookupError`` where
-        BigQuery has no such table; ``None`` where it keeps no time for it."""
+        BigQuery has no such table; ``None`` where it keeps no time for its
+        data: a logical view's ``modified`` is the view's own definition, and an
+        external table's data lives outside BigQuery, so neither moves when rows
+        land."""
 
         try:
             table = self._get_table(identifier)
         except self._api_exceptions.NotFound:
             raise LookupError(identifier) from None
+        if str(getattr(table, "table_type", "TABLE") or "TABLE").upper() != "TABLE":
+            return None
         modified = getattr(table, "modified", None)
         if not isinstance(modified, datetime):
             return None

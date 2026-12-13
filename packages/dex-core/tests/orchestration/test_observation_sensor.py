@@ -144,16 +144,44 @@ class Story:
 
 
 @pytest.fixture(scope="module")
-def story(built) -> Iterator[Story]:
-    import dagster as dg
+def loaded(built) -> tuple[OrchestrationFixture, Any]:
+    """The fixture and its definitions, loaded once per module."""
 
     fixture = built("scheduled")
+    return fixture, load_definitions(fixture)
+
+
+@pytest.fixture
+def story(loaded) -> Iterator[Story]:
+    """A fresh instance and cursor per test, so each test arranges what it
+    needs (its own baseline) and runs alone. The warehouse is the module's, so
+    rows landed by one test are already in the next one's baseline."""
+
+    import dagster as dg
+
+    fixture, definitions = loaded
     with dg.instance_for_test() as instance:
         # A deployment's instance holds events before the sensor's first tick.
         # On an empty one Dagster's automation has no cursor to compare from,
         # and reads any first event as an update, version or not.
         instance.report_runless_asset_event(dg.AssetMaterialization("elsewhere"))
-        yield Story(fixture, load_definitions(fixture), instance)
+        yield Story(fixture, definitions, instance)
+
+
+def _baseline(story: Story) -> None:
+    story.requested()
+    assert story.entry(story.tick())["status"] == "baseline"
+    assert story.requested() == set()
+
+
+def _new_version(story: Story) -> str:
+    _baseline(story)
+    _land(story.fixture)
+    assert story.entry(story.tick())["status"] == "new_data"
+    version = story.version()
+    assert version is not None
+    story.requested()
+    return version
 
 
 # --- what the component defines -------------------------------------------------------
@@ -191,8 +219,7 @@ def test_the_graph_file_says_which_source_is_observed(story: Story):
 
 # --- acceptance: new rows change the version and start the chain -------------------
 #
-# One story, in order: a baseline, a tick with nothing new, rows landing, then
-# nothing new again.
+# Each test arranges its own baseline on a fresh instance.
 
 
 def test_the_first_tick_reads_a_baseline_and_changes_no_version(story: Story):
@@ -207,6 +234,7 @@ def test_the_first_tick_reads_a_baseline_and_changes_no_version(story: Story):
 
 
 def test_a_tick_with_no_new_rows_changes_nothing_and_nothing_runs(story: Story):
+    _baseline(story)
     result = story.tick()
     assert story.entry(result)["status"] == "no_new_data"
     assert story.version() is None
@@ -214,6 +242,7 @@ def test_a_tick_with_no_new_rows_changes_nothing_and_nothing_runs(story: Story):
 
 
 def test_rows_landing_change_the_version_and_the_chain_is_requested(story: Story):
+    _baseline(story)
     _land(story.fixture, rows=2)
     result = story.tick()
     entry = story.entry(result)
@@ -237,7 +266,7 @@ def test_rows_landing_change_the_version_and_the_chain_is_requested(story: Story
 
 
 def test_a_reset_cursor_reads_a_baseline_and_keeps_the_version(story: Story):
-    held = story.version()
+    held = _new_version(story)
     story.cursor = None
     result = story.tick()
     assert story.entry(result)["status"] == "baseline"
@@ -250,7 +279,8 @@ def test_an_unchecked_tick_carries_the_version_and_starts_nothing(
 ):
     from exmergo_dex_core import orchestration_observe
 
-    held_version, held_cursor = story.version(), story.cursor
+    held_version = _new_version(story)
+    held_cursor = story.cursor
 
     def refused(engine: Any, sources: Any, **_: Any) -> list[Any]:
         return [
@@ -287,13 +317,13 @@ def test_an_observation_dropping_the_version_would_start_the_chain(story: Story)
     # ticks without one would start the chain on each of them.
     import dagster as dg
 
-    assert story.version() is not None
-    story.requested()
+    _new_version(story)
     story.instance.report_runless_asset_event(dg.AssetObservation(story.source_key))
     assert story.requested() == {"dex_observation_probe"}
 
 
 def test_no_observation_carries_a_value_from_the_table(story: Story):
+    _new_version(story)
     text = json.dumps(
         [story.entry(t) for t in story.ticks] + [story.cursor], default=str
     )
