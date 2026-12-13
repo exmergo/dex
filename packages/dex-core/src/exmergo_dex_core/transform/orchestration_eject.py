@@ -18,7 +18,8 @@ marker at the orchestration project's root.
 
 What the module carries is what the component applies to the assets: each
 entry's condition and freshness policy, every dbt test's check blocking on
-``error`` severity, the refusal of Dex's dev target, the commit stamp and the
+``error`` severity (a held-out test's never), the refusal of Dex's dev
+target, the commit stamp and the
 run named to dbt. What it does not carry is named in the plan's ``data.eject``
 and in the marker: the diagnosis sensor, the graph file, the values-free engine
 and its pins, the template rule, and anything the component's file set that
@@ -807,10 +808,15 @@ DBT_PROJECT.prepare_if_dev()
 def defs() -> dg.Definitions:
     from dagster_dbt import dbt_assets
 
+    import json
+
     from exmergo_dex_core.orchestration_schedule import read_schedule
 
-    translator = ScheduleTranslator(read_schedule(SCHEDULE_PATH){grouping})
+    schedule = read_schedule(SCHEDULE_PATH)
+    translator = ScheduleTranslator(schedule{grouping})
     commit = commit_of(REPOSITORY)
+    #: Where each held-out test runs, read once the assets are built (#1725).
+    held: list[Placement] = []
 
     @dbt_assets(
         manifest=DBT_PROJECT.manifest_path,
@@ -821,10 +827,19 @@ def defs() -> dg.Definitions:
     def dbt_project_assets(
         context: dg.AssetExecutionContext, dbt: DbtCliResource
     ) -> Iterator[Any]:
-        yield from run_dbt(context, dbt, commit)
+        yield from run_dbt(context, dbt, commit, held[0] if held else None)
 
+    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
+    held.append(placement(dg.Definitions(assets=[dbt_project_assets]), manifest))
+    jobs = [
+        job
+        for job in build_jobs(schedule, manifest, held[0], project=DBT_PROJECT)
+        if job.built
+    ]
     return dg.Definitions(
         assets=[dbt_project_assets],
+        jobs=[job.definition for job in jobs],
+        schedules=[job.schedule for job in jobs],
         resources={{"dbt": DbtCliResource(project_dir=DBT_PROJECT)}},
     )
 """

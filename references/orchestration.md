@@ -16,9 +16,11 @@ instance the block names, the history `maintain incidents` reads as an
 incident source. A plan can write the orchestration project's files, as edits
 of kind `orchestration_yml` (see "Orchestration edits" below), and a plan that
 edits the dbt project derives the schedule file from the declarations in the
-same plan (see "Deriving the schedule"). Setting `vendor: dagster` turns that
-edit kind and the derivation on; beyond them, the setting changes what the
-skill wrappers install and nothing else. `dex transform orchestration eject`
+same plan (see "Deriving the schedule"). `transform build --for-plan` on such
+a plan materializes it through Dagster on the dev target (see "Building
+through Dagster on the dev target"). Setting `vendor: dagster` turns that
+edit kind, the derivation and that build on; beyond them, the setting changes
+what the skill wrappers install and nothing else. `dex transform orchestration eject`
 writes the component out as Python a team owns (see "Ejecting the component").
 
 ## The `orchestration:` block
@@ -52,7 +54,7 @@ orchestration:
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
 | `lag_margin` | `2h` | The room a capture lag's cadence leaves for a run's delay: the largest gap between its ticks plus the margin is at most the lag. Under a day, as `deadline_lead` is. |
-| `scheduled_checks_cron` | `"0 3 * * *"` | When the checks tagged to run on a schedule, rather than on every build, run. |
+| `scheduled_checks_cron` | `"0 3 * * *"` | When the `dex_scheduled_checks` job runs: the `dex_scheduled` tests and the monitors every materialization leaves out (see "Scheduled checks" below). The job's zone is `default_schedule.tz`. |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
 
@@ -299,7 +301,7 @@ jobs:
   - name: dex_scheduled_checks
     cron: "0 3 * * *"
     tz: UTC
-    select: "tag:dex_scheduled"
+    select: "tag:dex_scheduled tag:dex_monitor"
 ```
 
 | Key | What it is |
@@ -312,7 +314,7 @@ jobs:
 | `evidence` | Where the entry came from: `declaration` (with its `field`, and a `basis` of `business` or `capture`), `default` or `consumer`. |
 | `not_carried` | Declaration fields the entry could not carry. |
 | `partitions` | Left out or null in this release. |
-| `jobs` | Scheduled jobs, each a `name`, `cron`, `tz` and dbt `select`ion. Read and checked; what runs them is still to come. |
+| `jobs` | Scheduled jobs of checks, each a `name`, `cron`, `tz` and dbt `select`ion (see "Scheduled checks" below). A name beginning with `__` (Dagster's own), two names differing only by case, an empty `select` and a `tz` not written as the IANA database lists it (`europe/rome`) are refused. |
 
 The file refuses to load, naming the entry (or the line, for a refusal made
 before any entry is read: a key written twice, a `{{`), on: a `version` other
@@ -476,7 +478,9 @@ it (each divergence carries it, under `derived`), and the next plan re-derives
 it from then on.
 
 The new file is the old one with only Dex's own entries replaced, removed or
-added, so comments, other entries and `jobs` keep their bytes; the file's line
+added, and Dex's own job (see "Scheduled checks") added or brought up to the
+settings by the same rule, so comments, other entries and other jobs keep their
+bytes; the file's line
 endings are the edit kind's (read as LF, written in the platform's). Entries
 written as one flow sequence, or a flow mapping Dex would change, cannot be
 spliced: the derivation is reported and not written. A file the schedule
@@ -488,8 +492,225 @@ file give the same bytes, whatever order the models are read in.
 `derived` and `written`, the `reference` it was compared with (`last_plan`
 with its `plan_id`, `tree_before_plan` or `no_file`), one row per entry with
 its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
-`hand_removal_stands`) and its `notes` and `warnings`, and the
-`divergences`.
+`hand_removal_stands`) and its `notes` and `warnings`, the `divergences`, the
+`orphans` and the `probe_cost` (below).
+
+### What the plan shows of the schedule it leaves
+
+Read from the file as the plan leaves it: the derived file, or, where the
+derivation could not be written, the file on disk (#1724). A payload that
+writes `dex_schedule.yml` itself, with or without a dbt edit, is not derived
+over (`derived: false`), and the file it writes is read the same way: every
+entry the derivation would not write as it stands is judged against its
+window as a hand edit. The rows are the derivation's, so such a plan has none,
+and each probe's cost is under `probe_cost.sources`.
+
+- **The rows, changed first.** Every row whose `status` is not `unchanged`
+  comes first, then the unchanged ones; within each group, models before
+  sources, each by name, so the order is the same whatever order the models
+  were read in. A row carries no `partitions`: the derivation writes none,
+  and the schedule reader refuses a non-null one, since time partitions are
+  not applied in this release.
+- **Orphans** (`data.orchestration.orphans`). A model no trigger reaches,
+  which only a hand edit (or a derivation that could not be written) leaves:
+  the derivation gives every model an entry. A model is reached by an
+  `on_cron` entry of its own, or by a `downstream` entry with a model below
+  it, at any depth, that has one, since `any_downstream_conditions()` runs it
+  when that model's condition does. Each orphan carries its `reason`
+  (`no_entry`, `trigger_none`, `no_scheduled_model_below`), its `trigger` in
+  the file, what the declarations give it (`derived`), and the `declaration`
+  that would schedule it: its own carried freshness
+  (`columns.<column>.freshness.<field>`), else that of the first consumer
+  below it that has one, else `orchestration.default_schedule`; a plan
+  warning names it. An entry naming a versioned model's bare base name is
+  read as reaching every version. The file's `jobs` reach no model, since a
+  job runs checks alone, and a source is never an orphan:
+  nothing materializes a source, and one not observed is said by the notes
+  and the divergences.
+- **A trigger outside its window** (`reason: outside_window` under
+  `data.orchestration.divergences`, beside the entry's own `edited`, `added`
+  or `not_derived`). An `on_cron` entry kept as a hand edit whose ticks miss
+  its own freshness policy on some day of the coming year, the clocks'
+  changes included, naming the `policy`, the first such `day` and a
+  `detail`. For `materialized_by`, a deadline tick with no trigger tick in
+  `[deadline - lower_bound_delta, deadline)`: a trigger at the deadline
+  itself starts a run that ends after it, which is how a trigger at a time
+  the clocks skip lands on a deadline at the gap's end on the day the clocks
+  go forward. For `materialized_within`, a gap longer than `fail_window`:
+  between two ticks, such as `0 */6 * * *` against a `6h` window in
+  `Europe/Rome`, 7h apart on the day the clocks go back; from the last tick
+  before the plan (else from the plan) to the first after it; or after the
+  year's last tick, each only where the window passes within the coming
+  year. The `day` is the one on which the window passes. A deadline's
+  triggers are read back its whole `lower_bound_delta`, a monthly one's
+  included. An entry whose `fail_window` or `lower_bound_delta` is longer
+  than a year is not judged, and a warning names it and says why; any other entry the judge cannot read is said in a warning
+  as not judged. Neither is a refusal. Ticks are placed as
+  Dagster places them ("Deadlines", above), and a cron that ticks every
+  hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
+  repeated hour. A day field is restricted unless it is a bare `*`, so
+  `0 2 */2 * 1` ticks on every other day of the month or on a Monday, as
+  Dagster's iterator reads it. An entry Dex wrote is not judged.
+
+### The probe price
+
+Each `observation` entry of the file names a probe that a source observation
+sensor would run in production every
+`orchestration.observation.minimum_interval`. No such sensor is built yet
+(#1729), and nothing in a plan runs a probe: the plan prices what each probe
+would cost, in the shape of the generated tests' cost
+(`references/command-contract.md`), from the read the probe would make at its
+rung. That read is defined once, in `exmergo_dex_core.orchestration_probe`,
+for the sensor to import:
+
+| Rung | What it reads | What one tick costs |
+|---|---|---|
+| `metadata` | the relation's catalog entry, no statement over its rows | the connector's own declaration, read off its adapter with no connection: `0` on DuckDB and BigQuery (`tables.get`), and on a provisioned Redshift cluster; the 60-second billing minimum on Redshift Serverless; unknown (`rung_cost_unknown`) where a connector declares nothing, or where the Redshift deployment cannot be told (no settings resolve, or the connection is a host's), never zero |
+| `pruned` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation> WHERE <column> >= <the last value seen>` | unknown (`rung_cost_unknown`): its bound moves every tick, and no connector in this release prices that read before it runs |
+| `scan` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation>` | the connector's size-based price for that statement (`size_estimate`), over the size production's catalog shows for each relation the statement reads, read from metadata alone, never a row |
+
+Two costs are kept apart: the probe's own, per tick, and Dex's own read to
+price it. A `metadata` probe needs no read; a `scan` probe's size is read only
+inside the source allowlist (`outside_allowlist`), and not where reading the
+catalog bills (`metadata_read_billed`: Redshift Serverless, decided before any
+connection, or an adapter whose `catalog_read_billed()` says so). Each
+observed source's row carries `cost`: its `rung`, and `status: estimated` with
+`per_tick`, `unit`, `relation` and, for a `scan`, the `statement` priced, or
+`status: unknown` with a `reason` (`prod_unset`, `relation_not_found`,
+`no_size_in_metadata`, `outside_allowlist`, `metadata_read_billed`,
+`connection_unavailable`, `rung_cost_unknown`, and the generated tests' own
+`metadata_unreadable`, `no_size_estimator`, `estimate_failed`, and
+`relation_unnamed` where the statement cannot be built for the relation in
+the connector's dialect). With
+`<connector>.prod` unset, every probe is `prod_unset`, with a warning naming
+the key.
+
+`data.orchestration.probe_cost`, present wherever the file is read (with no
+source observed, `per_day` is a complete zero), holds the `basis` (`prod`,
+`paradigm` and `unit` of the configured deployment,
+`read_at`, and a `note` that each estimate is per tick at today's size),
+`minimum_interval_seconds`, each source's record under `sources`, and
+`per_day`: `ticks`, the most ticks one day holds (a day over the interval,
+rounded up: 96 at `15m`, 206 at `7m`, 1 at `1d` or longer), and the sum of
+each priced source's per-tick estimate times it, with how many sources were
+`estimated` and `unknown`, and `complete` only where every source was priced.
+A total is summed within one unit: where sources are priced in more than one,
+`estimate` is null and `by_unit` gives each unit's.
+
+## Loading the code location before a plan is stored
+
+With `orchestration.vendor` set, a plan that derives the schedule (it edits the
+dbt project) or edits files under `orchestration.path` is loaded by Dagster
+before it is stored (#1724). With orchestration off, no `dg` runs.
+
+- **The copy.** A throwaway copy of the repository as the plan leaves it: the
+  dbt project, the code location at `orchestration.path`, and
+  `.dex/config.yml` alone from `.dex`, at the same relative places, with every
+  edit of the plan, the derived `dex_schedule.yml` included, overlaid. It leaves
+  out what dbt's parse copy leaves out (`.git`, `.venv`, warehouse files, the dbt
+  project's `target/` and `logs/`), keeps `dbt_packages/`, and leaves out
+  Dagster's local state (`.local_defs_state`) and every `dex_schedule.graph.json`,
+  so the load reads the plan and the comparison reads only the graph this load
+  wrote. (Every `dg` command sets `DAGSTER_IS_DEV_CLI`, so the load refreshes the
+  dbt component's state anyway; a stale state is never what it reads.) A
+  symbolic link or a Windows junction is copied as what it points at where
+  that is inside the repository and outside every folder the copy leaves out,
+  and is left out, and named, otherwise; the copy holds no link, so nothing
+  written into it reaches outside it. An edit to a dbt file that is a link
+  inside the repository is written at the file the link names as well,
+  since apply writes through the link. Files keep their mode, so an
+  executable helper stays executable. A dbt project or code location folder
+  that is itself a link out of the repository is refused. Where the dbt
+  project is the repository's root, the copy is the whole repository less
+  those folders, so a large folder there (`node_modules`, data files) is
+  copied on every plan.
+- **The load.** `dg check defs --use-active-venv` in the copy's code location,
+  with the `dg` installed beside the interpreter running Dex (never one found on
+  `PATH`) and the location's `src` on `PYTHONPATH`. The load gets its own
+  `DAGSTER_HOME` with telemetry off, none of `DEX_RESULT_MODE` or
+  `DEX_SESSION_CEILING_CAP`, none of the variables no dbt child of Dex holds
+  (`MOTHERDUCK_TOKEN`, `motherduck_token`, ClickHouse Cloud's control-plane
+  keys), none of dbt's path variables (`DBT_PROJECT_DIR`,
+  `DBT_TARGET_PATH`, `DBT_LOG_PATH` and their kin, so its parse never writes
+  into the real tree), and every HTTP and gRPC proxy variable pointing at a
+  closed loopback port, loopback excepted (dbt's `--version`, which
+  dagster-dbt runs, otherwise asks PyPI for its latest release). That
+  turns away a client that honours the proxy variables; it is not a network
+  sandbox, and a client that opens its own connection is not stopped. Dex
+  waits 600 seconds for it. Past that it stops the process tree
+  (`os.killpg`, or `taskkill /T`), which can take up to a minute more, and
+  refuses the plan, naming the 600 seconds. A plan that is interrupted
+  (Ctrl-C, a signal) stops the tree the same way and then lets the
+  interruption propagate; it is not reported as a timeout.
+- **Packages.** dagster-dbt runs `dbt deps` at every load where
+  `packages.yml` or `dependencies.yml` exists (`install_deps` defaults to
+  true), and the load's proxies are closed. So each Dex component, and each
+  plain `dagster_dbt.DbtProjectComponent`, is given
+  `project.install_deps: false` in the copy (never in the tree), and the
+  load parses the packages `dbt_packages/` holds. A declared package that is
+  not installed refuses the plan with dbt's count of what it expects and
+  finds, and `dex transform deps` installs it. An ejected module prepares
+  its project in its own code, which the copy does not rewrite: one that
+  leaves `install_deps` unset reaches for the package hub, and the plan is
+  refused saying so. Give its `DbtProject` `install_deps=False`.
+- **A file that moves while the load runs.** Each file the plan edits is
+  hashed before the copy is built and again after the load. One that
+  changed in between (a teammate's save) refuses the plan, naming it: the
+  load read the earlier text, and the plan would pin the later one. The gap
+  between the plan's first read and the copy is older than this check.
+- **A load that fails** refuses the plan. Where the component refused, the
+  refusal carries the component's own message (`DexComponentError`), never
+  Dagster's stack trace. Where something else failed (a Python error in a
+  team's own defs file, a `defs.yaml` Dagster refuses), the refusal names the
+  file and the line, and the exception's type or that Dagster's component-file
+  check refused it, and withholds the message, which comes from the team's
+  files and may hold anything. Only the component's own exception line, by its
+  fully qualified class, is read as the component's reason. A location with no Dagster project (no
+  `pyproject.toml` with `[tool.dg]`, no `dg.toml`) is refused by name. Without
+  the `[dagster]` extra the plan is refused, naming the extra and `--no-parse`.
+- **A load that succeeds** leaves the graph the Dex component wrote. It is
+  read only where it names `dex_schedule.yml` and that file's digest as
+  what the component applied. It is compared only with a manifest this load
+  wrote inside the copy: in the folder a Dex component's
+  `project.target_path` names, else `target`. dagster-dbt runs the parse with
+  that folder as `DBT_TARGET_PATH`, which overrides `dbt_project.yml`'s own
+  `target-path`, so that setting never decides where the load writes. Those
+  folders are left out of the copy, so a manifest found
+  there is this load's, and one that resolves outside the copy is never
+  read. It is compared with the index of the copy through
+  `graph_check.compare_project`
+  ("Which graph answers what" in `references/project.md`), the component's
+  asset keys read back to the dbt nodes behind them. Each edge one side holds
+  and the other does not (`only_in_index`, `only_in_graph`), each edge naming no
+  node (`unresolved`, such as a versioned model's bare name), each node one
+  side lists alone (`node_only_in_index`, `node_only_in_graph`) and each kind
+  the two disagree on (`kind_differs`) is listed under
+  `data.orchestration.graph_disagreements`, as codes and identifiers.
+- **A `downstream` entry** of the schedule the plan leaves, whose reaching
+  edges (the edges out of it and out of every model below it, on either side)
+  hold an edge one side lacks or names no node, refuses the plan: it would be
+  derived on one graph and run on the other. A disagreement no `downstream`
+  entry reaches is listed and warned about, and the plan is stored.
+- **Not compared, never agreement.** Where no graph is written, the comparison
+  is reported `not_checked` with its `reason_code` and never refuses: `ejected`
+  (an ejected location writes no graph file), `no_dex_component` (only the
+  plain `dagster_dbt.DbtProjectComponent`), `graph_not_written` (the
+  component's write failed, or its schedule is in another folder),
+  `schedule_mismatch` (the graph was built from another schedule file, or
+  another text of it), `graph_unreadable` (the file does not read, or is not
+  the shape the component writes), `manifest_not_written` (the load left no
+  manifest to compare with: without one, an edge into a disabled model
+  would read as a disagreement), `manifest_outside_copy` (the manifest's
+  folder resolves outside the copy) and `manifest_ambiguous` (the Dex
+  components name more than one `project.target_path`).
+  `graph_disagreements` is then absent.
+- **`--no-parse`** runs neither the load nor the comparison, and says so in the
+  plan's warnings (`load.status: not_run`, `reason_code: no_parse`).
+
+`data.orchestration` adds `load` (`status`: `loaded` or `not_run`, and any
+`skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
+`not_checked`, with its `reason_code`, `counts` and `limits`), and
+`graph_disagreements`.
 
 ## The Dex dbt component
 
@@ -533,11 +754,16 @@ What it applies to each model an entry names:
   timezone=tz)` or `FreshnessPolicy.time_window(fail_window, warn_window)`. A
   policy Dagster's own validation refuses (a lower bound longer than the
   deadline's interval) refuses to load, naming the entry.
-- every dbt test's check is blocking exactly when the test's `severity` is
-  `error` (the default). `on_cron` alone waits only for a parent to update, and
-  a parent whose error-severity test failed has updated, so it is the
-  `all_deps_blocking_checks_passed()` in a child's condition that stops the
-  child after the failure; a `warn` test never stops it.
+- every dbt test's check is blocking exactly when the test's `severity` reads
+  as `error` (the default, and any value other than `warn`, by the one rule
+  `dbt_tests` reads a severity by), except a held-out test (a monitor, or a
+  `dex_scheduled` test), which never blocks (see "Scheduled checks").
+  `on_cron` alone waits only for a
+  parent to update, and a parent whose error-severity test failed has updated,
+  so it is the `all_deps_blocking_checks_passed()` in a child's condition that
+  stops the child after the failure; a `warn` test never stops it.
+- each `jobs:` entry: a job of checks and its schedule (see "Scheduled
+  checks").
 
 An entry naming a model or source the manifest does not have refuses to load,
 naming it.
@@ -646,9 +872,12 @@ host's.
 server load, refuses when the dbt target is a dev target Dex builds into (`dev`
 or `dbt_target`), so a production deployment cannot write into Dex's dev
 namespace, and refuses a load that names no target, since a profile's default
-may be that dev target. `dev_build` requires the dev target (as `transform
-build` does) and is selected only in-process by Dex's own build; no attribute,
-environment variable or flag selects it. In either mode the target checked is
+may be that dev target. `dev_build` sets the dev target `transform build`
+passed for that load only, whatever `defs.yaml` names, and holds it to
+`assert_dev_target`; it is selected only in-process by Dex's own build (see
+[Building through Dagster](#building-through-dagster-on-the-dev-target)); no
+attribute, environment variable or flag selects it, and a thread or a process
+the build did not enter it in loads in `deployment`. In either mode the target checked is
 the one dbt runs on: the definitions and each run's dbt resource are built
 from the project carrying it, so dbt is passed `--target` and never falls
 back to the profile's default or to `DBT_TARGET`. That includes the
@@ -658,6 +887,277 @@ target's profile, and a macro that reads `target.name`, such as
 `generate_schema_name`, sees the checked target there too. The component finds the repository's
 `.dex/config.yml` at or above the dbt project, and refuses to load without
 one.
+
+## Scheduled checks
+
+Dex tags what it generates by cadence: `dex_every_run` and `dex_scheduled` on
+a generated test (`skills/transform/references/declarations.md`), and the
+`dex_monitor` tag with a `meta.dex.monitor` marker on a monitor. The Dex
+component reads them off the manifest its own load parsed
+(`exmergo_dex_core.check_cadence`) and splits the checks between each
+materialization and a scheduled job (#1725).
+
+**Where a test runs.** A dbt test that is an asset check runs inside each
+materializing `dbt build` of its asset, as dbt runs it today, unless it is
+*held out*: it is a monitor, or its own tags hold `dex_scheduled` and not
+`dex_every_run`. A run that materializes any asset, a `transform build` dev
+build through Dagster included, runs dbt with every held-out test excluded,
+beside what the run selected; a held-out check such a run selected anyway (a
+launch from the UI selects every check of an asset) records no evaluation in
+it, so its failure never fails the run. Each test is excluded by a selector
+that reaches it alone, `fqn:<its fqn>,resource_type:test` with the last
+character of its name written as a one-character class
+(`fqn:analytics.staging.scheduled_fail[s],resource_type:test`): dbt's `fqn`
+method matches a selector that begins a node's fully qualified name, so the
+bare `analytics.staging.scheduled_fails` would also take a model at
+`models/staging/scheduled_fails/`, and that model's tests with it.
+Past a wildcard dbt compares the rest of the name with `fnmatch`, which
+matches the whole string, and `resource_type:test` keeps out every node that
+is not a data test. A held-out test sharing its fully qualified name with a
+test that is not held out (dbt allows two tests of one name) cannot be
+reached alone by any selector: it runs in the materialization, and the load
+logs it. So:
+
+- the tags dbt writes on the test's node decide, read as `is_generated` reads
+  them: `config.tags` or `tags`, a string or a list, exact and case-sensitive.
+  dbt 1.12 gives a test its own tags, its column's, and `dbt_project.yml`'s
+  `data_tests: +tags`, never its model's or a folder's `models: +tags`, so a
+  model tagged `dex_scheduled` keeps its tests in its build. `DEX_SCHEDULED`
+  is not Dex's tag, and the test runs in the materialization;
+- a test carrying both cadence tags runs in the materialization only, the place
+  where its failure stops a child;
+- a monitor is held out by either mark: one left in the materialization at
+  dbt's default severity would fail that `dbt build` and have dbt skip the
+  children in it, whatever Dagster's `blocking` says;
+- a tag written as a template is read as written: dbt 1.12 renders no
+  template in a test's tags, on any target, so the component and the plan both
+  read it as no cadence tag, and the test runs in the materialization;
+- a test that is not an asset check (a unit test, a singular test reading more
+  than one model with no `meta.dagster.ref`, a source's test while source tests
+  are not checks) stays where dbt runs it whatever its tags, since a job of
+  checks cannot reach it; a disabled test runs nowhere, as before;
+- every other test, the ones Dex did not generate included, runs in each
+  materialization, as before.
+
+**Whether a check blocks.** A held-out check never blocks, whatever its
+severity: a monitor's, and a `dex_scheduled` test's. A monitor watches for
+drift, and a child held back by every anomaly would never run. A
+`dex_scheduled` test cannot block by its severity either: Dagster's
+`all_deps_blocking_checks_passed()` counts a check as passed only when its
+latest result targets the parent's latest materialization, and a check that
+runs only in the job no longer does once the parent rebuilds, so a blocking
+one would stop the child after every parent run, a passed check included.
+A held-out check's failure is still a failed check in the job's run, for
+`maintain` to read. Every check the materialization runs blocks
+exactly when its severity reads as `error` (`dbt_tests.test_severity`: `warn`
+in any case is warn, anything else, absent or unknown, is dbt's default
+`error`). The generated YAML is unchanged, so a plain `dbt build` behaves as
+it does today.
+
+**The job.** Each `jobs:` entry is a Dagster job of checks only and a schedule
+running it on the entry's `cron` in its `tz`, running by default as the
+diagnosis sensor does. Dagster's names carry the dbt project and a digest of
+the entry's name and the project together, so two components in one code
+location never build two jobs of one name: the job is
+`<name>_<dbt project>_<digest>` and its schedule
+`<name>_<dbt project>_<digest>_schedule`, where each run of characters
+Dagster refuses in the project's name is written `_` and the digest is the
+first eight hexadecimal digits of the SHA-256 of `["<name>","<dbt project>"]`
+(compact JSON, both names as written). The derived entry on a project named
+`analytics` is `dex_scheduled_checks_analytics_e2eef67b` and
+`dex_scheduled_checks_analytics_e2eef67b_schedule`. Without the digest,
+`audit_daily` of the project `sales` and `audit` of `daily_sales` would both
+be `audit_daily_sales`. The entry's `name` in `dex_schedule.yml` stays as written. Its checks are the held-out ones its
+`select` reaches, read with dbt's own selection over the manifest. dbt's `tag:`
+adds every test of a model it selects (and, read with `fnmatch`, folds case on
+Windows and treats `*` and `?` as wildcards), and a graph
+operator reaches models: whatever else the `select` reaches (a model, a seed, a
+snapshot, a test the materialization runs, a test that is not a check) is left
+out and counted, so a job never materializes anything, and dagster-dbt runs it
+as `dbt build` over those tests alone. A job that reaches no held-out check is
+not built, nor its schedule, and the load logs it. A cron naming no day that
+exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job,
+since Dagster refuses a schedule on the 30th or 31st of February; one naming a
+day that exists with no tick in the coming year (`0 3 29 2 *`) is built and
+logged as never firing. A name Dagster refuses refuses the load, naming the
+job. The graph file records the split under `scheduled_checks`: each
+held-out check and the jobs it is in, `unscheduled` (held out and reached by no
+job: a monitor carrying the marker alone, or anything a hand-edited `select`
+dropped), `not_checks`, and per job its tests, what it left out, whether it
+was built, and, built, its Dagster names (`dagster_job`, `schedule`).
+
+**The derived job.** Where `transform plan` derives the schedule, it derives one
+`jobs:` entry:
+
+```yaml
+jobs:
+  - name: dex_scheduled_checks
+    cron: "0 3 * * *"                       # orchestration.scheduled_checks_cron
+    tz: UTC                                 # orchestration.default_schedule.tz
+    select: "tag:dex_scheduled tag:dex_monitor"
+```
+
+It is spliced by the entries' rule: the job reading as Dex last wrote it is
+Dex's and is brought up to the settings; one reading otherwise stands, byte for
+byte, and is listed under `data.orchestration.divergences` with `kind: job` and
+what the settings give; one Dex wrote that is gone from the file stays gone;
+any other job stands. No `jobs` key, `jobs: []` and `jobs: null` each gain the
+block, and every other byte of the file is kept; a non-empty flow list, a flow
+mapping that would change, an anchor or alias in the block, or a file written
+as one flow mapping (`{version: 1, entries: [], jobs: []}`, which a block
+would break) is reported and not written. A changed `scheduled_checks_cron` or zone reaches the file at the
+next plan that derives the schedule, which is the next plan editing the dbt
+project. A plan whose payload writes the schedule file itself lists Dex's job
+as `left_behind` where it reads as the last plan wrote it and the settings
+give another, with a warning; a plan touching neither the dbt project nor the
+schedule file reads neither.
+
+`data.orchestration.jobs` lists each job with its `status` (`added`, `changed`,
+`unchanged`, `hand_edit_stands`, `hand_removal_stands`, `hand_added`,
+`left_behind`), its next three ticks in its zone, the most runs one day of the
+coming year holds (`runs_per_day`), the coming year's average
+(`runs_per_day_average`) and `never_fires`, with a warning for a cron that
+never ticks in it. A `scheduled_checks_cron` naming no day that exists refuses
+the plan, naming the setting. A job is compared by its values, so one quoted
+or ordered otherwise is unchanged. The derived job also carries `tests`, the
+held-out tests the YAML as the plan leaves it lists for it (a column's tags
+and the project's `data_tests: +tags` included), `unscheduled` for a monitor
+its `select` does not reach, and its price; with its `select` edited by hand
+it is not priced (`not_priced`, `select_edited`), since the plan does not
+evaluate a dbt selection. What a plan records as Dex's job is the job the file
+holds as derived, else the one the last plan recorded, so a job the plan could
+not write is never read later as removed by hand.
+
+**The price.** Dagster runs the job on its cron, so the plan prices it per day
+before it is approved: each test's per-run estimate from `test_cost`
+(`data.generated_tests.cost`'s model: one statement over the production
+relations of the model and every `ref()` or `source()` the test's arguments
+name), summed, under `price.per_run`; times `runs_per_day` (the busiest day)
+under `price.per_day.estimate`, and times `runs_per_day_average` under
+`price.per_day.average`, a weekly job's average being a seventh of its busiest
+day. Each is `complete` only where every test in the job is priced, with
+`by_test` saying why one is not; a test reading another relation its arguments
+do not name as a `ref()` or `source()` is unknown (`reads_unread`). A monitor on a connector that bills is
+unknown (`monitor_unpriced`): an Elementary monitor reads its own run history
+beside the model, which no size-based estimate covers. A singular test is
+unknown (`singular_test`). A job holding no test is priced at zero. `transform
+plan` refuses in values-free mode before it opens anything, so no job is
+priced there.
+
+**An ejected location** holds the same split: the copied module imports the
+same rule, leaves the held-out tests out of each materialization, and builds
+each `jobs:` entry's job and schedule.
+
+## Building through Dagster on the dev target
+
+`transform build --target dev --for-plan <id>` (or `--for-plan-file`) on a plan
+that touched orchestration materializes the plan's selection through Dagster,
+in the component's `dev_build` mode, so an orchestration change is shown to
+work before anyone merges it (#1726). Every other build runs as it always has.
+
+**Which plans.** `orchestration.vendor` is set and the plan holds an
+`orchestration_yml` edit: it writes the schedule or a component's `defs.yaml`.
+With orchestration on, a plan that edits the dbt project derives the schedule
+and holds that edit wherever the derived file differs from the one on disk. A
+plan with orchestration off, or one whose edits leave every file under
+`orchestration.path` as it is, builds as a plain build.
+
+**What is refused, before anything is built and before Dagster is imported:**
+a target `assert_dev_target` refuses (first, as on every build); `--cold-deps`
+(the component builds the dbt project its `defs.yaml` names, never a
+reinstalled copy); a missing `[dagster]` extra, named; an orchestration project
+that is not a `dg` project, is ejected (`dex_ejected.yml`: the Python module
+has no `dev_build` mode), holds a plain `dagster_dbt.DbtProjectComponent`
+(which runs dbt on its own target) or holds no Dex component. The cost
+preflight then prices the run exactly as it prices a dbt build, with the same
+handshake: an estimate over the ceiling is refused before Dagster is imported.
+
+**The selection.** The models the plan edits (each model file it writes, by
+its label, `dim_customers.v2` for a version), with each model whose
+`dex_schedule.yml` entry the plan adds or changes. An entry is compared, by
+what it applies (trigger, cron, zone, freshness, probe), with the schedule as
+it stood before the plan: what `transform apply` recorded, else the file on
+disk (an unapplied plan) or git's `HEAD` blob, where either hashes to the
+plan's preimage; where none reads, every model entry the plan's schedule holds
+counts, and a note says so. That set is narrowed to what `dbt ls` lists on the
+dev target for `--select` (the project's own default selection without it),
+read before the build runs any dbt step (deps, a stale seed's reload, the
+compile `guards.approved_functions` asks for). A `--select` that leaves nothing
+of it is refused there, with nothing built, never built as everything; a
+model of the plan outside `--select`, or a node `--select` names outside the
+plan, is left out and said. A plan whose model the dev target's manifest lacks
+(an unapplied plan) selects nothing of it, and says so; the build reads the
+working tree, as every build does.
+
+**The load.** Dex parses the project on the dev target into the build's
+artifact directory (the `dbt ls` above), then constructs the code location in
+its own process inside `dev_build`, with `ComponentTree.for_project` and
+`build_defs`. For that load only, the component sets the dev target, reads the
+manifest in that directory, writes its run's artifacts there, runs the `dbt`
+and the `profiles.yml` folder a plain build runs, installs no package
+(`transform build` installs, or refuses to with `--no-install-deps`, before
+the load), and refuses a `project` naming another dbt project. It reads no
+defs state, refreshes none, and writes no graph file. A load that fails is
+refused with the component's own words where Dex's own code refused; a
+duplicate asset key names the key and each file defining it; anything a
+project file raises (one of Dex's own error types included) names its type,
+the file and the line, its message withheld as the plan's load check withholds
+it. Never a traceback. The load is the first thing the run does, after the cost
+preflight, which refuses before Dagster is imported; a load refusal therefore
+comes after Dex's own dbt steps (deps, a stale seed's reload).
+
+**The run.** The selected assets run with the implicit global asset job on
+`DagsterInstance.ephemeral()`, with exactly the checks of their own dbt tests:
+a team's own asset check on a dbt key does not run in Dex's build, and the
+deployment's `include_metadata` (row counts, column metadata), each a warehouse
+statement the preflight did not price, is not run either. `DAGSTER_HOME` is not
+read or written. dbt runs
+`build` with the build's own flags (`--full-refresh`; the component's
+`cli_args` are the deployment's) and the held-out tests excluded, as in every
+materialization (see "Scheduled checks" above): a failing `dex_scheduled`
+test or monitor runs only in its job, so it never fails the build, under the
+environment Dex's own dbt child gets: `_CHILD_ENV_WITHHELD` left out
+(MotherDuck, forge and agent tokens), usage tracking off, the per-statement
+caps a billed connector sets. Dagster's console logger is held silent and
+dagster-dbt's echo of dbt's output is kept off the
+command's stdout. A dbt still running at the build's 600-second cap, or one
+running when the build is interrupted, is stopped, and no dbt process outlives
+the build. An interrupted build stops there: it runs no `--verify` sweep and no
+priced phase after the run.
+
+**Flags.** `--select` narrows the selection, as above. `--full-refresh` is
+passed to the run's dbt (`run_results.json` records it). `--no-install-deps`
+is applied where Dex installs: a declared package not installed is refused
+before the load, and the component installs nothing either way. `--verify`
+sweeps what the run built, as on a plain build. `--cold-deps` is refused.
+
+**What the build reads back.** The run's dbt writes `run_results.json` and its
+manifest into the build's artifact directory, and its structured events are the
+command's output, so the summary, `data.evidence`, `data.verification` and
+`data.completion` read that run as they read a plain build. Beside them,
+`data.completion.orchestration` holds the mode (`dev_build`, read from the
+`dex/load_mode` metadata each materialization carries, or, where nothing was
+materialized, from the run's own tag as the instance stored it; `unproven` where
+neither says, `mixed` where a materialization carries another), the run's state
+(`succeeded`, `failed`, `interrupted`, `timed_out`, `not_run`), the counts, and a
+record per selected model: `built` (Dagster materialized it and dbt says
+`success`), `skipped`, `failed`, `not_run`, `not_an_asset` (an ephemeral model)
+or `disagrees`, with the checks that passed and each blocking check that failed,
+by its dbt test's name. A model Dagster and dbt disagree about, or a
+materialization the selection did not ask for, is `disagrees`, `agrees` is
+false, and the outcome is `built_unverified` (`orchestration_disagrees`). A
+selected model the run did not build (`failed`, `skipped`, `not_run`) leaves the
+change unfinished too (`orchestration_not_built`), however dbt exited, since a
+schedule-only plan's deliverables are undetermined. A change to the schedule's
+`jobs:` selects nothing: the component applies no job in this release. The
+records keep the 4096-byte budget: unfinished models first, the rest cut and
+counted under `data.completion.elided`, the counts whole.
+
+**What it writes into the repository.** Only what a plain build writes: the
+build's artifact directory under `target/dex/`. `dex_schedule.graph.json`, the
+component's `.local_defs_state`, the rest of `target/` and `DAGSTER_HOME` are
+left as the build found them. A profile whose dev output is the deployment's
+warehouse file builds into it, as `dev_target_check` lets a plain build.
 
 ## The diagnosis sensor
 
@@ -844,7 +1344,10 @@ that imports Dex at run time.
 the orchestration fixture the ejected code location loads the same asset keys,
 dependencies, automation conditions, freshness policies and check blocking as
 the component (`tests/orchestration/test_eject.py`): each entry's condition and
-policy, every dbt test's check blocking on `error` severity, the owners from
+policy, every dbt test's check blocking on `error` severity and no held-out
+test's,
+the scheduled-checks split (the held-out tests left out of each
+materialization, and each `jobs:` entry's job and schedule), the owners from
 `meta.owner` and the groups from folders, code references to each model's
 file in the repository (on unless `translation_settings` sets
 `enable_code_references: false`, the one translation setting it carries), the op named after the dbt project, the refusal

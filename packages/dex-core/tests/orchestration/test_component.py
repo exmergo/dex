@@ -526,12 +526,34 @@ def test_dexs_own_build_loads_the_dev_target_in_dev_build(built):
     assert load_mode() == DEPLOYMENT
 
 
-def test_dev_build_refuses_any_target_but_the_dev_one(built):
+def test_dev_build_sets_the_dev_target_whatever_defs_yaml_names(
+    built, tmp_path, monkeypatch
+):
+    # #1726: the deployment's target in defs.yaml is replaced, for the
+    # dev_build load only, by Dex's dev target, which the guard then checks.
     from exmergo_dex_core.dagster.component import _dev_build_load
 
     with _dev_build_load():
-        refused = _refusal(built("scheduled"))
+        definitions = load_definitions(_copy(built("scheduled"), tmp_path))
+    assert _dbt_targets_of_a_run(definitions, monkeypatch) == ["dev"]
+
+
+def test_dev_build_refuses_a_target_the_guard_refuses(built, tmp_path):
+    from exmergo_dex_core.dagster.component import DevBuild, _dev_build_load
+
+    fixture = built("scheduled")
+    request = DevBuild(
+        target="prod",
+        target_path=tmp_path,
+        profiles_dir=fixture.dbt_dir,
+        project_dir=fixture.dbt_dir,
+        dbt_executable="dbt",
+        environ={},
+    )
+    with _dev_build_load(request):
+        refused = _refusal(fixture)
     assert "a dev_build load runs on the dev target" in refused
+    assert "looks like production" in refused
 
 
 @pytest.mark.parametrize(

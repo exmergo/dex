@@ -24,7 +24,9 @@ text with its line endings, trailing comments and indentation set aside:
 - an entry nothing derived is a hand-added one, and stands.
 
 The new file is the old one with only Dex's own entries replaced, removed or
-added, so its comments, its other entries and its ``jobs`` keep their bytes;
+added, and Dex's own job (:mod:`.orchestration_jobs_plan`, #1725) added or
+brought up to the settings by the same rule, so its comments, its other entries
+and its other jobs keep their bytes;
 the line endings and encoding are the edit kind's. A file whose entries are
 written as one flow sequence, or whose changed entry is a flow mapping, cannot
 be spliced: the derivation is reported and not written. A file the schedule
@@ -103,13 +105,11 @@ def derive_schedule(
         return None
     path = f"{surface.path}/{SCHEDULE_FILE}"
     if any(e.path == path for e in orchestration_edits):
-        return ScheduleOutcome(
-            edit=None,
-            report={
-                "schedule": path,
-                "derived": False,
-                "reason": "the payload writes the schedule file itself",
-            },
+        # Not derived over, and read as the plan leaves it (#1724).
+        from .orchestration_schedule_view import written_by_payload
+
+        return written_by_payload(
+            engine, view, edits, orchestration_edits, path, catalog=catalog
         )
 
     settings = _settings(engine)
@@ -166,11 +166,16 @@ def derive_schedule(
         if _hand_kept(on_disk, reference, ("model", name))
     )
 
+    from . import orchestration_jobs_plan as jobs_plan
+
+    job = jobs_plan.derived_job(engine)
+    job_reference = None
     if on_disk is None:
-        new_text = derivation.text()
+        new_text = derivation.text() + jobs_plan.jobs_block(job)
         rows = [_row(entry, derivation, "added") for entry in derivation.entries]
         divergences: list[dict[str, Any]] = []
         unwritten = None
+        job_rows = [{**job.row(), "status": "added", "derived": True}]
     else:
         assert found is not None and reference is not None  # noqa: S101
         new_text, rows, divergences, unwritten = _splice(
@@ -180,17 +185,43 @@ def derive_schedule(
             derivation,
             record=reference_kind == "last_plan",
         )
+        # The job, by the entries' rule, spliced into the text they leave.
+        job_reference = jobs_plan.reference_jobs(engine, path)
+        new_text, job_rows, job_divergences, job_unwritten = jobs_plan.splice_jobs(
+            new_text if unwritten is None else found.content,
+            job,
+            job_reference,
+            record=reference_kind == "last_plan",
+        )
+        if unwritten is not None:
+            new_text = found.content
+            report["jobs_written"] = False
+        divergences.extend(job_divergences)
+        if job_unwritten is not None:
+            report["jobs_written"] = False
+            warnings.append(
+                f"{path}: the derived job is not written, since {job_unwritten}; "
+                "it is listed under data.orchestration.jobs"
+            )
+        if job_divergences:
+            warnings.append(
+                f"{path}: job {job.name} edited or removed by hand stands, and "
+                "differs from what orchestration.scheduled_checks_cron and "
+                "orchestration.default_schedule.tz give; listed under "
+                "data.orchestration.divergences"
+            )
 
     report["entries"] = sorted(rows, key=_row_order)
     report["divergences"] = divergences
     if notes:
         report["notes"] = notes
-    if divergences:
+    entry_divergences = [d for d in divergences if d.get("kind") != "job"]
+    if entry_divergences:
         warnings.append(
-            f"{path}: {len(divergences)} entr"
-            + ("y" if len(divergences) == 1 else "ies")
+            f"{path}: {len(entry_divergences)} entr"
+            + ("y" if len(entry_divergences) == 1 else "ies")
             + " edited by hand stand"
-            + ("s" if len(divergences) == 1 else "")
+            + ("s" if len(entry_divergences) == 1 else "")
             + " and differ from what the declarations give; listed under "
             "data.orchestration.divergences"
         )
@@ -211,6 +242,7 @@ def derive_schedule(
     elif found is None and not derivation.entries:
         # Nothing to schedule and no file: a plan writes no empty schedule.
         report["written"] = False
+        job_rows = []
     elif found is None or new_text != found.content:
         edit = PlanEdit(
             path=path,
@@ -221,16 +253,58 @@ def derive_schedule(
         report["written"] = True
     else:
         report["written"] = False
+    # The rows changed first, the orphans, a trigger outside its window and the
+    # probe price, read from the file as the plan leaves it (#1724).
+    from .orchestration_schedule_view import complete
+
+    warnings.extend(
+        complete(
+            engine,
+            report,
+            after.graph,
+            derivation,
+            (
+                edit.new_content
+                if edit is not None
+                else (found.content if found is not None else None)
+            ),
+            path=path,
+            now=settings.now,
+        )
+    )
+    # The job's next ticks and its per-day price (#1725).
+    from .declarations import post_change_files
+
+    left = (
+        edit.new_content
+        if edit is not None
+        else (found.content if found is not None else None)
+    )
+
+    warnings.extend(
+        jobs_plan.report_jobs(
+            engine,
+            report,
+            job_rows,
+            post_change_files(view, edits),
+            now=settings.now,
+        )
+    )
     return ScheduleOutcome(
         edit=edit,
         report=report,
         warnings=warnings,
         # What Dex wrote, for the next plan: nothing, where the derivation was
-        # not written, so the last derivation written stays the reference.
+        # not written, so the last derivation written stays the reference. The
+        # job is recorded as derived, so a job reading as it is Dex's next time.
         record=(
             None
             if unwritten is not None
-            else {"schedule": path, "derived": derivation.text()}
+            else {
+                "schedule": path,
+                "derived": derivation.text()
+                + jobs_plan.recorded_block(left, job, job_reference),
+            }
         ),
     )
 

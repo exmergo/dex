@@ -141,8 +141,13 @@ the project edits, migrations and dev builds described below.
    change is still open: `data.completion.unverified` names each model and
    reason (`comparison_not_run`, `comparison_contradicted`,
    `undeclared_population_change`, `introduced_high_finding`,
-   `unattributed_high_finding`, `downstream_population_changed`). It is not
-   done.
+   `unattributed_high_finding`, `downstream_population_changed`,
+   `orchestration_disagrees`, `orchestration_not_built`). It is not done.
+   A plan that touched orchestration builds through Dagster in the component's
+   `dev_build` mode on the dev target: `data.completion.orchestration` holds
+   each selected model as Dagster and dbt ran it (`built`, `skipped`,
+   `failed`, `not_run`, `not_an_asset`, `disagrees`) with the blocking checks
+   that failed; a `skipped` child of a failed blocking check is not built.
    `data.verification.introduced` lists the findings this plan introduced,
    judged against the last `--verify` build before it was applied, and they
    lead `findings`; an `existing` finding predates the plan, an `unattributed`
@@ -617,7 +622,16 @@ a folder Windows reads as a device or cannot hold, and a `{{` in
 unset the kind is refused; with it set, a plan that edits the dbt project also
 derives `dex_schedule.yml` from the declarations as this kind, in the same plan,
 keeps every entry edited by hand and reports it under
-`data.orchestration.divergences`, #1723). Each kind is confined
+`data.orchestration.divergences`, #1723, with the changed rows first, a model
+no trigger reaches under `data.orchestration.orphans`, a hand-kept trigger
+outside its freshness window as an `outside_window` divergence, and each
+observed source's probe priced under `data.orchestration.probe_cost`, #1724;
+such a plan, and one carrying this
+kind, runs `dg check defs` on a copy of the tree it leaves before it is
+stored, is refused in the component's words where the location does not
+load, and lists where the component's graph and the derivation's disagree
+under `data.orchestration.graph_disagreements`, refusing one a `downstream`
+entry depends on; `--no-parse` skips both, #1724). Each kind is confined
 to its own path family, and `schema_yml` is accepted beside a snapshot, a seed, a
 test or an analysis as well as beside a model. A singular test and an analysis
 build no relation and nothing can `ref()` either, so neither is a node: neither

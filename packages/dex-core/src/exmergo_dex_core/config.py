@@ -1362,10 +1362,12 @@ class OrchestrationConfig(BaseModel):
     the model, and triggers the longest cadence under the lag (every minute for
     a lag of one minute, which no cadence is under), which leaves the policy
     less margin than this one, or none.
-    ``scheduled_checks_cron`` runs the checks tagged to run on a schedule rather
-    than on every build. ``instance`` is the orchestrator's API and the variable
-    its token is read from. ``observation`` is how often an observed source is
-    probed.
+    ``scheduled_checks_cron`` is the cron of the ``dex_scheduled_checks`` job
+    ``transform plan`` derives into ``dex_schedule.yml`` (#1725), in
+    ``default_schedule``'s zone: the job runs the ``dex_scheduled`` tests and the
+    monitors every materialization leaves out. ``instance`` is the
+    orchestrator's API and the variable its token is read from.
+    ``observation`` is how often an observed source is probed.
 
     The block holds no store. What dex runs inside an orchestrator run (its
     checks and probes, which go through the cost gate) spends through the
