@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -1640,6 +1640,52 @@ class ValuesFreeContract:
         with pytest.raises(ValuesFreeError) as refused:
             engine.diagnose()
         assert refused.value.code is ValuesFreeCode.COMMAND_NOT_VALUES_FREE
+
+    def test_observe_codes_reads_counts_and_digests_and_never_a_value(
+        self, warehouse: Path
+    ) -> None:
+        """``DexEngine.observe_codes`` over the sentinel table's timestamp
+        (#1729), the probe the Dagster source observation sensor runs on an
+        engine pinned to the mode: each rung's reading, serialized, carries no
+        sentinel, and neither does any ledger row or cache it wrote."""
+
+        from dataclasses import asdict
+
+        from .orchestration_observe import ObservedSource
+
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        sources = [
+            ObservedSource(
+                unique_id="source.shop.main.customers",
+                database=None,
+                schema="main",
+                name=SENTINEL_TABLE,
+                rung=rung,  # type: ignore[arg-type]
+                column=column,
+                previous_bound=bound,
+            )
+            for rung, column, bound in (
+                # Kept from 1906, so the compared window holds every row and
+                # its seconds sum is computed from every sentinel timestamp.
+                ("scan", "last_seen", -2_000_000_000),
+                ("pruned", "last_seen", None),
+                ("metadata", "last_seen", None),
+                ("scan", "signup_date", None),
+                # A column holding sentinels as text: refused as not temporal,
+                # and the refusal names no value.
+                ("scan", "email", None),
+            )
+        ]
+        readings = engine.observe_codes(
+            sources, now=datetime(2030, 1, 2, 12, tzinfo=UTC)
+        )
+
+        assert [r.status for r in readings[:4]] == ["read"] * 4
+        assert readings[0].previous is not None and readings[0].previous.rows > 0
+        assert readings[4].status == "unchecked"
+        self.assert_no_sentinel([asdict(r) for r in readings])
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
 
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).

@@ -4,13 +4,15 @@ Dex authors a dbt project and checks it, and an orchestrator runs it in
 production. This document is where that layer is described for readers of the
 repository. Dex never runs production.
 
-So far this is configuration, the Dagster component and its diagnosis sensor,
+So far this is configuration, the Dagster component and its two sensors,
 the scaffold that writes the orchestration project, and one library reader:
 `dex config` validates and edits the block below, `transform init
 --orchestrator dagster` writes a Dagster project around the dbt project (see
 "Scaffolding the orchestration project" below), the component applies a
 schedule file in it (see "The Dex dbt component"), its sensor writes each
 failing dbt test's cause onto the test's asset (see "The diagnosis sensor"),
+its other sensor observes each observed source and gives it a new data version
+when rows land (see "The source observation sensor"),
 and the run-history reader (see "Reading Dagster's run history") reads the
 instance the block names, the history `maintain incidents` reads as an
 incident source. A plan can write the orchestration project's files, as edits
@@ -551,20 +553,28 @@ and each probe's cost is under `probe_cost.sources`.
 
 ### The probe price
 
-Each `observation` entry of the file names a probe that a source observation
-sensor would run in production every
-`orchestration.observation.minimum_interval`. No such sensor is built yet
-(#1729), and nothing in a plan runs a probe: the plan prices what each probe
-would cost, in the shape of the generated tests' cost
-(`references/command-contract.md`), from the read the probe would make at its
-rung. That read is defined once, in `exmergo_dex_core.orchestration_probe`,
-for the sensor to import:
+Each `observation` entry of the file names a probe that the source observation
+sensor ("The source observation sensor", below) runs in production every
+`orchestration.observation.minimum_interval`. Nothing in a plan runs a probe:
+the plan prices what each probe would cost, in the shape of the generated
+tests' cost (`references/command-contract.md`), from the read the probe makes
+at its rung. That read is defined once, in `exmergo_dex_core.orchestration_probe`,
+and the sensor runs the same statement:
 
 | Rung | What it reads | What one tick costs |
 |---|---|---|
-| `metadata` | the relation's catalog entry, no statement over its rows | the connector's own declaration, read off its adapter with no connection: `0` on DuckDB and BigQuery (`tables.get`), and on a provisioned Redshift cluster; the 60-second billing minimum on Redshift Serverless; unknown (`rung_cost_unknown`) where a connector declares nothing, or where the Redshift deployment cannot be told (no settings resolve, or the connection is a host's), never zero |
-| `pruned` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation> WHERE <column> >= <the last value seen>` | unknown (`rung_cost_unknown`): its bound moves every tick, and no connector in this release prices that read before it runs |
-| `scan` | `SELECT MAX(<column>) AS dex_loaded_at FROM <relation>` | the connector's size-based price for that statement (`size_estimate`), over the size production's catalog shows for each relation the statement reads, read from metadata alone, never a row |
+| `metadata` | the relation's last-modified time in its catalog entry, no statement over its rows | the connector's own declaration, read off its adapter with no connection: `0` on DuckDB and BigQuery (`tables.get`), and on a provisioned Redshift cluster; the 60-second billing minimum on Redshift Serverless; unknown (`rung_cost_unknown`) where a connector declares nothing, or where the Redshift deployment cannot be told (no settings resolve, or the connection is a host's), never zero |
+| `pruned` | the window statement (below) with `WHERE <column> >= <the older window bound>` | unknown (`rung_cost_unknown`): its bound moves every day, and no connector in this release prices that read before it runs |
+| `scan` | the window statement, with no filter | the connector's size-based price for that statement (`size_estimate`), over the size production's catalog shows for each relation the statement reads, read from metadata alone, never a row |
+
+The window statement counts, and never returns a value (the orchestrator pins
+values-free mode, which refuses `MAX`): for two bounds, each a whole UTC
+midnight, the rows whose capture time is at or after the bound and the sum of
+their seconds after it, `dex_rows_previous`, `dex_seconds_previous`,
+`dex_rows_current` and `dex_seconds_current`. The column is read as seconds the
+way `maintain verify` reads a freshness, and the pruning bound is typed as the
+column is (a date, a timestamp with or without a zone), so the filter compares
+the raw column and a partitioned relation prunes.
 
 Two costs are kept apart: the probe's own, per tick, and Dex's own read to
 price it. A `metadata` probe needs no read; a `scan` probe's size is read only
@@ -1253,6 +1263,102 @@ A candidate whose kind, check, finding or reason the projection cannot place
 keeps its place with `reason: unmapped`, never with the text it could not
 place. A new field or code is a new version.
 
+## The source observation sensor
+
+A chain whose data arrives runs because it arrived, not because the clock said
+so. For each source whose `dex_schedule.yml` entry is `trigger: observation`,
+the component defines an observable source asset under the source's own key, so
+Dagster reads that key's updates by data version, and registers one sensor,
+`dex_observe_<dbt project>` (named as the diagnosis sensor is), running by
+default and ticking no more often than
+`orchestration.observation.minimum_interval`. A source without
+`loaded_at_field` gets no `observation` entry (the derivation leaves it out), so
+it is not observed and its consumers keep the cron the derivation named.
+`orchestration.observation.enabled: false` turns every observation off: no
+sensor and no observable asset, and every consumer ignores its sources, as it
+does an unobserved one. The graph file marks each source `observed: true` or
+`false`.
+
+**What a tick reads.** Each observed source's probe at its rung, with
+`DexEngine.observe_codes` on the component's values-free engine:
+
+| Rung | Read |
+|---|---|
+| `metadata` | the relation's last-modified time from the catalog (BigQuery's `tables.get`), no statement, no ledger row. A connector that keeps none and bills nothing (DuckDB) reads the `scan` statement instead, recorded as `rung: scan, requested_rung: metadata`; one that bills records `unchecked`, `metadata_unavailable`, and spends nothing. |
+| `pruned` | the window statement ("The probe price", above), filtered on the raw column from the older bound |
+| `scan` | the window statement over every row |
+
+Every statement goes through the query firewall, the values-free shape and the
+cost gate, the path `explore query` takes, so it is priced and booked in the
+ledger. Only counts come back. Each source's read is its own command against
+the gate, admitted under the committed ceiling alone, so one source's read
+never spends another's room and each books its own row. The firewall judges a
+statement against the source's profile, so a tick that finds none in the
+`.dex/` cache profiles the source first, priced with the statement under the
+same ceiling; on BigQuery that is a handful of statements once per source.
+
+**New data.** The sensor keeps, per source, the bound and fingerprint of the
+window its last read started (a window holds the rows whose capture time is at
+or after a UTC midnight a day before the tick; its fingerprint is a digest of
+the rung, the bound, the row count and the seconds sum). The next tick reads
+that same window again beside the one it starts. A fingerprint that changed is
+`new_data`: the source's data version changes, chained from the last one, and a
+consumer's `on_cron` (through `all_deps_updated_since_cron`) or a `downstream`
+condition reads the source as updated. The same fingerprint is `no_new_data`,
+and nothing runs. A day of overlap means a load committed late, with a capture
+time a little before the last tick, is still seen; a row whose capture time is
+older than the window is not, which a capture time stamped at load never is. A
+`metadata` read compares the modified time itself. A first tick, a reset cursor
+or a rung the schedule changed is a `baseline`: it starts the comparison and
+changes no version, so a restart never starts a run.
+
+**Unchecked is never no new data.** A tick that could not read is `unchecked`
+with a `reason`, writes the data version as it stood, and leaves the cursor
+where it was, so the next tick that reads compares against the last window that
+was read and sees what landed meanwhile:
+
+| `reason` | Why |
+|---|---|
+| `no_committed_budget` | a billed connector with no committed `budget.ceiling`: nothing opens, nothing is spent, and the ledger is unchanged |
+| `over_ceiling`, `spend_lock_timeout`, `ledger_unreachable`, `session_ceiling_undecided` | the cost gate refused the statement before it ran |
+| `refused`, `values_free_refused` | the query firewall refused it |
+| `metadata_unavailable` | a `metadata` rung on a billed connector that keeps no free last-modified time, or a table with none |
+| `source_not_listed`, `column_missing`, `not_temporal` | the connection does not list the source (outside the source allowlist, or not loaded), the probe's column is gone, or it is no date or timestamp |
+| `unreachable`, `warehouse_error`, `unreadable` | the connection did not open, the warehouse failed the statement, or its answer could not be read |
+
+**Spend.** The rule the diagnosis sensor follows: the read runs confirmed,
+since nobody is present to confirm, and on a billed connector only under the
+committed per-command `budget.ceiling`. The store's `lock_scope` is recorded on
+every entry and never blocks. On a connector that bills nothing every rung runs.
+
+**Every tick writes one observation per source**, an asset observation carrying
+one `dex_observation` entry and the data version as it stands. Dagster reads a
+version that went missing as a change, so a tick that changed nothing carries
+the last version; a source never read carries none. On a Dagster instance whose
+event log is empty, Dagster's automation has no cursor to compare from and
+reads the first event as an update, whatever it carries: one evaluation on a
+brand-new instance, never after.
+
+**What it never does:** read or write a table value, start a run, or read an
+event's message. The cursor holds bounds, row counts and digests.
+
+### `dex_observation`, version 1
+
+`dex.dagster.observation` version 1, published as
+`exmergo_dex_core/schemas/dagster-observation.v1.json` and loaded with
+`exmergo_dex_core.orchestration_observe.schema()`. Codes, counts and the
+source's `unique_id`; no free text.
+
+| Field | Holds |
+|---|---|
+| `schema`, `version` | `dex.dagster.observation`, `1` |
+| `source` | the dbt source's `unique_id` |
+| `status` | `new_data`, `no_new_data`, `baseline` or `unchecked` |
+| `rung`, `requested_rung` | the rung read and the rung the schedule entry names; they differ only where a connector with no free last-modified time read `scan` for `metadata` |
+| `reason` | an `unchecked` tick's code |
+| `arrived_rows` | the rows that landed in the compared window since the last tick, on a capture-time rung; null on a metadata read or where rows were also removed |
+| `paradigm`, `lock_scope` | the connector's cost paradigm, and how far the store's spend lock reaches |
+
 ## Orchestration edits (`orchestration_yml`)
 
 A change reaches the orchestration project the way any change reaches the dbt
@@ -1365,6 +1471,7 @@ the marker:
 | Feature | Why |
 |---|---|
 | `diagnosis_sensor` | `dex_diagnose_<project>` needs the values-free engine the component builds; `dex maintain diagnose` still diagnoses from the CLI |
+| `observation_sensor` | `dex_observe_<project>` and its observable source assets need the same engine; a model on cron that reads an observed source still waits for it to be observed, so observe it with your own code or set its entry to `trigger: none` |
 | `graph_file` | `dex_schedule.graph.json` is written by the component at load; the module writes none |
 | `values_free_engine` | the module makes no Dex call, so it builds no engine and pins neither `DEX_RESULT_MODE` nor `DEX_SESSION_CEILING_CAP` |
 | `template_rule` | Python reads what it likes; the `defs.yaml` template allowlist no longer applies |
