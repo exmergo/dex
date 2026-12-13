@@ -62,7 +62,14 @@ jobs:
         run: uv run --no-sync python -c "import sys, dbt.version, duckdb, sqlglot, certifi; print(sys.version); print('dbt-core', dbt.version.__version__, 'duckdb', duckdb.__version__, 'sqlglot', sqlglot.__version__, 'certifi', certifi.__version__)"
       # The report lists what this group collected, selected and ran, for the
       # `tests` gate to check against every other group's.
+      # The orchestration fixture (tests/orchestration/, #1719) runs only where
+      # this is set: real Dagster (from [all]) and real dbt over the demo
+      # warehouse, keyless and offline. It runs in its own groups of
+      # tests/ci_groups.py, on every pull request and every Python, and with
+      # the variable set a missing Dagster or dbt fails rather than skips.
       - name: Tier-1 unit tests (${{ matrix.group }})
+        env:
+          DEX_TEST_ORCHESTRATION: "1"
         run: >-
           uv run --no-sync pytest -q --durations=15
           --ci-group ${{ matrix.group }}

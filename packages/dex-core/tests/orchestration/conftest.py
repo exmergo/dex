@@ -1,7 +1,7 @@
 """The orchestration fixture's collection rule and shared builds (#1719).
 
 Collecting any test in this folder fails when a registered variant would need a
-secret, naming it, so such a variant never reaches the fixture's CI job (which
+secret, naming it, so such a variant never reaches CI (which
 has no secret) to fail or skip there. Built fixtures are shared per module and variant,
 so ``dbt parse`` runs once for each.
 """

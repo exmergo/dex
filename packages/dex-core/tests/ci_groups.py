@@ -35,12 +35,20 @@ from __future__ import annotations
 CATCH_ALL = "rest"
 
 _T = "tests/transform/"
+_O = "tests/orchestration/"
+_INPUTS = f"{_O}test_build_through_dagster_inputs.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
     """Prefixes naming single tests of ``file`` (relative to ``tests/transform``)."""
 
     return tuple(f"{_T}{file}::{name}" for name in names)
+
+
+def _cut(file: str, *names: str) -> tuple[str, ...]:
+    """Prefixes naming single tests of ``file`` (relative to the package)."""
+
+    return tuple(f"{file}::{name}" for name in names)
 
 
 GROUPS: dict[str, tuple[str, ...]] = {
@@ -306,6 +314,43 @@ GROUPS: dict[str, tuple[str, ...]] = {
     ),
     # Connectors, guards, storage, top-level contracts, integration (skipped
     # without credentials), and any new test directory.
+    # The orchestration fixture (tests/orchestration/, #1719): real Dagster and
+    # real dbt over the demo warehouse, run here since DEX_TEST_ORCHESTRATION is
+    # set on the test step. It took seventeen minutes as one job (2026-12-13,
+    # 3.14); the figures are seconds from that run. Each module builds its
+    # fixture variants once per group (`built`, module-scoped, a `dbt parse`
+    # each), so a file is cut test by test only where its tests pay for it.
+    "orchestration-build-inputs": (_INPUTS,),  # 128s
+    "orchestration-build-interrupts": _cut(  # 122s
+        _INPUTS,
+        "test_a_dbt_that_outlives_the_cap_is_stopped_and_the_build_says_so",
+        "test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so",
+        "test_ctrl_c_before_any_step_runs_stops_the_build_and_the_build_says_so",
+        "test_a_run_that_fails_after_dbt_exits_0_is_a_failed_build",
+        "test_a_run_that_succeeds_after_dbt_exits_0_is_a_successful_build",
+        "test_a_hanging_dbt_is_stopped_at_the_cap",
+        "test_a_dbt_that_ignores_the_interrupt_does_not_outlive_the_build",
+        "test_a_versioned_model_is_named_by_its_label",
+    ),
+    "orchestration-build-through": (  # 116s
+        f"{_O}test_build_through_dagster.py",
+        f"{_O}test_dagster_reader.py",
+        f"{_O}test_dagster_incident_source.py",
+    ),
+    "orchestration-scheduled-checks": (f"{_O}test_scheduled_checks.py",),  # 117s
+    "orchestration-load-check": (f"{_O}test_plan_load_check.py",),  # 107s
+    "orchestration-component": (f"{_O}test_component.py",),  # 100s
+    "orchestration-partitions": (  # 112s
+        f"{_O}test_partitions.py",
+        f"{_O}test_eject.py",
+    ),
+    "orchestration-sensors": (  # 97s
+        f"{_O}test_diagnosis_sensor.py",
+        f"{_O}test_observation_sensor.py",
+        f"{_O}test_derived_schedule.py",
+    ),
+    # The fixture itself, edits, init, variants and the schedule file (130s).
+    "orchestration": (_O,),
     CATCH_ALL: (),  # 118s
 }
 

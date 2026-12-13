@@ -63,7 +63,8 @@ two-process test (#1727) and the hostile-input test (#1743).
 Opt-in, like the Elementary fixture: set ``DEX_TEST_ORCHESTRATION=1`` and the tests
 marked :data:`requires_orchestration` run; without it they collect as skipped,
 naming the variable. Where it is set, a missing Dagster or dbt fails rather than
-skips, and CI fails any skip (``scripts/check_no_skips.py``).
+skips. CI sets it on ci.yml's test step and runs the tests in their own groups
+of ``tests/ci_groups.py``.
 """
 
 from __future__ import annotations
@@ -115,7 +116,7 @@ VERSIONED_MODEL = "dim_customers"
 VERSIONED_CONSUMER = "customer_count"
 
 #: How a rendered file can read the environment. A variant whose files do needs
-#: something set where it runs, which the fixture's CI job never has.
+#: something set where it runs, which CI never has.
 #: Recognized: dbt's ``env_var(``, a Dagster ``{{ env.X }}`` template, a shell
 #: ``${X}``, and Python's ``os.environ`` and ``getenv``. Anything else a variant
 #: reads it must name in ``secrets``.
@@ -139,7 +140,7 @@ class Variant:
     """One shape of the fixture: an edit over the base files, and what it needs.
 
     ``secrets`` names any environment variable a variant reads a credential
-    from. The fixture's CI job sets none, so a variant naming one is refused at
+    from. CI sets none, so a variant naming one is refused at
     collection rather than left to fail, or skip, where it runs.
     """
 
@@ -191,7 +192,7 @@ class OrchestrationFixture:
 
 
 class SecretVariantError(ValueError):
-    """A variant needs something the fixture's CI job does not have."""
+    """A variant needs something CI does not have."""
 
 
 # --- the base files --------------------------------------------------------------
@@ -897,7 +898,7 @@ def refuse_secret_variants(variants: Iterable[Variant]) -> None:
     renders reads the environment in a way :data:`_ENV_READS` recognizes (dbt's
     ``env_var``, a Dagster ``{{ env.X }}`` template, a shell ``${X}``, Python's
     ``os.environ`` or ``getenv``). A read of any other shape is not seen, so a
-    variant that makes one names it in ``secrets``. The fixture's CI job runs
+    variant that makes one names it in ``secrets``. CI runs
     with none set, so such a variant could only fail or skip there.
     """
 
