@@ -28,8 +28,12 @@ __all__ = [
     "strip_comments",
 ]
 
-#: A model's ``{{ config(...) }}`` call, its arguments in group 1.
-CONFIG_CALL = re.compile(r"\{\{-?\s*config\s*\((.*?)\)\s*-?\}\}", re.DOTALL)
+#: A model's ``{{ config(...) }}`` or ``{% do config(...) %}`` call, its
+#: arguments in group 1 (with any filter after the call, which
+#: :func:`call_value` sets aside).
+CONFIG_CALL = re.compile(
+    r"\{(?:\{-?|%-?\s*do)\s*config\s*\((.*?)\)\s*-?(?:\}\}|%\})", re.DOTALL
+)
 #: Comments, which hold no config dbt reads: Jinja's, and SQL's. Kept for
 #: callers that strip whole files; :func:`strip_comments` reads quotes.
 COMMENTS = re.compile(r"\{#.*?#\}|/\*.*?\*/|--[^\n]*", re.DOTALL)
@@ -101,13 +105,26 @@ def call_value(arguments: str, key: str) -> tuple[bool, Any]:
     import ast
 
     try:
-        call = ast.parse(f"f({arguments})", mode="eval").body
+        parsed = ast.parse(f"f({arguments})", mode="eval").body
     except SyntaxError:
+        parsed = None
+    # The wrapper's own call, wherever it sits: a filter after `config(...)`
+    # (`| default('')`) makes the whole a binary operation around it.
+    call = next(
+        (
+            node
+            for node in (ast.walk(parsed) if parsed is not None else ())
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "f"
+        ),
+        None,
+    )
+    if call is None:
         found = re.search(_ARGUMENT.format(key=re.escape(key)), arguments)
         if found is None:
             return False, None
         return True, found.group(1) if found.group(1) is not None else found.group(2)
-    assert isinstance(call, ast.Call)  # noqa: S101 - the wrapper is a call
     stated: tuple[bool, Any] = (False, None)
     for argument in call.args:
         if isinstance(argument, ast.Dict):

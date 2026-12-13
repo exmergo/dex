@@ -70,3 +70,23 @@ def test_the_models_own_resource_path_in_dbt_project_is_read():
     assert _read("", **{"dbt_project.yml": project}) == "incremental"
     folder_only = "name: t\nmodels:\n  t:\n    marts:\n      +materialized: table\n"
     assert _read("", **{"dbt_project.yml": folder_only}) == "table"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "{% do config(materialized='incremental') %}",
+        "{%- do config(materialized='incremental') -%}",
+        "{{ config(materialized='incremental') | default('') }}",
+    ],
+)
+def test_the_do_form_and_a_filtered_call_read_as_incremental(call):
+    assert _read(call + "\n") == "incremental"
+
+
+def test_a_call_that_does_not_read_as_python_falls_back_to_its_text():
+    assert call_value("materialized='incre' ~ 'mental'", "materialized") == (
+        True,
+        "incre",
+    )
+    assert call_value("materialized=", "materialized") == (False, None)
