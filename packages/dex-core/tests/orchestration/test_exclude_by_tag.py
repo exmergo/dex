@@ -511,3 +511,56 @@ def test_the_same_model_already_tagged_is_noted_with_the_fallback(per_test, tmp_
     model = f"model.{PROJECT_NAME}.{CHILD_MODEL} "
     (warning,) = [w for w in planned.warnings if w.startswith(model)]
     assert "above 200 resources" in warning
+
+
+# --- the component's own settings, where dbt receives them ---------------------------
+
+
+@pytest.fixture(scope="module")
+def configured(built, tmp_path_factory):
+    """The cadenced fixture as built (``order_item_lines`` tagged), with the
+    component told to leave ``order_item_lines`` out (``exclude``) and to make
+    source tests checks (``translation_settings``)."""
+
+    fixture = _copy(built("cadenced"), tmp_path_factory.mktemp("configured"))
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
+    document["attributes"]["exclude"] = CHILD_MODEL
+    document["attributes"].setdefault("translation_settings", {})[
+        "enable_source_tests_as_checks"
+    ] = True
+    fixture.defs_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return fixture, load_definitions(fixture)
+
+
+def test_a_tagged_model_the_component_leaves_out_does_not_hold_the_tag_form(
+    configured, per_test
+):
+    """``exclude`` takes ``order_item_lines`` out of the component, and no test
+    it runs reads that model: the tag exclude applies, and dbt runs no held-out
+    test in a materialization over 200 resources. The pair is ``per_test``,
+    the same tagged model materialized by the component."""
+
+    fixture, definitions = configured
+    split = _split(fixture)
+    assert split["exclude"]["form"] == "tag"
+    model = f"model.{PROJECT_NAME}.{CHILD_MODEL}"
+    assert model not in {c["unique_id"] for c in split["cases"]}
+    ran, _, folded = _materialize(fixture, definitions, [PARENT], 0)
+    assert folded
+    assert not set(_tests_run(ran)) & TAGGED_HELD
+    assert _split(per_test[0])["exclude"]["form"] == "per_test"
+
+
+def test_source_tests_made_checks_are_held_out_not_refused_cases(configured, by_tag):
+    """``enable_source_tests_as_checks`` makes the tagged source test a check:
+    it is held out and excluded like any other, and no ``not_a_check`` case.
+    The pair is ``by_tag``, where source tests are not checks."""
+
+    fixture, _ = configured
+    split = _split(fixture)
+    held = {_name(h["unique_id"]) for h in split["held_out"]}
+    assert SOURCE_SCHEDULED in held
+    assert SOURCE_SCHEDULED not in {_name(c["unique_id"]) for c in split["cases"]}
+    cases = {_name(c["unique_id"]): c for c in _split(by_tag[0])["cases"]}
+    assert cases[SOURCE_SCHEDULED]["kind"] == "not_a_check"
+    assert cases[SOURCE_SCHEDULED]["test_kind"] == "source_test"

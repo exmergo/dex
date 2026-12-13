@@ -265,10 +265,15 @@ so two rules hold:
   apart: `dbt build --exclude tag:dex_scheduled` on every run, and
   `dbt build --select tag:dex_scheduled` on its own schedule. The Dex
   component does this for a Dagster project: each materialization leaves the
-  `dex_scheduled` tests and the monitors out, and the `dex_scheduled_checks`
+  `dex_scheduled` tests and the monitors out, by `tag:dex_scheduled
+  tag:dex_monitor` (#1886), and the `dex_scheduled_checks`
   job `transform plan` derives runs them on
   `orchestration.scheduled_checks_cron`. The built-ins
-  carry no cadence tag, so they run with every build.
+  carry no cadence tag, so they run with every build. Keep the cadence tags
+  on tests: a model, seed, snapshot or source carrying one is dropped by such
+  an exclude together with its tests, so the component falls back to one
+  selector per test there, which fails above 200 resources, and a plan that
+  tags such a node is refused.
 
 A generated test checks the declaration as the entry states it once the plan's
 declaration is merged in, not only the facts the payload restates. Declaring a

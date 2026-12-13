@@ -704,10 +704,22 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 - **`--no-parse`** runs neither the load nor the comparison, and says so in the
   plan's warnings (`load.status: not_run`, `reason_code: no_parse`).
 
+- **The held-out cases** the graph file records (`scheduled_checks.cases`,
+  see "Scheduled checks" below) are read against the plan (#1886). A case the
+  plan's own edits make refuses it, naming each unique id: the plan edits a
+  file defining the node, or adds the tag (or, for a monitor's marker, takes
+  the `dex_monitor` tag away) in `dbt_project.yml`. A case already standing is
+  a warning naming it, and the plan is stored. A `case_variant` is a note on
+  Windows alone and never refuses, nor does a `tagged_parent`. Where the graph
+  is not compared for one of the reasons above, nor are the cases; a graph
+  file that records none reads `no_cases_recorded`.
+
 `data.orchestration` adds `load` (`status`: `loaded` or `not_run`, and any
 `skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
-`not_checked`, with its `reason_code`, `counts` and `limits`), and
-`graph_disagreements`.
+`not_checked`, with its `reason_code`, `counts` and `limits`),
+`graph_disagreements`, and `held_out_check` (`status`: `clean`, `noted` or
+`not_checked`, with its `reason_code`; checked, the `exclude` form and the
+noted `cases`, each `unique_id` and `kind`).
 
 ## The Dex dbt component
 
@@ -898,43 +910,90 @@ materialization and a scheduled job (#1725).
 materializing `dbt build` of its asset, as dbt runs it today, unless it is
 *held out*: it is a monitor, or its own tags hold `dex_scheduled` and not
 `dex_every_run`. A run that materializes any asset, a `transform build` dev
-build through Dagster included, runs dbt with every held-out test excluded,
+build through Dagster included, runs dbt with the held-out tests excluded,
 beside what the run selected; a held-out check such a run selected anyway (a
 launch from the UI selects every check of an asset) records no evaluation in
-it, so its failure never fails the run. Each test is excluded by a selector
-that reaches it alone, `fqn:<its fqn>,resource_type:test` with the last
-character of its name written as a one-character class
-(`fqn:analytics.staging.scheduled_fail[s],resource_type:test`): dbt's `fqn`
-method matches a selector that begins a node's fully qualified name, so the
-bare `analytics.staging.scheduled_fails` would also take a model at
-`models/staging/scheduled_fails/`, and that model's tests with it.
-Past a wildcard dbt compares the rest of the name with `fnmatch`, which
-matches the whole string, and `resource_type:test` keeps out every node that
-is not a data test. A held-out test sharing its fully qualified name with a
-test that is not held out (dbt allows two tests of one name) cannot be
-reached alone by any selector: it runs in the materialization, and the load
-logs it. So:
+it, so its failure never fails the run.
 
-- the tags dbt writes on the test's node decide, read as `is_generated` reads
-  them: `config.tags` or `tags`, a string or a list, exact and case-sensitive.
-  dbt 1.12 gives a test its own tags, its column's, and `dbt_project.yml`'s
-  `data_tests: +tags`, never its model's or a folder's `models: +tags`, so a
-  model tagged `dex_scheduled` keeps its tests in its build. `DEX_SCHEDULED`
-  is not Dex's tag, and the test runs in the materialization;
-- a test carrying both cadence tags runs in the materialization only, the place
-  where its failure stops a child;
-- a monitor is held out by either mark: one left in the materialization at
-  dbt's default severity would fail that `dbt build` and have dbt skip the
-  children in it, whatever Dagster's `blocking` says;
+**How they are excluded** (#1886). The exclude is `--exclude
+"tag:dex_scheduled tag:dex_monitor"`, one dbt criterion per item. In a
+subsetted run whose selection holds more than 200 resources, dagster-dbt does
+not pass a runtime `--exclude` to dbt: it folds it into a generated YAML
+selector, one entry per whitespace-separated item, where dbt reads each entry
+as a single criterion and a comma as part of its value. A tag item reads the
+same either way. Measured on dbt-core 1.12.5 and dagster-dbt 0.29.32.
+
+`tag:` reaches every node a tag is on, and dbt's eager indirect selection
+takes each excluded node's tests with it. So where a model, seed or snapshot
+the component materializes carries `dex_scheduled` or `dex_monitor` in its
+node tags, or a source, model, seed or snapshot read by a test the run would
+run does, the component keeps one selector per held-out test instead, as
+before #1886: `fqn:<its fqn>,resource_type:test` with the last character of
+its name written as a one-character class
+(`fqn:analytics.staging.scheduled_fail[s],resource_type:test`). That form is
+correct below 200 resources. Above them the comma makes each item match
+nothing, so the held-out tests run in the materialization, as they did
+before. No model stops building, and the plan names the node
+(`tagged_node`, or `tagged_parent` for a node the component does not
+materialize). A node's own tags never reach its tests in dbt 1.12, so the tag
+does nothing for the checks, and the fix is to remove it. Under that form a
+held-out test sharing its fully qualified name with a test that is not held
+out (dbt allows two tests of one name) cannot be reached alone by any
+selector: it runs in the materialization, and the load logs it. Under the tag
+form the tag tells the two apart (#1882).
+
+The graph file records the form under `scheduled_checks.exclude` (`form`:
+`tag` or `per_test`, and its `items`). So:
+
+- dbt's `tag:` reads a test's node `tags` (a unit test's `config.tags`), the
+  same way Dex reads a cadence tag: exact and case-sensitive. dbt 1.12 gives a
+  test its own tags, its column's (column tags reach the node's `tags` alone),
+  and `dbt_project.yml`'s `data_tests: +tags` (both lists). It never gives a
+  test its model's or a folder's `models: +tags`;
 - a tag written as a template is read as written: dbt 1.12 renders no
   template in a test's tags, on any target, so the component and the plan both
   read it as no cadence tag, and the test runs in the materialization;
-- a test that is not an asset check (a unit test, a singular test reading more
-  than one model with no `meta.dagster.ref`, a source's test while source tests
-  are not checks) stays where dbt runs it whatever its tags, since a job of
-  checks cannot reach it; a disabled test runs nowhere, as before;
+- a disabled test runs nowhere, as before;
 - every other test, the ones Dex did not generate included, runs in each
   materialization, as before.
+
+**Where dbt's reading and Dex's rule disagree.** The component records each
+such test in the graph file under `scheduled_checks.cases`, and the load logs
+each one, naming its unique id. The plan's load check reads them (see "The
+plan's load check" above): a case the plan's own edits make refuses the plan,
+naming the unique id; a case already standing is a note on every plan. A plan
+makes a case where it edits a file defining the node (its
+`original_file_path` or its properties file) or adds the tag in
+`dbt_project.yml`. The cases, each with how it moves once held-out tests are
+excluded by tag:
+
+- `both_cadences`: a test carrying both `dex_scheduled` and `dex_every_run`.
+  The tag excludes it from each materialization, where it ran before, and no
+  job holds it, so it runs nowhere. Drop one of the two tags;
+- `not_a_check`: a test that is never an asset check, judged by the test
+  itself: a unit test, a singular test reading more than one model with no
+  `meta.dagster.ref`, or a source's test where the component does not make
+  source tests checks. With a held-out tag, it is excluded from the `dbt
+  build` that ran it before, and no job of checks can reach it. Drop the tag.
+  A held-out test on a model this component does not select is none of
+  these: it is another component's check, or on a model nothing materializes;
+- `marker_without_tag`: a monitor carrying the `meta.dex.monitor` marker
+  without the `dex_monitor` tag. No single dbt criterion reaches the marker,
+  a mapping, so it runs in the materialization, from which it was excluded
+  before. Add the tag. Monitors Dex writes carry both;
+- `tag_in_config_only`: a held-out tag in a test's `config.tags` and not in
+  its node `tags`, which dbt's `tag:` reads. It runs in the materialization.
+  dbt 1.12 writes every tag it gives a data test to its node `tags`;
+- `tagged_node` and `tagged_parent`: the nodes above. Only a `tagged_node`
+  refuses a plan;
+- `case_variant`: a tag matching a held-out tag only by case
+  (`DEX_SCHEDULED`). dbt's `tag:` compares with `fnmatch`, which folds case
+  on Windows only, so there such a test is excluded although Dex does not hold
+  it out, and such a node keeps the per-test form. The plan notes it on
+  Windows and never refuses it.
+
+On an ejected location, which writes no graph file, the plan's check reads
+`not_checked` (`reason_code: ejected`), and the load logs each case.
 
 **Whether a check blocks.** A held-out check never blocks, whatever its
 severity: a monitor's, and a `dex_scheduled` test's. A monitor watches for
@@ -980,8 +1039,11 @@ logged as never firing. A name Dagster refuses refuses the load, naming the
 job. The graph file records the split under `scheduled_checks`: each
 held-out check and the jobs it is in, `unscheduled` (held out and reached by no
 job: a monitor carrying the marker alone, or anything a hand-edited `select`
-dropped), `not_checks`, and per job its tests, what it left out, whether it
-was built, and, built, its Dagster names (`dagster_job`, `schedule`).
+dropped), `not_checks`, per job its tests, what it left out, whether it
+was built, and, built, its Dagster names (`dagster_job`, `schedule`), the
+`exclude` form, and the `cases` (`unique_id`, `kind`, the `files` defining the
+node, `refusable`, `node`, `in_project`, and for `not_a_check` its
+`test_kind`).
 
 **The derived job.** Where `transform plan` derives the schedule, it derives one
 `jobs:` entry:

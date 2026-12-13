@@ -631,7 +631,10 @@ kind, runs `dg check defs` on a copy of the tree it leaves before it is
 stored, is refused in the component's words where the location does not
 load, and lists where the component's graph and the derivation's disagree
 under `data.orchestration.graph_disagreements`, refusing one a `downstream`
-entry depends on; `--no-parse` skips both, #1724). Each kind is confined
+entry depends on, and refuses a test or node where dbt's `tag:` selection and
+Dex's held-out rule disagree where its own edits make one, noting one already
+standing under `data.orchestration.held_out_check`, #1886; `--no-parse` skips
+these, #1724). Each kind is confined
 to its own path family, and `schema_yml` is accepted beside a snapshot, a seed, a
 test or an analysis as well as beside a model. A singular test and an analysis
 build no relation and nothing can `ref()` either, so neither is a node: neither

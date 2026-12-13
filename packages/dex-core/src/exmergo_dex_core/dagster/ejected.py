@@ -24,10 +24,14 @@ The component imports :class:`Ownership` and the scheduled-checks split from
 here, so the two apply one rule.
 
 **The scheduled-checks split** (#1725). A run that materializes any asset runs
-dbt with the held-out tests (``dex_scheduled``, monitors) excluded, each by a
-selector that reaches that test alone (:func:`selector_for_test`), beside whatever
-the run selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
-selection. A held-out check such a run
+dbt with the held-out tests (``dex_scheduled``, monitors) excluded by
+``tag:dex_scheduled tag:dex_monitor`` (#1886), beside whatever the run
+selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
+selection, and for a run over 200 resources into a generated YAML selector,
+where only a comma-free item keeps its meaning. Where a node the tag would drop
+carries a held-out tag, each test is excluded by a selector that reaches it
+alone (:func:`selector_for_test`) instead, and :func:`placement` records the
+cases for the plan and logs them. A held-out check such a run
 selected anyway (a launch from the UI selects every check of an asset) gets no
 result in it. Each ``jobs:`` entry is a Dagster job of checks only and a
 schedule running it on the entry's cron in its zone, running by default. Its
@@ -539,9 +543,10 @@ class Placement:
     """Where each dbt test the component turned into a check runs.
 
     ``held_out`` maps each held-out test's ``unique_id`` to its check key;
-    ``exclude`` is the dbt selection a materialization excludes them by (one
-    :func:`selector_for_test` per test); ``not_checks`` lists each test carrying a
-    held-out tag that is not a check, and so runs where dbt runs it.
+    ``exclude`` is the dbt selection a materialization excludes them by (the
+    two tag criteria, or one :func:`selector_for_test` per test, as ``form``
+    says); ``not_checks`` lists each test carrying a held-out tag that is not
+    a check of this component.
     """
 
     held_out: Mapping[str, dg.AssetCheckKey]

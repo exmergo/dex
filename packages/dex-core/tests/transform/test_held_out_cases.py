@@ -571,3 +571,32 @@ def test_an_ejected_location_reads_the_held_out_check_as_not_checked(
         "status": "not_checked",
         "reason_code": "ejected",
     }
+
+
+def test_a_plan_stored_with_no_parse_reads_the_cases_as_not_checked(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/mart.sql",)))
+    planned = _plan(
+        root, sql("mart", "select id from {{ ref('stg_a') }}\n"), no_parse=True
+    )
+    assert load.calls == []
+    assert planned.orchestration["held_out_check"] == {
+        "status": "not_checked",
+        "reason_code": "no_parse",
+    }
+
+
+def test_a_tagged_model_read_only_by_a_unit_test_of_a_model_left_out_is_no_case():
+    """A unit test runs only in its model's build: where the component does
+    not build that model, a tag on it takes nothing out of this component's
+    runs. The pair: the same unit test on a model it builds."""
+
+    other = _model(f"model.{P}.other", tags=["dex_scheduled"])
+    unit = _test("unit", resource_type="unit_test", parents=(_uid(other),))
+    manifest = _manifest(nodes=[other], unit_tests=[unit])
+    assert cc.held_out_cases(manifest, set(), {STG}) == []
+    unit["depends_on"]["nodes"].append(STG)
+    (case,) = cc.held_out_cases(manifest, set(), {STG})
+    assert (case["unique_id"], case["kind"]) == (_uid(other), cc.TAGGED_PARENT)

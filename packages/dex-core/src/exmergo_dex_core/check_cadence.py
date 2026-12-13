@@ -22,11 +22,8 @@ a ``jobs:`` entry's job whose ``select`` reaches it. So:
   marker is reached by no derived job, and the component lists it as
   ``unscheduled``;
 
-- a test carrying both cadence tags runs in the materialization, the place
-  where a failure stops a child;
-- ``DEX_SCHEDULED`` or ``Dex_Scheduled`` is not Dex's tag and runs in the
-  materialization, whatever dbt's own ``tag:`` selection matches (it reads a
-  tag with ``fnmatch``, which folds case on Windows only);
+- a test carrying both cadence tags is not held out;
+- ``DEX_SCHEDULED`` or ``Dex_Scheduled`` is not Dex's tag;
 - the tags a test carries are the ones dbt 1.12 writes on its node: its own,
   its column's, and the ``data_tests: +tags`` of ``dbt_project.yml``; a
   model's own tags (on the model, or a folder's ``models: +tags``) never reach
@@ -35,9 +32,24 @@ a ``jobs:`` entry's job whose ``select`` reaches it. So:
   template in a test's tags, on any target;
 - a test that is not an asset check (a unit test, a singular test reading more
   than one model with no ``meta.dagster.ref``, a source's test where source
-  tests are not checks) stays where dbt runs it, whatever its tags, since a job
-  of checks cannot reach it; the component's graph file lists each such test
-  carrying a held-out tag.
+  tests are not checks) cannot be reached by a job of checks; the component's
+  graph file lists each such test carrying a held-out tag.
+
+**How a materialization excludes them** (#1886). By :data:`TAG_EXCLUDE`, one
+dbt criterion per tag, which reads alike on the command line and in the YAML
+selector dagster-dbt writes for a run over 200 resources. dbt's ``tag:`` reads
+a node's ``tags`` (:func:`dbt_tags`), and reaches models, seeds, snapshots and
+sources as well as tests, so where one of those that the run would lose
+carries a held-out tag the component keeps one selector per test
+(:func:`exclude_by_tag`). Where dbt's reading and :func:`held_out` disagree,
+:func:`held_out_cases` names the test or node, for the plan to refuse a case
+its own edits make and note one already standing: a test carrying both
+cadence tags (excluded by the tag, held by no job), a test that is not a
+check carrying a held-out tag (excluded from the ``dbt build`` that runs it),
+a monitor carrying the marker without its tag (no criterion reaches the
+marker, so it runs in the materialization), and a held-out tag on a node. A
+tag matching only by case is a note on Windows, where dbt's ``fnmatch``
+folds case.
 
 **Whether its check blocks.** One rule, :func:`blocks`: a held-out test never
 blocks, a monitor (:func:`is_monitor`: the ``dex_monitor`` tag, or the
@@ -315,7 +327,11 @@ def held_out_cases(
         kind = _not_a_check_kind(node)
         if kind is None:
             continue
-        run_tests.append(node)
+        # It runs in this component's builds only beside a node it builds (a
+        # source's test, beside its source): only then can a tagged node it
+        # reads take it out of one.
+        if any(p in materialized or p.startswith("source.") for p in _parents(node)):
+            run_tests.append(node)
         if reached:
             add(unique_id, node, NOT_A_CHECK, test_kind=kind)
         elif folded:
