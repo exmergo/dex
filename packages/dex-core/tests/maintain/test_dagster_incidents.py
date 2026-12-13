@@ -196,6 +196,20 @@ def test_a_check_no_test_answers_is_left_unmapped():
     assert found.ambiguous == frozenset()
 
 
+def test_a_dex_verify_check_the_graph_lists_is_counted_apart_and_not_folded():
+    # Dex verify's own checks (#1728) are no dbt test: the graph file lists
+    # them under dex_checks, so they are neither unmapped nor folded.
+    dex_check = "dex_columns_e477d4f2"
+    run = _drun("r1", T0, _check("FAILED", name=dex_check))
+    graph = {"dex_checks": {"checks": [{"asset": ORDERS, "check": dex_check}]}}
+    manifest = _named(_manifest(elementary=False))
+    listed = dagster_history([run], manifest=manifest, claims={}, graph=graph)
+    assert (listed.dex_checks, listed.unmapped, listed.observations) == (1, 0, ())
+    # The pair: with no dex_checks section, the same execution is unmapped.
+    unlisted = dagster_history([run], manifest=manifest, claims={}, graph={})
+    assert (unlisted.dex_checks, unlisted.unmapped) == (0, 1)
+
+
 # --- a status is an outcome ---------------------------------------------------
 
 

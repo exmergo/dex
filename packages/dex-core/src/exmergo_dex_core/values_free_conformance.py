@@ -1687,6 +1687,94 @@ class ValuesFreeContract:
         self.assert_no_sentinel([asdict(r) for r in readings])
         self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
 
+    def test_verify_codes_reads_codes_and_counts_and_never_a_value(
+        self, warehouse: Path, tmp_path: Path
+    ) -> None:
+        """``DexEngine.verify_codes`` over a model built on the sentinel table
+        (#1728), the Dex verify checks the Dagster component runs on an engine
+        pinned to the mode: a unit whose out-of-range extremes are sentinels, a
+        filter listing one, a documented column the table lacks, and a
+        deadline over sentinel timestamps. Each entry, serialized, carries no
+        sentinel, and neither does any ledger row or cache it wrote; the unit
+        claim fails, so the values were read and withheld, not missed."""
+
+        from .verify_claims import Cadence, verify_claims
+
+        project = tmp_path / "project"
+        (project / "target").mkdir(parents=True)
+        (project / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        relation = f'"sentinel"."main"."{SENTINEL_TABLE}"'
+        parent = f'"sentinel"."main"."{SENTINEL_CHILD_TABLE}"'
+
+        def column(name: str, **dex: Any) -> dict[str, Any]:
+            return {"name": name, "config": {"meta": {"dex": dex}}}
+
+        model = {
+            "name": SENTINEL_TABLE,
+            "resource_type": "model",
+            "package_name": "shop",
+            "relation_name": relation,
+            "compiled_code": f"select * from {parent}",  # noqa: S608
+            "depends_on": {"nodes": ["source.shop.main.orders"]},
+            "config": {
+                "materialized": "table",
+                "meta": {
+                    "dex": {
+                        "grain": ["id"],
+                        "population": {
+                            "filters": [{"column": "tier", "includes": ["ZQ7X_GOLD"]}]
+                        },
+                    }
+                },
+            },
+            "columns": {
+                c["name"]: c
+                for c in (
+                    column("id"),
+                    column("email"),
+                    column("ghost"),
+                    column("tier"),
+                    column("score", unit="fraction"),
+                    column(
+                        "last_seen",
+                        role="time",
+                        freshness={
+                            "deadline": "00:00",
+                            "timezone": "UTC",
+                            "basis": "capture",
+                        },
+                    ),
+                )
+            },
+        }
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {f"model.shop.{SENTINEL_TABLE}": model},
+            "sources": {
+                "source.shop.main.orders": {
+                    "name": SENTINEL_CHILD_TABLE,
+                    "resource_type": "source",
+                    "relation_name": parent,
+                }
+            },
+        }
+        (project / "target" / "manifest.json").write_text(json.dumps(manifest))
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        # The component's engine reads the repository's dbt project.
+        engine.repo_root = str(project)
+        claims = verify_claims(manifest)
+        entries = [
+            entry
+            for cadence in Cadence
+            for entry in engine.verify_codes(claims, cadence=cadence)
+        ]
+
+        codes = {f.code for e in entries for f in e.findings}
+        assert {"unit_out_of_range", "column_missing"} <= codes, codes
+        self.assert_no_sentinel([e.metadata() for e in entries])
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).
 

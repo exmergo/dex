@@ -12,7 +12,9 @@ itself, so it is tested without an instance.
   and is attached to the asset's model (or, with no graph, where exactly one test
   of the manifest carries that name). Any other check is not a dbt test Dex knows
   (``unmapped``), and a name several tests carry is ``ambiguous``: both are
-  counted and never guessed.
+  counted and never guessed. A Dex verify check the graph file lists under
+  ``dex_checks`` (#1728) is no dbt test either: counted apart as ``dex_checks``
+  and not folded, since it is keyed by its claim rather than by a test.
 - **An execution's status is an outcome**: ``SUCCEEDED`` is good, ``FAILED`` and
   ``EXECUTION_FAILED`` (the check errored, as a dbt ``error``) are bad,
   ``SKIPPED`` and ``IN_PROGRESS`` are unobserved. A check the run planned and
@@ -193,6 +195,8 @@ class DagsterHistory:
     ambiguous: int
     #: Executions Elementary recorded too, whose row stands.
     superseded: int
+    #: Executions of Dex verify's own checks (#1728): not dbt tests, not folded.
+    dex_checks: int = 0
 
 
 def _order(runs: Sequence[DagsterRun]) -> list[DagsterRun]:
@@ -228,6 +232,7 @@ def dagster_history(
         if check.read and check.status in OUTCOMES
     ]
     mapped = check_tests(manifest, graph, pairs)
+    dex_pairs = _dex_check_pairs(graph)
     by_invocation: dict[str, RunRef] = {}
     if elementary is not None:
         by_invocation = {ref.run: ref for ref in elementary.runs}
@@ -249,7 +254,7 @@ def dagster_history(
     refs: list[RunRef] = []
     commits_for: dict[str, str] = {}
     observations: list[Observation] = []
-    matched = unplaced = unmapped = ambiguous = superseded = 0
+    matched = unplaced = unmapped = ambiguous = superseded = dex_checks = 0
     for run in ordered:
         invocations = executed_by.get(run.run_id, [])
         if invocations:
@@ -285,6 +290,9 @@ def dagster_history(
             if not check.read or status is None or status not in OUTCOMES:
                 continue
             pair = (check.asset_key, check.check)
+            if pair in dex_pairs:
+                dex_checks += 1
+                continue
             test = mapped.tests.get(pair)
             if test is None:
                 if pair in mapped.ambiguous:
@@ -346,4 +354,19 @@ def dagster_history(
         unmapped=unmapped,
         ambiguous=ambiguous,
         superseded=superseded,
+        dex_checks=dex_checks,
+    )
+
+
+def _dex_check_pairs(graph: Mapping[str, Any] | None) -> frozenset[tuple[str, str]]:
+    """Each Dex verify check the graph file lists, as (asset key, check name)."""
+
+    section = (graph or {}).get("dex_checks")
+    checks = section.get("checks") if isinstance(section, Mapping) else None
+    return frozenset(
+        (check["asset"], check["check"])
+        for check in checks or ()
+        if isinstance(check, Mapping)
+        and isinstance(check.get("asset"), str)
+        and isinstance(check.get("check"), str)
     )
