@@ -196,9 +196,14 @@ def prepare_project(
     if name.strip() in {".", "./"}:
         in_place = True
         name = root.resolve().name
-    project_name = sanitize_project_name(name)
+    project_name = normalize_project_name(name)
     project_prefix = "" if in_place else f"{project_name}/"
     project_dir = "." if in_place else project_name
+    # A resumed, authored project may have a historical reserved directory/name
+    # in setup.json after its YAML has already been corrected. Never regenerate
+    # a reserved name when the project file itself is missing.
+    if not (resume and (root / project_dir / PROJECT_FILE).is_file()):
+        project_name = sanitize_project_name(name)
     existing = discover_projects(root)
     if existing and not resume:
         raise InitError(
