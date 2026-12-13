@@ -510,10 +510,26 @@ def test_a_package_case_whose_path_the_plan_edits_is_only_noted():
     assert checked.report["held_out_check"]["status"] == "noted"
 
 
+def test_a_case_the_component_recorded_as_unrefusable_is_only_noted():
+    # The graph file's own verdict decides, whatever the kind: the edit adds
+    # the second cadence tag, which would refuse a refusable record.
+    case = {**_case(cc.BOTH_CADENCES), "refusable": False}
+    edit = _edit("models/schema.yml", "tags: [dex_scheduled, dex_every_run]\n")
+    checked = olc.held_out_check(_document(case), [edit], None)
+    assert checked.report["held_out_check"]["status"] == "noted"
+
+
 def test_a_deleted_file_makes_no_case():
-    case = _case(cc.BOTH_CADENCES)
+    # Deleting the file that defined a marker with its tag takes the tag away
+    # with the test itself, so it gives no marker case.
+    case = _case(cc.MARKER_WITHOUT_TAG)
+    before = (
+        "      tags: [dex_monitor]\n      meta:\n        dex:\n          monitor: {}\n"
+    )
     deleted = PlanEdit(path="models/schema.yml", kind=EditKind.SCHEMA_YML, op="delete")
-    checked = olc.held_out_check(_document(case), [deleted], None)
+    checked = olc.held_out_check(
+        _document(case), [deleted], None, read_before=lambda path: before
+    )
     assert checked.report["held_out_check"]["status"] == "noted"
 
 
