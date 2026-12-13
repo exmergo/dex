@@ -865,3 +865,96 @@ def test_vars_that_stand_in_for_the_run_identity_are_warned_about(
     else:
         [warning] = warned
         assert named in warning
+
+
+# --- the declared schedule (#1733) -------------------------------------------------
+
+_DAILY_ORDERS = """\
+version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+
+
+def _daily(days_back: Sequence[int]) -> list[datetime]:
+    today = datetime.now(UTC).replace(hour=5, minute=1, second=0, microsecond=0)
+    return [today - timedelta(days=n) for n in days_back]
+
+
+def _scheduled(root: Path, text: str = _DAILY_ORDERS) -> None:
+    folder = root / "orchestration"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "dex_schedule.yml").write_text(text)
+
+
+def test_a_daily_schedule_with_one_day_missing_reports_one_declared_missed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    _scheduled(root)
+    times = _daily([5, 4, 2, 1])  # three days back is missing
+    data = _incidents(root, _instance(["SUCCEEDED"] * 4, times=times), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    assert schedule["file"] == "read"
+    assert schedule["heartbeat"]["basis"] == "orchestrator"
+    assert schedule["heartbeat"]["schedule"]["basis"] == "declared"
+    assert schedule["heartbeat"]["schedule"]["cron"] == "0 5 * * *"
+    assert schedule["missed_runs"] == 1
+    [model] = schedule["models"]
+    assert (model["model"], model["basis"], model["asset_key"]) == (
+        "orders",
+        "declared",
+        "shop/orders",
+    )
+    # Today's tick, once its grace has passed, is missed too: no run fills it.
+    now = datetime.now(UTC)
+    today = now.hour * 60 + now.minute >= 5 * 60 + 15
+    assert model["missed_runs"] == (2 if today else 1)
+    assert model["on_time"] == {"numerator": 4, "denominator": 6 if today else 5}
+
+
+def test_the_same_history_with_no_schedule_file_falls_back_to_derived(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    times = _daily([5, 4, 2, 1])
+    data = _incidents(root, _instance(["SUCCEEDED"] * 4, times=times), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    assert schedule["file"] == "absent"
+    assert schedule["heartbeat"]["schedule"]["basis"] == "derived"
+    assert schedule["missed_runs"] == 1
+    assert schedule["models"] == []
+
+
+def test_an_unreachable_instance_leaves_missed_runs_unchecked_never_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    _scheduled(root)
+    data = _incidents(root, FakeDagster(status=503), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    unreachable = {"status": "unchecked", "reason_code": "unreachable"}
+    assert schedule["missed_runs"] == unreachable
+    [model] = schedule["models"]
+    assert model["missed_runs"] == unreachable
+    assert model["on_time"] == unreachable
+
+
+def test_a_heartbeat_with_fewer_than_two_runs_has_no_missed_run_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    _scheduled(root)
+    data = _incidents(root, _instance(["SUCCEEDED"], times=_daily([1])), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    assert schedule["missed_runs"] == {
+        "status": "unchecked",
+        "reason_code": "too_few_runs",
+    }
