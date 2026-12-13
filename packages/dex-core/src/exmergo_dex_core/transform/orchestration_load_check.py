@@ -932,15 +932,220 @@ def _describe(row: Mapping[str, Any]) -> str:
 
 def _not_checked(reason: str, why: str) -> LoadCheck:
     return LoadCheck(
-        report={"graph_check": {"status": "not_checked", "reason_code": reason}},
+        report={
+            "graph_check": {"status": "not_checked", "reason_code": reason},
+            "held_out_check": {"status": "not_checked", "reason_code": reason},
+        },
         warnings=[
             f"the derivation's graph was not compared with the component's: {why}"
         ],
     )
 
 
-def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
-    """The comparison after a load that succeeded, or why it was not run."""
+# --- where dbt's tag reading and the held-out rule disagree (#1886) ----------------
+
+#: Whether dbt's ``tag:`` method folds case on this host, as its ``fnmatch``
+#: does on Windows: a case variant is noted here only then.
+CASE_FOLDS = os.name == "nt"
+
+#: Which marks in ``dbt_project.yml`` can give each refusable kind.
+_PROJECT_MARKS = {
+    "both_cadences": {"tag:dex_scheduled", "tag:dex_every_run"},
+    "not_a_check": {"tag:dex_scheduled", "tag:dex_monitor"},
+    "tag_in_config_only": {"tag:dex_scheduled", "tag:dex_monitor"},
+    "tagged_node": {"tag:dex_scheduled", "tag:dex_monitor"},
+    # The marker added, or the tag taken away from beside it.
+    "marker_without_tag": {"meta:monitor", "removed:tag:dex_monitor"},
+}
+_CADENCE_TAGS = ("dex_scheduled", "dex_every_run", "dex_monitor")
+
+#: What each case does once the plan lands, and its fix, for a refusal or a
+#: note.
+_CASE_TEXT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run, so the tag exclude leaves "
+        "it out of each materialization and no job holds it; drop one of the two"
+    ),
+    "not_a_check": (
+        "is not an asset check ({test_kind}) and carries a held-out tag, so the "
+        "tag exclude leaves it out of the dbt build that runs it and no job can "
+        "reach it; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag, so it "
+        "runs in each materialization; add the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags alone, which dbt's tag: method "
+        "does not read, so it runs in each materialization"
+    ),
+    "tagged_node": (
+        "carries a held-out tag, so its component keeps one exclude selector per "
+        "held-out test, which dagster-dbt folds into a YAML selector above 200 "
+        "resources, where dbt matches nothing with it; a node's tags never reach "
+        "its tests, so remove the tag"
+    ),
+    "tagged_parent": (
+        "carries a held-out tag and a test the component runs reads it, so the "
+        "component keeps one exclude selector per held-out test, which fails "
+        "above 200 resources; remove the tag"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on Windows: excluded there though Dex does not hold it out"
+    ),
+}
+
+
+def _project_marks(text: str | None) -> set[tuple[str, ...]]:
+    """Each cadence tag and monitor marker ``dbt_project.yml`` writes, with
+    the keys above it: a ``+tags`` or ``tags`` value, and a ``dex.monitor``
+    under ``+meta`` or ``meta``. Nothing for a file that does not read."""
+
+    try:
+        document = yaml.safe_load(text) if text else None
+    except yaml.YAMLError:
+        return set()
+    found: set[tuple[str, ...]] = set()
+
+    def walk(value: Any, path: tuple[str, ...]) -> None:
+        if isinstance(value, Mapping):
+            for key, child in value.items():
+                name = str(key)
+                if name in ("+tags", "tags"):
+                    values = [child] if isinstance(child, str) else child
+                    if isinstance(values, list):
+                        for tag in values:
+                            if tag in _CADENCE_TAGS:
+                                found.add((*path, f"tag:{tag}"))
+                elif name in ("+meta", "meta") and isinstance(child, Mapping):
+                    dex = child.get("dex")
+                    if isinstance(dex, Mapping) and "monitor" in dex:
+                        found.add((*path, "meta:monitor"))
+                walk(child, (*path, name))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                walk(child, (*path, str(index)))
+
+    walk(document, ())
+    return found
+
+
+def _made_by_plan(
+    case: Mapping[str, Any],
+    edited: set[str],
+    project_marks: set[str],
+) -> bool:
+    """Whether the plan's own edits make ``case``: it edits a file defining
+    the node, or adds to ``dbt_project.yml`` a mark that can give it (or, for
+    a marker without its tag, takes the tag away)."""
+
+    if not case.get("refusable"):
+        return False
+    if case.get("in_project") and edited & set(case.get("files") or ()):
+        return True
+    return bool(project_marks & _PROJECT_MARKS.get(str(case.get("kind")), set()))
+
+
+def _case_line(case: Mapping[str, Any]) -> str:
+    text = _CASE_TEXT.get(str(case.get("kind")), str(case.get("kind")))
+    return f"{case.get('unique_id')} {text.format(test_kind=case.get('test_kind'))}"
+
+
+def held_out_check(
+    document: Mapping[str, Any],
+    dbt_edits: Sequence[PlanEdit],
+    project_before: str | None,
+    *,
+    case_folds: bool | None = None,
+) -> LoadCheck:
+    """The cases the component recorded in its graph file
+    (``scheduled_checks.cases``) read against the plan (#1886).
+
+    A case the plan's own edits make refuses it, naming each unique id; one
+    that already stands is a note. A case variant is a note on Windows alone,
+    and never refuses."""
+
+    folds = CASE_FOLDS if case_folds is None else case_folds
+    split = document.get("scheduled_checks")
+    cases = split.get("cases") if isinstance(split, Mapping) else None
+    if not isinstance(cases, list):
+        return LoadCheck(
+            report={
+                "held_out_check": {
+                    "status": "not_checked",
+                    "reason_code": "no_cases_recorded",
+                }
+            },
+            warnings=[
+                "the component's graph file records no held-out cases, so the plan "
+                "did not check where dbt's tag selection and Dex's held-out rule "
+                "disagree"
+            ],
+        )
+    edited = {
+        edit.path.replace("\\", "/") for edit in dbt_edits if edit.op is EditOp.UPSERT
+    }
+    after = next(
+        (
+            edit.new_content
+            for edit in dbt_edits
+            if edit.path.replace("\\", "/") == "dbt_project.yml"
+            and edit.op is EditOp.UPSERT
+        ),
+        None,
+    )
+    changed: set[str] = set()
+    if after is not None:
+        now, before = _project_marks(after), _project_marks(project_before)
+        changed = {mark[-1] for mark in now - before}
+        changed |= {f"removed:{mark[-1]}" for mark in before - now}
+    refused: list[Mapping[str, Any]] = []
+    noted: list[Mapping[str, Any]] = []
+    for case in cases:
+        if not isinstance(case, Mapping) or not isinstance(case.get("unique_id"), str):
+            continue
+        if case.get("kind") == "case_variant" and not folds:
+            continue
+        if _made_by_plan(case, edited, changed):
+            refused.append(case)
+        else:
+            noted.append(case)
+    if refused:
+        raise CodeLocationLoadError(
+            "the plan's own edits make a test that dbt's tag selection and Dex's "
+            "held-out rule read apart: "
+            + "; ".join(_case_line(case) for case in refused)
+            + ". Fix it, then plan again"
+        )
+    exclude = split.get("exclude") if isinstance(split, Mapping) else None
+    form = exclude.get("form") if isinstance(exclude, Mapping) else None
+    report = {
+        "held_out_check": {
+            "status": "noted" if noted else "clean",
+            "exclude": form if form in ("tag", "per_test") else None,
+            "cases": [
+                {"unique_id": case["unique_id"], "kind": case.get("kind")}
+                for case in noted
+            ],
+        }
+    }
+    warnings = [
+        f"{_case_line(case)} (it stands in the project, so the plan goes ahead)"
+        for case in noted
+    ]
+    return LoadCheck(report=report, warnings=warnings)
+
+
+def _compare(
+    copy: LoadCopy,
+    schedule_path: str,
+    dbt_edits: Sequence[PlanEdit] = (),
+    project_before: str | None = None,
+) -> LoadCheck:
+    """The comparison after a load that succeeded, or why it was not run, and
+    the held-out cases the graph file records read against the plan
+    (:func:`held_out_check`)."""
 
     from .. import graph_check
     from ..dbt_project import load as load_project
@@ -983,12 +1188,17 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
             f"{schedule_path} (the component names another file), so its "
             "downstream entries are not the ones read here",
         )
+    # Refuses where the plan's own edits make a case, before any comparison.
+    held = held_out_check(document, dbt_edits, project_before)
 
     manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
     if manifest is None:
         # A disabled model is known from the manifest alone: comparing with
         # none would read an edge into it as one the graphs disagree on.
-        return _not_checked(str(reason), str(why))
+        skipped = _not_checked(str(reason), str(why))
+        skipped.report.update(held.report)
+        skipped.warnings.extend(held.warnings)
+        return skipped
     view = load_project(copy.dbt_dir, read_manifest=False)
     found = graph_check.compare_project(view, manifest=manifest, graph=graph)
     rows = graph_disagreements(found)
@@ -1024,7 +1234,8 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
     }
     if found.limits:
         report["graph_check"]["limits"] = list(found.limits)
-    warnings: list[str] = []
+    report.update(held.report)
+    warnings: list[str] = list(held.warnings)
     if rows:
         warnings.append(
             f"the component's graph and the derivation's disagree on {len(rows)} "
@@ -1278,6 +1489,10 @@ def check_code_location(
             report={
                 "load": {"status": "not_run", "reason_code": "no_parse"},
                 "graph_check": {"status": "not_checked", "reason_code": "no_parse"},
+                "held_out_check": {
+                    "status": "not_checked",
+                    "reason_code": "no_parse",
+                },
             },
             warnings=[
                 "dg check defs not run: the plan was stored with no_parse, so the "
@@ -1332,7 +1547,11 @@ def check_code_location(
                 f"the code location at {path} does not load as the plan leaves it: "
                 f"{reason}"
             )
-        compared = _compare(copy, schedule_path)
+        try:
+            project_before = (dbt_dir / "dbt_project.yml").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            project_before = None
+        compared = _compare(copy, schedule_path, dbt_edits, project_before)
         report = {"load": {"status": "loaded", "command": "dg check defs"}}
         if without_deps:
             report["load"]["dbt_deps"] = "not_run"

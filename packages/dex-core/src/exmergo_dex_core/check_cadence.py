@@ -74,17 +74,24 @@ from .generated_tests import EVERY_RUN, SCHEDULED
 
 __all__ = [
     "DERIVED_SELECT",
+    "HELD_OUT_TAGS",
     "MONITOR_MARKER",
     "MONITOR_TAG",
+    "REFUSABLE_KINDS",
     "SCHEDULED_CHECKS_JOB",
+    "TAG_EXCLUDE",
     "blocks",
+    "dbt_tags",
+    "exclude_by_tag",
     "held_out",
+    "held_out_cases",
     "impossible_day",
     "is_monitor",
     "next_ticks",
     "own_tags",
     "runs_in_year",
     "runs_per_day",
+    "tag_reaches",
 ]
 
 #: The job ``transform plan`` derives, and the ``select`` it writes.
@@ -139,6 +146,206 @@ def held_out(node: Mapping[str, Any]) -> bool:
 
     tags = own_tags(node)
     return is_monitor(node) or (SCHEDULED in tags and EVERY_RUN not in tags)
+
+
+#: The tags a materializing run excludes by (#1886), one dbt criterion each.
+HELD_OUT_TAGS = (SCHEDULED, MONITOR_TAG)
+#: The exclude a materializing run passes where no node but a test carries a
+#: held-out tag: no comma, so it reads alike on the command line and as an
+#: entry of the YAML selector dagster-dbt writes for a run over 200 resources.
+TAG_EXCLUDE = tuple(f"tag:{tag}" for tag in HELD_OUT_TAGS)
+
+#: The kinds of :func:`held_out_cases`. Each but the last two refuses a plan
+#: whose own edits make it; any one already standing is a note.
+BOTH_CADENCES = "both_cadences"
+NOT_A_CHECK = "not_a_check"
+MARKER_WITHOUT_TAG = "marker_without_tag"
+TAG_IN_CONFIG_ONLY = "tag_in_config_only"
+TAGGED_NODE = "tagged_node"
+#: Never refused: a source, or a model, seed or snapshot this component does
+#: not materialize, carrying a held-out tag and read by a test it runs.
+TAGGED_PARENT = "tagged_parent"
+#: Never refused, and noted only on Windows: a tag that matches a held-out tag
+#: only by case folding (``DEX_SCHEDULED``).
+CASE_VARIANT = "case_variant"
+REFUSABLE_KINDS = frozenset(
+    {BOTH_CADENCES, NOT_A_CHECK, MARKER_WITHOUT_TAG, TAG_IN_CONFIG_ONLY, TAGGED_NODE}
+)
+#: The node kinds a tag exclude would drop from a materialization.
+_TAGGABLE = ("model", "seed", "snapshot")
+
+
+def dbt_tags(node: Mapping[str, Any]) -> tuple[str, ...]:
+    """The tags dbt's ``tag:`` method reads: the node's ``tags`` alone."""
+
+    value = node.get("tags")
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list | tuple):
+        return tuple(v for v in value if isinstance(v, str))
+    return ()
+
+
+def tag_reaches(node: Mapping[str, Any], *, fold: bool) -> bool:
+    """Whether ``tag:dex_scheduled`` or ``tag:dex_monitor`` reaches the node:
+    an exact match, or with ``fold`` one by case folding, as dbt's ``fnmatch``
+    reads it on Windows."""
+
+    tags = dbt_tags(node)
+    if fold:
+        return any(tag.lower() == held for tag in tags for held in HELD_OUT_TAGS)
+    return any(tag in HELD_OUT_TAGS for tag in tags)
+
+
+def _has_marker(node: Mapping[str, Any]) -> bool:
+    config = node.get("config")
+    for meta in (
+        config.get("meta") if isinstance(config, Mapping) else None,
+        node.get("meta"),
+    ):
+        dex = meta.get("dex") if isinstance(meta, Mapping) else None
+        if isinstance(dex, Mapping) and isinstance(dex.get(MONITOR_MARKER), Mapping):
+            return True
+    return False
+
+
+def _files(node: Mapping[str, Any]) -> list[str]:
+    """The files defining a node, relative to its project: its
+    ``original_file_path`` and the properties file (``patch_path``)."""
+
+    out: list[str] = []
+    for value in (node.get("original_file_path"), node.get("patch_path")):
+        if isinstance(value, str) and value:
+            path = value.split("://", 1)[-1].replace("\\", "/")
+            if path not in out:
+                out.append(path)
+    return out
+
+
+def _parents(node: Mapping[str, Any]) -> list[str]:
+    depends = node.get("depends_on")
+    found = depends.get("nodes") if isinstance(depends, Mapping) else None
+    return [p for p in found or () if isinstance(p, str)]
+
+
+def _not_a_check_kind(node: Mapping[str, Any]) -> str | None:
+    """Which of the three kinds of test that is never an asset check this one
+    is, judged by the test itself (#1886): a unit test, a source's test, or a
+    singular test reading more than one model with no ``meta.dagster.ref``.
+    ``None`` for any other test, whatever component it belongs to."""
+
+    if node.get("resource_type") == "unit_test":
+        return "unit_test"
+    parents = _parents(node)
+    if any(p.startswith("source.") for p in parents):
+        return "source_test"
+    if node.get("test_metadata"):
+        return None
+    if sum(1 for p in parents if p.startswith("model.")) <= 1:
+        return None
+    config = node.get("config")
+    for meta in (
+        config.get("meta") if isinstance(config, Mapping) else None,
+        node.get("meta"),
+    ):
+        dagster = meta.get("dagster") if isinstance(meta, Mapping) else None
+        if isinstance(dagster, Mapping) and dagster.get("ref"):
+            return None
+    return "singular_test"
+
+
+def held_out_cases(
+    manifest: Mapping[str, Any],
+    checks: set[str] | frozenset[str],
+    materialized: set[str] | frozenset[str],
+) -> list[dict[str, Any]]:
+    """Each place dbt's ``tag:`` reading and :func:`held_out` disagree (#1886),
+    judged case-sensitively, as dbt on Linux reads a tag: one record per node,
+    ``unique_id``, ``kind``, ``files`` and ``refusable``, sorted by id.
+
+    ``checks`` are the tests this component turned into checks; ``materialized``
+    the models, seeds and snapshots it materializes. A tag that matches only
+    by case folding is a :data:`CASE_VARIANT` record, never refused."""
+
+    nodes = manifest.get("nodes") or {}
+    tests = {**nodes, **(manifest.get("unit_tests") or {})}
+    sources = manifest.get("sources") or {}
+    project = (manifest.get("metadata") or {}).get("project_name")
+    records: dict[str, dict[str, Any]] = {}
+
+    def add(unique_id: str, entry: Mapping[str, Any], kind: str, **extra: Any) -> None:
+        records[unique_id] = {
+            "unique_id": unique_id,
+            "kind": kind,
+            "files": _files(entry),
+            "refusable": kind in REFUSABLE_KINDS,
+            "node": False,
+            # A plan edits the root project's files alone: a package's path
+            # names another file.
+            "in_project": project is not None and entry.get("package_name") == project,
+            **extra,
+        }
+
+    run_tests: list[Mapping[str, Any]] = []
+    for unique_id, node in tests.items():
+        if node.get("resource_type") not in ("test", "unit_test"):
+            continue
+        reached = tag_reaches(node, fold=False)
+        folded = tag_reaches(node, fold=True)
+        if unique_id in checks:
+            run_tests.append(node)
+            held = held_out(node)
+            if reached and not held:
+                add(unique_id, node, BOTH_CADENCES)
+            elif held and not reached:
+                kind = (
+                    MARKER_WITHOUT_TAG
+                    if _has_marker(node) and SCHEDULED not in own_tags(node)
+                    else TAG_IN_CONFIG_ONLY
+                )
+                add(unique_id, node, kind)
+            elif folded and not reached and not held:
+                add(unique_id, node, CASE_VARIANT)
+            continue
+        kind = _not_a_check_kind(node)
+        if kind is None:
+            continue
+        run_tests.append(node)
+        if reached:
+            add(unique_id, node, NOT_A_CHECK, test_kind=kind)
+        elif folded:
+            add(unique_id, node, CASE_VARIANT, test_kind=kind)
+
+    read = {p for test in run_tests for p in _parents(test)}
+    for unique_id, node in [*nodes.items(), *sources.items()]:
+        kind_of = node.get("resource_type")
+        if kind_of not in (*_TAGGABLE, "source"):
+            continue
+        ours = unique_id in materialized and kind_of in _TAGGABLE
+        if not ours and unique_id not in read:
+            continue
+        if tag_reaches(node, fold=False):
+            add(unique_id, node, TAGGED_NODE if ours else TAGGED_PARENT, node=True)
+        elif tag_reaches(node, fold=True):
+            add(unique_id, node, CASE_VARIANT, node=True)
+    return [records[u] for u in sorted(records)]
+
+
+def exclude_by_tag(cases: list[Mapping[str, Any]], *, fold: bool) -> bool:
+    """Whether a materializing run can exclude the held-out tests by
+    :data:`TAG_EXCLUDE` (#1886), given its :func:`held_out_cases`: no model,
+    seed or snapshot it materializes, and no source, model, seed or snapshot
+    a test it runs reads, carries a held-out tag as the platform's dbt reads
+    it (``fold`` on Windows). dbt's exclude reaches every node a tag is on,
+    and its eager indirect selection takes each such node's tests with it, so
+    where one does the run keeps the per-test selectors instead."""
+
+    for record in cases:
+        if record["kind"] in (TAGGED_NODE, TAGGED_PARENT):
+            return False
+        if record["kind"] == CASE_VARIANT and fold and record.get("node"):
+            return False
+    return True
 
 
 def blocks(node: Mapping[str, Any]) -> bool:

@@ -65,7 +65,15 @@ from dagster_dbt import (
 )
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 
-from exmergo_dex_core.check_cadence import blocks, held_out, runs_per_day
+from exmergo_dex_core.check_cadence import (
+    TAG_EXCLUDE,
+    blocks,
+    exclude_by_tag,
+    held_out,
+    held_out_cases,
+    runs_per_day,
+    tag_reaches,
+)
 from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.orchestration_schedule import (
     SCHEDULE_FILE,
@@ -541,8 +549,17 @@ class Placement:
     not_checks: tuple[str, ...]
     #: Held-out tests no selector can reach apart from a test that is not held
     #: out (two tests of one fully qualified name): left in the
-    #: materialization, and logged, never excluded with that test.
+    #: materialization, and logged, never excluded with that test. Only the
+    #: per-test form has any.
     inseparable: tuple[str, ...] = ()
+    #: How ``exclude`` reaches the held-out tests (#1886): ``tag``
+    #: (:data:`~exmergo_dex_core.check_cadence.TAG_EXCLUDE`), or ``per_test``
+    #: (one :func:`selector_for_test` per test) where a node the tag would
+    #: drop carries a held-out tag.
+    form: str = "per_test"
+    #: Where dbt's ``tag:`` reading and Dex's held-out rule disagree
+    #: (:func:`~exmergo_dex_core.check_cadence.held_out_cases`), for the plan.
+    cases: tuple[Mapping[str, Any], ...] = ()
 
 
 #: The characters dbt's ``fqn`` method reads as wildcards.
@@ -614,6 +631,45 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
         for unique_id, key in sorted(checks.items())
         if held_out(nodes[unique_id])
     }
+    # A unit test sits apart from the nodes, under `unit_tests`.
+    tests = {**nodes, **(manifest.get("unit_tests") or {})}
+    not_checks = tuple(
+        sorted(
+            unique_id
+            for unique_id, node in tests.items()
+            if node.get("resource_type") in ("test", "unit_test")
+            and unique_id not in checks
+            and held_out(node)
+        )
+    )
+    materialized = {
+        unique_id
+        for assets_def in definitions.assets or ()
+        if isinstance(assets_def, dg.AssetsDefinition)
+        for spec in assets_def.specs
+        if isinstance(
+            unique_id := spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY), str
+        )
+    }
+    cases = tuple(held_out_cases(manifest, set(checks), materialized))
+    # dbt's `tag:` compares with fnmatch, which folds case where the platform
+    # does (Windows): the load runs where its dbt runs.
+    fold = os.path.normcase("A") == "a"
+    for case in cases:
+        _log_case(case, fold)
+    if exclude_by_tag(list(cases), fold=fold):
+        reached = any(
+            tag_reaches(node, fold=fold)
+            for node in tests.values()
+            if node.get("resource_type") in ("test", "unit_test")
+        )
+        return Placement(
+            held_out=held,
+            exclude=TAG_EXCLUDE if reached else (),
+            not_checks=not_checks,
+            form="tag",
+            cases=cases,
+        )
     others = [
         node.get("fqn")
         for unique_id, node in nodes.items()
@@ -635,23 +691,66 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
             continue
         selectors[unique_id] = selector
     exclude = tuple(sorted(selectors.values()))
-    # A unit test sits apart from the nodes, under `unit_tests`.
-    tests = {**nodes, **(manifest.get("unit_tests") or {})}
-    not_checks = tuple(
-        sorted(
-            unique_id
-            for unique_id, node in tests.items()
-            if node.get("resource_type") in ("test", "unit_test")
-            and unique_id not in checks
-            and held_out(node)
-        )
-    )
     return Placement(
         held_out=held,
         exclude=exclude,
         not_checks=not_checks,
         inseparable=tuple(inseparable),
+        form="per_test",
+        cases=cases,
     )
+
+
+#: What each case of :func:`held_out_cases` does in a run, for the load's log.
+_CASE_LOG = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: tag:dex_scheduled "
+        "excludes it from each materialization and no job holds it, so it runs "
+        "nowhere; drop one of the two tags"
+    ),
+    "not_a_check": (
+        "is not an asset check and carries a held-out tag: the tag excludes it "
+        "from each materialization and no job of checks can reach it; drop the "
+        "tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: no "
+        "dbt criterion reaches the marker, so it runs in each materialization; "
+        "add the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags and not in its node tags, which "
+        "dbt's tag: method reads, so it runs in each materialization"
+    ),
+    "tagged_node": (
+        "carries a held-out tag, so tag:dex_scheduled tag:dex_monitor would drop "
+        "it and its tests from its own materialization: the held-out tests are "
+        "excluded by one selector each instead, which dagster-dbt folds into a "
+        "YAML selector above 200 resources, where dbt reads each as matching "
+        "nothing; a model's tags never reach its tests, so remove the tag"
+    ),
+    "tagged_parent": (
+        "carries a held-out tag and a test this component runs reads it, so "
+        "tag:dex_scheduled tag:dex_monitor would drop that test too: the "
+        "held-out tests are excluded by one selector each instead, which fails "
+        "above 200 resources; remove the tag"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform: it is excluded here though Dex does "
+        "not hold it out"
+    ),
+}
+
+
+def _log_case(case: Mapping[str, Any], fold: bool) -> None:
+    """One line at load per case, naming the unique id. A case variant is
+    logged only where dbt folds case."""
+
+    kind = str(case.get("kind"))
+    if kind == "case_variant" and not fold:
+        return
+    _LOG.warning("%s %s", case.get("unique_id"), _CASE_LOG.get(kind, kind))
 
 
 def job_name(job: str, project: str | None) -> str:

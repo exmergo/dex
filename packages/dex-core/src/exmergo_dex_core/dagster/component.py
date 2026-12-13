@@ -1062,6 +1062,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
             "unscheduled": sorted(set(where.held_out) - reached),
             "not_checks": list(where.not_checks),
             "jobs": [job.record() for job in jobs],
+            # How a materializing run excludes the held-out tests, and each
+            # place dbt's tag reading and Dex's rule disagree, for the plan's
+            # load check (#1886).
+            "exclude": {"form": where.form, "items": list(where.exclude)},
+            "cases": [dict(case) for case in where.cases],
         }
 
     def _write_graph(
