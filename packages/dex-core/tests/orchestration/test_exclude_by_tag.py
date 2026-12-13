@@ -564,3 +564,29 @@ def test_source_tests_made_checks_are_held_out_not_refused_cases(configured, by_
     cases = {_name(c["unique_id"]): c for c in _split(by_tag[0])["cases"]}
     assert cases[SOURCE_SCHEDULED]["kind"] == "not_a_check"
     assert cases[SOURCE_SCHEDULED]["test_kind"] == "source_test"
+
+
+def test_the_load_logs_each_case_naming_its_unique_id(by_tag, tmp_path):
+    """Each case is logged at load, naming the unique id; a case variant only
+    where dbt folds case. The pair: a test that is no case is never named."""
+
+    fixture = _copy(by_tag[0], tmp_path)
+    seen: list[str] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append(record.getMessage())
+
+    handler = _Keep(level=logging.WARNING)
+    logger = logging.getLogger("exmergo_dex_core.dagster.ejected")
+    logger.addHandler(handler)
+    try:
+        load_definitions(fixture, refresh=False)
+    finally:
+        logger.removeHandler(handler)
+    both = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{BOTH_CADENCES}.")]
+    assert len(both) == 1 and "dex_every_run" in both[0]
+    assert any(m.startswith(f"test.{PROJECT_NAME}.{MARKER_ONLY}.") for m in seen)
+    upper = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{UPPER}.")]
+    assert bool(upper) is (os.path.normcase("A") == "a")
+    assert not [m for m in seen if f".{EVERY_RUN_TEST}." in m]
