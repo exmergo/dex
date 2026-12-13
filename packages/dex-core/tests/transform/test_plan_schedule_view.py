@@ -16,6 +16,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -27,7 +28,7 @@ from exmergo_dex_core.adapters.base import ObjectMeta
 from exmergo_dex_core.config import DexConfig
 from exmergo_dex_core.envelope import Paradigm
 from exmergo_dex_core.orchestration_probe import (
-    LOADED_AT,
+    ROWS_CURRENT,
     probe_read,
     statement_relations,
 )
@@ -1119,7 +1120,21 @@ def test_a_size_the_connector_cannot_price_is_unknown_and_never_relays_its_words
     assert "own words" not in cost["detail"]
 
 
-def test_a_relation_whose_statement_does_not_build_is_unknown_beside_one_that_does():
+def test_a_relation_whose_statement_does_not_build_is_unknown_beside_one_that_does(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Each part is quoted, so even a table named `from` builds; a statement that
+    # does not build is stood in for by a builder that refuses that one.
+    from exmergo_dex_core import orchestration_probe
+
+    built = orchestration_probe.probe_read
+
+    def refusing(rung: str, relation: str, *args: Any, **kwargs: Any) -> Any:
+        if relation.endswith(".from"):
+            raise ValueError("no statement for this relation")
+        return built(rung, relation, *args, **kwargs)
+
+    monkeypatch.setattr(orchestration_probe, "probe_read", refusing)
     adapter = _Adapter({"d.raw.orders": (10, "table")}, name="postgres")
     report, _ = _price(
         _engine("postgres", prod="analytics"),
@@ -1323,14 +1338,15 @@ def test_each_rung_reads_the_one_relation(connector):
     metadata = probe_read("metadata", relation, "loaded_at", dialect=dialect)
     assert (metadata.statement, metadata.reads) == (None, (relation,))
     scan = probe_read("scan", relation, "loaded_at", dialect=dialect)
+    bound = 1798761600  # 2027-01-01 00:00:00 UTC
     pruned = probe_read(
-        "pruned", relation, "loaded_at", dialect=dialect, since="2027-01-01 00:00:00"
+        "pruned", relation, "loaded_at", dialect=dialect, bounds=(bound, bound)
     )
     for read in (scan, pruned):
         assert read.statement is not None
-        assert LOADED_AT in read.statement
+        assert ROWS_CURRENT in read.statement
         assert statement_relations(read.statement, dialect=dialect) == (relation,)
-    assert "2027-01-01 00:00:00" in pruned.statement
+    assert "2027-01-01" in pruned.statement
     assert "WHERE" not in scan.statement.upper()
 
 

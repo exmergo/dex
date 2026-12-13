@@ -77,6 +77,8 @@ from .values_free import (
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from .adapters.base import Adapter
     from .adapters.project import (
         EditableProject,
@@ -111,6 +113,7 @@ if TYPE_CHECKING:
         VerifyResult,
     )
     from .onboarding import SetupResult
+    from .orchestration_observe import ObservedSource, ProbeReading
     from .references import ReferencesResult
     from .semantic_source import SemanticCatalogSource
     from .transform.orchestration_eject import EjectResult
@@ -1733,6 +1736,27 @@ class DexEngine:
             self, objects, extra=extra, exclusive=exclusive, manifest=manifest
         )
 
+    def observe_codes(
+        self,
+        sources: Sequence[ObservedSource],
+        *,
+        now: datetime | None = None,
+    ) -> list[ProbeReading]:
+        """Each observed source's probe, reduced to counts and digests (#1729):
+        what the Dagster source observation sensor decides new data by.
+
+        Runs on an engine pinned to values-free mode, inside its reduced
+        scope. Every statement goes through the query firewall and the cost
+        gate; on a billed connector it runs only with a committed
+        ``budget.ceiling``. A source that could not be read is returned
+        ``unchecked`` with a reason code, never as no new data. See
+        :mod:`.orchestration_observe`.
+        """
+
+        from .orchestration_observe import observe
+
+        return observe(self, sources, now=now)
+
     # --- transform --------------------------------------------------------
     #
     # Every method here needs `repo_root`: the dbt project is the source of
@@ -2388,6 +2412,10 @@ _VALUES_FREE_METHODS = frozenset(
         # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
         # `values_free.reduced_scope`; the command itself stays refused.
         "diagnose_codes",
+        # Returns counts and digests by its type alone (`orchestration_observe`,
+        # #1729), its statements held to the values-free shape, running inside
+        # `values_free.reduced_scope`.
+        "observe_codes",
         # The engine's own plumbing.
         "resolve_result_mode",
         "connection_provenance",

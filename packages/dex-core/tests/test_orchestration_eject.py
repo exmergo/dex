@@ -102,6 +102,7 @@ def test_the_plan_deletes_the_component_file_and_writes_the_module_and_marker(
     ]
     assert {item["feature"] for item in eject["not_carried"]} >= {
         "diagnosis_sensor",
+        "observation_sensor",
         "graph_file",
     }
     # Nothing is written by planning.

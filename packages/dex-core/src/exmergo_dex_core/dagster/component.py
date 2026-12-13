@@ -71,8 +71,19 @@ Beside the assets it registers one sensor, ``dex_diagnose_<dbt project>``
 is diagnosed with the engine's values-free
 :meth:`~exmergo_dex_core.engine.DexEngine.diagnose_codes` and its cause written
 onto the check's asset as a ``dex_diagnosis`` entry of codes and identifiers.
-That is the one Dex read the process makes, and only its reduction to codes
-leaves it.
+Beside it, where the schedule observes a source and
+``orchestration.observation.enabled`` is on, an observable source asset under
+each observed source's key and a second sensor, ``dex_observe_<dbt project>``
+(:mod:`.observation`, #1729), ticking every
+``orchestration.observation.minimum_interval``: each source's probe is run with
+the engine's values-free
+:meth:`~exmergo_dex_core.engine.DexEngine.observe_codes`, and a window whose
+rows changed gives the source a new data version, which is what a consumer's
+condition reads as new data. With observation off, no source is observed and
+every consumer ignores its sources, as it does an unobserved one.
+
+Those are the Dex reads the process makes, and only their reduction to codes
+and counts leaves it.
 """
 
 # No `from __future__ import annotations`: Dagster reads the dataclass fields'
@@ -127,6 +138,7 @@ from ..session_cap import (
     parse_session_ceiling_cap,
 )
 from ..values_free import ResultMode
+from . import observation
 from .ejected import (
     Ownership,
     Placement,
@@ -720,6 +732,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
         return self._schedule_file
 
     @property
+    def _observation_enabled(self) -> bool:
+        config = getattr(self, "_config", None)
+        return config is None or config.orchestration.observation.enabled
+
+    @property
     def graph_path(self) -> Path:
         return Path(self.schedule).with_name(GRAPH_FILE)
 
@@ -755,10 +772,17 @@ class DexDbtProjectComponent(DbtProjectComponent):
         schedule = self._schedule_file
         index = self._index = _ManifestIndex.of(manifest)
         observed: set[str] = set()
+        enabled = self._observation_enabled
+        self._observed_entries = []
         for entry in schedule.sources():
             unique_id = _source_unique_id(index, entry)
-            if entry.trigger == "observation":
+            # `orchestration.observation.enabled: false` turns every
+            # observation off (#1729): nothing observes such a source, so its
+            # consumers ignore it and keep their cron, as for a source the
+            # schedule does not observe.
+            if entry.trigger == "observation" and enabled:
                 observed.add(unique_id)
+                self._observed_entries.append((entry, unique_id))
         # Every unobserved source, not only a model's own parents: a downstream
         # entry's any_downstream_conditions() evaluates this condition against
         # the upstream model's parents, which may read a source this model does
@@ -925,14 +949,54 @@ class DexDbtProjectComponent(DbtProjectComponent):
             manifest=manifest,
             targets=_check_targets(definitions, manifest),
         )
-        name = sensor_name((manifest.get("metadata") or {}).get("project_name"))
+        project_name = (manifest.get("metadata") or {}).get("project_name")
+        name = sensor_name(project_name)
         built = [job for job in self._jobs_built if job.built]
+        sensors = [diagnosis_sensor(diagnoser, name=name)]
+        observed_assets = []
+        observer = self._observer(manifest, project)
+        if observer is not None:
+            # Beside the dbt assets: each observed source under its own key, so
+            # Dagster reads it by data version, and the sensor that observes
+            # them (#1729).
+            observed_assets = observation.observable_assets(observer)
+            sensors.append(
+                observation.observation_sensor(
+                    observer,
+                    name=observation.sensor_name(project_name),
+                    minimum_interval=(
+                        self._config.orchestration.observation.minimum_interval_seconds
+                    ),
+                )
+            )
         return dg.Definitions.merge(
             definitions,
             dg.Definitions(
-                sensors=[diagnosis_sensor(diagnoser, name=name)],
+                assets=observed_assets,
+                sensors=sensors,
                 jobs=[job.definition for job in built],
                 schedules=[job.schedule for job in built],
+            ),
+        )
+
+    def _observer(
+        self, manifest: Mapping[str, Any], project: DbtProject | None
+    ) -> observation.Observer | None:
+        """What the observation sensor observes, or ``None`` where nothing is
+        observed (no ``observation`` entry, or observation turned off)."""
+
+        entries = getattr(self, "_observed_entries", [])
+        if not entries:
+            return None
+        unique_ids = {entry.label: unique_id for entry, unique_id in entries}
+        keys = {
+            unique_id: self._source_key(manifest, unique_id, project)
+            for _, unique_id in entries
+        }
+        return observation.Observer(
+            engine=self._observation_engine,
+            assets=observation.observed_assets(
+                [entry for entry, _ in entries], manifest, unique_ids, keys
             ),
         )
 
@@ -962,6 +1026,31 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 confirmed=True,
             )
             self._confirmed_engine = held
+        return held
+
+    def _observation_engine(self) -> "DexEngine":
+        """The engine the observation sensor reads with: its own, built once,
+        apart from the diagnosis sensor's, since the daemon may evaluate the two
+        sensors on different threads and an engine holds one connection and one
+        budget. Values-free, on the same store and under the same pins, and
+        confirmed: nobody is present to confirm in a sensor, and
+        ``observe_codes`` admits spend on a billed connector only under the
+        committed ``budget.ceiling``.
+        """
+
+        from ..engine import DexEngine
+
+        held = getattr(self, "_observing_engine", None)
+        if held is None:
+            held = DexEngine(
+                config=self._config,
+                store=self.engine.store,
+                repo_root=self._root,
+                result_mode=ResultMode.VALUES_FREE,
+                session_ceiling_cap=self.session_ceiling_cap,
+                confirmed=True,
+            )
+            self._observing_engine = held
         return held
 
     # --- the graph file ---------------------------------------------------------------
@@ -1017,6 +1106,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
                         ),
                     }
                 )
+        observed_ids = {u for _, u in getattr(self, "_observed_entries", [])}
         sources = [
             {
                 "key": self._source_key(manifest, unique_id, project).to_user_string(),
@@ -1026,6 +1116,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
                     if unique_id in sources_by_id
                     else None
                 ),
+                # Whether the observation sensor probes it (#1729): an
+                # `observation` entry with observation turned on.
+                "observed": unique_id in observed_ids,
             }
             for unique_id in manifest.get("sources", {})
         ]
