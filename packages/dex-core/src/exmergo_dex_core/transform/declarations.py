@@ -945,7 +945,8 @@ def _check_partitions(
     from .materialization import materialized
 
     model = declaration.model
-    for label, path in _partition_sql_paths(model, files, sql_path):
+    targets = _partition_sql_paths(model, files, sql_path)
+    for label, path in targets:
         how = materialized(files, path, label)
         if how != "incremental":
             which = "" if label == model else f" (its version {label})"
@@ -955,36 +956,59 @@ def _check_partitions(
                 "adds one window of rows (set `materialized='incremental'` first, "
                 "or drop `partitions`)"
             )
-    times = _time_columns(declaration, files)
+    versioned = not (len(targets) == 1 and targets[0][0] == model)
+    for label, path in targets:
+        # A version's own columns replace the shared ones, so each version is
+        # held to its own time roles and its own SELECT list.
+        which = f" (its version {label})" if versioned and label != model else ""
+        times = _time_columns(declaration, files, label if versioned else None)
+        outputs = (
+            select_columns(files[path]) if versioned and path in files else produced
+        )
+        _check_partition_column(
+            model, which, partitions, declaration, files, times, outputs, path
+        )
+
+
+def _check_partition_column(
+    model: str,
+    which: str,
+    partitions: Any,
+    declaration: Declaration,
+    files: Mapping[str, str],
+    times: dict[str, str],
+    produced: set[str] | None,
+    sql_path: str,
+) -> None:
     named = partitions.column
     if named is not None:
         if named.lower() not in times:
             stated = _role_of(declaration, files, named)
             role = f"its role is `{stated}`" if stated else "it declares no role"
             raise DeclarationError(
-                f"'{model}' declares partitions.column '{named}', but {role}; the "
-                "partitions are cut on a column with role `time`, so declare "
-                f"`role: time` on '{named}' or name the model's time column"
+                f"'{model}'{which} declares partitions.column '{named}', but "
+                f"{role}; the partitions are cut on a column with role `time`, so "
+                f"declare `role: time` on '{named}' or name the model's time column"
             )
         column = named
     elif not times:
         raise DeclarationError(
-            f"'{model}' declares partitions, but no column of it has role `time`; "
-            "partitions are cut on the model's time column, so declare "
+            f"'{model}'{which} declares partitions, but no column of it has role "
+            "`time`; partitions are cut on the model's time column, so declare "
             "`role: time` on it"
         )
     elif len(times) > 1:
         raise DeclarationError(
-            f"'{model}' declares partitions and has several columns with role "
-            f"`time` ({', '.join(sorted(times.values()))}); name the one the "
+            f"'{model}'{which} declares partitions and has several columns with "
+            f"role `time` ({', '.join(sorted(times.values()))}); name the one the "
             "partitions are cut on as partitions.column"
         )
     else:
         (column,) = times.values()
     if produced is not None and column.lower() not in produced:
         raise DeclarationError(
-            f"'{model}' declares partitions cut on '{column}', which its SELECT "
-            f"list in {sql_path} does not produce"
+            f"'{model}'{which} declares partitions cut on '{column}', which its "
+            f"SELECT list in {sql_path} does not produce"
         )
 
 
@@ -1021,12 +1045,25 @@ def _retained_partitions(files: Mapping[str, str], model: str) -> Any:
         return None
 
 
-def _time_columns(declaration: Declaration, files: Mapping[str, str]) -> dict[str, str]:
+def _time_columns(
+    declaration: Declaration, files: Mapping[str, str], version: str | None = None
+) -> dict[str, str]:
     """The model's ``role: time`` columns, lowered to as written: this
-    declaration's roles over the ones its YAML already states."""
+    declaration's roles over the ones its YAML already states, read from one
+    version's effective entry (its own columns replacing the shared ones)
+    where ``version`` names one."""
 
     out: dict[str, str] = {}
-    for _label, entry in _entries(files, {declaration.model}):
+    entries: list[Any] = []
+    if version is not None:
+        base, v = mv.split_label(version)
+        versioned = mv.lookup(mv.cached_version_map(files), base)
+        item = versioned.version(v) if versioned and v else None
+        if versioned is not None and item is not None:
+            entries = [mv.effective_entry(versioned.entry, item.item)]
+    else:
+        entries = [entry for _label, entry in _entries(files, {declaration.model})]
+    for entry in entries:
         for item in entry.get("columns") or []:
             if not isinstance(item, dict) or not isinstance(item.get("name"), str):
                 continue

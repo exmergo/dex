@@ -270,3 +270,52 @@ def test_a_dev_build_not_selecting_the_model_names_no_partitions(built, tmp_path
 
     assert INCREMENTAL_MODEL not in by_model(result.completion)
     assert result.completion.orchestration.partitions_not_exercised is None
+
+
+def test_the_partitioned_assets_keep_the_components_pool_and_tags(built) -> None:
+    from .fixture import OP_TAGS, POOL
+
+    definitions = load_definitions(built("partitioned_pooled"))
+    own = _assets_def(definitions, INCREMENTAL_MODEL)
+    rest = _assets_def(definitions, "stg_shipments")
+    for assets_def in (own, rest):
+        assert assets_def.op.pool == POOL
+        assert {k: assets_def.op.tags.get(k) for k in OP_TAGS} == OP_TAGS
+    # Each keeps its own dbt selection, never the other's.
+    select = "dagster_dbt/select"
+    assert own.op.tags.get(select) != rest.op.tags.get(select)
+
+
+def test_the_window_merges_into_the_last_vars_dbt_reads() -> None:
+    from exmergo_dex_core.dagster.ejected import with_window
+
+    window = {"min_date": "2026-03-01", "max_date": "2026-03-02"}
+    args = ["build", "--vars", '{"min_date": "x"}', "--vars", '{"keep": 1}']
+    merged = with_window(args, window)
+    assert merged[:3] == args[:3]
+    assert json.loads(merged[4]) == {"keep": 1, **window}
+    assert with_window(["build"], window)[1:] == [
+        "--vars",
+        json.dumps(window, sort_keys=True),
+    ]
+
+
+def test_vars_with_a_key_that_is_not_text_stay_yaml() -> None:
+    import yaml
+
+    from exmergo_dex_core.dagster.ejected import with_window
+
+    window = {"min_date": "2026-03-01", "max_date": "2026-03-02"}
+    merged = with_window(["--vars", "{rates: {1: one, default: other}}"], window)
+    assert yaml.safe_load(merged[1]) == {
+        "rates": {1: "one", "default": "other"},
+        **window,
+    }
+
+
+def test_the_model_selector_reaches_no_seed_of_the_same_name() -> None:
+    from exmergo_dex_core.dagster.ejected import selector_for_model
+
+    assert (
+        selector_for_model(["shop", "audit"]) == "fqn:shop.audi[t],resource_type:model"
+    )

@@ -20,25 +20,115 @@ from typing import Any
 
 import yaml
 
-__all__ = ["config_value", "effective_yaml_config", "materialized"]
+__all__ = [
+    "call_value",
+    "config_value",
+    "effective_yaml_config",
+    "materialized",
+    "strip_comments",
+]
 
 #: A model's ``{{ config(...) }}`` call, its arguments in group 1.
 CONFIG_CALL = re.compile(r"\{\{-?\s*config\s*\((.*?)\)\s*-?\}\}", re.DOTALL)
-#: Comments, which hold no config dbt reads: Jinja's, and SQL's.
+#: Comments, which hold no config dbt reads: Jinja's, and SQL's. Kept for
+#: callers that strip whole files; :func:`strip_comments` reads quotes.
 COMMENTS = re.compile(r"\{#.*?#\}|/\*.*?\*/|--[^\n]*", re.DOTALL)
+
+
 #: A quoted string or a bare word, the value of ``key=`` in a config call, or
-#: of ``'key':`` in the dictionary form, ``config({'materialized': ...})``.
+#: of ``'key':`` in the dictionary form: the fallback for arguments that do
+#: not read as Python literal syntax.
 _ARGUMENT = (
     r"(?:\b{key}\s*=|['\"]{key}['\"]\s*:)\s*"
     r"(?:['\"]([^'\"]*)['\"]|([A-Za-z_][A-Za-z0-9_]*))"
 )
 
 
+def strip_comments(content: str) -> str:
+    """``content`` with its Jinja and SQL comments read as nothing, but a
+    comment marker inside a quoted string (``sql_header='-- header'``) kept as
+    the text it is."""
+
+    out: list[str] = []
+    i, n = 0, len(content)
+    quote: str | None = None
+    while i < n:
+        char = content[i]
+        if quote is not None:
+            out.append(char)
+            if char == "\\" and i + 1 < n:
+                out.append(content[i + 1])
+                i += 2
+                continue
+            if char == quote:
+                quote = None
+            i += 1
+            continue
+        if char in "'\"":
+            quote = char
+            out.append(char)
+            i += 1
+            continue
+        pair = content[i : i + 2]
+        if pair in ("{#", "/*"):
+            close = "#}" if pair == "{#" else "*/"
+            end = content.find(close, i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if pair == "--":
+            end = content.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
 def config_calls(content: str) -> list[str]:
     """The arguments of each ``{{ config(...) }}`` call in ``content``, comments
     read as nothing."""
 
-    return [m.group(1) for m in CONFIG_CALL.finditer(COMMENTS.sub("", content or ""))]
+    return [m.group(1) for m in CONFIG_CALL.finditer(strip_comments(content or ""))]
+
+
+def call_value(arguments: str, key: str) -> tuple[bool, Any]:
+    """Whether one call's arguments state ``key`` at the top level, and its
+    value as text: ``key=...`` or a dictionary argument's ``'key': ...``, never
+    a key nested in another value (``meta={'materialized': ...}``). Read as
+    the Python literal syntax dbt's Jinja shares; arguments that do not read so
+    fall back to the first top-level match of the text."""
+
+    import ast
+
+    try:
+        call = ast.parse(f"f({arguments})", mode="eval").body
+    except SyntaxError:
+        found = re.search(_ARGUMENT.format(key=re.escape(key)), arguments)
+        if found is None:
+            return False, None
+        return True, found.group(1) if found.group(1) is not None else found.group(2)
+    assert isinstance(call, ast.Call)  # noqa: S101 - the wrapper is a call
+    stated: tuple[bool, Any] = (False, None)
+    for argument in call.args:
+        if isinstance(argument, ast.Dict):
+            for name, value in zip(argument.keys, argument.values, strict=True):
+                if isinstance(name, ast.Constant) and name.value == key:
+                    stated = (True, _literal(value))
+    for keyword in call.keywords:
+        if keyword.arg == key:
+            stated = (True, _literal(keyword.value))
+    return stated
+
+
+def _literal(node: Any) -> Any:
+    import ast
+
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        # Jinja's `true`, `false` and `none`, or a name it resolves at render.
+        return node.id
+    return ast.unparse(node)
 
 
 def yaml_configs(files: Mapping[str, str]) -> dict[str, dict[str, Any]]:
@@ -84,7 +174,10 @@ def project_configs(files: Mapping[str, str]) -> Callable[[str, str], Any]:
         return None
 
     def read(path: str, key: str) -> Any:
-        folders = path.split("/")[:-1]
+        # Each folder, then the model's own name: dbt reads a resource path
+        # down to the model (`models: <project>: fct_orders: +materialized`).
+        stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        folders = [*path.split("/")[:-1], stem]
         for root in paths:
             if folders[: len(root.split("/"))] == root.split("/"):
                 folders = folders[len(root.split("/")) :]
@@ -112,15 +205,14 @@ def config_value(files: Mapping[str, str], path: str, model: str, key: str) -> A
     A config call's value is its text (``'incremental'`` reads ``incremental``,
     ``False`` reads ``False``)."""
 
-    pattern = re.compile(_ARGUMENT.format(key=re.escape(key)))
     stated = [
-        found
+        value
         for call in config_calls(files.get(path, ""))
-        for found in pattern.finditer(call)
+        for found, value in [call_value(call, key)]
+        if found
     ]
     if stated:
-        last = stated[-1]
-        return last.group(1) if last.group(1) is not None else last.group(2)
+        return stated[-1]
     entry = effective_yaml_config(files, path, model)
     if key in entry:
         return entry[key]

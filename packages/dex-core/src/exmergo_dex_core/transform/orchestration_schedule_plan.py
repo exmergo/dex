@@ -53,11 +53,11 @@ from ..orchestration_schedule import (
     load_schedule,
 )
 from .materialization import (
-    COMMENTS,
     CONFIG_CALL,
     effective_yaml_config,
     materialized,
     project_configs,
+    strip_comments,
 )
 from .plans import EditKind, PlanEdit, PlanError
 
@@ -512,9 +512,7 @@ def _configured(
     for path, source in nodes.items():
         if not path.endswith(".sql"):
             continue
-        content = COMMENTS.sub(
-            "", files.get(path, getattr(source, "content", "")) or ""
-        )
+        content = strip_comments(files.get(path, getattr(source, "content", "")) or "")
         label = index.version_label_of_file(path) or node_name(path)
         calls = [m.group(1) for m in CONFIG_CALL.finditer(content)]
         stated = [c for c in calls if re.search(rf"\b{key}\s*=", c, re.IGNORECASE)]

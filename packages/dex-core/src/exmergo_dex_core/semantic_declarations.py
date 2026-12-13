@@ -540,6 +540,9 @@ class Partitions(_Strict):
                 "column names the model's `role: time` column the partitions are "
                 "cut on; leave it out where the model has one time column"
             )
+        if re.search(r"[\x00-\x1f\x7f]", value):
+            # The schedule file carries it on one line, and refuses the same.
+            raise ValueError("column is a column's name, on one line")
         return value.strip()
 
 

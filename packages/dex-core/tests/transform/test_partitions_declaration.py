@@ -323,3 +323,56 @@ def test_a_shared_declaration_needs_every_version_incremental(tmp_path, monkeypa
     assert result.plan_id
     apply(shared, result.plan_id)
     assert _schedule(shared).count("partitions: {grain: day") == 2
+
+
+def test_a_column_name_on_two_lines_is_refused_as_the_schedule_refuses_it():
+    with pytest.raises(DeclarationError, match="one line"):
+        parse_declarations([_declaration({**DAILY, "column": "event\ntime"})])
+    [ok] = parse_declarations([_declaration({**DAILY, "column": "event time"})])
+    assert ok.partitions.column == "event time"
+
+
+_PER_VERSION_YML = """\
+version: 2
+models:
+  - name: fct_orders
+    latest_version: 2
+    config: {materialized: incremental}
+    columns:
+      - name: loaded_at
+        config: {meta: {dex: {role: time}}}
+    versions:
+      - v: 1
+      - v: 2
+%s
+"""
+
+
+def _per_version(tmp_path, monkeypatch, v2_columns: str = "", v2_sql: str = ""):
+    pin_clock(monkeypatch)
+    plain = INCREMENTAL.split("\n", 1)[1]
+    root = repo(tmp_path, {"fct_orders_v1": plain, "fct_orders_v2": v2_sql or plain})
+    (root / "analytics" / "models" / "fct_orders.yml").write_text(
+        _PER_VERSION_YML % v2_columns, encoding="utf-8"
+    )
+    return root
+
+
+def test_a_version_that_overrides_the_time_role_is_refused(tmp_path, monkeypatch):
+    overridden = (
+        "        columns:\n"
+        "          - name: loaded_at\n"
+        "            config: {meta: {dex: {role: attribute}}}"
+    )
+    root = _per_version(tmp_path, monkeypatch, v2_columns=overridden)
+    with pytest.raises(DeclarationError, match=r"its version fct_orders\.v2"):
+        plan(root, declarations=[{"model": "fct_orders", "partitions": DAILY}])
+    held = _per_version(tmp_path / "held", monkeypatch)
+    assert plan(held, declarations=[{"model": "fct_orders", "partitions": DAILY}])
+
+
+def test_a_version_that_does_not_output_the_column_is_refused(tmp_path, monkeypatch):
+    narrowed = "select order_id from {{ source('shop', 'orders') }}\n"
+    root = _per_version(tmp_path, monkeypatch, v2_sql=narrowed)
+    with pytest.raises(DeclarationError, match=r"fct_orders\.v2.*'loaded_at'"):
+        plan(root, declarations=[{"model": "fct_orders", "partitions": DAILY}])

@@ -624,7 +624,9 @@ def selector_for_model(fqn: Any, name: Any = None) -> str:
     """The dbt selector reaching the model whose fully qualified name is
     `fqn` alone, written as :func:`selector_for_test` writes a test's."""
 
-    return selector_for_test(fqn, name).rsplit(",", 1)[0]
+    # A seed can share a model's fully qualified name: the resource type keeps
+    # the selection to the model.
+    return selector_for_test(fqn, name).rsplit(",", 1)[0] + ",resource_type:model"
 
 
 def partition_groups(
@@ -733,13 +735,15 @@ def window_vars(context: Any) -> dict[str, str] | None:
 
 
 def with_window(args: list[str], window: Mapping[str, str] | None) -> list[str]:
-    """dbt's arguments with the window's vars: merged into a `--vars` the
-    arguments already pass (the window's own keys win), else added as one."""
+    """dbt's arguments with the window's vars: merged into the last `--vars`
+    the arguments pass, which is the one dbt reads (the window's own keys
+    win), else added as one."""
 
     if not window:
         return list(args)
     out = list(args)
-    for index, arg in enumerate(out):
+    for index in range(len(out) - 1, -1, -1):
+        arg = out[index]
         if arg == "--vars" and index + 1 < len(out):
             out[index + 1] = _merged_vars(out[index + 1], window)
             return out
@@ -759,13 +763,28 @@ def _merged_vars(text: str, window: Mapping[str, str]) -> str:
             "the dbt arguments pass --vars that are not a mapping, so the "
             "partition window cannot be added to them"
         )
-    clash = sorted(k for k in window if k in existing and existing[k] != window[k])
+    clash = sorted(str(k) for k in window if k in existing and existing[k] != window[k])
     if clash:
         _LOG.warning(
             "the dbt arguments set %s, which a partitioned run sets to its window",
             ", ".join(clash),
         )
-    return json.dumps({**existing, **window}, sort_keys=True, default=str)
+    merged = {**existing, **window}
+    if _text_keys(merged):
+        return json.dumps(merged, sort_keys=True, default=str)
+    # A key that is not text (`{1: one}`): JSON would turn it into text and
+    # sorting cannot order it, so it is written back as the YAML dbt reads.
+    return yaml.safe_dump(
+        merged, default_flow_style=True, sort_keys=False, width=1 << 30
+    ).strip()
+
+
+def _text_keys(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _text_keys(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_text_keys(v) for v in value)
+    return True
 
 
 def partitioned_dbt_assets(
@@ -777,10 +796,13 @@ def partitioned_dbt_assets(
     name: str,
     exclude: str | None,
     run: Any,
+    pool: str | None = None,
+    op_tags: Mapping[str, Any] | None = None,
 ) -> dg.AssetsDefinition:
     """`group`'s models as their own dbt assets: partitioned by its
     definition, backfilled in a single run (one dbt invocation for the whole
-    window), each run through `run(context)`."""
+    window), each run through `run(context)`, with the component's `pool` and
+    `op_tags`."""
 
     from dagster_dbt import dbt_assets
 
@@ -793,6 +815,10 @@ def partitioned_dbt_assets(
         name=re.sub(r"[^A-Za-z0-9_]+", "_", f"{name}_{group.suffix}"),
         partitions_def=group.definition(),
         backfill_policy=dg.BackfillPolicy.single_run(),
+        # The component's own op settings, as the rest of the project has
+        # them: its concurrency pool and its tags.
+        pool=pool,
+        op_tags=dict(op_tags) if op_tags else None,
     )
     def partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
         yield from run(context)

@@ -38,6 +38,7 @@ It needs no network and no credentials, by construction:
 | ``cadenced`` | ``scheduled``, plus held-out tests, a stand-in monitor and a job |
 | ``partitioned`` | ``scheduled``, plus ``fct_shipments`` in daily partitions |
 | ``partitioned_cadenced`` | ``partitioned``, held-out tests on both kinds, a job |
+| ``partitioned_pooled`` | ``partitioned``, with a pool and tags on its ``op`` |
 | ``partitioned_table`` | ``partitioned``, with ``fct_shipments`` a table |
 
 The ``scheduled`` variants load
@@ -792,6 +793,22 @@ def _partitioned_cadenced(dbt: Files, orchestration: Files) -> None:
     orchestration[SCHEDULE] += CADENCED_JOBS
 
 
+#: The ``partitioned_pooled`` variant's op settings (#1738).
+POOL = "dex/fixture_pool"
+OP_TAGS = {"team": "data"}
+
+
+def _partitioned_pooled(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with the component's ``op`` naming a concurrency pool
+    and tags: the partitioned assets carry them as the rest do."""
+
+    _partitioned(dbt, orchestration)
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["op"] = {"pool": POOL, "tags": dict(OP_TAGS)}
+    orchestration[path] = _dump(document)
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -836,6 +853,11 @@ VARIANTS: tuple[Variant, ...] = (
         "partitioned_cadenced",
         "partitioned, with held-out tests on both kinds of asset and a job",
         _partitioned_cadenced,
+    ),
+    Variant(
+        "partitioned_pooled",
+        "partitioned, with a pool and tags on the component's op",
+        _partitioned_pooled,
     ),
     Variant(
         "partitioned_table",

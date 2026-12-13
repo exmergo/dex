@@ -1052,15 +1052,20 @@ class DexDbtProjectComponent(DbtProjectComponent):
                     context=run_context, dbt=DbtCliResource(project)
                 )
 
+        op_spec = self._get_op_spec(project)
         partitioned = [
             partitioned_dbt_assets(
                 group,
                 manifest=manifest,
                 project=project,
                 translator=self.translator,
-                name=self._get_op_spec(project).name,
+                name=op_spec.name,
                 exclude=exclude,
                 run=run,
+                pool=op_spec.pool,
+                # The component's own op tags, never the base assets' dbt
+                # selection tags: the group selects its own models.
+                op_tags=(self.op.tags if self.op is not None else None),
             )
             for group in groups
         ]
