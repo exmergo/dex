@@ -176,9 +176,14 @@ _TAGGABLE = ("model", "seed", "snapshot")
 
 
 def dbt_tags(node: Mapping[str, Any]) -> tuple[str, ...]:
-    """The tags dbt's ``tag:`` method reads: the node's ``tags`` alone."""
+    """The tags dbt's ``tag:`` method reads: the node's ``tags``, or for a unit
+    test, which the manifest writes with none, its ``config.tags`` (dbt 1.12's
+    ``UnitTestDefinition.tags``)."""
 
     value = node.get("tags")
+    if node.get("resource_type") == "unit_test":
+        config = node.get("config")
+        value = config.get("tags") if isinstance(config, Mapping) else None
     if isinstance(value, str):
         return (value,)
     if isinstance(value, list | tuple):

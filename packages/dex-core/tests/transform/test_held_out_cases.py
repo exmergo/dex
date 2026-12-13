@@ -80,6 +80,9 @@ def _test(
         "depends_on": {"nodes": list(parents)},
         "original_file_path": file,
     }
+    if resource_type == "unit_test":
+        # As dbt 1.12 writes a unit test: its tags in its config alone.
+        node["config"]["tags"] = [*node.pop("tags"), *node["config"]["tags"]]
     if patch is not None:
         node["patch_path"] = f"{package}://{patch}"
     if generic and resource_type == "test":
@@ -232,7 +235,23 @@ def test_the_three_kinds_that_are_never_checks_are_cases_when_tagged():
     # The pair: the same three without the tag are no case.
     for node in (unit, source, singular):
         node["tags"] = []
+        node["config"]["tags"] = []
     assert _cases(_manifest(source, singular, unit_tests=[unit])) == {}
+
+
+def test_a_unit_tests_tags_are_read_from_its_config_as_dbt_reads_them():
+    """The manifest writes a unit test with no ``tags``; dbt's ``tag:`` reads
+    its ``config.tags``. The pair: the same tag on a data test's config alone
+    is not read."""
+
+    unit = _test("unit", resource_type="unit_test", parents=(MART,))
+    assert "tags" not in unit
+    unit["config"]["tags"] = ["dex_scheduled"]
+    assert cc.tag_reaches(unit, fold=False)
+    (case,) = _cases(_manifest(unit_tests=[unit])).values()
+    assert (case["kind"], case["test_kind"]) == (cc.NOT_A_CHECK, "unit_test")
+    data = _test("data", config_tags=["dex_scheduled"])
+    assert not cc.tag_reaches(data, fold=False)
 
 
 def test_a_source_test_the_component_makes_a_check_is_judged_as_a_check():
