@@ -1,15 +1,14 @@
 """What watching the observed sources costs, per tick and per day (#1724).
 
 Each ``observation`` entry of the schedule a plan leaves names a probe that
-a source observation sensor would run every
-``observation.minimum_interval``, which production would pay for, on a
-warehouse Dex does not run. No such sensor is built yet (#1729), and nothing
-here runs a probe. The plan that writes the schedule says what each probe
-would cost before anyone applies it, in the shape :mod:`.test_cost` gives a
-generated test's cost (``data.generated_tests.cost``):
+the source observation sensor (#1729, :mod:`~exmergo_dex_core.dagster.observation`)
+runs every ``observation.minimum_interval``, which production pays for, on a
+warehouse Dex does not run. Nothing here runs a probe. The plan that writes the
+schedule says what each probe would cost before anyone applies it, in the shape
+:mod:`.test_cost` gives a generated test's cost (``data.generated_tests.cost``):
 
 - **What is priced.** The read :mod:`~exmergo_dex_core.orchestration_probe`
-  builds for the entry's rung, defined there for the sensor to import.
+  builds for the entry's rung, the statement the sensor runs.
 - **Two costs, kept apart.** The probe's own cost per tick, and Dex's own
   read to price it. A ``metadata`` probe needs no read to price: its cost is
   the connector's declaration on its adapter (``metadata_probe_estimate``),
@@ -18,9 +17,9 @@ generated test's cost (``data.generated_tests.cost``):
   probe is priced from the relation's size in production's catalog, read
   from metadata alone, never a row, and only inside the source allowlist; a
   connector whose catalog read bills (Redshift Serverless) is not read
-  unasked (``metadata_read_billed``). A ``pruned`` probe reads from the last
-  value it saw, which moves every tick, so no connector in this release
-  prices it before it runs (``rung_cost_unknown``).
+  unasked (``metadata_read_billed``). A ``pruned`` probe reads from a window
+  bound that moves every day, so no connector in this release prices it
+  before it runs (``rung_cost_unknown``).
 - **``prod``.** ``<connector>.prod`` is what authorizes reading production's
   catalog at all, as it is for a generated test: with it unset, every probe
   is unknown (``prod_unset``).
@@ -193,9 +192,8 @@ def price(
             records[entry.name] = _unknown(
                 entry,
                 RUNG_COST_UNKNOWN,
-                "a pruned probe reads from the last value it saw, which moves "
-                "every tick, and no connector in this release prices that read "
-                "before it runs",
+                "a pruned probe reads from a window bound that moves every day, "
+                "and no connector in this release prices that read before it runs",
                 identifier,
             )
         else:

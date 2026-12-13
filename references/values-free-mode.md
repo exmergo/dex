@@ -65,6 +65,13 @@ cluster's centroid is one row's values), `explore semantic values` and
 and `demo`. On the library, every `DexEngine` method outside the reviewed set
 raises `ValuesFreeError` with that code.
 
+One library entry observes in the mode: `DexEngine.observe_codes`, which the
+Dagster source observation sensor calls (`references/orchestration.md`). It runs
+`orchestration observe` inside the same reduced scope; each statement still has
+to pass the aggregate-only shape (counts and a sum of seconds after a bound,
+never `MAX`), goes through the firewall and the cost gate, and returns
+`ProbeReading` records of codes, counts and digests.
+
 One library entry diagnoses in the mode: `DexEngine.diagnose_codes`, which the
 Dagster diagnosis sensor calls (`references/orchestration.md`). It runs
 `maintain diagnose` and the incident read inside it, which are admitted for the

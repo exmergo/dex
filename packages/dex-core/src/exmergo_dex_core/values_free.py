@@ -133,9 +133,13 @@ ALLOWED_COMMANDS = frozenset(
 # Commands no caller may run in the mode, but one library entry runs on its way to
 # a reduced result: `DexEngine.diagnose_codes` (#1730) runs `maintain diagnose`
 # and the incident read inside it, and returns only codes, counts and manifest
-# identifiers (`maintain.diagnosis_codes`), never the command's payload. They are
-# admitted only inside `reduced_scope`, which no CLI path opens.
-INTERNAL_COMMANDS = frozenset({"maintain diagnose", "maintain incidents"})
+# identifiers (`maintain.diagnosis_codes`), never the command's payload; the
+# source observation sensor (#1729) runs `orchestration observe`, whose readings
+# are counts and digests (`orchestration_observe`). They are admitted only inside
+# `reduced_scope`, which no CLI path opens.
+INTERNAL_COMMANDS = frozenset(
+    {"maintain diagnose", "maintain incidents", "orchestration observe"}
+)
 
 _REDUCED: ContextVar[str | None] = ContextVar("dex_values_free_reduced", default=None)
 

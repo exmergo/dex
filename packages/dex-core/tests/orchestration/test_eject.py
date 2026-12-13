@@ -85,6 +85,10 @@ def _signature(definitions) -> dict[str, Any]:
 
     assets: dict[str, Any] = {}
     for assets_def in definitions.assets:
+        if assets_def.is_observable:
+            # The component's observed sources (#1729): the observation sensor
+            # and its assets are not carried, as the marker says.
+            continue
         for spec in assets_def.specs:
             assets[spec.key.to_user_string()] = {
                 "deps": sorted(dep.asset_key.to_user_string() for dep in spec.deps),
@@ -194,6 +198,7 @@ def test_the_component_file_is_gone_and_the_project_is_marked(pair):
     )
     assert marker["ejected_from"] == "exmergo_dex_core.dagster.DexDbtProjectComponent"
     assert "diagnosis_sensor" in marker["not_carried"]
+    assert "observation_sensor" in marker["not_carried"]
 
 
 def test_a_second_eject_is_refused(pair):

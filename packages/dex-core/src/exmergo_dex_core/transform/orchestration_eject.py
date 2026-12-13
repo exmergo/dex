@@ -21,7 +21,8 @@ entry's condition and freshness policy, every dbt test's check blocking on
 ``error`` severity (a held-out test's never), the refusal of Dex's dev
 target, the commit stamp and the
 run named to dbt. What it does not carry is named in the plan's ``data.eject``
-and in the marker: the diagnosis sensor, the graph file, the values-free engine
+and in the marker: the diagnosis and observation sensors, the graph file, the
+values-free engine
 and its pins, the template rule, and anything the component's file set that
 the eject cannot write as the same Python (that is refused instead, naming the
 attribute).
@@ -119,6 +120,14 @@ NOT_CARRIED: tuple[dict[str, str], ...] = (
         "feature": "diagnosis_sensor",
         "reason": "the dex_diagnose_<project> sensor needs a values-free engine "
         "built by the component; run `dex maintain diagnose` instead",
+    },
+    {
+        "feature": "observation_sensor",
+        "reason": "the dex_observe_<project> sensor and its observable source "
+        "assets need a values-free engine built by the component; a model on "
+        "cron that reads an observed source still waits for that source to be "
+        "observed, so observe it with your own code or set its schedule entry "
+        "to trigger: none",
     },
     {
         "feature": "graph_file",
@@ -761,8 +770,8 @@ it again. dex_schedule.yml stays Dex's, and ScheduleTranslator applies it at
 load through Dex's reader, as the component did.
 {reads}
 Not carried from the component (see dex_ejected.yml): the dex_diagnose_<project>
-sensor, the graph file dex_schedule.graph.json, the values-free engine and its
-pins, and the defs.yaml template rule.
+and dex_observe_<project> sensors, the graph file dex_schedule.graph.json, the
+values-free engine and its pins, and the defs.yaml template rule.
 
 A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
 (or `dbt parse --target <target>`) where it is built. `dg dev` prepares it.
