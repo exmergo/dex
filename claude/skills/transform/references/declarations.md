@@ -271,9 +271,11 @@ so two rules hold:
   `orchestration.scheduled_checks_cron`. The built-ins
   carry no cadence tag, so they run with every build. Keep the cadence tags
   on tests: a model, seed, snapshot or source carrying one is dropped by such
-  an exclude together with its tests, so the component falls back to one
-  selector per test there, which fails above 200 resources, and a plan that
-  tags such a node is refused.
+  an exclude together with its tests, so where the component materializes
+  that node, or runs a test reading it, it falls back to one selector per
+  test, which fails above 200 resources. A plan that puts the tag on a model,
+  seed or snapshot the component materializes is refused; any other such
+  node is noted.
 
 A generated test checks the declaration as the entry states it once the plan's
 declaration is merged in, not only the facts the payload restates. Declaring a

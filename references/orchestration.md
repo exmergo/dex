@@ -706,10 +706,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 
 - **The held-out cases** the graph file records (`scheduled_checks.cases`,
   see "Scheduled checks" below) are read against the plan (#1886). A case the
-  plan's own edits make refuses it, naming each unique id: the plan edits a
-  file defining the node, or adds the tag (or, for a monitor's marker, takes
-  the `dex_monitor` tag away) in `dbt_project.yml`. A case already standing is
-  a warning naming it, and the plan is stored. A `case_variant` is a note on
+  plan's own edits make refuses it, naming each unique id: its edit to a file
+  defining the node, or to `dbt_project.yml` under the key that configures
+  that kind of node, adds a mark that can give the case (or, for a monitor's
+  marker, takes the `dex_monitor` tag away). A case already standing is a
+  warning naming it, and the plan is stored. A `case_variant` is a note on
   Windows alone and never refuses, nor does a `tagged_parent`. Where the graph
   is not compared for one of the reasons above, nor are the cases; a graph
   file that records none reads `no_cases_recorded`.
@@ -962,21 +963,29 @@ such test in the graph file under `scheduled_checks.cases`, and the load logs
 each one, naming its unique id. The plan's load check reads them (see "The
 plan's load check" above): a case the plan's own edits make refuses the plan,
 naming the unique id; a case already standing is a note on every plan. A plan
-makes a case where it edits a file defining the node (its
-`original_file_path` or its properties file) or adds the tag in
-`dbt_project.yml`. The cases, each with how it moves once held-out tests are
-excluded by tag:
+makes a case where its edit to a file defining the node (its
+`original_file_path` or its properties file) adds a mark that can give it (a
+cadence tag, or the monitor marker; for a monitor, taking its `dex_monitor` tag
+away), or where it adds such a mark to `dbt_project.yml` under the key that
+configures that kind of node (`data_tests`, `tests` or `unit_tests` for a
+test, `models`, `seeds` or `snapshots` for a node). An edit that adds no such
+mark (a description, a column, a tag moved within its key) leaves a case
+already standing a note. Marks are counted per file, so a plan that makes a
+case also names any case of the same kind standing in the same file. The
+cases, each with how it moves once held-out tests are excluded by tag:
 
 - `both_cadences`: a test carrying both `dex_scheduled` and `dex_every_run`.
   The tag excludes it from each materialization, where it ran before, and no
   job holds it, so it runs nowhere. Drop one of the two tags;
 - `not_a_check`: a test that is never an asset check, judged by the test
-  itself: a unit test, a singular test reading more than one model with no
-  `meta.dagster.ref`, or a source's test where the component does not make
-  source tests checks. With a held-out tag, it is excluded from the `dbt
+  itself: a unit test, a singular test reading more than one model, seed or
+  snapshot with no `meta.dagster.ref`, or a source's own test (every node it
+  reads a source) where the component does not make source tests checks. With a held-out tag, it is excluded from the `dbt
   build` that ran it before, and no job of checks can reach it. Drop the tag.
   A held-out test on a model this component does not select is none of
-  these: it is another component's check, or on a model nothing materializes;
+  these: it is another component's check, or on a model nothing materializes.
+  The tag exclude applies only where one of this component's checks carries
+  the tag, so with asset checks off a tagged test stays where dbt runs it;
 - `marker_without_tag`: a monitor carrying the `meta.dex.monitor` marker
   without the `dex_monitor` tag. No single dbt criterion reaches the marker,
   a mapping, so it runs in the materialization, from which it was excluded

@@ -407,22 +407,70 @@ REFUSABLE = [
     cc.TAGGED_NODE,
 ]
 
+#: Per kind, the defining file before the plan, and after an edit that makes
+#: the case (the mark added; for a marker, the tag taken from beside it).
+MADE = {
+    cc.BOTH_CADENCES: (
+        "tags: [dex_scheduled]\n",
+        "tags: [dex_scheduled, dex_every_run]\n",
+    ),
+    cc.NOT_A_CHECK: ("tags: []\n", "tags: [dex_scheduled]\n"),
+    cc.MARKER_WITHOUT_TAG: (
+        "tags: [dex_monitor]\nmeta: {dex: {monitor: {}}}\n",
+        "meta: {dex: {monitor: {}}}\n",
+    ),
+    cc.TAG_IN_CONFIG_ONLY: ("config: {}\n", "config: {tags: [dex_scheduled]}\n"),
+    cc.TAGGED_NODE: ("config: {}\n", "config: {tags: [dex_monitor]}\n"),
+}
+
+
+def _reader(before: str):
+    return lambda path: before if path == "models/schema.yml" else None
+
 
 @pytest.mark.parametrize("kind", REFUSABLE)
 def test_a_case_the_plans_edit_makes_refuses_and_a_standing_one_is_noted(kind):
     case = _case(kind, test_kind="unit_test")
+    before, after = MADE[kind]
     with pytest.raises(olc.CodeLocationLoadError) as raised:
-        olc.held_out_check(_document(case), [_edit("models/schema.yml")], None)
+        olc.held_out_check(
+            _document(case),
+            [_edit("models/schema.yml", after)],
+            None,
+            read_before=_reader(before),
+        )
     assert case["unique_id"] in str(raised.value)
     assert str(raised.value).endswith("Fix it, then plan again")
-    # The pair: the same case standing, the plan editing another file.
-    checked = olc.held_out_check(_document(case), [_edit("models/other.yml")], None)
+    # The pair: the same case standing, and the plan editing that same file
+    # for something else (a description), adding no mark that gives it.
+    unrelated = after + "description: one row per order\n"
+    checked = olc.held_out_check(
+        _document(case),
+        [_edit("models/schema.yml", unrelated)],
+        None,
+        read_before=_reader(after),
+    )
     assert checked.report["held_out_check"]["status"] == "noted"
     assert checked.report["held_out_check"]["cases"] == [
         {"unique_id": case["unique_id"], "kind": kind}
     ]
     (warning,) = checked.warnings
     assert case["unique_id"] in warning and "the plan goes ahead" in warning
+    # And a plan editing another file notes it too.
+    checked = olc.held_out_check(
+        _document(case), [_edit("models/other.yml", after)], None
+    )
+    assert checked.report["held_out_check"]["status"] == "noted"
+
+
+def test_a_new_file_defining_the_case_refuses():
+    case = _case(cc.BOTH_CADENCES)
+    with pytest.raises(olc.CodeLocationLoadError):
+        olc.held_out_check(
+            _document(case),
+            [_edit("models/schema.yml", MADE[cc.BOTH_CADENCES][1])],
+            None,
+        )
 
 
 def test_a_tagged_nodes_note_names_the_fallback_and_its_limit():
@@ -435,7 +483,8 @@ def test_a_tagged_nodes_note_names_the_fallback_and_its_limit():
 
 def test_a_tagged_parent_is_noted_even_where_the_plan_edits_its_file():
     case = _case(cc.TAGGED_PARENT, files=("models/sources.yml",))
-    checked = olc.held_out_check(_document(case), [_edit("models/sources.yml")], None)
+    edit = _edit("models/sources.yml", "tags: [dex_scheduled]\n")
+    checked = olc.held_out_check(_document(case), [edit], None)
     assert checked.report["held_out_check"]["status"] == "noted"
 
 
@@ -456,7 +505,8 @@ def test_a_case_variant_is_noted_on_windows_alone_and_never_refused(folds):
 
 def test_a_package_case_whose_path_the_plan_edits_is_only_noted():
     case = _case(cc.TAGGED_NODE, files=("models/x.sql",), in_project=False)
-    checked = olc.held_out_check(_document(case), [_edit("models/x.sql")], None)
+    edit = _edit("models/x.sql", "{{ config(tags=['dex_scheduled']) }}\n")
+    checked = olc.held_out_check(_document(case), [edit], None)
     assert checked.report["held_out_check"]["status"] == "noted"
 
 
@@ -471,36 +521,60 @@ PROJECT = "name: shop\nversion: '1.0'\nconfig-version: 2\n"
 
 
 @pytest.mark.parametrize(
-    ("kind", "added"),
+    ("kind", "added", "elsewhere"),
     [
-        (cc.NOT_A_CHECK, "data_tests:\n  shop:\n    +tags: [dex_scheduled]\n"),
-        (cc.BOTH_CADENCES, "data_tests:\n  shop:\n    +tags: dex_every_run\n"),
+        (
+            cc.NOT_A_CHECK,
+            "data_tests:\n  shop:\n    +tags: [dex_scheduled]\n",
+            "seeds:\n  shop:\n    +tags: [dex_scheduled]\n",
+        ),
+        (
+            cc.BOTH_CADENCES,
+            "data_tests:\n  shop:\n    +tags: dex_every_run\n",
+            # A model's tags never reach its tests.
+            "models:\n  shop:\n    +tags: [dex_every_run]\n",
+        ),
         (
             cc.TAGGED_NODE,
             "models:\n  shop:\n    staging:\n      +tags: [dex_monitor]\n",
+            "data_tests:\n  shop:\n    +tags: [dex_monitor]\n",
         ),
         (
             cc.MARKER_WITHOUT_TAG,
             "data_tests:\n  shop:\n    +meta:\n      dex:\n        monitor: {}\n",
+            "models:\n  shop:\n    +meta:\n      dex:\n        monitor: {}\n",
         ),
     ],
+    ids=["not_a_check", "both_cadences", "tagged_node", "marker_without_tag"],
 )
 def test_a_dbt_project_yml_edit_adding_the_mark_refuses_and_another_is_noted(
-    kind, added
+    kind, added, elsewhere
 ):
     case = _case(kind, files=("models/untouched.yml",), test_kind="source_test")
     project = _edit("dbt_project.yml", PROJECT + added, EditKind.PROJECT_YML)
     with pytest.raises(olc.CodeLocationLoadError) as raised:
         olc.held_out_check(_document(case), [project], PROJECT)
     assert case["unique_id"] in str(raised.value)
-    # The pair: an edit to the same file adding an unrelated tag.
-    other = _edit(
-        "dbt_project.yml",
-        PROJECT + "models:\n  shop:\n    +tags: [finance]\n",
-        EditKind.PROJECT_YML,
-    )
-    checked = olc.held_out_check(_document(case), [other], PROJECT)
+    # The pairs: the same mark under a key that configures another kind of
+    # node, and an unrelated tag, are notes.
+    for text in (elsewhere, "models:\n  shop:\n    +tags: [finance]\n"):
+        other = _edit("dbt_project.yml", PROJECT + text, EditKind.PROJECT_YML)
+        checked = olc.held_out_check(_document(case), [other], PROJECT)
+        assert checked.report["held_out_check"]["status"] == "noted", text
+
+
+def test_a_tag_moved_within_dbt_project_yml_makes_no_case():
+    case = _case(cc.NOT_A_CHECK, files=("models/untouched.yml",), test_kind="unit_test")
+    before = PROJECT + "data_tests:\n  shop:\n    a:\n      +tags: [dex_scheduled]\n"
+    after = PROJECT + "data_tests:\n  shop:\n    b:\n      +tags: [dex_scheduled]\n"
+    edit = _edit("dbt_project.yml", after, EditKind.PROJECT_YML)
+    checked = olc.held_out_check(_document(case), [edit], before)
     assert checked.report["held_out_check"]["status"] == "noted"
+    # The pair: written twice now, once more than before.
+    twice = after + "    c:\n      +tags: [dex_scheduled]\n"
+    edit = _edit("dbt_project.yml", twice, EditKind.PROJECT_YML)
+    with pytest.raises(olc.CodeLocationLoadError):
+        olc.held_out_check(_document(case), [edit], before)
 
 
 def test_taking_the_monitor_tag_out_of_dbt_project_yml_makes_a_marker_case():
@@ -538,8 +612,12 @@ def test_a_plan_whose_edit_makes_a_case_is_refused_and_stores_nothing(
 ):
     root = _repo(tmp_path, monkeypatch)
     load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/mart.sql",)))
+    tagged = (
+        "{{ config(tags=['dex_scheduled', 'dex_every_run']) }}\n"
+        "select id from {{ ref('stg_a') }}\n"
+    )
     with pytest.raises(olc.CodeLocationLoadError) as raised:
-        _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
+        _plan(root, sql("mart", tagged))
     assert f"test.{P}.both_cadences" in str(raised.value)
     with DexEngine.from_repo(str(root)) as engine:
         assert engine.plans().plans == []
@@ -549,7 +627,8 @@ def test_the_same_case_standing_is_noted_on_the_stored_plan(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/elsewhere.yml",)))
+    # The plan edits the very file that defines the case, adding no mark.
+    load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/mart.sql",)))
     planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
     assert planned.plan_id
     assert planned.orchestration["held_out_check"]["status"] == "noted"
@@ -600,3 +679,25 @@ def test_a_tagged_model_read_only_by_a_unit_test_of_a_model_left_out_is_no_case(
     unit["depends_on"]["nodes"].append(STG)
     (case,) = cc.held_out_cases(manifest, set(), {STG})
     assert (case["unique_id"], case["kind"]) == (_uid(other), cc.TAGGED_PARENT)
+
+
+def test_a_relationships_test_from_a_model_to_a_source_is_that_models_check():
+    """A source's own test reads sources alone; one reading a model as well is
+    that model's check, another component's where this one does not select
+    it. The pair: a test reading the source alone is a source test."""
+
+    source = f"source.{P}.raw.orders"
+    relationship = _test("rel", tags=["dex_scheduled"], parents=(STG, source))
+    assert cc.not_a_check_kind(relationship) is None
+    assert _cases(_manifest(relationship), materialized={MART}) == {}
+    own = _test("own", tags=["dex_scheduled"], parents=(source,))
+    assert cc.not_a_check_kind(own) == "source_test"
+
+
+def test_a_singular_test_reading_a_seed_and_a_model_is_never_a_check():
+    seed = f"seed.{P}.countries"
+    singular = _test("s", tags=["dex_scheduled"], parents=(STG, seed), generic=False)
+    assert cc.not_a_check_kind(singular) == "singular_test"
+    # The pair: reading one seed alone is a check of that seed.
+    alone = _test("a", tags=["dex_scheduled"], parents=(seed,), generic=False)
+    assert cc.not_a_check_kind(alone) is None

@@ -100,6 +100,7 @@ __all__ = [
     "impossible_day",
     "is_monitor",
     "next_ticks",
+    "not_a_check_kind",
     "own_tags",
     "runs_in_year",
     "runs_per_day",
@@ -245,20 +246,22 @@ def _parents(node: Mapping[str, Any]) -> list[str]:
     return [p for p in found or () if isinstance(p, str)]
 
 
-def _not_a_check_kind(node: Mapping[str, Any]) -> str | None:
+def not_a_check_kind(node: Mapping[str, Any]) -> str | None:
     """Which of the three kinds of test that is never an asset check this one
-    is, judged by the test itself (#1886): a unit test, a source's test, or a
-    singular test reading more than one model with no ``meta.dagster.ref``.
-    ``None`` for any other test, whatever component it belongs to."""
+    is, judged by the test itself (#1886): a unit test, a source's own test
+    (every node it reads a source), or a singular test reading more than one
+    model, seed or snapshot with no ``meta.dagster.ref``. ``None`` for any
+    other test, whatever component it belongs to: a ``relationships`` test from
+    a model to a source is that model's check."""
 
     if node.get("resource_type") == "unit_test":
         return "unit_test"
     parents = _parents(node)
-    if any(p.startswith("source.") for p in parents):
+    if parents and all(p.startswith("source.") for p in parents):
         return "source_test"
     if node.get("test_metadata"):
         return None
-    if sum(1 for p in parents if p.startswith("model.")) <= 1:
+    if sum(1 for p in parents if p.split(".", 1)[0] in _TAGGABLE) <= 1:
         return None
     config = node.get("config")
     for meta in (
@@ -324,7 +327,7 @@ def held_out_cases(
             elif folded and not reached and not held:
                 add(unique_id, node, CASE_VARIANT)
             continue
-        kind = _not_a_check_kind(node)
+        kind = not_a_check_kind(node)
         if kind is None:
             continue
         # It runs in this component's builds only beside a node it builds (a

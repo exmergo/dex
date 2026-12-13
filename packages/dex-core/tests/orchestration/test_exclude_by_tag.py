@@ -590,3 +590,36 @@ def test_the_load_logs_each_case_naming_its_unique_id(by_tag, tmp_path):
     upper = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{UPPER}.")]
     assert bool(upper) is (os.path.normcase("A") == "a")
     assert not [m for m in seen if f".{EVERY_RUN_TEST}." in m]
+
+
+@pytest.fixture(scope="module")
+def checks_off(built, tmp_path_factory):
+    """The tag form's copy with ``translation_settings: enable_asset_checks:
+    false``: no dbt test is a check of the component, so no job can run one."""
+
+    fixture = _copy(built("cadenced"), tmp_path_factory.mktemp("checks-off"))
+    _untag_child(fixture)
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
+    document["attributes"].setdefault("translation_settings", {})[
+        "enable_asset_checks"
+    ] = False
+    fixture.defs_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return fixture, load_definitions(fixture)
+
+
+def test_with_asset_checks_off_a_tagged_test_stays_where_dbt_runs_it(
+    checks_off, by_tag
+):
+    """No test is a check, so nothing is held out and no job runs a tagged
+    test: it stays in the materialization, as on ``main``, rather than being
+    excluded to run nowhere. The pair is ``by_tag``, where checks are on and
+    the same test is excluded."""
+
+    fixture, definitions = checks_off
+    split = _split(fixture)
+    assert split["held_out"] == []
+    assert split["exclude"]["items"] == []
+    before = run_results(fixture.root)
+    materialize(definitions, [PARENT])
+    assert SCHEDULED_FAILS in _tests_run(nodes_run(fixture.root, before))
+    assert _split(by_tag[0])["exclude"]["items"] == list(TAG_EXCLUDE)

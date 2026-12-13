@@ -663,11 +663,10 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
     for case in cases:
         _log_case(case, fold)
     if exclude_by_tag(list(cases), fold=fold):
-        reached = any(
-            tag_reaches(node, fold=fold)
-            for node in tests.values()
-            if node.get("resource_type") in ("test", "unit_test")
-        )
+        # Only where one of this component's checks carries the tag: with asset
+        # checks off (no test a check, so no job can run one) a tagged test
+        # stays where dbt runs it, as before.
+        reached = any(tag_reaches(nodes[u], fold=fold) for u in checks)
         return Placement(
             held_out=held,
             exclude=TAG_EXCLUDE if reached else (),
