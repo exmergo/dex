@@ -36,6 +36,9 @@ It needs no network and no credentials, by construction:
 | ``owned`` | ``scheduled``, plus ``meta.owner`` owners and ``group_by_folder`` |
 | ``packaged`` | ``scheduled``, keeping the demo's package; ``install_deps`` unset |
 | ``cadenced`` | ``scheduled``, plus held-out tests, a stand-in monitor and a job |
+| ``partitioned`` | ``scheduled``, plus ``fct_shipments`` in daily partitions |
+| ``partitioned_cadenced`` | ``partitioned``, held-out tests on both kinds, a job |
+| ``partitioned_table`` | ``partitioned``, with ``fct_shipments`` a table |
 
 The ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
@@ -713,6 +716,82 @@ def _cadenced(dbt: Files, orchestration: Files) -> None:
     orchestration[SCHEDULE] = SCHEDULE_TEXT + CADENCED_JOBS
 
 
+#: The ``partitioned`` variants' first partition (#1738).
+PARTITIONS_START = "2026-01-01"
+
+_PARTITIONED_ENTRY = f"""\
+  - model: {INCREMENTAL_MODEL}
+    trigger: downstream
+    partitions: {{grain: day, start: "{PARTITIONS_START}"}}
+    evidence: {{kind: consumer}}
+"""
+
+
+def _partitioned(dbt: Files, orchestration: Files) -> None:
+    """``scheduled``, plus ``fct_shipments`` incremental, declaring daily
+    partitions, with its schedule entry carrying them (#1738)."""
+
+    _dex_component(dbt, orchestration)
+    _incremental(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.yml"
+    document = yaml.safe_load(dbt[path])
+    (entry,) = document["models"]
+    entry["config"]["meta"]["dex"]["partitions"] = {
+        "grain": "day",
+        "start": PARTITIONS_START,
+    }
+    dbt[path] = "version: 2\n\n" + _dump(document)
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + _PARTITIONED_ENTRY
+
+
+def _partitioned_table(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with ``fct_shipments`` a table: the component refuses
+    to load the entry's partitions (#1738)."""
+
+    _partitioned(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    dbt[path] = (
+        dbt[path]
+        .replace(
+            "materialized='incremental', unique_key='shipment_id'",
+            "materialized='table'",
+        )
+        .replace(
+            "{% if is_incremental() %}\nwhere loaded_at > (select max(loaded_at) from "
+            "{{ this }})\n{% endif %}\n",
+            "",
+        )
+    )
+
+
+#: The ``partitioned_cadenced`` variant's held-out tests (#1738): one on the
+#: partitioned model, one on an unpartitioned model, and the job reaching both.
+PARTITIONED_SCHEDULED = "partitioned_scheduled"
+UNPARTITIONED_SCHEDULED = "unpartitioned_scheduled"
+
+
+def _partitioned_cadenced(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, plus a ``dex_scheduled`` test on ``fct_shipments`` and
+    one on ``stg_shipments``, and the scheduled-checks job (#1725) reaching
+    both: one job of checks over a partitioned and an unpartitioned asset."""
+
+    _partitioned(dbt, orchestration)
+    dbt["tests/generic/always.sql"] = ALWAYS_TEST
+    for path, model, name in (
+        (
+            f"models/marts/{INCREMENTAL_MODEL}.yml",
+            INCREMENTAL_MODEL,
+            PARTITIONED_SCHEDULED,
+        ),
+        (SHIPMENTS_YML, "stg_shipments", UNPARTITIONED_SCHEDULED),
+    ):
+        document = yaml.safe_load(dbt[path])
+        (entry,) = (m for m in document["models"] if m["name"] == model)
+        entry["data_tests"] = [_always(name, fail=False, tags=["dex_scheduled"])]
+        dbt[path] = "version: 2\n\n" + _dump({"models": document["models"]})
+    orchestration[SCHEDULE] += CADENCED_JOBS
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -747,6 +826,21 @@ VARIANTS: tuple[Variant, ...] = (
         "cadenced",
         "the Dex component with held-out tests, monitors and a job",
         _cadenced,
+    ),
+    Variant(
+        "partitioned",
+        "the Dex component with fct_shipments in daily partitions",
+        _partitioned,
+    ),
+    Variant(
+        "partitioned_cadenced",
+        "partitioned, with held-out tests on both kinds of asset and a job",
+        _partitioned_cadenced,
+    ),
+    Variant(
+        "partitioned_table",
+        "partitions on a model dbt materializes as a table",
+        _partitioned_table,
     ),
 )
 

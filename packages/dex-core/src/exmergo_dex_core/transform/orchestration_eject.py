@@ -32,6 +32,7 @@ Reads files only: no Dagster import, no dbt, no connection.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -746,7 +747,9 @@ def render_module(
     )
     if rendering.dbt_executable is not None:
         project_kwargs += f"    dbt_executable={rendering.dbt_executable},\n"
-    selection = "".join(f"        {k}={v},\n" for k, v in rendering.selection)
+    selection = (
+        "{" + ", ".join(f"{json.dumps(k)}: {v}" for k, v in rendering.selection) + "}"
+    )
     dev = ", ".join(repr(name.lower()) for name in sorted(set(dev_targets)))
     reads = (
         "It reads " + ", ".join(rendering.reads) + " from the environment.\n"
@@ -794,6 +797,8 @@ def _required_env(name: str) -> str:
 
 
 SCHEDULE_PATH = HERE / {rendering.schedule}
+#: The component's dbt selection attributes, as its defs.yaml wrote them.
+SELECTION: dict[str, Any] = {selection}
 DBT_PROJECT_DIR = HERE / {rendering.project_dir}
 DBT_PROJECT = DbtProject(
     project_dir=DBT_PROJECT_DIR,
@@ -818,26 +823,56 @@ def defs() -> dg.Definitions:
     #: Where each held-out test runs, read once the assets are built (#1725).
     held: list[Placement] = []
 
+    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
+    # Each model a `partitions` entry names is its own dbt assets, partitioned
+    # and backfilled in a single run (#1738); the rest are built as before.
+    groups = partition_groups(
+        schedule, manifest, selected_ids(SELECTION, DBT_PROJECT, manifest)
+    )
+    refuse_partitions_with_selector(SELECTION.get("selector"), groups)
+    base = dict(SELECTION)
+    if groups:
+        base["exclude"] = without_partitioned(SELECTION.get("exclude"), groups)
+
     @dbt_assets(
         manifest=DBT_PROJECT.manifest_path,
         project=DBT_PROJECT,
         dagster_dbt_translator=translator,
         name=DBT_PROJECT.name,
-{selection}    )
+        **base,
+    )
     def dbt_project_assets(
         context: dg.AssetExecutionContext, dbt: DbtCliResource
     ) -> Iterator[Any]:
         yield from run_dbt(context, dbt, commit, held[0] if held else None)
 
-    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
-    held.append(placement(dg.Definitions(assets=[dbt_project_assets]), manifest))
+    def run_partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
+        dbt = DbtCliResource(project_dir=DBT_PROJECT)
+        yield from run_dbt(context, dbt, commit, held[0] if held else None)
+
+    assets = [
+        dbt_project_assets,
+        *(
+            partitioned_dbt_assets(
+                group,
+                manifest=DBT_PROJECT.manifest_path,
+                project=DBT_PROJECT,
+                translator=translator,
+                name=DBT_PROJECT.name,
+                exclude=SELECTION.get("exclude"),
+                run=run_partitioned,
+            )
+            for group in groups
+        ),
+    ]
+    held.append(placement(dg.Definitions(assets=assets), manifest))
     jobs = [
         job
         for job in build_jobs(schedule, manifest, held[0], project=DBT_PROJECT)
         if job.built
     ]
     return dg.Definitions(
-        assets=[dbt_project_assets],
+        assets=assets,
         jobs=[job.definition for job in jobs],
         schedules=[job.schedule for job in jobs],
         resources={{"dbt": DbtCliResource(project_dir=DBT_PROJECT)}},

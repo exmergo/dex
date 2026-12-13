@@ -1,0 +1,229 @@
+"""``partitions`` on an incremental model, and the schedule entry it gives (#1738).
+
+A model-level declaration field, ``partitions: {grain, start, column?}``: the
+model is built in UTC day or hour partitions from ``start``, cut on its
+``role: time`` column. It is refused, naming the field, on a model dbt does not
+materialize ``incremental`` and on a model with no time column to cut on (or
+several, with none named). The derivation carries it onto the model's
+``dex_schedule.yml`` entry, which the Dex component builds apart (the
+orchestration fixture's ``test_partitions.py``). Each acceptance is a pair.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+import yaml
+
+from exmergo_dex_core import orchestration_derivation as od
+from exmergo_dex_core.orchestration_schedule import load_schedule
+from exmergo_dex_core.semantic_declarations import DeclarationError
+from exmergo_dex_core.transform.declarations import parse_declarations
+
+from .schedule_helpers import (
+    SCHEDULE,
+    apply,
+    graph,
+    pin_clock,
+    plan,
+    repo,
+    settings,
+)
+
+INCREMENTAL = (
+    "{{ config(materialized='incremental', unique_key='order_id') }}\n"
+    "select order_id, loaded_at, shipped_at from {{ source('shop', 'orders') }}\n"
+)
+TABLE = (
+    "{{ config(materialized='table') }}\n"
+    "select order_id, loaded_at, shipped_at from {{ source('shop', 'orders') }}\n"
+)
+DAILY = {"grain": "day", "start": "2026-01-01"}
+
+
+def _declaration(
+    partitions: Any = DAILY, columns: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return {
+        "model": "fct_orders",
+        "partitions": partitions,
+        "columns": {"loaded_at": {"role": "time"}} if columns is None else columns,
+    }
+
+
+def _repo(tmp_path, monkeypatch, sql: str = INCREMENTAL):
+    pin_clock(monkeypatch)
+    return repo(tmp_path, {"fct_orders": sql})
+
+
+def _schedule(root) -> str:
+    return (root / SCHEDULE).read_text(encoding="utf-8")
+
+
+# --- the field ------------------------------------------------------------------------
+
+
+def test_the_field_reads_a_grain_a_start_and_an_optional_column():
+    [declaration] = parse_declarations([_declaration()])
+    partitions = declaration.partitions
+    assert partitions is not None
+    assert (partitions.grain.value, partitions.start, partitions.column) == (
+        "day",
+        "2026-01-01",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("partitions", "fragment"),
+    [
+        ({"grain": "week", "start": "2026-01-01"}, "grain"),
+        ({"grain": "day", "start": "2026-02-30"}, "not a calendar day"),
+        ({"grain": "day", "start": "01/01/2026"}, "YYYY-MM-DD"),
+        ({"grain": "day"}, "start"),
+        ({"grain": "day", "start": "2026-01-01", "window": "7d"}, "not a declaration"),
+        ({"grain": "hour", "start": "2026-01-01", "column": " "}, "column"),
+    ],
+)
+def test_a_malformed_partitions_is_refused(partitions, fragment):
+    with pytest.raises(DeclarationError, match=fragment):
+        parse_declarations([_declaration(partitions)])
+
+
+# --- refused naming the field, as a pair ----------------------------------------------
+
+
+def test_partitions_on_a_table_are_refused_naming_the_field(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch, TABLE)
+    with pytest.raises(DeclarationError, match=r"declares partitions.*`table`"):
+        plan(root, declarations=[_declaration()])
+
+
+def test_partitions_on_an_incremental_model_plan(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    result = plan(root, declarations=[_declaration()])
+    assert result.plan_id is not None
+    assert SCHEDULE in result.paths
+
+
+def test_an_incremental_set_by_the_folder_config_plans(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch, INCREMENTAL.split("\n", 1)[1])
+    project = root / "analytics" / "dbt_project.yml"
+    project.write_text(
+        project.read_text(encoding="utf-8")
+        + "models:\n  t:\n    +materialized: incremental\n",
+        encoding="utf-8",
+    )
+    assert plan(root, declarations=[_declaration()]).plan_id is not None
+
+
+def test_a_model_left_a_view_is_refused(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch, INCREMENTAL.split("\n", 1)[1])
+    with pytest.raises(DeclarationError, match="`view`"):
+        plan(root, declarations=[_declaration()])
+
+
+def test_no_time_column_is_refused_naming_the_field(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    with pytest.raises(DeclarationError, match="declares partitions, but no column"):
+        plan(
+            root,
+            declarations=[_declaration(columns={"order_id": {"role": "key"}})],
+        )
+
+
+def test_a_time_column_the_yaml_already_declares_is_read(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    (root / "analytics" / "models" / "schema.yml").write_text(
+        "version: 2\nmodels:\n  - name: fct_orders\n    columns:\n"
+        "      - name: loaded_at\n        config: {meta: {dex: {role: time}}}\n",
+        encoding="utf-8",
+    )
+    assert plan(root, declarations=[_declaration(columns={})]).plan_id is not None
+
+
+def test_two_time_columns_with_none_named_are_refused(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    columns = {"loaded_at": {"role": "time"}, "shipped_at": {"role": "time"}}
+    with pytest.raises(DeclarationError, match=r"name the one.*partitions\.column"):
+        plan(root, declarations=[_declaration(columns=columns)])
+    named = {**DAILY, "column": "loaded_at"}
+    assert plan(root, declarations=[_declaration(named, columns)]).plan_id
+
+
+def test_a_named_column_that_is_not_the_time_is_refused(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    columns = {"loaded_at": {"role": "time"}, "order_id": {"role": "key"}}
+    with pytest.raises(DeclarationError, match="its role is `key`"):
+        plan(
+            root,
+            declarations=[_declaration({**DAILY, "column": "order_id"}, columns)],
+        )
+
+
+# --- the schedule entry ---------------------------------------------------------------
+
+
+def test_the_entry_carries_the_declared_partitions(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    apply(root, plan(root, declarations=[_declaration()]).plan_id)
+
+    text = _schedule(root)
+    assert 'partitions: {grain: day, start: "2026-01-01"}' in text
+    (entry,) = load_schedule(text).models()
+    assert entry.partitions is not None
+    assert (entry.partitions.grain, entry.partitions.start) == ("day", "2026-01-01")
+
+
+def test_the_yaml_holds_the_declaration_under_the_models_dex_meta(
+    tmp_path, monkeypatch
+):
+    root = _repo(tmp_path, monkeypatch)
+    apply(root, plan(root, declarations=[_declaration()]).plan_id)
+    entries = [
+        m
+        for written in (root / "analytics" / "models").glob("*.yml")
+        for m in yaml.safe_load(written.read_text(encoding="utf-8")).get("models") or []
+    ]
+    (model,) = (m for m in entries if m["name"] == "fct_orders")
+    assert model["config"]["meta"]["dex"]["partitions"] == DAILY
+
+
+def test_a_model_no_longer_incremental_keeps_no_partitions_and_warns(
+    tmp_path, monkeypatch
+):
+    root = _repo(tmp_path, monkeypatch)
+    apply(root, plan(root, declarations=[_declaration()]).plan_id)
+    (root / "analytics" / "models" / "fct_orders.sql").write_text(
+        TABLE, encoding="utf-8"
+    )
+
+    from .schedule_helpers import sql
+
+    result = plan(root, sql("fct_orders", TABLE + "-- touched\n"))
+
+    assert any("no longer materializes it incremental" in w for w in result.warnings)
+    apply(root, result.plan_id)
+    assert "partitions" not in _schedule(root)
+
+
+def test_a_derivation_without_partitions_writes_no_partitions_line():
+    derivation = od.derive(graph({"fct_orders": []}), settings())
+    assert "partitions" not in derivation.text()
+    with_partitions = od.derive(
+        od.ProjectGraph(
+            models={
+                "fct_orders": od.ModelNode(
+                    name="fct_orders",
+                    partitions=(("grain", "hour"), ("start", "2026-01-01")),
+                )
+            },
+            sources={},
+            children={},
+        ),
+        settings(),
+    )
+    assert '  partitions: {grain: hour, start: "2026-01-01"}' in with_partitions.text()
+    (entry,) = with_partitions.entries
+    assert entry.row()["partitions"] == {"grain": "hour", "start": "2026-01-01"}

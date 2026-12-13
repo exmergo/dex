@@ -455,6 +455,10 @@ class OrchestrationSummary(BaseModel):
     agrees: bool = True
     counts: dict[str, int] = Field(default_factory=dict)
     models: list[OrchestrationModel] = Field(default_factory=list)
+    #: The models a ``partitions`` entry names (#1738): ``dev_build`` builds
+    #: them unpartitioned, as plain ``dbt build`` does, so no windowed run of
+    #: theirs was exercised. Absent when none.
+    partitions_not_exercised: list[str] | None = None
 
 
 class BuildCompletion(BaseModel):
@@ -1232,6 +1236,11 @@ def _orchestration_summary(
         agrees=bool(record.get("agrees", True)),
         counts=dict(sorted(Counter(m.status for m in models).items())),
         models=models,
+        partitions_not_exercised=(
+            sorted(str(m) for m in record["partitions_not_exercised"])
+            if record.get("partitions_not_exercised")
+            else None
+        ),
     )
 
 
@@ -1766,6 +1775,13 @@ def _fit(completion: BuildCompletion, budget: int) -> None:
     if completion.orchestration is not None:
         # The counts stay whole; the records, unfinished first, are cut (#1726).
         cap_list(completion.orchestration, "models", _NAMES, "orchestration.models")
+        if completion.orchestration.partitions_not_exercised is not None:
+            cap_list(
+                completion.orchestration,
+                "partitions_not_exercised",
+                _NAMES,
+                "orchestration.partitions_not_exercised",
+            )
     completion.elided = dict(elided)
     if completion.size() <= budget:
         return

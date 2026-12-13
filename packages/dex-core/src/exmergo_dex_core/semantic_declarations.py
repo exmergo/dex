@@ -480,6 +480,69 @@ class Continuity(_Strict):
         return keys
 
 
+class PartitionGrain(str, Enum):
+    """How a partitioned incremental model is cut in time (#1738): one
+    partition per UTC day or per UTC hour."""
+
+    DAY = "day"
+    HOUR = "hour"
+
+
+class Partitions(_Strict):
+    """That an incremental model is built in time partitions (#1738).
+
+    ``grain`` is the size of one partition, ``start`` the first day (a partition
+    begins at that day's UTC midnight), and ``column`` the ``role: time``
+    column the window is read on, where the model declares more than one. An
+    orchestrator materializes a window of partitions in one run and passes it
+    to dbt as the vars ``min_date`` (inclusive) and ``max_date`` (exclusive),
+    in UTC: ``YYYY-MM-DD`` at a day grain, ``YYYY-MM-DD HH:MM:SS`` at an hour
+    grain."""
+
+    grain: PartitionGrain
+    start: str
+    column: str | None = None
+
+    @field_validator("start", mode="before")
+    @classmethod
+    def _start(cls, value: Any) -> str:
+        from datetime import date, datetime
+
+        if isinstance(value, datetime):
+            # YAML reads an unquoted `2026-01-01 05:00` as a timestamp.
+            raise ValueError(
+                "start is a day, written YYYY-MM-DD (for example '2026-01-01'); a "
+                "partition begins at that day's UTC midnight"
+            )
+        if isinstance(value, date):
+            # YAML reads an unquoted 2026-01-01 as a date.
+            return value.isoformat()
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value.strip()
+        ):
+            raise ValueError(
+                "start is a day, written YYYY-MM-DD (for example '2026-01-01')"
+            )
+        try:
+            return date.fromisoformat(value.strip()).isoformat()
+        except ValueError:
+            raise ValueError(
+                f"start '{value.strip()}' is not a calendar day; write YYYY-MM-DD"
+            ) from None
+
+    @field_validator("column", mode="before")
+    @classmethod
+    def _column(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                "column names the model's `role: time` column the partitions are "
+                "cut on; leave it out where the model has one time column"
+            )
+        return value.strip()
+
+
 class ColumnDeclaration(_Strict):
     role: Role | None = None
     description: str | None = None
@@ -530,6 +593,8 @@ class Declaration(_Strict):
     columns: dict[str, ColumnDeclaration] = {}
     assumptions: list[Assumption] = []
     history: History | None = None
+    # That an incremental model is built in time partitions (#1738).
+    partitions: Partitions | None = None
 
 
 # --- reading the payload ------------------------------------------------------
@@ -598,6 +663,10 @@ def declared_shape(declaration: Declaration) -> dict[str, Any]:
         out["history"] = declaration.history.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True
         )
+    if declaration.partitions is not None:
+        out["partitions"] = declaration.partitions.model_dump(
+            mode="json", exclude_none=True
+        )
     columns = {
         name: column.model_dump(mode="json", exclude_none=True)
         for name, column in declaration.columns.items()
@@ -615,7 +684,14 @@ def declared_shape(declaration: Declaration) -> dict[str, Any]:
 DEX_META_KEY = "dex"
 
 #: Model-level fields a declaration may state.
-MODEL_FIELDS = ("description", "grain", "population", "assumptions", "history")
+MODEL_FIELDS = (
+    "description",
+    "grain",
+    "population",
+    "assumptions",
+    "history",
+    "partitions",
+)
 
 #: Column-level fields a declaration may state.
 COLUMN_FIELDS = (

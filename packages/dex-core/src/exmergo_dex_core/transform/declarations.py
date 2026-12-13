@@ -917,16 +917,106 @@ def _check(
             )
         )
 
+    if declaration.partitions is not None:
+        _check_partitions(declaration, files, sql_path, produced)
+
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
     warnings.extend(_partial_intent(declaration, produced, declared_columns))
     return warnings
 
 
+def _check_partitions(
+    declaration: Declaration,
+    files: Mapping[str, str],
+    sql_path: str,
+    produced: set[str] | None,
+) -> None:
+    """Refuse a ``partitions`` (#1738) an orchestrator could not build: on a
+    model dbt does not materialize ``incremental`` (a table or a view rebuilds
+    whole, so a window of partitions would replace it with that window), or
+    with no ``role: time`` column to cut the window on, or with several and
+    none named. The materialization is read as the plan leaves the files."""
+
+    from .materialization import materialized
+
+    model = declaration.model
+    partitions = declaration.partitions
+    assert partitions is not None  # noqa: S101 - the caller checks
+    base = model.split(".v", 1)[0] if ".v" in model else model
+    how = materialized(files, sql_path, base)
+    if how != "incremental":
+        raise DeclarationError(
+            f"'{model}' declares partitions, but dbt materializes it as `{how}`; "
+            "partitions belong on an incremental model, whose run adds one window "
+            "of rows (set `materialized='incremental'` first, or drop `partitions`)"
+        )
+    times = _time_columns(declaration, files)
+    named = partitions.column
+    if named is not None:
+        if named.lower() not in times:
+            stated = _role_of(declaration, files, named)
+            role = f"its role is `{stated}`" if stated else "it declares no role"
+            raise DeclarationError(
+                f"'{model}' declares partitions.column '{named}', but {role}; the "
+                "partitions are cut on a column with role `time`, so declare "
+                f"`role: time` on '{named}' or name the model's time column"
+            )
+        if produced is not None and named.lower() not in produced:
+            raise DeclarationError(
+                f"'{model}' declares partitions.column '{named}', which its SELECT "
+                f"list in {sql_path} does not produce"
+            )
+        return
+    if not times:
+        raise DeclarationError(
+            f"'{model}' declares partitions, but no column of it has role `time`; "
+            "partitions are cut on the model's time column, so declare "
+            "`role: time` on it"
+        )
+    if len(times) > 1:
+        raise DeclarationError(
+            f"'{model}' declares partitions and has several columns with role "
+            f"`time` ({', '.join(sorted(times.values()))}); name the one the "
+            "partitions are cut on as partitions.column"
+        )
+
+
+def _time_columns(declaration: Declaration, files: Mapping[str, str]) -> dict[str, str]:
+    """The model's ``role: time`` columns, lowered to as written: this
+    declaration's roles over the ones its YAML already states."""
+
+    out: dict[str, str] = {}
+    for _label, entry in _entries(files, {declaration.model}):
+        for item in entry.get("columns") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            column_dex = entry_meta(item).get(DEX_META_KEY)
+            if isinstance(column_dex, dict) and column_dex.get("role") == "time":
+                out[item["name"].lower()] = item["name"]
+    for name, column in declaration.columns.items():
+        if column.role is None:
+            continue
+        if column.role is Role.TIME:
+            out[name.lower()] = name
+        else:
+            out.pop(name.lower(), None)
+    return out
+
+
+def _role_of(
+    declaration: Declaration, files: Mapping[str, str], name: str
+) -> str | None:
+    for declared, column in declaration.columns.items():
+        if declared.lower() == name.lower() and column.role is not None:
+            return column.role.value
+    return _yaml_column_role(files, declaration.model, name)
+
+
 #: Model-level dex keys dbt merges across a version and its shared entry by
 #: concatenating lists and merging mappings, so one stated at both levels is read
 #: back as neither statement.
-_MERGED_KEYS = ("grain", "population", "assumptions", "history")
+_MERGED_KEYS = ("grain", "population", "assumptions", "history", "partitions")
 
 
 def _version_target(
@@ -2936,6 +3026,10 @@ def _model_dex(declaration: Declaration) -> dict[str, Any]:
     if declaration.history is not None:
         dex["history"] = declaration.history.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True
+        )
+    if declaration.partitions is not None:
+        dex["partitions"] = declaration.partitions.model_dump(
+            mode="json", exclude_none=True
         )
     return dex
 
