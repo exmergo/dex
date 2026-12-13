@@ -837,3 +837,130 @@ def test_a_cost_guard_refusal_while_widening_dev_reads_propagates(monkeypatch):
     with pytest.raises(CostGuardError):
         _widen_dev_reads(engine, object(), lambda: [], result)
     assert result.warnings == []
+
+
+def test_configured_dbt_target_respects_git_boundary(tmp_path):
+    """Config target helpers stay within resolve_dex_root."""
+    from exmergo_dex_core.transform.package_targets import (
+        configured_dbt_prod_target,
+        configured_dbt_target,
+    )
+
+    outer = tmp_path / "repo"
+    (outer / ".dex").mkdir(parents=True)
+    (outer / ".dex" / "config.yml").write_text(
+        "dbt_target: outer\ndbt_prod_target: prod_outer\n", encoding="utf-8"
+    )
+    sub = outer / "sub"
+    sub.mkdir()
+
+    # Without .git at outer, resolve_dex_root stops at sub
+    assert configured_dbt_target(sub) is None
+    assert configured_dbt_prod_target(sub) is None
+
+    # With .git at outer, sub resolves up to outer's config
+    (outer / ".git").mkdir()
+    assert configured_dbt_target(sub) == "outer"
+    assert configured_dbt_prod_target(sub) == "prod_outer"
+
+
+def test_find_package_target_prefers_unknown_over_disabled_and_forwards_target(
+    tmp_path,
+):
+    """find_package_target prefers unknown over disabled and forwards target."""
+    root = tmp_path / "p"
+    (root / "models").mkdir(parents=True)
+    project_yml = (
+        "name: proj\nversion: '1.0'\nconfig-version: 2\nprofile: proj\n"
+        "model-paths: [models]\n"
+        "models:\n"
+        "  pkg_a:\n    +enabled: false\n"
+        "  pkg_b:\n    +enabled: \"{{ target.name != 'dev' }}\"\n"
+    )
+    (root / "dbt_project.yml").write_text(project_yml, encoding="utf-8")
+    for pkg in ("pkg_a", "pkg_b"):
+        pdir = root / "dbt_packages" / pkg
+        (pdir / "models").mkdir(parents=True)
+        (pdir / "dbt_project.yml").write_text(
+            f"name: {pkg}\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+        )
+        (pdir / "models" / "shared_m.sql").write_text(
+            "select 1 as id\n", encoding="utf-8"
+        )
+
+    found = find_package_target(root, "shared_m", project_yml=project_yml, target=None)
+    assert found is not None
+    assert found.package == "pkg_b"
+    assert found.enabled is None
+
+    # Remove pkg_a so only pkg_b matches and target="dev" resolves disabled
+    (root / "dbt_packages" / "pkg_a" / "models" / "shared_m.sql").unlink()
+    dev_only = find_package_target(
+        root, "shared_m", project_yml=project_yml, target="dev"
+    )
+    assert dev_only is not None
+    assert dev_only.enabled is False
+
+
+def test_target_dependent_unknown_handled_by_declare_native_parent_and_lookup(
+    tmp_path,
+):
+    """Unknown target-dependent enablement stays resolvable across declare, native
+    population parent, and command drafting lookup, while known dev disables it.
+    """
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.transform.commands import _package_lookup
+
+    root = _project(
+        tmp_path / "p",
+        project_extra=(
+            "models:\n  tiny_inbox:\n    +enabled: \"{{ target.name != 'dev' }}\"\n"
+        ),
+    )
+    view = load_project(root)
+    files = {path: source.content for path, source in view.files.items()}
+
+    # 1. declare._resolves: unknown enables column check; missing column still fails
+    assert _resolves("stg_inbox__conversations.conversation_id", files, view) is True
+    assert _resolves("stg_inbox__conversations.missing", files, view) is False
+
+    # 2. _dbt_parent_resolvable: unset dbt_target stays None (unknown), not "dev"
+    unset_engine = SimpleNamespace(
+        repo_root=root, project_dir=lambda: root, config=DexConfig()
+    )
+    assert (
+        native_population_parent._dbt_parent_resolvable(
+            unset_engine, "stg_inbox__conversations", ["conversation_id"]
+        )
+        is True
+    )
+    dev_engine = SimpleNamespace(
+        repo_root=root, project_dir=lambda: root, config=DexConfig(dbt_target="dev")
+    )
+    assert (
+        native_population_parent._dbt_parent_resolvable(
+            dev_engine, "stg_inbox__conversations", ["conversation_id"]
+        )
+        is False
+    )
+    prod_engine = SimpleNamespace(
+        repo_root=root, project_dir=lambda: root, config=DexConfig(dbt_target="prod")
+    )
+    assert (
+        native_population_parent._dbt_parent_resolvable(
+            prod_engine, "stg_inbox__conversations", ["conversation_id"]
+        )
+        is True
+    )
+
+    # 3. _package_lookup: None -> tiny_inbox; dev -> None; prod -> tiny_inbox
+    pkg_for_unset = _package_lookup(view, target=None)("stg_inbox__conversations")
+    assert pkg_for_unset == "tiny_inbox"
+    assert _package_lookup(view, target="dev")("stg_inbox__conversations") is None
+    pkg_for_prod = _package_lookup(view, target="prod")("stg_inbox__conversations")
+    assert pkg_for_prod == "tiny_inbox"
+
+    # 4. declare._resolves reads configured dbt_target when committed in .dex/config.yml
+    (root / ".dex").mkdir(exist_ok=True)
+    (root / ".dex" / "config.yml").write_text("dbt_target: dev\n", encoding="utf-8")
+    assert _resolves("stg_inbox__conversations.conversation_id", files, view) is False

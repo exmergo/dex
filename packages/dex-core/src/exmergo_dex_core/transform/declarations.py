@@ -71,7 +71,11 @@ from .package_overrides import (
     documented_overrides,
     override_refusal,
 )
-from .package_targets import find_package_target
+from .package_targets import (
+    configured_dbt_prod_target,
+    configured_dbt_target,
+    find_package_target,
+)
 from .plans import EditKind, EditOp, PlanEdit, select_columns
 from .rewrite import (
     NO_STORED_FAILURES,
@@ -161,7 +165,12 @@ def package_documented_overrides(
     candidates |= _python_models(Path(root), paths, wanted - candidates)
     if not candidates:
         return {}
-    return documented_overrides(root, candidates, files.get("dbt_project.yml"))
+    return documented_overrides(
+        root,
+        candidates,
+        files.get("dbt_project.yml"),
+        target=configured_dbt_target(root),
+    )
 
 
 def _planned_model_paths(current: Iterable[str], project_yml: str | None) -> list[str]:
@@ -458,6 +467,8 @@ def _proposed_macros(
 def _elementary_sampling_warning(
     view: DbtProjectView,
     files: Mapping[str, str],
+    *,
+    prod_target: str | None = None,
 ) -> str | None:
     """A warning if Elementary's test materialization runs and ignores sampling.
 
@@ -495,6 +506,32 @@ def _elementary_sampling_warning(
     if not project_name:
         project_name = "root"
 
+    project = elementary._project_config(project_yml_text)
+    models_cfg = project.get("models")
+    elem_enabled: bool | None = True
+    elem_target_dependent = False
+    effective_prod: str | None = None
+    if isinstance(models_cfg, Mapping):
+        elem_cfg = models_cfg.get(elementary.PACKAGE)
+        if isinstance(elem_cfg, Mapping):
+            val = elem_cfg.get("+enabled", elem_cfg.get("enabled", True))
+            if isinstance(val, bool):
+                elem_enabled = val
+            else:
+                from .package_overrides import (
+                    is_target_dependent,
+                    resolve_target_enabled,
+                )
+
+                if is_target_dependent(val):
+                    elem_target_dependent = True
+                    effective_prod = (
+                        prod_target
+                        if prod_target is not None
+                        else configured_dbt_prod_target(view.root)
+                    )
+                    elem_enabled = resolve_target_enabled(val, target=effective_prod)
+
     proposed = _proposed_macros(view, files, project_name)
 
     manifest = view.manifest
@@ -522,25 +559,34 @@ def _elementary_sampling_warning(
                 installed_packages=installed_packages or None,
             )
             if runtime.installed:
-                materialization = runtime.materialization
                 if runtime.release:
                     release = runtime.release
+                if elem_target_dependent:
+                    picked = runtime.materialization_macro
+                    is_elem_mat = bool(
+                        picked
+                        and elementary._is_elementary_materialization(
+                            manifest_to_resolve, picked
+                        )
+                    )
+                    if not is_elem_mat:
+                        materialization = "dbt"
+                    elif elem_enabled is False:
+                        materialization = (
+                            "dbt"
+                            if runtime.release_status == "supported"
+                            else "unknown"
+                        )
+                    else:
+                        materialization = "elementary"
+                else:
+                    materialization = runtime.materialization
 
     if materialization is None:
         if elementary.PACKAGE not in installed_packages:
             return None
-        project = elementary._project_config(project_yml_text)
-        models_cfg = project.get("models")
-        enabled = True
-        if isinstance(models_cfg, Mapping):
-            elem_cfg = models_cfg.get(elementary.PACKAGE)
-            if isinstance(elem_cfg, Mapping):
-                val = elem_cfg.get("+enabled", elem_cfg.get("enabled", True))
-                if val is False:
-                    enabled = False
-        if not enabled:
+        if elem_enabled is False and not elem_target_dependent:
             return None
-
         elem_mat = f"macro.{elementary.PACKAGE}.materialization_test_default"
         synthetic_manifest = {
             "metadata": {"adapter_type": "default", "project_name": project_name},
@@ -577,12 +623,57 @@ def _elementary_sampling_warning(
                 installed_packages=installed_packages,
             )
             if runtime.installed:
-                materialization = runtime.materialization
+                if (
+                    elem_target_dependent
+                    and elem_enabled is False
+                    and runtime.materialization == "elementary"
+                ):
+                    materialization = (
+                        "dbt" if runtime.release_status == "supported" else "unknown"
+                    )
+                else:
+                    materialization = runtime.materialization
 
     # ``unknown``: the package's materialization is picked while the package is
     # disabled, on a release Dex was not run against (#1445), so nothing says it
     # hands the tests to dbt's.
     if materialization not in ("elementary", "unknown"):
+        return None
+
+    if elem_enabled is None:
+        hint = (
+            "set dbt_prod_target in .dex/config.yml, " if effective_prod is None else ""
+        )
+        below = _is_below_0_20(release)
+        if below is True and release is not None:
+            return (
+                f"whether installed Elementary release {release} is enabled in "
+                "production is unknown, so whether it honours disable_test_samples "
+                f"is uncertain; {hint}upgrade the package to 0.20.0 or later, or "
+                "set test_sample_row_count: 0 for the project"
+            )
+        if below is None:
+            return (
+                "could not tell the installed Elementary release and whether it "
+                "is enabled in production is unknown, so whether it honours "
+                f"disable_test_samples is uncertain; {hint}upgrade the package to "
+                "0.20.0 or later, or set test_sample_row_count: 0 for the project"
+            )
+        if elementary.release_status(release) == "untested":
+            untested_hint = (
+                "set dbt_prod_target in .dex/config.yml, or "
+                if effective_prod is None
+                else ""
+            )
+            return (
+                f"installed Elementary release {release} is newer than the newest "
+                f"release dex was run against ({elementary.NEWEST_TESTED}), and "
+                "whether it is enabled in production is unknown, so whether it "
+                f"honours disable_test_samples is unchecked "
+                f"({elementary.RELEASE_UNTESTED}); {untested_hint}set "
+                "test_sample_row_count: 0 for the project to keep samples off "
+                "whatever it does"
+            )
         return None
 
     below = _is_below_0_20(release)
@@ -627,6 +718,7 @@ def apply_declarations(
     monitors: Any = None,
     monitor_rows: list[dict[str, Any]] | None = None,
     monitor_domains: Any = None,
+    prod_target: str | None = None,
 ) -> tuple[list[PlanEdit], list[str]]:
     """Validate ``declarations`` and render them into the plan's edits.
 
@@ -733,7 +825,7 @@ def apply_declarations(
             )
 
     if any(flagged_tests):
-        warn = _elementary_sampling_warning(view, files)
+        warn = _elementary_sampling_warning(view, files, prod_target=prod_target)
         if warn is not None and warn not in warnings:
             warnings.append(warn)
     if monitors is not None and monitors.closed_reason is not None:
@@ -1087,19 +1179,33 @@ def _check_reference(
         return []
     if _is_seed_or_snapshot(files, view, parent):
         return []
+    configured_target = configured_dbt_target(view.root)
     packaged = find_package_target(
         view.root,
         parent,
         project_yml=files.get("dbt_project.yml"),
         manifest=view.manifest,
+        target=configured_target,
     )
     if packaged is not None:
-        if not packaged.enabled:
+        if packaged.enabled is False:
             raise DeclarationError(
                 f"{said}, and {packaged.described()} is disabled in this project's "
                 "dbt_project.yml with no project model of that name, so dbt builds "
                 "no node called that; name the model that replaces it"
             )
+        if packaged.enabled is None:
+            settle = (
+                "set dbt_target in .dex/config.yml, or run "
+                if configured_target is None
+                else "run "
+            )
+            return [
+                f"{said}: whether {packaged.described()} is enabled is unknown "
+                f"for this target, so whether it produces '{parent_column}' was "
+                f"not checked here; {settle}`transform build --verify` to read the "
+                "built relation"
+            ]
         if packaged.columns is None:
             return [
                 f"{said}: the columns of {packaged.described()} could not be read "
@@ -1803,6 +1909,7 @@ def _parent_unwritable(
             parent,
             project_yml=files.get("dbt_project.yml"),
             manifest=view.manifest,
+            target=configured_dbt_target(view.root),
         )
         if packaged is not None:
             return gt.PARENT_IN_PACKAGE
