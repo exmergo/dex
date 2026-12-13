@@ -411,6 +411,21 @@ GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 
+#: The parts the groups run in, one ci.yml job each: GitHub expands a job's
+#: matrix to at most 256 jobs, and every group runs on every supported Python.
+PARTS = ("engine", "orchestration")
+#: The Pythons every group runs on, as ci.yml's matrix lists them.
+PYTHONS = 4
+MATRIX_LIMIT = 256
+
+
+def part_of(group: str) -> str:
+    """The ci.yml job ``group`` runs in: the orchestration fixture's groups
+    in their own, everything else in the engine's."""
+
+    return "orchestration" if group.startswith("orchestration") else "engine"
+
+
 def matches(nodeid: str, prefix: str) -> bool:
     """Whether ``prefix`` names ``nodeid`` (a test id or a bare file path)."""
 

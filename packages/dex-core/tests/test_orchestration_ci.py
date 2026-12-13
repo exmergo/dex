@@ -44,7 +44,7 @@ def _workflow(path: Path) -> dict:
 def _test_step(workflow: dict) -> dict:
     (step,) = [
         s
-        for s in workflow["jobs"]["test"]["steps"]
+        for s in workflow["jobs"]["test-orchestration"]["steps"]
         if "--ci-group " in s.get("run", "")
     ]
     return step
@@ -68,7 +68,9 @@ def test_ci_runs_on_every_pull_request_with_dagster_installed():
     assert "paths" not in trigger
     assert "paths-ignore" not in trigger
     (sync,) = [
-        s for s in workflow["jobs"]["test"]["steps"] if "uv sync" in s.get("run", "")
+        s
+        for s in workflow["jobs"]["test-orchestration"]["steps"]
+        if "uv sync" in s.get("run", "")
     ]
     assert "--extra all" in sync["run"]
     project = tomllib.loads((PACKAGE / "pyproject.toml").read_text(encoding="utf-8"))
@@ -92,6 +94,13 @@ def _fixture_files() -> list[str]:
 def test_every_fixture_file_runs_in_an_orchestration_group(path):
     group = _groups()["group_of"](path)
     assert group.startswith("orchestration"), (path, group)
+    # And so in the ci.yml job that sets the variable.
+    assert _groups()["part_of"](group) == "orchestration"
+
+
+def test_the_fixtures_job_takes_the_orchestration_part():
+    job = _workflow(CI)["jobs"]["test-orchestration"]
+    assert "outputs.orchestration" in job["strategy"]["matrix"]["group"]
 
 
 def test_a_fixture_file_nobody_placed_still_lands_in_the_fixtures_own_group():
