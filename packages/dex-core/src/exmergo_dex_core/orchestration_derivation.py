@@ -73,6 +73,7 @@ import functools
 import json
 import math
 import re
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -526,24 +527,28 @@ def derive(
         name: frozenset(c for c in graph.children.get(name, ()) if c in graph.models)
         for name in graph.models
     }
-    triggered = _triggered(graph.models, children, planned)
+    _, triggered_below, capture_below, cycles = _derive_graph_effects(
+        graph.models, children, planned
+    )
 
     derivation = Derivation(entries=[], refused=refused)
+    for cycle in cycles:
+        derivation.warnings.append(f"dependency cycle among models: {', '.join(cycle)}")
     for name in sorted(graph.models):
         if name in refused:
             continue
         plan = planned[name]
         row: dict[str, Any] = {"notes": [], "warnings": []}
-        below = _descendants(name, children)
+        consumers = triggered_below[name]
         if plan is not None and plan.trigger == "on_cron":
             entry = plan.entry
         elif plan is not None:
             # A business lag: no trigger of its own. It runs downstream of a
             # triggered model below it, else on the default schedule.
             entry = plan.entry
-            if any(triggered[d] for d in below):
+            if consumers:
                 entry.trigger = "downstream"
-                row["consumers"] = sorted(d for d in below if triggered[d])
+                row["consumers"] = sorted(consumers)
             else:
                 entry.trigger = "on_cron"
                 entry.cron = settings.default_cron
@@ -554,14 +559,14 @@ def derive(
                     "trigger of its own, and no model below it has one, so it runs "
                     "on the default schedule"
                 )
-        elif any(triggered[d] for d in below):
+        elif consumers:
             entry = Entry(
                 kind="model",
                 name=name,
                 trigger="downstream",
                 evidence=(("kind", "consumer"),),
             )
-            row["consumers"] = sorted(d for d in below if triggered[d])
+            row["consumers"] = sorted(consumers)
         else:
             entry = Entry(
                 kind="model",
@@ -598,13 +603,6 @@ def derive(
         derivation.entries.append(entry)
         derivation.rows[entry.identity] = row
 
-    capture_below = {
-        name: any(
-            planned[d] is not None and planned[d].capture  # type: ignore[union-attr]
-            for d in ({name} | _descendants(name, children))
-        )
-        for name in graph.models
-    }
     entries_by_name = {e.name: e for e in derivation.entries}
     for source_name in sorted(graph.sources):
         source = graph.sources[source_name]
@@ -949,16 +947,132 @@ def _faster(
     return out
 
 
-def _descendants(name: str, children: Mapping[str, frozenset[str]]) -> set[str]:
-    found: set[str] = set()
-    stack = list(children.get(name, ()))
-    while stack:
-        node = stack.pop()
-        if node in found:
+def _tarjan_sccs(
+    nodes: list[str], children: Mapping[str, frozenset[str]]
+) -> list[list[str]]:
+    """Strongly connected components of ``nodes`` in reverse topological order,
+    computed iteratively so deep graphs never hit the Python recursion limit."""
+
+    node_set = set(nodes)
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    scc_stack: list[str] = []
+    sccs: list[list[str]] = []
+
+    for start in nodes:
+        if start in indices:
             continue
-        found.add(node)
-        stack.extend(children.get(node, ()))
-    return found
+        indices[start] = lowlink[start] = index_counter
+        index_counter += 1
+        scc_stack.append(start)
+        on_stack.add(start)
+        call_stack = [
+            (start, iter(sorted(c for c in children.get(start, ()) if c in node_set)))
+        ]
+        while call_stack:
+            node, child_iter = call_stack[-1]
+            nxt = next(child_iter, None)
+            if nxt is not None:
+                if nxt not in indices:
+                    indices[nxt] = lowlink[nxt] = index_counter
+                    index_counter += 1
+                    scc_stack.append(nxt)
+                    on_stack.add(nxt)
+                    call_stack.append(
+                        (
+                            nxt,
+                            iter(
+                                sorted(
+                                    c for c in children.get(nxt, ()) if c in node_set
+                                )
+                            ),
+                        )
+                    )
+                elif nxt in on_stack and indices[nxt] < lowlink[node]:
+                    lowlink[node] = indices[nxt]
+                continue
+            call_stack.pop()
+            if call_stack:
+                parent = call_stack[-1][0]
+                if lowlink[node] < lowlink[parent]:
+                    lowlink[parent] = lowlink[node]
+            if lowlink[node] == indices[node]:
+                scc: list[str] = []
+                while True:
+                    member = scc_stack.pop()
+                    on_stack.remove(member)
+                    scc.append(member)
+                    if member == node:
+                        break
+                sccs.append(scc)
+    return sccs
+
+
+def _resolve_cycle_scc(
+    scc: list[str],
+    children: Mapping[str, frozenset[str]],
+    own_cron: Mapping[str, bool],
+    triggered: dict[str, bool],
+    has_cron_below: dict[str, bool],
+) -> None:
+    """Resolve trigger flags for one cyclic SCC iteratively via an explicit stack."""
+
+    scc_set = set(scc)
+    cron_nodes = [u for u in scc if own_cron[u]]
+    external_cron = any(
+        triggered[c] or has_cron_below[c]
+        for u in scc
+        for c in children.get(u, frozenset())
+        if c not in scc_set
+    )
+    if external_cron or cron_nodes:
+        cron_count = len(cron_nodes)
+        for u in scc:
+            triggered[u] = own_cron[u]
+            has_cron_below[u] = external_cron or (
+                cron_count > (1 if own_cron[u] else 0)
+            )
+        return
+
+    for start in sorted(scc):
+        if start in triggered:
+            continue
+        on_path = {start}
+        stack: list[list[Any]] = [[start, "cron", sorted(children.get(start, ())), 0]]
+        while stack:
+            frame = stack[-1]
+            node, phase, clist, idx = frame
+            if phase == "cron":
+                if node in triggered:
+                    on_path.discard(node)
+                    stack.pop()
+                elif own_cron[node]:
+                    triggered[node] = True
+                    on_path.discard(node)
+                    stack.pop()
+                else:
+                    frame[1] = "below"
+            elif idx < len(clist):
+                child = clist[idx]
+                if child in on_path:
+                    frame[3] = idx + 1
+                elif child in triggered:
+                    frame[3] = idx + 1
+                    if triggered[child] or has_cron_below.get(child, False):
+                        has_cron_below[node] = True
+                        triggered[node] = False
+                        on_path.discard(node)
+                        stack.pop()
+                else:
+                    on_path.add(child)
+                    stack.append([child, "cron", sorted(children.get(child, ())), 0])
+            else:
+                has_cron_below[node] = False
+                triggered[node] = True
+                on_path.discard(node)
+                stack.pop()
 
 
 def _triggered(
@@ -969,34 +1083,149 @@ def _triggered(
     """Whether each model runs ``on_cron``: a trigger of its own, or nothing
     declared and no model below it on a cron (the default schedule)."""
 
-    memo: dict[str, bool] = {}
-    below: dict[str, bool] = {}
+    triggered, _, _, _ = _derive_graph_effects(models, children, planned)
+    return triggered
 
-    def any_below(name: str, seen: frozenset[str]) -> bool:
-        if name in below:
-            return below[name]
-        result = any(
-            child not in seen
-            and (on_cron(child, seen | {child}) or any_below(child, seen | {child}))
-            for child in sorted(children.get(name, ()))
-        )
-        below[name] = result
-        return result
 
-    def on_cron(name: str, seen: frozenset[str]) -> bool:
-        if name in memo:
-            return memo[name]
-        plan = planned.get(name)
-        if plan is not None and plan.trigger == "on_cron":
-            result = True
+def _derive_graph_effects(
+    models: Mapping[str, ModelNode],
+    children: Mapping[str, frozenset[str]],
+    planned: Mapping[str, _Plan | None],
+) -> tuple[
+    dict[str, bool],
+    dict[str, frozenset[str]],
+    dict[str, bool],
+    list[tuple[str, ...]],
+]:
+    """Derive ``triggered``, triggered descendants, capture reachability, and
+    detected cycles iteratively in reverse dependency order."""
+
+    own_cron = {
+        name: planned.get(name) is not None and planned[name].trigger == "on_cron"  # type: ignore[union-attr]
+        for name in models
+    }
+    own_capture = {
+        name: bool(planned.get(name) is not None and planned[name].capture)  # type: ignore[union-attr]
+        for name in models
+    }
+
+    parents: dict[str, list[str]] = defaultdict(list)
+    out_degree: dict[str, int] = {}
+    for name in models:
+        cs = children.get(name, frozenset())
+        out_degree[name] = len(cs)
+        for child in cs:
+            parents[child].append(name)
+
+    dag_order: list[str] = []
+    triggered: dict[str, bool] = {}
+    has_cron_below: dict[str, bool] = {}
+    queue = deque(sorted(name for name in models if out_degree[name] == 0))
+    while queue:
+        node = queue.popleft()
+        dag_order.append(node)
+        cs = children.get(node, frozenset())
+        below = any(triggered[c] or has_cron_below[c] for c in cs)
+        has_cron_below[node] = below
+        triggered[node] = own_cron[node] or (not below)
+        for parent in parents.get(node, ()):
+            out_degree[parent] -= 1
+            if out_degree[parent] == 0:
+                queue.append(parent)
+
+    cycles: list[tuple[str, ...]] = []
+    sccs: list[list[str]] = []
+    if len(triggered) < len(models):
+        remaining = [name for name in sorted(models) if name not in triggered]
+        sccs = _tarjan_sccs(remaining, children)
+        for scc in sccs:
+            if len(scc) == 1 and scc[0] not in children.get(scc[0], frozenset()):
+                node = scc[0]
+                below = any(
+                    triggered[c] or has_cron_below[c]
+                    for c in children.get(node, frozenset())
+                )
+                has_cron_below[node] = below
+                triggered[node] = own_cron[node] or (not below)
+            else:
+                cycles.append(tuple(sorted(scc)))
+                _resolve_cycle_scc(scc, children, own_cron, triggered, has_cron_below)
+
+    # Only models that wait on downstream triggers (and descendants they draw
+    # consumer names from) need triggered_below sets materialized.
+    reads_descendants: set[str] = {
+        name for name in models if not own_cron[name] and not triggered[name]
+    }
+    for scc in reversed(sccs):
+        if any(u in reads_descendants for u in scc):
+            reads_descendants.update(scc)
+            for u in scc:
+                reads_descendants.update(children.get(u, ()))
+    for node in reversed(dag_order):
+        if node in reads_descendants:
+            reads_descendants.update(children.get(node, ()))
+
+    triggered_below: dict[str, frozenset[str]] = {}
+    capture_below: dict[str, bool] = {}
+
+    for node in dag_order:
+        cs = children.get(node, frozenset())
+        capture_below[node] = own_capture[node] or any(capture_below[c] for c in cs)
+        if not cs or node not in reads_descendants:
+            triggered_below[node] = frozenset()
         else:
-            # Nothing of its own (nothing declared, or a business lag): the
-            # default schedule, unless a model below it has a trigger.
-            result = not any_below(name, seen)
-        memo[name] = result
-        return result
+            parts = [
+                ({c} if triggered[c] else frozenset()) | triggered_below[c] for c in cs
+            ]
+            triggered_below[node] = (
+                parts[0] if len(parts) == 1 else frozenset().union(*parts)
+            )
 
-    return {name: on_cron(name, frozenset({name})) for name in sorted(models)}
+    for scc in sccs:
+        scc_set = set(scc)
+        is_cycle = len(scc) > 1 or scc[0] in children.get(scc[0], frozenset())
+        if not is_cycle:
+            node = scc[0]
+            cs = children.get(node, frozenset())
+            capture_below[node] = own_capture[node] or any(capture_below[c] for c in cs)
+            if not cs or node not in reads_descendants:
+                triggered_below[node] = frozenset()
+            else:
+                parts = [
+                    ({c} if triggered[c] else frozenset()) | triggered_below[c]
+                    for c in cs
+                ]
+                triggered_below[node] = (
+                    parts[0] if len(parts) == 1 else frozenset().union(*parts)
+                )
+        else:
+            cap = any(
+                own_capture[u]
+                or any(
+                    capture_below[c]
+                    for c in children.get(u, frozenset())
+                    if c not in scc_set
+                )
+                for u in scc
+            )
+            if any(u in reads_descendants for u in scc):
+                below_nodes: set[str] = {u for u in scc if triggered[u]}
+                for u in scc:
+                    for c in children.get(u, frozenset()):
+                        if c not in scc_set:
+                            if triggered[c]:
+                                below_nodes.add(c)
+                            below_nodes.update(triggered_below[c])
+                frozen_below = frozenset(below_nodes)
+            else:
+                frozen_below = frozenset()
+            for u in scc:
+                capture_below[u] = cap
+                triggered_below[u] = (
+                    frozen_below if u in reads_descendants else frozenset()
+                )
+
+    return triggered, triggered_below, capture_below, cycles
 
 
 def _nearest_cron(
