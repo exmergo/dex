@@ -138,7 +138,9 @@ _FRESHNESS_KEYS = {
 _PROBE_KEYS = ("rung", "column")
 _PARTITIONS_KEYS = ("grain", "start", "column")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_COLUMN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: A column's name as a declaration accepts one (a quoted output such as
+#: "event time" included): metadata, never interpolated into SQL here.
+_COLUMN = re.compile(r"[^\x00-\x1f\x7f]+")
 _EVIDENCE_KEYS = ("kind", "field", "basis")
 _JOB_KEYS = ("name", "cron", "tz", "select")
 
@@ -566,7 +568,9 @@ def _partitions(label: str, raw: Any) -> Partitions | None:
         ) from None
     column = raw.get("column")
     if column is not None and (
-        not isinstance(column, str) or not _COLUMN.fullmatch(column)
+        not isinstance(column, str)
+        or not column.strip()
+        or not _COLUMN.fullmatch(column)
     ):
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {label}: partitions column is a column's name"

@@ -1856,6 +1856,16 @@ def _fit(completion: BuildCompletion, budget: int) -> None:
                 max(keep, 1),
                 "orchestration.models",
             )
+            if completion.orchestration.partitions_not_exercised is not None:
+                cap_list(
+                    completion.orchestration,
+                    "partitions_not_exercised",
+                    keep,
+                    "orchestration.partitions_not_exercised",
+                )
+                if not completion.orchestration.partitions_not_exercised:
+                    # Every name counted under `elided`; nothing left to list.
+                    completion.orchestration.partitions_not_exercised = None
             for model in completion.orchestration.models:
                 if len(model.blocking_failed) > max(keep, 1):
                     elided["orchestration.blocking_failed"] += len(

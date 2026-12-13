@@ -20,14 +20,18 @@ from typing import Any
 
 import yaml
 
-__all__ = ["config_value", "materialized"]
+__all__ = ["config_value", "effective_yaml_config", "materialized"]
 
 #: A model's ``{{ config(...) }}`` call, its arguments in group 1.
 CONFIG_CALL = re.compile(r"\{\{-?\s*config\s*\((.*?)\)\s*-?\}\}", re.DOTALL)
 #: Comments, which hold no config dbt reads: Jinja's, and SQL's.
 COMMENTS = re.compile(r"\{#.*?#\}|/\*.*?\*/|--[^\n]*", re.DOTALL)
-#: A quoted string or a bare word, the value of ``key=`` in a config call.
-_ARGUMENT = r"\b{key}\s*=\s*(?:['\"]([^'\"]*)['\"]|([A-Za-z_][A-Za-z0-9_]*))"
+#: A quoted string or a bare word, the value of ``key=`` in a config call, or
+#: of ``'key':`` in the dictionary form, ``config({'materialized': ...})``.
+_ARGUMENT = (
+    r"(?:\b{key}\s*=|['\"]{key}['\"]\s*:)\s*"
+    r"(?:['\"]([^'\"]*)['\"]|([A-Za-z_][A-Za-z0-9_]*))"
+)
 
 
 def config_calls(content: str) -> list[str]:
@@ -108,18 +112,41 @@ def config_value(files: Mapping[str, str], path: str, model: str, key: str) -> A
     A config call's value is its text (``'incremental'`` reads ``incremental``,
     ``False`` reads ``False``)."""
 
+    pattern = re.compile(_ARGUMENT.format(key=re.escape(key)))
     stated = [
         found
         for call in config_calls(files.get(path, ""))
-        if (found := re.search(_ARGUMENT.format(key=re.escape(key)), call))
+        for found in pattern.finditer(call)
     ]
     if stated:
         last = stated[-1]
         return last.group(1) if last.group(1) is not None else last.group(2)
-    entry = yaml_configs(files).get(model, {})
+    entry = effective_yaml_config(files, path, model)
     if key in entry:
         return entry[key]
     return project_configs(files)(path, key)
+
+
+def effective_yaml_config(
+    files: Mapping[str, str], path: str, model: str
+) -> dict[str, Any]:
+    """The YAML ``config`` dbt reads for the model built from ``path``: for a
+    native version's file, the shared entry's config merged with the
+    version's own (``versions[].config`` wins), as dbt merges them; else the
+    entry named ``model``."""
+
+    from .. import model_versions as mv
+
+    vmap = mv.cached_version_map(files)
+    label = mv.label_for_file(path, vmap)
+    if label is not None:
+        base, version = mv.split_label(label)
+        versioned = mv.lookup(vmap, base)
+        item = versioned.version(version) if versioned and version else None
+        if versioned is not None and item is not None:
+            config = mv.effective_entry(versioned.entry, item.item).get("config")
+            return dict(config) if isinstance(config, dict) else {}
+    return yaml_configs(files).get(model, {})
 
 
 def materialized(files: Mapping[str, str], path: str, model: str) -> str:

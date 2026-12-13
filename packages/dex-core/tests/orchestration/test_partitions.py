@@ -248,3 +248,25 @@ def test_a_dev_build_builds_the_model_unpartitioned_and_says_so(built, tmp_path)
     assert result.completion.orchestration.partitions_not_exercised == [
         INCREMENTAL_MODEL
     ]
+
+
+def test_a_dev_build_not_selecting_the_model_names_no_partitions(built, tmp_path):
+    """The pair to the case above: a plan that selects only an unpartitioned
+    model reports no partitioned model as unexercised, though the component
+    loaded one."""
+
+    from .build_through import applied_plan, build, by_model, copy_fixture
+    from .build_through import schedule_edit as edit
+
+    fixture = copy_fixture(built("partitioned"), tmp_path)
+    text = fixture.schedule.read_text(encoding="utf-8")
+    changed = text.replace(
+        'cron: "0 5 * * *"\n    tz: Europe/Rome\n    freshness:',
+        'cron: "15 5 * * *"\n    tz: Europe/Rome\n    freshness:',
+        1,
+    )
+    assert changed != text
+    result = build(fixture, applied_plan(fixture, edit(fixture, changed)))
+
+    assert INCREMENTAL_MODEL not in by_model(result.completion)
+    assert result.completion.orchestration.partitions_not_exercised is None

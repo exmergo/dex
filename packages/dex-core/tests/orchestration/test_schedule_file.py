@@ -535,3 +535,25 @@ def test_partitions_are_read_onto_the_entry():
     assert (first.partitions.grain, first.partitions.start) == ("day", "2026-01-01")
     assert first.partitions.column == "loaded_at"
     assert second.partitions is None
+
+
+def test_a_quoted_column_name_is_read_as_written():
+    """A column a declaration accepts (a quoted output with a space) loads as
+    the partitions' column; a line break or an empty name does not."""
+
+    (entry,) = load_schedule(
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            '    partitions: {grain: day, start: "2026-01-01", column: "event time"}\n'
+        )
+    ).entries
+    assert entry.partitions is not None and entry.partitions.column == "event time"
+    for bad in ('"a\\nb"', '" "'):
+        with pytest.raises(ScheduleFileError, match="partitions column"):
+            load_schedule(
+                _entry(
+                    "  - model: a\n    trigger: none\n"
+                    "    partitions: {grain: day, start: '2026-01-01', "
+                    f"column: {bad}}}\n"
+                )
+            )

@@ -52,7 +52,13 @@ from ..orchestration_schedule import (
     ScheduleFileError,
     load_schedule,
 )
-from .materialization import COMMENTS, CONFIG_CALL, project_configs, yaml_configs
+from .materialization import (
+    COMMENTS,
+    CONFIG_CALL,
+    effective_yaml_config,
+    materialized,
+    project_configs,
+)
 from .plans import EditKind, PlanEdit, PlanError
 
 __all__ = ["ScheduleOutcome", "derive_schedule", "now"]
@@ -501,7 +507,6 @@ def _configured(
         "ephemeral": _EPHEMERAL_ARG,
         "incremental": _INCREMENTAL_ARG,
     }[which]
-    entries = yaml_configs(files)
     project = project_configs(files)
     found: set[str] = set()
     for path, source in nodes.items():
@@ -513,10 +518,17 @@ def _configured(
         label = index.version_label_of_file(path) or node_name(path)
         calls = [m.group(1) for m in CONFIG_CALL.finditer(content)]
         stated = [c for c in calls if re.search(rf"\b{key}\s*=", c, re.IGNORECASE)]
-        if stated:
+        if which == "incremental":
+            # Read as the declaration check reads it, the dictionary form of
+            # `config()` and a version's own config included (#1738).
+            value = (
+                materialized({**files, path: content}, path, node_name(path))
+                == "incremental"
+            )
+        elif stated:
             value = bool(pattern.search(stated[-1]))
-        elif key in entries.get(node_name(path), {}):
-            value = entries[node_name(path)][key] == wanted
+        elif key in (entry := effective_yaml_config(files, path, node_name(path))):
+            value = entry[key] == wanted
         else:
             value = project(path, key) == wanted
         if value:

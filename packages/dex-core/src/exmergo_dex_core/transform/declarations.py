@@ -917,8 +917,9 @@ def _check(
             )
         )
 
-    if declaration.partitions is not None:
-        _check_partitions(declaration, files, sql_path, produced)
+    partitions = declaration.partitions or _retained_partitions(files, model)
+    if partitions is not None:
+        _check_partitions(declaration, partitions, files, sql_path, produced)
 
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
@@ -928,6 +929,7 @@ def _check(
 
 def _check_partitions(
     declaration: Declaration,
+    partitions: Any,
     files: Mapping[str, str],
     sql_path: str,
     produced: set[str] | None,
@@ -936,21 +938,23 @@ def _check_partitions(
     model dbt does not materialize ``incremental`` (a table or a view rebuilds
     whole, so a window of partitions would replace it with that window), or
     with no ``role: time`` column to cut the window on, or with several and
-    none named. The materialization is read as the plan leaves the files."""
+    none named, or cut on a column the model does not output. Read as the plan
+    leaves the files: the declaration's own ``partitions``, else the one the
+    model's YAML already states, against the roles the declaration leaves."""
 
     from .materialization import materialized
 
     model = declaration.model
-    partitions = declaration.partitions
-    assert partitions is not None  # noqa: S101 - the caller checks
-    base = model.split(".v", 1)[0] if ".v" in model else model
-    how = materialized(files, sql_path, base)
-    if how != "incremental":
-        raise DeclarationError(
-            f"'{model}' declares partitions, but dbt materializes it as `{how}`; "
-            "partitions belong on an incremental model, whose run adds one window "
-            "of rows (set `materialized='incremental'` first, or drop `partitions`)"
-        )
+    for label, path in _partition_sql_paths(model, files, sql_path):
+        how = materialized(files, path, label)
+        if how != "incremental":
+            which = "" if label == model else f" (its version {label})"
+            raise DeclarationError(
+                f"'{model}'{which} declares partitions, but dbt materializes it as "
+                f"`{how}`; partitions belong on an incremental model, whose run "
+                "adds one window of rows (set `materialized='incremental'` first, "
+                "or drop `partitions`)"
+            )
     times = _time_columns(declaration, files)
     named = partitions.column
     if named is not None:
@@ -962,24 +966,59 @@ def _check_partitions(
                 "partitions are cut on a column with role `time`, so declare "
                 f"`role: time` on '{named}' or name the model's time column"
             )
-        if produced is not None and named.lower() not in produced:
-            raise DeclarationError(
-                f"'{model}' declares partitions.column '{named}', which its SELECT "
-                f"list in {sql_path} does not produce"
-            )
-        return
-    if not times:
+        column = named
+    elif not times:
         raise DeclarationError(
             f"'{model}' declares partitions, but no column of it has role `time`; "
             "partitions are cut on the model's time column, so declare "
             "`role: time` on it"
         )
-    if len(times) > 1:
+    elif len(times) > 1:
         raise DeclarationError(
             f"'{model}' declares partitions and has several columns with role "
             f"`time` ({', '.join(sorted(times.values()))}); name the one the "
             "partitions are cut on as partitions.column"
         )
+    else:
+        (column,) = times.values()
+    if produced is not None and column.lower() not in produced:
+        raise DeclarationError(
+            f"'{model}' declares partitions cut on '{column}', which its SELECT "
+            f"list in {sql_path} does not produce"
+        )
+
+
+def _partition_sql_paths(
+    model: str, files: Mapping[str, str], sql_path: str
+) -> list[tuple[str, str]]:
+    """Each SQL file whose materialization a ``partitions`` on ``model``
+    governs, with the name its config is read under: one version's file for a
+    version's label, every version's for a versioned model's shared entry,
+    else the model's own file."""
+
+    base, version = mv.split_label(model)
+    versioned = mv.lookup(mv.cached_version_map(files), base)
+    if versioned is None:
+        return [(model, sql_path)]
+    items = [versioned.version(version)] if version else list(versioned.versions)
+    return [(item.label, item.file) for item in items if item is not None and item.file]
+
+
+def _retained_partitions(files: Mapping[str, str], model: str) -> Any:
+    """The ``partitions`` the model's YAML already states, which a declaration
+    that leaves the field out keeps: checked against what that declaration
+    changes, as a repeated one would be."""
+
+    from ..semantic_declarations import Partitions
+    from .drafting import read_declared
+
+    raw = read_declared(files, model).get("partitions")
+    if raw is None:
+        return None
+    try:
+        return Partitions.model_validate(raw)
+    except ValueError:
+        return None
 
 
 def _time_columns(declaration: Declaration, files: Mapping[str, str]) -> dict[str, str]:

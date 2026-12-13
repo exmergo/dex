@@ -492,7 +492,11 @@ def materialize(
         for evaluation in result.get_asset_check_evaluations()
     )
     return DevBuildRun(
-        partitions_not_exercised=tuple(sorted(set(trace.partitions_not_exercised))),
+        # Only the models this run selected: the component fills the trace
+        # from every partitioned model it loaded.
+        partitions_not_exercised=tuple(
+            sorted(set(trace.partitions_not_exercised) & set(unique_ids))
+        ),
         run_id=result.run_id,
         success=bool(result.success),
         materialized=tuple(materialized),

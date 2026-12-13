@@ -227,3 +227,99 @@ def test_a_derivation_without_partitions_writes_no_partitions_line():
     assert '  partitions: {grain: hour, start: "2026-01-01"}' in with_partitions.text()
     (entry,) = with_partitions.entries
     assert entry.row()["partitions"] == {"grain": "hour", "start": "2026-01-01"}
+
+
+# --- what the review found ------------------------------------------------------------
+
+
+def test_the_dictionary_form_of_config_reads_as_incremental(tmp_path, monkeypatch):
+    root = _repo(
+        tmp_path,
+        monkeypatch,
+        INCREMENTAL.replace(
+            "config(materialized='incremental', unique_key='order_id')",
+            "config({'materialized': 'incremental', 'unique_key': 'order_id'})",
+        ),
+    )
+    result = plan(root, declarations=[_declaration()])
+    assert result.plan_id is not None
+    apply(root, result.plan_id)
+    assert "partitions: {grain: day" in _schedule(root)
+
+
+def test_an_inferred_column_the_sql_no_longer_outputs_is_refused(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    apply(root, plan(root, declarations=[_declaration()]).plan_id)
+    narrowed = INCREMENTAL.replace("order_id, loaded_at, shipped_at", "order_id")
+    from .schedule_helpers import sql
+
+    with pytest.raises(DeclarationError, match="cut on 'loaded_at'"):
+        plan(
+            root,
+            sql("fct_orders", narrowed),
+            declarations=[_declaration(columns={})],
+        )
+    # The same edit with the time column kept plans.
+    assert plan(
+        root,
+        sql("fct_orders", INCREMENTAL + "-- kept\n"),
+        declarations=[_declaration(columns={})],
+    ).plan_id
+
+
+def test_kept_partitions_are_checked_against_a_changed_role(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    apply(root, plan(root, declarations=[_declaration()]).plan_id)
+    without = {"model": "fct_orders", "columns": {"loaded_at": {"role": "attribute"}}}
+    with pytest.raises(DeclarationError, match="no column of it has role `time`"):
+        plan(root, declarations=[without])
+    kept = {"model": "fct_orders", "columns": {"loaded_at": {"description": "Load."}}}
+    assert plan(root, declarations=[kept]).plan_id
+
+
+_VERSIONED_YML = """\
+version: 2
+models:
+  - name: fct_orders
+    latest_version: 2
+    config: {config}
+    columns:
+      - name: loaded_at
+        config: {{meta: {{dex: {{role: time}}}}}}
+    versions:
+      - v: 1
+        config: {v1}
+      - v: 2
+        config: {v2}
+"""
+
+
+def _versioned(tmp_path, monkeypatch, *, shared="{}", v1="{}", v2="{}"):
+    pin_clock(monkeypatch)
+    plain = INCREMENTAL.split("\n", 1)[1]
+    root = repo(tmp_path, {"fct_orders_v1": plain, "fct_orders_v2": plain})
+    (root / "analytics" / "models" / "fct_orders.yml").write_text(
+        _VERSIONED_YML.format(config=shared, v1=v1, v2=v2), encoding="utf-8"
+    )
+    return root
+
+
+def test_a_versions_own_incremental_config_is_read(tmp_path, monkeypatch):
+    root = _versioned(tmp_path, monkeypatch, v2="{materialized: incremental}")
+    declared = {"model": "fct_orders.v2", "partitions": DAILY}
+    assert plan(root, declarations=[declared]).plan_id
+    with pytest.raises(DeclarationError, match=r"fct_orders\.v1.*`view`"):
+        plan(root, declarations=[{"model": "fct_orders.v1", "partitions": DAILY}])
+
+
+def test_a_shared_declaration_needs_every_version_incremental(tmp_path, monkeypatch):
+    root = _versioned(tmp_path, monkeypatch, v2="{materialized: incremental}")
+    with pytest.raises(DeclarationError, match=r"its version fct_orders\.v1"):
+        plan(root, declarations=[{"model": "fct_orders", "partitions": DAILY}])
+    shared = _versioned(
+        tmp_path / "shared", monkeypatch, shared="{materialized: incremental}"
+    )
+    result = plan(shared, declarations=[{"model": "fct_orders", "partitions": DAILY}])
+    assert result.plan_id
+    apply(shared, result.plan_id)
+    assert _schedule(shared).count("partitions: {grain: day") == 2
