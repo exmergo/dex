@@ -231,8 +231,17 @@ def _serve(monkeypatch: pytest.MonkeyPatch, runs: list[DagsterRun]) -> None:
 
 
 def _repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from exmergo_dex_core.transform import orchestration_load_check
+
     duckdb = pytest.importorskip("duckdb")
     pin_clock(monkeypatch)
+    # The lead plan is a full `transform plan`, which loads the code location
+    # with `dg check defs`; that load is held in
+    # tests/transform/test_plan_load_check.py (#1724), and these repositories
+    # hold no Dagster project.
+    monkeypatch.setattr(
+        orchestration_load_check, "check_code_location", lambda *a, **k: None
+    )
     root = repo(
         tmp_path,
         {"stg_shipments": "select * from {{ source('shop', 'orders') }}\n"},
