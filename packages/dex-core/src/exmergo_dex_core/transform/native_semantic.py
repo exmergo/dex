@@ -546,12 +546,25 @@ def _payload_parts(
             raise ValueError(f"edits[{i}] is an upsert and needs content")
         if op is EditOp.DELETE and has_content:
             raise ValueError(f"edits[{i}] is a delete and must not carry content")
+        # The file an orchestration edit was written against (#1735): planning
+        # refuses the edit where the file has changed since, rather than pinning
+        # the newer file and showing its changes reverted in the diff.
+        base = entry.get("base_sha256")
+        if base is not None and (
+            EditKind(kind) is not EditKind.ORCHESTRATION_YML
+            or not isinstance(base, str)
+        ):
+            raise ValueError(
+                f"edits[{i}] carries base_sha256, which only an orchestration_yml "
+                "edit takes, as the sha256 of the file it was written against"
+            )
         edits.append(
             PlanEdit(
                 path=entry["path"],
                 kind=EditKind(kind),
                 op=op,
                 new_content=entry.get("content"),
+                old_content_hash=base,
             )
         )
     return edits, declarations, payload.get("retirement"), payload.get("toggle")

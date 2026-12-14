@@ -760,6 +760,16 @@ def plan(
                     f"nothing to delete at '{edit.path}': the orchestration "
                     "project has no such file"
                 )
+            # An edit written against a file (the payload's base_sha256) is
+            # refused once that file has changed: the edit repeats the whole
+            # file, so planning it would revert the change unannounced.
+            base = edit.old_content_hash
+            if base is not None and (found is None or found.sha256 != base):
+                raise PlanError(
+                    f"{edit.path} has changed since this edit was written against "
+                    "it (base_sha256): produce the edit again from the file as it "
+                    "is now"
+                )
             pinned.append(
                 edit.model_copy(
                     update={"old_content_hash": found.sha256 if found else None}

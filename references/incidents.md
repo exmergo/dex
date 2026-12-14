@@ -733,18 +733,23 @@ and takes each open incident to a cause, or to none.
   the path for an entry the file does not hold yet):
   - `built_before_parent`: `schedule_parent_downstream`, where the parent has
     no entry, is triggered `none`, or runs on a cron no declaration set
-    (evidence other than `declaration`) and the child is triggered `on_cron`
-    or `downstream`. The parent's entry becomes `downstream`, keeping its
+    (evidence other than `declaration`) and the child runs on a cron of its
+    own (a `downstream` child is requested by a consumer the edit could leave
+    with no cron at all). The parent's entry becomes `downstream`, keeping its
     `partitions` and a `materialized_within` window, so the child's run
     requests the parent and builds it first. A parent whose cron a
     declaration set, one with a `materialized_by` deadline (which reads its
     cron in the entry's zone, and a `downstream` entry takes none), or one
     already `downstream` keeps its trigger: the step stays
-    `order_parent_before_child`, saying the schedule names no edit and the run
-    that built the child first was not one it orders. Where the edit would
-    order them but cannot be written, the step says so and why.
+    `order_parent_before_child`, saying why no edit is proposed and keeping
+    the advice to order the jobs. A parent the file names by its bare name
+    while the incident names a version is not given a second entry, since
+    the component reads the bare name as the latest version. Where the edit
+    would order them but cannot be written, the step says so and why.
   - `source_arrived_late`: `observe_late_source`, where the source has no
-    `observation` entry. The entry observes it with a `scan` probe on the
+    `observation` entry and the consumer is triggered `on_cron` or
+    `downstream` (a consumer triggered `none` builds when someone runs it, so
+    observing changes nothing and the step names no edit). The entry observes it with a `scan` probe on the
     capture column, so a run on a cron waits for the source to update after
     its tick, and the plan prices the probe under
     `data.orchestration.probe_cost`. A source already observed, or any source
@@ -754,11 +759,15 @@ and takes each open incident to a cause, or to none.
     `freshness.deadline`, with no payload: the time is the person's to choose.
 
   The schedule is read through the surface an `orchestration_yml` edit is
-  written through, so a file reached through a link is not read. With no
-  orchestration or no schedule file the steps keep the wording that names no
-  edit; with a file that does not load or is not read, an edit the splice
-  cannot write (a flow-style entry), or a file whose comment reads as holding
-  a credential (the payload would repeat it), they name no edit and say why.
+  written through, so a file reached through a link is not read. The edit
+  carries `base_sha256`, the file it was written against, and `transform plan`
+  refuses it once the file has changed, rather than showing the change
+  reverted in its diff. With no orchestration or no schedule file the steps
+  keep the wording that names no edit; with a file that does not load or is
+  not read, an edit the splice cannot write (a flow-style entry), a file
+  holding a comment Dex did not write (a comment is free text, and the payload
+  repeats the whole file into the envelope), or a file whose line endings
+  apply would change on every line, they name no edit and say why.
 - **Who reads it.** Beside the cause, `semantic_readers` (#1478) names the
   semantic-layer objects that read the failing test's columns: the model and
   columns come from the test's node in the manifest (a uniqueness test's

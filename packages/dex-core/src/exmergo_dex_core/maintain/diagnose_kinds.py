@@ -891,18 +891,33 @@ def _schedule_step(
         return step
     models = {e.name: e for e in schedule.file.models()}
     above, below = models.get(parent), models.get(child)
+    if below is None:
+        below = models.get(_bare(child))
     step["entry"] = _where(schedule, below)
-    kept = _kept_policy(above)
+    if above is None and _bare(parent) in models:
+        # The component reads a bare name as the latest version, which this
+        # file cannot say: an entry for the label beside it could name the same
+        # asset twice, which the component refuses.
+        step["purpose"] = (
+            f"the schedule built {parent} after {child}, and {schedule.path} "
+            f"names it by its bare name {_bare(parent)}, so no schedule edit is "
+            f"named: {order}, through transform"
+        )
+        return step
+    kept = _kept_policy(schedule, above)
     follows = (
         above is None
         or above.trigger == "none"
         or (above.trigger == "on_cron" and _evidence_kind(above) != "declaration")
     )
+    # Only a child on a cron of its own: a `downstream` child is requested by
+    # a consumer the edit could leave with no cron at all, where the parent's
+    # cron was the one that reached it.
     if (
         follows
         and kept is not None
         and below is not None
-        and below.trigger in ("on_cron", "downstream")
+        and below.trigger == "on_cron"
     ):
         from ..orchestration_derivation import Entry
 
@@ -952,9 +967,8 @@ def _schedule_step(
     step["purpose"] = (
         f"the schedule built {parent} after {child}, and {schedule.path} names "
         f"no edit that moves {child} behind it ({how}, {child} is "
-        f"{_trigger_of(below)}): the run that built {child} first was not one "
-        f"this schedule orders, so find what started it, {order}; diagnosis "
-        "writes nothing"
+        f"{_trigger_of(below)}), so no edit is proposed: {order}, through "
+        "transform; diagnosis writes nothing"
     )
     return step
 
@@ -1013,17 +1027,24 @@ def _arrival_step(
         return unnamed(f"{candidate.relation} is no source the schedule can name")
     entries = {e.name: e for e in schedule.file.sources()}
     observed = entries.get(source)
-    consumer = {e.name: e for e in schedule.file.models()}.get(model)
-    if observed is not None and observed.trigger == "observation":
-        reason = (
-            f"{source} is already observed in {schedule.path}, so the run saw an "
-            "update before the delivery was whole"
-        )
-    elif not observation:
+    models = {e.name: e for e in schedule.file.models()}
+    consumer = models.get(model) or models.get(_bare(model))
+    if not observation:
         reason = (
             f"orchestration.observation.enabled is false, so the component "
             f"observes no source and observing {source} would not make the run "
             "wait for it"
+        )
+    elif observed is not None and observed.trigger == "observation":
+        reason = (
+            f"{source} is already observed in {schedule.path}, so another "
+            "observation entry changes nothing (the arrival check measures when "
+            "rows landed, not what the observation saw)"
+        )
+    elif consumer is None or consumer.trigger not in ("on_cron", "downstream"):
+        return unnamed(
+            f"{model} is {_trigger_of(consumer)}, so observing {source} would not "
+            "change when it builds"
         )
     elif not capture:
         return unnamed(f"{source} has no capture column to observe")
@@ -1105,6 +1126,12 @@ class ScheduleRead:
     text: str
     file: Any
     problem: str | None = None
+    #: The sha256 the plan pins the file by, carried on the edit as
+    #: ``base_sha256`` so a file changed since is refused, not reverted.
+    sha256: str | None = None
+    #: The line ending the file uses where apply would write another (the
+    #: platform's own), so every line would change: ``"CRLF"`` or ``"LF"``.
+    foreign_newlines: str | None = None
 
 
 def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
@@ -1140,36 +1167,59 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
     if current is None:
         return None
     try:
-        return ScheduleRead(relative, current.content, load_schedule(current.content))
+        raw = (Path(engine.repo_root) / relative).read_bytes()
+    except OSError:
+        return ScheduleRead(relative, "", None, f"{relative} could not be read")
+    try:
+        return ScheduleRead(
+            relative,
+            current.content,
+            load_schedule(current.content),
+            sha256=current.sha256,
+            foreign_newlines=_foreign_newlines(raw),
+        )
     except ScheduleFileError:
         return ScheduleRead(
             relative, current.content, None, f"{relative} does not load"
         )
 
 
-#: A comment naming a credential (``# token: ...``, ``# password=...``), and a
-#: long run of key-shaped characters with letters and digits in a comment.
-_COMMENT_KEY = re.compile(r"([A-Za-z_][\w.-]*)\s*[:=]")
-_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+#: A quoted YAML scalar, taken out of a line before its comment is looked for,
+#: and a comment: a ``#`` at the start of a line or after whitespace.
+_QUOTED = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"\\]|\\.)*\"")
+_COMMENT = re.compile(r"(?:^|\s)#")
 
 
-def _holds_credential(text: str) -> bool:
-    """Whether a comment in ``text`` reads as holding a credential. The
-    payload repeats the whole file, so such a file is never repeated: the
-    schedule's own keys hold names, crons and zones only, and a credential
-    could ride only in a comment."""
+def _foreign_newlines(raw: bytes) -> str | None:
+    """The line ending ``raw`` uses where apply, which writes the platform's
+    own, would change it on every line."""
 
-    from ..envelope import secret_like
+    import os
 
+    if os.linesep == "\r\n":
+        return "LF" if b"\n" in raw.replace(b"\r\n", b"") else None
+    return "CRLF" if b"\r\n" in raw else None
+
+
+def _foreign_comment(text: str) -> bool:
+    """Whether ``text`` holds a comment Dex did not write. The payload repeats
+    the whole file into the envelope, and a comment is free text that could
+    hold anything, a credential included, so a file carrying one is never
+    repeated: the schedule's own keys hold names, crons and zones only."""
+
+    from ..orchestration_derivation import render_file
+    from ..transform.orchestration_init import EMPTY_SCHEDULE
+
+    ours = {
+        line.strip()
+        for line in (render_file([]) + "\n" + EMPTY_SCHEDULE).splitlines()
+        if line.lstrip().startswith("#")
+    }
     for line in text.splitlines():
-        if "#" not in line:
+        if line.strip() in ours:
             continue
-        comment = line.split("#", 1)[1]
-        if any(secret_like(name) for name in _COMMENT_KEY.findall(comment)):
+        if _COMMENT.search(_QUOTED.sub("", line)):
             return True
-        for run in _TOKEN.findall(comment):
-            if any(c.isdigit() for c in run) and any(c.isalpha() for c in run):
-                return True
     return False
 
 
@@ -1182,10 +1232,15 @@ def _edits(schedule: ScheduleRead, entry: Any) -> tuple[dict[str, Any] | None, s
     from ..orchestration_schedule import ScheduleFileError, load_schedule
     from ..transform.orchestration_schedule_plan import rewrite_entry
 
-    if _holds_credential(schedule.text):
+    if _foreign_comment(schedule.text):
         return None, (
-            f"a comment in {schedule.path} reads as holding a credential, so its "
-            "text is not repeated"
+            f"{schedule.path} holds a comment Dex did not write, and a comment is "
+            "free text, so the file is not repeated"
+        )
+    if schedule.foreign_newlines is not None:
+        return None, (
+            f"{schedule.path} is written with {schedule.foreign_newlines} line "
+            "endings, which applying the edit here would not keep"
         )
     text, why = rewrite_entry(schedule.text, schedule.file, entry)
     if why is not None:
@@ -1196,12 +1251,14 @@ def _edits(schedule: ScheduleRead, entry: Any) -> tuple[dict[str, Any] | None, s
         load_schedule(text)
     except ScheduleFileError:
         return None, "the edited file would not load"
-    return {
-        "edits": [{"path": schedule.path, "kind": "orchestration_yml", "content": text}]
-    }, ""
+    edit = {"path": schedule.path, "kind": "orchestration_yml", "content": text}
+    if schedule.sha256 is not None:
+        edit["base_sha256"] = schedule.sha256
+    return {"edits": [edit]}, ""
 
 
 def _kept_policy(
+    schedule: ScheduleRead,
     entry: Any,
 ) -> (
     tuple[tuple[tuple[str, str], ...] | None, tuple[tuple[str, str], ...] | None] | None
@@ -1215,7 +1272,7 @@ def _kept_policy(
         return None, None
     if entry.freshness is not None and entry.freshness.kind == "materialized_by":
         return None
-    raw = _raw_entry(entry.text)
+    raw = _raw_entry(schedule.text, entry)
 
     def pairs(key: str) -> tuple[tuple[str, str], ...] | None:
         value = raw.get(key)
@@ -1226,18 +1283,27 @@ def _kept_policy(
     return pairs("freshness"), pairs("partitions")
 
 
-def _raw_entry(text: str) -> dict[str, Any]:
-    import textwrap
+def _raw_entry(text: str, entry: Any) -> dict[str, Any]:
+    """``entry``'s mapping as the whole file resolves it, so a policy written
+    through a YAML alias is kept rather than read as absent."""
 
     import yaml
 
     try:
-        loaded = yaml.safe_load(textwrap.dedent(text))
-    except yaml.YAMLError:
+        loaded = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError):
         return {}
-    if isinstance(loaded, list) and loaded:
-        loaded = loaded[0]
-    return loaded if isinstance(loaded, dict) else {}
+    entries = loaded.get("entries") if isinstance(loaded, dict) else None
+    for raw in entries if isinstance(entries, list) else []:
+        if isinstance(raw, dict) and raw.get("model") == entry.name:
+            return raw
+    return {}
+
+
+def _bare(name: str) -> str:
+    """A version label's model name (``dim_status.v2`` is ``dim_status``)."""
+
+    return re.sub(r"\.v\d+$", "", name)
 
 
 def _evidence_kind(entry: Any) -> str | None:

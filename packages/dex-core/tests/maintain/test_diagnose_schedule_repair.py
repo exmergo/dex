@@ -41,8 +41,17 @@ SCHEDULE = f"{ORCH}/dex_schedule.yml"
 #: The fact on a cron, its staging model and dimension following it. The
 #: dimension is triggered on a cron of its own by default, which is how a
 #: separate job can build it after the fact.
-SPLIT_SCHEDULE = """\
-# Kept by hand: the dimension's job runs on its own.
+#: The comment Dex writes at the top of the file: the only kind a repair step
+#: repeats, since any other comment is free text.
+HEADER = """\
+# Derived by `dex transform plan` from the models' declarations.
+# An entry edited by hand stands: the next plan reports it and derives
+# around it.
+"""
+
+SPLIT_SCHEDULE = (
+    HEADER
+    + """\
 version: 1
 entries:
   - model: fct_orders
@@ -59,9 +68,11 @@ entries:
     tz: UTC
     evidence: {kind: default}
 """
+)
 
-ARRIVAL_SCHEDULE = """\
-# Kept by hand.
+ARRIVAL_SCHEDULE = (
+    HEADER
+    + """\
 version: 1
 entries:
   - model: fct_orders
@@ -73,6 +84,7 @@ entries:
     trigger: downstream
     evidence: {kind: consumer}
 """
+)
 
 OBSERVED = """\
   - source: raw.orders
@@ -175,8 +187,10 @@ def test_a_late_source_with_a_schedule_names_the_observation_edit(
         "kind": "declaration",
         "field": "loaded_at_field",
     }
-    # Every other byte of the file is kept, the hand comment included.
+    # Every other byte of the file is kept, Dex's header included, and the edit
+    # names the file it was written against.
     assert content.startswith(ARRIVAL_SCHEDULE)
+    assert step["edits"]["edits"][0]["base_sha256"]
     assert not _steps(diagnosis, "reread_after_late_rows")
     # Diagnose wrote nothing.
     assert (root / SCHEDULE).read_text(encoding="utf-8") == ARRIVAL_SCHEDULE
@@ -218,7 +232,7 @@ def test_an_already_observed_source_names_a_later_cron_or_a_deadline(
     [step] = _steps(_one(_diagnose(root, warehouse)), "schedule_after_arrival")
 
     assert "edits" not in step
-    assert step["entry"] == f"{SCHEDULE}:4"
+    assert step["entry"] == f"{SCHEDULE}:6"
     assert "later cron" in step["purpose"]
     assert "freshness.deadline on shipped_at" in step["purpose"]
     assert "on_cron 0 * * * * (UTC)" in step["purpose"]
@@ -248,14 +262,14 @@ def test_a_parent_on_a_default_cron_is_moved_behind_its_child(
     [step] = _steps(diagnosis, "schedule_parent_downstream")
 
     assert (step["model"], step["parent"]) == ("fct_orders", "dim_status")
-    assert step["entry"] == f"{SCHEDULE}:12"
+    assert step["entry"] == f"{SCHEDULE}:14"
     content = _edited(step)
     entries = {e.name: e for e in load_schedule(content).models()}
     assert entries["dim_status"].trigger == "downstream"
     assert entries["dim_status"].cron is None
     # Only the parent's entry moved.
     assert entries["fct_orders"].text == load_schedule(SPLIT_SCHEDULE).models()[0].text
-    assert content.startswith("# Kept by hand: the dimension's job runs on its own.")
+    assert content.startswith(HEADER)
     assert not _steps(diagnosis, "order_parent_before_child")
 
     plan = _planned(root, step, monkeypatch, capsys)
@@ -420,15 +434,182 @@ def test_a_schedule_reached_through_a_link_is_not_read(tmp_path: Path):
     assert "is not a file an orchestration_yml edit writes" in step["purpose"]
 
 
-def test_a_schedule_whose_comment_holds_a_credential_is_not_repeated(
-    tmp_path: Path,
-):
+def test_a_schedule_with_a_hand_written_comment_is_not_repeated(tmp_path: Path):
     root, warehouse = _arrive(tmp_path, "late")
-    secret = "# api_token: abcd1234efgh5678ijkl9012mnop3456qrst\n"  # noqa: S105 - a fake token the check must withhold
+    # A short credential in a free-form comment reads like any other note.
+    secret = "# password hunter2\n"  # noqa: S105 - a fake secret the step must withhold
     _orchestrate(root, warehouse, secret + ARRIVAL_SCHEDULE)
     data = _diagnose(root, warehouse)
     [step] = _steps(_one(data), "reread_after_late_rows")
 
     assert "edits" not in step
-    assert "reads as holding a credential" in step["purpose"]
-    assert "abcd1234" not in json.dumps(data)
+    assert "holds a comment Dex did not write" in step["purpose"]
+    assert "hunter2" not in json.dumps(data)
+
+
+def test_a_hash_inside_a_quoted_value_is_not_a_comment():
+    from exmergo_dex_core.maintain.diagnose_kinds import _foreign_comment
+
+    assert not _foreign_comment(HEADER + 'jobs:\n  - name: "nightly #2"\n')
+    assert not _foreign_comment("jobs:\n  - name: 'it''s #2'\n")
+    assert _foreign_comment('jobs:\n  - name: "nightly"  # note\n')
+    assert _foreign_comment("  # indented note\n")
+
+
+def test_a_schedule_with_the_other_line_endings_is_not_repeated(tmp_path: Path):
+    import os
+
+    # Apply writes the platform's line endings: a file with the other ones
+    # would change on every line.
+    other = "\n" if os.linesep == "\r\n" else "\r\n"
+    root, warehouse = _arrive(tmp_path, "late")
+    _orchestrate(root, warehouse, None)
+    (root / SCHEDULE).write_bytes(ARRIVAL_SCHEDULE.replace("\n", other).encode())
+    [step] = _steps(_one(_diagnose(root, warehouse)), "reread_after_late_rows")
+
+    assert "edits" not in step
+    name = "LF" if other == "\n" else "CRLF"
+    assert f"written with {name} line endings" in step["purpose"]
+
+
+def test_a_schedule_changed_after_diagnosis_is_refused_by_the_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    root, warehouse = _arrive(tmp_path, "late")
+    _orchestrate(root, warehouse, ARRIVAL_SCHEDULE)
+    [step] = _steps(_one(_diagnose(root, warehouse)), "observe_late_source")
+    # A teammate moves another entry's cron after diagnosis read the file.
+    (root / SCHEDULE).write_text(
+        ARRIVAL_SCHEDULE.replace('"0 * * * *"', '"30 * * * *"'), encoding="utf-8"
+    )
+
+    plan = _planned(root, step, monkeypatch, capsys)
+    assert plan["status"] == "error"
+    assert "has changed since this edit was written" in json.dumps(plan["errors"])
+    assert '"30 * * * *"' in (root / SCHEDULE).read_text(encoding="utf-8")
+
+
+def test_base_sha256_is_refused_on_any_other_edit_kind(tmp_path: Path):
+    from exmergo_dex_core.transform.native_semantic import edits_from_payload
+
+    payload = tmp_path / "edits.json"
+    payload.write_text(
+        json.dumps(
+            {
+                "edits": [
+                    {
+                        "path": "models/a.sql",
+                        "kind": "model_sql",
+                        "content": "select 1",
+                        "base_sha256": "0" * 64,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="only an orchestration_yml edit takes"):
+        edits_from_payload(str(payload))
+
+
+def test_a_downstream_child_does_not_lose_the_only_cron(tmp_path: Path):
+    root, warehouse = _build(tmp_path, Shop(builds=_split(parent_last=True)))
+    # The dimension holds the schedule's only cron; the fact follows it.
+    only = SPLIT_SCHEDULE.replace(
+        '  - model: fct_orders\n    trigger: on_cron\n    cron: "0 * * * *"\n'
+        "    tz: UTC\n    evidence: {kind: default}\n",
+        "  - model: fct_orders\n    trigger: downstream\n"
+        "    evidence: {kind: consumer}\n",
+    )
+    assert only != SPLIT_SCHEDULE
+    _orchestrate(root, warehouse, only)
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    assert not _steps(diagnosis, "schedule_parent_downstream")
+    [step] = _steps(diagnosis, "order_parent_before_child")
+    assert "no edit is proposed" in step["purpose"]
+    assert "find what started it" not in step["purpose"]
+
+
+def test_a_parent_written_by_its_bare_name_is_not_added_twice(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.maintain import diagnose_kinds as dk
+
+    # The component reads `dim_status` as its latest version, dim_status.v2.
+    text = SPLIT_SCHEDULE
+    schedule = dk.ScheduleRead(SCHEDULE, text, load_schedule(text), sha256="x")
+    candidate = SimpleNamespace(
+        evidence={"parent": "dim_status.v2", "child": "fct_orders"}
+    )
+    step = dk._schedule_step(candidate, schedule)  # type: ignore[arg-type]
+
+    assert step["code"] == "order_parent_before_child"
+    assert "edits" not in step
+    assert "by its bare name dim_status" in step["purpose"]
+
+
+def test_a_consumer_with_no_trigger_gets_no_observation_edit(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    none = ARRIVAL_SCHEDULE.replace(
+        '    trigger: on_cron\n    cron: "0 * * * *"\n    tz: UTC\n',
+        "    trigger: none\n",
+    )
+    assert none != ARRIVAL_SCHEDULE
+    _orchestrate(root, warehouse, none)
+    diagnosis = _one(_diagnose(root, warehouse))
+    [step] = _steps(diagnosis, "reread_after_late_rows")
+
+    assert "edits" not in step
+    assert "fct_orders is triggered `none`" in step["purpose"]
+    assert not _steps(diagnosis, "observe_late_source")
+
+
+def test_an_observed_source_with_observation_off_says_so(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    _orchestrate(root, warehouse, ARRIVAL_SCHEDULE + OBSERVED)
+    config = root / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text(encoding="utf-8") + "  observation:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    [step] = _steps(_one(_diagnose(root, warehouse)), "schedule_after_arrival")
+
+    assert "orchestration.observation.enabled is false" in step["purpose"]
+    assert "saw an update" not in step["purpose"]
+
+
+def test_a_parent_policy_written_through_an_alias_is_kept(tmp_path: Path):
+    root, warehouse = _build(tmp_path, Shop(builds=_split(parent_last=True)))
+    aliased = SPLIT_SCHEDULE.replace(
+        "  - model: stg_orders\n    trigger: downstream\n",
+        "  - model: stg_orders\n    trigger: downstream\n"
+        '    partitions: &days {grain: day, start: "2026-01-01"}\n',
+    ).replace(
+        '    cron: "50 * * * *"\n    tz: UTC\n    evidence: {kind: default}\n',
+        '    cron: "50 * * * *"\n    tz: UTC\n    partitions: *days\n'
+        "    evidence: {kind: default}\n",
+    )
+    assert aliased.count("days") == 2
+    _orchestrate(root, warehouse, aliased)
+    [step] = _steps(_one(_diagnose(root, warehouse)), "schedule_parent_downstream")
+    parent = {e.name: e for e in load_schedule(_edited(step)).models()}["dim_status"]
+
+    assert parent.partitions is not None
+    assert parent.partitions.grain == "day"
+
+
+def test_a_date_yaml_cannot_construct_keeps_the_diagnosis(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    bad = ARRIVAL_SCHEDULE.replace(
+        "    evidence: {kind: consumer}\n",
+        "    partitions: {grain: day, start: 2026-02-30}\n"
+        "    evidence: {kind: consumer}\n",
+    )
+    assert bad != ARRIVAL_SCHEDULE
+    _orchestrate(root, warehouse, bad)
+    [step] = _steps(_one(_diagnose(root, warehouse)), "reread_after_late_rows")
+
+    assert f"{SCHEDULE} does not load" in step["purpose"]
