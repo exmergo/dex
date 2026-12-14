@@ -99,7 +99,7 @@ def _step(payload: dict, needle: str) -> dict:
     return step
 
 
-# --- what it writes, pinned ----------------------------------------------------------
+# --- what it writes, pinned ---------------------------------------------------------
 
 
 def test_the_orchestration_project_is_byte_for_byte_the_documented_one():
@@ -211,7 +211,8 @@ def test_the_plan_reads_the_demo_s_entries_as_its_own_and_a_hand_edit_as_one(
     path = tmp_path / SCHEDULE
     text = path.read_text(encoding="utf-8")
     edited = text.replace(
-        'cron: "0 5 * * *"\n    tz: Europe/Rome', 'cron: "0 4 * * *"\n    tz: Europe/Rome'
+        'cron: "0 5 * * *"\n    tz: Europe/Rome',
+        'cron: "0 4 * * *"\n    tz: Europe/Rome',
     )
     assert edited != text
     path.write_text(edited, encoding="utf-8", newline="\n")
@@ -226,7 +227,7 @@ def test_the_plan_reads_the_demo_s_entries_as_its_own_and_a_hand_edit_as_one(
     }
 
 
-# --- E: a later plan behaves as on main -----------------------------------------------
+# --- E: a later plan behaves as on main ---------------------------------------------
 
 
 def _plan_data(root: Path) -> dict:
@@ -267,7 +268,7 @@ def test_a_later_plan_on_the_demo_behaves_as_on_a_config_with_no_orchestration(
     assert "orchestration" in _plan_data(demo)
 
 
-# --- C: the refusal, and the rollback --------------------------------------------------
+# --- C: the refusal, and the rollback -----------------------------------------------
 
 
 def test_a_pre_existing_orchestration_folder_is_refused_before_anything_is_written(
@@ -289,7 +290,9 @@ def test_a_pre_existing_orchestration_folder_is_refused_before_anything_is_writt
 
     assert payload["status"] == "error"
     assert payload["reason"] == "guard"
-    assert f"'{(tmp_path / DEMO_DIR).as_posix()}' already exists" in payload["errors"][0]
+    assert (
+        f"'{(tmp_path / DEMO_DIR).as_posix()}' already exists" in payload["errors"][0]
+    )
     assert _tree(tmp_path) == before
     assert sorted(p.name for p in tmp_path.iterdir()) == [DEMO_DIR]
 
@@ -473,17 +476,21 @@ def test_the_demo_imports_no_dagster(tmp_path: Path):
         "print(rc, sorted(m for m in sys.modules if m.split('.')[0] in "
         "('dagster', 'dagster_dbt', 'dagster_dg_cli', 'dbt')))\n"
     )
-    out = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=120,
-    ).stdout.strip().splitlines()[-1]
+    out = (
+        subprocess.run(  # noqa: S603  (this interpreter, a fixed script)
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        .stdout.strip()
+        .splitlines()[-1]
+    )
     assert out == "0 []"
 
 
-# --- D: without the [dagster] extra ---------------------------------------------------
+# --- D: without the [dagster] extra -------------------------------------------------
 
 
 def test_without_the_extra_the_demo_writes_everything_and_names_the_install(
@@ -549,7 +556,12 @@ def test_dg_dev_names_the_demo_s_dagster_home_whatever_the_environment_sets(
     assert home.is_absolute()
     assert home == (root / DAGSTER_HOME_DIR).resolve()
     assert (home / "dagster.yaml").is_file()
-    assert words[1:] == ["dg", "dev", "--target-path", (root / ORCHESTRATION_DIR).as_posix()]
+    assert words[1:] == [
+        "dg",
+        "dev",
+        "--target-path",
+        (root / ORCHESTRATION_DIR).as_posix(),
+    ]
     assert list(elsewhere.iterdir()) == []
 
 
@@ -568,7 +580,10 @@ def test_a_path_with_spaces_and_non_ascii_round_trips_through_every_file(
     assert Path(path) == (root / DEMO_FILENAME).resolve()
     assert "\\" not in path
     words = shlex.split(_step(payload, "dg dev")["command"])
-    assert Path(words[0].removeprefix("DAGSTER_HOME=")) == (root / DAGSTER_HOME_DIR).resolve()
+    assert (
+        Path(words[0].removeprefix("DAGSTER_HOME="))
+        == (root / DAGSTER_HOME_DIR).resolve()
+    )
     assert Path(words[-1]) == root / ORCHESTRATION_DIR
 
 
@@ -609,7 +624,9 @@ def test_a_config_above_that_names_an_orchestration_path_is_left_alone(
     (tmp_path / "scratch").mkdir()
     before = committed.read_bytes()
 
-    payload = _run(["--repo-root", str(tmp_path), "demo", "scratch/shop.duckdb"], capsys)
+    payload = _run(
+        ["--repo-root", str(tmp_path), "demo", "scratch/shop.duckdb"], capsys
+    )
 
     assert payload["status"] == "ok"
     assert payload["data"]["created"] == ["scratch/shop.duckdb"]

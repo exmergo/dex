@@ -211,6 +211,52 @@ it offers nothing (`offer: not_offered`, `reason_code: present`), nor where it
 holds another Python project's `pyproject.toml`, which the command would refuse
 (`reason_code: occupied`).
 
+## The demo's orchestration project
+
+`dex demo` writes an orchestration project of its own beside its dbt project
+(#1741), so `dex demo` then `dg dev` runs offline. It is the scaffold's shape,
+with the settings a load with no network needs:
+
+| File | What it holds |
+|---|---|
+| `demo_project/orchestration/pyproject.toml` | a `dg` project whose package is `dex_demo`, its dependency `exmergo-dex-core[dagster,duckdb]`, and `[tool.dg.cli.telemetry] enabled = false` |
+| `demo_project/orchestration/src/dex_demo/...` | the module `dg dev` loads, as the scaffold writes it |
+| `.../defs/analytics/defs.yaml` | the Dex component: `project` as a mapping (`project_dir` the dbt project, `profiles_dir` the orchestration folder, `target_path: target/dagster`, `install_deps: false`), `schedule`, and `target: prod` |
+| `demo_project/orchestration/profiles.yml` | the `prod` output dbt runs on under Dagster: the demo's DuckDB file, by the absolute path it had when the demo ran, in a `prod` schema |
+| `demo_project/orchestration/dex_schedule.yml` | the derivation `transform plan` writes for the same tree, written by the demo on its own clock with no plan stored: `fct_shipments`' 07:00 `Europe/Rome` deadline, and `shop.shipments` observed |
+| `demo_project/dagster_home/dagster.yaml` | the instance's settings, telemetry off: the `DAGSTER_HOME` the printed `dg dev` sets |
+
+Each setting answers one thing a plain scaffold would stop on offline: a
+deployment load refuses the dev target, so the component names `prod`;
+dagster-dbt runs dbt from a copy of the project in the component's state folder,
+where the dbt project's relative profile path would name a new, empty file, so
+the orchestration project's own profile names the file absolutely; dagster-dbt
+runs `dbt deps` at load unless `install_deps` is false; and the `dbt parse` it
+runs at load writes to `target_path`, which keeps the demo's seeded build in
+`target/` as it was. The scaffold itself is unchanged.
+
+The demo's `.dex/config.yml` names `orchestration.path` and the
+`orchestration.instance.url` `dg dev` serves (`http://localhost:3000/graphql`),
+and not `orchestration.vendor`: with the vendor set, every later
+`transform plan` derives the schedule and loads the code location, which needs
+the `[dagster]` extra. Its next steps end with `dg dev`, then
+`dex config set orchestration.vendor dagster`, the step that keeps the schedule
+derived. The `dg dev` step, typed into a POSIX shell from where the demo ran:
+
+```bash
+DAGSTER_HOME=<demo>/demo_project/dagster_home dg dev --target-path demo_project/orchestration
+```
+
+`DAGSTER_HOME` is spelled absolutely, since Dagster requires it, so the run
+history stays under the demo whatever the environment sets. Where the extra is missing (read from
+the installed metadata, never by importing Dagster) every file is still
+written, and the extra's install comes before `dg dev`.
+
+DuckDB takes one writer at a time. The observation probe holds the file only
+for its read, so a materialization that meets it fails on the file's lock and
+is run again, and a probe that meets a materialization reads `unchecked`, never
+"no new data".
+
 ## Reading Dagster's run history
 
 `exmergo_dex_core.maintain.dagster_runs.read_dagster_runs` reads the newest runs

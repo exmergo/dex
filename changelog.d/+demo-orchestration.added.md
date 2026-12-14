@@ -1,0 +1,21 @@
+**`dex demo` writes a runnable orchestration project, so `dex demo` then
+`dg dev` runs the demo's dbt project under Dagster, offline.** Beside the dbt
+project the demo writes `demo_project/orchestration/`, a Dagster project whose
+one component is Dex's dbt component, with the `dex_schedule.yml` that
+`transform plan` derives for the same tree: one mart, `fct_shipments`, with a
+daily 07:00 `Europe/Rome` deadline on its capture time and no test, scheduled at
+05:00 in that zone, and the `shipments` source observed through its
+`loaded_at_field`. The component names a `prod` target of its own profile (a
+schema of the same DuckDB file, never Dex's dev namespace), installs no package
+at load, and leaves the seeded build in `target/` alone, and telemetry is off.
+`demo_project/dagster_home/` is the `DAGSTER_HOME` the printed `dg dev` sets, so
+the run history `maintain incidents` reads persists. `.dex/config.yml` names
+`orchestration.path` and the `orchestration.instance.url` `dg dev` serves, and
+not `orchestration.vendor`, so a later `transform plan` behaves as before until
+`dex config set orchestration.vendor dagster`, the last next step. Every file is
+a create diff in `diffs` and listed in `data.created`. Without the `[dagster]`
+extra the demo writes the same files and names the extra's install before
+`dg dev`; it imports no Dagster either way. A failure writing any file after the
+dbt project removes everything the demo wrote, and an existing `demo_project/`
+(a file, a link, an empty folder, or one holding only `orchestration/`) is
+refused before anything is written.

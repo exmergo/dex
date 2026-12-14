@@ -187,8 +187,7 @@ MART_TIMEZONE = "Europe/Rome"
 MART_DEADLINE_COLUMN = "loaded_at"
 _MART_YML = f"models/marts/{MART_MODEL}.yml"
 _MART_SQL = (
-    f"select {', '.join(_SHIPMENT_COLUMNS)}\n"
-    f"from {{{{ ref('{_SHIPMENTS_MODEL}') }}}}\n"
+    f"select {', '.join(_SHIPMENT_COLUMNS)}\nfrom {{{{ ref('{_SHIPMENTS_MODEL}') }}}}\n"
 )
 _MART_YAML_TEXT = "version: 2\n\n" + yaml.safe_dump(
     {

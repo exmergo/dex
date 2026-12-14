@@ -493,11 +493,27 @@ def test_the_first_run_on_ramp_works_on_a_clean_install(wheel: str, tmp_path: Pa
         "demo_project/dbt/models/staging/stg_shipments.sql",
         "demo_project/dbt/models/semantic/metricflow_time_spine.sql",
         "demo_project/dbt/models/semantic/_semantic.yml",
+        "demo_project/dbt/models/marts/fct_shipments.sql",
+        "demo_project/dbt/models/marts/fct_shipments.yml",
         "demo_project/dbt/dbt_packages/elementary/dbt_project.yml",
         "demo_project/dbt/target/manifest.json",
         "demo_project/dbt/target/run_results.json",
         "demo_project/dbt/target/semantic_manifest.json",
+        # The orchestration project (#1741), written on `[duckdb]` alone.
+        "demo_project/orchestration/pyproject.toml",
+        "demo_project/orchestration/src/dex_demo/__init__.py",
+        "demo_project/orchestration/src/dex_demo/definitions.py",
+        "demo_project/orchestration/src/dex_demo/defs/__init__.py",
+        "demo_project/orchestration/src/dex_demo/defs/analytics/defs.yaml",
+        "demo_project/orchestration/profiles.yml",
+        "demo_project/orchestration/dex_schedule.yml",
+        "demo_project/dagster_home/dagster.yaml",
     ]
+    # This install has no `[dagster]` extra, so the tour names its install
+    # before `dg dev`: the demo read the installed metadata, not Dagster.
+    commands = [step["command"] for step in created["data"]["next_steps"]]
+    install = commands.index('pip install "exmergo-dex-core[dagster]"')
+    assert commands[install + 1].startswith("DAGSTER_HOME=")
     # The shop's 29,512 rows, the loader's 168 shipments, and the 48 the seeded
     # history puts in Elementary's 4 tables.
     assert created["data"]["row_count"] == 29512 + 168 + 48

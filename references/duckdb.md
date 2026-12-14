@@ -107,6 +107,46 @@ names nothing on `orders`, whose metrics read none of `stg_order_items`' columns
 `order_items` holds no measure: the shop's `order_items` has no time column, and
 MetricFlow gives every measure one.
 
+**One mart with a deadline.** `models/marts/fct_shipments` selects
+`stg_shipments` and declares a daily deadline on `loaded_at`: 07:00
+`Europe/Rome`, on the capture basis, since what has to hold by then is that the
+loader landed the day's shipments, which `shipped_at` cannot say for rows that
+land late. It carries no test, so the seeded builds and Elementary's rows are the
+seven tests above; the newest build, whose freshness test failed, skipped it.
+
+**An orchestration project beside it** (#1741). `demo_project/orchestration/`
+is a Dagster project whose one component is Dex's dbt component over
+`demo_project/dbt/`, with the `dex_schedule.yml` that `transform plan` derives
+for the same tree, written by the demo directly on its one clock:
+`fct_shipments` on `0 5 * * *` in `Europe/Rome` (the deadline less the default
+`deadline_lead`), `stg_shipments` downstream of it, the other models on the
+default schedule, and `shop.shipments` observed through its `loaded_at_field`.
+`demo_project/dagster_home/` is the `DAGSTER_HOME` the printed `dg dev` sets, so
+the run history `maintain incidents` reads stays there. The component is set so
+that `dg dev`, as the next steps print it, loads and runs offline:
+
+- `target: prod`, since a deployment load refuses the dev target Dex builds
+  into: an output of the orchestration project's own `profiles.yml`, a `prod`
+  schema of the same file. The dbt project's own profile, with `dev` alone, is
+  unchanged.
+- That profile names the warehouse by its absolute path when the demo ran,
+  because dagster-dbt runs dbt from a copy of the project in the component's
+  state folder, where a relative path names a new, empty file. Move the demo,
+  and run `dex demo` again in the new place.
+- `install_deps: false`, so no load runs `dbt deps` against the package hub.
+- `target_path: target/dagster`, so the `dbt parse` a load runs leaves the build
+  the demo seeded in `target/` as it was.
+- Telemetry off, in `dg`'s config and in `dagster.yaml`.
+
+DuckDB takes one writer at a time: a run that meets the observation sensor's
+read fails on the file's lock and is run again; the probe holds the file only
+for its read. `.dex/config.yml` names `orchestration.path` and the instance
+`dg dev` serves (`orchestration.instance.url`), and leaves `orchestration.vendor`
+unset, so a later `transform plan` neither derives the schedule nor loads the
+code location until `dex config set orchestration.vendor dagster`, the last
+next step. The demo imports no Dagster: without the `[dagster]` extra it writes
+the same files and names the extra's install before `dg dev`.
+
 **The builds are dated back from when the demo ran**, and so are the
 shipments, unlike every other date here but the project's source files, dated a
 day before the oldest build. The
@@ -116,9 +156,9 @@ so builds dated from the fixed anchor would read as long over. Weekly builds kee
 the incident open for about three weeks after `dex demo`. The pinned digests are
 taken at a fixed generation time, so the offsets are pinned and only the dates
 move. `explore map` leaves the package's four tables out of the ranking, as it
-does for a real install. The three staging views and the time spine were never
-built, so `dex maintain verify` reports them as `no_relation` until a build makes
-them.
+does for a real install. The three staging views, the mart and the time spine
+were never built, so `dex maintain verify` reports them as `no_relation` until a
+build makes them.
 Run `dex transform deps` first, then `dex transform build --target dev`. The
 order matters: `dbt_packages/elementary/` holds only the recorded
 `dbt_project.yml`, and the build installs packages only where that directory is
