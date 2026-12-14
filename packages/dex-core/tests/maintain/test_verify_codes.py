@@ -240,6 +240,26 @@ def test_a_literal_s_case_is_part_of_its_claim():
     )
 
 
+def test_a_parent_named_in_another_case_is_the_same_claim():
+    def parent(model: str) -> list[VerifyClaim]:
+        manifest = _manifest()
+        node = manifest["nodes"][f"model.{PROJECT}.fct_items"]
+        node["config"]["meta"]["dex"]["population"] = {
+            "parent": {"model": model, "key": {"item_id": "ITEM_ID"}}
+        }
+        return verify_claims(manifest)
+
+    assert (
+        _claim(parent("stg_items"), ClaimKind.POPULATION_PARENT).claim
+        == _claim(parent("STG_ITEMS"), ClaimKind.POPULATION_PARENT).claim
+    )
+    # The pair: another parent is another claim.
+    assert (
+        _claim(parent("stg_items"), ClaimKind.POPULATION_PARENT).claim
+        != _claim(parent("raw_items"), ClaimKind.POPULATION_PARENT).claim
+    )
+
+
 def test_a_model_reading_two_relations_has_a_join_claim():
     manifest = _manifest()
     node = manifest["nodes"][f"model.{PROJECT}.fct_items"]

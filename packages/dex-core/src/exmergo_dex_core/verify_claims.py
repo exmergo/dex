@@ -293,12 +293,31 @@ def _model_claims(
 def _canonical(content: Mapping[str, Any]) -> dict[str, Any]:
     """``content`` as one digest per key, of its canonical JSON, so a nested
     declaration (a filter's list, a parent's key, a history block) is hashed in
-    one form, never compared by Python's own ordering, and keeps its case:
-    ``claim_id`` folds a string parameter to lower case, which is right for a
-    name and wrong for a literal (``excludes: ["Paid"]`` is not ``["paid"]``),
-    and a hexadecimal digest has no case to fold."""
+    one form, never compared by Python's own ordering. A name is folded, as
+    ``claim_id`` folds one, since dbt resolves it whatever its case; a filter's
+    literal is not (``excludes: ["Paid"]`` is not ``["paid"]``), and its
+    hexadecimal digest has no case left to fold."""
 
-    return {str(key): _digest(value) for key, value in content.items()}
+    return {
+        str(key): _digest(value if key in _LITERALS else _folded(value))
+        for key, value in content.items()
+    }
+
+
+#: The content keys that hold literals a comparison reads as written; every
+#: other string in a claim's content is a name dbt resolves case-insensitively
+#: (a parent model, a key column, a snapshot) or a setting, and is folded.
+_LITERALS = frozenset({"includes", "excludes"})
+
+
+def _folded(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.strip().lower()
+    if isinstance(value, Mapping):
+        return {_folded(k): _folded(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_folded(v) for v in value]
+    return value
 
 
 def _digest(value: Any) -> str:
