@@ -17,6 +17,7 @@ import pytest
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.demo import DEMO_FILENAME
+from exmergo_dex_core.demo.orchestration import INSTANCE_URL
 
 pytest.importorskip("duckdb")
 
@@ -139,12 +140,13 @@ def test_demo_creates_the_warehouse_and_wires_it_up(run_from, capsys):
     assert config.duckdb is not None and config.duckdb.path == DEMO_FILENAME
     # Pinned, so a second dbt project beside it never makes discovery ambiguous.
     assert config.dbt_project_dir == "demo_project/dbt"
-    # Where the orchestration project is, and the instance dg dev serves; no
-    # vendor, so later plans neither derive the schedule nor load the location.
+    # Where the orchestration project is, and nothing else: no instance, so no
+    # incident read dials one, and no vendor, so later plans neither derive the
+    # schedule nor load the code location. The next steps name both (#1741).
     assert config.orchestration.path == "demo_project/orchestration"
-    assert config.orchestration.instance.url == "http://localhost:3000/graphql"
+    assert config.orchestration.instance.url is None
     assert config.orchestration.vendor is None
-    assert set(config.orchestration.model_fields_set) == {"path", "instance"}
+    assert set(config.orchestration.model_fields_set) == {"path"}
     # The reviewable files are diffs; the build's artifacts are not.
     assert {d["op"] for d in payload["diffs"]} == {"create"}
     assert [d["path"] for d in payload["diffs"]] == [
@@ -164,6 +166,7 @@ def test_demo_creates_the_warehouse_and_wires_it_up(run_from, capsys):
             run_from.spell("demo_project/orchestration"),
             run_from.root / "demo_project" / "dagster_home",
         ),
+        f"dex config set orchestration.instance.url {INSTANCE_URL}{run_from.rerun}",
         f"dex config set orchestration.vendor dagster{run_from.rerun}",
     ]
     assert all(step["shows"] for step in data["next_steps"])
@@ -262,14 +265,17 @@ def test_demo_takes_a_target_path(run_from, capsys):
     # file: a bare `explore map` run from here would not find that config. The
     # name is spelled from the caller's shell, because a live --path is.
     named = f"{run_from.rerun} --path {run_from.spell('sandbox/shop.duckdb')}"
-    *explore, incidents, diagnose, dg_dev, vendor = payload["data"]["next_steps"]
+    *explore, incidents, diagnose, dg_dev, url, vendor = payload["data"]["next_steps"]
     assert all(step["command"].endswith(named) for step in explore)
     # The incident commands find the dbt project from the config's root, so they
     # name that root, spelled from the caller's shell, rather than the file.
     rooted = f" --repo-root {run_from.spell('sandbox')}"
     assert incidents["command"] == f"dex maintain incidents{rooted}"
     assert diagnose["command"] == f"dex maintain diagnose{rooted}"
-    # So does the setting; dg dev names the project as the shell finds it.
+    # So do the settings; dg dev names the project as the shell finds it.
+    assert url["command"] == (
+        f"dex config set orchestration.instance.url {INSTANCE_URL}{rooted}"
+    )
     assert vendor["command"] == f"dex config set orchestration.vendor dagster{rooted}"
     assert dg_dev["command"] == _dg_dev(
         run_from.spell("sandbox/demo_project/orchestration"),
@@ -305,12 +311,12 @@ def test_an_absolute_target_is_written_where_it_names(
     assert _files_under(project) == []
     assert _files_under(caller) == []
     rerun = f" --repo-root {project.as_posix()}" if with_repo_root else ""
-    *explore, incidents, diagnose, dg_dev, vendor = payload["data"]["next_steps"]
+    *explore, incidents, diagnose, dg_dev, url, vendor = payload["data"]["next_steps"]
     assert all(
         step["command"].endswith(f"{rerun} --path {target.as_posix()}")
         for step in explore
     )
-    for step in (incidents, diagnose, vendor):
+    for step in (incidents, diagnose, url, vendor):
         assert step["command"].endswith(f" --repo-root {elsewhere.as_posix()}")
     assert dg_dev["command"] == _dg_dev(
         (elsewhere / "demo_project" / "orchestration").as_posix(),

@@ -35,6 +35,7 @@ from .elementary import seeded_runs
 from .orchestration import (
     DAGSTER_HOME_DIR,
     INSTALL_EXTRA,
+    INSTANCE_URL,
     ORCHESTRATION_DIR,
     build_orchestration,
     demo_orchestration_config,
@@ -135,16 +136,29 @@ def _orchestration_steps(
                 "go; more than twelve hours after the demo, the shipments' "
                 "freshness test fails and holds the mart back, the incident "
                 "the tour diagnoses. Its run history stays in the demo's "
-                "dagster_home, and while dg dev runs, dex maintain incidents "
-                "reads it as the dagster source. Typed as printed into a POSIX "
+                "dagster_home, which dex maintain incidents reads once the next "
+                "step names the instance. Typed as printed into a POSIX "
                 "shell (bash, zsh); in PowerShell, set $env:DAGSTER_HOME to "
                 "that folder first and run the rest"
             ),
         },
         {
+            "command": (
+                f"dex config set orchestration.instance.url {INSTANCE_URL}{rooted}"
+            ),
+            "shows": (
+                "names the instance dg dev serves, so dex maintain incidents and "
+                "dex maintain diagnose read its run history as the dagster "
+                "source beside Elementary and dbt's run results. The demo does "
+                "not write it: once set, every incident read asks that address, "
+                "and finds it unreachable while dg dev is not running. Shown as "
+                "a diff; the same command with --confirm writes it"
+            ),
+        },
+        {
             "command": f"dex config set orchestration.vendor dagster{rooted}",
             "shows": (
-                "the one setting the demo leaves to you: with it, every transform "
+                "the other setting the demo leaves to you: with it, every transform "
                 "plan derives dex_schedule.yml again from the declarations and "
                 "loads the code location before it is stored. Without it the "
                 "schedule stays as the demo derived it. Shown as a diff; the same "
@@ -187,9 +201,7 @@ def _next_steps(
                     f"{_LATE_TEST_NAME} failed in the newest build alone: the "
                     "shipments it checks had not landed yet. dbt's run results "
                     "hold the newest build too, the same run as Elementary's "
-                    "newest. Dagster's run history is read too, once dg dev "
-                    "(below) serves it; until then that source is refused, as "
-                    "unreachable where nothing listens on port 3000"
+                    "newest"
                 ),
             },
             {
@@ -273,10 +285,12 @@ def _orchestration_notes(missing: list[str]) -> list[str]:
         "profiles.yml (a schema of the same file, which names it by the absolute "
         "path it has now: moved, edit that path), installs no package, "
         "and keeps the build the demo seeded in target/. "
-        f"{DAGSTER_HOME_DIR}/ is its DAGSTER_HOME, where the run history "
-        ".dex/config.yml's orchestration.instance.url reads stays. "
-        "orchestration.vendor is left unset, so later plans do not derive the "
-        "schedule or load the code location until you set it. DuckDB lets one "
+        f"{DAGSTER_HOME_DIR}/ is its DAGSTER_HOME, where its run history "
+        "stays. .dex/config.yml names orchestration.path alone: "
+        "orchestration.instance.url, which points dex maintain incidents at "
+        "that history, and orchestration.vendor, which has later plans derive "
+        "the schedule and load the code location, are next steps for you to "
+        "set. DuckDB lets one "
         "process write the file at a time: a run that meets the observation "
         "probe's read fails on the file's lock, and is run again"
     ]

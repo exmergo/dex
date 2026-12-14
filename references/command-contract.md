@@ -107,7 +107,9 @@ dex demo [path]                   -> generate a seeded local DuckDB warehouse (t
                                      (#1741), written without the [dagster] extra too;
                                      reports every artifact under data.created and
                                      names what to run next under data.next_steps,
-                                     dg dev and orchestration.vendor included. A relative path
+                                     dg dev and the two settings the demo leaves
+                                     to the user (orchestration.instance.url,
+                                     orchestration.vendor) included. A relative path
                                      resolves against --repo-root and is reported
                                      relative to it; the next steps carry the same
                                      --repo-root so they run as printed. Create-only

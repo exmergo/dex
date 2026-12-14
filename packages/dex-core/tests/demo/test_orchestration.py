@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import socket
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -245,7 +246,7 @@ def _plan_data(root: Path) -> dict:
 def test_a_later_plan_on_the_demo_behaves_as_on_a_config_with_no_orchestration(
     tmp_path: Path, capsys, pinned_clock
 ):
-    """The demo writes `orchestration.path` and `instance.url` and no vendor,
+    """The demo writes `orchestration.path` alone, no instance and no vendor,
     so a later `transform plan` is the plan the demo's config gave before it
     named an orchestration block at all: no schedule derived, no code location
     loaded. Its pair: with the vendor the next steps name, the same plan
@@ -483,36 +484,56 @@ def test_a_folder_another_run_made_inside_the_demo_s_own_is_not_where_it_stops(
 # --- the network --------------------------------------------------------------------
 
 
-def test_the_demo_opens_no_connection_and_the_incident_read_asks_the_instance(
+def test_the_demo_and_its_incident_read_open_no_connection(
     tmp_path: Path, capsys, no_network
 ):
-    """`dex demo` asks for no socket at all, loopback included. Its pair, and
-    `orchestration.instance.url` at its receiver: `maintain incidents` asks the
-    instance the config names (refused, since no `dg dev` runs here), and reads
-    its source as unreachable rather than unconfigured."""
+    """`dex demo` and the tour's `maintain incidents` after it ask for no
+    socket at all, loopback included: the config names no instance, so the
+    Dagster source reads `instance_unconfigured`. Its pair is the next test."""
 
     demo = _demo(tmp_path, capsys)
-    assert no_network == []
+    config = yaml.safe_load((tmp_path / ".dex" / "config.yml").read_text("utf-8"))
+    assert config["orchestration"] == {"path": ORCHESTRATION_DIR}
 
     command = shlex.split(_step(demo, "maintain incidents")["command"])[1:]
     data = _run(command, capsys)["data"]
-    assert no_network and set(no_network) <= {("localhost", 3000)}
-    assert data["sources"]["dagster"]["reason_code"] == "unreachable"
-
-
-def test_without_the_instance_url_the_dagster_source_reads_unconfigured(
-    tmp_path: Path, capsys, no_network
-):
-    demo = _demo(tmp_path, capsys)
-    config = tmp_path / ".dex" / "config.yml"
-    document = yaml.safe_load(config.read_text(encoding="utf-8"))
-    del document["orchestration"]["instance"]
-    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
-
-    command = shlex.split(_step(demo, "maintain incidents")["command"])[1:]
-    data = _run(command, capsys)["data"]
-    assert no_network == []
     assert data["sources"]["dagster"]["reason_code"] == "instance_unconfigured"
+
+
+def test_the_printed_instance_url_step_points_the_incident_read_at_dg_dev(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """The `orchestration.instance.url` step, run as printed with `--confirm`,
+    at its receiver: `maintain incidents` asks that address (refused here,
+    since no `dg dev` runs) and reads the Dagster source as unreachable rather
+    than unconfigured. Any address but this machine's fails the test."""
+
+    asked: list[tuple[str, int]] = []
+
+    def refuse(address) -> None:
+        host = str(address[0]).lower() if isinstance(address, tuple) else ""
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            raise AssertionError("the demo opened a network connection")
+        asked.append((host, int(address[1])))
+        raise ConnectionRefusedError("nothing listens there in a test")
+
+    def connect(_socket, address, *_args, **_kwargs):
+        refuse(address)
+
+    def create_connection(address, *_args, **_kwargs):
+        refuse(address)
+
+    demo = _demo(tmp_path, capsys)
+    step = shlex.split(_step(demo, "orchestration.instance.url")["command"])[1:]
+    assert step[:4] == ["config", "set", "orchestration.instance.url", INSTANCE_URL]
+    assert _run([*step, "--confirm"], capsys)["status"] == "ok"
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    command = shlex.split(_step(demo, "maintain incidents")["command"])[1:]
+    data = _run(command, capsys)["data"]
+    assert asked and set(asked) <= {("localhost", 3000)}
+    assert data["sources"]["dagster"]["reason_code"] == "unreachable"
 
 
 def test_the_demo_imports_no_dagster(tmp_path: Path):
@@ -686,16 +707,19 @@ def test_a_config_above_that_names_an_orchestration_path_is_left_alone(
     assert not any("dg dev" in s["command"] for s in payload["data"]["next_steps"])
 
 
-def test_the_next_steps_name_dg_dev_the_incident_commands_and_the_vendor(
+def test_the_next_steps_name_dg_dev_the_incident_commands_and_both_settings(
     tmp_path: Path, capsys
 ):
     payload = _demo(tmp_path, capsys)
     commands = [s["command"] for s in payload["data"]["next_steps"]]
     rooted = f" --repo-root {shlex.quote(tmp_path.as_posix())}"
-    assert commands[-4:-2] == [
+    assert commands[-5:-3] == [
         f"dex maintain incidents{rooted}",
         f"dex maintain diagnose{rooted}",
     ]
-    assert commands[-2].startswith("DAGSTER_HOME=")
+    assert commands[-3].startswith("DAGSTER_HOME=")
+    assert commands[-2] == (
+        f"dex config set orchestration.instance.url {INSTANCE_URL}{rooted}"
+    )
     assert commands[-1] == f"dex config set orchestration.vendor dagster{rooted}"
     assert INSTANCE_URL.rsplit("/", 1)[0] in _step(payload, "dg dev")["shows"]

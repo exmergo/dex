@@ -22,8 +22,9 @@ effect where it is received:
 The first six are `defs.yaml` attributes.
 
 Each is a pair where a plant can break it: a `defs.yaml` planted broken does
-not load. `orchestration.instance.url` is received by the run-history reader,
-held without Dagster in `tests/demo/test_orchestration.py`.
+not load. The demo writes no `orchestration.instance.url`; the step that sets
+it is held at its receiver, the run-history reader, without Dagster in
+`tests/demo/test_orchestration.py`.
 
 Opt-in with ``DEX_TEST_ORCHESTRATION=1``, like the rest of this folder.
 """

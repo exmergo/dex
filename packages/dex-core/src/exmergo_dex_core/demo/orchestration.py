@@ -13,7 +13,8 @@ so ``dex demo`` then ``dg dev`` runs the dbt project under Dagster, offline:
   ``shipments`` source, which has a ``loaded_at_field``. A test holds the file
   equal to what ``transform plan`` derives for the same tree.
 - ``demo_project/dagster_home/dagster.yaml``: the ``DAGSTER_HOME`` the printed
-  ``dg dev`` names, so the run history ``maintain incidents`` reads persists
+  ``dg dev`` names, so the run history ``maintain incidents`` reads, once
+  ``orchestration.instance.url`` names the instance, persists
   between runs. Its telemetry is off.
 
 Where it differs from the scaffold, each difference is what ``dg dev`` needs to
@@ -92,7 +93,8 @@ DEPLOY_SCHEMA = "prod"
 #: The folder under the dbt project where the parse dagster-dbt runs at load
 #: writes its manifest, apart from the build the demo seeds in ``target/``.
 DAGSTER_TARGET_PATH = "target/dagster"
-#: The run-history API ``dg dev`` serves, which ``maintain incidents`` reads.
+#: The run-history API ``dg dev`` serves, which ``maintain incidents`` reads
+#: once ``orchestration.instance.url`` names it (a next step, never written).
 INSTANCE_URL = "http://localhost:3000/graphql"
 #: The install that brings ``dg dev``, as the extra's own refusal names it.
 INSTALL_EXTRA = 'pip install "exmergo-dex-core[dagster]"'
@@ -277,16 +279,13 @@ def schedule_text(now: datetime) -> tuple[str, od.Derivation]:
 
 def demo_orchestration_config() -> OrchestrationConfig:
     """The ``orchestration:`` block the demo writes: where the project is, and
-    the instance ``dg dev`` serves. No ``vendor``: with it set, every later
-    ``transform plan`` would derive the schedule and load the code location,
-    which needs the ``[dagster]`` extra."""
+    nothing else. No ``vendor``: with it set, every later ``transform plan``
+    would derive the schedule and load the code location, which needs the
+    ``[dagster]`` extra. No ``instance.url``: with it set, every ``maintain
+    incidents`` asks that address for run history, whether ``dg dev`` runs or
+    not. The next steps name both settings, for the user to write."""
 
-    from ..config import OrchestrationInstance
-
-    return OrchestrationConfig(
-        path=ORCHESTRATION_DIR,
-        instance=OrchestrationInstance(url=INSTANCE_URL),
-    )
+    return OrchestrationConfig(path=ORCHESTRATION_DIR)
 
 
 def build_orchestration(

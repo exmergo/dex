@@ -146,12 +146,15 @@ blocking check. The `prod` schema a run builds is a schema of the same file, so
 
 DuckDB takes one writer at a time: a run that meets the observation sensor's
 read fails on the file's lock and is run again; the probe holds the file only
-for its read. `.dex/config.yml` names `orchestration.path` and the instance
-`dg dev` serves (`orchestration.instance.url`), and leaves `orchestration.vendor`
-unset, so a later `transform plan` neither derives the schedule nor loads the
-code location until `dex config set orchestration.vendor dagster`, the last
-next step. The demo imports no Dagster: without the `[dagster]` extra it writes
-the same files and names the extra's install before `dg dev`.
+for its read. `.dex/config.yml` names `orchestration.path` alone. The next
+steps after `dg dev` name the two settings the demo leaves to you:
+`dex config set orchestration.instance.url http://localhost:3000/graphql`, so
+`maintain incidents` reads the run history `dg dev` serves (unset, the tour's
+incident reads dial no instance), and `dex config set orchestration.vendor
+dagster`, so a later `transform plan` derives the schedule and loads the code
+location (unset, plans behave as before). The demo imports no Dagster: without
+the `[dagster]` extra it writes the same files and names the extra's install
+before `dg dev`.
 
 **The builds are dated back from when the demo ran**, and so are the
 shipments, unlike every other date here but the project's source files, dated a

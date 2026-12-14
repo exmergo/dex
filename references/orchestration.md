@@ -235,13 +235,16 @@ runs `dbt deps` at load unless `install_deps` is false; and the `dbt parse` it
 runs at load writes to `target_path`, which keeps the demo's seeded build in
 `target/` as it was. The scaffold itself is unchanged.
 
-The demo's `.dex/config.yml` names `orchestration.path` and the
-`orchestration.instance.url` `dg dev` serves (`http://localhost:3000/graphql`),
-and not `orchestration.vendor`: with the vendor set, every later
-`transform plan` derives the schedule and loads the code location, which needs
-the `[dagster]` extra. Its next steps end with `dg dev`, then
-`dex config set orchestration.vendor dagster`, the step that keeps the schedule
-derived. The `dg dev` step, typed into a POSIX shell from where the demo ran:
+The demo's `.dex/config.yml` names `orchestration.path` alone. Not
+`orchestration.instance.url`: with it set, every `maintain incidents` asks that
+address for run history, whether `dg dev` runs or not. Not
+`orchestration.vendor`: with it set, every later `transform plan` derives the
+schedule and loads the code location, which needs the `[dagster]` extra. Its
+next steps end with `dg dev`, then
+`dex config set orchestration.instance.url http://localhost:3000/graphql`, the
+instance `dg dev` serves, then `dex config set orchestration.vendor dagster`,
+the step that keeps the schedule derived. The `dg dev` step, typed into a POSIX
+shell from where the demo ran:
 
 ```bash
 DAGSTER_HOME=<demo>/demo_project/dagster_home dg dev --target-path demo_project/orchestration

@@ -9,10 +9,12 @@ daily 07:00 `Europe/Rome` deadline on its capture time and no test, scheduled at
 schema of the same DuckDB file, never Dex's dev namespace), installs no package
 at load, and leaves the seeded build in `target/` alone, and telemetry is off.
 `demo_project/dagster_home/` is the `DAGSTER_HOME` the printed `dg dev` sets, so
-the run history `maintain incidents` reads persists. `.dex/config.yml` names
-`orchestration.path` and the `orchestration.instance.url` `dg dev` serves, and
-not `orchestration.vendor`, so a later `transform plan` behaves as before until
-`dex config set orchestration.vendor dagster`, the last next step. Every file is
+its run history persists. `.dex/config.yml` names `orchestration.path` alone;
+the next steps after `dg dev` name the two settings left to the user,
+`dex config set orchestration.instance.url http://localhost:3000/graphql`, which
+points `maintain incidents` at that history, and
+`dex config set orchestration.vendor dagster`, without which a later
+`transform plan` behaves as before. Every file is
 a create diff in `diffs` and listed in `data.created`. Without the `[dagster]`
 extra the demo writes the same files and names the extra's install before
 `dg dev`; it imports no Dagster either way. A failure writing any file after the

@@ -159,7 +159,8 @@ dex maintain diagnose    # the causes: a key delivered twice, shipments that lan
 
 With the `[dagster]` extra, the demo's last next steps run the same dbt project
 under Dagster, still offline: `dg dev` with the demo's `DAGSTER_HOME`, whose run
-history `maintain incidents` then reads too.
+history `maintain incidents` reads too once the next step,
+`dex config set orchestration.instance.url`, names it.
 
 ## Further reading
 

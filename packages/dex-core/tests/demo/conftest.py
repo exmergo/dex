@@ -85,43 +85,18 @@ def run_from(
     assert sorted(caller.rglob("*")) == [], "dex demo wrote into the caller's cwd"
 
 
-#: The names a connection to this machine goes by.
-LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
-
-
 @pytest.fixture
-def no_network(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
-    """Any socket a command opens to another machine fails the test: the demo
-    promises none.
-
-    One to this machine is refused as a closed port refuses it, without
-    connecting, and recorded: ``.dex/config.yml`` names the Dagster instance
-    ``dg dev`` serves on localhost (#1741), which ``maintain incidents`` asks
-    for its run history, and finds unreachable when ``dg dev`` is not running.
-    The fixture returns the loopback addresses asked for.
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any socket a command opens fails the test: the demo promises none.
 
     Python's sockets only: a connection made from native code (a DuckDB
-    extension autoload, say) would pass it. The demo loads no extension."""
+    extension autoload, say) would pass it. The demo loads no extension.
 
-    asked: list[tuple[str, int]] = []
+    Here rather than in ``test_project.py``, which held it until the demo's
+    orchestration tests (#1741) needed it too."""
 
-    def address_of(args, kwargs) -> tuple:
-        address = kwargs.get("address", args[0] if args else None)
-        return address if isinstance(address, tuple) else (address,)
-
-    def refuse(address: tuple) -> None:
-        host = str(address[0]).strip("[]").lower() if address else ""
-        if host in LOOPBACK:
-            asked.append((host, int(address[1])))
-            raise ConnectionRefusedError("refused: nothing listens there in a test")
+    def refuse(*_args, **_kwargs):
         raise AssertionError("the demo opened a network connection")
 
-    def connect(_self, *args, **kwargs):
-        refuse(address_of(args, kwargs))
-
-    def create_connection(*args, **kwargs):
-        refuse(address_of(args, kwargs))
-
-    monkeypatch.setattr(socket.socket, "connect", connect)
-    monkeypatch.setattr(socket, "create_connection", create_connection)
-    return asked
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
