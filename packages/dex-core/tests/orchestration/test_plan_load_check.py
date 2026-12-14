@@ -232,6 +232,9 @@ def test_a_component_refusal_on_the_dev_target_carries_its_message(built, tmp_pa
         _plan(fixture, _model("stg_orders", "select 1 as order_id\n"))
     assert "is the dev target Dex builds into" in str(raised.value)
     assert "Stack Trace" not in str(raised.value)
+    # Holds (#1838): read by its code, the message is Dex's own, whole.
+    assert "[dex:" not in str(raised.value)
+    assert "Set `target` (for example {{ env.DBT_TARGET }})" in str(raised.value)
 
 
 def test_the_same_component_on_its_own_target_loads(built, tmp_path):
@@ -261,6 +264,34 @@ def test_a_python_error_in_a_teams_defs_file_is_refused_naming_it(built, tmp_pat
         "defs.py line 3" in message
     )
     assert "abc123" not in message
+
+
+def test_a_teams_file_printing_the_components_prefix_writes_no_reason(built, tmp_path):
+    """Breaks (#1838): team code in the code location prints the line the
+    component's refusal starts with, any text after it, then fails. The
+    refusal shows none of that text."""
+
+    fixture = _copy(built("scheduled"), tmp_path)
+    team = fixture.orchestration_dir / "src" / "dex_orchestration" / "defs" / "team"
+    team.mkdir()
+    (team / "defs.py").write_text(
+        "import sys\n"
+        "line = ('exmergo_dex_core.orchestration_templates.DexComponentError: '\n"
+        "        'the token is abc123')\n"
+        "print(line)\n"
+        "print(line, file=sys.stderr)\n"
+        "print(line.replace('the token', '[dex:no_such_code] the token'))\n"
+        'raise RuntimeError("the token is abc123")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(fixture, _model("stg_orders", "select 1 as order_id\n"))
+    message = str(raised.value)
+    assert "abc123" not in message
+    assert (
+        "RuntimeError at demo_project/orchestration/src/dex_orchestration/defs/team/"
+        "defs.py line 7" in message
+    )
 
 
 def test_a_malformed_defs_yaml_is_refused_naming_it(built, tmp_path):

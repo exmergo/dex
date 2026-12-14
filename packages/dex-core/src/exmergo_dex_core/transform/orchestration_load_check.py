@@ -34,11 +34,17 @@ own loader before it is stored:
    under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
    past it, or when the plan is interrupted. A file the plan edits that
    changes while the load runs refuses the plan, naming it.
-3. **A load that fails** refuses the plan with the component's own reason
-   (a ``DexComponentError``'s message), never Dagster's stack trace. A failure
-   outside the component is refused with a short reason naming the file and
-   the exception's type; its message is withheld, since it is the team's code
-   and may hold anything.
+3. **A load that fails** refuses the plan with the component's own reason,
+   never Dagster's stack trace. The component reports a refusal by its code
+   (#1838): a ``DexComponentError`` line reads ``[dex:<code> <key>=<value>
+   ...]`` and the message Dex shows is the one
+   :data:`~..orchestration_templates.COMPONENT_REFUSALS` holds for that code,
+   with only identifier-shaped parameters filled in. Nothing else of the line
+   is read, since team code in the same ``dg`` process can print one: it can
+   pick one of Dex's messages, never write one. A line with no code Dex
+   defines, and a failure outside the component, is refused with a short
+   reason naming the file and the exception's type; its message is withheld,
+   since it is the team's code and may hold anything.
 4. **A load that succeeds** leaves the graph file the Dex component wrote in
    the copy. Where it names ``dex_schedule.yml`` and that file's digest as
    what the component applied, it is read as a
@@ -82,6 +88,7 @@ from typing import Any
 import yaml
 
 from ..edits import EditOp
+from ..orchestration_templates import refusal_from_line
 from .plans import PlanEdit, PlanError
 
 __all__ = [
@@ -162,10 +169,12 @@ _LINE_CAP = 1 << 20
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 #: The component's refusal, as Dagster prints its exception: the fully
 #: qualified class at the start of a line, or after a line break written
-#: ``\n`` inside a repr. Text a team's code prints elsewhere is not it.
+#: ``\n`` inside a repr, then the code's bracket.
+#: :func:`~..orchestration_templates.refusal_from_line` reads the bracket at
+#: the start of what is taken, and nothing after it.
 _COMPONENT_ERROR = re.compile(
     r"(?:^|\\n)exmergo_dex_core\.orchestration_templates\.DexComponentError: "
-    r"(.*?)(?:\\n|\n|$)"
+    r"(\[dex:[^\n]{0,4096})"
 )
 _EXCEPTION_LINE = re.compile(
     r"^(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w*(?:Error|Exception)): "
@@ -706,8 +715,10 @@ def read_reason(output: Path, copy_root: Path) -> str:
         if _PACKAGE_FETCH.search(line):
             fetched = True
         for found in _COMPONENT_ERROR.finditer(line):
-            message = found.group(1).strip().strip("'\"")
-            if message:
+            # Dex's message for the code, or nothing: the line's own text never
+            # reaches the reason, whoever printed it.
+            message = refusal_from_line(found.group(1))
+            if message is not None:
                 component = message
         stripped = line.strip()
         matched = _EXCEPTION_LINE.match(stripped)
