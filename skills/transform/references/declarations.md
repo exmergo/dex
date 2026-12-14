@@ -1901,7 +1901,8 @@ time partitions:
   `OR`, a `NOT` or a `CASE` (the window in its place would not select one
   partition's rows: it has to be a condition the `WHERE` ANDs), a watermark
   on another clock than the partitions' column (the model's column has to
-  pass the compared column through, as it is or cast), or a watermark that
+  pass the compared column through, as it is, renamed, cast or under a bare
+  `select *`; a computed one is refused), or a watermark that
   reads another column from `{{ this }}` than the one the partitions are cut
   on. A model whose SQL already reads both vars is accepted as written, with
   no rewrite. One that reads only one of them for its own purpose is
