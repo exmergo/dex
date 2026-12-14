@@ -16,16 +16,16 @@ was written.
 - `partitions` is refused, naming why, where the window cannot be written: no
   single flat `{% if is_incremental() %}` branch, other jinja statements beside
   it, a `{{ this }}` outside it, no single watermark comparison in it, or one
-  under an `OR`, a `NOT` or a `CASE`. A
-  model that already reads both vars is accepted as written. The rewrite is
-  jinja control flow, so a `--no-parse` plan refuses it.
+  under an `OR`, a `NOT` or a `CASE`. A model that already reads both vars is
+  accepted as written. The rewrite is jinja control flow, so a `--no-parse`
+  plan refuses it.
 - A window is selected whole on every run, so a partition run again loads it
   again. The rewrite is refused, naming `incremental_strategy` and
   `unique_key`, where that would add its rows twice: `append` (set, or the
   adapter's default, as on Postgres and Trino with no key) or `merge` or
   `delete+insert` with no `unique_key`. A strategy jinja decides is a warning,
-  and so is `insert_overwrite` where it overwrites the whole table.
-  Rows deleted upstream inside a window stay in the model.
+  and so is `insert_overwrite` where it overwrites the whole table. Rows
+  deleted upstream inside a window stay in the model.
 - `transform test --scaffold` reads the three programs the rewrite leaves and
   writes a third test, `test_<model>_window`, with `overrides: vars:` passing a
   window and rows on both of its edges.
