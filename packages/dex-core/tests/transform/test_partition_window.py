@@ -1549,3 +1549,41 @@ def test_a_window_rewrite_whose_project_cannot_be_read_keeps_its_offer(
 
     assert pw.held_by_construction(tmp_path, [_sql_edit(_rewrite(MODEL))]) == set()
     assert pw.held_by_construction(tmp_path, [_sql_edit(MODEL + "\n")]) == set()
+
+
+# --- the review's second pass -----------------------------------------------------
+
+
+def test_a_computed_time_column_is_refused_and_a_star_passes_through():
+    shifted = MODEL.replace(
+        "select event_id, kind, loaded_at",
+        "select event_id, kind, loaded_at + interval '1 day' as loaded_at",
+    )
+    star = MODEL.replace("select event_id, kind, loaded_at", "select *")
+
+    with pytest.raises(DeclarationError, match="which it computes"):
+        _rewrite(shifted)
+    assert pw.check_rewrite(star, _rewrite(star)) is None
+
+
+def test_the_project_vars_warning_says_how_replay_counts_the_test(
+    events_repo: Path,
+):
+    project = events_repo / "proj" / "dbt_project.yml"
+    project.write_text(
+        project.read_text(encoding="utf-8")
+        + "vars:\n  min_date: '2024-01-01'\n  max_date: '2024-01-02'\n",
+        encoding="utf-8",
+    )
+
+    result = _plan(events_repo, declarations=[_declaration()])
+    (warning,) = [w for w in result.warnings if "dbt_project.yml sets" in w]
+    assert "counts as a window test" in warning
+    assert "as the watermark test" not in warning
+
+
+def test_a_model_file_that_cannot_be_read_holds_nothing(tmp_path: Path):
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "fct_events.sql").write_bytes(b"select \xff\xfe from x\n")
+
+    assert pw.held_by_construction(tmp_path, [_sql_edit(_rewrite(MODEL))]) == set()

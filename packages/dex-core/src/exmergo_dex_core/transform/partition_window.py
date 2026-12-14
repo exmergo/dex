@@ -690,12 +690,18 @@ def rewrite(sql: str, model: str, column: str) -> str:
             "watermark have to be on one column"
         )
     clock = _passed_through(sql, column)
-    if comparison.column_name.lower() != (clock or column).lower():
+    if clock is None:
+        raise refuse(
+            f"cuts its partitions on '{column}', which it computes (or whose "
+            "SELECT dex cannot read), so the input column the window would "
+            "filter is not the clock the partitions are cut on; output the "
+            "time column as an input column, as it is or cast"
+        )
+    if comparison.column_name.lower() != clock.lower():
         raise refuse(
             f"compares `{comparison.column_name}` with its watermark, and the "
-            f"partitions are cut on '{column}', which the model "
-            + (f"outputs from `{clock}`" if clock else "outputs as an expression")
-            + "; the window would cut another clock than the partitions"
+            f"partitions are cut on '{column}', which the model outputs from "
+            f"`{clock}`; the window would cut another clock than the partitions"
         )
     body = sql[block.body[0] : block.body[1]]
     start, end = (p - block.body[0] for p in comparison.span)
@@ -718,17 +724,41 @@ def rewrite(sql: str, model: str, column: str) -> str:
 def _passed_through(sql: str, column: str) -> str | None:
     """The input column the model's ``column`` passes through, unchanged or
     only cast (``loaded_at``, ``raw_ts as loaded_at``, ``cast(raw_ts as
-    timestamp) as loaded_at``), or ``None`` where it is computed or unread."""
+    timestamp) as loaded_at``, or under a bare ``select *``), or ``None``
+    where it is computed or its SELECT cannot be read."""
 
     from sqlglot import exp
 
     projection = _projection(sql, column)
     if projection is None:
-        return None
+        return column if _selects_star(sql) else None
     inner = projection.this if isinstance(projection, exp.Alias) else projection
     if isinstance(inner, (exp.Cast, exp.TryCast)):
         inner = inner.this
     return inner.name if isinstance(inner, exp.Column) else None
+
+
+def _selects_star(sql: str) -> bool:
+    """Whether the model's full build selects a bare ``*`` in its outermost
+    SELECT, which passes every input column through under its own name."""
+
+    import sqlglot
+    from sqlglot import exp
+
+    from .row_attribution import naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants
+
+    variants = _incremental_variants(sql)
+    program = variants.full if variants is not None else sql
+    try:
+        parsed = sqlglot.parse_one(
+            render_model_sql(program, naming_resolver), read="duckdb"
+        )
+    except Exception:  # unreadable statically: no pass-through established
+        return False
+    return isinstance(parsed, exp.Select) and any(
+        isinstance(p, exp.Star) for p in parsed.expressions
+    )
 
 
 #: The tags the rewrite adds, which may carry no whitespace control: a ``-`` on
@@ -1078,7 +1108,7 @@ def apply(
             f"dbt_project.yml sets {', '.join(preset)}, so a run that passes no "
             "partition window still takes the window arm of a partitioned model, "
             "never its watermark, and so does a unit test that overrides neither "
-            "var, though the replay obligation counts it as the watermark test"
+            "var, which the replay obligation counts as a window test"
         )
     for _declared, label, path, column in targets:
         sql = files.get(path)
@@ -1190,7 +1220,11 @@ def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:
         path = Path(project) / edit.path
         if not path.is_file():
             continue
-        before = path.read_text(encoding="utf-8")
+        try:
+            before = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            # Unreadable here: it is held by nothing, and its offer stands.
+            continue
         if reads_window_vars(before) == set(WINDOW_VARS):
             continue
         if reads_window_vars(edit.new_content) != set(WINDOW_VARS):
