@@ -570,7 +570,36 @@ def test_the_load_logs_each_case_naming_its_unique_id(by_tag, tmp_path):
     """Each case is logged at load, naming the unique id; a case variant only
     where dbt folds case. The pair: a test that is no case is never named."""
 
-    fixture = _copy(by_tag[0], tmp_path)
+    with _logged() as seen:
+        load_definitions(_copy(by_tag[0], tmp_path), refresh=False)
+    both = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{BOTH_CADENCES}.")]
+    assert len(both) == 1 and "dex_every_run" in both[0]
+    # The tag exclude is in force here, so the line says where the test is lost.
+    assert "runs nowhere" in both[0]
+    assert any(m.startswith(f"test.{PROJECT_NAME}.{MARKER_ONLY}.") for m in seen)
+    upper = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{UPPER}.")]
+    assert bool(upper) is (os.path.normcase("A") == "a")
+    assert not [m for m in seen if f".{EVERY_RUN_TEST}." in m]
+
+
+def test_on_the_per_test_form_the_same_case_is_logged_as_that_form_runs_it(
+    per_test, tmp_path
+):
+    """The pair of the test above: where a tagged model keeps one selector per
+    test, the test with both cadence tags stays in each materialization, and
+    its line says so rather than that it runs nowhere."""
+
+    with _logged() as seen:
+        load_definitions(_copy(per_test[0], tmp_path), refresh=False)
+    (both,) = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{BOTH_CADENCES}.")]
+    assert "keeps it in each materialization" in both
+    assert "runs nowhere" not in both
+
+
+@contextmanager
+def _logged() -> Iterator[list[str]]:
+    """The warnings the ejected module logs while the block runs."""
+
     seen: list[str] = []
 
     class _Keep(logging.Handler):
@@ -581,15 +610,36 @@ def test_the_load_logs_each_case_naming_its_unique_id(by_tag, tmp_path):
     logger = logging.getLogger("exmergo_dex_core.dagster.ejected")
     logger.addHandler(handler)
     try:
-        load_definitions(fixture, refresh=False)
+        yield seen
     finally:
         logger.removeHandler(handler)
-    both = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{BOTH_CADENCES}.")]
-    assert len(both) == 1 and "dex_every_run" in both[0]
-    assert any(m.startswith(f"test.{PROJECT_NAME}.{MARKER_ONLY}.") for m in seen)
-    upper = [m for m in seen if m.startswith(f"test.{PROJECT_NAME}.{UPPER}.")]
-    assert bool(upper) is (os.path.normcase("A") == "a")
-    assert not [m for m in seen if f".{EVERY_RUN_TEST}." in m]
+
+
+@pytest.mark.parametrize(
+    ("kind", "in_force", "kept"),
+    [
+        ("both_cadences", "runs nowhere", "keeps it in each materialization"),
+        ("not_a_check", "excludes it from each materialization", "runs where dbt"),
+        ("marker_without_tag", "runs in each materialization", "own selector"),
+        ("tag_in_config_only", "runs in each materialization", "own selector"),
+    ],
+    ids=["both_cadences", "not_a_check", "marker_without_tag", "tag_in_config_only"],
+)
+def test_each_case_is_logged_as_the_exclude_in_force_reads_it(kind, in_force, kept):
+    """With the tag exclude in force a case reads as the tag exclude runs it;
+    with one selector per test, or no exclude (no check carries a held-out
+    tag), the same case reads as that runs it. The pair: each text read under
+    the other state is not the one logged."""
+
+    from exmergo_dex_core.dagster import ejected
+
+    case = {"unique_id": f"test.{PROJECT_NAME}.t", "kind": kind}
+    with _logged() as seen:
+        ejected._log_case(case, False, tag_in_force=True)
+        ejected._log_case(case, False, tag_in_force=False)
+    tag_line, kept_line = seen
+    assert in_force in tag_line and kept not in tag_line
+    assert kept in kept_line and in_force not in kept_line
 
 
 @pytest.fixture(scope="module")

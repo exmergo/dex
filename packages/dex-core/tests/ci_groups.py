@@ -404,6 +404,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_the_twins_on_the_per_test_form_leave_the_held_out_one_in",
         "test_a_tagged_model_builds_with_its_own_tests_over_200",
         "test_the_tag_exclude_on_a_tagged_model_would_drop_it_and_its_tests",
+        "test_on_the_per_test_form_the_same_case_is_logged_as_that_form_runs_it",
     ),
     "orchestration-exclude-by-tag-d": _cut(  # the configured variants
         _BY_TAG,

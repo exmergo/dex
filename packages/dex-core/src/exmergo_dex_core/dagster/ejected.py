@@ -904,8 +904,22 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
     # dbt's `tag:` compares with fnmatch, which folds case where the platform
     # does (Windows): the load runs where its dbt runs.
     fold = os.path.normcase("A") == "a"
+    where = _placed(nodes, checks, held, not_checks, cases, fold)
+    # Each case is logged as the exclude this component settled on reads it.
+    tag_in_force = where.form == "tag" and bool(where.exclude)
     for case in cases:
-        _log_case(case, fold)
+        _log_case(case, fold, tag_in_force=tag_in_force)
+    return where
+
+
+def _placed(
+    nodes: Mapping[str, Any],
+    checks: Mapping[str, dg.AssetCheckKey],
+    held: dict[str, dg.AssetCheckKey],
+    not_checks: tuple[str, ...],
+    cases: tuple[Mapping[str, Any], ...],
+    fold: bool,
+) -> Placement:
     if exclude_by_tag(list(cases), fold=fold):
         # Only where one of this component's checks carries the tag: with asset
         # checks off (no test a check, so no job can run one) a tagged test
@@ -949,7 +963,8 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
     )
 
 
-#: What each case of :func:`held_out_cases` does in a run, for the load's log.
+#: What each case of :func:`held_out_cases` does in a run where the tag
+#: exclude is in force, for the load's log.
 _CASE_LOG = {
     "both_cadences": (
         "carries both dex_scheduled and dex_every_run: tag:dex_scheduled "
@@ -991,14 +1006,66 @@ _CASE_LOG = {
 }
 
 
-def _log_case(case: Mapping[str, Any], fold: bool) -> None:
-    """One line at load per case, naming the unique id. A case variant is
-    logged only where dbt folds case."""
+#: The same where no tag exclude is in force: the component kept one selector
+#: per held-out test, or excludes nothing (no check carries a held-out tag).
+#: The two node kinds only arise there, and read as above.
+_CASE_LOG_KEPT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: dex_every_run keeps it "
+        "in each materialization while this component excludes by one selector "
+        "per test, but tag:dex_scheduled would leave it running nowhere; drop "
+        "one of the two tags"
+    ),
+    "not_a_check": (
+        "is not an asset check and carries a held-out tag: no tag exclude is in "
+        "force here, so it runs where dbt runs it, but the tag exclude would "
+        "leave it running nowhere; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: its "
+        "own selector excludes it while this component excludes by one "
+        "selector per test, but no dbt tag criterion reaches the marker; add "
+        "the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags and not in its node tags: its "
+        "own selector excludes it while this component excludes by one "
+        "selector per test, but dbt's tag: method reads the node tags alone"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform: Dex does not hold it out, and no tag "
+        "exclude is in force here, so it runs where dbt runs it"
+    ),
+}
+
+
+def _log_case(
+    case: Mapping[str, Any], fold: bool, *, tag_in_force: bool = True
+) -> None:
+    """One line at load per case, naming the unique id, as the exclude in
+    force reads it (``tag_in_force``: the tag exclude, rather than one
+    selector per test or none). A case variant is logged only where dbt
+    folds case."""
 
     kind = str(case.get("kind"))
     if kind == "case_variant" and not fold:
         return
-    _LOG.warning("%s %s", case.get("unique_id"), _CASE_LOG.get(kind, kind))
+    texts = _CASE_LOG if tag_in_force else {**_CASE_LOG, **_CASE_LOG_KEPT}
+    if kind == "case_variant" and case.get("node"):
+        # A case-variant node is what keeps the selectors per test.
+        texts = _CASE_LOG_NODE
+    _LOG.warning("%s %s", case.get("unique_id"), texts.get(kind, kind))
+
+
+_CASE_LOG_NODE = {
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform, so tag:dex_scheduled tag:dex_monitor "
+        "would drop it and its tests: the held-out tests are excluded by one "
+        "selector each instead, which fails above 200 resources; remove the tag"
+    ),
+}
 
 
 def job_name(job: str, project: str | None) -> str:
