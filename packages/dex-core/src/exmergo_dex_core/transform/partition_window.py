@@ -1,0 +1,1075 @@
+"""The partition window in an incremental model's branch (#1739).
+
+A partitioned run (#1738) passes dbt its window as the vars ``min_date`` and
+``max_date``, half-open in UTC. A model that reads neither var runs its own
+watermark on every partition, so a backfill of March loads whatever is newer
+than the target's maximum, not March. The plan that declares ``partitions``
+therefore rewrites the model's one ``{% if is_incremental() %}`` branch into
+two arms:
+
+.. code-block:: text
+
+    {% if is_incremental() %}{% if var('min_date', none) is not none and
+    var('max_date', none) is not none %} <window> {% else %} <the branch,
+    verbatim> {% endif %}{% endif %}
+
+``<window>`` is the branch with its one watermark comparison replaced, where it
+sits, by ``(<column> >= '{{ var("min_date") }}' and <column> <
+'{{ var("max_date") }}')`` on the comparison's own column: every other
+predicate of the branch stays in both arms. A run with no partition passes no
+vars and takes the second arm, which is the branch as it was written.
+
+``transform compare`` compiles the model ephemeral, so it never sees this
+branch. The rewrite is held by construction instead (:func:`check_rewrite`):
+the fallback arm is the original branch verbatim, and the full build (every
+byte outside the branch, the branch's own tags, and any ``{% else %}``) is
+unchanged. A rewrite that fails either check, Dex's or an agent's, is refused
+at plan, naming the model. Line endings are read as text: a CRLF file and the
+same file with LF are one program.
+
+Where the rewrite cannot be made (no one flat branch, no single watermark
+comparison in it, a watermark on another column than the partitions'), the
+``partitions`` declaration is refused, naming why. A model whose SQL already
+reads both vars is accepted as written.
+
+The window selects its whole range on every run, so a re-run partition loads it
+again. The rewrite is refused where that run would add the rows twice
+(:func:`replay_refusal`): an effective ``incremental_strategy`` of ``append``,
+or ``merge`` or ``delete+insert`` with no ``unique_key``.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
+
+import yaml
+
+from ..dbt_project import jinja_regions
+from ..semantic_declarations import DeclarationError
+from .plans import EditKind, EditOp, PlanEdit
+
+__all__ = [
+    "ADAPTER_DEFAULTS",
+    "GUARD",
+    "WINDOW_VARS",
+    "Block",
+    "Nested",
+    "apply",
+    "check_rewrite",
+    "flat_block",
+    "nested_shape",
+    "reads_window_vars",
+    "replay_refusal",
+    "rewrite",
+]
+
+
+#: The vars a partitioned run passes, as ``dagster/ejected.py`` names them
+#: (#1738). Kept here too because that module's package imports Dagster; a
+#: test holds the two to one spelling.
+WINDOW_VARS = ("min_date", "max_date")
+
+#: The inner guard: the window arm runs only where both vars are passed.
+GUARD = (
+    "{% if var('min_date', none) is not none and var('max_date', none) is not none %}"
+)
+
+#: The guard's expression, reduced to compare an agent's spelling with it:
+#: whitespace dropped, quotes made single, ``None`` read as ``none``.
+_GUARD_FORMS = frozenset(
+    {
+        "ifvar('min_date',none)isnotnoneandvar('max_date',none)isnotnone",
+        "ifvar('max_date',none)isnotnoneandvar('min_date',none)isnotnone",
+    }
+)
+
+#: The window, half-open, on the watermark comparison's own column.
+WINDOW = (
+    "({column} >= '{{{{ var(\"min_date\") }}}}' "
+    "and {column} < '{{{{ var(\"max_date\") }}}}')"
+)
+
+_IF_INCREMENTAL = re.compile(r"if\s+is_incremental\s*\(\s*\)")
+
+
+# --- reading the SQL ------------------------------------------------------------
+
+
+def reads_window_vars(sql: str) -> set[str]:
+    """Which of ``min_date`` and ``max_date`` the SQL reads with ``var()``."""
+
+    from ..dbt_project import jinja_calls
+
+    return {
+        call.args[0]
+        for call in jinja_calls(sql or "")
+        if call.callee == "var" and call.args and call.args[0] in WINDOW_VARS
+    }
+
+
+def _word(body: str) -> str:
+    return " ".join(body.strip().strip("-").split())
+
+
+@dataclass(frozen=True)
+class Block:
+    """The model's one flat ``{% if is_incremental() %}`` block, as spans of
+    its text: the opening tag, the branch, an optional ``{% else %}`` tag and
+    its body, and the closing tag."""
+
+    open: tuple[int, int]
+    body: tuple[int, int]
+    otherwise: tuple[int, int] | None
+    otherwise_body: tuple[int, int] | None
+    close: tuple[int, int]
+
+
+def flat_block(sql: str) -> Block | str:
+    """The one flat branch, or why there is none to put a window in.
+
+    The shape the unit test scaffold reads (``_incremental_variants``), held to
+    one block: a ``{% set %}``, a ``for``, another ``if`` or a nested one, a
+    second ``is_incremental()`` block, and a ``{{ this }}`` outside the branch
+    are each a reason.
+    """
+
+    regions, _text = jinja_regions(sql)
+    statements = [r for r in regions if r.kind == "statement"]
+    opens = [r for r in statements if _IF_INCREMENTAL.fullmatch(_word(r.body))]
+    if not opens:
+        return "has no `{% if is_incremental() %}` branch to put the window in"
+    if len(opens) > 1:
+        return (
+            f"has {len(opens)} `{{% if is_incremental() %}}` blocks, and the "
+            "window goes into one flat branch"
+        )
+    sequence = [_word(r.body) for r in statements]
+    other = next(
+        (
+            w
+            for w in sequence
+            if not _IF_INCREMENTAL.fullmatch(w) and w not in ("else", "endif")
+        ),
+        None,
+    )
+    if other is not None:
+        return (
+            f"holds `{{% {other.split(' ')[0]} %}}` beside its "
+            "`{% if is_incremental() %}` branch, and the window goes into one "
+            "flat branch"
+        )
+    if sequence[1:] not in (["endif"], ["else", "endif"]):
+        if sequence[1:] in ([], ["else"]):
+            return "has a `{% if is_incremental() %}` branch that is never closed"
+        return "has a `{% if is_incremental() %}` branch that is not one flat block"
+    first = statements[0]
+    otherwise = statements[1] if len(statements) == 3 else None
+    close = statements[-1]
+    block = Block(
+        open=(first.start, first.end),
+        body=(first.end, (otherwise or close).start),
+        otherwise=(otherwise.start, otherwise.end) if otherwise else None,
+        otherwise_body=(otherwise.end, close.start) if otherwise else None,
+        close=(close.start, close.end),
+    )
+    for region in regions:
+        if (
+            region.kind == "expression"
+            and _word(region.body) == "this"
+            and not block.body[0] <= region.start < block.body[1]
+        ):
+            return (
+                "reads `{{ this }}` outside its `{% if is_incremental() %}` "
+                "branch, which the full build cannot read"
+            )
+    return block
+
+
+@dataclass(frozen=True)
+class Nested:
+    """The rewritten shape: the outer branch's tags and ``{% else %}`` as in
+    :class:`Block`, and inside it the guard, the window arm and the fallback
+    arm. ``lead`` and ``trail`` are the outer branch's text before the guard
+    and after the inner ``{% endif %}``."""
+
+    open: tuple[int, int]
+    lead: tuple[int, int]
+    guard: tuple[int, int]
+    window: tuple[int, int]
+    fallback: tuple[int, int]
+    trail: tuple[int, int]
+    otherwise: tuple[int, int] | None
+    otherwise_body: tuple[int, int] | None
+    close: tuple[int, int]
+
+
+def _is_guard(body: str) -> bool:
+    reduced = re.sub(r"\s+", "", body.strip().strip("-")).replace('"', "'")
+    return reduced.replace("None", "none") in _GUARD_FORMS
+
+
+def nested_shape(sql: str) -> Nested | None:
+    """The one nested shape the rewrite writes, or ``None``: one
+    ``is_incremental()`` block holding one guard, its window arm and its
+    fallback arm, and nothing else in jinja statements."""
+
+    regions, _text = jinja_regions(sql)
+    statements = [r for r in regions if r.kind == "statement"]
+    words = [_word(r.body) for r in statements]
+    if len(statements) not in (5, 6):
+        return None
+    if not _IF_INCREMENTAL.fullmatch(words[0]) or not _is_guard(statements[1].body):
+        return None
+    if words[2:] not in (
+        ["else", "endif", "endif"],
+        ["else", "endif", "else", "endif"],
+    ):
+        return None
+    outer_open, guard, inner_else, inner_end = statements[:4]
+    if len(statements) == 6:
+        otherwise, close = statements[4], statements[5]
+        otherwise_span = (otherwise.start, otherwise.end)
+        otherwise_body = (otherwise.end, close.start)
+        trail_end = otherwise.start
+    else:
+        close = statements[4]
+        otherwise_span = otherwise_body = None
+        trail_end = close.start
+    return Nested(
+        open=(outer_open.start, outer_open.end),
+        lead=(outer_open.end, guard.start),
+        guard=(guard.start, guard.end),
+        window=(guard.end, inner_else.start),
+        fallback=(inner_else.end, inner_end.start),
+        trail=(inner_end.end, trail_end),
+        otherwise=otherwise_span,
+        otherwise_body=otherwise_body,
+        close=(close.start, close.end),
+    )
+
+
+# --- where the watermark sits in the text -----------------------------------------
+
+_IDENT = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"\n]*"|`[^`\n]*`|\[[^\]\n]*\])'
+_QUALIFIED = rf"{_IDENT}(?:\s*\.\s*{_IDENT})*"
+_COLUMN_BEFORE = re.compile(rf"({_QUALIFIED})\s*$")
+_COLUMN_AFTER = re.compile(rf"^\s*({_QUALIFIED})")
+#: Words a comparison operand ends at, read case-insensitively.
+_STOP_WORDS = frozenset(
+    {
+        "and",
+        "or",
+        "group",
+        "order",
+        "having",
+        "qualify",
+        "limit",
+        "union",
+        "intersect",
+        "except",
+        "window",
+        "then",
+        "when",
+        "else",
+        "end",
+        "where",
+        "on",
+        "not",
+    }
+)
+#: Words a comparison may start after.
+_LEAD_WORDS = frozenset({"where", "and", "or", "not", "on", "having", "when", "then"})
+
+
+def _structure(sql: str) -> tuple[str, list[tuple[int, int]]]:
+    """``sql`` with every jinja region, comment and quoted string's content
+    masked (same length), and the spans of its ``{{ this }}`` regions that SQL
+    reads (not those inside a comment)."""
+
+    regions, masked = jinja_regions(sql)
+    chars = list(masked)
+    this = [
+        (r.start, r.end)
+        for r in regions
+        if r.kind == "expression" and _word(r.body) == "this"
+    ]
+    for region in regions:
+        for i in range(region.start, region.end):
+            if chars[i] not in "\r\n":
+                chars[i] = "~"
+    text = "".join(chars)
+    out = chars[:]
+    i, n = 0, len(text)
+    commented: list[tuple[int, int]] = []
+
+    def blank(start: int, end: int, fill: str) -> None:
+        for j in range(start, end):
+            if out[j] not in "\r\n":
+                out[j] = fill
+
+    while i < n:
+        char = text[i]
+        if char == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" or (text[j] == "'" and text[j + 1 : j + 2] == "'"):
+                    j += 2
+                elif text[j] == "'":
+                    break
+                else:
+                    j += 1
+            blank(i + 1, min(j, n), "x")
+            i = j + 1
+            continue
+        if char in '"`':
+            end = text.find(char, i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        pair = text[i : i + 2]
+        if pair in ("--", "/*"):
+            if pair == "--":
+                end = text.find("\n", i)
+                end = n if end < 0 else end
+            else:
+                end = text.find("*/", i + 2)
+                end = n if end < 0 else end + 2
+            blank(i, end, " ")
+            commented.append((i, end))
+            i = end
+            continue
+        i += 1
+    live = [(s, e) for s, e in this if not any(c0 <= s < c1 for c0, c1 in commented)]
+    return "".join(out), live
+
+
+def _enclosing(s: str, lo: int, hi: int, b0: int, b1: int) -> tuple[int, int] | None:
+    """The paren group around ``[lo, hi)`` inside ``[b0, b1)``, widened over a
+    function name before it (``coalesce(...)``)."""
+
+    depth, left = 0, None
+    for i in range(lo - 1, b0 - 1, -1):
+        if s[i] == ")":
+            depth += 1
+        elif s[i] == "(":
+            if depth == 0:
+                left = i
+                break
+            depth -= 1
+    if left is None:
+        return None
+    depth, right = 0, None
+    for j in range(hi, b1):
+        if s[j] == "(":
+            depth += 1
+        elif s[j] == ")":
+            if depth == 0:
+                right = j
+                break
+            depth -= 1
+    if right is None:
+        return None
+    start = left
+    while start > b0 and (s[start - 1].isalnum() or s[start - 1] == "_"):
+        start -= 1
+    return start, right + 1
+
+
+def _operator_before(s: str, at: int, b0: int) -> tuple[int, str] | None:
+    """The comparison operator that ends just before ``at``: ``>=``, ``<=``,
+    ``>`` or ``<``, never part of ``<>``, ``=>``, ``->`` or ``!=``."""
+
+    p = at
+    while p > b0 and s[p - 1].isspace():
+        p -= 1
+    if p - 2 >= b0 and s[p - 2 : p] in (">=", "<="):
+        if p - 3 >= b0 and s[p - 3] in "<>!=":
+            return None
+        return p - 2, s[p - 2 : p]
+    if p - 1 >= b0 and s[p - 1] in ("<", ">"):
+        if p - 2 >= b0 and s[p - 2] in "<>-=!":
+            return None
+        return p - 1, s[p - 1]
+    return None
+
+
+def _operator_after(s: str, at: int, b1: int) -> tuple[int, str] | None:
+    p = at
+    while p < b1 and s[p].isspace():
+        p += 1
+    two = s[p : p + 2]
+    if two in (">=", "<="):
+        return (p, two) if s[p + 2 : p + 3] not in ("=", ">", "<") else None
+    one = s[p : p + 1]
+    if one in ("<", ">") and s[p + 1 : p + 2] not in ("=", ">", "<", "-"):
+        return p, one
+    return None
+
+
+def _word_before(s: str, at: int, b0: int) -> str:
+    p = at
+    while p > b0 and s[p - 1].isspace():
+        p -= 1
+    if p == b0:
+        return "^"
+    if s[p - 1] == "(":
+        return "("
+    q = p
+    while q > b0 and (s[q - 1].isalnum() or s[q - 1] == "_"):
+        q -= 1
+    return s[q:p].lower()
+
+
+def _end_of_operand(s: str, at: int, b1: int) -> int:
+    """Where a comparison operand that starts at ``at`` ends: at depth 0, the
+    next boolean or clause word, a closing paren, a ``;``, or the branch's end."""
+
+    depth, i = 0, at
+    while i < b1:
+        char = s[i]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        elif char == ";" and depth == 0:
+            break
+        elif (
+            depth == 0
+            and (char.isalpha() or char == "_")
+            and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_"))
+        ):
+            j = i
+            while j < b1 and (s[j].isalnum() or s[j] == "_"):
+                j += 1
+            if s[i:j].lower() in _STOP_WORDS:
+                break
+            i = j
+            continue
+        i += 1
+    while i > at and s[i - 1].isspace():
+        i -= 1
+    return i
+
+
+def _start_of_operand(s: str, at: int, b0: int) -> int:
+    """Where a comparison operand that ends at ``at`` starts, read backwards."""
+
+    depth, i = 0, at
+    while i > b0:
+        char = s[i - 1]
+        if char == ")":
+            depth += 1
+        elif char == "(":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (char.isalpha() or char == "_"):
+            j = i
+            while j > b0 and (s[j - 1].isalnum() or s[j - 1] == "_"):
+                j -= 1
+            if s[j:i].lower() in _STOP_WORDS:
+                break
+            i = j
+            continue
+        i -= 1
+    while i < at and s[i].isspace():
+        i += 1
+    return i
+
+
+@dataclass(frozen=True)
+class _Comparison:
+    span: tuple[int, int]
+    column: str
+    column_name: str
+    operator: str
+
+
+def _unquote(identifier: str) -> str:
+    """The last part of a possibly qualified identifier, unquoted."""
+
+    last = re.findall(_IDENT, identifier)[-1]
+    if last[:1] in ('"', "`", "[") and len(last) >= 2:
+        return last[1:-1]
+    return last
+
+
+def _comparisons(sql: str, b0: int, b1: int) -> list[_Comparison]:
+    """Each comparison of one column with an operand reading ``{{ this }}``,
+    inside ``[b0, b1)``, read from the text: what the rewrite replaces."""
+
+    s, this = _structure(sql)
+    found: list[_Comparison] = []
+    for lo, hi in this:
+        if not b0 <= lo < b1:
+            continue
+        group = _enclosing(s, lo, hi, b0, b1)
+        while group is not None:
+            g0, g1 = group
+            before = _operator_before(s, g0, b0)
+            if before is not None:
+                op_at, op = before
+                match = _COLUMN_BEFORE.search(s[b0:op_at])
+                if match is not None:
+                    c0 = b0 + match.start(1)
+                    if _word_before(s, c0, b0) in _LEAD_WORDS | {"^", "("}:
+                        end = _end_of_operand(s, op_at + len(op), b1)
+                        column = sql[c0 : b0 + match.end(1)]
+                        found.append(
+                            _Comparison((c0, end), column, _unquote(column), op)
+                        )
+                break
+            after = _operator_after(s, g1, b1)
+            if after is not None:
+                op_at, op = after
+                match = _COLUMN_AFTER.match(s[op_at + len(op) : b1])
+                if match is not None:
+                    c1 = op_at + len(op) + match.end(1)
+                    start = _start_of_operand(s, g0, b0)
+                    if _word_before(s, start, b0) in _LEAD_WORDS | {"^", "("}:
+                        column = sql[op_at + len(op) + match.start(1) : c1]
+                        flipped = {">": "<", ">=": "<=", "<": ">", "<=": ">="}[op]
+                        found.append(
+                            _Comparison((start, c1), column, _unquote(column), flipped)
+                        )
+                break
+            group = _enclosing(s, g0, g1, b0, b1)
+    return found
+
+
+# --- the rewrite ------------------------------------------------------------------
+
+
+def _parsed_watermark(sql: str) -> Any:
+    """The watermark ``_watermark`` reads in the model's incremental program,
+    or why there is none."""
+
+    import sqlglot
+
+    from .row_attribution import UnattributableError, naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants, _watermark
+
+    variants = _incremental_variants(sql)
+    if variants is None:
+        return (
+            "has a `{% if is_incremental() %}` branch the unit test scaffold "
+            "cannot read"
+        )
+    try:
+        rendered = render_model_sql(variants.incremental, naming_resolver)
+        parsed = sqlglot.parse_one(rendered, read="duckdb")
+    except Exception as exc:  # a render refusal or a parse error, named below
+        detail = (
+            str(exc) if isinstance(exc, UnattributableError) else type(exc).__name__
+        )
+        return f"has an incremental branch that could not be read statically ({detail})"
+    watermark = _watermark(parsed, {})
+    if watermark is None:
+        return (
+            "has no single watermark comparison in its incremental branch (one "
+            "column compared with a subquery over `{{ this }}`)"
+        )
+    return watermark
+
+
+def rewrite(sql: str, model: str, column: str) -> str:
+    """``sql`` with the window written into its one branch, on the declared
+    time ``column``; refused, naming the model and why, where it cannot be."""
+
+    def refuse(reason: str) -> DeclarationError:
+        return DeclarationError(
+            f"'{model}' declares partitions, and dex cannot write the partition "
+            f"window into its SQL: it {reason}. Write the window into the model "
+            "yourself, reading both vars (`{% if var('min_date', none) is not none "
+            "and var('max_date', none) is not none %}`), or drop `partitions`"
+        )
+
+    block = flat_block(sql)
+    if isinstance(block, str):
+        raise refuse(block)
+    watermark = _parsed_watermark(sql)
+    if isinstance(watermark, str):
+        raise refuse(watermark)
+    found = _comparisons(sql, *block.body)
+    if len(found) != 1:
+        raise refuse(
+            "has no single watermark comparison in its incremental branch (one "
+            "column compared with a subquery over `{{ this }}`)"
+            if not found
+            else f"compares {len(found)} columns with `{{{{ this }}}}` in its branch"
+        )
+    (comparison,) = found
+    if (
+        comparison.column_name.lower() != watermark.column.lower()
+        or comparison.operator != watermark.operator
+    ):
+        raise refuse("has a watermark comparison dex could not place in its text")
+    bound = watermark.this_column
+    if bound is None or bound.lower() != column.lower():
+        raise refuse(
+            f"reads its watermark from `{{{{ this }}}}`.{bound or '<an expression>'}"
+            f", and the partitions are cut on '{column}'; the window and the "
+            "watermark have to be on one column"
+        )
+    body = sql[block.body[0] : block.body[1]]
+    start, end = (p - block.body[0] for p in comparison.span)
+    window = body[:start] + WINDOW.format(column=comparison.column) + body[end:]
+    rewritten = (
+        sql[: block.open[1]]
+        + GUARD
+        + window
+        + "{% else %}"
+        + body
+        + "{% endif %}"
+        + sql[block.body[1] :]
+    )
+    reason = check_rewrite(sql, rewritten)
+    if reason is not None:  # pragma: no cover - by construction
+        raise refuse(reason)
+    return rewritten
+
+
+def _lf(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def check_rewrite(original: str, rewritten: str) -> str | None:
+    """Why ``rewritten`` is not ``original`` with a window added, or ``None``.
+
+    The fallback arm must be the original branch verbatim, the text between the
+    outer tags and the inner block whitespace at most, and every byte of the
+    full build (outside the branch, the branch's own tags, an ``{% else %}``
+    and its body) unchanged. CRLF and LF are one line ending.
+    """
+
+    block = flat_block(original)
+    if isinstance(block, str):
+        return f"is not a model whose branch a window can go into: it {block}"
+    shape = nested_shape(rewritten)
+    if shape is None:
+        return (
+            "reads the window vars outside the one shape the plan checks: "
+            f"`{{% if is_incremental() %}}{GUARD} <window> {{% else %}} <the "
+            "branch, verbatim> {% endif %}{% endif %}`"
+        )
+
+    def text(source: str, span: tuple[int, int] | None) -> str:
+        return "" if span is None else _lf(source[span[0] : span[1]])
+
+    if text(rewritten, shape.fallback) != text(original, block.body):
+        return "has a fallback arm that is not its original incremental branch verbatim"
+    if text(rewritten, shape.lead).strip() or text(rewritten, shape.trail).strip():
+        return (
+            "has text beside the window's `{% if %}` inside the incremental "
+            "branch, which the fallback would run"
+        )
+    full_before = [
+        _lf(original[: block.open[0]]),
+        text(original, block.open),
+        text(original, block.otherwise),
+        text(original, block.otherwise_body),
+        text(original, block.close),
+        _lf(original[block.close[1] :]),
+    ]
+    full_after = [
+        _lf(rewritten[: shape.open[0]]),
+        text(rewritten, shape.open),
+        text(rewritten, shape.otherwise),
+        text(rewritten, shape.otherwise_body),
+        text(rewritten, shape.close),
+        _lf(rewritten[shape.close[1] :]),
+    ]
+    if full_before != full_after:
+        return "changes its full build, which the window rewrite leaves byte-unchanged"
+    return None
+
+
+# --- replaying a window -------------------------------------------------------------
+
+#: What each adapter runs where ``incremental_strategy`` is unset, read from
+#: its own macros at the version ``uv.lock`` pins. A tuple is (with a
+#: ``unique_key``, without one).
+ADAPTER_DEFAULTS: dict[str, str | tuple[str, str]] = {
+    # dbt-duckdb 1.11.1, macros/adapters.sql: duckdb__get_incremental_default_sql
+    "duckdb": "delete+insert",
+    "motherduck": "delete+insert",
+    # dbt-postgres 1.11.0, incremental_strategies.sql
+    "postgres": ("delete+insert", "append"),
+    # dbt-redshift 1.11.2 dispatches to postgres (its plugin depends on it)
+    "redshift": ("delete+insert", "append"),
+    # dbt-snowflake 1.12.6, incremental.sql:
+    # snowflake__get_incremental_default_sql
+    "snowflake": "merge",
+    # dbt-bigquery 1.12.5, incremental.sql:
+    # dbt_bigquery_validate_get_incremental_strategy
+    "bigquery": "merge",
+    # dbt-databricks 1.13.1, strategies.sql: get_incremental_strategy
+    "databricks": "merge",
+    # dbt-trino 1.12.0 has no default of its own: dbt-core's default__ (append)
+    "trino": "append",
+    # dbt-clickhouse 1.10.4, impl.py calculate_incremental_strategy: no key,
+    # append; a key, delete_insert or legacy (both replace by key)
+    "clickhouse": ("delete+insert", "append"),
+}
+
+_UNREADABLE = object()
+
+
+def _config_state(files: Mapping[str, str], path: str, model: str, key: str) -> Any:
+    """``key`` as dbt reads it for the model: its value (``None`` where unset),
+    or :data:`_UNREADABLE` where jinja decides it. Precedence as
+    :func:`~.materialization.config_value`: the model's ``config()`` calls (the
+    last wins), its YAML ``config``, then ``dbt_project.yml``'s folder config."""
+
+    from .materialization import (
+        CONFIG_CALL,
+        effective_yaml_config,
+        project_configs,
+        strip_comments,
+    )
+
+    content = strip_comments(files.get(path, "") or "")
+    regions, _text = jinja_regions(content)
+    blocks = [r for r in regions if r.kind == "statement"]
+    stated: list[Any] = []
+    for match in CONFIG_CALL.finditer(content):
+        found, value = _call_argument(match.group(1), key)
+        if not found:
+            continue
+        inside = _inside_statement(blocks, match.start())
+        stated.append(_UNREADABLE if inside else value)
+    if stated:
+        return stated[-1]
+    entry = effective_yaml_config(files, path, model)
+    if key in entry:
+        return _yaml_value(entry[key])
+    return _yaml_value(project_configs(files)(path, key))
+
+
+def _inside_statement(blocks: list[Any], at: int) -> bool:
+    depth = 0
+    for region in blocks:
+        if region.start >= at:
+            break
+        word = _word(region.body).split(" ")[0]
+        if word in ("if", "for", "macro", "call", "filter"):
+            depth += 1
+        elif word.startswith("end"):
+            depth -= 1
+    return depth > 0
+
+
+def _call_argument(arguments: str, key: str) -> tuple[bool, Any]:
+    try:
+        parsed = ast.parse(f"f({arguments})", mode="eval").body
+    except SyntaxError:
+        return (key in arguments), _UNREADABLE if key in arguments else None
+    calls = [n for n in ast.walk(parsed) if isinstance(n, ast.Call)]
+    call = next(
+        (c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "f"), None
+    )
+    if call is None:
+        return False, None
+    stated: tuple[bool, Any] = (False, None)
+    for argument in call.args:
+        if isinstance(argument, ast.Dict):
+            for name, value in zip(argument.keys, argument.values, strict=True):
+                if isinstance(name, ast.Constant) and name.value == key:
+                    stated = (True, _literal(value))
+    for keyword in call.keywords:
+        if keyword.arg == key:
+            stated = (True, _literal(keyword.value))
+    return stated
+
+
+def _literal(node: ast.AST) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in ("none", "None"):
+        return None
+    if isinstance(node, (ast.List, ast.Tuple)) and all(
+        isinstance(e, ast.Constant) for e in node.elts
+    ):
+        return [e.value for e in node.elts]  # type: ignore[attr-defined]
+    return _UNREADABLE
+
+
+def _yaml_value(value: Any) -> Any:
+    if isinstance(value, str) and ("{{" in value or "{%" in value):
+        return _UNREADABLE
+    if isinstance(value, list) and any(
+        isinstance(v, str) and ("{{" in v or "{%" in v) for v in value
+    ):
+        return _UNREADABLE
+    return value
+
+
+def _has_key(value: Any) -> bool | None:
+    if value is _UNREADABLE:
+        return None
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(isinstance(v, str) and v.strip() for v in value)
+    return True
+
+
+def replay_refusal(
+    files: Mapping[str, str], path: str, model: str, dialect: str | None
+) -> tuple[str | None, str | None]:
+    """``(refusal, note)`` for re-running a window of the model built from
+    ``path``: a refusal where the run would load the window's rows again, a
+    note where the strategy or the key cannot be read without dbt."""
+
+    strategy = _config_state(files, path, model, "incremental_strategy")
+    key = _config_state(files, path, model, "unique_key")
+    has_key = _has_key(key)
+    if strategy is _UNREADABLE:
+        return None, (
+            f"'{model}': its incremental_strategy is decided by jinja, so whether "
+            "re-running a partition loads its window twice was not checked; it "
+            "does under `append`, and under `merge` or `delete+insert` with no "
+            "unique_key"
+        )
+    source = "set on the model"
+    if strategy is None:
+        default = ADAPTER_DEFAULTS.get(dialect or "")
+        if default is None:
+            return None, (
+                f"'{model}' sets no incremental_strategy, and the connector's "
+                "adapter default is not known here, so whether re-running a "
+                "partition loads its window twice was not checked"
+            )
+        if isinstance(default, tuple):
+            if has_key is None:
+                return None, (
+                    f"'{model}': its unique_key is decided by jinja, so whether "
+                    "re-running a partition loads its window twice was not checked"
+                )
+            default = default[0] if has_key else default[1]
+        strategy = default
+        source = f"the {dialect} adapter's default, since the model sets none"
+    effective = str(strategy).strip().lower().replace("delete_insert", "delete+insert")
+    fix = (
+        "set incremental_strategy to 'delete+insert' or 'merge' with a unique_key "
+        "the window's rows are replaced on (or 'insert_overwrite' where the "
+        "adapter has it), then declare partitions again"
+    )
+    if effective == "append":
+        return (
+            f"'{model}' declares partitions, and a re-run of a partition would load "
+            f"its window twice: incremental_strategy is `append` ({source}), which "
+            f"inserts every row the window selects. {fix[0].upper()}{fix[1:]}"
+        ), None
+    if effective in ("merge", "delete+insert"):
+        if has_key is None:
+            return None, (
+                f"'{model}': its unique_key is decided by jinja, so whether "
+                f"`{effective}` replaces a re-run window's rows was not checked"
+            )
+        if not has_key:
+            return (
+                f"'{model}' declares partitions, and a re-run of a partition would "
+                f"load its window twice: incremental_strategy is `{effective}` "
+                f"({source}) and it sets no unique_key, so nothing is replaced. "
+                f"{fix[0].upper()}{fix[1:]}"
+            ), None
+    return None, None
+
+
+# --- the plan's pass ----------------------------------------------------------------
+
+
+def _model_of(path: str, files: Mapping[str, str]) -> str:
+    from .. import model_versions as mv
+
+    return (
+        mv.label_for_file(path, mv.cached_version_map(files))
+        or PurePosixPath(path).stem
+    )
+
+
+def _partitioned(files: Mapping[str, str], model: str) -> bool:
+    from .. import model_versions as mv
+    from .drafting import read_declared
+
+    if read_declared(files, model).get("partitions") is not None:
+        return True
+    base, version = mv.split_label(model)
+    return (
+        version is not None and read_declared(files, base).get("partitions") is not None
+    )
+
+
+def apply(
+    view: Any,
+    edits: list[PlanEdit],
+    targets: Iterable[tuple[str, str, str, str]],
+    dialect: str | None,
+) -> tuple[list[PlanEdit], list[str]]:
+    """Write the window into each model a ``partitions`` declaration names,
+    and hold every rewrite the plan carries to the plan check.
+
+    ``targets`` is ``(declared model, label, SQL path, time column)`` for each
+    file a declaration's ``partitions`` governs (one per version of a
+    versioned model). A model already reading both vars is accepted as
+    written; one an edit of this plan made read them is an agent's rewrite,
+    checked against the file on disk.
+    """
+
+    from .declarations import post_change_files
+
+    files = post_change_files(view, edits)
+    original = {path: source.content for path, source in view.files.items()}
+    notes: list[str] = []
+    written: dict[str, str] = {}
+    targets = list(targets)
+    preset = sorted(declared_project_vars(files))
+    if targets and preset:
+        notes.append(
+            f"dbt_project.yml sets {', '.join(preset)}, so a run that passes no "
+            "partition window still takes the window arm of a partitioned model, "
+            "never its watermark"
+        )
+    for _declared, label, path, column in targets:
+        sql = files.get(path)
+        if sql is None or path in written:
+            continue
+        reads = reads_window_vars(sql)
+        if reads == set(WINDOW_VARS):
+            continue  # accepted as written; an agent's rewrite is checked below
+        if reads:
+            (one,) = reads
+            notes.append(
+                f"'{label}' already reads var('{one}'); a partitioned run passes it "
+                "too, so that read sees the partition's window"
+            )
+        refusal, note = replay_refusal(files, path, label, dialect)
+        if refusal is not None:
+            raise DeclarationError(refusal)
+        if note is not None:
+            notes.append(note)
+        written[path] = rewrite(sql, label, column)
+
+    checked: list[PlanEdit] = []
+    for edit in edits:
+        if (
+            edit.kind is EditKind.MODEL_SQL
+            and edit.op is EditOp.UPSERT
+            and edit.new_content is not None
+            and edit.path not in written
+        ):
+            _check_agent_rewrite(edit, original, files, dialect, notes)
+        checked.append(edit)
+
+    out = list(checked)
+    for path, content in written.items():
+        at = next(
+            (
+                i
+                for i, edit in enumerate(out)
+                if edit.path == path and edit.op is EditOp.UPSERT
+            ),
+            None,
+        )
+        if at is not None:
+            out[at] = out[at].model_copy(update={"new_content": content})
+        else:
+            out.append(
+                PlanEdit(path=path, kind=EditKind.MODEL_SQL, new_content=content)
+            )
+    return out, notes
+
+
+def _check_agent_rewrite(
+    edit: PlanEdit,
+    original: Mapping[str, str],
+    files: Mapping[str, str],
+    dialect: str | None,
+    notes: list[str],
+) -> None:
+    """Refuse a model edit that writes the window into a partitioned model's
+    branch, where its fallback or its full build is not the file on disk's."""
+
+    before = original.get(edit.path)
+    after = edit.new_content or ""
+    if before is None or reads_window_vars(before) == set(WINDOW_VARS):
+        return
+    if reads_window_vars(after) != set(WINDOW_VARS):
+        return
+    model = _model_of(edit.path, files)
+    if not _partitioned(files, model):
+        return
+    reason = check_rewrite(before, after)
+    if reason is not None:
+        raise DeclarationError(
+            f"'{model}' declares partitions, and this plan's edit to {edit.path} "
+            "rewrites its incremental branch for the window, but the rewrite "
+            f"{reason}. "
+            "Leave the branch as it was and let the plan that declares partitions "
+            "write the window, or make any other change to the model in a plan of "
+            "its own"
+        )
+    refusal, note = replay_refusal(files, edit.path, model, dialect)
+    if refusal is not None:
+        raise DeclarationError(refusal)
+    if note is not None:
+        notes.append(note)
+
+
+def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:
+    """The models whose edit in this plan is a partition window rewrite the
+    plan check holds: the file on disk read neither var pair, the edit reads
+    both, and the fallback and the full build are the file's. A comparison
+    cannot see that branch, so none is offered for them."""
+
+    from pathlib import Path
+
+    held: set[str] = set()
+    for edit in edits:
+        if (
+            edit.kind is not EditKind.MODEL_SQL
+            or edit.op is not EditOp.UPSERT
+            or edit.new_content is None
+        ):
+            continue
+        path = Path(project) / edit.path
+        if not path.is_file():
+            continue
+        before = path.read_text(encoding="utf-8")
+        if reads_window_vars(before) == set(WINDOW_VARS):
+            continue
+        if reads_window_vars(edit.new_content) != set(WINDOW_VARS):
+            continue
+        if check_rewrite(before, edit.new_content) is None:
+            held.add(PurePosixPath(edit.path).stem)
+    return held
+
+
+def declared_project_vars(files: Mapping[str, str]) -> set[str]:
+    """The window vars ``dbt_project.yml`` sets, which would take the window
+    arm on a run that passes none."""
+
+    try:
+        project = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
+    except yaml.YAMLError:
+        return set()
+    found: set[str] = set()
+    stack = [project.get("vars")] if isinstance(project, dict) else []
+    while stack:
+        block = stack.pop()
+        if isinstance(block, dict):
+            for key, value in block.items():
+                if key in WINDOW_VARS and value is not None:
+                    found.add(key)
+                elif isinstance(value, dict):
+                    stack.append(value)
+    return found

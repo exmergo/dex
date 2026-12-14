@@ -1191,6 +1191,7 @@ def _declare(
     render_tests = engine.config.declarations.render_tests
     monitor_rows: list[dict[str, Any]] = []
     monitor_gate = _monitor_gate(engine, edits) if parsed else None
+    window_targets: list[tuple[str, str, str, str]] = []
     if parsed:
         cache = None
         cache_note: str | None = None
@@ -1227,9 +1228,19 @@ def _declare(
                 if monitor_gate is not None
                 else None
             ),
+            window_targets=window_targets,
         )
         warnings.extend(rendered_warnings)
         edits = _with_generated_macros(view, edits, generated)
+    # The partition window (#1739): written into each model a declaration's
+    # own `partitions` names, and every rewrite the plan carries, an agent's
+    # included, held to the original branch and the full build.
+    from . import partition_window
+
+    edits, window_notes = partition_window.apply(
+        view, edits, window_targets, _dialect(engine)
+    )
+    warnings.extend(window_notes)
     # A join is usually changed by editing the SQL alone (#1456): the models
     # the payload does not declare are checked for a test left stale too.
     stale, stale_notes = declarations_mod.stale_join_tests(
@@ -1693,6 +1704,21 @@ def _offer_refactor_comparison(
     except (OSError, ValueError, DexError):
         # A format with no dbt project has nothing this command could compile.
         return
+    # A partition window rewrite (#1739) is held by the plan check, not by a
+    # comparison: compare compiles the model with `is_incremental()` false, so
+    # it never sees the branch the rewrite changes, and none is owed.
+    from . import partition_window
+
+    held = partition_window.held_by_construction(project, edits)
+    if held:
+        models = [m for m in models if m not in held]
+        result.notes.append(
+            f"{', '.join(sorted(held))}: the partition window rewrite is held by "
+            "the plan check (the fallback is the original branch verbatim and "
+            "the full build is unchanged), not by `transform compare`, which "
+            "compiles the model with is_incremental() false and never sees the "
+            "branch; its unit tests are the behaviour evidence"
+        )
     if not models or not result.plan_id:
         return
     ordered = sorted(models)
@@ -8857,14 +8883,29 @@ def _incremental_replay_inputs(
         ):
             continue
         label = manifest_node_label(unique_id, node)
+        tests = _incremental_unit_tests(manifest, node)
         found[label] = {
-            "tests": [
-                test.unique_id for test in _incremental_unit_tests(manifest, node)
-            ],
+            "tests": [test.unique_id for test in tests],
             "full_refreshed": label in refreshed,
             "answers": sorted({label, str(node.get("name") or ""), Path(path).stem}),
         }
+        if _declares_partitions(node):
+            # A partitioned model has two incremental runs (#1739): one
+            # partition's window, and the watermark a run with none takes.
+            found[label]["partitioned"] = True
+            found[label]["kinds"] = {test.unique_id: test.kind for test in tests}
     return found or None
+
+
+def _declares_partitions(node: dict[str, Any]) -> bool:
+    """Whether the manifest node carries ``config.meta.dex.partitions``
+    (#1738), where dbt puts the declaration's rendered ``meta``."""
+
+    for meta in ((node.get("config") or {}).get("meta"), node.get("meta")):
+        dex = meta.get("dex") if isinstance(meta, dict) else None
+        if isinstance(dex, dict) and dex.get("partitions"):
+            return True
+    return False
 
 
 def _completion_inputs(

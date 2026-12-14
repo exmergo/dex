@@ -346,7 +346,11 @@ class Obligations(BaseModel):
     #: (``satisfied``), failed (``contradicted``), or never ran (``unchecked``:
     #: ``full_refresh_only`` where the build only full-refreshed the model,
     #: ``no_incremental_test`` otherwise). A full refresh runs only the full
-    #: program, so it never answers the next incremental run (#1130).
+    #: program, so it never answers the next incremental run (#1130). A model
+    #: declaring ``partitions`` has two incremental runs, one partition's
+    #: window and the watermark, and is ``satisfied`` only where a test of each
+    #: passed; a missing kind is ``unchecked`` with ``no_window_test`` or
+    #: ``no_watermark_test`` (#1739).
     incremental_replay: list[Obligation] | None = None
     #: Each required model the plan rewrote, held to its recorded
     #: ``transform compare`` verdict: ``equivalent`` or ``as_expected`` is
@@ -1344,7 +1348,8 @@ def _replay_obligations(
     that overrides it to true. A failing one is ``contradicted``, even beside a
     passing one, and otherwise a passing one is ``satisfied``. With none in the
     build the obligation is ``unchecked``, and the reason says whether a full
-    refresh is what stood in for it.
+    refresh is what stood in for it. A partitioned model needs a passing test
+    of each of its two runs (:func:`_partitioned_replay`, #1739).
     """
 
     if not recorded:
@@ -1357,6 +1362,9 @@ def _replay_obligations(
         if required and not answers & required:
             continue
         ran = [statuses[uid] for uid in facts.get("tests") or () if uid in statuses]
+        if facts.get("partitioned"):
+            out.append(_partitioned_replay(model, facts, statuses))
+            continue
         # A failing test wins over a passing one: the branch is wrong for the
         # case that test pins, whatever another test shows.
         if any(status in _FAILED for status in ran):
@@ -1386,6 +1394,43 @@ def _replay_obligations(
                 )
             )
     return out
+
+
+def _partitioned_replay(
+    model: str, facts: Mapping[str, Any], statuses: Mapping[str, str]
+) -> Obligation:
+    """The replay obligation of a model declaring ``partitions`` (#1739): it
+    has two incremental runs, a partition's window and the watermark a run
+    with no partition takes, and is ``satisfied`` only where a test of each
+    passed. Any failing incremental test is ``contradicted``; a kind with no
+    passing test is ``unchecked``, naming it (``no_window_test``, then
+    ``no_watermark_test``). A test setting only one window var pins neither
+    run and satisfies neither kind."""
+
+    kinds = facts.get("kinds") or {}
+    ran = {uid: statuses[uid] for uid in facts.get("tests") or () if uid in statuses}
+    if any(status in _FAILED for status in ran.values()):
+        return Obligation(
+            model=model,
+            kind="incremental_replay",
+            status="contradicted",
+            finding="incremental_test_failed",
+        )
+    passed = {kinds.get(uid, "watermark") for uid, s in ran.items() if s in _PASSED}
+    if {"window", "watermark"} <= passed:
+        return Obligation(model=model, kind="incremental_replay", status="satisfied")
+    if not ran and facts.get("full_refreshed"):
+        reason = "full_refresh_only"
+    elif "window" not in passed:
+        reason = "no_window_test"
+    else:
+        reason = "no_watermark_test"
+    return Obligation(
+        model=model,
+        kind="incremental_replay",
+        status="unchecked",
+        reason_code=reason,
+    )
 
 
 #: A recorded comparison verdict, as the obligation it settles (#1157).

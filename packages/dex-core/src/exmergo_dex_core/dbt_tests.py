@@ -54,6 +54,30 @@ class IncrementalUnitTest(NamedTuple):
     unique_id: str
     name: str
     select: str
+    #: Which incremental run it pins, read from its ``overrides.vars``
+    #: (#1739): ``window`` where it sets both ``min_date`` and ``max_date``
+    #: (a partition's run), ``watermark`` where it sets neither (a run with no
+    #: partition), ``partial`` where it sets one, which is neither run.
+    kind: str = "watermark"
+
+
+#: The vars a partitioned run passes (#1738), as ``dagster/ejected.py`` names
+#: them.
+WINDOW_VARS = ("min_date", "max_date")
+
+
+def window_kind(unit: dict) -> str:
+    """``window``, ``watermark`` or ``partial``: which of a partitioned
+    model's incremental runs this unit test pins (#1739). A var counts as set
+    where the override gives it a value; ``min_date: null`` passes none."""
+
+    overrides = (unit.get("overrides") or {}).get("vars") or {}
+    if not isinstance(overrides, dict):
+        overrides = {}
+    set_vars = {name for name in WINDOW_VARS if overrides.get(name) is not None}
+    if set_vars == set(WINDOW_VARS):
+        return "window"
+    return "partial" if set_vars else "watermark"
 
 
 def covers(unit: dict, node: dict) -> bool:
@@ -92,6 +116,7 @@ def incremental_unit_tests(manifest: dict, node: dict) -> list[IncrementalUnitTe
                 unique_id=unique_id,
                 name=unit["name"] if version is None else f"{unit['name']}_v{version}",
                 select=unit["name"],
+                kind=window_kind(unit),
             )
         )
     return sorted(found, key=lambda test: test.name)

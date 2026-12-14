@@ -963,9 +963,21 @@ partitioned and unpartitioned assets alike.
 - A component that selects with a named dbt `selector` refuses to load where
   an entry has `partitions`, since dbt takes no `exclude` beside a selector:
   write the selection as `select` and `exclude`.
-- The model's SQL decides what a window builds. Declaring `partitions` does not
-  rewrite it: a model that reads neither var runs its own incremental filter on
-  every partition.
+- The model's SQL decides what a window builds. The plan that declares
+  `partitions` writes the window into the model's one
+  `{% if is_incremental() %}` branch (#1739): a run passed both vars filters
+  `>= min_date` and `< max_date` on the time column, and a run passed none
+  takes the branch as it was written, its watermark kept as the fallback. A
+  model that already reads both vars is left as written. The rewrite, where
+  the plan refuses it, and the unit tests that pin both runs are in
+  `skills/transform/references/declarations.md` and
+  `skills/transform/references/incremental-repairs.md`.
+- A window is selected whole on every run, so a partition run again (a retry,
+  a backfill over loaded days) selects its rows again. The plan refuses the
+  rewrite where that run would add them twice: an `incremental_strategy` of
+  `append` (set, or the adapter's default) or `merge` or `delete+insert` with
+  no `unique_key`. Rows deleted upstream inside a window stay in the model,
+  since replacing by key removes nothing.
 - Not yet in this release: an unpartitioned model below a partitioned one waits
   on all of its partitions (Dagster's default mapping), and a partitioned model
   never built needs its first full refresh by hand.

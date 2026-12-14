@@ -194,6 +194,11 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_T}test_unit_test_scaffold_incremental.py",
         f"{_T}test_unit_tests.py",
     ),
+    # The partition window (#1739): plans and builds on real dbt. Its figure
+    # is a Windows workstation's, not CI's.
+    "transform-partition-window": (  # 165s
+        f"{_T}test_partition_window",
+    ),
     # Generated tests held to maintain verify on real dbt (189s in one file),
     # split by test. Figures below from the 2026-11-20 run, Python 3.11.
     "transform-parity": (  # 154s

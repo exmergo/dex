@@ -1,0 +1,852 @@
+"""The partition window in an incremental model's branch (#1739).
+
+The plan that declares ``partitions`` writes the window Dagster passes
+(``min_date``, ``max_date``) into the model's one ``{% if is_incremental() %}``
+branch, as a nested ``{% if %}`` whose ``{% else %}`` is the branch verbatim.
+``transform compare`` compiles the model ephemeral and never sees the branch,
+so the rewrite is held by construction: the plan checks that the fallback is
+the original branch verbatim and that the full build is byte-unchanged, and
+refuses a rewrite that fails either, Dex's or an agent's, naming the model.
+Each acceptance is a pair: a case built to break the guarantee, which must
+fail, and a case built to hold it, which must pass.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import jinja2
+import pytest
+import sqlglot
+
+from exmergo_dex_core.dbt_tests import IncrementalUnitTest, window_kind
+from exmergo_dex_core.semantic_declarations import DeclarationError
+from exmergo_dex_core.transform import partition_window as pw
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+from exmergo_dex_core.transform.row_attribution import (
+    naming_resolver,
+    render_model_sql,
+)
+from exmergo_dex_core.transform.test_scaffold import (
+    THIS_PLACEHOLDER,
+    _incremental_variants,
+)
+
+#: The model every case starts from: incremental, keyed, replacing by key.
+MODEL = (
+    "{{ config(materialized='incremental', unique_key='event_id', "
+    "incremental_strategy='delete+insert') }}\n"
+    "select event_id, kind, loaded_at\n"
+    "from {{ source('wh', 'events') }}\n"
+    "{% if is_incremental() %}\n"
+    "where loaded_at > (select max(loaded_at) from {{ this }})\n"
+    "{% endif %}\n"
+)
+BRANCH = "\nwhere loaded_at > (select max(loaded_at) from {{ this }})\n"
+DAILY = {"grain": "day", "start": "2024-01-01"}
+
+
+def _rewrite(sql: str, column: str = "loaded_at") -> str:
+    return pw.rewrite(sql, "fct_events", column)
+
+
+def _arms(sql: str) -> tuple[str, str]:
+    shape = pw.nested_shape(sql)
+    assert shape is not None
+    return (
+        sql[shape.window[0] : shape.window[1]],
+        sql[shape.fallback[0] : shape.fallback[1]],
+    )
+
+
+# --- the shape the plan writes ----------------------------------------------------
+
+
+def test_the_window_goes_inside_the_branch_and_the_branch_stays_its_fallback():
+    rewritten = _rewrite(MODEL)
+
+    window, fallback = _arms(rewritten)
+    assert fallback == BRANCH
+    assert window == (
+        "\nwhere (loaded_at >= '{{ var(\"min_date\") }}' "
+        "and loaded_at < '{{ var(\"max_date\") }}')\n"
+    )
+    assert pw.GUARD in rewritten
+    assert pw.check_rewrite(MODEL, rewritten) is None
+    # One predicate, never an OR of a test of the vars with the watermark.
+    assert " or " not in window.lower()
+
+
+def test_the_full_build_is_byte_unchanged():
+    rewritten = _rewrite(MODEL)
+
+    before = _incremental_variants(MODEL)
+    after = _incremental_variants(rewritten)
+    assert before is not None and after is not None
+    assert after.full == before.full
+    assert after.incremental == before.incremental
+    assert after.window is not None and "min_date" in after.window
+
+
+def test_the_scaffold_reads_three_programs_from_the_nested_shape():
+    variants = _incremental_variants(_rewrite(MODEL))
+
+    assert variants is not None
+    assert "where" not in variants.full
+    bound = f"(select max(loaded_at) from {THIS_PLACEHOLDER})"  # noqa: S608
+    assert bound in variants.incremental
+    assert "min_date" not in variants.incremental
+    assert THIS_PLACEHOLDER not in (variants.window or "")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # another guard is any other nesting, refused as before
+        MODEL.replace(
+            "{% if is_incremental() %}\n",
+            "{% if is_incremental() %}{% if var('min_date') %}x{% endif %}\n",
+        ),
+        # the guard outside the branch
+        "{% if var('min_date', none) is not none and var('max_date', none) is not "
+        "none %}select 1 as x from {{ ref('a') }}{% endif %}",
+    ],
+)
+def test_any_other_nesting_is_still_not_read(sql: str):
+    assert _incremental_variants(sql) is None
+
+
+def test_the_window_program_renders_and_parses_with_the_vars():
+    variants = _incremental_variants(_rewrite(MODEL))
+    assert variants is not None and variants.window is not None
+
+    rendered = render_model_sql(
+        variants.window,
+        naming_resolver,
+        {"min_date": "2024-01-02", "max_date": "2024-01-03"},
+    )
+    parsed = sqlglot.parse_one(rendered, read="duckdb")
+    assert parsed.find(sqlglot.exp.GTE) is not None
+    assert "'2024-01-02'" in rendered and "'2024-01-03'" in rendered
+
+
+# --- the plan check, pure ---------------------------------------------------------
+
+
+def test_a_fallback_that_drops_the_watermark_is_refused_and_the_dex_rewrite_holds():
+    rewritten = _rewrite(MODEL)
+    _window, fallback = _arms(rewritten)
+    dropped = rewritten.replace("{% else %}" + fallback, "{% else %}\nwhere 1 = 1\n", 1)
+
+    assert pw.check_rewrite(MODEL, rewritten) is None
+    reason = pw.check_rewrite(MODEL, dropped)
+    assert reason is not None and "fallback" in reason
+
+
+def test_a_rewrite_that_changes_the_full_build_is_refused():
+    rewritten = _rewrite(MODEL)
+    changed = rewritten.replace("select event_id, kind,", "select event_id,", 1)
+
+    reason = pw.check_rewrite(MODEL, changed)
+    assert reason is not None and "full build" in reason
+
+
+def test_a_single_or_predicate_is_not_the_shape():
+    flat = MODEL.replace(
+        "where loaded_at > (select max(loaded_at) from {{ this }})",
+        "where ('{{ var(\"min_date\", \"\") }}' != '' and loaded_at >= "
+        '\'{{ var("min_date", "") }}\') or loaded_at > (select max(loaded_at) '
+        "from {{ this }})",
+    )
+
+    reason = pw.check_rewrite(MODEL, flat)
+    assert reason is not None and "shape" in reason
+
+
+def test_text_beside_the_inner_block_is_refused():
+    rewritten = _rewrite(MODEL)
+    padded = rewritten.replace(
+        "{% if is_incremental() %}", "{% if is_incremental() %} and 1 = 1 ", 1
+    )
+
+    reason = pw.check_rewrite(MODEL, padded)
+    assert reason is not None and "beside" in reason
+
+
+# --- hostile inputs, each a pair --------------------------------------------------
+
+
+def test_a_branch_with_else_keeps_its_else_in_the_full_build():
+    sql = MODEL.replace(
+        "{% endif %}\n", "{% else %}\nwhere loaded_at >= '2020-01-01'\n{% endif %}\n"
+    )
+    rewritten = _rewrite(sql)
+
+    assert pw.check_rewrite(sql, rewritten) is None
+    assert rewritten.endswith(
+        "{% endif %}{% else %}\nwhere loaded_at >= '2020-01-01'\n{% endif %}\n"
+    )
+    broken = rewritten.replace("'2020-01-01'", "'2021-01-01'")
+    assert "full build" in (pw.check_rewrite(sql, broken) or "")
+
+
+def test_two_watermark_comparisons_are_refused_and_one_rewrites():
+    two = MODEL.replace(
+        "(select max(loaded_at) from {{ this }})",
+        "(select max(loaded_at) from {{ this }}) and event_id > "
+        "(select max(event_id) from {{ this }})",
+    )
+    same = MODEL.replace(
+        "(select max(loaded_at) from {{ this }})",
+        "(select max(loaded_at) from {{ this }}) or loaded_at > "
+        "(select max(loaded_at) from {{ this }})",
+    )
+
+    for sql in (two, same):
+        with pytest.raises(DeclarationError, match=r"single watermark|2 "):
+            _rewrite(sql)
+    assert pw.check_rewrite(MODEL, _rewrite(MODEL)) is None
+
+
+def test_a_watermark_with_greater_or_equal_keeps_its_operator_in_the_fallback():
+    sql = MODEL.replace("loaded_at > (", "loaded_at >= (")
+    _window, fallback = _arms(_rewrite(sql))
+
+    assert fallback == BRANCH.replace("loaded_at > (", "loaded_at >= (")
+
+
+def test_a_watermark_under_coalesce_in_its_bound_rewrites_and_on_its_column_refuses():
+    bound = MODEL.replace(
+        "(select max(loaded_at) from {{ this }})",
+        "coalesce((select max(loaded_at) from {{ this }}), '1900-01-01')",
+    )
+    column = MODEL.replace(
+        "where loaded_at >", "where coalesce(loaded_at, '1900-01-01') >"
+    )
+
+    window, _fallback = _arms(_rewrite(bound))
+    assert "coalesce" not in window and "loaded_at >= '{{" in window
+    with pytest.raises(DeclarationError, match="single watermark"):
+        _rewrite(column)
+
+
+def test_a_lookback_after_the_bound_is_part_of_the_comparison_replaced():
+    sql = MODEL.replace(
+        "(select max(loaded_at) from {{ this }})",
+        "(select max(loaded_at) from {{ this }}) - interval '3 days'",
+    )
+    window, fallback = _arms(_rewrite(sql))
+
+    assert "interval" not in window
+    assert "interval '3 days'" in fallback
+
+
+def test_other_predicates_stay_in_both_arms():
+    sql = MODEL.replace("{{ this }})\n", "{{ this }}) and kind <> 'test'\n")
+    window, fallback = _arms(_rewrite(sql))
+
+    assert window.endswith("and kind <> 'test'\n")
+    assert fallback.endswith("and kind <> 'test'\n")
+
+
+def test_a_time_column_whose_name_needs_quoting_keeps_its_quotes():
+    sql = MODEL.replace("loaded_at", '"Loaded At"')
+    rewritten = _rewrite(sql, "Loaded At")
+    variants = _incremental_variants(rewritten)
+    assert variants is not None and variants.window is not None
+    rendered = render_model_sql(
+        variants.window,
+        naming_resolver,
+        {"min_date": "2024-01-02", "max_date": "2024-01-03"},
+    )
+
+    assert "(\"Loaded At\" >= '2024-01-02'" in rendered
+    sqlglot.parse_one(rendered, read="duckdb")
+    # The break case: the declared name written bare does not parse as one
+    # column, which is why the window takes the comparison's own spelling.
+    with pytest.raises(sqlglot.errors.ParseError):
+        sqlglot.parse_one(rendered.replace('"Loaded At"', "Loaded At"), read="duckdb")
+
+
+def test_a_watermark_on_another_column_than_the_partitions_is_refused():
+    sql = MODEL.replace(
+        "select event_id, kind, loaded_at", "select event_id, kind, loaded_at, seen_at"
+    )
+
+    with pytest.raises(DeclarationError, match="one column"):
+        _rewrite(sql, "seen_at")
+    assert pw.check_rewrite(sql, _rewrite(sql, "loaded_at")) is None
+
+
+def test_this_outside_the_branch_is_refused_and_inside_it_rewrites():
+    outside = MODEL.replace(
+        "from {{ source('wh', 'events') }}\n",
+        "from {{ source('wh', 'events') }}\n"
+        "where event_id not in (select event_id from {{ this }})\n",
+    )
+
+    with pytest.raises(DeclarationError, match="outside its"):
+        _rewrite(outside)
+    assert pw.nested_shape(_rewrite(MODEL)) is not None
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        (MODEL.split("{% if")[0], "no `{% if is_incremental() %}` branch"),
+        ("{% set x = 1 %}\n" + MODEL, "`{% set %}`"),
+        (MODEL + "{% if is_incremental() %}and 1 = 1{% endif %}\n", "2 `{%"),
+        (MODEL.replace("{% endif %}\n", ""), "never closed"),
+    ],
+)
+def test_a_branch_that_is_not_one_flat_block_is_refused_naming_why(sql, reason):
+    with pytest.raises(DeclarationError, match=re.escape(reason)):
+        _rewrite(sql)
+
+
+def test_crlf_does_not_fool_the_check_either_way():
+    crlf = MODEL.replace("\n", "\r\n")
+    rewritten = _rewrite(crlf)
+
+    # Dex keeps the file's line endings, and its rewrite passes.
+    assert "\r\n" in rewritten and "\n" not in rewritten.replace("\r\n", "")
+    assert pw.check_rewrite(crlf, rewritten) is None
+    # The same program with LF endings is not refused.
+    assert pw.check_rewrite(crlf, rewritten.replace("\r\n", "\n")) is None
+    assert pw.check_rewrite(MODEL, rewritten) is None
+    # A changed fallback is refused whatever the line endings.
+    tampered = rewritten.replace("loaded_at > (", "loaded_at >= (")
+    assert "fallback" in (pw.check_rewrite(crlf, tampered) or "")
+    # A carriage return inside a line is a change, not a line ending.
+    split = rewritten.replace("loaded_at > (", "loaded_at >\r(")
+    assert "fallback" in (pw.check_rewrite(crlf, split) or "")
+
+
+def test_a_model_reading_min_date_for_another_purpose_is_read_as_neither():
+    other = MODEL.replace(
+        "from {{ source('wh', 'events') }}\n",
+        "from {{ source('wh', 'events') }}\n"
+        'where loaded_at >= \'{{ var("min_date", "2000-01-01") }}\'\n',
+    ).replace("{% if is_incremental() %}\nwhere", "{% if is_incremental() %}\nand")
+
+    assert pw.reads_window_vars(other) == {"min_date"}
+    rewritten = _rewrite(other)
+    assert pw.reads_window_vars(rewritten) == {"min_date", "max_date"}
+    assert pw.check_rewrite(other, rewritten) is None
+
+
+@pytest.mark.parametrize(
+    ("passed", "arm"),
+    [
+        ({}, "watermark"),
+        ({"min_date": "2024-01-02"}, "watermark"),
+        ({"max_date": "2024-01-03"}, "watermark"),
+        ({"min_date": None, "max_date": None}, "watermark"),
+        ({"min_date": "2024-01-02", "max_date": "2024-01-03"}, "window"),
+    ],
+)
+def test_only_both_vars_take_the_window_arm(passed, arm):
+    template = jinja2.Template(pw.GUARD + "window{% else %}watermark{% endif %}")
+
+    def var(name, default=None):
+        return passed.get(name, default)
+
+    assert template.render(var=var) == arm
+
+
+def test_the_window_vars_are_the_orchestration_contracts():
+    ejected = (
+        Path(pw.__file__).resolve().parents[1] / "dagster" / "ejected.py"
+    ).read_text(encoding="utf-8")
+    from exmergo_dex_core import dbt_tests
+
+    stated = f'WINDOW_VARS = ("{pw.WINDOW_VARS[0]}", "{pw.WINDOW_VARS[1]}")'
+    assert stated in ejected
+    assert dbt_tests.WINDOW_VARS == pw.WINDOW_VARS
+
+
+# --- replaying a window (D3), pure --------------------------------------------------
+
+
+def _files(sql: str, yaml_config: str = "", project_config: str = "") -> dict:
+    files = {
+        "dbt_project.yml": 'name: ev\nversion: "1.0.0"\nprofile: ev\n'
+        'model-paths: ["models"]\n' + project_config,
+        "models/fct_events.sql": sql,
+    }
+    if yaml_config:
+        files["models/schema.yml"] = (
+            "version: 2\nmodels:\n  - name: fct_events\n    config:\n" + yaml_config
+        )
+    return files
+
+
+def _refusal(files: dict, dialect: str | None = "duckdb") -> tuple:
+    return pw.replay_refusal(files, "models/fct_events.sql", "fct_events", dialect)
+
+
+def _config(strategy: str | None = None, key: Any = "event_id") -> str:
+    parts = ["materialized='incremental'"]
+    if key is not None:
+        parts.append(f"unique_key={key!r}")
+    if strategy is not None:
+        parts.append(f"incremental_strategy={strategy!r}")
+    return MODEL.replace(MODEL.split("\n")[0], "{{ config(" + ", ".join(parts) + ") }}")
+
+
+def test_append_is_refused_naming_the_fields_and_delete_insert_with_a_key_holds():
+    refused, _ = _refusal(_files(_config("append")))
+    assert refused is not None
+    assert "incremental_strategy" in refused and "`append`" in refused
+    assert _refusal(_files(_config("delete+insert"))) == (None, None)
+
+
+@pytest.mark.parametrize("strategy", ["merge", "delete+insert", "delete_insert"])
+def test_a_key_replacing_strategy_with_no_unique_key_is_refused(strategy):
+    refused, _ = _refusal(_files(_config(strategy, key=None)))
+    assert refused is not None
+    assert "unique_key" in refused and "incremental_strategy" in refused
+    assert _refusal(_files(_config(strategy))) == (None, None)
+
+
+def test_a_unique_key_list_is_a_key_and_an_empty_one_is_not():
+    assert _refusal(_files(_config("merge", key=["event_id", "kind"]))) == (None, None)
+    refused, _ = _refusal(_files(_config("merge", key=[])))
+    assert refused is not None and "unique_key" in refused
+
+
+def test_the_strategy_is_read_from_each_of_dbts_three_places():
+    bare = _config(None, key=None)
+    in_yaml = _files(bare, yaml_config="      incremental_strategy: append\n")
+    in_project = _files(
+        bare,
+        project_config="models:\n  ev:\n    +incremental_strategy: append\n",
+    )
+    model_wins = _files(
+        _config("delete+insert"),
+        yaml_config="      incremental_strategy: append\n",
+    )
+
+    for files in (_files(_config("append")), in_yaml, in_project):
+        refused, _ = _refusal(files)
+        assert refused is not None and "`append`" in refused
+    assert _refusal(model_wins) == (None, None)
+
+
+def test_a_strategy_set_by_jinja_is_a_note_not_a_refusal():
+    conditional = (
+        "{% if target.name == 'prod' %}{{ config(incremental_strategy='merge') }}"
+        "{% else %}{{ config(incremental_strategy='append') }}{% endif %}\n"
+    )
+    by_var = _config(None).replace(
+        "unique_key='event_id'",
+        "unique_key='event_id', incremental_strategy=var('strategy')",
+    )
+    in_yaml = _files(
+        _config(None, key=None),
+        yaml_config="      incremental_strategy: \"{{ 'append' if true }}\"\n",
+    )
+
+    for files in (_files(conditional + _config(None)), _files(by_var), in_yaml):
+        refused, note = _refusal(files)
+        assert refused is None
+        assert note is not None and "jinja" in note
+    refused, _ = _refusal(_files(_config("append")))
+    assert refused is not None
+
+
+@pytest.mark.parametrize(
+    ("dialect", "keyed", "refused"),
+    [
+        ("duckdb", False, True),
+        ("duckdb", True, False),
+        ("postgres", False, True),
+        ("postgres", True, False),
+        ("redshift", False, True),
+        ("snowflake", False, True),
+        ("snowflake", True, False),
+        ("bigquery", False, True),
+        ("databricks", True, False),
+        ("trino", True, True),
+        ("clickhouse", True, False),
+        ("clickhouse", False, True),
+    ],
+)
+def test_the_adapter_default_decides_where_no_strategy_is_set(dialect, keyed, refused):
+    files = _files(_config(None, key="event_id" if keyed else None))
+
+    refusal, note = _refusal(files, dialect)
+    assert (refusal is not None) is refused
+    assert note is None
+    if refused:
+        assert "adapter's default" in refusal
+
+
+def test_an_unknown_adapter_default_is_a_note():
+    refusal, note = _refusal(_files(_config(None)), None)
+    assert refusal is None and note is not None
+
+
+# --- which incremental run a unit test pins (D4) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("overrides", "kind"),
+    [
+        ({"macros": {"is_incremental": True}}, "watermark"),
+        ({"vars": {"min_date": "2024-01-02", "max_date": "2024-01-03"}}, "window"),
+        ({"vars": {"min_date": "2024-01-02"}}, "partial"),
+        ({"vars": {"max_date": "2024-01-03"}}, "partial"),
+        ({"vars": {"min_date": None, "max_date": None}}, "watermark"),
+        ({"vars": {"other": 1}}, "watermark"),
+    ],
+)
+def test_a_unit_test_is_read_as_the_window_the_watermark_or_neither(overrides, kind):
+    assert window_kind({"overrides": overrides}) == kind
+
+
+def test_an_incremental_unit_test_carries_its_kind():
+    from exmergo_dex_core.dbt_tests import incremental_unit_tests
+
+    node = {"unique_id": "model.ev.fct_events", "name": "fct_events"}
+    manifest = {
+        "unit_tests": {
+            f"unit_test.ev.fct_events.{name}": {
+                "name": name,
+                "model": "fct_events",
+                "depends_on": {"nodes": ["model.ev.fct_events"]},
+                "overrides": overrides,
+            }
+            for name, overrides in {
+                "full": {"macros": {"is_incremental": False}},
+                "watermark": {"macros": {"is_incremental": True}},
+                "window": {
+                    "macros": {"is_incremental": True},
+                    "vars": {"min_date": "2024-01-02", "max_date": "2024-01-03"},
+                },
+                "half": {
+                    "macros": {"is_incremental": True},
+                    "vars": {"min_date": "2024-01-02"},
+                },
+            }.items()
+        }
+    }
+
+    found = incremental_unit_tests(manifest, node)
+    assert {t.name: t.kind for t in found} == {
+        "half": "partial",
+        "watermark": "watermark",
+        "window": "window",
+    }
+    assert IncrementalUnitTest("u", "n", "s").kind == "watermark"
+
+
+def _evidence(statuses: dict[str, str]) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        coverage=None,
+        nodes=[SimpleNamespace(unique_id=uid, status=s) for uid, s in statuses.items()],
+    )
+
+
+def _replay(facts: dict, statuses: dict[str, str]) -> Any:
+    from exmergo_dex_core.transform.completion import _replay_obligations
+
+    (obligation,) = _replay_obligations({"fct_events": facts}, _evidence(statuses))
+    return obligation
+
+
+_PARTITIONED = {
+    "tests": ["w", "m", "h"],
+    "partitioned": True,
+    "kinds": {"w": "window", "m": "watermark", "h": "partial"},
+}
+
+
+@pytest.mark.parametrize(
+    ("statuses", "status", "reason"),
+    [
+        ({}, "unchecked", "no_window_test"),
+        ({"m": "pass"}, "unchecked", "no_window_test"),
+        ({"m": "pass", "h": "pass"}, "unchecked", "no_window_test"),
+        ({"w": "pass"}, "unchecked", "no_watermark_test"),
+        ({"w": "pass", "h": "pass"}, "unchecked", "no_watermark_test"),
+        ({"w": "pass", "m": "pass"}, "satisfied", None),
+        ({"w": "pass", "m": "fail"}, "contradicted", None),
+        ({"w": "pass", "m": "pass", "h": "fail"}, "contradicted", None),
+    ],
+)
+def test_a_partitioned_model_needs_a_passing_test_of_each_run(statuses, status, reason):
+    obligation = _replay(_PARTITIONED, statuses)
+
+    assert (obligation.status, obligation.reason_code) == (status, reason)
+
+
+def test_an_unpartitioned_model_reads_as_before():
+    facts = {"tests": ["m"], "kinds": {"m": "watermark"}}
+
+    assert _replay(facts, {"m": "pass"}).status == "satisfied"
+    assert _replay(facts, {}).reason_code == "no_incremental_test"
+    refreshed = {**facts, "full_refreshed": True}
+    assert _replay(refreshed, {}).reason_code == "full_refresh_only"
+    assert _replay({**_PARTITIONED, "full_refreshed": True}, {}).reason_code == (
+        "full_refresh_only"
+    )
+
+
+# --- at plan, on a dbt project ------------------------------------------------------
+
+
+@pytest.fixture
+def events_repo(tmp_path: Path) -> Path:
+    """A repository whose one model is an incremental over a raw table, with
+    its dev target the warehouse file itself."""
+
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("dbt.cli.main")
+    conn = duckdb.connect(str(tmp_path / "wh.duckdb"))
+    conn.execute(
+        "create table events (event_id integer, kind varchar, loaded_at timestamp)"
+    )
+    conn.close()
+    project = tmp_path / "proj"
+    (project / "models").mkdir(parents=True)
+    (project / "dbt_project.yml").write_text(
+        'name: ev\nversion: "1.0.0"\nprofile: ev\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (project / "profiles.yml").write_text(
+        "ev:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+        f"      path: {tmp_path / 'wh.duckdb'}\n",
+        encoding="utf-8",
+    )
+    (project / "models" / "_sources.yml").write_text(
+        "version: 2\nsources:\n  - name: wh\n    schema: main\n"
+        "    tables:\n      - name: events\n",
+        encoding="utf-8",
+    )
+    (project / "models" / "fct_events.sql").write_text(MODEL, encoding="utf-8")
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex" / "config.yml").write_text(
+        f"connector: duckdb\nduckdb:\n  path: {tmp_path / 'wh.duckdb'}\n",
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def _declaration(**partitions: Any) -> dict[str, Any]:
+    return {
+        "model": "fct_events",
+        "partitions": {**DAILY, **partitions},
+        "columns": {"loaded_at": {"role": "time"}},
+    }
+
+
+def _plan(root: Path, *edits: PlanEdit, declarations: list | None = None) -> Any:
+    from exmergo_dex_core.engine import DexEngine
+
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.plan("partitions", edits=list(edits), declarations=declarations)
+
+
+def _sql_edit(content: str) -> PlanEdit:
+    return PlanEdit(
+        path="models/fct_events.sql", kind=EditKind.MODEL_SQL, new_content=content
+    )
+
+
+def _stored_sql(root: Path, plan_id: str) -> str | None:
+    stored = json.loads((root / ".dex" / "plans" / f"{plan_id}.json").read_text())
+    return next(
+        (
+            e["new_content"]
+            for e in stored["edits"]
+            if e["path"] == "models/fct_events.sql"
+        ),
+        None,
+    )
+
+
+def _write_model(root: Path, sql: str) -> None:
+    (root / "proj" / "models" / "fct_events.sql").write_text(sql, encoding="utf-8")
+
+
+def test_the_rewrite_dex_writes_plans(events_repo: Path):
+    result = _plan(events_repo, declarations=[_declaration()])
+
+    written = _stored_sql(events_repo, result.plan_id)
+    assert written == _rewrite(MODEL)
+    assert "models/fct_events.sql" in result.paths
+
+
+def test_an_agents_rewrite_that_drops_the_fallback_is_refused_naming_the_model(
+    events_repo: Path,
+):
+    rewritten = _rewrite(MODEL)
+    _window, fallback = _arms(rewritten)
+    dropped = rewritten.replace("{% else %}" + fallback, "{% else %}\n", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*fallback"):
+        _plan(events_repo, _sql_edit(dropped), declarations=[_declaration()])
+    assert _plan(
+        events_repo, _sql_edit(rewritten), declarations=[_declaration()]
+    ).plan_id
+
+
+def test_an_agents_rewrite_that_changes_the_full_build_is_refused(events_repo: Path):
+    changed = _rewrite(MODEL).replace("select event_id, kind,", "select event_id,", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*full build"):
+        _plan(events_repo, _sql_edit(changed), declarations=[_declaration()])
+
+
+def test_an_agents_rewrite_is_checked_where_the_yaml_already_holds_partitions(
+    events_repo: Path,
+):
+    # Declared without the rewrite (#1738's state): a later plan that writes
+    # the window by hand is held to the same check.
+    (events_repo / "proj" / "models" / "schema.yml").write_text(
+        "version: 2\nmodels:\n  - name: fct_events\n    config:\n      meta:\n"
+        "        dex:\n          partitions: {grain: day, start: '2024-01-01'}\n"
+        "    columns:\n      - name: loaded_at\n        config:\n"
+        "          meta: {dex: {role: time}}\n",
+        encoding="utf-8",
+    )
+    rewritten = _rewrite(MODEL)
+    dropped = rewritten.replace("{% else %}" + _arms(rewritten)[1], "{% else %}\n")
+
+    with pytest.raises(DeclarationError, match="fallback"):
+        _plan(events_repo, _sql_edit(dropped))
+    assert _plan(events_repo, _sql_edit(rewritten)).plan_id
+
+
+def test_a_branch_that_cannot_be_rewritten_is_refused_and_one_reading_the_vars_plans(
+    events_repo: Path,
+):
+    _write_model(events_repo, MODEL.split("{% if")[0])
+    with pytest.raises(DeclarationError, match=re.escape("no `{% if is_incremental")):
+        _plan(events_repo, declarations=[_declaration()])
+
+    own = MODEL.split("{% if")[0] + (
+        'where loaded_at >= \'{{ var("min_date", "1900-01-01") }}\'\n'
+        '  and loaded_at < \'{{ var("max_date", "9999-01-01") }}\'\n'
+    )
+    _write_model(events_repo, own)
+    result = _plan(events_repo, declarations=[_declaration()])
+    assert result.plan_id and _stored_sql(events_repo, result.plan_id) is None
+
+
+def test_a_rewrite_under_append_is_refused_naming_the_fields(events_repo: Path):
+    _write_model(events_repo, _config("append"))
+    with pytest.raises(DeclarationError, match=r"incremental_strategy.*append"):
+        _plan(events_repo, declarations=[_declaration()])
+
+
+def test_merge_with_no_unique_key_is_refused_and_delete_insert_with_one_plans(
+    events_repo: Path,
+):
+    _write_model(events_repo, _config("merge", key=None))
+    with pytest.raises(DeclarationError, match="unique_key"):
+        _plan(events_repo, declarations=[_declaration()])
+    _write_model(events_repo, _config("delete+insert", key=None))
+    with pytest.raises(DeclarationError, match="unique_key"):
+        _plan(events_repo, declarations=[_declaration()])
+
+    _write_model(events_repo, _config("delete+insert"))
+    assert _plan(events_repo, declarations=[_declaration()]).plan_id
+
+
+def test_a_repeated_declaration_on_the_rewritten_model_writes_no_sql(
+    events_repo: Path,
+):
+    _write_model(events_repo, _rewrite(MODEL))
+
+    result = _plan(events_repo, declarations=[_declaration()])
+    assert result.plan_id and _stored_sql(events_repo, result.plan_id) is None
+
+
+def test_crlf_on_disk_plans_and_the_rewrite_is_one_program(events_repo: Path):
+    path = events_repo / "proj" / "models" / "fct_events.sql"
+    path.write_bytes(MODEL.replace("\n", "\r\n").encode("utf-8"))
+
+    result = _plan(events_repo, declarations=[_declaration()])
+    written = _stored_sql(events_repo, result.plan_id)
+    assert written is not None
+    assert pw.check_rewrite(MODEL.replace("\n", "\r\n"), written) is None
+
+
+def test_a_versioned_model_has_each_versions_file_rewritten(events_repo: Path):
+    models = events_repo / "proj" / "models"
+    (models / "fct_events.sql").unlink()
+    (models / "fct_events_v1.sql").write_text(MODEL, encoding="utf-8")
+    (models / "fct_events_v2.sql").write_text(
+        MODEL.replace("select event_id, kind, loaded_at", "select event_id, loaded_at"),
+        encoding="utf-8",
+    )
+    (models / "schema.yml").write_text(
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 2\n"
+        "    versions:\n      - v: 1\n      - v: 2\n",
+        encoding="utf-8",
+    )
+
+    result = _plan(events_repo, declarations=[_declaration()])
+    stored = json.loads(
+        (events_repo / ".dex" / "plans" / f"{result.plan_id}.json").read_text()
+    )
+    written = {
+        e["path"]: e["new_content"]
+        for e in stored["edits"]
+        if e["path"].endswith(".sql")
+    }
+    assert set(written) == {
+        "models/fct_events_v1.sql",
+        "models/fct_events_v2.sql",
+    }
+    for content in written.values():
+        assert pw.nested_shape(content) is not None
+
+    # The break case: one version that cannot be rewritten refuses the whole
+    # declaration, naming that version.
+    (models / "fct_events_v2.sql").write_text(MODEL.split("{% if")[0], "utf-8")
+    with pytest.raises(DeclarationError, match=re.escape("fct_events.v2")):
+        _plan(events_repo, declarations=[_declaration()])
+
+
+def test_the_window_is_not_written_for_partitions_the_yaml_only_retains(
+    events_repo: Path,
+):
+    (events_repo / "proj" / "models" / "schema.yml").write_text(
+        "version: 2\nmodels:\n  - name: fct_events\n    config:\n      meta:\n"
+        "        dex:\n          partitions: {grain: day, start: '2024-01-01'}\n"
+        "    columns:\n      - name: loaded_at\n        config:\n"
+        "          meta: {dex: {role: time}}\n",
+        encoding="utf-8",
+    )
+    declared = {"model": "fct_events", "description": "One row per event."}
+
+    result = _plan(events_repo, declarations=[declared])
+    assert _stored_sql(events_repo, result.plan_id) is None
+    restated = _plan(events_repo, declarations=[{**declared, "partitions": DAILY}])
+    assert _stored_sql(events_repo, restated.plan_id) == _rewrite(MODEL)
+
+
+def test_the_window_rewrite_is_offered_no_comparison_and_another_rewrite_is(
+    events_repo: Path,
+):
+    """``transform compare`` compiles the model ephemeral and never sees the
+    branch, so the plan check, not a comparison, holds the window rewrite: no
+    comparison is offered or owed for it. Any other rewrite keeps its offer."""
+
+    window = _plan(events_repo, declarations=[_declaration()])
+    assert window.refactor_comparison_offer is None
+    assert any("held by the plan check" in note for note in window.notes)
+
+    other = _plan(
+        events_repo, _sql_edit(MODEL.replace("kind,", "upper(kind) as kind,"))
+    )
+    assert other.refactor_comparison_offer is not None
+    assert other.refactor_comparison_offer["models"] == ["fct_events"]
