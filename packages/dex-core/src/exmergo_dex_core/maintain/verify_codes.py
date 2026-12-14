@@ -240,6 +240,11 @@ def json_schema() -> dict[str, Any]:
     :class:`VerifyCheckCodes`; a test holds the published file to it."""
 
     generated = VerifyCheckCodes.model_json_schema(by_alias=True, mode="serialization")
+    # `patternProperties` constrains only the keys that match it: closed, so a
+    # key that is no code is refused rather than accepted with any value.
+    finding = generated["$defs"]["FindingCodes"]["properties"]
+    for name in ("counts", "ratios"):
+        finding[name]["additionalProperties"] = False
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://github.com/exmergo/dex/schemas/" + SCHEMA_RESOURCE,
@@ -318,6 +323,9 @@ def verify_codes(
 
     classes = frozenset(VERIFY_CLASS[claim.kind] for claim in chosen)
     models = sorted({claim.model for claim in chosen})
+    by_model: dict[str, set[str]] = {}
+    for claim in chosen:
+        by_model.setdefault(claim.model.lower(), set()).add(VERIFY_CLASS[claim.kind])
     evidence: dict[str, Any] = {}
     held_budget = engine.budget
     result = None
@@ -340,8 +348,10 @@ def verify_codes(
                 classes=classes,
                 evidence=evidence,
                 decline_paid=cadence is Cadence.MATERIALIZATION,
+                classes_by_model={m: frozenset(c) for m, c in by_model.items()},
             )
             evidence["compiled"] = _compiled_models(engine)
+            evidence["claims"] = _current_claims(engine)
     except Exception as exc:
         failure = _refusal_code(exc)
     finally:
@@ -356,7 +366,15 @@ def verify_codes(
             )
     if failure is not None or result is None:
         return all_unchecked(failure or "unexpected_error")
-    entries = [_judge(claim, result, evidence, cadence, common) for claim in chosen]
+    current = evidence.get("claims")
+    entries = [
+        _entry(claim, CheckStatus.UNCHECKED, "claim_changed", (), common)
+        # The manifest judged no longer states this claim: a newer invocation
+        # changed the declaration, so its verdict would be another claim's.
+        if current is not None and claim.claim not in current
+        else _judge(claim, result, evidence, cadence, common)
+        for claim in chosen
+    ]
     offered = _offered_reason(result.pending_offer)
     if offered != "scan_offered":
         # The gate asked a question nobody in a run may answer: the scans it
@@ -417,9 +435,11 @@ def _about(finding: Any, claim: VerifyClaim) -> bool:
     ):
         return False
     if claim.side is not None and isinstance(finding.data, Mapping):
-        # A filter stating both lists is two claims; the finding names its list.
-        other = "excludes" if claim.side == "includes" else "includes"
-        if other in finding.data and claim.side not in finding.data:
+        # A filter stating both lists is two claims, and two filters on one
+        # column two more: the finding names its list, compared as a digest.
+        from ..verify_claims import values_digest
+
+        if values_digest(finding.data.get(claim.side)) != claim.values:
             return False
     return True
 
@@ -540,6 +560,22 @@ def _measured(
         and r.get("check") == check
     ]
     return _from_records(records)
+
+
+def _current_claims(engine: DexEngine) -> set[str] | None:
+    """The claim ids the judged manifest states, or ``None`` where it cannot
+    be read."""
+
+    from ..verify_claims import verify_claims
+    from .verify import _manifest_document
+
+    try:
+        document = _manifest_document(Path(engine.project_dir()))
+    except Exception:
+        return None
+    if document is None:
+        return None
+    return {claim.claim for claim in verify_claims(document)}
 
 
 def _compiled_models(engine: DexEngine) -> set[str] | None:

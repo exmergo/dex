@@ -217,7 +217,7 @@ def test_with_no_scheduled_job_the_paid_checks_are_said_to_run_nowhere(built, tm
     fixture = replace(source, root=root)
     # The break: no jobs entry, so no job holds the paid checks.
     fixture.schedule.write_text(SCHEDULE_TEXT, encoding="utf-8", newline="\n")
-    load_definitions(fixture, refresh=False)
+    load_definitions(fixture)
     graph = json.loads((fixture.orchestration_dir / GRAPH).read_text())
     assert graph["dex_checks"]["unscheduled"]
 

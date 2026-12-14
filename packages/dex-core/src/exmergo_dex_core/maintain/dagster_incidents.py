@@ -34,10 +34,12 @@ itself, so it is tested without an instance.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ..verify_claims import ClaimKind
 from .dagster_runs import SOURCE, DagsterRun
 from .incidents import SourceHistory
 from .observations import (
@@ -290,10 +292,12 @@ def dagster_history(
             if not check.read or status is None or status not in OUTCOMES:
                 continue
             pair = (check.asset_key, check.check)
-            if pair in dex_pairs:
+            test = mapped.tests.get(pair)
+            if pair in dex_pairs or (test is None and is_dex_check_name(check.check)):
+                # Listed by today's graph, or named as every Dex check is: an
+                # execution from before a claim changed keeps its name.
                 dex_checks += 1
                 continue
-            test = mapped.tests.get(pair)
             if test is None:
                 if pair in mapped.ambiguous:
                     ambiguous += 1
@@ -359,14 +363,33 @@ def dagster_history(
 
 
 def _dex_check_pairs(graph: Mapping[str, Any] | None) -> frozenset[tuple[str, str]]:
-    """Each Dex verify check the graph file lists, as (asset key, check name)."""
+    """Each Dex verify check the graph file lists, as (asset key, check name).
+    A section that is not a list of checks lists none."""
 
     section = (graph or {}).get("dex_checks")
     checks = section.get("checks") if isinstance(section, Mapping) else None
+    if not isinstance(checks, list):
+        return frozenset()
     return frozenset(
         (check["asset"], check["check"])
-        for check in checks or ()
+        for check in checks
         if isinstance(check, Mapping)
         and isinstance(check.get("asset"), str)
         and isinstance(check.get("check"), str)
     )
+
+
+#: A Dex verify check's name (:func:`~..dagster.verify_checks.check_name`):
+#: ``dex_<kind>``, an optional column and list side, and the claim's first
+#: eight hexadecimal digits. No dbt test Dex renders ends that way.
+_DEX_CHECK_NAME = re.compile(
+    r"^dex_(?:"
+    + "|".join(sorted((kind.value for kind in ClaimKind), key=len, reverse=True))
+    + r")(?:_[A-Za-z0-9_]+)?_[0-9a-f]{8}$"
+)
+
+
+def is_dex_check_name(name: str) -> bool:
+    """Whether ``name`` is a Dex verify check's name."""
+
+    return bool(_DEX_CHECK_NAME.match(name))

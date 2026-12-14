@@ -217,6 +217,29 @@ def test_a_claim_never_equals_the_claim_of_the_test_dex_rendered_for_the_fact():
     assert grain.claim != rendered
 
 
+def _with_filters(*filters: dict) -> dict:
+    manifest = _manifest()
+    node = manifest["nodes"][f"model.{PROJECT}.fct_items"]
+    node["config"]["meta"]["dex"]["population"] = {"filters": list(filters)}
+    return manifest
+
+
+def test_a_literal_s_case_is_part_of_its_claim():
+    # The break: a claim id that folded the literal would read these as one.
+    upper = verify_claims(_with_filters({"column": "carrier", "excludes": ["Paid"]}))
+    lower = verify_claims(_with_filters({"column": "carrier", "excludes": ["paid"]}))
+    assert (
+        _claim(upper, ClaimKind.POPULATION_FILTER, "carrier").claim
+        != _claim(lower, ClaimKind.POPULATION_FILTER, "carrier").claim
+    )
+    # The hold: a model's label is still folded, as every claim folds a name.
+    renamed = verify_claims(_with_filters({"column": "Carrier", "excludes": ["Paid"]}))
+    assert (
+        _claim(renamed, ClaimKind.POPULATION_FILTER, "Carrier").claim
+        == _claim(upper, ClaimKind.POPULATION_FILTER, "carrier").claim
+    )
+
+
 def test_a_model_reading_two_relations_has_a_join_claim():
     manifest = _manifest()
     node = manifest["nodes"][f"model.{PROJECT}.fct_items"]
@@ -304,6 +327,63 @@ def test_the_free_cadence_runs_none_of_the_paid_classes(tmp_path: Path):
 
 
 # --- the paid classes, in the scheduled job ----------------------------------------
+
+
+def test_each_filter_list_on_one_column_is_judged_on_its_own(tmp_path: Path):
+    # Carriers are 'carrier-0' .. 'carrier-6': one list holds them all, the
+    # other only one, so only the second is contradicted.
+    every = [f"{SENTINEL}-{i}" for i in range(1, 51)]
+    manifest = _with_filters(
+        {"column": "carrier", "includes": every},
+        {"column": "carrier", "includes": [f"{SENTINEL}-1"]},
+    )
+    root, warehouse = _project(tmp_path, manifest)
+    claims = [
+        c for c in verify_claims(manifest) if c.kind is ClaimKind.POPULATION_FILTER
+    ]
+    entries = _engine(root, warehouse).verify_codes(claims, cadence=Cadence.SCHEDULED)
+    assert sorted(e.status.value for e in entries) == ["failed", "passed"]
+    (failed,) = [e for e in entries if e.status is vc.CheckStatus.FAILED]
+    (claim,) = [c for c in claims if c.claim == failed.claim]
+    assert claim.values is not None and len(every) > 1
+
+
+def test_a_claim_the_judged_manifest_no_longer_states_is_unchecked(tmp_path: Path):
+    manifest = _manifest()
+    root, warehouse = _project(tmp_path, manifest)
+    stale = verify_claims(_manifest(share_unit="percent"))
+    entries = _engine(root, warehouse).verify_codes(stale, cadence=Cadence.SCHEDULED)
+    unit = next(e for e in entries if e.kind is ClaimKind.UNIT)
+    assert (unit.status, unit.reason) == (vc.CheckStatus.UNCHECKED, "claim_changed")
+    # The pair: the claims the manifest states are judged.
+    held = _engine(root, warehouse).verify_codes(
+        verify_claims(manifest), cadence=Cadence.SCHEDULED
+    )
+    assert all(e.reason != "claim_changed" for e in held)
+
+
+def test_a_parent_population_keeps_the_filters_that_decide_eligibility():
+    from exmergo_dex_core.maintain.commands import _only_selected
+    from exmergo_dex_core.maintain.declared_facts import (
+        DeclaredModel,
+        ParentRule,
+        PopulationRule,
+    )
+
+    model = DeclaredModel(
+        model="fct_items",
+        unique_id=f"model.{PROJECT}.fct_items",
+        relation=_relation("fct_items"),
+        units=(("share", "fraction"),),
+        filters=(PopulationRule("carrier", excludes=("x",)),),
+        parent=ParentRule(
+            model="stg_items", relation=None, key=(("item_id", "item_id"),)
+        ),
+    )
+    kept = _only_selected(model, frozenset({"parent_population"}))
+    assert kept.filters == model.filters and kept.units == ()
+    # The pair: with no parent chosen, an unchosen filter class goes.
+    assert _only_selected(model, frozenset({"unit"})).filters == ()
 
 
 def test_a_broken_unit_fails_and_a_held_grain_passes(tmp_path: Path):
@@ -584,6 +664,34 @@ def test_an_undecided_session_ceiling_leaves_a_paid_class_unchecked_by_name(
     assert _settlements(root) == []
 
 
+def test_declining_paid_work_runs_no_paid_statement_on_any_axis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.maintain.commands import verify
+    from exmergo_dex_core.values_free import reduced_scope
+
+    engine, root = _bq_engine(tmp_path, monkeypatch, ceiling=float(500 * MB))
+    # A budget that admits the statements, as verify_codes sets it: declined,
+    # they still run nothing.
+    engine.budget = float(500 * MB)
+    with reduced_scope("test"):
+        result = verify(
+            engine,
+            ["fct_items"],
+            classes=frozenset({"unit", "grain"}),
+            evidence={},
+            decline_paid=True,
+        )
+    engine.close()
+    assert result.findings == []
+    assert _settlements(root) == []
+    # The pair: the same classes, not declined, book the statement.
+    with reduced_scope("test"):
+        verify(engine, ["fct_items"], classes=frozenset({"unit", "grain"}), evidence={})
+    engine.close()
+    assert _settlements(root)
+
+
 def test_with_the_ledger_unreadable_a_paid_class_is_unchecked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -715,3 +823,42 @@ def test_a_free_text_field_turns_the_structural_walk_red():
 
 def test_the_published_schema_is_the_type():
     assert vc.schema() == vc.json_schema()
+
+
+def test_the_schema_s_measurement_maps_take_codes_alone():
+    jsonschema = pytest.importorskip("jsonschema")
+    entry = {
+        "schema": "dex.dagster.verify",
+        "version": 1,
+        "model": "fct_items",
+        "claim": "0123456789abcdef",
+        "kind": "unit",
+        "cadence": "scheduled",
+        "status": "failed",
+        "findings": [{"code": "unit_out_of_range", "severity": "medium", "counts": {}}],
+    }
+    entry["findings"][0]["counts"] = {"out_of_range_rows": 1}
+    jsonschema.validate(entry, vc.schema())
+    entry["findings"][0]["counts"] = {"free text": "not a count"}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(entry, vc.schema())
+
+
+def test_an_artifact_folder_the_worker_cannot_list_finds_no_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest.importorskip("dagster")
+    from exmergo_dex_core.dagster.verify_checks import invocation_directory
+
+    target = tmp_path / "target"
+    run = target / "analytics-abcdef1-1234567"
+    run.mkdir(parents=True)
+    for name in ("run_results.json", "manifest.json"):
+        (run / name).write_text("{}")
+    assert invocation_directory(target, "abcdef1xyz") == run
+
+    def refuse(self: Path) -> Any:
+        raise PermissionError("no listing here")
+
+    monkeypatch.setattr(Path, "iterdir", refuse)
+    assert invocation_directory(target, "abcdef1xyz") is None

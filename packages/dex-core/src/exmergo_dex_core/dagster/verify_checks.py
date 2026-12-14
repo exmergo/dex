@@ -265,17 +265,23 @@ def invocation_directory(target: Path, run_id: str | None) -> Path | None:
     invocation's ``<op>-<run id's first 7>-<uuid>``) where one is given, else of
     any run."""
 
-    if not target.is_dir():
-        return None
     marker = f"-{run_id[:7]}-" if run_id else None
     found: list[tuple[float, Path]] = []
-    for child in target.iterdir():
-        if not child.is_dir() or (marker and marker not in child.name):
-            continue
-        results = child / "run_results.json"
-        if results.is_file() and (child / "manifest.json").is_file():
-            try:
-                found.append((results.stat().st_mtime, child))
-            except OSError:
+    try:
+        if not target.is_dir():
+            return None
+        children = list(target.iterdir())
+    except OSError:
+        # A folder the worker cannot list: no directory found, so the check
+        # reads the manifest the component loaded, never a raised step.
+        return None
+    for child in children:
+        try:
+            if not child.is_dir() or (marker and marker not in child.name):
                 continue
+            results = child / "run_results.json"
+            if results.is_file() and (child / "manifest.json").is_file():
+                found.append((results.stat().st_mtime, child))
+        except OSError:
+            continue
     return max(found)[1] if found else None

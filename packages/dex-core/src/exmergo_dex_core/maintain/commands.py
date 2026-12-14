@@ -1218,6 +1218,7 @@ def verify(
     classes: frozenset[str] | None = None,
     evidence: dict[str, Any] | None = None,
     decline_paid: bool = False,
+    classes_by_model: Mapping[str, frozenset[str]] | None = None,
 ) -> VerifyResult:
     """Is the project correct right now, with no baseline required (#224).
 
@@ -1277,7 +1278,9 @@ def verify(
     ``not_selected``. ``evidence`` is filled with what each selected class
     measured, so a claim with no finding is a pass only where it was measured.
     ``decline_paid`` declines every count that would be paid for, as an offer
-    nobody takes, so only free counts are read.
+    nobody takes, so only free counts are read. ``classes_by_model`` narrows
+    the declared facts each model is measured for (lowered labels), so a
+    batch of claims prices only the statements its claims need.
     """
 
     from pathlib import Path
@@ -1650,13 +1653,11 @@ def verify(
                 if not facts_selected:
                     facts_plan = []
                 elif classes is not None:
-                    unselected: dict[str, Any] = {
-                        attribute: empty
-                        for finding_class, attribute, empty in _FACT_FIELDS
-                        if finding_class not in classes
-                    }
                     facts_plan = [
-                        replace(m, **unselected)  # type: ignore[arg-type]
+                        _only_selected(
+                            m,
+                            (classes_by_model or {}).get(m.model.lower(), classes),
+                        )
                         for m in facts_plan
                     ]
                 prepared = facts_mod.prepare(
@@ -1689,7 +1690,7 @@ def verify(
                     # An offer nobody takes: every count that would be paid
                     # for is deferred, and only the free ones are read. A
                     # connector that bills nothing has nothing to decline.
-                    row_ask = _declined
+                    row_ask = join_ask = facts_ask = _declined
                 if selected("row_population"):
                     row_findings, row_warnings, row_notes, row_reason, offer = (
                         _row_population(
@@ -1800,6 +1801,20 @@ def verify(
         result.pending_offer = offer
         return result
     return result if adapter is None else command_args.stamp_spend(result, adapter)
+
+
+def _only_selected(model: Any, chosen: frozenset[str]) -> Any:
+    """``model`` with each declared-fact class not in ``chosen`` emptied. A
+    parent population keeps the population filters, since they decide which
+    parent keys are eligible, even where no filter claim was chosen (#1728)."""
+
+    unselected: dict[str, Any] = {
+        attribute: empty
+        for finding_class, attribute, empty in _FACT_FIELDS
+        if finding_class not in chosen
+        and not (finding_class == "population" and "parent_population" in chosen)
+    }
+    return replace(model, **unselected)
 
 
 def _declined(_estimate: float, _count: int) -> object:

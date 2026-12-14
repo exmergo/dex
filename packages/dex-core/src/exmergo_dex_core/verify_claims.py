@@ -34,6 +34,7 @@ anywhere else.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -127,6 +128,9 @@ class VerifyClaim:
     column: str | None = None
     #: ``includes`` or ``excludes`` on a ``population_filter`` claim.
     side: str | None = None
+    #: A ``population_filter`` claim's list, as a digest (:func:`values_digest`):
+    #: what tells two lists on one column and side apart, never the values.
+    values: str | None = None
 
     @property
     def cadence(self) -> Cadence:
@@ -177,6 +181,7 @@ def _model_claims(
         content: Mapping[str, Any] | None = None,
         column: str | None = None,
         side: str | None = None,
+        values: str | None = None,
     ) -> None:
         params = {"check": CHECK, **_canonical(content or {})}
         claims.append(
@@ -187,6 +192,7 @@ def _model_claims(
                 claim=claim_id(label, kind.value, columns, params),
                 column=column,
                 side=side,
+                values=values,
             )
         )
 
@@ -238,6 +244,7 @@ def _model_claims(
                     {side: values},
                     column=entry["column"],
                     side=side,
+                    values=values_digest(values),
                 )
     parent = population.get("parent")
     if isinstance(parent, Mapping) and isinstance(parent.get("model"), str):
@@ -284,14 +291,30 @@ def _model_claims(
 
 
 def _canonical(content: Mapping[str, Any]) -> dict[str, Any]:
-    """``content`` as one JSON text per key, so a nested declaration (a filter's
-    list, a parent's key, a history block) is hashed in a canonical form and
-    never compared by Python's own ordering."""
+    """``content`` as one digest per key, of its canonical JSON, so a nested
+    declaration (a filter's list, a parent's key, a history block) is hashed in
+    one form, never compared by Python's own ordering, and keeps its case:
+    ``claim_id`` folds a string parameter to lower case, which is right for a
+    name and wrong for a literal (``excludes: ["Paid"]`` is not ``["paid"]``),
+    and a hexadecimal digest has no case to fold."""
 
-    return {
-        str(key): json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-        for key, value in content.items()
-    }
+    return {str(key): _digest(value) for key, value in content.items()}
+
+
+def _digest(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def values_digest(values: Any) -> str | None:
+    """A filter list's digest, as its claim and its finding both read it: the
+    values a declaration states, in order, the ones ``maintain verify`` checks
+    (text, numbers and booleans). ``None`` for no list."""
+
+    if not isinstance(values, list | tuple):
+        return None
+    kept = [v for v in values if isinstance(v, str | int | float | bool)]
+    return _digest(kept) if kept else None
 
 
 def _declared_columns(node: Mapping[str, Any]) -> list[tuple[str, str | None]]:
