@@ -200,7 +200,12 @@ def test_the_scaffold_writes_a_test_of_each_program(scaffolded) -> None:
     }
     tests = yaml.safe_load(scaffolded["written"])["unit_tests"]
     _full, watermark, window = tests
-    assert watermark["overrides"] == {"macros": {"is_incremental": True}}
+    # The watermark run states that it passes no window, so a project that
+    # sets the vars cannot turn it into a window test.
+    assert watermark["overrides"] == {
+        "macros": {"is_incremental": True},
+        "vars": {"min_date": None, "max_date": None},
+    }
     assert window["overrides"] == {
         "macros": {"is_incremental": True},
         "vars": {"min_date": "2024-01-02", "max_date": "2024-01-03"},

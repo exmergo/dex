@@ -1197,9 +1197,15 @@ def _declare(
         cache_note: str | None = None
         filtered = any(d.population and d.population.filters for d in parsed)
         # An hour grain reads its time column's type from the cache (#1739).
+        # A partitions the YAML already holds is checked too, so it counts.
+        texts = declarations_mod.post_change_files(view, edits)
         hourly = any(
-            d.partitions is not None
-            and getattr(d.partitions.grain, "value", d.partitions.grain) == "hour"
+            (
+                found := d.partitions
+                or declarations_mod._retained_partitions(texts, d.model)
+            )
+            is not None
+            and getattr(found.grain, "value", found.grain) == "hour"
             for d in parsed
         )
         if filtered or hourly or monitor_gate is not None:
@@ -8889,7 +8895,7 @@ def _incremental_replay_inputs(
         ):
             continue
         label = manifest_node_label(unique_id, node)
-        tests = _incremental_unit_tests(manifest, node)
+        tests = _incremental_unit_tests(manifest, node, _project_window_vars(inputs))
         found[label] = {
             "tests": [test.unique_id for test in tests],
             "full_refreshed": label in refreshed,
@@ -8901,6 +8907,21 @@ def _incremental_replay_inputs(
             found[label]["partitioned"] = True
             found[label]["kinds"] = {test.unique_id: test.kind for test in tests}
     return found or None
+
+
+def _project_window_vars(inputs: dict[str, Any]) -> set[str]:
+    """The window vars the build's ``dbt_project.yml`` sets, which a unit test
+    that does not override them inherits (#1739)."""
+
+    project = inputs.get("project")
+    if project is None:
+        return set()
+    from . import partition_window
+
+    with contextlib.suppress(OSError):
+        text = (Path(project) / "dbt_project.yml").read_text(encoding="utf-8")
+        return partition_window.declared_project_vars({"dbt_project.yml": text})
+    return set()
 
 
 def _declares_partitions(node: dict[str, Any]) -> bool:

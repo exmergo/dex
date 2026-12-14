@@ -1002,78 +1002,97 @@ def _site_text(*parts: str) -> str:
     return (base.joinpath(*parts)).read_text(encoding="utf-8")
 
 
-def test_the_adapter_defaults_are_the_installed_adapters_own():
-    """Each entry of the table, read from the adapter's own source at the
-    version ``uv.lock`` pins: the receiver of an unset strategy is dbt's
-    materialization, and this is what it does."""
-
-    pytest.importorskip("dbt.adapters.duckdb")
-    duckdb = _site_text("include", "duckdb", "macros", "adapters.sql")
-    assert re.search(
+#: Each adapter's default, read from its own source at the version uv.lock pins:
+#: (the file under the installed `dbt` package, the pattern it must hold).
+_ADAPTER_SOURCES = {
+    "duckdb": (
+        ("include", "duckdb", "macros", "adapters.sql"),
         r"duckdb__get_incremental_default_sql.*?get_incremental_delete_insert_sql",
-        duckdb,
-        re.DOTALL,
-    )
-    postgres = _site_text(
-        "include",
-        "postgres",
-        "macros",
-        "materializations",
-        "incremental_strategies.sql",
-    )
-    assert re.search(
+    ),
+    "postgres": (
+        (
+            "include",
+            "postgres",
+            "macros",
+            "materializations",
+            "incremental_strategies.sql",
+        ),
         r'postgres__get_incremental_default_sql.*?if arg_dict\["unique_key"\].*?'
         r"delete_insert_sql.*?else.*?append_sql",
-        postgres,
-        re.DOTALL,
-    )
-    snowflake = _site_text(
-        "include", "snowflake", "macros", "materializations", "incremental.sql"
-    )
-    assert re.search(
+    ),
+    "snowflake": (
+        ("include", "snowflake", "macros", "materializations", "incremental.sql"),
         r"snowflake__get_incremental_default_sql.*?get_incremental_merge_sql",
-        snowflake,
-        re.DOTALL,
-    )
-    bigquery = _site_text(
-        "include", "bigquery", "macros", "materializations", "incremental.sql"
-    )
-    assert "config.get(\"incremental_strategy\") or 'merge'" in bigquery
-    databricks = _site_text(
-        "include",
-        "databricks",
-        "macros",
-        "materializations",
-        "incremental",
-        "strategies.sql",
-    )
-    assert "config.get('incremental_strategy') or 'merge'" in databricks
-    trino = _site_text(
-        "include", "trino", "macros", "materializations", "incremental.sql"
-    )
-    assert "trino__get_incremental_default_sql" not in trino
-    core = _site_text(
-        "include",
-        "global_project",
-        "macros",
-        "materializations",
-        "models",
-        "incremental",
-        "strategies.sql",
-    )
-    assert re.search(
-        r"default__get_incremental_default_sql.*?get_incremental_append_sql",
-        core,
-        re.DOTALL,
-    )
-    clickhouse = _site_text("adapters", "clickhouse", "impl.py")
-    assert re.search(r"if not unique_key:\s*return 'append'", clickhouse)
-    redshift = _site_text("adapters", "redshift", "__init__.py")
-    assert 'dependencies=["postgres"]' in redshift
-    assert pw.ADAPTER_DEFAULTS["duckdb"] == "delete+insert"
-    assert pw.ADAPTER_DEFAULTS["postgres"] == ("delete+insert", "append")
-    assert pw.ADAPTER_DEFAULTS["redshift"] == pw.ADAPTER_DEFAULTS["postgres"]
-    assert pw.ADAPTER_DEFAULTS["trino"] == "append"
+    ),
+    "bigquery": (
+        ("include", "bigquery", "macros", "materializations", "incremental.sql"),
+        r"config\.get\(\"incremental_strategy\"\) or 'merge'",
+    ),
+    "databricks": (
+        (
+            "include",
+            "databricks",
+            "macros",
+            "materializations",
+            "incremental",
+            "strategies.sql",
+        ),
+        r"config\.get\('incremental_strategy'\) or 'merge'",
+    ),
+    "trino": (
+        ("include", "trino", "macros", "materializations", "incremental.sql"),
+        None,  # no default of its own: dbt-core's default__ (append)
+    ),
+    "clickhouse": (
+        ("adapters", "clickhouse", "impl.py"),
+        r"if not unique_key:\s*return 'append'",
+    ),
+    "redshift": (
+        ("adapters", "redshift", "__init__.py"),
+        r'dependencies=\["postgres"\]',
+    ),
+}
+
+
+@pytest.mark.parametrize("adapter", sorted(_ADAPTER_SOURCES))
+def test_the_adapter_defaults_are_the_installed_adapters_own(adapter):
+    """Each entry of the table, read from the adapter's own source at the
+    version ``uv.lock`` pins: the receiver of an unset strategy is dbt's
+    materialization, and this is what it does. An adapter not installed (a
+    contributor's narrower extras) skips its own case only."""
+
+    pytest.importorskip(f"dbt.adapters.{adapter}")
+    parts, pattern = _ADAPTER_SOURCES[adapter]
+    text = _site_text(*parts)
+    if pattern is None:
+        assert f"{adapter}__get_incremental_default_sql" not in text
+        core = _site_text(
+            "include",
+            "global_project",
+            "macros",
+            "materializations",
+            "models",
+            "incremental",
+            "strategies.sql",
+        )
+        assert re.search(
+            r"default__get_incremental_default_sql.*?get_incremental_append_sql",
+            core,
+            re.DOTALL,
+        )
+    else:
+        assert re.search(pattern, text, re.DOTALL)
+    expected = {
+        "duckdb": "delete+insert",
+        "postgres": ("delete+insert", "append"),
+        "redshift": ("delete+insert", "append"),
+        "snowflake": "merge",
+        "bigquery": "merge",
+        "databricks": "merge",
+        "trino": "append",
+        "clickhouse": ("delete+insert", "append"),
+    }
+    assert pw.ADAPTER_DEFAULTS[adapter] == expected[adapter]
 
 
 # --- the cold review's pairs ----------------------------------------------------------
@@ -1292,3 +1311,227 @@ def test_the_time_columns_type_is_read_from_the_cache_too():
         None,
         "",
     )
+
+
+# --- the pull request review's pairs --------------------------------------------------
+
+
+def test_a_project_var_is_inherited_by_a_test_that_does_not_override_it():
+    both = {"min_date", "max_date"}
+    silent = {"overrides": {"macros": {"is_incremental": True}}}
+    stated = {"overrides": {"vars": {"min_date": None, "max_date": None}}}
+
+    # dbt keeps a project var a unit test does not override: with both set by
+    # the project, a test that says nothing runs the window arm.
+    assert window_kind(silent, both) == "window"
+    assert window_kind(stated, both) == "watermark"
+    assert window_kind(silent) == "watermark"
+    assert window_kind(silent, {"min_date"}) == "partial"
+
+
+def test_replay_inputs_read_the_projects_vars(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.transform.commands import _incremental_replay_inputs
+
+    node = {
+        "unique_id": "model.ev.fct_events",
+        "name": "fct_events",
+        "resource_type": "model",
+        "original_file_path": "models/fct_events.sql",
+        "config": {
+            "materialized": "incremental",
+            "meta": {"dex": {"partitions": DAILY}},
+        },
+    }
+    unit = {
+        "name": "silent",
+        "model": "fct_events",
+        "depends_on": {"nodes": ["model.ev.fct_events"]},
+        "overrides": {"macros": {"is_incremental": True}},
+    }
+    manifest = {
+        "nodes": {node["unique_id"]: node},
+        "unit_tests": {"unit_test.ev.silent": unit},
+    }
+    inputs = {
+        "edits": [_sql_edit(MODEL)],
+        "manifest": manifest,
+        "project": tmp_path,
+    }
+    result = SimpleNamespace(summary={})
+
+    (tmp_path / "dbt_project.yml").write_text("name: ev\n", encoding="utf-8")
+    plain = _incremental_replay_inputs(result, inputs)
+    assert plain["fct_events"]["kinds"] == {"unit_test.ev.silent": "watermark"}
+    (tmp_path / "dbt_project.yml").write_text(
+        "name: ev\nvars:\n  min_date: '2024-01-01'\n  max_date: '2024-01-02'\n",
+        encoding="utf-8",
+    )
+    inherited = _incremental_replay_inputs(result, inputs)
+    assert inherited["fct_events"]["kinds"] == {"unit_test.ev.silent": "window"}
+
+
+def test_a_watermark_on_another_clock_is_refused_and_a_passthrough_rewrites():
+    two_clocks = MODEL.replace(
+        "select event_id, kind, loaded_at",
+        "select event_id, kind, loaded_at, ingested_at",
+    ).replace(
+        "where loaded_at > (select max(loaded_at)",
+        "where ingested_at > (select max(loaded_at)",
+    )
+    renamed = MODEL.replace(
+        "select event_id, kind, loaded_at", "select event_id, kind, raw_ts as loaded_at"
+    ).replace("where loaded_at > (select", "where raw_ts > (select")
+    cast = MODEL.replace(
+        "select event_id, kind, loaded_at",
+        "select event_id, kind, cast(loaded_at as timestamp) as loaded_at",
+    )
+
+    with pytest.raises(DeclarationError, match="another clock"):
+        _rewrite(two_clocks)
+    for sql in (renamed, cast):
+        assert pw.check_rewrite(sql, _rewrite(sql)) is None
+
+
+@pytest.mark.parametrize(
+    "trimmed",
+    ["{%- else %}", "{% else -%}", "{%- endif %}{% endif %}", "GUARD-"],
+)
+def test_whitespace_control_on_the_windows_own_tags_is_refused(trimmed):
+    rewritten = _rewrite(MODEL)
+    if trimmed == "GUARD-":
+        changed = rewritten.replace(pw.GUARD, pw.GUARD[:-2] + "-%}")
+    elif trimmed.startswith("{%- endif"):
+        changed = rewritten.replace("{% endif %}{% endif %}", trimmed)
+    else:
+        changed = rewritten.replace("{% else %}", trimmed, 1)
+    assert changed != rewritten
+
+    reason = pw.check_rewrite(MODEL, changed)
+    assert reason is not None and "whitespace control" in reason
+    assert pw.check_rewrite(MODEL, rewritten) is None
+
+
+def test_an_explicit_default_strategy_reads_the_adapters_default():
+    default = _config(None, key=None).replace(
+        "materialized='incremental'",
+        "materialized='incremental', incremental_strategy='default'",
+    )
+    refused, _ = _refusal(_files(default), "postgres")
+    assert refused is not None and "incremental_strategy is `append`" in refused
+    keyed = _config(None).replace(
+        "materialized='incremental'",
+        "materialized='incremental', incremental_strategy='default'",
+    )
+    assert _refusal(_files(keyed), "postgres") == (None, None)
+
+
+def test_a_versions_own_column_replaces_the_shared_type():
+    shared = (
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 2\n"
+        "    columns:\n      - name: loaded_at\n        data_type: date\n"
+        "    versions:\n      - v: 1\n      - v: 2\n"
+        "        columns:\n          - include: all\n            exclude: [loaded_at]\n"
+        "          - name: loaded_at\n"
+    )
+    files = {
+        "models/schema.yml": shared,
+        "models/fct_events_v1.sql": MODEL,
+        "models/fct_events_v2.sql": _cast_model("timestamp"),
+    }
+
+    v1, _ = pw.time_column_type(
+        files, "fct_events.v1", "models/fct_events_v1.sql", "loaded_at"
+    )
+    v2, evidence = pw.time_column_type(
+        files, "fct_events.v2", "models/fct_events_v2.sql", "loaded_at"
+    )
+    assert v1 == "date"
+    assert v2 is not None and v2.upper() == "TIMESTAMP" and "cast" in evidence
+
+
+def test_a_retained_hour_grain_reads_the_cache_and_refuses_a_date(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("dbt.cli.main")
+    from exmergo_dex_core.cli import main
+
+    root = tmp_path
+    conn = duckdb.connect(str(root / "wh.duckdb"))
+    conn.execute("create table events (event_id integer, kind varchar, loaded_at date)")
+    conn.execute("insert into events values (1, 'a', '2024-01-01')")
+    conn.close()
+    project = root / "proj"
+    (project / "models").mkdir(parents=True)
+    (project / "dbt_project.yml").write_text(
+        'name: ev\nversion: "1.0.0"\nprofile: ev\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (project / "profiles.yml").write_text(
+        "ev:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+        f"      path: {root / 'wh.duckdb'}\n",
+        encoding="utf-8",
+    )
+    (project / "models" / "_sources.yml").write_text(
+        "version: 2\nsources:\n  - name: wh\n    schema: main\n"
+        "    tables:\n      - name: events\n",
+        encoding="utf-8",
+    )
+    (project / "models" / "fct_events.sql").write_text(MODEL, encoding="utf-8")
+    (project / "models" / "schema.yml").write_text(
+        "version: 2\nmodels:\n  - name: fct_events\n    config:\n      meta:\n"
+        "        dex: {partitions: {grain: hour, start: '2024-01-01'}}\n"
+        "    columns:\n      - name: loaded_at\n        config:\n"
+        "          meta: {dex: {role: time}}\n",
+        encoding="utf-8",
+    )
+    (root / ".dex").mkdir()
+    (root / ".dex" / "config.yml").write_text(
+        f"connector: duckdb\nduckdb:\n  path: {root / 'wh.duckdb'}\n",
+        encoding="utf-8",
+    )
+    import contextlib
+    import io
+
+    def run(*argv: str) -> int:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return main(["--repo-root", str(root), *argv])
+
+    assert run("explore", "map") == 0
+    # A declaration that only describes the model keeps the YAML's hour grain,
+    # which the cache types as a date passed through from events.
+    with pytest.raises(DeclarationError, match="grain `hour`"):
+        _plan(
+            root,
+            declarations=[{"model": "fct_events", "description": "One row per event."}],
+        )
+    (project / "models" / "schema.yml").write_text(
+        (project / "models" / "schema.yml")
+        .read_text(encoding="utf-8")
+        .replace("grain: hour", "grain: day"),
+        encoding="utf-8",
+    )
+    assert _plan(
+        root,
+        declarations=[{"model": "fct_events", "description": "One row per event."}],
+    ).plan_id
+
+
+def test_an_incremental_test_gets_a_typed_this_or_a_named_refusal():
+    from exmergo_dex_core.transform.test_scaffold import (
+        TestScaffoldError,
+        _output_types,
+    )
+
+    passed = {"id": ("events", "event_id"), "n": None}
+    types = {"events": {"event_id": "INTEGER"}}
+    assert _output_types("fct_events", passed, types, None) == {"id": "INTEGER"}
+
+    computed = {"id": None, "event_time": None}
+    cached = _cache(**{"main.fct_events": {"id": "INTEGER", "event_time": "TIMESTAMP"}})
+    assert _output_types("fct_events", computed, types, cached) == {
+        "id": "INTEGER",
+        "event_time": "TIMESTAMP",
+    }
+    with pytest.raises(TestScaffoldError, match="explore profile"):
+        _output_types("fct_events", computed, types, None)

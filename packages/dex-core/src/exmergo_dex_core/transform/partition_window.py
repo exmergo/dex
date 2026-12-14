@@ -689,6 +689,14 @@ def rewrite(sql: str, model: str, column: str) -> str:
             f", and the partitions are cut on '{column}'; the window and the "
             "watermark have to be on one column"
         )
+    clock = _passed_through(sql, column)
+    if comparison.column_name.lower() != (clock or column).lower():
+        raise refuse(
+            f"compares `{comparison.column_name}` with its watermark, and the "
+            f"partitions are cut on '{column}', which the model "
+            + (f"outputs from `{clock}`" if clock else "outputs as an expression")
+            + "; the window would cut another clock than the partitions"
+        )
     body = sql[block.body[0] : block.body[1]]
     start, end = (p - block.body[0] for p in comparison.span)
     window = body[:start] + WINDOW.format(column=comparison.column) + body[end:]
@@ -705,6 +713,28 @@ def rewrite(sql: str, model: str, column: str) -> str:
     if reason is not None:
         raise refuse(reason)
     return rewritten
+
+
+def _passed_through(sql: str, column: str) -> str | None:
+    """The input column the model's ``column`` passes through, unchanged or
+    only cast (``loaded_at``, ``raw_ts as loaded_at``, ``cast(raw_ts as
+    timestamp) as loaded_at``), or ``None`` where it is computed or unread."""
+
+    from sqlglot import exp
+
+    projection = _projection(sql, column)
+    if projection is None:
+        return None
+    inner = projection.this if isinstance(projection, exp.Alias) else projection
+    if isinstance(inner, (exp.Cast, exp.TryCast)):
+        inner = inner.this
+    return inner.name if isinstance(inner, exp.Column) else None
+
+
+#: The tags the rewrite adds, which may carry no whitespace control: a ``-`` on
+#: one trims the fallback's own text as dbt renders it.
+def _trims(tag: str) -> bool:
+    return tag.startswith("{%-") or tag.endswith("-%}")
 
 
 def _lf(text: str) -> str:
@@ -737,6 +767,16 @@ def check_rewrite(original: str, rewritten: str) -> str | None:
     def text(source: str, span: tuple[int, int] | None) -> str:
         return "" if span is None else _lf(source[span[0] : span[1]])
 
+    added = (
+        rewritten[shape.guard[0] : shape.guard[1]],
+        rewritten[shape.window[1] : shape.fallback[0]],
+        rewritten[shape.fallback[1] : shape.trail[0]],
+    )
+    if any(_trims(tag) for tag in added):
+        return (
+            "carries whitespace control (`{%-` or `-%}`) on the window's own "
+            "tags, which changes the fallback's text as dbt renders it"
+        )
     if text(rewritten, shape.fallback) != text(original, block.body):
         return "has a fallback arm that is not its original incremental branch verbatim"
     if text(rewritten, shape.lead).strip() or text(rewritten, shape.trail).strip():
@@ -928,6 +968,9 @@ def replay_refusal(
             "unique_key"
         )
     source = f"set {source}"
+    if isinstance(strategy, str) and strategy.strip().lower() == "default":
+        # dbt dispatches an explicit `default` to the adapter's default macro.
+        strategy = None
     if strategy is None:
         default = ADAPTER_DEFAULTS.get(dialect or "")
         if default is None:
@@ -1197,7 +1240,7 @@ def time_column_type(
 
         inner = projection.this if isinstance(projection, exp.Alias) else projection
         if isinstance(inner, (exp.Cast, exp.TryCast)) and inner.to is not None:
-            return inner.to.sql(), "the cast in its SQL"
+            return inner.to.sql(dialect="duckdb"), "the cast in its SQL"
     if cache is not None:
         found = _cached_type(cache, base, column)
         if found:
@@ -1219,6 +1262,24 @@ def time_column_type(
 def _yaml_data_type(
     files: Mapping[str, str], model: str, version: str | None, column: str
 ) -> str | None:
+    """The ``data_type`` the model's YAML gives ``column``: for a version, from
+    its effective entry (its own columns replacing the shared ones), so a
+    version that declares its own column without a type falls through."""
+
+    from .. import model_versions as mv
+
+    versioned = mv.lookup(mv.cached_version_map(files), model) if version else None
+    item = versioned.version(version) if versioned is not None and version else None
+    if versioned is not None and item is not None:
+        entry = mv.effective_entry(versioned.entry, item.item)
+        for col in entry.get("columns") or []:
+            if (
+                isinstance(col, dict)
+                and str(col.get("name", "")).lower() == column.lower()
+            ):
+                found = col.get("data_type")
+                return found if isinstance(found, str) else None
+        return None
     for path, text in sorted(files.items()):
         if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
             continue

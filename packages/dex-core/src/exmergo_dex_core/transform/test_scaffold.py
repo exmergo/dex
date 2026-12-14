@@ -265,6 +265,12 @@ def unit_test_scaffold(
     ]
     if this_types:
         given.append(_this_given(this_types, watermark))
+    else:
+        # dbt refuses an incremental unit test with no `this` input, so one
+        # whose branch reads none still gets a typed one.
+        given.append(
+            _this_given(_output_types(model_name, full_output, types, cache), None)
+        )
     incremental_test = _test_block(
         incremental_name,
         model_name,
@@ -273,6 +279,14 @@ def unit_test_scaffold(
         expect_note=(
             "for this test: the rows this incremental run inserts or merges, "
             "not the whole table"
+        ),
+        # The partition window's shape (#1739): the watermark run passes no
+        # window, stated, so a project that sets the vars cannot make this
+        # test run the window arm.
+        vars=(
+            {"min_date": None, "max_date": None}
+            if variants.window is not None
+            else None
         ),
     )
     tests = [full_test, incremental_test]
@@ -337,10 +351,16 @@ _WINDOW_NOTES: tuple[str, ...] = (
 
 
 def _output_types(
-    full_output: _Derived, types: dict[str, dict[str, str]]
+    model_name: str,
+    full_output: _Derived,
+    types: dict[str, dict[str, str]],
+    cache: DexCache | None,
 ) -> dict[str, str]:
-    """The model's output columns an input passes through, typed: the ``this``
-    a window test needs where neither incremental arm reads one."""
+    """The model's output columns, typed: the ``this`` an incremental test
+    needs where its branch reads none. From the input columns the full build
+    passes through, else the cached profile of the model's own relation; never
+    empty, since an empty typed fixture is no SQL, so where neither types a
+    column the scaffold refuses, naming the profile that would."""
 
     out: dict[str, str] = {}
     for column, provenance in full_output.items():
@@ -348,6 +368,21 @@ def _output_types(
             data_type = types.get(provenance[0], {}).get(provenance[1])
             if data_type:
                 out[column] = data_type
+    if out:
+        return out
+    if cache is not None:
+        matches = match_identifier(model_name, [d.identifier for d in cache.datasets])
+        if len(matches) == 1:
+            dataset = next(d for d in cache.datasets if d.identifier == matches[0])
+            out = {c.name: c.data_type for c in dataset.columns if c.data_type}
+    if not out:
+        raise TestScaffoldError(
+            f"'{model_name}': its incremental tests need a typed `this` input, "
+            "which dbt requires, and no output column passes an input column "
+            "through or is typed by the exploration cache; profile the model's "
+            "built relation first (`explore profile "
+            f"<dev namespace>.{model_name} --target dev`)"
+        )
     return out
 
 
@@ -459,7 +494,9 @@ def _window_test(
         this_types = _this_types(model_name, this_reads, full_output, types, cache)
         given.append(_this_given(this_types, watermark))
     else:
-        given.append(_this_given(_output_types(full_output, types), None))
+        given.append(
+            _this_given(_output_types(model_name, full_output, types, cache), None)
+        )
     block = _test_block(
         name,
         model_name,
@@ -1328,11 +1365,19 @@ def _test_block(
     if vars:
         if is_incremental is None:
             lines.append("    overrides:")
-        lines += [
-            "      vars:",
-            "        # the partition window a partitioned run passes: half-open,",
-            "        # min_date inside it and max_date the first instant after it",
-        ]
+        lines += (
+            [
+                "      vars:",
+                "        # no partition window: the run a plain dbt build or a",
+                "        # run with no partition makes, whatever the project sets",
+            ]
+            if all(value is None for value in vars.values())
+            else [
+                "      vars:",
+                "        # the partition window a partitioned run passes: half-open,",
+                "        # min_date inside it and max_date the first instant after it",
+            ]
+        )
         lines += [
             f"        {key}: {_yaml_scalar(value)}" for key, value in vars.items()
         ]
