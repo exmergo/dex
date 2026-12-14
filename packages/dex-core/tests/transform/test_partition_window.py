@@ -1535,3 +1535,17 @@ def test_an_incremental_test_gets_a_typed_this_or_a_named_refusal():
     }
     with pytest.raises(TestScaffoldError, match="explore profile"):
         _output_types("fct_events", computed, types, None)
+
+
+def test_a_window_rewrite_whose_project_cannot_be_read_keeps_its_offer(
+    tmp_path: Path,
+):
+    """The offer reads the project only for an edit that could be a window
+    rewrite, and a project it cannot read holds no model: the stored plan is
+    returned with its offer, never an error (here, no ``dbt_project.yml``)."""
+
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "fct_events.sql").write_text(MODEL, encoding="utf-8")
+
+    assert pw.held_by_construction(tmp_path, [_sql_edit(_rewrite(MODEL))]) == set()
+    assert pw.held_by_construction(tmp_path, [_sql_edit(MODEL + "\n")]) == set()
