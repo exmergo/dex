@@ -190,7 +190,9 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
         # of Dex's error types is a project file, and its words are withheld.
         if isinstance(found, DexError) and _raised_by_dex(found):
             return str(found)
-    duplicated = next((k for k in map(_duplicate_key, chain) if k), None)
+    duplicated = next(
+        (k for e in chain if (k := _duplicate_key(e, orchestration_dir))), None
+    )
     if duplicated is not None:
         return f"duplicate asset key {duplicated}"
     kind = type(chain[-1]).__name__
@@ -266,7 +268,7 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
             dg.Definitions.validate_loadable(definitions)
         except Exception as error:
             reason = _reason(error, orchestration_dir)
-            duplicated = _duplicate_key(error)
+            duplicated = _duplicate_key(error, orchestration_dir)
             if duplicated is not None and tree is not None:
                 definers = _definers(tree, orchestration_dir, duplicated)
                 if definers:
@@ -280,11 +282,24 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
     return definitions
 
 
-def _duplicate_key(error: BaseException) -> str | None:
-    """The asset key a duplicate-key refusal names, as Dagster wrote it."""
+def _duplicate_key(error: BaseException, orchestration_dir: Path) -> str | None:
+    """The asset key a duplicate-key refusal names, as Dagster wrote it.
+
+    None for an error raised from a file of the project (its last frame is
+    there), or never raised at all: Dagster's own refusal is raised outside
+    it, and the same words from the project's code are the project's, withheld
+    like any other."""
 
     import re
+    import traceback
 
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return None
+    with contextlib.suppress(OSError, ValueError):
+        raised = Path(frames[-1].filename).resolve()
+        if raised.is_relative_to(orchestration_dir.resolve()):
+            return None
     found = re.search(r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error))
     return found.group(1) if found else None
 
@@ -562,7 +577,10 @@ def run_dev_build(
     from ..dagster_dependency import ensure_available
 
     ensure_available()
-    definitions = load(orchestration_dir, build)
+    # A defs module may print as it is imported, and the CLI's stdout is one
+    # JSON envelope: what the load prints goes to stderr.
+    with contextlib.redirect_stdout(sys.stderr):
+        definitions = load(orchestration_dir, build)
     return materialize(definitions, unique_ids, build.trace, timeout=timeout)
 
 

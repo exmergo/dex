@@ -335,6 +335,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_a_team_defs_file_that_raises_is_refused_naming_the_file",
         "test_an_unapplied_plan_builds_the_tree_as_a_plain_build_does_and_says_so",
         "test_dbt_ran_on_the_dev_target_with_the_builds_flags",
+        "test_duplicate_key_words_a_team_file_raises_are_withheld_like_any_other",
         "test_select_naming_none_of_the_plans_selection_is_refused",
     ),
     "orchestration-build-inputs-c": _cut(  # 138s

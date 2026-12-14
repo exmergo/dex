@@ -962,3 +962,54 @@ def test_a_dex_error_a_team_file_raises_is_withheld_like_any_other(built, tmp_pa
     message = _load_refusal(fixture, plan_id)
     assert "words a team file chose" not in message
     assert "OrchestrationBuildError at src/dex_orchestration/defs/team" in message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "raise RuntimeError(\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
+        "raise ValueError('x') from RuntimeError("
+        "\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
+    ],
+    ids=["raised in the file", "attached as a cause"],
+)
+def test_duplicate_key_words_a_team_file_raises_are_withheld_like_any_other(
+    built, tmp_path, body
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(fixture, body)
+    message = _load_refusal(fixture, plan_id)
+    assert "stg_orders" not in message
+    assert "RuntimeError at src/dex_orchestration/defs/team/team_assets.py line 1" in (
+        message
+    )
+    assert "withheld" in message
+
+
+def test_what_a_team_defs_file_prints_reaches_stderr_and_never_stdout(built, tmp_path):
+    import subprocess
+    import sys
+
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(fixture, "print('the team file printed this')\n")
+    done = subprocess.run(  # noqa: S603 - this interpreter, Dex's own CLI
+        [
+            sys.executable,
+            "-m",
+            "exmergo_dex_core",
+            *("transform", "build", "--target", "dev", "--for-plan", plan_id),
+        ],
+        cwd=fixture.root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    # The CLI's stdout is one JSON envelope, whatever the code location prints.
+    envelope = json.loads(done.stdout)
+    assert envelope["status"] == "ok", done.stdout
+    assert "the team file printed this" not in done.stdout
+    assert "the team file printed this" in done.stderr
