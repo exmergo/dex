@@ -292,6 +292,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "transform": (_T,),  # 82s
     # Explore and maintain (654s on 2026-11-26, Python 3.12), split by file.
     "explore": ("tests/explore/", "tests/demo/"),  # 125s
+    # What dex demo writes for Dagster, held without Dagster (#1741): about 35
+    # demo runs (35s on Windows, not yet timed in CI).
+    "demo-orchestration": ("tests/demo/test_orchestration.py",),
     "maintain-incidents": (  # 157s
         "tests/maintain/test_elementary_incidents.py",
         "tests/maintain/test_incident_sources.py",
@@ -448,6 +451,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_O}test_eject.py",
         f"{_O}test_orchestration_edits.py",
     ),
+    # dex demo's orchestration project, loaded and run (#1741): one module-
+    # scoped demo, a dbt parse and a build (45s to 85s on Windows, not yet timed in CI).
+    "orchestration-demo": (f"{_O}test_demo_orchestration.py",),
     # Init, variants and the schedule file, and any new file (112s).
     "orchestration": (_O,),
     CATCH_ALL: (),  # 118s

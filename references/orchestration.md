@@ -211,6 +211,71 @@ it offers nothing (`offer: not_offered`, `reason_code: present`), nor where it
 holds another Python project's `pyproject.toml`, which the command would refuse
 (`reason_code: occupied`).
 
+## The demo's orchestration project
+
+`dex demo` writes an orchestration project of its own beside its dbt project
+(#1741), so `dex demo` then `dg dev` runs offline. It is the scaffold's shape,
+with the settings a load with no network needs:
+
+| File | What it holds |
+|---|---|
+| `demo_project/orchestration/pyproject.toml` | a `dg` project whose package is `dex_demo`, its dependency `exmergo-dex-core[dagster,duckdb]`, and `[tool.dg.cli.telemetry] enabled = false` |
+| `demo_project/orchestration/src/dex_demo/...` | the module `dg dev` loads, as the scaffold writes it |
+| `.../defs/analytics/defs.yaml` | the Dex component: `project` as a mapping (`project_dir` the dbt project, `profiles_dir` the orchestration folder, `target_path: target/dagster`, `install_deps: false`), `schedule`, and `target: prod` |
+| `demo_project/orchestration/profiles.yml` | the `prod` output dbt runs on under Dagster: the demo's DuckDB file, by the absolute path it had when the demo ran, in a `prod` schema |
+| `demo_project/orchestration/dex_schedule.yml` | the derivation `transform plan` writes for the same tree, written by the demo on its own clock with no plan stored: `fct_landed_shipments`' 07:00 `Europe/Rome` deadline, and `shop.shipments` observed |
+| `demo_project/dagster_home/dagster.yaml` | the instance's settings, telemetry off: the `DAGSTER_HOME` the printed `dg dev` sets |
+
+Each setting answers one thing a plain scaffold would stop on offline: a
+deployment load refuses the dev target, so the component names `prod`;
+dagster-dbt runs dbt from a copy of the project in the component's state folder,
+where the dbt project's relative profile path would name a new, empty file, so
+the orchestration project's own profile names the file absolutely; dagster-dbt
+runs `dbt deps` at load unless `install_deps` is false; and the `dbt parse` it
+runs at load writes to `target_path`, which keeps the demo's seeded build in
+`target/` as it was. The scaffold itself is unchanged.
+
+The demo's `.dex/config.yml` names `orchestration.path` alone. Not
+`orchestration.instance.url`: with it set, every `maintain incidents` asks that
+address for run history, whether `dg dev` runs or not. Not
+`orchestration.vendor`: with it set, every later `transform plan` derives the
+schedule and loads the code location, which needs the `[dagster]` extra. Its
+next steps end with `dg dev`, then
+`dex config set orchestration.instance.url http://localhost:3000/graphql`, the
+instance `dg dev` serves, then `dex config set orchestration.vendor dagster`,
+the step that keeps the schedule derived. The `dg dev` step, typed into a POSIX
+shell from where the demo ran:
+
+```bash
+DAGSTER_HOME=<demo>/demo_project/dagster_home dg dev --target-path demo_project/orchestration
+```
+
+`DAGSTER_HOME` is spelled absolutely, since Dagster requires it, so the run
+history stays under the demo whatever the environment sets. Where the extra is missing (read from
+the installed metadata, never by importing Dagster) every file is still
+written, and the extra's install comes before `dg dev`.
+
+DuckDB takes one writer at a time. The observation probe holds the file only
+for its read, so a materialization that meets it fails on the file's lock and
+is not retried (Dagster retries no run by default): run it again once the probe
+has read. A probe that meets a materialization reads `unchecked`, never
+"no new data".
+
+Dagster creates the sensor that evaluates every asset's automation condition,
+`default_automation_condition_sensor`, stopped. Until it is turned on (on the
+Automation page of the UI `dg dev` serves), the schedule's crons and freshness
+policies are applied but nothing runs on them; the observation sensor, which the
+component defines running, ticks either way. And where port 3000 is taken,
+`dg dev` serves on another port and says so as it starts: put that port in
+`orchestration.instance.url`.
+
+With no network, the demo still sends some requests, and they fail harmlessly.
+Before its first dbt call, dagster-dbt runs `dbt --version`, and dbt answers it
+by asking pypi.org for the latest dbt-core and the latest version of each
+installed adapter. Offline, each of those requests fails within its one-second
+timeout and dbt goes on without the answer, so `dg dev` loads and runs the demo
+all the same.
+
 ## Reading Dagster's run history
 
 `exmergo_dex_core.maintain.dagster_runs.read_dagster_runs` reads the newest runs

@@ -98,9 +98,18 @@ dex demo [path]                   -> generate a seeded local DuckDB warehouse (t
                                      two incidents to read (#1477, #1623), and a dbt
                                      semantic layer, one
                                      semantic model keyed on the failing column, so
-                                     diagnose names what reads it (#1478);
+                                     diagnose names what reads it (#1478), and one mart
+                                     with a 07:00 Europe/Rome deadline; beside it,
+                                     demo_project/orchestration/, a Dagster project
+                                     running that dbt project with the schedule
+                                     transform plan derives, which dg dev loads and
+                                     runs offline, and demo_project/dagster_home/
+                                     (#1741), written without the [dagster] extra too;
                                      reports every artifact under data.created and
-                                     names what to run next under data.next_steps. A relative path
+                                     names what to run next under data.next_steps,
+                                     dg dev and the two settings the demo leaves
+                                     to the user (orchestration.instance.url,
+                                     orchestration.vendor) included. A relative path
                                      resolves against --repo-root and is reported
                                      relative to it; the next steps carry the same
                                      --repo-root so they run as printed. Create-only
