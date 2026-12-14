@@ -442,3 +442,95 @@ def test_a_project_macro_of_the_name_is_left_as_it_is(tmp_path, monkeypatch):
     assert _macro_paths(result) == []
     apply(root, result.plan_id)
     assert (folder / f"{MACRO}.sql").read_text(encoding="utf-8") == own
+
+
+# --- the macro beside a model SQL edit (#1740) ----------------------------------------
+
+WINDOW_MODULE = "exmergo_dex_core.transform.partition_window"
+
+
+def _window_rewrites(monkeypatch, held: set[str]) -> None:
+    """#1739's window rewrite detection, as the plan reads it once that item
+    is on the tree: ``held_by_construction`` names the models whose edit is a
+    window rewrite its plan check holds."""
+
+    import sys
+    import types
+
+    module = types.ModuleType(WINDOW_MODULE)
+    module.held_by_construction = lambda project, edits: set(held)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, WINDOW_MODULE, module)
+
+
+def test_a_plan_editing_other_model_sql_withholds_the_macro(tmp_path, monkeypatch):
+    from .schedule_helpers import sql
+
+    root = _repo(tmp_path, monkeypatch)
+    result = plan(
+        root,
+        sql("fct_orders", INCREMENTAL + "-- touched\n"),
+        declarations=[_declaration()],
+    )
+
+    assert SCHEDULE in result.paths
+    assert _macro_paths(result) == []
+    (warning,) = [w for w in result.warnings if MACRO in w]
+    assert "fct_orders" in warning
+    assert f"dex transform macro {MACRO}" in warning
+
+
+def test_a_window_rewrite_alone_keeps_the_macro(tmp_path, monkeypatch):
+    from .schedule_helpers import sql
+
+    root = _repo(tmp_path, monkeypatch)
+    _window_rewrites(monkeypatch, {"fct_orders"})
+    result = plan(
+        root,
+        sql("fct_orders", INCREMENTAL + "-- the window\n"),
+        declarations=[_declaration()],
+    )
+
+    assert f"macros/{MACRO}.sql" in result.paths
+    assert not [w for w in result.warnings if MACRO in w]
+
+
+def test_a_window_rewrite_beside_another_sql_edit_withholds_the_macro(
+    tmp_path, monkeypatch
+):
+    from .schedule_helpers import sql
+
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"fct_orders": INCREMENTAL, "dim_x": TABLE})
+    _window_rewrites(monkeypatch, {"fct_orders"})
+    result = plan(
+        root,
+        sql("fct_orders", INCREMENTAL + "-- the window\n"),
+        sql("dim_x", TABLE + "-- touched\n"),
+        declarations=[_declaration()],
+    )
+
+    assert _macro_paths(result) == []
+    (warning,) = [w for w in result.warnings if MACRO in w]
+    assert "dim_x" in warning
+    assert "fct_orders" not in warning
+
+
+def test_a_plan_already_global_keeps_the_macro(tmp_path, monkeypatch):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    from .schedule_helpers import sql
+
+    root = _repo(tmp_path, monkeypatch)
+    project = root / "analytics" / "dbt_project.yml"
+    result = plan(
+        root,
+        sql("fct_orders", INCREMENTAL + "-- touched\n"),
+        PlanEdit(
+            path="dbt_project.yml",
+            kind=EditKind.PROJECT_YML,
+            new_content=project.read_text(encoding="utf-8") + "vars: {a: 1}\n",
+        ),
+        declarations=[_declaration()],
+    )
+
+    assert f"macros/{MACRO}.sql" in result.paths

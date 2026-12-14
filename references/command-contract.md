@@ -1277,7 +1277,10 @@ or `unknown` with a reason, `complete` only where every source was priced
 `references/orchestration.md`). A plan writing a schedule that holds a
 `partitions` entry also writes the shipped `dex_relations_exist` macro into the
 dbt project's macro paths, as a `macro_sql` edit in the same plan, where
-neither the project nor the plan defines a macro of that name; a partitioned
+neither the project nor the plan defines a macro of that name, unless the plan
+also edits model SQL other than a partition window rewrite and is not global
+already, where it is left out with a warning naming
+`dex transform macro dex_relations_exist`, so the downstream impact check still runs; a partitioned
 Dagster run reads its models' relations through it before dbt builds, and
 refuses a never-built model's run without the `full_refresh` run config over
 the whole range ("The first full refresh" in `references/orchestration.md`,

@@ -1035,7 +1035,11 @@ builds:
   paths where the project defines none, as a plan writes a generated test's
   macro; a copy the project already has, under any file name and however it
   differs, is the project's, and `dex transform macro dex_relations_exist`
-  shows the difference. A partitioned run whose manifest holds no macro of
+  shows the difference. A macro edit is global to the downstream impact check, so a plan that also
+  edits model SQL other than a partition window rewrite (#1739), and is not
+  global already, leaves the macro out with a warning naming
+  `dex transform macro dex_relations_exist`, the plan that writes it alone. Until #1739 is
+  on the tree no edit is a window rewrite, so any model SQL edit does this. A partitioned run whose manifest holds no macro of
   that name fails before any dbt, naming it, that plan, and
   `dex transform macro dex_relations_exist`, which writes it alone.
 - A run with no partition (a job of checks) and a run materializing nothing

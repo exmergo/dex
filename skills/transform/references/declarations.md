@@ -1870,7 +1870,10 @@ time partitions:
   (#1740). The run reads whether the model's relation exists with the shipped
   macro `dex_relations_exist` (catalog metadata only), which the plan writing
   the `partitions` entry into `dex_schedule.yml` adds to the project's macro
-  paths where the project defines none. A run with no partition, a job of
+  paths where the project defines none. A plan that also edits other model
+  SQL leaves it out, with a warning naming
+  `dex transform macro dex_relations_exist`, so the downstream impact check still measures that
+  edit. A run with no partition, a job of
   checks, reads no relation and takes no flag.
 
 `maintain semantic` reports a changed `partitions` as high-severity declaration
