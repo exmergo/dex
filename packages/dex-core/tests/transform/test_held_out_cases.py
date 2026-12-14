@@ -688,6 +688,34 @@ def test_a_case_variant_is_noted_on_windows_alone_and_never_refused(folds):
         assert checked.report["held_out_check"]["status"] == "clean"
 
 
+def test_a_case_variant_node_is_noted_as_kept_with_per_test_selectors_and_fix():
+    node_case = _case(cc.CASE_VARIANT, unique_id=f"model.{P}.m", node=True)
+    checked = olc.held_out_check(
+        _document(node_case, form="per_test", items=("fqn:shop.t,resource_type:test",)),
+        _before(_manifest()),
+        case_folds=True,
+    )
+    (warning,) = checked.warnings
+    assert checked.report["held_out_check"]["status"] == "noted"
+    assert "one exclude selector per held-out test" in warning
+    assert "above 200 resources" in warning
+    assert "remove the tag" in warning
+    assert "excluded there" not in warning
+
+    # A case_variant test (no node) keeps the tag-exclude and per-test texts.
+    test_case = _case(cc.CASE_VARIANT)
+    (tag_warning,) = olc.held_out_check(
+        _document(test_case), _before(_manifest()), case_folds=True
+    ).warnings
+    assert "excluded there though Dex does not hold it out" in tag_warning
+    (kept_warning,) = olc.held_out_check(
+        _document(test_case, form="per_test", items=("fqn:shop.t,resource_type:test",)),
+        _before(_manifest()),
+        case_folds=True,
+    ).warnings
+    assert "no tag exclude is in force, so it runs where dbt runs it" in kept_warning
+
+
 def test_a_case_the_component_recorded_as_unrefusable_is_only_noted():
     # The graph file's own verdict decides, whatever the kind: the case is
     # new after the plan, which would refuse a refusable record.
