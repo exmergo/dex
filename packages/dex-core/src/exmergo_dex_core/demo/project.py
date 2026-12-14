@@ -20,6 +20,11 @@ renders both as files, beside the warehouse :mod:`.warehouse` writes:
   and turns its row samples off, and ``dbt_packages/elementary/dbt_project.yml``
   records that release where the resolver reads it. That file is a record, not
   the package: the demo installs nothing (#1477).
+- **One mart with a deadline** (#1741): ``fct_shipments`` over
+  ``stg_shipments``, whose ``loaded_at`` declares a daily 07:00
+  ``Europe/Rome`` deadline on its capture time. It carries no test, so the
+  seeded builds hold the same seven tests. The orchestration project
+  (:mod:`.orchestration`) schedules it from that deadline.
 - **A semantic layer that reads the failing column** (#1478), in
   ``models/semantic/``: the time spine dbt requires beside any semantic model,
   an ``orders`` semantic model with three metrics, and an ``order_items``
@@ -36,7 +41,8 @@ renders both as files, beside the warehouse :mod:`.warehouse` writes:
   ``unique_stg_order_items_order_item_id`` fails, for the reason the warehouse
   already plants: a batch of ``order_items`` was loaded twice, and
   ``dex_freshness_stg_shipments_shipped_at__43200`` fails, because the last
-  day's shipments had not landed. Every other test passes. So ``dex maintain
+  day's shipments had not landed, so ``fct_shipments``, below it, was
+  skipped. Every other test passes. So ``dex maintain
   incidents`` reads two open incidents, with no build and no warehouse write
   first.
 
@@ -166,6 +172,65 @@ _LAST_SHIPPED = timedelta(minutes=30)
 _CARRIERS = ("north", "south", "east")
 #: Where the declared test's macro is copied from: the one Dex ships.
 _FRESHNESS_MACRO = "dex_freshness.sql"
+#: ``stg_shipments``' business lag on ``shipped_at``, in seconds.
+SHIPMENTS_LAG_SECONDS = _MAX_LAG_SECONDS
+
+#: The one mart (#1741): the shipments, with the daily deadline the
+#: orchestration project schedules. It has no test, so the seeded builds and
+#: Elementary's record of them hold the same tests as before it. The deadline is
+#: on ``loaded_at``, the capture time: what has to hold by 07:00 is that the
+#: loader landed the day's shipments, which a business time (when a parcel
+#: shipped) cannot say for rows that land late.
+MART_MODEL = "fct_shipments"
+MART_DEADLINE = "07:00"
+MART_TIMEZONE = "Europe/Rome"
+MART_DEADLINE_COLUMN = "loaded_at"
+_MART_YML = f"models/marts/{MART_MODEL}.yml"
+_MART_SQL = (
+    f"select {', '.join(_SHIPMENT_COLUMNS)}\n"
+    f"from {{{{ ref('{_SHIPMENTS_MODEL}') }}}}\n"
+)
+_MART_YAML_TEXT = "version: 2\n\n" + yaml.safe_dump(
+    {
+        "models": [
+            {
+                "name": MART_MODEL,
+                "description": "One row per shipment, for the carrier's daily report.",
+                "config": {
+                    "meta": {
+                        "dex": {
+                            "population": {
+                                "rule": f"Every shipment {_SHIPMENTS_MODEL} holds."
+                            }
+                        }
+                    }
+                },
+                "columns": [
+                    {
+                        "name": _SHIPMENT_KEY,
+                        "config": {"meta": {"dex": {"role": "key"}}},
+                    },
+                    {
+                        "name": MART_DEADLINE_COLUMN,
+                        "config": {
+                            "meta": {
+                                "dex": {
+                                    "role": "time",
+                                    "freshness": {
+                                        "deadline": MART_DEADLINE,
+                                        "timezone": MART_TIMEZONE,
+                                        "basis": "capture",
+                                    },
+                                }
+                            }
+                        },
+                    },
+                ],
+            }
+        ]
+    },
+    sort_keys=False,
+)
 
 #: Each staging model: its source table, the columns it selects, its key.
 _MODELS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
@@ -471,7 +536,30 @@ def _source_files(warehouse_name: str) -> list[tuple[str, str]]:
     files.extend((f"models/staging/{model}.sql", _sql(model)) for model, *_ in _MODELS)
     files.append((f"models/semantic/{TIME_SPINE}.sql", _TIME_SPINE_SQL))
     files.append((_SEMANTIC_YML, _semantic_yaml()))
+    files.append((f"models/marts/{MART_MODEL}.sql", _MART_SQL))
+    files.append((_MART_YML, _MART_YAML_TEXT))
     return files
+
+
+def project_models() -> list[tuple[str, tuple[str, ...]]]:
+    """Each model the project builds and the nodes it reads: a model by its
+    name, a source as ``<source>.<table>``."""
+
+    return [
+        *((model, (f"{SOURCE_NAME}.{table}",)) for model, table, _, _ in _MODELS),
+        (TIME_SPINE, ()),
+        (MART_MODEL, (_SHIPMENTS_MODEL,)),
+    ]
+
+
+def project_sources() -> list[tuple[str, str | None]]:
+    """Each source table the project declares, as ``<source>.<table>``, and
+    its ``loaded_at_field``."""
+
+    return [
+        (f"{SOURCE_NAME}.{table}", "loaded_at" if table == SHIPMENTS else None)
+        for _, table, _, _ in _MODELS
+    ]
 
 
 def _measure_input(metric: tuple[str, str, str, tuple[str, ...]]) -> list[str]:
@@ -1126,6 +1214,12 @@ def _manifest(database: str, build: SeededRun) -> dict[str, Any]:
     nodes[spine["unique_id"]] = spine
     parent_map[spine["unique_id"]] = []
     child_map[spine["unique_id"]] = []
+    mart = _mart_node(database)
+    parent = f"model.{PROJECT_NAME}.{_SHIPMENTS_MODEL}"
+    nodes[mart["unique_id"]] = mart
+    parent_map[mart["unique_id"]] = [parent]
+    child_map[mart["unique_id"]] = []
+    child_map[parent] = sorted([*child_map[parent], mart["unique_id"]])
     semantic_models, metrics, semantic_parents = _semantic_manifest(database)
     for uid, held in semantic_parents.items():
         parent_map[uid] = held
@@ -1187,6 +1281,59 @@ def _shipments_entry() -> dict[str, Any]:
         "meta": meta,
         "config": {"enabled": True, "materialized": "view", "meta": meta},
         "patch_path": f"{PROJECT_NAME}://models/staging/{_SHIPMENTS_MODEL}.yml",
+    }
+
+
+def _mart_node(database: str) -> dict[str, Any]:
+    """``fct_shipments``, as dbt parses it: its SQL, and what its YAML adds."""
+
+    uid = f"model.{PROJECT_NAME}.{MART_MODEL}"
+    document = yaml.safe_load(_MART_YAML_TEXT)["models"][0]
+    columns: dict[str, Any] = {}
+    for column in document["columns"]:
+        meta = column.get("config", {}).get("meta", {})
+        columns[column["name"]] = {
+            "name": column["name"],
+            "description": "",
+            "meta": meta,
+            "config": {"meta": meta, "tags": []},
+            "tags": [],
+        }
+    meta = document["config"]["meta"]
+    return {
+        "database": database,
+        "schema": SOURCE_SCHEMA,
+        "name": MART_MODEL,
+        "resource_type": "model",
+        "package_name": PROJECT_NAME,
+        "path": f"marts/{MART_MODEL}.sql",
+        "original_file_path": f"models/marts/{MART_MODEL}.sql",
+        "unique_id": uid,
+        "fqn": [PROJECT_NAME, "marts", MART_MODEL],
+        "alias": MART_MODEL,
+        "checksum": {
+            "name": "sha256",
+            "checksum": hashlib.sha256(_MART_SQL.encode("utf-8")).hexdigest(),
+        },
+        "config": {"enabled": True, "materialized": "view", "meta": meta},
+        "tags": [],
+        "description": document["description"],
+        "columns": columns,
+        "meta": meta,
+        "patch_path": f"{PROJECT_NAME}://{_MART_YML}",
+        "relation_name": f'"{database}"."{SOURCE_SCHEMA}"."{MART_MODEL}"',
+        "raw_code": _MART_SQL.rstrip("\n"),
+        "language": "sql",
+        "refs": [{"name": _SHIPMENTS_MODEL, "package": None, "version": None}],
+        "sources": [],
+        "depends_on": {
+            "macros": [],
+            "nodes": [f"model.{PROJECT_NAME}.{_SHIPMENTS_MODEL}"],
+        },
+        "access": "protected",
+        "version": None,
+        "latest_version": None,
+        "primary_key": [],
     }
 
 
@@ -1256,7 +1403,8 @@ def _run_results(tables: tuple[DemoTable, ...], build: SeededRun) -> dict[str, A
     """One ``dbt build`` of the project: the three views build, and of the
     seven tests only the ``unique`` test on ``stg_order_items`` and the
     freshness test on ``stg_shipments`` can fail, where the seeded run says
-    each did."""
+    each did. ``fct_shipments`` builds after ``stg_shipments``' tests, and is
+    skipped where its freshness test failed, as ``dbt build`` skips a child."""
 
     results: list[dict[str, Any]] = []
     clock = build.started_at + timedelta(seconds=2)
@@ -1308,6 +1456,27 @@ def _run_results(tables: tuple[DemoTable, ...], build: SeededRun) -> dict[str, A
                 )
             else:
                 entry(_test_id(test, model), "pass", "", 0)
+        if model == _SHIPMENTS_MODEL:
+            mart = f"model.{PROJECT_NAME}.{MART_MODEL}"
+            if build.late == "fail":
+                # dbt build skips a model whose parent's error-severity test
+                # failed, and records it with no timing.
+                results.append(
+                    {
+                        "status": "skipped",
+                        "timing": [],
+                        "thread_id": "Thread-1",
+                        "execution_time": 0.0,
+                        "adapter_response": {},
+                        "message": None,
+                        "failures": None,
+                        "unique_id": mart,
+                        "compiled": False,
+                        "relation_name": None,
+                    }
+                )
+            else:
+                entry(mart, "success", "OK", None)
     return {
         "metadata": {
             "dbt_schema_version": _RUN_RESULTS_SCHEMA,
@@ -1403,10 +1572,16 @@ def refuse_collision(root: Path) -> None:
         )
 
 
-def write_project(root: Path, project: DemoProject) -> list[str]:
+def write_project(
+    root: Path, project: DemoProject, made: list[Path] | None = None
+) -> list[str]:
     """Write every file under ``root/PROJECT_DIR``, create-only, and return the
     paths written relative to ``root``. On a failure the files written so far are
-    removed again, so a half-written project is never left behind."""
+    removed again, so a half-written project is never left behind.
+
+    ``made`` is given the demo's directory the moment it is created, for a
+    caller whose own later step fails to remove it (#1741): the directory is
+    this run's alone, since it is created exclusively."""
 
     refuse_collision(root)
     owned = root / DEMO_DIR
@@ -1418,6 +1593,8 @@ def write_project(root: Path, project: DemoProject) -> list[str]:
     except FileExistsError:
         refuse_collision(root)
         raise
+    if made is not None:
+        made.append(owned)
     try:
         for relative, text in project.files:
             path = base / relative
@@ -1434,6 +1611,8 @@ def write_project(root: Path, project: DemoProject) -> list[str]:
             os.utime(base / relative, (written_at, written_at))
     except BaseException:
         shutil.rmtree(owned, ignore_errors=True)
+        if made is not None and owned in made:
+            made.remove(owned)
         raise
     return [f"{PROJECT_DIR}/{relative}" for relative, _ in project.files]
 
@@ -1444,9 +1623,14 @@ __all__ = [
     "DEMO_DIR",
     "FAILING_TEST",
     "LATE_TEST",
+    "MART_DEADLINE",
+    "MART_DEADLINE_COLUMN",
+    "MART_MODEL",
+    "MART_TIMEZONE",
     "PROJECT_DIR",
     "PROJECT_NAME",
     "SHIPMENTS",
+    "SHIPMENTS_LAG_SECONDS",
     "DemoProject",
     "build_project",
     "duplicated_keys",
@@ -1454,6 +1638,8 @@ __all__ = [
     "late_shipments",
     "project_collision",
     "project_digest",
+    "project_models",
+    "project_sources",
     "refuse_collision",
     "refuse_target_name",
     "seeded_tests",

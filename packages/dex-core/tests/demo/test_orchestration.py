@@ -1,0 +1,634 @@
+"""The orchestration project `dex demo` writes beside its dbt project (#1741).
+
+`dex demo` writes `demo_project/orchestration/`, a Dagster project whose one
+component is Dex's dbt component, with a `dex_schedule.yml` derived from the
+declarations, and `demo_project/dagster_home/`, the `DAGSTER_HOME` the printed
+`dg dev` names. These tests need no Dagster: they hold what the demo writes, and
+what it refuses, to the rulings the issue settled. What Dagster and dbt do with
+the files is held in `tests/orchestration/test_demo_orchestration.py`.
+
+Each guarantee is a pair: a case built to break it, which must fail, and a case
+built to hold it, which must pass.
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+import yaml
+
+from exmergo_dex_core import DexEngine, dagster_dependency
+from exmergo_dex_core.cli import main
+from exmergo_dex_core.demo import DEMO_FILENAME
+from exmergo_dex_core.demo import commands as demo_commands
+from exmergo_dex_core.demo.orchestration import (
+    DAGSTER_HOME_DIR,
+    INSTALL_EXTRA,
+    INSTANCE_URL,
+    ORCHESTRATION_DIR,
+    build_orchestration,
+    orchestration_digest,
+)
+from exmergo_dex_core.demo.project import DEMO_DIR, PROJECT_DIR
+from exmergo_dex_core.orchestration_schedule import load_schedule
+from exmergo_dex_core.transform import orchestration_schedule_plan as osp
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+pytest.importorskip("duckdb")
+
+#: The detection as the environment has it, read before the autouse fixture
+#: in `conftest.py` replaces it for each test.
+_REAL_MISSING = dagster_dependency.missing_distributions
+
+#: The generation time and the warehouse path the orchestration digest is
+#: pinned at. The profile names the warehouse by its absolute path, so the
+#: digest is pinned for one; the path is spelled the same on every platform.
+REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
+WAREHOUSE = Path("/demo/dex_demo.duckdb")
+# If an edit moves it, re-read the rendered project, then update the value.
+GOLDEN_ORCHESTRATION_DIGEST = (
+    "f14c2b6b68590f8a49ba832d405604a451ebcef0c3afe04eb7bde5543025c99e"
+)
+
+SCHEDULE = f"{ORCHESTRATION_DIR}/dex_schedule.yml"
+DEFS = f"{ORCHESTRATION_DIR}/src/dex_demo/defs/analytics/defs.yaml"
+PROFILES = f"{ORCHESTRATION_DIR}/profiles.yml"
+STAGING_YML = f"{PROJECT_DIR}/models/staging/_staging.yml"
+
+
+class _Fixed(datetime):
+    """``datetime`` with ``now`` pinned at :data:`REFERENCE`: the demo's one
+    clock, for a test that compares what it derived."""
+
+    @classmethod
+    def now(cls, tz=None):  # type: ignore[override]
+        return REFERENCE if tz is None else REFERENCE.astimezone(tz)
+
+
+def _run(argv: list[str], capsys) -> dict:
+    rc = main(argv)
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1, "exactly one envelope line"
+    payload = json.loads(out)
+    assert rc == (1 if payload["status"] == "error" else 0), payload
+    return payload
+
+
+def _demo(root: Path, capsys) -> dict:
+    payload = _run(["--repo-root", str(root), "demo"], capsys)
+    assert payload["status"] == "ok", payload
+    return payload
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _step(payload: dict, needle: str) -> dict:
+    [step] = [s for s in payload["data"]["next_steps"] if needle in s["command"]]
+    return step
+
+
+# --- what it writes, pinned ----------------------------------------------------------
+
+
+def test_the_orchestration_project_is_byte_for_byte_the_documented_one():
+    rendered = build_orchestration(WAREHOUSE, REFERENCE, None)
+    assert orchestration_digest(rendered) == GOLDEN_ORCHESTRATION_DIGEST
+    # Its own writer: nothing of it is under the dbt project, whose digest
+    # moved only for the mart.
+    assert not any(path.startswith(f"{PROJECT_DIR}/") for path, _ in rendered.files)
+
+
+def test_a_release_pins_the_code_location_s_dependency_and_a_dev_build_does_not():
+    pinned = dict(build_orchestration(WAREHOUSE, REFERENCE, "1.20.0").files)
+    unpinned = dict(build_orchestration(WAREHOUSE, REFERENCE, None).files)
+    pyproject = f"{ORCHESTRATION_DIR}/pyproject.toml"
+    assert '"exmergo-dex-core[dagster,duckdb]==1.20.0"' in pinned[pyproject]
+    assert '"exmergo-dex-core[dagster,duckdb]"' in unpinned[pyproject]
+
+
+def test_the_schedule_holds_the_mart_s_deadline_and_observes_shipments(
+    tmp_path: Path, capsys
+):
+    """The issue's Proposed: one declared deadline on a mart, and observation
+    on ``shipments``, which has a ``loaded_at_field``."""
+
+    _demo(tmp_path, capsys)
+    schedule = load_schedule((tmp_path / SCHEDULE).read_text(encoding="utf-8"))
+    by_name = {(e.kind, e.name): e for e in schedule.entries}
+    mart = by_name[("model", "fct_shipments")]
+    assert (mart.trigger, mart.cron, mart.tz) == ("on_cron", "0 5 * * *", "Europe/Rome")
+    assert mart.freshness is not None
+    shipments = by_name[("source", "shop.shipments")]
+    assert shipments.trigger == "observation"
+    assert shipments.probe is not None and shipments.probe.column == "loaded_at"
+    # The sources with no loaded_at_field are not observed.
+    assert ("source", "shop.orders") not in by_name
+    assert ("source", "shop.order_items") not in by_name
+
+
+# --- B: the schedule is what `transform plan` derives -------------------------------
+
+
+def _vendor_on(root: Path) -> None:
+    config = root / ".dex" / "config.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document["orchestration"]["vendor"] = "dagster"
+    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+def _staging_edit(root: Path) -> PlanEdit:
+    """An edit of the dbt project that moves no node and no declaration: a
+    description, so a plan has something to store and derives the schedule."""
+
+    document = yaml.safe_load((root / STAGING_YML).read_text(encoding="utf-8"))
+    document["models"][0]["description"] = "One row per order the shop took."
+    return PlanEdit(
+        path="models/staging/_staging.yml",
+        new_content="version: 2\n\n" + yaml.safe_dump(document, sort_keys=False),
+        kind=EditKind.SCHEMA_YML,
+    )
+
+
+@pytest.fixture
+def pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The demo's clock and the plan's both read :data:`REFERENCE`."""
+
+    monkeypatch.setattr(demo_commands, "datetime", _Fixed)
+    monkeypatch.setattr(osp, "now", lambda: REFERENCE)
+
+
+def test_the_written_schedule_is_what_transform_plan_derives_for_the_same_tree(
+    tmp_path: Path, capsys, pinned_clock
+):
+    """Ruling B's guard: the demo derives the file itself, and `transform plan`
+    derives the same bytes from the same tree, so the two cannot drift. With
+    the file removed and orchestration on, a plan writes it afresh."""
+
+    _demo(tmp_path, capsys)
+    written = (tmp_path / SCHEDULE).read_text(encoding="utf-8")
+    _vendor_on(tmp_path)
+    (tmp_path / SCHEDULE).unlink()
+
+    with DexEngine.from_repo(str(tmp_path)) as engine:
+        planned = engine.plan(
+            "derive the schedule", edits=[_staging_edit(tmp_path)], no_parse=True
+        )
+        engine.apply(planned.plan_id)
+
+    assert planned.data()["orchestration"]["written"] is True
+    assert (tmp_path / SCHEDULE).read_text(encoding="utf-8") == written
+
+
+def test_the_plan_reads_the_demo_s_entries_as_its_own_and_a_hand_edit_as_one(
+    tmp_path: Path, capsys, pinned_clock
+):
+    """With the demo's file in place, a plan finds nothing to change and no
+    entry edited by hand. Planted: one entry's cron edited, which the same
+    plan reports as a hand edit that stands."""
+
+    _demo(tmp_path, capsys)
+    _vendor_on(tmp_path)
+    with DexEngine.from_repo(str(tmp_path)) as engine:
+        report = engine.plan(
+            "derive the schedule", edits=[_staging_edit(tmp_path)], no_parse=True
+        ).data()["orchestration"]
+    assert report["reference"]["kind"] == "tree_before_plan"
+    assert report["written"] is False
+    assert report["divergences"] == []
+
+    path = tmp_path / SCHEDULE
+    text = path.read_text(encoding="utf-8")
+    edited = text.replace(
+        'cron: "0 5 * * *"\n    tz: Europe/Rome', 'cron: "0 4 * * *"\n    tz: Europe/Rome'
+    )
+    assert edited != text
+    path.write_text(edited, encoding="utf-8", newline="\n")
+    with DexEngine.from_repo(str(tmp_path)) as engine:
+        report = engine.plan(
+            "derive the schedule", edits=[_staging_edit(tmp_path)], no_parse=True
+        ).data()["orchestration"]
+    # Read as edited by hand, and its tick now outside the deadline's window.
+    assert {(d["name"], d["reason"]) for d in report["divergences"]} == {
+        ("fct_shipments", "edited"),
+        ("fct_shipments", "outside_window"),
+    }
+
+
+# --- E: a later plan behaves as on main -----------------------------------------------
+
+
+def _plan_data(root: Path) -> dict:
+    with DexEngine.from_repo(str(root)) as engine:
+        data = engine.plan(
+            "describe stg_orders", edits=[_staging_edit(root)], no_parse=True
+        ).data()
+    # Where each tree stores its plan: the one field two trees cannot share.
+    data.pop("plan_id", None)
+    data.pop("plan_path", None)
+    return data
+
+
+def test_a_later_plan_on_the_demo_behaves_as_on_a_config_with_no_orchestration(
+    tmp_path: Path, capsys, pinned_clock
+):
+    """The demo writes `orchestration.path` and `instance.url` and no vendor,
+    so a later `transform plan` is the plan the demo's config gave before it
+    named an orchestration block at all: no schedule derived, no code location
+    loaded. Its pair: with the vendor the next steps name, the same plan
+    derives the schedule."""
+
+    demo = tmp_path / "demo"
+    bare = tmp_path / "bare"
+    for root in (demo, bare):
+        root.mkdir()
+        _demo(root, capsys)
+    config = bare / ".dex" / "config.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    document.pop("orchestration")
+    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+    with_block, without_block = _plan_data(demo), _plan_data(bare)
+    assert "orchestration" not in with_block
+    assert with_block == without_block
+
+    _vendor_on(demo)
+    assert "orchestration" in _plan_data(demo)
+
+
+# --- C: the refusal, and the rollback --------------------------------------------------
+
+
+def test_a_pre_existing_orchestration_folder_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """`demo_project/orchestration/` alone, with nothing beside it: refused
+    before the warehouse is generated, and left as it was. Its pair, a clean
+    directory, writes everything (the test after this one)."""
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("the warehouse was generated before the refusal")
+
+    monkeypatch.setattr(demo_commands, "generate_demo_warehouse", never)
+    (tmp_path / ORCHESTRATION_DIR).mkdir(parents=True)
+    (tmp_path / ORCHESTRATION_DIR / "mine.py").write_text("x = 1\n", encoding="utf-8")
+    before = _tree(tmp_path)
+
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+
+    assert payload["status"] == "error"
+    assert payload["reason"] == "guard"
+    assert f"'{(tmp_path / DEMO_DIR).as_posix()}' already exists" in payload["errors"][0]
+    assert _tree(tmp_path) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == [DEMO_DIR]
+
+
+def test_a_clean_directory_gets_every_file_the_envelope_names(tmp_path: Path, capsys):
+    payload = _demo(tmp_path, capsys)
+    assert sorted(_tree(tmp_path)) == sorted(payload["data"]["created"])
+    for path in payload["data"]["created"]:
+        if path.startswith((ORCHESTRATION_DIR, DAGSTER_HOME_DIR)):
+            assert path in {d["path"] for d in payload["diffs"]}, path
+
+
+@pytest.mark.parametrize("shape", ["file", "empty_folder", "link"])
+def test_whatever_sits_where_the_demo_writes_is_refused_and_kept(
+    tmp_path: Path, capsys, shape: str
+):
+    """``demo_project`` as a file, as an empty folder, and as a link to a
+    folder of the user's: each refused with nothing written, each left as it
+    was."""
+
+    target = tmp_path / DEMO_DIR
+    if shape == "file":
+        target.write_text("mine", encoding="utf-8")
+    elif shape == "empty_folder":
+        target.mkdir()
+    else:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        try:
+            target.symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            pytest.skip("this platform refuses symlinks without a privilege")
+    before = sorted(p.name for p in tmp_path.iterdir())
+
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+
+    assert (payload["status"], payload["reason"]) == ("error", "guard")
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    if shape == "file":
+        assert target.read_text(encoding="utf-8") == "mine"
+    elif shape == "link":
+        assert target.is_symlink() and list((tmp_path / "elsewhere").iterdir()) == []
+    else:
+        assert list(target.iterdir()) == []
+
+
+def test_a_second_demo_after_a_successful_one_refuses_and_changes_nothing(
+    tmp_path: Path, capsys
+):
+    _demo(tmp_path, capsys)
+    before = _tree(tmp_path)
+
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+
+    assert (payload["status"], payload["reason"]) == ("error", "guard")
+    assert _tree(tmp_path) == before
+
+
+def _orchestration_paths() -> list[str]:
+    return [path for path, _ in build_orchestration(WAREHOUSE, REFERENCE, None).files]
+
+
+@pytest.mark.parametrize("failing", _orchestration_paths())
+def test_a_failure_in_the_orchestration_write_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, failing: str
+):
+    """Ruling C: a failure writing any one orchestration file, after the dbt
+    project was written, takes back the dbt project, the config and the
+    warehouse too. Its pair: the same demo with no failure planted writes
+    every file (`test_a_clean_directory_gets_every_file_the_envelope_names`)."""
+
+    real_open = Path.open
+    hit: list[Path] = []
+
+    def failing_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "x" and self.as_posix().endswith(failing):
+            hit.append(self)
+            raise OSError("disk full")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+
+    assert payload["status"] == "error"
+    assert len(hit) == 1
+    assert list(tmp_path.rglob("*")) == []
+
+
+def test_an_interrupt_in_the_orchestration_write_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    real_open = Path.open
+
+    def interrupted(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "x" and self.name == "dex_schedule.yml":
+            raise KeyboardInterrupt
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        main(["--repo-root", str(tmp_path), "demo"])
+    assert list(tmp_path.rglob("*")) == []
+
+
+def test_a_failure_rendering_the_orchestration_project_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    def broken(*_args, **_kwargs):
+        raise ValueError("planted")
+
+    monkeypatch.setattr(demo_commands, "build_orchestration", broken)
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+    assert payload["status"] == "error"
+    assert list(tmp_path.rglob("*")) == []
+
+
+def test_a_folder_another_run_made_inside_the_demo_s_own_is_not_where_it_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """The rollback removes the demo's folder whole only because this run
+    created it: a demo refused at the project write (another run's folder
+    appeared there first) removes nothing of that folder."""
+
+    real_write = demo_commands.write_project
+
+    def raced(root: Path, project, made=None):
+        (root / DEMO_DIR).mkdir()
+        (root / DEMO_DIR / "theirs.txt").write_text("theirs", encoding="utf-8")
+        return real_write(root, project, made)
+
+    monkeypatch.setattr(demo_commands, "write_project", raced)
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+
+    assert payload["status"] == "error"
+    assert _tree(tmp_path) == {f"{DEMO_DIR}/theirs.txt": b"theirs"}
+
+
+# --- the network --------------------------------------------------------------------
+
+
+def test_the_demo_opens_no_connection_and_the_incident_read_asks_the_instance(
+    tmp_path: Path, capsys, no_network
+):
+    """`dex demo` asks for no socket at all, loopback included. Its pair, and
+    `orchestration.instance.url` at its receiver: `maintain incidents` asks the
+    instance the config names (refused, since no `dg dev` runs here), and reads
+    its source as unreachable rather than unconfigured."""
+
+    demo = _demo(tmp_path, capsys)
+    assert no_network == []
+
+    command = shlex.split(_step(demo, "maintain incidents")["command"])[1:]
+    data = _run(command, capsys)["data"]
+    assert no_network and set(no_network) <= {("localhost", 3000)}
+    assert data["sources"]["dagster"]["reason_code"] == "unreachable"
+
+
+def test_without_the_instance_url_the_dagster_source_reads_unconfigured(
+    tmp_path: Path, capsys, no_network
+):
+    demo = _demo(tmp_path, capsys)
+    config = tmp_path / ".dex" / "config.yml"
+    document = yaml.safe_load(config.read_text(encoding="utf-8"))
+    del document["orchestration"]["instance"]
+    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+    command = shlex.split(_step(demo, "maintain incidents")["command"])[1:]
+    data = _run(command, capsys)["data"]
+    assert no_network == []
+    assert data["sources"]["dagster"]["reason_code"] == "instance_unconfigured"
+
+
+def test_the_demo_imports_no_dagster(tmp_path: Path):
+    """The demo writes the orchestration project on `[duckdb]` alone, and asks
+    whether the extra is installed without importing it."""
+
+    script = (
+        "import sys\n"
+        "from exmergo_dex_core.cli import main\n"
+        f"rc = main(['--repo-root', {str(tmp_path)!r}, 'demo'])\n"
+        "print(rc, sorted(m for m in sys.modules if m.split('.')[0] in "
+        "('dagster', 'dagster_dbt', 'dagster_dg_cli', 'dbt')))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    ).stdout.strip().splitlines()[-1]
+    assert out == "0 []"
+
+
+# --- D: without the [dagster] extra ---------------------------------------------------
+
+
+def test_without_the_extra_the_demo_writes_everything_and_names_the_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    monkeypatch.setattr(
+        dagster_dependency,
+        "missing_distributions",
+        lambda: ["dagster", "dagster-dbt", "dagster-dg-cli"],
+    )
+    (tmp_path / "without").mkdir()
+    without = _demo(tmp_path / "without", capsys)
+    monkeypatch.setattr(dagster_dependency, "missing_distributions", lambda: [])
+    (tmp_path / "with").mkdir()
+    present = _demo(tmp_path / "with", capsys)
+
+    assert sorted(_tree(tmp_path / "without")) == sorted(without["data"]["created"])
+    assert without["data"]["created"] == present["data"]["created"]
+    commands = [s["command"] for s in without["data"]["next_steps"]]
+    install = commands.index(INSTALL_EXTRA)
+    assert commands[install + 1].startswith("DAGSTER_HOME=")
+    shows = without["data"]["next_steps"][install]["shows"]
+    assert "dagster, dagster-dbt, dagster-dg-cli" in shows
+    assert any("lacks the [dagster] extra" in n for n in without["data"]["notes"])
+    assert INSTALL_EXTRA not in [s["command"] for s in present["data"]["next_steps"]]
+    assert not any("lacks the [dagster] extra" in n for n in present["data"]["notes"])
+    # The install the demo names is the one the extra's own refusal names.
+    monkeypatch.setattr(dagster_dependency, "missing_distributions", lambda: ["x"])
+    with pytest.raises(dagster_dependency.DagsterDependencyError) as refused:
+        dagster_dependency.ensure_available()
+    assert INSTALL_EXTRA in str(refused.value)
+
+
+def test_the_install_step_follows_this_environment_s_own_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    monkeypatch.setattr(dagster_dependency, "missing_distributions", _REAL_MISSING)
+    payload = _demo(tmp_path, capsys)
+    named = INSTALL_EXTRA in [s["command"] for s in payload["data"]["next_steps"]]
+    assert named is bool(_REAL_MISSING())
+
+
+# --- G: the dg dev line -------------------------------------------------------------
+
+
+def test_dg_dev_names_the_demo_s_dagster_home_whatever_the_environment_sets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """`DAGSTER_HOME` already set elsewhere: the printed command sets the
+    demo's for its own run, and the demo writes nothing in the other one."""
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setenv("DAGSTER_HOME", str(elsewhere))
+    root = tmp_path / "root"
+    root.mkdir()
+
+    payload = _demo(root, capsys)
+    words = shlex.split(_step(payload, "dg dev")["command"])
+
+    home = Path(words[0].removeprefix("DAGSTER_HOME="))
+    assert words[0].startswith("DAGSTER_HOME=")
+    assert home.is_absolute()
+    assert home == (root / DAGSTER_HOME_DIR).resolve()
+    assert (home / "dagster.yaml").is_file()
+    assert words[1:] == ["dg", "dev", "--target-path", (root / ORCHESTRATION_DIR).as_posix()]
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_path_with_spaces_and_non_ascii_round_trips_through_every_file(
+    tmp_path: Path, capsys
+):
+    """The demo run from such a path: the profile names the warehouse by it,
+    and the printed `dg dev` splits back into it, on every platform."""
+
+    root = tmp_path / "démo rööt"
+    root.mkdir()
+    payload = _demo(root, capsys)
+
+    profile = yaml.safe_load((root / PROFILES).read_text(encoding="utf-8"))
+    path = profile["analytics"]["outputs"]["prod"]["path"]
+    assert Path(path) == (root / DEMO_FILENAME).resolve()
+    assert "\\" not in path
+    words = shlex.split(_step(payload, "dg dev")["command"])
+    assert Path(words[0].removeprefix("DAGSTER_HOME=")) == (root / DAGSTER_HOME_DIR).resolve()
+    assert Path(words[-1]) == root / ORCHESTRATION_DIR
+
+
+def test_every_orchestration_file_is_written_with_forward_slashes_and_lf(
+    tmp_path: Path, capsys
+):
+    """How the writer meets Windows: every path it reports and every path it
+    writes into a file is spelled with forward slashes, and every file has LF
+    line endings, whatever the platform."""
+
+    payload = _demo(tmp_path, capsys)
+    for path in payload["data"]["created"]:
+        assert "\\" not in path
+        if path.startswith((ORCHESTRATION_DIR, DAGSTER_HOME_DIR)):
+            raw = (tmp_path / path).read_bytes()
+            assert b"\r" not in raw, path
+            assert b"\\" not in raw, path
+    defs = yaml.safe_load((tmp_path / DEFS).read_text(encoding="utf-8"))
+    assert defs["attributes"]["project"]["project_dir"].endswith("/../dbt")
+
+
+def test_a_config_above_that_names_an_orchestration_path_is_left_alone(
+    tmp_path: Path, capsys
+):
+    """A repository whose committed config already names `orchestration.path`:
+    the demo writes its warehouse alone, names no `dg dev`, and leaves that
+    config and its folder as they were. Its pair is any clean run."""
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".dex").mkdir()
+    committed = tmp_path / ".dex" / "config.yml"
+    committed.write_text(
+        "connector: duckdb\nduckdb:\n  path: prod.duckdb\n"
+        "orchestration:\n  vendor: dagster\n  path: orchestration\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "scratch").mkdir()
+    before = committed.read_bytes()
+
+    payload = _run(["--repo-root", str(tmp_path), "demo", "scratch/shop.duckdb"], capsys)
+
+    assert payload["status"] == "ok"
+    assert payload["data"]["created"] == ["scratch/shop.duckdb"]
+    assert committed.read_bytes() == before
+    assert list((tmp_path / "orchestration").iterdir()) == []
+    assert not (tmp_path / "scratch" / DEMO_DIR).exists()
+    assert not any("dg dev" in s["command"] for s in payload["data"]["next_steps"])
+
+
+def test_the_next_steps_name_dg_dev_the_incident_commands_and_the_vendor(
+    tmp_path: Path, capsys
+):
+    payload = _demo(tmp_path, capsys)
+    commands = [s["command"] for s in payload["data"]["next_steps"]]
+    rooted = f" --repo-root {shlex.quote(tmp_path.as_posix())}"
+    assert commands[-4:-2] == [
+        f"dex maintain incidents{rooted}",
+        f"dex maintain diagnose{rooted}",
+    ]
+    assert commands[-2].startswith("DAGSTER_HOME=")
+    assert commands[-1] == f"dex config set orchestration.vendor dagster{rooted}"
+    assert INSTANCE_URL.rsplit("/", 1)[0] in _step(payload, "dg dev")["shows"]

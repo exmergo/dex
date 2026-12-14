@@ -27,7 +27,6 @@ import json
 import re
 import shlex
 import shutil
-import socket
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,7 +59,7 @@ REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 # project, the history and the incident they give (the counts below, the tour),
 # then update the value.
 GOLDEN_PROJECT_DIGEST = (
-    "9eb7492b13bc1fab2c8f80bda19e7baed2cbaa7ed83ee99a399cdd0a40f0d1f4"
+    "cfefd1c1c0efe60a5cdc737d9e0ff975eff9d135d2b9fcd046a39cc00113a584"
 )
 GOLDEN_HISTORY_DIGEST = (
     "a115bd32616bd242c2b21f33f0e8557593952e3610718c45198fb978b187aad4"
@@ -103,20 +102,6 @@ def _history(at: datetime = REFERENCE):
 
 def _document(project, path: str) -> dict:
     return json.loads(dict(project.files)[path])
-
-
-@pytest.fixture
-def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Any socket a command opens fails the test: the demo promises none.
-
-    Python's sockets only: a connection made from native code (a DuckDB
-    extension autoload, say) would pass it. The demo loads no extension."""
-
-    def refuse(*_args, **_kwargs):
-        raise AssertionError("the demo opened a network connection")
-
-    monkeypatch.setattr(socket.socket, "connect", refuse)
-    monkeypatch.setattr(socket, "create_connection", refuse)
 
 
 def _run(argv: list[str], capsys) -> dict:
@@ -199,9 +184,17 @@ def test_the_only_clock_the_demo_reads_dates_the_seeded_builds():
             "uuid.uuid",
         ):
             assert forbidden not in source, (module.__name__, forbidden)
+    from exmergo_dex_core.demo import orchestration
+
+    source = Path(orchestration.__file__).read_text(encoding="utf-8")
+    for forbidden in ("date.today", "datetime.now", "datetime.utcnow", "time.time"):
+        assert forbidden not in source, forbidden
     command = Path(demo_commands.__file__).read_text(encoding="utf-8")
     assert command.count("datetime.now(") == 1
-    assert "seeded_runs(datetime.now(UTC))" in command
+    assert "generated_at = datetime.now(UTC)" in command
+    # The seeded runs and the schedule's coming year read the same moment.
+    assert "seeded_runs(generated_at)" in command
+    assert ", generated_at, released_version()" in command
 
 
 # --- the history and the artifacts agree with the data and with each other --------

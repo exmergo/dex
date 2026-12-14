@@ -10,6 +10,7 @@ directories in the checkout.
 from __future__ import annotations
 
 import shlex
+import socket
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,18 @@ import pytest
 @pytest.fixture(autouse=True)
 def _isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _dagster_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The `[dagster]` extra reads as installed, whatever this environment has:
+    the demo's next steps name its install only where it is missing (#1741), so
+    every test here sees the same steps. The tests of the missing extra set the
+    detection again; one test reads the environment's own."""
+
+    from exmergo_dex_core import dagster_dependency
+
+    monkeypatch.setattr(dagster_dependency, "missing_distributions", lambda: [])
 
 
 @dataclass(frozen=True)
@@ -70,3 +83,45 @@ def run_from(
         rerun=f" --repo-root {shlex.quote(root.as_posix())}",
     )
     assert sorted(caller.rglob("*")) == [], "dex demo wrote into the caller's cwd"
+
+
+#: The names a connection to this machine goes by.
+LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+@pytest.fixture
+def no_network(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
+    """Any socket a command opens to another machine fails the test: the demo
+    promises none.
+
+    One to this machine is refused as a closed port refuses it, without
+    connecting, and recorded: ``.dex/config.yml`` names the Dagster instance
+    ``dg dev`` serves on localhost (#1741), which ``maintain incidents`` asks
+    for its run history, and finds unreachable when ``dg dev`` is not running.
+    The fixture returns the loopback addresses asked for.
+
+    Python's sockets only: a connection made from native code (a DuckDB
+    extension autoload, say) would pass it. The demo loads no extension."""
+
+    asked: list[tuple[str, int]] = []
+
+    def address_of(args, kwargs) -> tuple:
+        address = kwargs.get("address", args[0] if args else None)
+        return address if isinstance(address, tuple) else (address,)
+
+    def refuse(address: tuple) -> None:
+        host = str(address[0]).strip("[]").lower() if address else ""
+        if host in LOOPBACK:
+            asked.append((host, int(address[1])))
+            raise ConnectionRefusedError("refused: nothing listens there in a test")
+        raise AssertionError("the demo opened a network connection")
+
+    def connect(_self, *args, **kwargs):
+        refuse(address_of(args, kwargs))
+
+    def create_connection(*args, **kwargs):
+        refuse(address_of(args, kwargs))
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    return asked

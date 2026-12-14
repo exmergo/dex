@@ -41,6 +41,8 @@ PROJECT_SOURCES = [
     "demo_project/dbt/models/staging/stg_shipments.sql",
     "demo_project/dbt/models/semantic/metricflow_time_spine.sql",
     "demo_project/dbt/models/semantic/_semantic.yml",
+    "demo_project/dbt/models/marts/fct_shipments.sql",
+    "demo_project/dbt/models/marts/fct_shipments.yml",
 ]
 PROJECT_FILES = [
     *PROJECT_SOURCES,
@@ -49,6 +51,28 @@ PROJECT_FILES = [
     "demo_project/dbt/target/run_results.json",
     "demo_project/dbt/target/semantic_manifest.json",
 ]
+# The orchestration project beside it (#1741), every file a reviewable diff, and
+# the DAGSTER_HOME its printed `dg dev` names.
+ORCHESTRATION_FILES = [
+    "demo_project/orchestration/pyproject.toml",
+    "demo_project/orchestration/src/dex_demo/__init__.py",
+    "demo_project/orchestration/src/dex_demo/definitions.py",
+    "demo_project/orchestration/src/dex_demo/defs/__init__.py",
+    "demo_project/orchestration/src/dex_demo/defs/analytics/defs.yaml",
+    "demo_project/orchestration/profiles.yml",
+    "demo_project/orchestration/dex_schedule.yml",
+    "demo_project/dagster_home/dagster.yaml",
+]
+ALL_FILES = [*PROJECT_FILES, *ORCHESTRATION_FILES]
+
+
+def _dg_dev(location: str, home: Path) -> str:
+    """The printed `dg dev`, as the shell the demo ran from types it."""
+
+    return (
+        f"DAGSTER_HOME={shlex.quote(home.as_posix())} dg dev "
+        f"--target-path {shlex.quote(location)}"
+    )
 
 
 def _under(prefix: str, paths: list[str]) -> list[str]:
@@ -102,7 +126,7 @@ def test_demo_creates_the_warehouse_and_wires_it_up(run_from, capsys):
     assert [t["schema"] for t in data["tables"]] == ["main"] * 8 + [
         "main_elementary"
     ] * 4
-    assert data["created"] == [DEMO_FILENAME, ".dex/config.yml", *PROJECT_FILES]
+    assert data["created"] == [DEMO_FILENAME, ".dex/config.yml", *ALL_FILES]
     assert (run_from.root / DEMO_FILENAME).is_file()
 
     # The config is what lets every printed command run with no flags at all,
@@ -115,11 +139,18 @@ def test_demo_creates_the_warehouse_and_wires_it_up(run_from, capsys):
     assert config.duckdb is not None and config.duckdb.path == DEMO_FILENAME
     # Pinned, so a second dbt project beside it never makes discovery ambiguous.
     assert config.dbt_project_dir == "demo_project/dbt"
+    # Where the orchestration project is, and the instance dg dev serves; no
+    # vendor, so later plans neither derive the schedule nor load the location.
+    assert config.orchestration.path == "demo_project/orchestration"
+    assert config.orchestration.instance.url == "http://localhost:3000/graphql"
+    assert config.orchestration.vendor is None
+    assert set(config.orchestration.model_fields_set) == {"path", "instance"}
     # The reviewable files are diffs; the build's artifacts are not.
     assert {d["op"] for d in payload["diffs"]} == {"create"}
     assert [d["path"] for d in payload["diffs"]] == [
         ".dex/config.yml",
         *PROJECT_SOURCES,
+        *ORCHESTRATION_FILES,
     ]
 
     assert [step["command"] for step in data["next_steps"]] == [
@@ -129,6 +160,11 @@ def test_demo_creates_the_warehouse_and_wires_it_up(run_from, capsys):
         _PII_PROBE + run_from.rerun,
         f"dex maintain incidents{run_from.rerun}",
         f"dex maintain diagnose{run_from.rerun}",
+        _dg_dev(
+            run_from.spell("demo_project/orchestration"),
+            run_from.root / "demo_project" / "dagster_home",
+        ),
+        f"dex config set orchestration.vendor dagster{run_from.rerun}",
     ]
     assert all(step["shows"] for step in data["next_steps"])
 
@@ -187,7 +223,7 @@ def test_repo_root_after_the_subcommand_lands_the_same(tmp_path: Path, capsys):
                 leftover.rmdir()
         payload = _run(spelling, capsys)
         assert payload["status"] == "ok", spelling
-        expected = sorted([".dex/config.yml", DEMO_FILENAME, *PROJECT_FILES])
+        expected = sorted([".dex/config.yml", DEMO_FILENAME, *ALL_FILES])
         assert _files_under(project) == expected
         # The cwd is `tmp_path` itself, so this is also "nothing in the cwd".
         assert _files_under(tmp_path) == _under("project", expected)
@@ -219,20 +255,26 @@ def test_demo_takes_a_target_path(run_from, capsys):
     assert payload["data"]["created"] == [
         "sandbox/shop.duckdb",
         "sandbox/.dex/config.yml",
-        *_under("sandbox", PROJECT_FILES),
+        *_under("sandbox", ALL_FILES),
     ]
     assert (run_from.root / "sandbox" / "shop.duckdb").is_file()
     # The config lands beside the warehouse, so the commands have to name the
     # file: a bare `explore map` run from here would not find that config. The
     # name is spelled from the caller's shell, because a live --path is.
     named = f"{run_from.rerun} --path {run_from.spell('sandbox/shop.duckdb')}"
-    *explore, incidents, diagnose = payload["data"]["next_steps"]
+    *explore, incidents, diagnose, dg_dev, vendor = payload["data"]["next_steps"]
     assert all(step["command"].endswith(named) for step in explore)
     # The incident commands find the dbt project from the config's root, so they
     # name that root, spelled from the caller's shell, rather than the file.
     rooted = f" --repo-root {run_from.spell('sandbox')}"
     assert incidents["command"] == f"dex maintain incidents{rooted}"
     assert diagnose["command"] == f"dex maintain diagnose{rooted}"
+    # So does the setting; dg dev names the project as the shell finds it.
+    assert vendor["command"] == f"dex config set orchestration.vendor dagster{rooted}"
+    assert dg_dev["command"] == _dg_dev(
+        run_from.spell("sandbox/demo_project/orchestration"),
+        run_from.root / "sandbox" / "demo_project" / "dagster_home",
+    )
 
 
 @pytest.mark.parametrize("with_repo_root", [False, True])
@@ -255,21 +297,25 @@ def test_an_absolute_target_is_written_where_it_names(
     assert payload["data"]["created"] == [
         target.as_posix(),
         (elsewhere / ".dex" / "config.yml").as_posix(),
-        *_under(elsewhere.as_posix(), PROJECT_FILES),
+        *_under(elsewhere.as_posix(), ALL_FILES),
     ]
     assert _files_under(elsewhere) == sorted(
-        [".dex/config.yml", "shop.duckdb", *PROJECT_FILES]
+        [".dex/config.yml", "shop.duckdb", *ALL_FILES]
     )
     assert _files_under(project) == []
     assert _files_under(caller) == []
     rerun = f" --repo-root {project.as_posix()}" if with_repo_root else ""
-    *explore, incidents, diagnose = payload["data"]["next_steps"]
+    *explore, incidents, diagnose, dg_dev, vendor = payload["data"]["next_steps"]
     assert all(
         step["command"].endswith(f"{rerun} --path {target.as_posix()}")
         for step in explore
     )
-    for step in (incidents, diagnose):
+    for step in (incidents, diagnose, vendor):
         assert step["command"].endswith(f" --repo-root {elsewhere.as_posix()}")
+    assert dg_dev["command"] == _dg_dev(
+        (elsewhere / "demo_project" / "orchestration").as_posix(),
+        elsewhere / "demo_project" / "dagster_home",
+    )
 
 
 def test_a_second_demo_refuses_rather_than_overwriting(run_from, capsys):
@@ -366,7 +412,8 @@ def test_an_existing_config_above_the_target_is_left_alone(run_from, capsys):
     assert not (root / "scratch" / "demo_project").exists()
     assert any("need a directory of their own" in w for w in payload["warnings"])
     assert not any(
-        "dex maintain" in step["command"] for step in payload["data"]["next_steps"]
+        "dex maintain" in step["command"] or "dg dev" in step["command"]
+        for step in payload["data"]["next_steps"]
     )
     named = f"{run_from.rerun} --path {run_from.spell('scratch/shop.duckdb')}"
     assert all(
