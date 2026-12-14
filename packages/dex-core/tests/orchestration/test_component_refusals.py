@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-import exmergo_dex_core.dagster.component as component_module
+import exmergo_dex_core
 from exmergo_dex_core.orchestration_templates import (
     COMPONENT_REFUSALS,
     DexComponentError,
@@ -31,7 +31,9 @@ from exmergo_dex_core.orchestration_templates import (
     store_credential_refusal,
 )
 
-COMPONENT_SOURCE = Path(component_module.__file__)
+#: Read as text, not imported: importing it needs the `[dagster]` extra, and
+#: these checks run without it.
+COMPONENT_SOURCE = Path(exmergo_dex_core.__file__).parent / "dagster" / "component.py"
 
 
 def _raised_codes() -> list[tuple[int, object]]:
@@ -147,3 +149,12 @@ def test_the_backend_rule_keeps_its_wording():
         "store_backend_not_a_name"
     )
     assert store_backend_problem("filesystem") is None
+
+
+def test_the_longest_id_list_the_component_writes_is_read_back():
+    ids = ",".join(f"model.{'p' * 180}.m{i}" for i in range(10))
+    raised = DexComponentError(
+        "schedule_ambiguous_model", name="orders", line=4, ids=ids
+    )
+    assert f"ids={ids}" in str(raised)
+    assert refusal_from_line(str(raised)) == raised.message

@@ -174,7 +174,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 #: the start of what is taken, and nothing after it.
 _COMPONENT_ERROR = re.compile(
     r"(?:^|\\n)exmergo_dex_core\.orchestration_templates\.DexComponentError: "
-    r"(\[dex:[^\n]{0,4096})"
+    r"(\[dex:[^\n]{0,8192})"
 )
 _EXCEPTION_LINE = re.compile(
     r"^(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w*(?:Error|Exception)): "

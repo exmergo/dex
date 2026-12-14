@@ -833,10 +833,17 @@ def encode_refusal(code: str, params: Mapping[str, Any] | None = None) -> str:
     return "[" + " ".join(parts) + "]"
 
 
+#: The longest value a parameter of any kind can take (an ``ids`` list).
+_LONGEST_VALUE = 10 * 200 + 9
+
 #: The bracket: ``[dex:<code>`` and each ``<key>=<value>``, then the ``]``
-#: that a space or the end follows (an attribute path holds ``[0]``).
+#: that a space or the end follows (an attribute path holds ``[0]``). A value
+#: is read up to the longest any kind admits, so every parameter
+#: :func:`encode_refusal` writes is read back.
 _BRACKET = re.compile(
-    r"\[dex:([a-z_]{1,64})((?: [a-z_]{1,32}=[^\s\\'\"]{1,1024})*)\](?=\s|$)"
+    r"\[dex:([a-z_]{1,64})((?: [a-z_]{1,32}=[^\s\\'\"]{1,"
+    + str(_LONGEST_VALUE)
+    + r"})*)\](?=\s|$)"
 )
 
 
