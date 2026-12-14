@@ -141,10 +141,18 @@ from ..values_free import ResultMode
 from . import observation
 from .ejected import (
     Ownership,
+    PartitionGroup,
     Placement,
     build_jobs,
     materialization_args,
+    partition_groups,
+    partitioned_dbt_assets,
     placement,
+    refuse_partitions_with_selector,
+    selected_ids,
+    window_vars,
+    with_window,
+    without_partitioned,
 )
 from .reader import CheckTarget
 from .sensor import Diagnoser, diagnosis_sensor, sensor_name
@@ -679,12 +687,17 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
     def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:
         """The dbt arguments, with the held-out tests excluded from a run that
-        materializes (#1725): they run only in a ``jobs:`` entry's job."""
+        materializes (#1725): they run only in a ``jobs:`` entry's job; and a
+        partitioned run's window as the vars ``min_date`` and ``max_date``
+        (#1738)."""
 
-        return [
-            *super().get_cli_args(context),
-            *materialization_args(context, getattr(self, "_placement", None)),
-        ]
+        return with_window(
+            [
+                *super().get_cli_args(context),
+                *materialization_args(context, getattr(self, "_placement", None)),
+            ],
+            window_vars(context),
+        )
 
     def _stamp_commit(self, context: dg.AssetExecutionContext) -> None:
         if COMMIT_TAG in context.run.tags:
@@ -924,7 +937,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
         project = self._project_manager.get_project(state_path)
         manifest = validate_manifest(project.manifest_path)
         self._applied = self._apply(manifest, project)
-        definitions = super().build_defs_from_state(context, state_path)
+        definitions = self._partitioned_defs(context, state_path, project, manifest)
         self._placement: Placement = placement(definitions, manifest)
         self._jobs_built = build_jobs(
             self._schedule_file, manifest, self._placement, project=project
@@ -978,6 +991,85 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 schedules=[job.schedule for job in built],
             ),
         )
+
+    def _partitioned_defs(
+        self,
+        context: dg.ComponentLoadContext,
+        state_path: Path | None,
+        project: DbtProject,
+        manifest: Mapping[str, Any],
+    ) -> dg.Definitions:
+        """dagster-dbt's assets, with each model a ``partitions`` entry names
+        built apart (#1738): one dbt assets per grain and start, partitioned
+        in UTC and backfilled in a single run, the rest as dagster-dbt builds
+        them.
+
+        Dex's own build (``dev_build``) runs one selection in one run, which
+        Dagster refuses across partitioned and unpartitioned assets, so it
+        builds every model unpartitioned, as plain ``dbt build`` does, and
+        names the models whose partitions it did not exercise."""
+
+        from dagster_dbt.components.dbt_component_utils import (
+            _set_resolution_context,
+        )
+        from dagster_dbt.core.resource import DbtCliResource
+
+        selection = {
+            "select": self.select,
+            "exclude": self.exclude,
+            "selector": self.selector,
+        }
+        groups = partition_groups(
+            self._schedule_file, manifest, selected_ids(selection, project, manifest)
+        )
+        self._partition_groups: tuple[PartitionGroup, ...] = ()
+        self._partitions_not_exercised: tuple[str, ...] = ()
+        if not groups:
+            return super().build_defs_from_state(context, state_path)
+        if getattr(self, "_mode", DEPLOYMENT) == DEV_BUILD:
+            self._partitions_not_exercised = tuple(
+                sorted(u for group in groups for u in group.unique_ids)
+            )
+            build = getattr(self, "_dev_build", None)
+            if build is not None and hasattr(build.trace, "partitions_not_exercised"):
+                build.trace.partitions_not_exercised.extend(
+                    self._partitions_not_exercised
+                )
+            return super().build_defs_from_state(context, state_path)
+        refuse_partitions_with_selector(self.selector, groups)
+        self._partition_groups = groups
+        exclude = self.exclude
+        self.exclude = without_partitioned(exclude, groups)
+        try:
+            definitions = super().build_defs_from_state(context, state_path)
+        finally:
+            self.exclude = exclude
+        res_ctx = context.resolution_context
+
+        def run(run_context: dg.AssetExecutionContext) -> Iterator[Any]:
+            with _set_resolution_context(res_ctx):
+                yield from self.execute(
+                    context=run_context, dbt=DbtCliResource(project)
+                )
+
+        op_spec = self._get_op_spec(project)
+        partitioned = [
+            partitioned_dbt_assets(
+                group,
+                manifest=manifest,
+                project=project,
+                translator=self.translator,
+                name=op_spec.name,
+                exclude=exclude,
+                run=run,
+                pool=op_spec.pool,
+                # The component's own op tags, never the base assets' dbt
+                # selection tags: the group selects its own models.
+                op_tags=(self.op.tags if self.op is not None else None),
+            )
+            for group in groups
+        ]
+        return dg.Definitions.merge(definitions, dg.Definitions(assets=partitioned))
 
     def _observer(
         self, manifest: Mapping[str, Any], project: DbtProject | None

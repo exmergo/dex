@@ -24,6 +24,8 @@ an ``orchestration_yml`` edit (:mod:`.transform.orchestration_schedule_plan`).
 - a source with ``loaded_at_field``: ``observation``, with a ``probe``.
 - a source without one: no entry, and a note naming the cron its nearest
   consumer runs on.
+- ``partitions`` on an incremental model (#1738): carried onto its entry as
+  declared, whatever its trigger; the component builds it partitioned.
 
 **Deadlines.** The trigger keeps the deadline's minute and takes its days
 shifted when the lead crosses midnight (a 01:00 weekday deadline with a 2h lead
@@ -169,6 +171,9 @@ class ModelNode:
 
     name: str
     declared: tuple[Declared, ...] = ()
+    #: The declared ``partitions`` (#1738), its keys in the file's order
+    #: (``grain``, ``start``, ``column``), or ``None``.
+    partitions: tuple[tuple[str, str], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +241,7 @@ class Entry:
     cron: str | None = None
     tz: str | None = None
     freshness: tuple[tuple[str, str], ...] | None = None
+    partitions: tuple[tuple[str, str], ...] | None = None
     probe: tuple[tuple[str, str], ...] | None = None
     evidence: tuple[tuple[str, str], ...] = ()
     not_carried: tuple[str, ...] = ()
@@ -259,6 +265,8 @@ class Entry:
         if self.freshness is not None:
             out.append("  freshness:")
             out.extend(f"    {key}: {_scalar(value)}" for key, value in self.freshness)
+        if self.partitions is not None:
+            out.append(f"  partitions: {_flow(self.partitions)}")
         if self.probe is not None:
             out.append(f"  probe: {_flow(self.probe)}")
         if self.evidence:
@@ -278,6 +286,8 @@ class Entry:
             out["tz"] = self.tz
         if self.freshness is not None:
             out["freshness"] = dict(self.freshness)
+        if self.partitions is not None:
+            out["partitions"] = dict(self.partitions)
         if self.probe is not None:
             out["probe"] = dict(self.probe)
         out["evidence"] = dict(self.evidence)
@@ -595,6 +605,7 @@ def derive(
                 row["warnings"].extend(
                     _faster(name, plan, dropped[name], settings, entry.trigger)
                 )
+        entry.partitions = graph.models[name].partitions
         derivation.entries.append(entry)
         derivation.rows[entry.identity] = row
 

@@ -312,7 +312,7 @@ jobs:
 | `probe` | An `observation` source's probe: `rung` (`metadata`, `pruned` or `scan`) and the `column` it reads, which `pruned` and `scan` need. |
 | `evidence` | Where the entry came from: `declaration` (with its `field`, and a `basis` of `business` or `capture`), `default` or `consumer`. |
 | `not_carried` | Declaration fields the entry could not carry. |
-| `partitions` | Left out or null in this release. |
+| `partitions` | A model's only: `grain` (`day` or `hour`), `start` (a day, `YYYY-MM-DD`) and an optional `column`, the time column the window is cut on. The component builds the model as its own UTC-partitioned assets (see "Time partitions" below). |
 | `jobs` | Scheduled jobs of checks, each a `name`, `cron`, `tz` and dbt `select`ion (see "Scheduled checks" below). A name beginning with `__` (Dagster's own), two names differing only by case, an empty `select` and a `tz` not written as the IANA database lists it (`europe/rome`) are refused. |
 
 The file refuses to load, naming the entry (or the line, for a refusal made
@@ -327,7 +327,9 @@ the component defines no asset for a dbt source to carry a policy; `on_cron`
 without `cron` or `tz`; a
 `cron` on any other trigger; a `tz` on a `downstream` or `observation` entry; a
 zone that is not an IANA name; a `tz` on a source entry; `observation` without a `probe`, or a `probe` on
-anything else; a value for `partitions`; and any `{{` in the file, comments
+anything else; `partitions` on a source entry, a `grain` other than `day` or
+`hour`, a `start` that is not a calendar day written `YYYY-MM-DD`, or a key
+`partitions` does not read; and any `{{` in the file, comments
 included, since nothing renders it. Only structure refuses: whether a trigger
 reaches its window is judged at plan and at verify.
 `exmergo_dex_core.orchestration_schedule` is the reader, and needs no Dagster.
@@ -354,6 +356,7 @@ that writes `dex_schedule.yml` itself is not derived over
 | nothing, and nothing below declares one | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
 | a source with `loaded_at_field` (the table's, else the source's) | `trigger: observation` with `probe: {rung, column: <loaded_at_field>}` |
 | a source without one | no entry, and a note naming the cron its nearest consumer runs on |
+| a model's `partitions`, on a model dbt materializes `incremental` | `partitions: {grain, start, column}` on its entry, whatever its trigger |
 
 A model is named by its node id: a version by its label (`orders.v2`), each
 version its own entry. An ephemeral model, a seed and a snapshot have no entry
@@ -507,9 +510,8 @@ and each probe's cost is under `probe_cost.sources`.
 - **The rows, changed first.** Every row whose `status` is not `unchanged`
   comes first, then the unchanged ones; within each group, models before
   sources, each by name, so the order is the same whatever order the models
-  were read in. A row carries no `partitions`: the derivation writes none,
-  and the schedule reader refuses a non-null one, since time partitions are
-  not applied in this release.
+  were read in. A model row carries `partitions` where its model declares
+  them.
 - **Orphans** (`data.orchestration.orphans`). A model no trigger reaches,
   which only a hand edit (or a derivation that could not be written) leaves:
   the derivation gives every model an entry. A model is reached by an
@@ -787,6 +789,36 @@ What it applies to each model an entry names:
 
 An entry naming a model or source the manifest does not have refuses to load,
 naming it.
+
+**Time partitions** (#1738). Each model whose entry carries `partitions` is
+built apart from the rest of the project: one dbt assets per `grain` and
+`start`, its partitions UTC days (`DailyPartitionsDefinition`) or hours
+(`HourlyPartitionsDefinition`) from `start`'s midnight, with a single-run
+backfill policy. The rest of the project is the unpartitioned assets
+dagster-dbt builds, with those models excluded from its selection. A run of a
+partition, or of a range of them, runs dbt once and passes the window as the
+vars `min_date` (the window's first instant) and `max_date` (the first instant
+after it), in UTC: `YYYY-MM-DD` at a day grain, `YYYY-MM-DD HH:MM:SS` at an hour
+grain. A 90-day backfill is one run and one dbt invocation passed the 90 days;
+a one-day materialization passes that day and the next. Where the component's
+`cli_args` already pass `--vars`, the window is merged into them (its own keys
+win, with a warning naming any it overrides). A run with no partition (a job
+of checks, see "Scheduled checks") passes no window: one job holds checks of
+partitioned and unpartitioned assets alike.
+
+- An entry with `partitions` naming a model the manifest does not materialize
+  `incremental` refuses to load, naming the entry: a table or a view is
+  rebuilt whole by each run, so one partition's run would leave only that
+  partition.
+- A component that selects with a named dbt `selector` refuses to load where
+  an entry has `partitions`, since dbt takes no `exclude` beside a selector:
+  write the selection as `select` and `exclude`.
+- The model's SQL decides what a window builds. Declaring `partitions` does not
+  rewrite it: a model that reads neither var runs its own incremental filter on
+  every partition.
+- Not yet in this release: an unpartitioned model below a partitioned one waits
+  on all of its partitions (Dagster's default mapping), and a partitioned model
+  never built needs its first full refresh by hand.
 
 **Owners and groups** (#1752), on every node, whether an entry names it or not:
 
@@ -1231,6 +1263,14 @@ schedule-only plan's deliverables are undetermined. A change to the schedule's
 records keep the 4096-byte budget: unfinished models first, the rest cut and
 counted under `data.completion.elided`, the counts whole.
 
+**Partitioned models in `dev_build`.** Dagster runs one selection in one run
+only where every asset in it shares one partitions definition, so `dev_build`
+builds a model whose entry carries `partitions` unpartitioned, as plain `dbt
+build` builds it, with no window passed. The models it built so are listed
+under `data.completion.orchestration.partitions_not_exercised`: the build shows
+the model builds, not that a windowed run of it does. The plan's load check
+(`dg check defs`, in deployment mode) still loads the partitioned assets.
+
 **What it writes into the repository.** Only what a plain build writes: the
 build's artifact directory under `target/dex/`. `dex_schedule.graph.json`, the
 component's `.local_defs_state`, the rest of `target/` and `DAGSTER_HOME` are
@@ -1497,7 +1537,8 @@ diffs, hash pinning, stale-file protection and portability.
 ## Ejecting the component
 
 Some teams need run logic the component cannot express: another dbt command,
-partitions, a custom op, their own sensors. `dex transform orchestration eject`
+partitions other than a model's declared time partitions, a custom op, their
+own sensors. `dex transform orchestration eject`
 is the one-time way out (#1751). It stores one plan, applied with `dex
 transform apply <plan-id>`, that:
 
@@ -1525,7 +1566,9 @@ the scheduled-checks split (the held-out tests left out of each
 materialization, and each `jobs:` entry's job and schedule), the owners from
 `meta.owner` and the groups from folders, code references to each model's
 file in the repository (on unless `translation_settings` sets
-`enable_code_references: false`, the one translation setting it carries), the op named after the dbt project, the refusal
+`enable_code_references: false`, the one translation setting it carries), each
+`partitions` entry's model as its own partitioned assets with a single-run
+backfill and the window passed as `min_date` and `max_date` (#1738), the op named after the dbt project, the refusal
 of a dev target Dex builds into, read from `.dex/config.yml` where the module
 loads as well as the ones the eject read (and of a load naming no target), the
 `dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the

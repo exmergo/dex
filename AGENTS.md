@@ -625,7 +625,12 @@ keeps every entry edited by hand and reports it under
 `data.orchestration.divergences`, #1723, with the changed rows first, a model
 no trigger reaches under `data.orchestration.orphans`, a hand-kept trigger
 outside its freshness window as an `outside_window` divergence, and each
-observed source's probe priced under `data.orchestration.probe_cost`, #1724;
+observed source's probe priced under `data.orchestration.probe_cost`, #1724,
+and a model's declared `partitions` (`{grain: day | hour, start, column?}`,
+refused naming the field on a model not materialized `incremental` or with no
+`role: time` column, #1738) carried onto its entry, which the Dex component
+builds as its own UTC-partitioned assets backfilled in one run, passing the
+window to dbt as `min_date` and `max_date`, half-open;
 such a plan, and one carrying this
 kind, runs `dg check defs` on a copy of the tree it leaves before it is
 stored, is refused in the component's words where the location does not

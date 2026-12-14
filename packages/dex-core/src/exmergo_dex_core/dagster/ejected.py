@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import Any
 
 import dagster as dg
+import yaml
 from dagster_dbt import (
     DagsterDbtTranslator,
     DagsterDbtTranslatorSettings,
@@ -526,12 +527,14 @@ def run_dbt(
     where: "Placement | None" = None,
 ) -> Iterator[Any]:
     """`dbt build` for the selected assets, as the Dex component runs it: the
-    held-out tests excluded where the run materializes (#1725)."""
+    held-out tests excluded where the run materializes (#1725), and a
+    partitioned run's window passed as vars (#1738)."""
 
     stamp_commit(context, commit)
+    args = ["build", *materialization_args(context, where)]
     with job_environment(context.run_id):
         yield from dbt.cli(
-            ["build", *materialization_args(context, where)], context=context
+            with_window(args, window_vars(context)), context=context
         ).stream()
 
 
@@ -602,6 +605,247 @@ def selector_for_test(fqn: Any, name: Any = None) -> str:
     if leaf and not leaf.endswith(("]", "?")):
         written[-1] = f"{leaf[:-1]}[{leaf[-1]}]"
     return f"fqn:{'.'.join(written)},resource_type:test"
+
+
+# --- time partitions (#1738) ------------------------------------------------------
+
+#: The vars a partitioned run passes to dbt: the window's first instant, and the
+#: first instant after it, in UTC (`[min_date, max_date)`).
+WINDOW_VARS = ("min_date", "max_date")
+
+
+@dataclass(frozen=True)
+class PartitionGroup:
+    """The models one partitions definition covers: every `partitions` entry
+    of one grain and start. Each group is its own dbt assets, partitioned, and
+    backfilled in a single run."""
+
+    grain: str
+    start: str
+    unique_ids: tuple[str, ...]
+    #: The dbt selection reaching these models and nothing else.
+    select: str
+
+    @property
+    def suffix(self) -> str:
+        """What the group's op name ends with: `day_20260101`."""
+
+        return f"{self.grain}_{self.start.replace('-', '')}"
+
+    def definition(self) -> dg.PartitionsDefinition:
+        """One partition per UTC day or hour, from `start`'s midnight."""
+
+        if self.grain == "day":
+            return dg.DailyPartitionsDefinition(start_date=self.start, timezone="UTC")
+        return dg.HourlyPartitionsDefinition(
+            start_date=f"{self.start}-00:00", timezone="UTC"
+        )
+
+
+def selector_for_model(fqn: Any, name: Any = None) -> str:
+    """The dbt selector reaching the model whose fully qualified name is
+    `fqn` alone, written as :func:`selector_for_test` writes a test's."""
+
+    # A seed can share a model's fully qualified name: the resource type keeps
+    # the selection to the model.
+    return selector_for_test(fqn, name).rsplit(",", 1)[0] + ",resource_type:model"
+
+
+def partition_groups(
+    schedule: ScheduleFile,
+    manifest: Mapping[str, Any],
+    selected: "set[str] | None" = None,
+) -> tuple[PartitionGroup, ...]:
+    """The `partitions` entries of `schedule`, grouped by grain and start.
+
+    An entry naming a model dbt does not materialize `incremental` refuses
+    the load, naming the entry: a table or a view is rebuilt whole by every
+    run, so a run of one partition would leave only that partition. A model
+    outside `selected` (the component's own selection) is left out."""
+
+    models, _ = _index(manifest)
+    nodes = manifest.get("nodes") or {}
+    found: dict[tuple[str, str], list[str]] = {}
+    for entry in schedule.models():
+        if entry.partitions is None:
+            continue
+        unique_id = _model_id(models, entry)
+        config = nodes.get(unique_id, {}).get("config") or {}
+        materialized = config.get("materialized")
+        if materialized != "incremental":
+            raise ScheduleRefusedError(
+                f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) has "
+                f"partitions, and dbt materializes it as `{materialized}`; "
+                "partitions belong on an incremental model"
+            )
+        if selected is not None and unique_id not in selected:
+            continue
+        key = (entry.partitions.grain, entry.partitions.start)
+        found.setdefault(key, []).append(unique_id)
+    return tuple(
+        PartitionGroup(
+            grain=grain,
+            start=start,
+            unique_ids=tuple(sorted(ids)),
+            select=" ".join(
+                selector_for_model(nodes[u].get("fqn"), nodes[u].get("name"))
+                for u in sorted(ids)
+            ),
+        )
+        for (grain, start), ids in sorted(found.items())
+    )
+
+
+def selected_ids(
+    selection: Mapping[str, Any], project: Any, manifest: Mapping[str, Any]
+) -> set[str]:
+    """The unique ids the component's dbt selection attributes reach."""
+
+    from dagster_dbt.utils import select_unique_ids
+
+    return set(
+        select_unique_ids(
+            selection.get("select") or "fqn:*",
+            selection.get("exclude") or "",
+            selection.get("selector") or "",
+            project,
+            manifest,
+        )
+    )
+
+
+def refuse_partitions_with_selector(
+    selector: str | None, groups: tuple[PartitionGroup, ...]
+) -> None:
+    """A named dbt `selector` takes no `exclude` beside it, so the models a
+    `partitions` entry names cannot be taken out of it: refused, naming both."""
+
+    if selector and groups:
+        names = ", ".join(u.rsplit(".", 1)[-1] for g in groups for u in g.unique_ids)
+        raise ScheduleRefusedError(
+            f"{SCHEDULE_FILE}: partitions on {names} need the dbt selection written "
+            f"as `select` and `exclude`; the component names the selector "
+            f"'{selector}', which dbt takes no exclude beside"
+        )
+
+
+def without_partitioned(exclude: str | None, groups: tuple[PartitionGroup, ...]) -> str:
+    """`exclude` with every partitioned model added, for the assets that are
+    not partitioned."""
+
+    parts = [exclude] if exclude else []
+    parts.extend(group.select for group in groups)
+    return " ".join(parts)
+
+
+def window_vars(context: Any) -> dict[str, str] | None:
+    """The window a partitioned run builds, as dbt vars: `min_date` and
+    `max_date`, half-open, in UTC; `YYYY-MM-DD` at a day grain, `YYYY-MM-DD
+    HH:MM:SS` at an hour grain. `None` for a run with no partition."""
+
+    assets_def = getattr(context, "assets_def", None)
+    definition = getattr(assets_def, "partitions_def", None)
+    if not isinstance(definition, dg.TimeWindowPartitionsDefinition):
+        return None
+    if not (context.has_partition_key or context.has_partition_key_range):
+        return None
+    window = context.partition_time_window
+    fmt = "%Y-%m-%d" if definition.fmt == "%Y-%m-%d" else "%Y-%m-%d %H:%M:%S"
+    start = window.start.astimezone(UTC)
+    end = window.end.astimezone(UTC)
+    return {WINDOW_VARS[0]: start.strftime(fmt), WINDOW_VARS[1]: end.strftime(fmt)}
+
+
+def with_window(args: list[str], window: Mapping[str, str] | None) -> list[str]:
+    """dbt's arguments with the window's vars: merged into the last `--vars`
+    the arguments pass, which is the one dbt reads (the window's own keys
+    win), else added as one."""
+
+    if not window:
+        return list(args)
+    out = list(args)
+    for index in range(len(out) - 1, -1, -1):
+        arg = out[index]
+        if arg == "--vars" and index + 1 < len(out):
+            out[index + 1] = _merged_vars(out[index + 1], window)
+            return out
+        if arg.startswith("--vars="):
+            out[index] = "--vars=" + _merged_vars(arg[len("--vars=") :], window)
+            return out
+    return [*out, "--vars", json.dumps(dict(window), sort_keys=True)]
+
+
+def _merged_vars(text: str, window: Mapping[str, str]) -> str:
+    try:
+        existing = yaml.safe_load(text)
+    except yaml.YAMLError:
+        existing = None
+    if not isinstance(existing, dict):
+        raise ScheduleRefusedError(
+            "the dbt arguments pass --vars that are not a mapping, so the "
+            "partition window cannot be added to them"
+        )
+    clash = sorted(str(k) for k in window if k in existing and existing[k] != window[k])
+    if clash:
+        _LOG.warning(
+            "the dbt arguments set %s, which a partitioned run sets to its window",
+            ", ".join(clash),
+        )
+    merged = {**existing, **window}
+    if _text_keys(merged):
+        return json.dumps(merged, sort_keys=True, default=str)
+    # A key that is not text (`{1: one}`): JSON would turn it into text and
+    # sorting cannot order it, so it is written back as the YAML dbt reads.
+    return yaml.safe_dump(
+        merged, default_flow_style=True, sort_keys=False, width=1 << 30
+    ).strip()
+
+
+def _text_keys(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _text_keys(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_text_keys(v) for v in value)
+    return True
+
+
+def partitioned_dbt_assets(
+    group: PartitionGroup,
+    *,
+    manifest: Any,
+    project: Any,
+    translator: DagsterDbtTranslator,
+    name: str,
+    exclude: str | None,
+    run: Any,
+    pool: str | None = None,
+    op_tags: Mapping[str, Any] | None = None,
+) -> dg.AssetsDefinition:
+    """`group`'s models as their own dbt assets: partitioned by its
+    definition, backfilled in a single run (one dbt invocation for the whole
+    window), each run through `run(context)`, with the component's `pool` and
+    `op_tags`."""
+
+    from dagster_dbt import dbt_assets
+
+    @dbt_assets(
+        manifest=manifest,
+        project=project,
+        dagster_dbt_translator=translator,
+        select=group.select,
+        exclude=exclude or "",
+        name=re.sub(r"[^A-Za-z0-9_]+", "_", f"{name}_{group.suffix}"),
+        partitions_def=group.definition(),
+        backfill_policy=dg.BackfillPolicy.single_run(),
+        # The component's own op settings, as the rest of the project has
+        # them: its concurrency pool and its tags.
+        pool=pool,
+        op_tags=dict(op_tags) if op_tags else None,
+    )
+    def partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
+        yield from run(context)
+
+    return partitioned
 
 
 def _selects(selector: str, fqn: Any) -> bool:

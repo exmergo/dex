@@ -679,3 +679,38 @@ def test_every_selected_model_built_leaves_nothing_unfinished():
     )
     assert completion.unverified is None
     assert completion.outcome != "built_unverified"
+
+
+# --- partitions a dev build did not exercise (#1738) -------------------------------
+
+
+def _partitioned_record(names):
+    statuses = dict.fromkeys(names, "success")
+    run = _run(materialized=tuple(names), partitions_not_exercised=tuple(names))
+    return statuses, ob.completion_input(_orchestrated(names, run), _nodes(**statuses))
+
+
+def test_partitions_not_exercised_name_the_models_by_label():
+    statuses, record = _partitioned_record(["model.p.fct_events"])
+    completion = summarize_completion(_evidence(statuses), None, orchestration=record)
+    assert completion.orchestration.partitions_not_exercised == ["fct_events"]
+
+
+def test_long_partitioned_names_are_cut_to_fit_a_small_budget():
+    names = [
+        f"model.p.{'a_very_long_partitioned_model_name_' * 5}{i}" for i in range(5)
+    ]
+    statuses, record = _partitioned_record(names)
+    completion = summarize_completion(
+        _evidence(statuses), None, orchestration=record, budget=2048
+    )
+    assert completion.size() <= 2048
+    kept = completion.orchestration.partitions_not_exercised or []
+    assert completion.elided.get("orchestration.partitions_not_exercised", 0) == (
+        5 - len(kept)
+    )
+    # With room, all five stay named and nothing is counted as cut.
+    statuses, record = _partitioned_record([f"model.p.fct_{i}" for i in range(5)])
+    roomy = summarize_completion(_evidence(statuses), None, orchestration=record)
+    assert len(roomy.orchestration.partitions_not_exercised) == 5
+    assert "orchestration.partitions_not_exercised" not in roomy.elided
