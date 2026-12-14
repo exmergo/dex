@@ -93,6 +93,12 @@ __all__ = [
 #: The file's name in the orchestration project.
 SCHEDULE_FILE = "dex_schedule.yml"
 
+#: The shipped dbt macro a partitioned run reads whether its models' relations
+#: exist through, with `dbt run-operation`, before dbt builds (#1740). The plan
+#: that writes a `partitions` entry writes it into the project's macro paths
+#: where the project defines none.
+RELATIONS_MACRO = "dex_relations_exist"
+
 #: The one version this release reads.
 SCHEDULE_VERSION = 1
 

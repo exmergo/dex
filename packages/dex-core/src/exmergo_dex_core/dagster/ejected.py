@@ -69,6 +69,7 @@ from dagster_dbt import (
     DbtProject,
 )
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+from pydantic import Field
 
 from exmergo_dex_core.check_cadence import (
     TAG_EXCLUDE,
@@ -81,6 +82,7 @@ from exmergo_dex_core.check_cadence import (
 )
 from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.orchestration_schedule import (
+    RELATIONS_MACRO,
     SCHEDULE_FILE,
     Job,
     ScheduleEntry,
@@ -527,11 +529,12 @@ def run_dbt(
     where: "Placement | None" = None,
 ) -> Iterator[Any]:
     """`dbt build` for the selected assets, as the Dex component runs it: the
-    held-out tests excluded where the run materializes (#1725), and a
-    partitioned run's window passed as vars (#1738)."""
+    held-out tests excluded where the run materializes (#1725), a
+    partitioned run's window passed as vars (#1738), and `--full-refresh` where
+    its run config sets `full_refresh` (#1740)."""
 
     stamp_commit(context, commit)
-    args = ["build", *materialization_args(context, where)]
+    args = ["build", *materialization_args(context, where), *refresh_args(context)]
     with job_environment(context.run_id):
         yield from dbt.cli(
             with_window(args, window_vars(context)), context=context
@@ -809,6 +812,254 @@ def _text_keys(value: Any) -> bool:
     return True
 
 
+# --- the first full refresh (#1740) -----------------------------------------------
+
+#: What the macro's one answer line starts with: a JSON object holding a
+#: boolean for each unique id it was asked about.
+RELATIONS_MARKER = "DEX_RELATIONS_EXIST"
+
+#: The answer line, as a JSON log event's message carries it, or as a text
+#: log line does, after its colour codes and timestamp.
+_ANSWER = re.compile(
+    r"^(?:\x1b\[[0-9;]*m)*(?:\d\d:\d\d:\d\d(?:\.\d+)?\s+)?"
+    rf"{RELATIONS_MARKER} (\{{.*\}})\s*$"
+)
+
+
+class PartitionedRunRefusedError(DexError):
+    """A partitioned run refused before dbt runs: it would build what Dagster
+    does not record, or its models' relations could not be read."""
+
+
+class PartitionedRunConfig(dg.Config):
+    """The run config of a partitioned model's dbt assets (#1740)."""
+
+    full_refresh: bool = Field(
+        default=False,
+        description=(
+            "Run dbt with --full-refresh. Honoured only on a run whose partition "
+            "range is the definition's first through latest partition, since a "
+            "full refresh rebuilds the model's whole history."
+        ),
+    )
+
+
+def full_range(definition: dg.PartitionsDefinition) -> tuple[str, str] | None:
+    """The definition's first and latest partition, the latest read now (at
+    the run's start, before dbt runs), or None where it has none yet."""
+
+    first = definition.get_first_partition_key()
+    last = definition.get_last_partition_key()
+    if first is None or last is None:
+        return None
+    return first, last
+
+
+def range_text(keys: tuple[str, str]) -> str:
+    """A partition range as Dagster's launch dialog writes one: `first...last`."""
+
+    return f"{keys[0]}...{keys[1]}"
+
+
+def full_refresh_refusal(
+    selected: tuple[str, str], whole: tuple[str, str] | None
+) -> str | None:
+    """Why a run of `selected` with `full_refresh` is refused, or None where
+    the range is the whole definition (`whole`)."""
+
+    if whole is not None and selected == whole:
+        return None
+    wanted = (
+        f"the partition range {range_text(whole)}, the definition's first "
+        "through latest partition"
+        if whole is not None
+        else "the definition's whole range"
+    )
+    return (
+        f"full_refresh rebuilds the model's whole history, and this run selects "
+        f"the partitions {range_text(selected)}, so Dagster would record only "
+        f"those: launch it over {wanted}, or without full_refresh"
+    )
+
+
+def relations_macro_defined(manifest: Mapping[str, Any]) -> bool:
+    """Whether the manifest holds a macro named :data:`RELATIONS_MACRO`, in
+    whatever file it is written."""
+
+    return any(
+        isinstance(node, Mapping) and node.get("name") == RELATIONS_MACRO
+        for node in (manifest.get("macros") or {}).values()
+    )
+
+
+def read_relations(messages: Any, asked: list[str]) -> dict[str, bool]:
+    """The macro's answer among dbt's log `messages`: exactly one line
+    :data:`RELATIONS_MARKER` starts, holding a boolean for each unique id in
+    `asked` and nothing else. Any other answer refuses the run, and no line is
+    repeated, since it is the macro's text rather than Dex's."""
+
+    found: list[str] = []
+    for message in messages:
+        if not isinstance(message, str):
+            continue
+        for line in message.splitlines():
+            matched = _ANSWER.match(line.strip())
+            if matched:
+                found.append(matched.group(1))
+    problem: str | None = None
+    answer: Any = None
+    if len(found) != 1:
+        problem = "logged no answer" if not found else f"logged {len(found)} answers"
+    else:
+        try:
+            answer = json.loads(found[0])
+        except ValueError:
+            problem = "logged an answer that is not JSON"
+    if problem is None and not (
+        isinstance(answer, dict)
+        and set(answer) == set(asked)
+        and all(isinstance(value, bool) for value in answer.values())
+    ):
+        problem = (
+            f"did not answer true or false for each of the {len(asked)} model(s) "
+            "it was asked about, and nothing else"
+        )
+    if problem is not None:
+        raise PartitionedRunRefusedError(
+            f"the macro {RELATIONS_MACRO} {problem}, so whether the partitioned "
+            "models were ever built is unknown, and the run stops before dbt "
+            f"builds; the macro Dex ships logs one line, `{RELATIONS_MARKER} "
+            "<JSON object>`, and `dex transform macro "
+            f"{RELATIONS_MACRO}` shows how a project's copy differs from it"
+        )
+    return dict(answer)
+
+
+def _selected_models(context: Any, group: PartitionGroup) -> list[str]:
+    """The group's models the run materializes, by unique id."""
+
+    selected = set(context.selected_asset_keys or ())
+    ids = {
+        unique_id
+        for spec in context.assets_def.specs
+        if spec.key in selected
+        and isinstance(
+            unique_id := spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY), str
+        )
+    }
+    return sorted(ids & set(group.unique_ids))
+
+
+def _run_config(context: Any) -> Mapping[str, Any]:
+    """The run config of the step, as Dagster processed it."""
+
+    try:
+        config = context.op_execution_context.op_config
+    except Exception:  # a context with no op config
+        return {}
+    return config if isinstance(config, Mapping) else {}
+
+
+def refresh_args(context: Any) -> list[str]:
+    """`--full-refresh` for a partitioned run whose run config sets
+    `full_refresh` (:class:`PartitionedRunConfig`), and nothing for any other
+    run: the flag is no setting of the unpartitioned assets."""
+
+    if window_vars(context) is None:
+        return []
+    return ["--full-refresh"] if _run_config(context).get("full_refresh") else []
+
+
+def check_first_build(
+    context: Any,
+    group: PartitionGroup,
+    *,
+    full_refresh: bool,
+    manifest: Mapping[str, Any],
+    dbt: Any,
+) -> None:
+    """Refuse, before dbt builds, a partitioned run that would build history
+    Dagster does not record (#1740).
+
+    A run with no partition (a job of checks) or materializing nothing is left
+    alone. Otherwise:
+
+    - with `full_refresh`, a range other than the definition's first through
+      latest partition (the latest read at the run's start) is refused, naming
+      the range to select;
+    - the project must define :data:`RELATIONS_MACRO`, which `dbt
+      run-operation` runs over the selected models: it reads whether each
+      model's relation exists (`adapter.get_relation`, metadata only), and a
+      failure inside it refuses the run;
+    - a model whose relation does not exist refuses a run without
+      `full_refresh`, naming the flag and the whole range: dbt's first run of
+      an incremental model loads its whole history, while Dagster would record
+      only the partitions selected.
+    """
+
+    definition = getattr(context.assets_def, "partitions_def", None)
+    if window_vars(context) is None or definition is None:
+        return
+    models = _selected_models(context, group)
+    if not models:
+        return
+    whole = full_range(definition)
+    if full_refresh:
+        keys = context.partition_key_range
+        refused = full_refresh_refusal((keys.start, keys.end), whole)
+        if refused is not None:
+            raise PartitionedRunRefusedError(refused)
+    if not relations_macro_defined(manifest):
+        raise PartitionedRunRefusedError(
+            f"the dbt project defines no macro {RELATIONS_MACRO}, which a "
+            "partitioned run reads its models' relations through before dbt "
+            "builds: the `dex transform plan` that writes a `partitions` entry "
+            f"writes it, and `dex transform macro {RELATIONS_MACRO}` writes it "
+            "alone"
+        )
+    invocation = dbt.cli(
+        [
+            "run-operation",
+            RELATIONS_MACRO,
+            "--args",
+            json.dumps({"unique_ids": models}),
+            "--log-format",
+            "json",
+        ],
+        raise_on_error=False,
+    )
+    messages = [
+        ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
+        for event in invocation.stream_raw_events()
+    ]
+    if not invocation.is_successful():
+        raise PartitionedRunRefusedError(
+            f"dbt failed inside `dbt run-operation {RELATIONS_MACRO}`, so whether "
+            "the partitioned models were ever built is unknown, and the run stops "
+            "before dbt builds; dbt's own error is not repeated here, so run "
+            f"`dbt run-operation {RELATIONS_MACRO} --args "
+            f"'{json.dumps({'unique_ids': models})}'` on this target to read it"
+        )
+    exists = read_relations(messages, models)
+    missing = sorted(m for m in models if not exists[m])
+    if missing and not full_refresh:
+        names = ", ".join(m.rsplit(".", 1)[-1] for m in missing)
+        was = "was" if len(missing) == 1 else "were"
+        wanted = range_text(whole) if whole is not None else "the whole range"
+        raise PartitionedRunRefusedError(
+            f"{names} {was} never built (no relation on this target): dbt's first "
+            "run of an incremental model loads its whole history, while Dagster "
+            "would record only the partitions this run selects. Launch it once "
+            f"with the run config `full_refresh: true` over the partition range "
+            f"{wanted}, the definition's first through latest partition"
+        )
+    if missing:
+        context.log.info(
+            f"{len(missing)} partitioned model(s) never built: full_refresh over "
+            "the whole range builds them"
+        )
+
+
 def partitioned_dbt_assets(
     group: PartitionGroup,
     *,
@@ -818,15 +1069,22 @@ def partitioned_dbt_assets(
     name: str,
     exclude: str | None,
     run: Any,
+    dbt: Any,
     pool: str | None = None,
     op_tags: Mapping[str, Any] | None = None,
 ) -> dg.AssetsDefinition:
     """`group`'s models as their own dbt assets: partitioned by its
     definition, backfilled in a single run (one dbt invocation for the whole
     window), each run through `run(context)`, with the component's `pool` and
-    `op_tags`."""
+    `op_tags`.
+
+    Each run takes :class:`PartitionedRunConfig` as its run config and passes
+    :func:`check_first_build` first, which runs `dbt run-operation` through the
+    resource `dbt()` returns (#1740)."""
 
     from dagster_dbt import dbt_assets
+
+    read = manifest if isinstance(manifest, Mapping) else _manifest_of(manifest)
 
     @dbt_assets(
         manifest=manifest,
@@ -842,10 +1100,23 @@ def partitioned_dbt_assets(
         pool=pool,
         op_tags=dict(op_tags) if op_tags else None,
     )
-    def partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
+    def partitioned(
+        context: dg.AssetExecutionContext, config: PartitionedRunConfig
+    ) -> Iterator[Any]:
+        check_first_build(
+            context,
+            group,
+            full_refresh=config.full_refresh,
+            manifest=read,
+            dbt=dbt(),
+        )
         yield from run(context)
 
     return partitioned
+
+
+def _manifest_of(path: Any) -> Mapping[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def _selects(selector: str, fqn: Any) -> bool:

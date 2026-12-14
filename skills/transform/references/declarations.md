@@ -1862,6 +1862,16 @@ time partitions:
   Dex component builds as its own partitioned assets. Declaring it does not
   rewrite the model's SQL: a model that does not read the two vars still runs
   its own incremental filter on every partition.
+- **The first run.** dbt's first run of an incremental model loads its whole
+  history while the orchestrator records only the partitions selected, so a
+  partitioned Dagster run of a model never built fails before dbt, naming the
+  run config `full_refresh: true` and the range to select: the definition's
+  first through latest partition, the only range the flag is honoured on
+  (#1740). The run reads whether the model's relation exists with the shipped
+  macro `dex_relations_exist` (catalog metadata only), which the plan writing
+  the `partitions` entry into `dex_schedule.yml` adds to the project's macro
+  paths where the project defines none. A run with no partition, a job of
+  checks, reads no relation and takes no flag.
 
 `maintain semantic` reports a changed `partitions` as high-severity declaration
 drift. Nothing in `maintain verify` checks it.

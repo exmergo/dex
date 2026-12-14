@@ -966,9 +966,76 @@ partitioned and unpartitioned assets alike.
 - The model's SQL decides what a window builds. Declaring `partitions` does not
   rewrite it: a model that reads neither var runs its own incremental filter on
   every partition.
-- Not yet in this release: an unpartitioned model below a partitioned one waits
-  on all of its partitions (Dagster's default mapping), and a partitioned model
-  never built needs its first full refresh by hand.
+
+**An unpartitioned child of a partitioned model** (#1740). No partition
+mapping is written: the child's dependency keeps Dagster's default, which for
+an unpartitioned asset on a time-partitioned one is `AllPartitionMapping`
+(Dagster's `infer_partition_mapping`; dagster-dbt's
+`DagsterDbtTranslator.get_partition_mapping` returns `None`). The component
+relies on how Dagster's automation reads that dependency, and a contract test
+pins it on Dagster's own evaluator (`evaluate_automation_conditions`) over the
+component's own conditions:
+
+- a dependency condition holds where at least one partition of the dependency
+  matches (`AutomationCondition.all_deps_match`), and a parent's true
+  partitions mapped down to an unpartitioned child give the whole child
+  whenever any is true (`AssetGraphView.compute_mapped_subset`);
+- so an `on_cron` child, `on_cron(cron, tz) &
+  all_deps_blocking_checks_passed()`, is requested at the first tick after any
+  parent partition was materialized since the cron tick: the latest one, or an
+  older one a backfill re-ran. With nothing materialized since the tick it is
+  not requested;
+- a failing blocking check on the parent holds the child back, and a passing
+  one does not.
+
+The wait on partitions that never exist is real for a condition that reads
+missing partitions, such as `eager()`'s `~any_deps_missing()`; the component
+gives a model no such condition. A Dagster release that changes any of the
+three readings fails the contract test before it reaches a deployment.
+
+**The first full refresh** (#1740). dbt's first run of an incremental model
+runs its full program, with `is_incremental()` false, so it loads the whole
+history, while Dagster records only the partitions the run selected; a
+`--full-refresh` over a narrow range does the same. So each partitioned
+model's dbt assets take a run config of their own, `full_refresh` (default
+`false`), and every run that materializes a partition is checked before dbt
+builds:
+
+- **The flag.** `full_refresh: true` adds `--full-refresh` to the run's
+  `dbt build`. It is honoured only on a run whose partition range is the
+  partitions definition's first through latest partition, the latest read
+  when the run starts. A narrower range with the flag fails before any dbt
+  runs, naming the range it selected and the range to select
+  (`2026-01-01...2026-12-13`). The unpartitioned assets take no such run config,
+  and the rest of the project is not changed.
+- **A never-built model.** The run reads whether each of its selected models'
+  relations exists with one
+  `dbt run-operation dex_relations_exist --args '{unique_ids: [...]}'`, a
+  macro Dex ships over `adapter.get_relation`: catalog
+  metadata only, at the database, schema and alias the manifest resolved for
+  the model (a custom `generate_schema_name` included), with the adapter's own
+  case and quoting rules, the call dbt's own materialization reads the
+  relation by. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
+  <JSON object>`, holds a boolean for each model asked about and nothing else;
+  any other answer fails the run, and none of the macro's text is repeated. A
+  missing relation without the flag fails the run before dbt builds, naming
+  the flag and the whole range; with the flag over the whole range the run
+  goes on; a present relation runs as before. It costs one more dbt invocation
+  per partitioned run.
+- **dbt failing inside the read** (an adapter's approximate match on a relation
+  written in another case, say) fails the run before dbt builds, naming the
+  `dbt run-operation` command that shows dbt's error; dbt's own words are not
+  carried into Dagster.
+- **The macro.** The plan that writes a `partitions` entry into
+  `dex_schedule.yml` writes `dex_relations_exist` into the dbt project's macro
+  paths where the project defines none, as a plan writes a generated test's
+  macro; a copy the project already has, under any file name and however it
+  differs, is the project's, and `dex transform macro dex_relations_exist`
+  shows the difference. A partitioned run whose manifest holds no macro of
+  that name fails before any dbt, naming it, that plan, and
+  `dex transform macro dex_relations_exist`, which writes it alone.
+- A run with no partition (a job of checks) and a run materializing nothing
+  read no relation and pass no flag.
 
 **Owners and groups** (#1752), on every node, whether an entry names it or not:
 
@@ -1832,7 +1899,9 @@ materialization, and each `jobs:` entry's job and schedule), the owners from
 file in the repository (on unless `translation_settings` sets
 `enable_code_references: false`, the one translation setting it carries), each
 `partitions` entry's model as its own partitioned assets with a single-run
-backfill and the window passed as `min_date` and `max_date` (#1738), the op named after the dbt project, the refusal
+backfill and the window passed as `min_date` and `max_date` (#1738), with the
+first full refresh's `full_refresh` run config and the never-built check before
+dbt builds (#1740), the op named after the dbt project, the refusal
 of a dev target Dex builds into, read from `.dex/config.yml` where the module
 loads as well as the ones the eject read (and of a load naming no target), the
 `dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the

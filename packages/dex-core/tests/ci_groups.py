@@ -41,6 +41,7 @@ _COMPONENT = f"{_O}test_component.py"
 _SCHEDULED = f"{_O}test_scheduled_checks.py"
 _LOAD_CHECK = f"{_O}test_plan_load_check.py"
 _BY_TAG = f"{_O}test_exclude_by_tag.py"
+_FIRST_INPUTS = f"{_O}test_first_full_refresh_inputs.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
@@ -437,6 +438,37 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_O}test_dagster_incident_source.py",
     ),
     "orchestration-partitions": (f"{_O}test_partitions.py",),  # 134s
+    # Each partitioned run reads its relation first and the model's first full
+    # refresh runs once per module (#1740): the checks job and the dev builds
+    # run apart.
+    "orchestration-partitions-b": _cut(
+        f"{_O}test_partitions.py",
+        "test_a_job_of_checks_reaches_a_partitioned_asset_with_no_partition",
+        "test_a_dev_build_builds_the_model_unpartitioned_and_says_so",
+        "test_a_dev_build_not_selecting_the_model_names_no_partitions",
+    ),
+    # The first full refresh (#1740): real dbt runs, a whole range among them,
+    # cut so each group builds its variants once (not yet timed in CI).
+    "orchestration-first-full-refresh": (f"{_O}test_first_full_refresh.py",),
+    "orchestration-first-full-refresh-b": (
+        *_cut(
+            f"{_O}test_first_full_refresh.py",
+            "test_a_job_of_checks_reads_no_relation_and_passes_no_flag",
+        ),
+        *_cut(
+            f"{_O}test_eject.py",
+            "test_the_ejected_location_refuses_a_never_built_partitioned_run",
+        ),
+    ),
+    "orchestration-first-full-refresh-inputs": (_FIRST_INPUTS,),
+    "orchestration-first-full-refresh-inputs-b": _cut(
+        _FIRST_INPUTS,
+        "test_a_model_in_a_custom_schema_is_read_there",
+        "test_a_relation_written_in_another_case_is_read_as_dbt_reads_it",
+    ),
+    "orchestration-first-full-refresh-inputs-c": _cut(
+        _FIRST_INPUTS, "test_each_group_judges_the_range_on_its_own_definition"
+    ),
     # One cumulative story of thirteen runs and nine ticks: it cannot be cut,
     # so it runs alone (85s to 115s, and once 215s on 3.13).
     "orchestration-diagnosis": (f"{_O}test_diagnosis_sensor.py",),

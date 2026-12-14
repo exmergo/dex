@@ -376,3 +376,69 @@ def test_a_version_that_does_not_output_the_column_is_refused(tmp_path, monkeypa
     root = _per_version(tmp_path, monkeypatch, v2_sql=narrowed)
     with pytest.raises(DeclarationError, match=r"fct_orders\.v2.*'loaded_at'"):
         plan(root, declarations=[{"model": "fct_orders", "partitions": DAILY}])
+
+
+# --- the relation macro a partitioned run reads (#1740) -------------------------------
+
+MACRO = "dex_relations_exist"
+
+
+def _macro_paths(result) -> list[str]:
+    return [p for p in result.paths if p.endswith(f"{MACRO}.sql")]
+
+
+def _shipped() -> str:
+    from exmergo_dex_core.transform.scaffold import macro_edit
+
+    return macro_edit(MACRO, "macros").new_content or ""
+
+
+def test_the_plan_writing_partitions_writes_the_relations_macro(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    result = plan(root, declarations=[_declaration()])
+
+    assert SCHEDULE in result.paths
+    assert f"macros/{MACRO}.sql" in result.paths
+    apply(root, result.plan_id)
+    written = root / "analytics" / "macros" / f"{MACRO}.sql"
+    assert written.read_text(encoding="utf-8") == _shipped()
+    # Written once: the next plan finds it defined.
+    again = plan(root, declarations=[{**_declaration(), "description": "Orders."}])
+    assert _macro_paths(again) == []
+
+
+def test_a_schedule_without_partitions_writes_no_relations_macro(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    result = plan(
+        root,
+        declarations=[
+            {"model": "fct_orders", "columns": {"loaded_at": {"role": "time"}}}
+        ],
+    )
+    assert SCHEDULE in result.paths
+    assert _macro_paths(result) == []
+
+
+def test_the_macro_under_another_file_name_is_not_written_again(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    folder = root / "analytics" / "macros" / "ops"
+    folder.mkdir(parents=True)
+    (folder / "relation_reads.sql").write_text(_shipped(), encoding="utf-8")
+
+    result = plan(root, declarations=[_declaration()])
+
+    assert _macro_paths(result) == []
+
+
+def test_a_project_macro_of_the_name_is_left_as_it_is(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    folder = root / "analytics" / "macros"
+    folder.mkdir(parents=True)
+    own = "{% macro dex_relations_exist(unique_ids=[]) %}{% endmacro %}\n"
+    (folder / f"{MACRO}.sql").write_text(own, encoding="utf-8")
+
+    result = plan(root, declarations=[_declaration()])
+
+    assert _macro_paths(result) == []
+    apply(root, result.plan_id)
+    assert (folder / f"{MACRO}.sql").read_text(encoding="utf-8") == own

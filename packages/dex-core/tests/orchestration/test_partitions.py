@@ -8,8 +8,10 @@ pass.
 - A model whose schedule entry carries ``partitions`` is its own dbt assets,
   partitioned by day in UTC and backfilled in a single run; the rest of the
   project stays unpartitioned.
-- A 90-day backfill is one dbt invocation, passed the whole window as
+- A 90-day backfill is one dbt build, passed the whole window as
   ``min_date`` and ``max_date``; a one-day materialization passes that day.
+  Each partitioned run reads its relation first (#1740), so the model is built
+  once with ``full_refresh`` over the whole range before these runs.
 - ``partitions`` on a model dbt materializes as a table refuses the load,
   naming the entry.
 """
@@ -24,6 +26,8 @@ import pytest
 
 from .fixture import INCREMENTAL_MODEL, PARTITIONS_START, requires_orchestration
 from .harness import FixtureLoadError, load_definitions, materialize
+from .partition_runs import builds, relation_reads, whole_range
+from .partition_runs import run as run_range
 
 pytestmark = requires_orchestration
 
@@ -31,12 +35,17 @@ pytestmark = requires_orchestration
 @pytest.fixture(scope="module")
 def partitioned(built):
     """The ``partitioned`` variant, loaded, with the model's parent built on
-    the deployment's target so a partitioned run has rows to read."""
+    the deployment's target so a partitioned run has rows to read, and the
+    model's first full refresh run (#1740)."""
 
     fixture = built("partitioned")
     definitions = load_definitions(fixture)
     parent = materialize(definitions, ["stg_shipments"])
     assert parent.success
+    first, last = whole_range(definitions, INCREMENTAL_MODEL)
+    assert run_range(
+        definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
+    ).success
     return fixture, definitions
 
 
@@ -136,8 +145,9 @@ def test_a_90_day_backfill_is_one_dbt_invocation(
     result = _run(definitions, first.isoformat(), last.isoformat())
 
     assert result.success
-    assert len(started) == 1
-    assert _window(started[0]) == {
+    assert len(relation_reads(started)) == 1
+    (build,) = builds(started)
+    assert _window(build) == {
         "max_date": (last + timedelta(days=1)).isoformat(),
         "min_date": first.isoformat(),
     }
@@ -158,8 +168,8 @@ def test_one_day_passes_that_days_window(
     result = _run(definitions, "2026-03-05", "2026-03-05")
 
     assert result.success
-    assert len(started) == 1
-    assert _window(started[0]) == {"max_date": "2026-03-06", "min_date": "2026-03-05"}
+    (build,) = builds(started)
+    assert _window(build) == {"max_date": "2026-03-06", "min_date": "2026-03-05"}
 
 
 def test_an_unpartitioned_run_passes_no_window(
@@ -176,6 +186,7 @@ def test_an_unpartitioned_run_passes_no_window(
         result = job.execute_in_process(instance=instance, raise_on_error=False)
 
     assert result.success
+    # No relation is read for an unpartitioned run (#1740).
     assert len(started) == 1
     assert "--vars" not in started[0]
 
@@ -199,7 +210,10 @@ def test_a_job_of_checks_reaches_a_partitioned_asset_with_no_partition(
     fixture = built("partitioned_cadenced")
     definitions = load_definitions(fixture)
     assert materialize(definitions, ["stg_shipments"]).success
-    assert _run(definitions, "2026-03-05", "2026-03-05").success
+    first, last = whole_range(definitions, INCREMENTAL_MODEL)
+    assert run_range(
+        definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
+    ).success
     (name,) = (
         j.name for j in definitions.jobs or () if j.name.startswith("dex_scheduled")
     )

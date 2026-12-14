@@ -525,6 +525,10 @@ def plan(
     schedule = _derive_schedule(engine, edits, orchestration_edits)
     if schedule is not None and schedule.edit is not None:
         orchestration_edits = [*orchestration_edits, schedule.edit]
+    # The plan that writes a `partitions` entry writes the macro a partitioned
+    # run reads its models' relations through, where the project defines none
+    # (#1740).
+    edits = _with_relations_macro(engine, edits, orchestration_edits)
 
     orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
         engine, orchestration_edits
@@ -767,6 +771,51 @@ def _derive_schedule(
     return derive_schedule(
         engine, load_project(engine.project_dir()), edits, orchestration
     )
+
+
+def _with_relations_macro(
+    engine: DexEngine, edits: list[PlanEdit], orchestration: list[PlanEdit]
+) -> list[PlanEdit]:
+    """``edits`` plus the shipped ``dex_relations_exist`` macro (#1740), where
+    the plan writes the schedule file with a ``partitions`` entry and neither
+    the project nor the plan defines the macro. A project's own copy, however
+    it differs, is left alone, as a generated test's macro is:
+    ``transform macro dex_relations_exist`` reconciles it."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+    from .orchestration_edits import SCHEDULE_FILE, orchestration_surface
+
+    if not engine.config.orchestration.enabled or not _has_dbt_project(engine):
+        return edits
+    surface = orchestration_surface(engine.config, engine.require_repo_root("planning"))
+    if surface is None:
+        return edits
+    path = f"{surface.path}/{SCHEDULE_FILE}"
+    written = [
+        e.new_content
+        for e in orchestration
+        if e.path == path and e.op is EditOp.UPSERT and e.new_content is not None
+    ]
+    partitioned = False
+    for text in written:
+        try:
+            schedule = load_schedule(text)
+        except ScheduleFileError:
+            # A schedule the reader refuses is the plan's own refusal to make.
+            continue
+        partitioned = partitioned or any(
+            entry.partitions is not None for entry in schedule.models()
+        )
+    if not partitioned:
+        return edits
+    from ..dbt_project import load as load_project
+    from ..orchestration_schedule import RELATIONS_MACRO
+    from . import scaffold as scaffold_mod
+
+    view = load_project(engine.project_dir())
+    if scaffold_mod.defines_macro(view, edits, RELATIONS_MACRO):
+        return edits
+    return scaffold_mod.with_shipped_test(view, edits, RELATIONS_MACRO)
 
 
 def _check_code_location(

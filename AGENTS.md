@@ -630,7 +630,10 @@ and a model's declared `partitions` (`{grain: day | hour, start, column?}`,
 refused naming the field on a model not materialized `incremental` or with no
 `role: time` column, #1738) carried onto its entry, which the Dex component
 builds as its own UTC-partitioned assets backfilled in one run, passing the
-window to dbt as `min_date` and `max_date`, half-open;
+window to dbt as `min_date` and `max_date`, half-open, and refusing before dbt
+a never-built model's run without its `full_refresh` run config over the whole
+range, read through the shipped `dex_relations_exist` macro the plan writes
+beside a `partitions` entry where the project has none, #1740;
 such a plan, and one carrying this
 kind, runs `dg check defs` on a copy of the tree it leaves before it is
 stored, is refused in the component's words where the location does not

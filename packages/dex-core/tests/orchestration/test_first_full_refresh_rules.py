@@ -1,0 +1,352 @@
+"""The first full refresh's rule, read without dbt (#1740).
+
+:func:`~exmergo_dex_core.dagster.ejected.check_first_build` and what it reads,
+over a stand-in for Dagster's step context and for the dbt resource, so each
+branch is pinned without a warehouse. The orchestration fixture's
+``test_first_full_refresh.py`` and ``test_first_full_refresh_inputs.py`` run
+the same rule on real Dagster and real dbt.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+dg = pytest.importorskip("dagster")
+
+from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY  # noqa: E402
+
+from exmergo_dex_core.dagster.ejected import (  # noqa: E402
+    RELATIONS_MARKER,
+    PartitionedRunConfig,
+    PartitionedRunRefusedError,
+    PartitionGroup,
+    check_first_build,
+    full_range,
+    full_refresh_refusal,
+    read_relations,
+    refresh_args,
+    relations_macro_defined,
+)
+from exmergo_dex_core.errors import DexError  # noqa: E402
+from exmergo_dex_core.orchestration_schedule import RELATIONS_MACRO  # noqa: E402
+
+MODEL = "model.shop.fct_events"
+OTHER = "model.shop.fct_clicks"
+DAILY = dg.DailyPartitionsDefinition(start_date="2026-01-01", timezone="UTC")
+HOURLY = dg.HourlyPartitionsDefinition(start_date="2026-12-01-00:00", timezone="UTC")
+MANIFEST = {
+    "macros": {
+        "macro.shop.dex_relations_exist": {
+            "name": RELATIONS_MACRO,
+            "original_file_path": "macros/ops/relation_reads.sql",
+        }
+    }
+}
+
+
+def _answer(found: dict[str, bool]) -> str:
+    return f"{RELATIONS_MARKER} {json.dumps(found)}"
+
+
+# --- the answer line ---------------------------------------------------------------
+
+
+def test_the_answer_is_read_among_other_log_lines() -> None:
+    messages = [
+        "Running with dbt=1.12.5",
+        None,
+        f"reading relations; the answer line reads {RELATIONS_MARKER} {{}}",
+        _answer({MODEL: True, OTHER: False}),
+        "done",
+    ]
+    assert read_relations(messages, [MODEL, OTHER]) == {MODEL: True, OTHER: False}
+
+
+def test_a_text_log_lines_timestamp_is_read_past() -> None:
+    line = f"21:58:18  {_answer({MODEL: False})}"
+    assert read_relations([line], [MODEL]) == {MODEL: False}
+    coloured = f"\x1b[0m21:58:18.123  {_answer({MODEL: True})}"
+    assert read_relations([coloured], [MODEL]) == {MODEL: True}
+
+
+@pytest.mark.parametrize(
+    ("messages", "fragment"),
+    [
+        ([], "logged no answer"),
+        (["nothing here"], "logged no answer"),
+        ([_answer({MODEL: True}), _answer({MODEL: True})], "logged 2 answers"),
+        ([f"{RELATIONS_MARKER} {{not json}}"], "not JSON"),
+        ([_answer({})], "true or false for each"),
+        ([_answer({MODEL: "yes"})], "true or false for each"),
+        ([_answer({MODEL: True, OTHER: True})], "true or false for each"),
+        ([f"{RELATIONS_MARKER} [true]"], "logged no answer"),
+    ],
+)
+def test_any_other_answer_refuses_the_run(messages: list, fragment: str) -> None:
+    with pytest.raises(PartitionedRunRefusedError, match=fragment) as refused:
+        read_relations(messages, [MODEL])
+    # The macro's own text is never repeated.
+    assert "not json" not in str(refused.value)
+    assert "yes" not in str(refused.value)
+
+
+def test_every_refusal_is_a_dex_error() -> None:
+    assert issubclass(PartitionedRunRefusedError, DexError)
+
+
+# --- the range ---------------------------------------------------------------------
+
+
+def test_the_whole_range_is_the_first_through_the_latest_partition() -> None:
+    keys = DAILY.get_partition_keys()
+    assert full_range(DAILY) == (keys[0], keys[-1])
+    hours = HOURLY.get_partition_keys()
+    assert full_range(HOURLY) == (hours[0], hours[-1])
+    assert full_range(HOURLY)[0] == "2026-12-01-00:00"
+
+
+def test_a_definition_with_no_partition_yet_has_no_range() -> None:
+    future = dg.DailyPartitionsDefinition(start_date="2999-01-01", timezone="UTC")
+    assert full_range(future) is None
+    refused = full_refresh_refusal(("2999-01-01", "2999-01-01"), None)
+    assert refused is not None and "whole range" in refused
+
+
+@pytest.mark.parametrize("definition", [DAILY, HOURLY], ids=["day", "hour"])
+def test_only_the_whole_range_takes_the_flag(definition) -> None:
+    keys = definition.get_partition_keys()
+    whole = (keys[0], keys[-1])
+    assert full_refresh_refusal(whole, whole) is None
+    for selected in ((keys[0], keys[0]), (keys[-1], keys[-1]), (keys[0], keys[-2])):
+        refused = full_refresh_refusal(selected, whole)
+        assert refused is not None
+        assert f"{selected[0]}...{selected[1]}" in refused
+        assert f"{whole[0]}...{whole[1]}" in refused
+
+
+def test_two_groups_each_judge_by_their_own_definition() -> None:
+    daily, hourly = full_range(DAILY), full_range(HOURLY)
+    assert daily is not None and hourly is not None
+    assert full_refresh_refusal(hourly, hourly) is None
+    assert full_refresh_refusal(daily, daily) is None
+    assert full_refresh_refusal(daily, hourly) is not None
+
+
+# --- the macro ---------------------------------------------------------------------
+
+
+def test_the_macro_is_found_by_its_name_in_any_file() -> None:
+    assert relations_macro_defined(MANIFEST)
+    renamed = {"macros": {"macro.shop.other": {"name": "other"}}}
+    assert not relations_macro_defined(renamed)
+    assert not relations_macro_defined({})
+
+
+# --- the run -----------------------------------------------------------------------
+
+
+@dataclass
+class _Range:
+    start: str
+    end: str
+
+
+@dataclass
+class _Spec:
+    key: Any
+    metadata: dict[str, Any]
+
+
+@dataclass
+class _AssetsDef:
+    partitions_def: Any
+    specs: list[_Spec]
+
+
+@dataclass
+class _OpContext:
+    op_config: Any = None
+
+
+@dataclass
+class _Log:
+    lines: list[str] = field(default_factory=list)
+
+    def info(self, text: str) -> None:
+        self.lines.append(text)
+
+
+@dataclass
+class _Context:
+    """What :func:`check_first_build` and :func:`refresh_args` read of
+    Dagster's step context."""
+
+    assets_def: _AssetsDef
+    selected_asset_keys: set
+    keys: tuple[str, str] | None
+    config: Any = None
+    log: _Log = field(default_factory=_Log)
+
+    @property
+    def has_partition_key(self) -> bool:
+        return self.keys is not None and self.keys[0] == self.keys[1]
+
+    @property
+    def has_partition_key_range(self) -> bool:
+        return self.keys is not None
+
+    @property
+    def partition_key_range(self) -> _Range:
+        assert self.keys is not None
+        return _Range(*self.keys)
+
+    @property
+    def partition_time_window(self) -> Any:
+        assert self.keys is not None
+        definition = self.assets_def.partitions_def
+        start = definition.time_window_for_partition_key(self.keys[0]).start
+        end = definition.time_window_for_partition_key(self.keys[1]).end
+        return dg.TimeWindow(start, end)
+
+    @property
+    def op_execution_context(self) -> _OpContext:
+        return _OpContext(self.config)
+
+
+class _Event:
+    def __init__(self, msg: str) -> None:
+        self.raw_event = {"info": {"msg": msg}}
+
+
+class _Invocation:
+    def __init__(self, lines: list[str], ok: bool) -> None:
+        self._lines, self._ok = lines, ok
+
+    def stream_raw_events(self):
+        return (_Event(line) for line in self._lines)
+
+    def is_successful(self) -> bool:
+        return self._ok
+
+
+@dataclass
+class _Dbt:
+    """dbt, answering ``run-operation`` with ``lines``."""
+
+    lines: list[str]
+    ok: bool = True
+    calls: list[list[str]] = field(default_factory=list)
+
+    def cli(self, args, raise_on_error=True):
+        assert raise_on_error is False
+        self.calls.append(list(args))
+        return _Invocation(self.lines, self.ok)
+
+
+GROUP = PartitionGroup(grain="day", start="2026-01-01", unique_ids=(MODEL,), select="x")
+
+
+def _context(keys, *, definition=DAILY, selected=True, config=None) -> _Context:
+    key = dg.AssetKey("fct_events")
+    spec = _Spec(key=key, metadata={DAGSTER_DBT_UNIQUE_ID_METADATA_KEY: MODEL})
+    return _Context(
+        assets_def=_AssetsDef(partitions_def=definition, specs=[spec]),
+        selected_asset_keys={key} if selected else set(),
+        keys=keys,
+        config=config,
+    )
+
+
+def _check(context, dbt, *, full_refresh=False, manifest=MANIFEST) -> None:
+    check_first_build(
+        context, GROUP, full_refresh=full_refresh, manifest=manifest, dbt=dbt
+    )
+
+
+def test_a_run_with_no_partition_reads_nothing() -> None:
+    dbt = _Dbt([])
+    _check(_context(None), dbt, full_refresh=True, manifest={})
+    assert dbt.calls == []
+
+
+def test_a_run_of_checks_alone_reads_nothing() -> None:
+    dbt = _Dbt([])
+    _check(_context(("2026-03-05", "2026-03-05"), selected=False), dbt, manifest={})
+    assert dbt.calls == []
+
+
+def test_the_flag_over_a_narrow_range_is_refused_before_any_dbt() -> None:
+    dbt = _Dbt([_answer({MODEL: False})])
+    first, last = full_range(DAILY)
+    with pytest.raises(PartitionedRunRefusedError, match=f"{first}...{last}"):
+        _check(_context((last, last)), dbt, full_refresh=True)
+    assert dbt.calls == []
+
+
+def test_a_missing_macro_is_refused_before_any_dbt() -> None:
+    dbt = _Dbt([_answer({MODEL: True})])
+    with pytest.raises(PartitionedRunRefusedError, match=RELATIONS_MACRO) as refused:
+        _check(_context(("2026-03-05", "2026-03-05")), dbt, manifest={"macros": {}})
+    assert "dex transform plan" in str(refused.value)
+    assert dbt.calls == []
+
+
+def test_the_relation_read_is_one_run_operation_over_the_selected_models() -> None:
+    dbt = _Dbt([_answer({MODEL: True})])
+    _check(_context(("2026-03-05", "2026-03-05")), dbt)
+    (call,) = dbt.calls
+    assert call[:2] == ["run-operation", RELATIONS_MACRO]
+    assert json.loads(call[call.index("--args") + 1]) == {"unique_ids": [MODEL]}
+
+
+def test_dbt_failing_inside_the_read_refuses_the_run() -> None:
+    dbt = _Dbt(["Compilation Error: secret detail"], ok=False)
+    with pytest.raises(
+        PartitionedRunRefusedError, match="dbt failed inside"
+    ) as refused:
+        _check(_context(("2026-03-05", "2026-03-05")), dbt)
+    assert "secret detail" not in str(refused.value)
+
+
+def test_a_never_built_model_without_the_flag_is_refused_naming_it() -> None:
+    dbt = _Dbt([_answer({MODEL: False})])
+    first, last = full_range(DAILY)
+    with pytest.raises(PartitionedRunRefusedError) as refused:
+        _check(_context(("2026-03-05", "2026-03-05")), dbt)
+    message = str(refused.value)
+    assert "fct_events was never built" in message
+    assert "full_refresh: true" in message
+    assert f"{first}...{last}" in message
+
+
+def test_a_never_built_model_with_the_flag_over_the_whole_range_proceeds() -> None:
+    dbt = _Dbt([_answer({MODEL: False})])
+    _check(_context(full_range(DAILY)), dbt, full_refresh=True)
+    assert len(dbt.calls) == 1
+
+
+def test_a_built_model_proceeds_without_the_flag() -> None:
+    dbt = _Dbt([_answer({MODEL: True})])
+    _check(_context(("2026-03-05", "2026-03-05")), dbt)
+    assert len(dbt.calls) == 1
+
+
+# --- the flag reaching dbt ---------------------------------------------------------
+
+
+def test_the_flag_reaches_dbt_only_on_a_partitioned_run() -> None:
+    on = {"full_refresh": True}
+    assert refresh_args(_context(full_range(DAILY), config=on)) == ["--full-refresh"]
+    assert refresh_args(_context(full_range(DAILY), config={})) == []
+    assert refresh_args(_context(full_range(DAILY), config=None)) == []
+    # No partition (a job of checks): no flag, whatever the config says.
+    assert refresh_args(_context(None, config=on)) == []
+
+
+def test_the_run_config_defaults_to_no_refresh() -> None:
+    assert PartitionedRunConfig().full_refresh is False
+    assert PartitionedRunConfig(full_refresh=True).full_refresh is True

@@ -61,6 +61,13 @@ MACRO_ASSETS: dict[str, str] = {
         "or source; dry-run by default, refuses to run at all if any named "
         "relation is still a live model, seed, or snapshot"
     ),
+    "dex_relations_exist": (
+        "whether each named model's relation exists, from catalog metadata "
+        "(#1740): a partitioned Dagster run reads it with dbt run-operation "
+        "before dbt builds, and refuses a never-built model's run without "
+        "full_refresh over the whole range; the plan that writes a partitions "
+        "entry adds it where the project lacks it"
+    ),
     "dex_unique_combination": (
         "the generic test a declared composite grain renders (#1452): fails "
         "with the count of rows beyond the first of each grain value, never a "
@@ -223,6 +230,14 @@ def defines_test(view: DbtProjectView, edits: list[PlanEdit], name: str) -> bool
     is the project's, and ``transform macro <name>`` reconciles it."""
 
     return _defined(view, edits, "test", name)
+
+
+def defines_macro(view: DbtProjectView, edits: list[PlanEdit], name: str) -> bool:
+    """Whether the project or this plan already defines the macro ``name``
+    (``{% macro name(``), by the rule :func:`defines_test` reads a test by: in
+    whatever file it is written, and a differing copy is the project's."""
+
+    return _defined(view, edits, "macro", name)
 
 
 def _defined(
