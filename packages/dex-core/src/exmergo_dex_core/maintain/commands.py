@@ -2395,10 +2395,25 @@ def coverage(
     notes.extend(native_notes)
     elided = dict(inventory.elided)
     elided["declared_facts"] = declared["elided"]
+    # Which models the schedule reaches (#1755): the repository alone.
+    from .coverage_schedule import schedule_section
+
+    schedule, scheduled, schedule_elided, schedule_notes = schedule_section(
+        engine,
+        (label for label, _name, _tested in inventory.models.values()),
+        scoped=selector is not None,
+        full=full,
+    )
+    summary = inventory.summary
+    if scheduled is not None and summary is not None:
+        summary = {**summary, "models": {**summary["models"], "scheduled": scheduled}}
+    elided["schedule"] = schedule_elided
+    notes.extend(schedule_notes)
     return CoverageResult(
-        summary=inventory.summary,
+        summary=summary,
         scope=inventory.scope,
         sections=inventory.sections,
+        schedule=schedule,
         declarations={
             "summary": declared["summary"],
             "facts": declared["facts"],

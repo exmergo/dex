@@ -288,6 +288,10 @@ class CoverageResult(Result):
     #: fact, ``checked_by`` a dbt test, ``maintain verify``, both or nothing,
     #: and the tests whose claim names no declared fact (#1498).
     declarations: dict[str, Any] | None = None
+    #: Which models the schedule reaches (#1755): per model its trigger and
+    #: evidence and the ``on_cron`` entries that build it, orphans first; or,
+    #: where ``dex_schedule.yml`` was not read, ``status: not_read`` and why.
+    schedule: dict[str, Any] | None = None
     #: What ``--mutate`` refreshed (#1284): the models attempted, refreshed,
     #: refused, skipped, not run and left for the next run. ``None`` without
     #: ``--mutate``, so the key is absent rather than empty.
