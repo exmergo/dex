@@ -931,7 +931,9 @@ def _check(
 
     partitions = declaration.partitions or _retained_partitions(files, model)
     if partitions is not None:
-        governed = _check_partitions(declaration, partitions, files, sql_path, produced)
+        governed = _check_partitions(
+            declaration, partitions, files, sql_path, produced, cache, warnings
+        )
         if declaration.partitions is not None and window_targets is not None:
             # Only a partitions this declaration states is written into the
             # SQL; one the YAML already holds is left as it is (#1739).
@@ -951,6 +953,8 @@ def _check_partitions(
     files: Mapping[str, str],
     sql_path: str,
     produced: set[str] | None,
+    cache: Any = None,
+    warnings: list[str] | None = None,
 ) -> list[tuple[str, str, str]]:
     """Refuse a ``partitions`` (#1738) an orchestrator could not build: on a
     model dbt does not materialize ``incremental`` (a table or a view rebuilds
@@ -959,6 +963,9 @@ def _check_partitions(
     none named, or cut on a column the model does not output. Read as the plan
     leaves the files: the declaration's own ``partitions``, else the one the
     model's YAML already states, against the roles the declaration leaves.
+    An hour grain on a column whose type is known to be a date is refused too
+    (#1739): an hour's window compared with a date selects no row. Where the
+    type cannot be read, ``warnings`` says so.
 
     Returns ``(label, SQL path, time column)`` for each file it governs."""
 
@@ -989,8 +996,48 @@ def _check_partitions(
         column = _check_partition_column(
             model, which, partitions, declaration, files, times, outputs, path
         )
+        if getattr(partitions.grain, "value", partitions.grain) == "hour":
+            _check_hour_grain(model, which, label, path, column, files, cache, warnings)
         governed.append((label, path, column))
     return governed
+
+
+def _check_hour_grain(
+    model: str,
+    which: str,
+    label: str,
+    path: str,
+    column: str,
+    files: Mapping[str, str],
+    cache: Any,
+    warnings: list[str] | None,
+) -> None:
+    """Refuse hourly partitions cut on a date column (#1739): the window an
+    hour's run passes (``YYYY-MM-DD HH:MM:SS``) compared with a date reads as
+    that date, so every hour's window selects no row. Warn where the column's
+    type cannot be read."""
+
+    from .partition_window import time_column_type
+
+    data_type, evidence = time_column_type(files, label, path, column, cache)
+    if data_type is None:
+        if warnings is not None:
+            warnings.append(
+                f"'{model}'{which} declares partitions at an hour grain cut on "
+                f"'{column}', whose type dex could not read (no data_type in its "
+                "YAML, no cast in its SQL, no profile in the exploration cache); "
+                "on a date column every hour's window selects no row"
+            )
+        return
+    upper = data_type.upper()
+    if upper.startswith("DATE") and "TIME" not in upper:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions.grain `hour` cut on '{column}', "
+            f"a `{data_type}` column ({evidence}): an hour's window "
+            "(`YYYY-MM-DD HH:MM:SS`) compared with a date reads as that date, so "
+            "every hour's window selects no row; cut hourly partitions on a "
+            "timestamp column, or declare `grain: day`"
+        )
 
 
 def _check_partition_column(

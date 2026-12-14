@@ -26,6 +26,10 @@ was written.
   `delete+insert` with no `unique_key`. A strategy jinja decides is a warning,
   and so is `insert_overwrite` where it overwrites the whole table. Rows
   deleted upstream inside a window stay in the model.
+- `partitions` at an `hour` grain is refused on a time column known to be a
+  date (its YAML `data_type`, a cast in its SQL, or its profile): an hour's
+  window compared with a date selects no row. Where the type cannot be read,
+  the plan warns.
 - `transform test --scaffold` reads the three programs the rewrite leaves and
   writes a third test, `test_<model>_window`, with `overrides: vars:` passing a
   window and rows on both of its edges.

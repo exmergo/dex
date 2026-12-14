@@ -1192,3 +1192,90 @@ def test_a_nested_edit_on_an_unpartitioned_model_keeps_its_comparison_offer(
 
     assert result.refactor_comparison_offer is not None
     assert not any("held by the plan check" in note for note in result.notes)
+
+
+# --- an hour grain on a date column (#1739, ruled: refuse) ----------------------------
+
+
+def _cast_model(to: str) -> str:
+    return MODEL.replace(
+        "select event_id, kind, loaded_at",
+        f"select event_id, kind, cast(loaded_at as {to}) as loaded_at",
+    )
+
+
+def test_an_hour_grain_on_a_date_cast_is_refused_and_a_timestamp_plans(
+    events_repo: Path,
+):
+    _write_model(events_repo, _cast_model("date"))
+    with pytest.raises(DeclarationError, match=r"grain `hour` cut on 'loaded_at'"):
+        _plan(events_repo, declarations=[_declaration(grain="hour")])
+    # The same date column at a day grain plans: a day's window is a date.
+    assert _plan(events_repo, declarations=[_declaration()]).plan_id
+
+    _write_model(events_repo, _cast_model("timestamp"))
+    result = _plan(events_repo, declarations=[_declaration(grain="hour")])
+    assert result.plan_id
+    assert not any("could not read" in w for w in result.warnings)
+
+
+def test_an_hour_grain_on_a_yaml_date_is_refused_and_a_datetime_plans(
+    events_repo: Path,
+):
+    schema = events_repo / "proj" / "models" / "schema.yml"
+
+    def typed(data_type: str) -> None:
+        schema.write_text(
+            "version: 2\nmodels:\n  - name: fct_events\n    columns:\n"
+            f"      - name: loaded_at\n        data_type: {data_type}\n",
+            encoding="utf-8",
+        )
+
+    typed("date")
+    with pytest.raises(DeclarationError, match="its YAML data_type"):
+        _plan(events_repo, declarations=[_declaration(grain="hour")])
+    typed("datetime")
+    assert _plan(events_repo, declarations=[_declaration(grain="hour")]).plan_id
+
+
+def test_an_hour_grain_on_an_unread_type_is_a_warning(events_repo: Path):
+    hourly = _plan(events_repo, declarations=[_declaration(grain="hour")])
+    assert any("whose type dex could not read" in w for w in hourly.warnings)
+    daily = _plan(events_repo, declarations=[_declaration()])
+    assert not any("whose type dex could not read" in w for w in daily.warnings)
+
+
+def _cache(**relations: dict[str, str]) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        datasets=[
+            SimpleNamespace(
+                identifier=name,
+                columns=[
+                    SimpleNamespace(name=column, data_type=data_type)
+                    for column, data_type in columns.items()
+                ],
+            )
+            for name, columns in relations.items()
+        ]
+    )
+
+
+def test_the_time_columns_type_is_read_from_the_cache_too():
+    files = {"models/fct_events.sql": MODEL}
+    path = "models/fct_events.sql"
+
+    own = _cache(**{"main.fct_events": {"loaded_at": "DATE"}})
+    assert pw.time_column_type(files, "fct_events", path, "loaded_at", own)[0] == (
+        "DATE"
+    )
+    passed = _cache(**{"main.events": {"loaded_at": "TIMESTAMP"}})
+    found, evidence = pw.time_column_type(
+        files, "fct_events", path, "loaded_at", passed
+    )
+    assert found == "TIMESTAMP" and "events" in evidence
+    assert pw.time_column_type(files, "fct_events", path, "loaded_at", None) == (
+        None,
+        "",
+    )

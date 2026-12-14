@@ -1196,7 +1196,13 @@ def _declare(
         cache = None
         cache_note: str | None = None
         filtered = any(d.population and d.population.filters for d in parsed)
-        if filtered or monitor_gate is not None:
+        # An hour grain reads its time column's type from the cache (#1739).
+        hourly = any(
+            d.partitions is not None
+            and getattr(d.partitions.grain, "value", d.partitions.grain) == "hour"
+            for d in parsed
+        )
+        if filtered or hourly or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
             # An unreadable cache narrows the filter check to column names, and

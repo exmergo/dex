@@ -1158,6 +1158,121 @@ def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:
     return held
 
 
+def time_column_type(
+    files: Mapping[str, str],
+    label: str,
+    path: str,
+    column: str,
+    cache: Any = None,
+) -> tuple[str | None, str]:
+    """The type of the model's time ``column`` and where it was read, or
+    ``(None, "")``: its YAML ``data_type``, else a cast the model's full build
+    writes for it, else the exploration cache's profile of the model's own
+    relation, else of the one input a bare column passes through from."""
+
+    from .. import model_versions as mv
+
+    base, version = mv.split_label(label)
+    yaml_type = _yaml_data_type(files, base, version, column)
+    if yaml_type:
+        return yaml_type, "its YAML data_type"
+    sql = files.get(path) or ""
+    projection = _projection(sql, column)
+    if projection is not None:
+        from sqlglot import exp
+
+        inner = projection.this if isinstance(projection, exp.Alias) else projection
+        if isinstance(inner, (exp.Cast, exp.TryCast)) and inner.to is not None:
+            return inner.to.sql(), "the cast in its SQL"
+    if cache is not None:
+        found = _cached_type(cache, base, column)
+        if found:
+            return found, "the exploration cache's profile of the model"
+        if projection is not None:
+            from sqlglot import exp
+
+            from .test_scaffold import _find_inputs
+
+            inner = projection.this if isinstance(projection, exp.Alias) else projection
+            inputs = _find_inputs(sql)
+            if isinstance(inner, exp.Column) and len(inputs) == 1:
+                found = _cached_type(cache, inputs[0].name, inner.name)
+                if found:
+                    return found, f"the exploration cache's profile of {inputs[0].name}"
+    return None, ""
+
+
+def _yaml_data_type(
+    files: Mapping[str, str], model: str, version: str | None, column: str
+) -> str | None:
+    for path, text in sorted(files.items()):
+        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
+            continue
+        try:
+            parsed = yaml.safe_load(text)
+        except yaml.YAMLError:
+            continue
+        listed = parsed.get("models") if isinstance(parsed, dict) else None
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict) or entry.get("name") != model:
+                continue
+            blocks = [entry.get("columns")]
+            for item in entry.get("versions") or []:
+                if isinstance(item, dict) and str(item.get("v")) == str(version):
+                    blocks.insert(0, item.get("columns"))
+            for block in blocks:
+                for col in block if isinstance(block, list) else []:
+                    if (
+                        isinstance(col, dict)
+                        and str(col.get("name", "")).lower() == column.lower()
+                        and isinstance(col.get("data_type"), str)
+                    ):
+                        return col["data_type"]
+    return None
+
+
+def _projection(sql: str, column: str) -> Any:
+    """The outermost SELECT's projection named ``column`` in the model's full
+    build, or ``None`` where it cannot be read statically."""
+
+    import sqlglot
+    from sqlglot import exp
+
+    from .row_attribution import naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants
+
+    variants = _incremental_variants(sql)
+    program = variants.full if variants is not None else sql
+    try:
+        parsed = sqlglot.parse_one(
+            render_model_sql(program, naming_resolver), read="duckdb"
+        )
+    except Exception:  # unreadable statically: the type stays unknown
+        return None
+    while isinstance(parsed, exp.Subquery):
+        parsed = parsed.this
+    if not isinstance(parsed, exp.Select):
+        return None
+    for projection in parsed.expressions:
+        if (projection.alias_or_name or "").lower() == column.lower():
+            return projection
+    return None
+
+
+def _cached_type(cache: Any, relation: str, column: str) -> str | None:
+    from ..cache import match_identifier
+
+    datasets = getattr(cache, "datasets", None) or []
+    matches = match_identifier(relation, [d.identifier for d in datasets])
+    if len(matches) != 1:
+        return None
+    dataset = next(d for d in datasets if d.identifier == matches[0])
+    for profiled in dataset.columns:
+        if profiled.name.lower() == column.lower() and profiled.data_type:
+            return str(profiled.data_type)
+    return None
+
+
 def declared_project_vars(files: Mapping[str, str]) -> set[str]:
     """The window vars ``dbt_project.yml`` sets, which would take the window
     arm on a run that passes none."""

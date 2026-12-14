@@ -1848,6 +1848,13 @@ time partitions:
 - **Cut on the time column.** The model needs a column with role `time`, in
   this declaration or its YAML. With several, `column` names the one; a named
   column whose role is not `time` is refused.
+- **An hour grain needs a timestamp** (#1739). An hour's window
+  (`YYYY-MM-DD HH:MM:SS`) compared with a date reads as that date, so every
+  hour's window would select no row. `grain: hour` is refused where the time
+  column is known to be a date: its YAML `data_type`, a cast the model's SQL
+  writes for it, or the exploration cache's profile of the model (or of the
+  one input a bare column passes through from). Where none of them types it,
+  the plan warns.
 - **UTC, from `start`.** A partition is a UTC day or hour; the first begins at
   `start`'s midnight.
 - **What a run receives.** The orchestrator passes each run's window to dbt as
