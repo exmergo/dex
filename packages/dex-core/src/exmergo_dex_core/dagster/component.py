@@ -1090,6 +1090,12 @@ class DexDbtProjectComponent(DbtProjectComponent):
                     context=run_context, dbt=DbtCliResource(project)
                 )
 
+        def build_args(run_context: dg.AssetExecutionContext) -> list[str]:
+            # The run's own dbt arguments, whose --vars the relation read
+            # passes (#1740), resolved as the run resolves them.
+            with _set_resolution_context(res_ctx):
+                return self.get_cli_args(run_context)
+
         op_spec = self._get_op_spec(project)
         partitioned = [
             partitioned_dbt_assets(
@@ -1103,6 +1109,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 # The relation check's `dbt run-operation` (#1740), on the
                 # project and target the run builds with.
                 dbt=lambda: DbtCliResource(project),
+                build_args=build_args,
                 pool=op_spec.pool,
                 # The component's own op tags, never the base assets' dbt
                 # selection tags: the group selects its own models.

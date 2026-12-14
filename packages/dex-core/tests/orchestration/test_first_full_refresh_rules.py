@@ -10,6 +10,7 @@ the same rule on real Dagster and real dbt.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -282,7 +283,9 @@ def test_a_run_of_checks_alone_reads_nothing() -> None:
 def test_the_flag_over_a_narrow_range_is_refused_before_any_dbt() -> None:
     dbt = _Dbt([_answer({MODEL: False})])
     first, last = full_range(DAILY)
-    with pytest.raises(PartitionedRunRefusedError, match=f"{first}...{last}"):
+    with pytest.raises(
+        PartitionedRunRefusedError, match=re.escape(f"{first}...{last}")
+    ):
         _check(_context((last, last)), dbt, full_refresh=True)
     assert dbt.calls == []
 
@@ -350,3 +353,138 @@ def test_the_flag_reaches_dbt_only_on_a_partitioned_run() -> None:
 def test_the_run_config_defaults_to_no_refresh() -> None:
     assert PartitionedRunConfig().full_refresh is False
     assert PartitionedRunConfig(full_refresh=True).full_refresh is True
+
+
+# --- what the review asked of the rule ---------------------------------------------
+
+
+def test_latest_is_read_at_the_runs_start_not_the_steps() -> None:
+    """A run created before a partition boundary and started after it is
+    judged on the range it was launched over."""
+
+    from datetime import UTC, datetime
+
+    created = datetime(2026, 3, 5, 23, 59, 50, tzinfo=UTC)
+    assert full_range(DAILY, created) == ("2026-01-01", "2026-03-04")
+    hourly = dg.HourlyPartitionsDefinition(
+        start_date="2026-03-05-00:00", timezone="UTC"
+    )
+    assert full_range(hourly, datetime(2026, 3, 5, 10, 59, 50, tzinfo=UTC)) == (
+        "2026-03-05-00:00",
+        "2026-03-05-09:00",
+    )
+
+
+def test_the_runs_start_is_read_from_dagsters_run_record() -> None:
+    from datetime import UTC, datetime
+
+    from exmergo_dex_core.dagster.ejected import run_started
+
+    created = datetime(2026, 3, 5, 23, 59, 50)
+
+    class _Record:
+        create_timestamp = created
+
+    class _Instance:
+        def get_run_record_by_id(self, run_id):
+            assert run_id == "r1"
+            return _Record()
+
+    class _Run:
+        run_id = "r1"
+
+    class _WithRecord:
+        instance = _Instance()
+        run = _Run()
+
+    assert run_started(_WithRecord()) == created.replace(tzinfo=UTC)
+    # No record to read: the clock, as before.
+    assert run_started(object()) is None
+
+
+def test_the_read_passes_the_builds_vars_and_reads_at_info() -> None:
+    dbt = _Dbt([_answer({MODEL: True})])
+    check_first_build(
+        _context(("2026-03-05", "2026-03-05")),
+        GROUP,
+        full_refresh=False,
+        manifest=MANIFEST,
+        dbt=dbt,
+        build_vars=["--vars", '{"region": "emea"}'],
+    )
+    (call,) = dbt.calls
+    assert call[call.index("--vars") + 1] == '{"region": "emea"}'
+    assert call[call.index("--log-level") + 1] == "info"
+    assert "--no-quiet" in call
+
+
+def test_the_builds_last_vars_are_the_ones_passed() -> None:
+    from exmergo_dex_core.dagster.ejected import vars_args
+
+    assert vars_args(["build", "--vars", "{a: 1}", "--vars", "{b: 2}"]) == [
+        "--vars",
+        "{b: 2}",
+    ]
+    assert vars_args(["build", "--vars={c: 3}"]) == ["--vars", "{c: 3}"]
+    assert vars_args(["build"]) == []
+
+
+def test_a_never_built_version_is_named_by_its_label() -> None:
+    versioned = "model.shop.fct_events.v2"
+    manifest = {
+        **MANIFEST,
+        "nodes": {versioned: {"name": "fct_events", "version": 2}},
+    }
+    group = PartitionGroup(
+        grain="day", start="2026-01-01", unique_ids=(versioned,), select="x"
+    )
+    key = dg.AssetKey("fct_events_v2")
+    context = _Context(
+        assets_def=_AssetsDef(
+            partitions_def=DAILY,
+            specs=[
+                _Spec(key=key, metadata={DAGSTER_DBT_UNIQUE_ID_METADATA_KEY: versioned})
+            ],
+        ),
+        selected_asset_keys={key},
+        keys=("2026-03-05", "2026-03-05"),
+    )
+    with pytest.raises(PartitionedRunRefusedError, match=r"fct_events\.v2 was never"):
+        check_first_build(
+            context,
+            group,
+            full_refresh=False,
+            manifest=manifest,
+            dbt=_Dbt([_answer({versioned: False})]),
+        )
+
+
+def test_a_run_queued_past_midnight_keeps_its_launched_range() -> None:
+    """The whole range as it stood when the run was created takes the flag,
+    though a partition boundary passed before the step started."""
+
+    from datetime import UTC, datetime
+
+    created = datetime(2026, 3, 5, 23, 59, 50, tzinfo=UTC)
+
+    class _Record:
+        create_timestamp = created
+
+    class _Instance:
+        def get_run_record_by_id(self, run_id):
+            return _Record()
+
+    class _Run:
+        run_id = "r1"
+
+    context = _context(("2026-01-01", "2026-03-04"))
+    context.instance = _Instance()  # type: ignore[attr-defined]
+    context.run = _Run()  # type: ignore[attr-defined]
+    dbt = _Dbt([_answer({MODEL: False})])
+    _check(context, dbt, full_refresh=True)
+    assert len(dbt.calls) == 1
+    # Read on today's clock instead, the same range is refused.
+    with pytest.raises(
+        PartitionedRunRefusedError, match=re.escape("2026-01-01...2026-03-04")
+    ):
+        _check(_context(("2026-01-01", "2026-03-04")), _Dbt([]), full_refresh=True)

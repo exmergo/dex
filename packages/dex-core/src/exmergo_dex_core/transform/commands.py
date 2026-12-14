@@ -812,10 +812,11 @@ def _with_relations_macro(
     from ..orchestration_schedule import RELATIONS_MACRO
     from . import scaffold as scaffold_mod
 
-    view = load_project(engine.project_dir())
-    if scaffold_mod.defines_macro(view, edits, RELATIONS_MACRO):
-        return edits
-    return scaffold_mod.with_shipped_test(view, edits, RELATIONS_MACRO)
+    # Each definition is written only where no file dbt reads defines it, so
+    # a copy the project holds, under any file name, keeps every byte.
+    return scaffold_mod.with_shipped_test(
+        load_project(engine.project_dir()), edits, RELATIONS_MACRO
+    )
 
 
 def _check_code_location(

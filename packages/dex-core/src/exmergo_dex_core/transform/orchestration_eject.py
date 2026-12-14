@@ -878,6 +878,7 @@ def defs() -> dg.Definitions:
                 exclude=SELECTION.get("exclude"),
                 run=run_partitioned,
                 dbt=lambda: DbtCliResource(project_dir=DBT_PROJECT),
+                build_args=lambda context: with_window(["build"], window_vars(context)),
             )
             for group in groups
         ),

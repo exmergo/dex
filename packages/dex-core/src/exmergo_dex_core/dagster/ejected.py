@@ -844,12 +844,15 @@ class PartitionedRunConfig(dg.Config):
     )
 
 
-def full_range(definition: dg.PartitionsDefinition) -> tuple[str, str] | None:
-    """The definition's first and latest partition, the latest read now (at
-    the run's start, before dbt runs), or None where it has none yet."""
+def full_range(
+    definition: dg.PartitionsDefinition, at: datetime | None = None
+) -> tuple[str, str] | None:
+    """The definition's first and latest partition, the latest read at `at`
+    (the run's start; now where it is None), or None where it has none yet."""
 
-    first = definition.get_first_partition_key()
-    last = definition.get_last_partition_key()
+    with dg.partition_loading_context(effective_dt=at):
+        first = definition.get_first_partition_key()
+        last = definition.get_last_partition_key()
     if first is None or last is None:
         return None
     return first, last
@@ -950,6 +953,43 @@ def _selected_models(context: Any, group: PartitionGroup) -> list[str]:
     return sorted(ids & set(group.unique_ids))
 
 
+def run_started(context: Any) -> datetime | None:
+    """When the run was created, as Dagster recorded it: the moment "latest"
+    is read at, so a run queued past a partition boundary is judged on the
+    range it was launched over. None where the instance holds no record."""
+
+    try:
+        record = context.instance.get_run_record_by_id(context.run.run_id)
+    except Exception:  # a context with no instance or run record
+        return None
+    created = getattr(record, "create_timestamp", None)
+    if not isinstance(created, datetime):
+        return None
+    return created if created.tzinfo is not None else created.replace(tzinfo=UTC)
+
+
+def model_label(manifest: Mapping[str, Any], unique_id: str) -> str:
+    """A model as a person names it: `name`, or `name.v2` for one version."""
+
+    node = (manifest.get("nodes") or {}).get(unique_id) or {}
+    name = node.get("name") or unique_id.rsplit(".", 1)[-1]
+    version = node.get("version")
+    return f"{name}.v{version}" if version is not None else str(name)
+
+
+def vars_args(args: list[str]) -> list[str]:
+    """The last `--vars` dbt arguments pass, the one dbt reads, as
+    `["--vars", <text>]`, or nothing."""
+
+    for index in range(len(args) - 1, -1, -1):
+        arg = args[index]
+        if arg == "--vars" and index + 1 < len(args):
+            return ["--vars", args[index + 1]]
+        if arg.startswith("--vars="):
+            return ["--vars", arg[len("--vars=") :]]
+    return []
+
+
 def _run_config(context: Any) -> Mapping[str, Any]:
     """The run config of the step, as Dagster processed it."""
 
@@ -977,6 +1017,7 @@ def check_first_build(
     full_refresh: bool,
     manifest: Mapping[str, Any],
     dbt: Any,
+    build_vars: list[str] | None = None,
 ) -> None:
     """Refuse, before dbt builds, a partitioned run that would build history
     Dagster does not record (#1740).
@@ -989,8 +1030,11 @@ def check_first_build(
       the range to select;
     - the project must define :data:`RELATIONS_MACRO`, which `dbt
       run-operation` runs over the selected models: it reads whether each
-      model's relation exists (`adapter.get_relation`, metadata only), and a
-      failure inside it refuses the run;
+      model's relation exists (`adapter.get_relation`, metadata only), with
+      the `--vars` the build passes (`build_vars`) so a var a project's
+      `generate_schema_name` reads resolves as the build's does, at info log
+      level whatever the environment sets; a failure inside it refuses the
+      run;
     - a model whose relation does not exist refuses a run without
       `full_refresh`, naming the flag and the whole range: dbt's first run of
       an incremental model loads its whole history, while Dagster would record
@@ -1003,7 +1047,7 @@ def check_first_build(
     models = _selected_models(context, group)
     if not models:
         return
-    whole = full_range(definition)
+    whole = full_range(definition, run_started(context))
     if full_refresh:
         keys = context.partition_key_range
         refused = full_refresh_refusal((keys.start, keys.end), whole)
@@ -1023,8 +1067,14 @@ def check_first_build(
             RELATIONS_MACRO,
             "--args",
             json.dumps({"unique_ids": models}),
+            *(build_vars or []),
+            # The answer is an info log line: read at info, whatever
+            # DBT_LOG_LEVEL or DBT_QUIET the deployment sets.
             "--log-format",
             "json",
+            "--log-level",
+            "info",
+            "--no-quiet",
         ],
         raise_on_error=False,
     )
@@ -1043,7 +1093,7 @@ def check_first_build(
     exists = read_relations(messages, models)
     missing = sorted(m for m in models if not exists[m])
     if missing and not full_refresh:
-        names = ", ".join(m.rsplit(".", 1)[-1] for m in missing)
+        names = ", ".join(model_label(manifest, m) for m in missing)
         was = "was" if len(missing) == 1 else "were"
         wanted = range_text(whole) if whole is not None else "the whole range"
         raise PartitionedRunRefusedError(
@@ -1070,6 +1120,7 @@ def partitioned_dbt_assets(
     exclude: str | None,
     run: Any,
     dbt: Any,
+    build_args: Any = None,
     pool: str | None = None,
     op_tags: Mapping[str, Any] | None = None,
 ) -> dg.AssetsDefinition:
@@ -1080,7 +1131,8 @@ def partitioned_dbt_assets(
 
     Each run takes :class:`PartitionedRunConfig` as its run config and passes
     :func:`check_first_build` first, which runs `dbt run-operation` through the
-    resource `dbt()` returns (#1740)."""
+    resource `dbt()` returns, with the `--vars` of the arguments
+    `build_args(context)` gives the run's `dbt build` (#1740)."""
 
     from dagster_dbt import dbt_assets
 
@@ -1109,6 +1161,7 @@ def partitioned_dbt_assets(
             full_refresh=config.full_refresh,
             manifest=read,
             dbt=dbt(),
+            build_vars=vars_args(list(build_args(context))) if build_args else None,
         )
         yield from run(context)
 

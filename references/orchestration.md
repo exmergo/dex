@@ -1003,8 +1003,9 @@ builds:
 
 - **The flag.** `full_refresh: true` adds `--full-refresh` to the run's
   `dbt build`. It is honoured only on a run whose partition range is the
-  partitions definition's first through latest partition, the latest read
-  when the run starts. A narrower range with the flag fails before any dbt
+  partitions definition's first through latest partition, the latest read at
+  the moment Dagster created the run, so a run queued past a partition
+  boundary keeps the range it was launched over. A narrower range with the flag fails before any dbt
   runs, naming the range it selected and the range to select
   (`2026-01-01...2026-12-13`). The unpartitioned assets take no such run config,
   and the rest of the project is not changed.
@@ -1015,7 +1016,10 @@ builds:
   metadata only, at the database, schema and alias the manifest resolved for
   the model (a custom `generate_schema_name` included), with the adapter's own
   case and quoting rules, the call dbt's own materialization reads the
-  relation by. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
+  relation by. It passes the `--vars` the run's `dbt build` passes, so a var a
+  project's `generate_schema_name` reads resolves as the build's does, and it
+  runs at info log level whatever `DBT_LOG_LEVEL` or `DBT_QUIET` the
+  deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
   <JSON object>`, holds a boolean for each model asked about and nothing else;
   any other answer fails the run, and none of the macro's text is repeated. A
   missing relation without the flag fails the run before dbt builds, naming

@@ -232,14 +232,6 @@ def defines_test(view: DbtProjectView, edits: list[PlanEdit], name: str) -> bool
     return _defined(view, edits, "test", name)
 
 
-def defines_macro(view: DbtProjectView, edits: list[PlanEdit], name: str) -> bool:
-    """Whether the project or this plan already defines the macro ``name``
-    (``{% macro name(``), by the rule :func:`defines_test` reads a test by: in
-    whatever file it is written, and a differing copy is the project's."""
-
-    return _defined(view, edits, "macro", name)
-
-
 def _defined(
     view: DbtProjectView, edits: list[PlanEdit], keyword: str, name: str
 ) -> bool:
