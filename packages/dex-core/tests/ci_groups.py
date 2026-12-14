@@ -408,6 +408,11 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_a_tag_moved_between_data_tests_folders_is_refused_where_it_makes_a_case",
         "test_the_same_move_to_a_folder_holding_no_test_makes_no_case",
     ),
+    "orchestration-exclude-by-tag-g": _cut(
+        _BY_TAG,
+        "test_a_case_new_on_the_components_target_is_refused_though_dev_had_it",
+        "test_a_case_standing_on_the_components_target_alone_stays_a_note",
+    ),
     "orchestration-exclude-by-tag-c": _cut(  # the per-test form
         _BY_TAG,
         "test_the_per_test_form_over_200_still_runs_them_as_main_does",

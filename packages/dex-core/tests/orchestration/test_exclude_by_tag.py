@@ -545,6 +545,79 @@ def test_the_same_move_to_a_folder_holding_no_test_makes_no_case(by_tag, tmp_pat
     assert not [c for c in report["cases"] if c["unique_id"].endswith(".in_b")]
 
 
+#: A folder tag ``dbt_project.yml`` renders for the target dbt parses for:
+#: dex_scheduled on ``target`` alone, dex_every_run elsewhere. dbt renders no
+#: template in a test's own tags, but it renders ``dbt_project.yml``.
+def _scheduled_on(target: str) -> str:
+    return (
+        f"{{{{ 'dex_scheduled' if target.name == '{target}' else 'dex_every_run' }}}}"
+    )
+
+
+def _marts_tests(fixture: OrchestrationFixture, tags) -> PlanEdit:
+    """``dbt_project.yml`` giving the data tests under ``models/marts`` the
+    folder tags ``tags``."""
+
+    path = fixture.dbt_dir / "dbt_project.yml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["data_tests"] = {PROJECT_NAME: {"marts": {"+tags": tags}}}
+    return PlanEdit(
+        path="dbt_project.yml",
+        new_content=yaml.safe_dump(document, sort_keys=False),
+        kind=EditKind.PROJECT_YML,
+    )
+
+
+def _every_run_child(fixture: OrchestrationFixture, folder_tags) -> None:
+    """Before the plan: ``child_every_run`` carries dex_every_run itself, and
+    the marts folder's tags are ``folder_tags``."""
+
+    path = fixture.dbt_dir / "models" / "marts" / f"_{CHILD_MODEL}.yml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    (model,) = document["models"]
+    for test in model["data_tests"]:
+        if isinstance(test, dict) and test.get("always", {}).get("name") == CHILD_TEST:
+            test["always"]["config"]["tags"] = ["dex_every_run"]
+    path.write_text("version: 2\n\n" + yaml.safe_dump(document), encoding="utf-8")
+    standing = _marts_tests(fixture, folder_tags)
+    (fixture.dbt_dir / "dbt_project.yml").write_text(
+        standing.new_content, encoding="utf-8"
+    )
+
+
+def test_a_case_new_on_the_components_target_is_refused_though_dev_had_it(
+    by_tag, tmp_path
+):
+    """Before the plan the marts folder gives its tests dex_scheduled on dev
+    alone, so ``child_every_run`` carries both cadences on dev and only
+    dex_every_run on the component's target (``prod``). The plan makes the
+    folder tag dex_scheduled everywhere: on ``prod`` the test now carries both
+    and runs nowhere. A baseline read on dev holds the case already; the
+    second load reads it on the component's target, where it is new."""
+
+    fixture = _copy(by_tag[0], tmp_path)
+    _every_run_child(fixture, _scheduled_on("dev"))
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(fixture, _marts_tests(fixture, ["dex_scheduled"]))
+    assert f"test.{PROJECT_NAME}.{CHILD_TEST}." in str(raised.value)
+
+
+def test_a_case_standing_on_the_components_target_alone_stays_a_note(by_tag, tmp_path):
+    """The reverse: the marts folder gives its tests dex_scheduled on ``prod``
+    alone, before the plan and after it. On the component's target
+    ``child_every_run`` is a case already standing, so a plan editing
+    something else notes it, where a dev baseline would have refused it."""
+
+    fixture = _copy(by_tag[0], tmp_path)
+    _every_run_child(fixture, _scheduled_on("prod"))
+    planned = _plan(fixture, _sql_edit(fixture, SIBLING))
+    assert planned.plan_id
+    report = planned.orchestration["held_out_check"]
+    assert report["before"] == {"status": "compared"}
+    noted = {_name(c["unique_id"]): c["kind"] for c in report["cases"]}
+    assert noted[CHILD_TEST] == "both_cadences"
+
+
 def test_a_plan_tagging_a_model_dex_scheduled_is_refused_naming_it(by_tag, tmp_path):
     fixture = _copy(by_tag[0], tmp_path)
     path = fixture.dbt_dir / "models" / "marts" / f"_{CHILD_MODEL}.yml"
