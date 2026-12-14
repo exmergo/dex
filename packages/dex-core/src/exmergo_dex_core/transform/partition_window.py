@@ -703,6 +703,9 @@ def rewrite(sql: str, model: str, column: str) -> str:
             f"partitions are cut on '{column}', which the model outputs from "
             f"`{clock}`; the window would cut another clock than the partitions"
         )
+    other = _another_relation(sql, column, comparison)
+    if other is not None:
+        raise refuse(other)
     body = sql[block.body[0] : block.body[1]]
     start, end = (p - block.body[0] for p in comparison.span)
     window = body[:start] + WINDOW.format(column=comparison.column) + body[end:]
@@ -731,16 +734,126 @@ def _passed_through(sql: str, column: str) -> str | None:
 
     projection = _projection(sql, column)
     if projection is None:
-        return column if _selects_star(sql) else None
+        return column if _selects_star(sql, column) else None
     inner = projection.this if isinstance(projection, exp.Alias) else projection
     if isinstance(inner, (exp.Cast, exp.TryCast)):
         inner = inner.this
     return inner.name if isinstance(inner, exp.Column) else None
 
 
-def _selects_star(sql: str) -> bool:
-    """Whether the model's full build selects a bare ``*`` in its outermost
-    SELECT, which passes every input column through under its own name."""
+def _another_relation(sql: str, column: str, comparison: Any) -> str | None:
+    """Why the watermark's column and the partition column may be read from
+    two relations, or ``None`` where they are one.
+
+    Each is traced to the model input it reads, as the unit test scaffold
+    traces columns (through CTEs and subqueries): the partition column from
+    the full build's output, the watermark's from the incremental program,
+    where one input alone reads a column of that name. Where the trace cannot
+    run (a ``*`` with no profile to expand, a shape the scaffold refuses), the
+    two columns' table qualifiers decide: different ones, or one qualified in
+    a SELECT that joins, cannot be matched."""
+
+    from sqlglot import exp
+
+    from .test_scaffold import (
+        THIS,
+        THIS_PLACEHOLDER,
+        ModelInput,
+        _find_inputs,
+        _incremental_variants,
+        _parse_model,
+        _resolve_reads,
+    )
+
+    variants = _incremental_variants(sql)
+    inputs = {i.name.lower(): i for i in _find_inputs(sql)}
+    traced: tuple[str, str] | None = None
+    owners: list[str] = []
+    try:
+        if variants is None:
+            raise ValueError("no branch")
+        output = _resolve_reads(
+            _parse_model("model", variants.full), {}, inputs, {}, None, outermost=True
+        )
+        reads: dict[str, set[str]] = {}
+        _resolve_reads(
+            _parse_model("model", variants.incremental),
+            {},
+            {**inputs, THIS_PLACEHOLDER: ModelInput(THIS, THIS)},
+            reads,
+            None,
+            outermost=True,
+        )
+        reads.pop(THIS, None)
+        traced = output.get(column.lower())
+        name = comparison.column_name.lower()
+        owners = [i for i, cols in reads.items() if name in {c.lower() for c in cols}]
+    except Exception:  # untraceable statically: the qualifiers decide
+        traced = None
+    if traced is not None and owners:
+        if len(owners) > 1:
+            return (
+                f"compares `{comparison.column}` with its watermark, a column "
+                f"{len(owners)} of its inputs read ({', '.join(sorted(owners))}), so "
+                "dex cannot tell which relation the window would cut"
+            )
+        if (owners[0], comparison.column_name.lower()) != (
+            traced[0],
+            traced[1].lower(),
+        ):
+            return (
+                f"compares `{comparison.column}` from {owners[0]} with its "
+                f"watermark, and outputs '{column}' from {traced[0]}.{traced[1]}; "
+                "the window would cut another relation's clock than the partitions"
+            )
+        return None
+    projection = _projection(sql, column)
+    inner = projection.this if isinstance(projection, exp.Alias) else projection
+    if isinstance(inner, (exp.Cast, exp.TryCast)):
+        inner = inner.this
+    output_table = (inner.table or "").lower() if isinstance(inner, exp.Column) else ""
+    parts = [p.strip().strip('"`[]') for p in comparison.column.split(".")]
+    compared_table = parts[-2].lower() if len(parts) > 1 else ""
+    if output_table and compared_table and output_table != compared_table:
+        return (
+            f"compares `{comparison.column}` with its watermark, and outputs "
+            f"'{column}' from `{output_table}`; the window would cut another "
+            "relation's clock than the partitions"
+        )
+    if bool(output_table) != bool(compared_table) and _joins(sql):
+        return (
+            f"compares `{comparison.column}` with its watermark in a model that "
+            f"joins, and dex cannot match it to the relation '{column}' is "
+            "output from; qualify both with one table"
+        )
+    return None
+
+
+def _joins(sql: str) -> bool:
+    """Whether the model's full build joins anywhere (read as text where it
+    cannot be parsed)."""
+
+    import sqlglot
+    from sqlglot import exp
+
+    from .row_attribution import naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants
+
+    variants = _incremental_variants(sql)
+    program = variants.full if variants is not None else sql
+    try:
+        parsed = sqlglot.parse_one(
+            render_model_sql(program, naming_resolver), read="duckdb"
+        )
+    except Exception:  # unreadable: a join cannot be ruled out
+        return True
+    return parsed.find(exp.Join) is not None
+
+
+def _selects_star(sql: str, column: str) -> bool:
+    """Whether the model's full build selects ``*`` in its outermost SELECT
+    and so passes ``column`` through under its own name: a ``*`` whose
+    ``REPLACE``, ``RENAME`` or ``EXCLUDE`` names ``column`` does not."""
 
     import sqlglot
     from sqlglot import exp
@@ -756,9 +869,29 @@ def _selects_star(sql: str) -> bool:
         )
     except Exception:  # unreadable statically: no pass-through established
         return False
-    return isinstance(parsed, exp.Select) and any(
-        isinstance(p, exp.Star) for p in parsed.expressions
-    )
+    if not isinstance(parsed, exp.Select):
+        return False
+    stars = [p for p in parsed.expressions if isinstance(p, exp.Star)]
+    return bool(stars) and all(_star_keeps(star, column) for star in stars)
+
+
+def _star_keeps(star: Any, column: str) -> bool:
+    """Whether a ``*`` passes ``column`` through unchanged."""
+
+    name = column.lower()
+    for replaced in star.args.get("replace") or []:
+        if (replaced.alias_or_name or "").lower() == name:
+            return False
+    for renamed in star.args.get("rename") or []:
+        source = getattr(renamed, "this", None)
+        names = {(renamed.alias_or_name or "").lower()}
+        names.add((getattr(source, "name", "") or "").lower())
+        if name in names:
+            return False
+    for excluded in star.args.get("except_") or star.args.get("except") or []:
+        if (getattr(excluded, "name", "") or "").lower() == name:
+            return False
+    return True
 
 
 #: The tags the rewrite adds, which may carry no whitespace control: a ``-`` on
@@ -1103,7 +1236,14 @@ def apply(
     written: dict[str, str] = {}
     targets = list(targets)
     preset = sorted(declared_project_vars(files))
-    if targets and preset:
+    if targets and len(preset) == 1:
+        notes.append(
+            f"dbt_project.yml sets {preset[0]} only, so a run that passes no "
+            "partition window still takes the watermark arm, and a unit test that "
+            "overrides neither var counts as neither run (partial) for the replay "
+            "obligation"
+        )
+    elif targets and preset:
         notes.append(
             f"dbt_project.yml sets {', '.join(preset)}, so a run that passes no "
             "partition window still takes the window arm of a partitioned model, "

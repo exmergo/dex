@@ -1587,3 +1587,90 @@ def test_a_model_file_that_cannot_be_read_holds_nothing(tmp_path: Path):
     (tmp_path / "models" / "fct_events.sql").write_bytes(b"select \xff\xfe from x\n")
 
     assert pw.held_by_construction(tmp_path, [_sql_edit(_rewrite(MODEL))]) == set()
+
+
+# --- the review's third pass ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "star",
+    [
+        "select * replace (loaded_at + interval '1 day' as loaded_at)",
+        "select * rename (loaded_at as seen_at, seen_at as loaded_at)",
+    ],
+)
+def test_a_star_that_changes_the_time_column_is_refused(star):
+    sql = MODEL.replace("select event_id, kind, loaded_at", star)
+
+    with pytest.raises(DeclarationError, match="which it computes"):
+        _rewrite(sql)
+
+
+@pytest.mark.parametrize(
+    "star",
+    ["select *", "select * exclude (kind)", "select * replace (upper(kind) as kind)"],
+)
+def test_a_star_that_keeps_the_time_column_rewrites(star):
+    sql = MODEL.replace("select event_id, kind, loaded_at", star)
+
+    assert pw.check_rewrite(sql, _rewrite(sql)) is None
+
+
+_JOINED = (
+    "{{ config(materialized='incremental', unique_key='event_id', "
+    "incremental_strategy='delete+insert') }}\n"
+    "select a.event_id, b.loaded_at\n"
+    "from {{ ref('events_a') }} as a\n"
+    "join {{ ref('events_b') }} as b on a.event_id = b.event_id\n"
+    "{% if is_incremental() %}\n"
+    "where b.loaded_at > (select max(loaded_at) from {{ this }})\n"
+    "{% endif %}\n"
+)
+
+
+def test_a_watermark_on_another_relations_clock_is_refused_and_the_same_rewrites():
+    other = _JOINED.replace("where b.loaded_at", "where a.loaded_at")
+
+    with pytest.raises(
+        DeclarationError, match=r"dex cannot tell which relation|another relation"
+    ):
+        _rewrite(other)
+    assert pw.check_rewrite(_JOINED, _rewrite(_JOINED)) is None
+
+
+def test_a_watermark_in_a_cte_traced_to_the_output_rewrites():
+    cte = (
+        "{{ config(materialized='incremental', unique_key='event_id', "
+        "incremental_strategy='delete+insert') }}\n"
+        "with fresh as (\n"
+        "  select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+        "  {% if is_incremental() %}\n"
+        "  where loaded_at > (select max(loaded_at) from {{ this }})\n"
+        "  {% endif %}\n"
+        ")\n"
+        "select event_id, loaded_at from fresh\n"
+    )
+
+    assert pw.check_rewrite(cte, _rewrite(cte)) is None
+
+
+def test_a_star_join_whose_qualifiers_differ_is_refused():
+    star_join = _JOINED.replace(
+        "select a.event_id, b.loaded_at", "select a.*, b.loaded_at"
+    ).replace("where b.loaded_at", "where a.loaded_at")
+
+    with pytest.raises(DeclarationError, match=r"another relation|cannot"):
+        _rewrite(star_join)
+
+
+def test_one_project_window_var_is_named_as_the_watermark_arm(events_repo: Path):
+    project = events_repo / "proj" / "dbt_project.yml"
+    project.write_text(
+        project.read_text(encoding="utf-8") + "vars:\n  min_date: '2024-01-01'\n",
+        encoding="utf-8",
+    )
+
+    result = _plan(events_repo, declarations=[_declaration()])
+    (warning,) = [w for w in result.warnings if "dbt_project.yml sets" in w]
+    assert "min_date only" in warning and "watermark arm" in warning
+    assert "(partial)" in warning and "window arm" not in warning
