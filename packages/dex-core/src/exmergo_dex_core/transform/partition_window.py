@@ -142,6 +142,11 @@ def flat_block(sql: str) -> Block | str:
     statements = [r for r in regions if r.kind == "statement"]
     opens = [r for r in statements if _IF_INCREMENTAL.fullmatch(_word(r.body))]
     if not opens:
+        if any("is_incremental" in r.body for r in statements):
+            return (
+                "tests is_incremental() in a condition other than a plain "
+                "`{% if is_incremental() %}`, and the window goes into that branch"
+            )
         return "has no `{% if is_incremental() %}` branch to put the window in"
     if len(opens) > 1:
         return (
@@ -280,10 +285,15 @@ _STOP_WORDS = frozenset(
         "where",
         "on",
         "not",
+        "is",
+        "in",
+        "like",
+        "ilike",
+        "between",
     }
 )
 #: Words a comparison may start after.
-_LEAD_WORDS = frozenset({"where", "and", "or", "not", "on", "having", "when", "then"})
+_LEAD_WORDS = frozenset({"where", "and", "having"})
 
 
 def _structure(sql: str) -> tuple[str, list[tuple[int, int]]]:
@@ -575,7 +585,67 @@ def _parsed_watermark(sql: str) -> Any:
             "has no single watermark comparison in its incremental branch (one "
             "column compared with a subquery over `{{ this }}`)"
         )
+    if not _a_conjunct(parsed):
+        return (
+            "compares its watermark under an OR, a NOT or a CASE, where the "
+            "window put in its place would not select one partition's rows; the "
+            "watermark has to be one condition the branch's WHERE ANDs with the "
+            "rest"
+        )
     return watermark
+
+
+def _a_conjunct(parsed: Any) -> bool:
+    """Whether every watermark comparison (a column against an operand reading
+    ``{{ this }}``) sits in its WHERE as a top-level AND conjunct, under
+    nothing but ANDs and parentheses, so the window put in its place filters
+    the rows the branch selects."""
+
+    from sqlglot import exp
+
+    from .test_scaffold import _OPERATORS, _is_this
+
+    for where in parsed.find_all(exp.Where):
+        for predicate in where.find_all(*_OPERATORS):
+            if predicate.find_ancestor(exp.Where) is not where:
+                continue
+            sides = (predicate.this, predicate.expression)
+            if not any(
+                isinstance(column, exp.Column)
+                and any(_is_this(t) for t in bound.find_all(exp.Table))
+                for column, bound in (sides, sides[::-1])
+            ):
+                continue
+            node = predicate.parent
+            while node is not None and node is not where:
+                if not isinstance(node, (exp.And, exp.Paren)):
+                    return False
+                node = node.parent
+    return True
+
+
+def _window_parses(rewritten: str) -> str | None:
+    """Why the rewritten model's window program does not render and parse
+    with a window passed, or ``None``."""
+
+    import sqlglot
+
+    from .row_attribution import naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants
+
+    variants = _incremental_variants(rewritten)
+    if variants is None or variants.window is None:
+        return "leaves a branch the unit test scaffold cannot read"
+    try:
+        rendered = render_model_sql(
+            variants.window,
+            naming_resolver,
+            {"min_date": "2024-01-02", "max_date": "2024-01-03"},
+        )
+        sqlglot.parse_one(rendered, read="duckdb")
+    except Exception as exc:  # a render refusal or a parse error, named below
+        return f"leaves a window arm that does not parse ({type(exc).__name__})"
+    return None
 
 
 def rewrite(sql: str, model: str, column: str) -> str:
@@ -599,8 +669,7 @@ def rewrite(sql: str, model: str, column: str) -> str:
     found = _comparisons(sql, *block.body)
     if len(found) != 1:
         raise refuse(
-            "has no single watermark comparison in its incremental branch (one "
-            "column compared with a subquery over `{{ this }}`)"
+            "has a watermark comparison dex could not place in its text"
             if not found
             else f"compares {len(found)} columns with `{{{{ this }}}}` in its branch"
         )
@@ -629,8 +698,8 @@ def rewrite(sql: str, model: str, column: str) -> str:
         + "{% endif %}"
         + sql[block.body[1] :]
     )
-    reason = check_rewrite(sql, rewritten)
-    if reason is not None:  # pragma: no cover - by construction
+    reason = check_rewrite(sql, rewritten) or _window_parses(rewritten)
+    if reason is not None:
         raise refuse(reason)
     return rewritten
 
@@ -724,9 +793,11 @@ ADAPTER_DEFAULTS: dict[str, str | tuple[str, str]] = {
 _UNREADABLE = object()
 
 
-def _config_state(files: Mapping[str, str], path: str, model: str, key: str) -> Any:
-    """``key`` as dbt reads it for the model: its value (``None`` where unset),
-    or :data:`_UNREADABLE` where jinja decides it. Precedence as
+def _config_state(
+    files: Mapping[str, str], path: str, model: str, key: str
+) -> tuple[Any, str]:
+    """``key`` as dbt reads it for the model, and where: its value (``None``
+    where unset), or :data:`_UNREADABLE` where jinja decides it. Precedence as
     :func:`~.materialization.config_value`: the model's ``config()`` calls (the
     last wins), its YAML ``config``, then ``dbt_project.yml``'s folder config."""
 
@@ -748,24 +819,35 @@ def _config_state(files: Mapping[str, str], path: str, model: str, key: str) -> 
         inside = _inside_statement(blocks, match.start())
         stated.append(_UNREADABLE if inside else value)
     if stated:
-        return stated[-1]
+        return stated[-1], f"in {path}'s config()"
     entry = effective_yaml_config(files, path, model)
     if key in entry:
-        return _yaml_value(entry[key])
-    return _yaml_value(project_configs(files)(path, key))
+        return _yaml_value(entry[key]), f"in {model}'s YAML config"
+    value = project_configs(files)(path, key)
+    return _yaml_value(value), "in dbt_project.yml's models: config"
+
+
+#: Jinja statements that open a block an ``end<word>`` closes. A ``set`` does
+#: only in its block form, with no ``=``.
+_BLOCKS = frozenset({"if", "for", "macro", "call", "filter", "raw", "block"})
 
 
 def _inside_statement(blocks: list[Any], at: int) -> bool:
-    depth = 0
+    """Whether ``at`` sits inside a jinja block: an ``if``, a ``for``, a
+    block-form ``set`` and the rest, read as a stack, so a closed block
+    before ``at`` is closed."""
+
+    stack: list[str] = []
     for region in blocks:
         if region.start >= at:
             break
-        word = _word(region.body).split(" ")[0]
-        if word in ("if", "for", "macro", "call", "filter"):
-            depth += 1
-        elif word.startswith("end"):
-            depth -= 1
-    return depth > 0
+        words = _word(region.body).split(" ")
+        word = words[0]
+        if word in _BLOCKS or (word == "set" and "=" not in region.body):
+            stack.append(word)
+        elif word.startswith("end") and stack and stack[-1] == word[3:]:
+            stack.pop()
+    return bool(stack)
 
 
 def _call_argument(arguments: str, key: str) -> tuple[bool, Any]:
@@ -832,8 +914,8 @@ def replay_refusal(
     ``path``: a refusal where the run would load the window's rows again, a
     note where the strategy or the key cannot be read without dbt."""
 
-    strategy = _config_state(files, path, model, "incremental_strategy")
-    key = _config_state(files, path, model, "unique_key")
+    strategy, source = _config_state(files, path, model, "incremental_strategy")
+    key, _key_source = _config_state(files, path, model, "unique_key")
     has_key = _has_key(key)
     if strategy is _UNREADABLE:
         return None, (
@@ -842,7 +924,7 @@ def replay_refusal(
             "does under `append`, and under `merge` or `delete+insert` with no "
             "unique_key"
         )
-    source = "set on the model"
+    source = f"set {source}"
     if strategy is None:
         default = ADAPTER_DEFAULTS.get(dialect or "")
         if default is None:
@@ -863,8 +945,7 @@ def replay_refusal(
     effective = str(strategy).strip().lower().replace("delete_insert", "delete+insert")
     fix = (
         "set incremental_strategy to 'delete+insert' or 'merge' with a unique_key "
-        "the window's rows are replaced on (or 'insert_overwrite' where the "
-        "adapter has it), then declare partitions again"
+        "the window's rows are replaced on, then declare partitions again"
     )
     if effective == "append":
         return (
@@ -885,6 +966,16 @@ def replay_refusal(
                 f"({source}) and it sets no unique_key, so nothing is replaced. "
                 f"{fix[0].upper()}{fix[1:]}"
             ), None
+    if effective == "insert_overwrite":
+        partition_by, _where = _config_state(files, path, model, "partition_by")
+        if dialect == "snowflake" or (dialect == "databricks" and partition_by is None):
+            return None, (
+                f"'{model}': incremental_strategy `insert_overwrite` ({source}) "
+                f"on {dialect} overwrites the whole table"
+                + (" with no partition_by" if dialect == "databricks" else "")
+                + ", so each partition run would leave only its own window; "
+                "`delete+insert` or `merge` with a unique_key replaces one window"
+            )
     return None, None
 
 
@@ -940,7 +1031,8 @@ def apply(
         notes.append(
             f"dbt_project.yml sets {', '.join(preset)}, so a run that passes no "
             "partition window still takes the window arm of a partitioned model, "
-            "never its watermark"
+            "never its watermark, and so does a unit test that overrides neither "
+            "var, though the replay obligation counts it as the watermark test"
         )
     for _declared, label, path, column in targets:
         sql = files.get(path)
@@ -1036,6 +1128,11 @@ def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:
 
     from pathlib import Path
 
+    from ..dbt_project import load as load_project
+    from .declarations import post_change_files
+
+    edits = list(edits)
+    files = post_change_files(load_project(project), edits)
     held: set[str] = set()
     for edit in edits:
         if (
@@ -1052,7 +1149,11 @@ def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:
             continue
         if reads_window_vars(edit.new_content) != set(WINDOW_VARS):
             continue
-        if check_rewrite(before, edit.new_content) is None:
+        model = _model_of(edit.path, files)
+        if (
+            _partitioned(files, model)
+            and check_rewrite(before, edit.new_content) is None
+        ):
             held.add(PurePosixPath(edit.path).stem)
     return held
 

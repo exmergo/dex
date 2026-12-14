@@ -1888,7 +1888,9 @@ time partitions:
   no `{% if is_incremental() %}` branch, more than one, any other jinja
   statement beside it (a `{% set %}`, a `for`, another or a nested `if`), a
   `{{ this }}` outside it, no single watermark comparison in it (two, or one
-  on an expression such as `coalesce(loaded_at, ...)`), or a watermark that
+  on an expression such as `coalesce(loaded_at, ...)`), a watermark under an
+  `OR`, a `NOT` or a `CASE` (the window in its place would not select one
+  partition's rows: it has to be a condition the `WHERE` ANDs), or a watermark that
   reads another column from `{{ this }}` than the one the partitions are cut
   on. A model whose SQL already reads both vars is accepted as written, with
   no rewrite. One that reads only one of them for its own purpose is
@@ -1915,8 +1917,17 @@ time partitions:
   | Trino | `append` (refused) | `append` (refused) |
 
   A strategy or a key jinja decides (an `{% if target.name %}`, a `var()`, a
-  `{{ }}` in YAML) is a warning, never a refusal. Rows deleted upstream inside
-  a window stay: replacing by key removes nothing.
+  `{{ }}` in YAML) is a warning, never a refusal, and so is `insert_overwrite`
+  where it overwrites the whole table (Snowflake, and Databricks with no
+  `partition_by`), so each partition run would leave only its window. The
+  refusal names where the strategy is set. Rows deleted upstream inside a
+  window stay: replacing by key removes nothing.
+- **The window's literals carry no time zone.** `min_date` and `max_date` are
+  UTC text, compared as written: on a timestamp with a time zone (Postgres or
+  DuckDB `timestamptz`, Snowflake `TIMESTAMP_LTZ` or `_TZ`) the warehouse reads
+  them in the session's zone, so a window shifts by that zone's offset. The
+  partitions still tile, but one partition's run reads its window shifted; set
+  the session to UTC, or cast the column in the model.
 
 `maintain semantic` reports a changed `partitions` as high-severity declaration
 drift. Nothing in `maintain verify` checks it.

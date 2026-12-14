@@ -761,10 +761,15 @@ def _incremental_variants(sql: str) -> _Variants | None:
     # partition window's own `{% endif %}` is read.
     arm: str | None = None
     seen = nested = False
+    # Text inside the branch but outside the partition window's block, which
+    # the one nested shape does not have: refused, as any other shape is.
+    beside: list[str] = []
 
     def emit(piece: str) -> None:
         """Write ``piece`` into each program the current branch belongs to."""
 
+        if branch == "if" and arm in (None, "closed"):
+            beside.append(piece)
         if branch != "else":
             if arm != "window":
                 incremental.append(piece)
@@ -783,15 +788,22 @@ def _incremental_variants(sql: str) -> _Variants | None:
             continue
         if branch is None and _IF_INCREMENTAL.fullmatch(word):
             branch, arm, seen = "if", None, True
+            beside = []
         elif branch == "if" and arm is None and _is_guard(region.body):
+            if "".join(beside).strip():
+                return None
             arm, nested = "window", True
         elif arm == "window" and word == "else":
             arm = "fallback"
         elif arm == "fallback" and word == "endif":
-            arm = "closed"
+            arm, beside = "closed", []
         elif branch == "if" and arm in (None, "closed") and word == "else":
+            if arm == "closed" and "".join(beside).strip():
+                return None
             branch = "else"
         elif branch is not None and arm in (None, "closed") and word == "endif":
+            if branch == "if" and arm == "closed" and "".join(beside).strip():
+                return None
             branch, arm = None, None
         else:
             return None

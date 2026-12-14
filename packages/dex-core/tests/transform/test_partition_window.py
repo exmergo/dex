@@ -206,7 +206,7 @@ def test_two_watermark_comparisons_are_refused_and_one_rewrites():
     )
 
     for sql in (two, same):
-        with pytest.raises(DeclarationError, match=r"single watermark|2 "):
+        with pytest.raises(DeclarationError, match=r"single watermark|2 |under an OR"):
             _rewrite(sql)
     assert pw.check_rewrite(MODEL, _rewrite(MODEL)) is None
 
@@ -1061,3 +1061,134 @@ def test_the_adapter_defaults_are_the_installed_adapters_own():
     assert pw.ADAPTER_DEFAULTS["postgres"] == ("delete+insert", "append")
     assert pw.ADAPTER_DEFAULTS["redshift"] == pw.ADAPTER_DEFAULTS["postgres"]
     assert pw.ADAPTER_DEFAULTS["trino"] == "append"
+
+
+# --- the cold review's pairs ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "not (loaded_at <= (select max(loaded_at) from {{ this }}))",
+        "loaded_at > (select max(loaded_at) from {{ this }}) or kind = 'x'",
+        "case when kind = 'x' then true "
+        "else loaded_at > (select max(loaded_at) from {{ this }}) end",
+        "loaded_at > (select max(loaded_at) from {{ this }}) is not false",
+    ],
+)
+def test_a_watermark_under_or_not_case_or_is_is_refused_and_one_anded_rewrites(
+    predicate,
+):
+    sql = MODEL.replace(
+        "where loaded_at > (select max(loaded_at) from {{ this }})",
+        f"where {predicate}",
+    )
+
+    with pytest.raises(DeclarationError, match="watermark"):
+        _rewrite(sql)
+    anded = MODEL.replace("{{ this }})\n", "{{ this }}) and (kind = 'x')\n")
+    assert pw.check_rewrite(anded, _rewrite(anded)) is None
+
+
+def test_a_closed_set_block_does_not_hide_a_conditional_config():
+    conditional = (
+        "{% set note %}a{% endset %}\n"
+        "{% if target.name == 'prod' %}{{ config(materialized='incremental', "
+        "incremental_strategy='append') }}{% endif %}\n"
+    )
+    refused, note = _refusal(_files(conditional + _config(None)))
+    assert refused is None and note is not None and "jinja" in note
+
+    plain = "{% set note %}a{% endset %}\n" + _config("append")
+    refused, _ = _refusal(_files(plain))
+    assert refused is not None
+
+
+def test_insert_overwrite_that_replaces_the_whole_table_is_a_warning():
+    snowflake, note = _refusal(_files(_config("insert_overwrite")), "snowflake")
+    assert snowflake is None and note is not None and "whole table" in note
+    _refused, note = _refusal(_files(_config("insert_overwrite")), "databricks")
+    assert note is not None and "partition_by" in note
+    partitioned = _config("insert_overwrite").replace(
+        "materialized='incremental'",
+        "materialized='incremental', partition_by='loaded_date'",
+    )
+    assert _refusal(_files(partitioned), "databricks") == (None, None)
+    assert _refusal(_files(_config("insert_overwrite")), "bigquery") == (None, None)
+    # The refusal's fix never suggests it.
+    refused, _ = _refusal(_files(_config("append")))
+    assert refused is not None and "insert_overwrite" not in refused
+
+
+@pytest.mark.parametrize(
+    ("files", "where"),
+    [
+        (_files(_config("append")), "models/fct_events.sql's config()"),
+        (
+            _files(
+                _config(None, key=None),
+                yaml_config="      incremental_strategy: append\n",
+            ),
+            "fct_events's YAML config",
+        ),
+        (
+            _files(
+                _config(None, key=None),
+                project_config="models:\n  ev:\n    +incremental_strategy: append\n",
+            ),
+            "dbt_project.yml",
+        ),
+    ],
+)
+def test_the_refusal_names_where_the_strategy_is_set(files, where):
+    refused, _ = _refusal(files)
+    assert refused is not None and where in refused
+
+
+def test_a_versions_own_yaml_config_sets_its_strategy():
+    files = {
+        "dbt_project.yml": 'name: ev\nversion: "1.0.0"\nprofile: ev\n'
+        'model-paths: ["models"]\n',
+        "models/fct_events_v1.sql": _config(None),
+        "models/fct_events_v2.sql": _config(None),
+        "models/schema.yml": "version: 2\nmodels:\n  - name: fct_events\n"
+        "    latest_version: 2\n    versions:\n      - v: 1\n"
+        "      - v: 2\n        config:\n          incremental_strategy: append\n",
+    }
+
+    v1 = pw.replay_refusal(files, "models/fct_events_v1.sql", "fct_events.v1", "duckdb")
+    v2 = pw.replay_refusal(files, "models/fct_events_v2.sql", "fct_events.v2", "duckdb")
+    assert v1 == (None, None)
+    assert v2[0] is not None and "`append`" in v2[0]
+
+
+def test_the_scaffold_reads_no_text_beside_the_window_block():
+    rewritten = _rewrite(MODEL)
+    lead = rewritten.replace(
+        "{% if is_incremental() %}", "{% if is_incremental() %} and 1 = 1 ", 1
+    )
+    trail = rewritten.replace(
+        "{% endif %}{% endif %}", "{% endif %} and 1 = 1 {% endif %}"
+    )
+
+    assert _incremental_variants(rewritten) is not None
+    assert _incremental_variants(lead) is None
+    assert _incremental_variants(trail) is None
+
+
+def test_another_is_incremental_condition_is_refused_naming_it():
+    sql = MODEL.replace(
+        "{% if is_incremental() %}", "{% if is_incremental() and true %}"
+    )
+
+    with pytest.raises(DeclarationError, match="condition other than a plain"):
+        _rewrite(sql)
+
+
+def test_a_nested_edit_on_an_unpartitioned_model_keeps_its_comparison_offer(
+    events_repo: Path,
+):
+    result = _plan(events_repo, _sql_edit(_rewrite(MODEL)))
+
+    assert result.refactor_comparison_offer is not None
+    assert not any("held by the plan check" in note for note in result.notes)
