@@ -14,15 +14,17 @@ A tag exclude also drops a node carrying the tag, and that node's tests with
 it. So where a model, seed or snapshot the component materializes carries
 `dex_scheduled` or `dex_monitor`, or a source or model one of its tests reads
 does, the component keeps one selector per test. That form still fails above
-200 resources, as before. A plan whose own edits put such a tag on a model,
-seed or snapshot is refused, naming it. One that already carries the tag is
+200 resources, as before. A plan that puts such a tag on a model, seed or
+snapshot is refused, naming it. One that already carries the tag is
 noted on every plan and logged at load. The fix is to remove the tag, which
 never reaches the node's tests.
 
 `transform plan` now reads, from the component's graph file, each test where
-dbt's tag selection and Dex's held-out rule disagree. A plan whose own edits
-make one is refused, naming its unique id. One that already stands is a note
-under `data.orchestration.held_out_check`, and the load logs it. Each case
+dbt's tag selection and Dex's held-out rule disagree, and refuses one the
+project did not have before the plan, naming its unique id: it judges the
+cases again over one more `dbt parse` of the project as it stood. One that
+already stands is a note under `data.orchestration.held_out_check`, and the
+load logs it. Each case
 that already stands changes once held-out tests are excluded by tag:
 
 - a test carrying both `dex_scheduled` and `dex_every_run` is excluded from

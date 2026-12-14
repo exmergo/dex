@@ -43,7 +43,8 @@ sources as well as tests, so where one of those that the run would lose
 carries a held-out tag the component keeps one selector per test
 (:func:`exclude_by_tag`). Where dbt's reading and :func:`held_out` disagree,
 :func:`held_out_cases` names the test or node, for the plan to refuse a case
-its own edits make and note one already standing: a test carrying both
+the project did not have before it and note one already standing: a test
+carrying both
 cadence tags (excluded by the tag, held by no job), a test that is not a
 check carrying a held-out tag (excluded from the ``dbt build`` that runs it),
 a monitor carrying the marker without its tag (no criterion reaches the
@@ -169,7 +170,7 @@ HELD_OUT_TAGS = (SCHEDULED, MONITOR_TAG)
 TAG_EXCLUDE = tuple(f"tag:{tag}" for tag in HELD_OUT_TAGS)
 
 #: The kinds of :func:`held_out_cases`. Each but the last two refuses a plan
-#: whose own edits make it; any one already standing is a note.
+#: that makes it new; any one already standing is a note.
 BOTH_CADENCES = "both_cadences"
 NOT_A_CHECK = "not_a_check"
 MARKER_WITHOUT_TAG = "marker_without_tag"
@@ -248,8 +249,8 @@ def _parents(node: Mapping[str, Any]) -> list[str]:
 
 def not_a_check_kind(node: Mapping[str, Any]) -> str | None:
     """Which of the three kinds of test that is never an asset check this one
-    is, judged by the test itself (#1886): a unit test, a source's own test
-    (every node it reads a source), or a singular test reading more than one
+    is, judged by the test itself (#1886): a unit test, a test that reads only
+    sources, or a singular test reading more than one
     model, seed or snapshot with no ``meta.dagster.ref``. ``None`` for any
     other test, whatever component it belongs to: a ``relationships`` test from
     a model to a source is that model's check."""
@@ -332,9 +333,13 @@ def held_out_cases(
             continue
         # It runs in this component's builds only beside a node it builds (a
         # source's test, beside its source): only then can a tagged node it
-        # reads take it out of one.
-        if any(p in materialized or p.startswith("source.") for p in _parents(node)):
-            run_tests.append(node)
+        # reads take it out of one, or its own tag take it out of one. A test
+        # this component never runs is no case here, whatever its tags.
+        if not any(
+            p in materialized or p.startswith("source.") for p in _parents(node)
+        ):
+            continue
+        run_tests.append(node)
         if reached:
             add(unique_id, node, NOT_A_CHECK, test_kind=kind)
         elif folded:

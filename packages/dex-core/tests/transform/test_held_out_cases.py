@@ -7,7 +7,7 @@ and inside the YAML selector ``dagster-dbt`` writes for a run over 200
 resources. Where a model, seed, snapshot or source the run would lose carries
 a held-out tag, the component keeps one selector per test instead. The
 component records each case in its graph file; the plan's load check refuses a
-case its own edits make and notes one already standing.
+case the project did not have before the plan and notes one already standing.
 
 Everything here runs without Dagster or dbt: the classification
 (:func:`~exmergo_dex_core.check_cadence.held_out_cases`) over a manifest
@@ -23,13 +23,13 @@ fail, and one built to hold it, which must pass.
 from __future__ import annotations
 
 import copy
+import importlib
 
 import pytest
 
 from exmergo_dex_core import DexEngine
 from exmergo_dex_core import check_cadence as cc
 from exmergo_dex_core.transform import orchestration_load_check as olc
-from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
 from .schedule_helpers import sql
 from .test_plan_load_check import AGREEING, _Load, _plan, _repo
@@ -43,8 +43,12 @@ def load(monkeypatch):
     """The stand-in load, as ``test_plan_load_check`` gives it."""
 
     stand_in = _Load(AGREEING)
+    #: The manifest of the project before the plan, as the plan's own parse of
+    #: it would give it.
+    stand_in.before = (_manifest(), None)
     monkeypatch.setattr(olc, "run_load", stand_in)
     monkeypatch.setattr(olc, "_require_dagster", lambda path: None)
+    monkeypatch.setattr(olc, "pre_plan_manifest", lambda engine: stand_in.before)
     return stand_in
 
 
@@ -281,6 +285,31 @@ def test_a_held_out_test_on_a_model_this_component_does_not_select_is_no_case():
     assert _cases(_manifest(elsewhere), checks=set(), materialized={MART}) == {}
 
 
+def test_a_tagged_test_this_component_never_runs_is_no_case():
+    """A unit test runs only in its model's build, and a singular test beside a
+    model it reads: where this component builds none of them, the tag takes
+    nothing out of its runs, and no plan is refused for it. The pair: the same
+    tests beside a model it builds are cases."""
+
+    other = f"model.{P}.other"
+    unit = _test(
+        "unit", tags=["dex_scheduled"], resource_type="unit_test", parents=(other,)
+    )
+    singular = _test(
+        "singular",
+        tags=["dex_monitor"],
+        parents=(other, f"model.{P}.third"),
+        generic=False,
+    )
+    manifest = _manifest(singular, nodes=[_model(other)], unit_tests=[unit])
+    assert _cases(manifest, materialized={STG}) == {}
+    found = _cases(manifest, materialized={STG, other})
+    assert {u: c["kind"] for u, c in found.items()} == {
+        _uid(unit): cc.NOT_A_CHECK,
+        _uid(singular): cc.NOT_A_CHECK,
+    }
+
+
 def test_a_disabled_held_out_test_is_no_case():
     disabled = _test("disabled", tags=["dex_scheduled", "dex_every_run"])
     manifest = _manifest(disabled=[disabled])
@@ -368,9 +397,14 @@ def test_a_package_node_is_not_in_the_project():
 
 
 # --- the plan's reading of the graph file ---------------------------------------
+#
+# The plan refuses a case the project did not have before it: the cases are
+# judged again over the pre-plan manifest, by the scope the graph file records.
+# Each test below writes the manifest before and after the plan; the graph
+# file is what the component writes for the one after.
 
 
-def _document(*cases: dict, form: str = "tag") -> dict:
+def _document(*cases: dict, form: str = "tag", scope=None) -> dict:
     graph = copy.deepcopy(AGREEING)
     graph["scheduled_checks"] = {
         "held_out": [],
@@ -380,7 +414,24 @@ def _document(*cases: dict, form: str = "tag") -> dict:
         "exclude": {"form": form, "items": list(cc.TAG_EXCLUDE)},
         "cases": list(cases),
     }
+    if scope is not None:
+        checks, materialized = scope
+        graph["scheduled_checks"]["scope"] = {
+            "checks": sorted(checks),
+            "materialized": sorted(materialized),
+        }
     return graph
+
+
+def _written(manifest: dict, checks, materialized=(STG, MART)) -> dict:
+    """The graph file the component writes for ``manifest``."""
+
+    cases = cc.held_out_cases(manifest, set(checks), set(materialized))
+    return _document(*cases, scope=(checks, materialized))
+
+
+def _before(manifest: dict):
+    return lambda: (manifest, None)
 
 
 def _case(kind: str, files=("models/schema.yml",), *, in_project=True, **extra) -> dict:
@@ -395,8 +446,36 @@ def _case(kind: str, files=("models/schema.yml",), *, in_project=True, **extra) 
     }
 
 
-def _edit(path: str, content: str = "x\n", kind=EditKind.SCHEMA_YML) -> PlanEdit:
-    return PlanEdit(path=path, new_content=content, kind=kind)
+_MARKER = {"dex": {"monitor": {"vendor": "elementary"}}}
+
+
+def _made(kind: str):
+    """For each refusable kind: the manifest after a plan that makes the case,
+    the one before it (the same test or node without the mark), and the
+    component's checks."""
+
+    if kind == cc.BOTH_CADENCES:
+        after = _test("t", tags=["dex_scheduled", "dex_every_run"])
+        before = _test("t", tags=["dex_scheduled"])
+        return _manifest(after), _manifest(before), {_uid(after)}
+    if kind == cc.NOT_A_CHECK:
+        after = _test(
+            "t", tags=["dex_scheduled"], resource_type="unit_test", parents=(MART,)
+        )
+        before = _test("t", resource_type="unit_test", parents=(MART,))
+        return _manifest(unit_tests=[after]), _manifest(unit_tests=[before]), set()
+    if kind == cc.MARKER_WITHOUT_TAG:
+        after = _test("t", meta=_MARKER)
+        before = _test("t", tags=["dex_monitor"], meta=_MARKER)
+        return _manifest(after), _manifest(before), {_uid(after)}
+    if kind == cc.TAG_IN_CONFIG_ONLY:
+        after = _test("t", config_tags=["dex_scheduled"])
+        before = _test("t")
+        return _manifest(after), _manifest(before), {_uid(after)}
+    assert kind == cc.TAGGED_NODE
+    test = _test("t", tags=["dex_scheduled"], parents=(STG,))
+    after = _manifest(test, nodes=[_model(STG, tags=["dex_monitor"])])
+    return after, _manifest(test), {_uid(test)}
 
 
 REFUSABLE = [
@@ -407,84 +486,178 @@ REFUSABLE = [
     cc.TAGGED_NODE,
 ]
 
-#: Per kind, the defining file before the plan, and after an edit that makes
-#: the case (the mark added; for a marker, the tag taken from beside it).
-MADE = {
-    cc.BOTH_CADENCES: (
-        "tags: [dex_scheduled]\n",
-        "tags: [dex_scheduled, dex_every_run]\n",
-    ),
-    cc.NOT_A_CHECK: ("tags: []\n", "tags: [dex_scheduled]\n"),
-    cc.MARKER_WITHOUT_TAG: (
-        "tags: [dex_monitor]\nmeta: {dex: {monitor: {}}}\n",
-        "meta: {dex: {monitor: {}}}\n",
-    ),
-    cc.TAG_IN_CONFIG_ONLY: ("config: {}\n", "config: {tags: [dex_scheduled]}\n"),
-    cc.TAGGED_NODE: ("config: {}\n", "config: {tags: [dex_monitor]}\n"),
-}
-
-
-def _reader(before: str):
-    return lambda path: before if path == "models/schema.yml" else None
-
 
 @pytest.mark.parametrize("kind", REFUSABLE)
-def test_a_case_the_plans_edit_makes_refuses_and_a_standing_one_is_noted(kind):
-    case = _case(kind, test_kind="unit_test")
-    before, after = MADE[kind]
+def test_a_case_new_after_the_plan_refuses_and_one_standing_before_is_noted(kind):
+    after, before, checks = _made(kind)
+    document = _written(after, checks)
+    (case,) = document["scheduled_checks"]["cases"]
+    assert case["kind"] == kind
     with pytest.raises(olc.CodeLocationLoadError) as raised:
-        olc.held_out_check(
-            _document(case),
-            [_edit("models/schema.yml", after)],
-            None,
-            read_before=_reader(before),
-        )
+        olc.held_out_check(document, _before(before))
     assert case["unique_id"] in str(raised.value)
+    assert "did not have" in str(raised.value)
     assert str(raised.value).endswith("Fix it, then plan again")
-    # The pair: the same case standing, and the plan editing that same file
-    # for something else (a description), adding no mark that gives it.
-    unrelated = after + "description: one row per order\n"
-    checked = olc.held_out_check(
-        _document(case),
-        [_edit("models/schema.yml", unrelated)],
-        None,
-        read_before=_reader(after),
-    )
-    assert checked.report["held_out_check"]["status"] == "noted"
-    assert checked.report["held_out_check"]["cases"] == [
-        {"unique_id": case["unique_id"], "kind": kind}
-    ]
+    # The pair: the same case standing before the plan is a note.
+    checked = olc.held_out_check(document, _before(after))
+    report = checked.report["held_out_check"]
+    assert report["status"] == "noted"
+    assert report["cases"] == [{"unique_id": case["unique_id"], "kind": kind}]
+    assert report["before"] == {"status": "compared"}
     (warning,) = checked.warnings
     assert case["unique_id"] in warning and "the plan goes ahead" in warning
-    # And a plan editing another file notes it too.
+
+
+def test_a_description_mentioning_the_tag_makes_no_case():
+    """A description that names dex_scheduled leaves the test's tags as they
+    were, so a case standing beside it stays a note. The pair: the same edit
+    putting the tag in the test's tags is refused."""
+
+    standing = _test("both", tags=["dex_scheduled", "dex_every_run"])
+    described = copy.deepcopy(standing)
+    described["description"] = "Runs in the dex_scheduled job and on dex_monitor."
+    every = _test("every", tags=["dex_every_run"])
+    checks = {_uid(standing), _uid(every)}
+    before = _manifest(standing, every)
     checked = olc.held_out_check(
-        _document(case), [_edit("models/other.yml", after)], None
+        _written(_manifest(described, every), checks), _before(before)
     )
     assert checked.report["held_out_check"]["status"] == "noted"
+    tagged = copy.deepcopy(every)
+    tagged["tags"].append("dex_scheduled")
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        olc.held_out_check(
+            _written(_manifest(standing, tagged), checks), _before(before)
+        )
+    assert _uid(tagged) in str(raised.value)
 
 
-def test_a_new_file_defining_the_case_refuses():
-    case = _case(cc.BOTH_CADENCES)
+def test_a_tag_moved_between_tests_of_one_file_that_makes_a_case_is_refused():
+    """dex_scheduled moves from A to B, which carries dex_every_run: the
+    file's count of each tag is unchanged, and B now carries both cadences.
+    C keeps a held-out tag, so the tag exclude stays in force."""
+
+    a = _test("a", tags=["dex_scheduled"])
+    b = _test("b", tags=["dex_every_run"])
+    c = _test("c", tags=["dex_scheduled"])
+    checks = {_uid(a), _uid(b), _uid(c)}
+    moved_a, moved_b = copy.deepcopy(a), copy.deepcopy(b)
+    moved_a["tags"] = []
+    moved_b["tags"] = ["dex_every_run", "dex_scheduled"]
+    after = _manifest(moved_a, moved_b, c)
+    document = _written(after, checks)
+    assert document["scheduled_checks"]["exclude"]["items"] == list(cc.TAG_EXCLUDE)
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        olc.held_out_check(document, _before(_manifest(a, b, c)))
+    assert _uid(moved_b) in str(raised.value)
+
+
+def test_a_tag_moved_between_data_tests_folders_that_makes_a_case_is_refused():
+    """dbt_project.yml moves `+tags: [dex_scheduled]` from `data_tests` folder
+    a to folder b, where a singular test reads two models: dbt resolves the
+    folder's tag into that test's tags, and it is never a check."""
+
+    def singular(name: str, folder: str, tags=()) -> dict:
+        return _test(
+            name,
+            tags=list(tags),
+            parents=(STG, MART),
+            generic=False,
+            file=f"tests/{folder}/{name}.sql",
+        )
+
+    in_a = singular("in_a", "a", tags=["dex_scheduled"])
+    in_b = singular("in_b", "b")
+    keep = _test("keep", tags=["dex_scheduled"])
+    before = _manifest(in_a, in_b, keep)
+    after = _manifest(
+        singular("in_a", "a"), singular("in_b", "b", tags=["dex_scheduled"]), keep
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        olc.held_out_check(_written(after, {_uid(keep)}), _before(before))
+    assert _uid(in_b) in str(raised.value)
+    assert "singular_test" in str(raised.value)
+
+
+def test_a_move_that_makes_no_new_case_is_not_refused():
+    """dex_scheduled moves from A to B, which carries no cadence tag: B is now
+    held out and A runs in each materialization, and neither is a case. A case
+    standing in the same file before the plan stays a note."""
+
+    a = _test("a", tags=["dex_scheduled"])
+    b = _test("b")
+    both = _test("both", tags=["dex_scheduled", "dex_every_run"])
+    checks = {_uid(a), _uid(b), _uid(both)}
+    moved_a, moved_b = copy.deepcopy(a), copy.deepcopy(b)
+    moved_a["tags"], moved_b["tags"] = [], ["dex_scheduled"]
+    checked = olc.held_out_check(
+        _written(_manifest(moved_a, moved_b, both), checks),
+        _before(_manifest(a, b, both)),
+    )
+    report = checked.report["held_out_check"]
+    assert report["status"] == "noted"
+    assert report["cases"] == [{"unique_id": _uid(both), "kind": cc.BOTH_CADENCES}]
+
+
+def test_a_new_test_that_is_a_case_refuses():
+    new = _test("new", tags=["dex_scheduled", "dex_every_run"])
+    with pytest.raises(olc.CodeLocationLoadError):
+        olc.held_out_check(_written(_manifest(new), {_uid(new)}), _before(_manifest()))
+
+
+@pytest.mark.parametrize(
+    ("scope", "reason"),
+    [
+        (None, "no_scope_recorded"),
+        (({f"test.{P}.both_cadences"}, {STG}), "pre_plan_parse_failed"),
+    ],
+    ids=["no_scope", "no_pre_plan_manifest"],
+)
+def test_where_the_project_before_the_plan_cannot_be_judged_each_case_is_noted(
+    scope, reason
+):
+    document = _document(_case(cc.BOTH_CADENCES), scope=scope)
+    checked = olc.held_out_check(document, lambda: (None, "pre_plan_parse_failed"))
+    report = checked.report["held_out_check"]
+    assert report["status"] == "noted"
+    assert report["before"] == {"status": "not_compared", "reason_code": reason}
+    assert any("none refused" in w for w in checked.warnings)
+
+
+def test_the_project_before_the_plan_is_parsed_only_for_a_refusable_case():
+    def refuse() -> None:
+        raise AssertionError("parsed the project before the plan")
+
+    scope = (set(), {STG})
+    for kind in (cc.TAGGED_PARENT, cc.CASE_VARIANT):
+        checked = olc.held_out_check(
+            _document(_case(kind), scope=scope), refuse, case_folds=True
+        )
+        assert checked.report["held_out_check"]["before"] == {"status": "not_needed"}
+    # The pair: a refusable case asks for it.
+    called = []
     with pytest.raises(olc.CodeLocationLoadError):
         olc.held_out_check(
-            _document(case),
-            [_edit("models/schema.yml", MADE[cc.BOTH_CADENCES][1])],
-            None,
+            _document(_case(cc.BOTH_CADENCES), scope=scope),
+            lambda: called.append(1) or (_manifest(), None),
         )
+    assert called == [1]
 
 
 def test_a_tagged_nodes_note_names_the_fallback_and_its_limit():
-    checked = olc.held_out_check(_document(_case(cc.TAGGED_NODE)), [], None)
+    after, _, checks = _made(cc.TAGGED_NODE)
+    checked = olc.held_out_check(_written(after, checks), _before(after))
     (warning,) = checked.warnings
     assert "one exclude selector per held-out test" in warning
     assert "above 200 resources" in warning
     assert "remove the tag" in warning
 
 
-def test_a_tagged_parent_is_noted_even_where_the_plan_edits_its_file():
+def test_a_tagged_parent_is_noted_even_where_the_plan_makes_it():
     case = _case(cc.TAGGED_PARENT, files=("models/sources.yml",))
-    edit = _edit("models/sources.yml", "tags: [dex_scheduled]\n")
-    checked = olc.held_out_check(_document(case), [edit], None)
+    checked = olc.held_out_check(
+        _document(case, scope=(set(), {STG})), _before(_manifest())
+    )
     assert checked.report["held_out_check"]["status"] == "noted"
 
 
@@ -492,7 +665,7 @@ def test_a_tagged_parent_is_noted_even_where_the_plan_edits_its_file():
 def test_a_case_variant_is_noted_on_windows_alone_and_never_refused(folds):
     case = _case(cc.CASE_VARIANT)
     checked = olc.held_out_check(
-        _document(case), [_edit("models/schema.yml")], None, case_folds=folds
+        _document(case, scope=(set(), {STG})), _before(_manifest()), case_folds=folds
     )
     noted = checked.report["held_out_check"]["cases"]
     if folds:
@@ -503,138 +676,99 @@ def test_a_case_variant_is_noted_on_windows_alone_and_never_refused(folds):
         assert checked.report["held_out_check"]["status"] == "clean"
 
 
-def test_a_package_case_whose_path_the_plan_edits_is_only_noted():
-    case = _case(cc.TAGGED_NODE, files=("models/x.sql",), in_project=False)
-    edit = _edit("models/x.sql", "{{ config(tags=['dex_scheduled']) }}\n")
-    checked = olc.held_out_check(_document(case), [edit], None)
-    assert checked.report["held_out_check"]["status"] == "noted"
-
-
 def test_a_case_the_component_recorded_as_unrefusable_is_only_noted():
-    # The graph file's own verdict decides, whatever the kind: the edit adds
-    # the second cadence tag, which would refuse a refusable record.
-    case = {**_case(cc.BOTH_CADENCES), "refusable": False}
-    edit = _edit("models/schema.yml", "tags: [dex_scheduled, dex_every_run]\n")
-    checked = olc.held_out_check(_document(case), [edit], None)
+    # The graph file's own verdict decides, whatever the kind: the case is
+    # new after the plan, which would refuse a refusable record.
+    after, before, checks = _made(cc.BOTH_CADENCES)
+    document = _written(after, checks)
+    document["scheduled_checks"]["cases"][0]["refusable"] = False
+    checked = olc.held_out_check(document, _before(before))
     assert checked.report["held_out_check"]["status"] == "noted"
-
-
-def test_a_deleted_file_makes_no_case():
-    # Deleting the file that defined a marker with its tag takes the tag away
-    # with the test itself, so it gives no marker case.
-    case = _case(cc.MARKER_WITHOUT_TAG)
-    before = (
-        "      tags: [dex_monitor]\n      meta:\n        dex:\n          monitor: {}\n"
-    )
-    deleted = PlanEdit(path="models/schema.yml", kind=EditKind.SCHEMA_YML, op="delete")
-    checked = olc.held_out_check(
-        _document(case), [deleted], None, read_before=lambda path: before
-    )
-    assert checked.report["held_out_check"]["status"] == "noted"
-
-
-PROJECT = "name: shop\nversion: '1.0'\nconfig-version: 2\n"
-
-
-@pytest.mark.parametrize(
-    ("kind", "added", "elsewhere"),
-    [
-        (
-            cc.NOT_A_CHECK,
-            "data_tests:\n  shop:\n    +tags: [dex_scheduled]\n",
-            "seeds:\n  shop:\n    +tags: [dex_scheduled]\n",
-        ),
-        (
-            cc.BOTH_CADENCES,
-            "data_tests:\n  shop:\n    +tags: dex_every_run\n",
-            # A model's tags never reach its tests.
-            "models:\n  shop:\n    +tags: [dex_every_run]\n",
-        ),
-        (
-            cc.TAGGED_NODE,
-            "models:\n  shop:\n    staging:\n      +tags: [dex_monitor]\n",
-            "data_tests:\n  shop:\n    +tags: [dex_monitor]\n",
-        ),
-        (
-            cc.MARKER_WITHOUT_TAG,
-            "data_tests:\n  shop:\n    +meta:\n      dex:\n        monitor: {}\n",
-            "models:\n  shop:\n    +meta:\n      dex:\n        monitor: {}\n",
-        ),
-    ],
-    ids=["not_a_check", "both_cadences", "tagged_node", "marker_without_tag"],
-)
-def test_a_dbt_project_yml_edit_adding_the_mark_refuses_and_another_is_noted(
-    kind, added, elsewhere
-):
-    case = _case(kind, files=("models/untouched.yml",), test_kind="source_test")
-    project = _edit("dbt_project.yml", PROJECT + added, EditKind.PROJECT_YML)
-    with pytest.raises(olc.CodeLocationLoadError) as raised:
-        olc.held_out_check(_document(case), [project], PROJECT)
-    assert case["unique_id"] in str(raised.value)
-    # The pairs: the same mark under a key that configures another kind of
-    # node, and an unrelated tag, are notes.
-    for text in (elsewhere, "models:\n  shop:\n    +tags: [finance]\n"):
-        other = _edit("dbt_project.yml", PROJECT + text, EditKind.PROJECT_YML)
-        checked = olc.held_out_check(_document(case), [other], PROJECT)
-        assert checked.report["held_out_check"]["status"] == "noted", text
-
-
-def test_a_tag_moved_within_dbt_project_yml_makes_no_case():
-    case = _case(cc.NOT_A_CHECK, files=("models/untouched.yml",), test_kind="unit_test")
-    before = PROJECT + "data_tests:\n  shop:\n    a:\n      +tags: [dex_scheduled]\n"
-    after = PROJECT + "data_tests:\n  shop:\n    b:\n      +tags: [dex_scheduled]\n"
-    edit = _edit("dbt_project.yml", after, EditKind.PROJECT_YML)
-    checked = olc.held_out_check(_document(case), [edit], before)
-    assert checked.report["held_out_check"]["status"] == "noted"
-    # The pair: written twice now, once more than before.
-    twice = after + "    c:\n      +tags: [dex_scheduled]\n"
-    edit = _edit("dbt_project.yml", twice, EditKind.PROJECT_YML)
-    with pytest.raises(olc.CodeLocationLoadError):
-        olc.held_out_check(_document(case), [edit], before)
-
-
-def test_taking_the_monitor_tag_out_of_dbt_project_yml_makes_a_marker_case():
-    case = _case(cc.MARKER_WITHOUT_TAG, files=("models/untouched.yml",))
-    before = PROJECT + "data_tests:\n  shop:\n    +tags: [dex_monitor]\n"
-    after = _edit("dbt_project.yml", PROJECT, EditKind.PROJECT_YML)
-    with pytest.raises(olc.CodeLocationLoadError):
-        olc.held_out_check(_document(case), [after], before)
-    # The pair: taking out a tag that gives the marker case nothing.
-    other = PROJECT + "data_tests:\n  shop:\n    +tags: [finance]\n"
-    checked = olc.held_out_check(_document(case), [after], other)
-    assert checked.report["held_out_check"]["status"] == "noted"
+    assert checked.report["held_out_check"]["before"] == {"status": "not_needed"}
 
 
 def test_a_graph_file_with_no_cases_is_not_checked_never_clean():
-    checked = olc.held_out_check(copy.deepcopy(AGREEING), [], None)
+    checked = olc.held_out_check(copy.deepcopy(AGREEING), _before(_manifest()))
     assert checked.report["held_out_check"] == {
         "status": "not_checked",
         "reason_code": "no_cases_recorded",
     }
     assert checked.warnings
     # The pair: a graph file that records none clean.
-    assert olc.held_out_check(_document(), [], None).report["held_out_check"] == {
+    clean = olc.held_out_check(_document(scope=(set(), {STG})), _before(_manifest()))
+    assert clean.report["held_out_check"] == {
         "status": "clean",
         "exclude": "tag",
         "cases": [],
+        "before": {"status": "not_needed"},
     }
 
 
+class _Engine:
+    class config:  # noqa: N801 - the engine's own attribute name
+        dbt_target = "dev"
+
+    def __init__(self, root) -> None:
+        self.root = root
+
+    def project_dir(self):
+        return self.root
+
+
+@pytest.mark.parametrize(
+    ("parsed", "expected"),
+    [
+        ({"available": True, "success": True, "manifest": {"nodes": {}}}, None),
+        ({"available": False, "success": None}, "dbt_unavailable"),
+        (
+            {"available": True, "success": False, "manifest": None},
+            "pre_plan_parse_failed",
+        ),
+        (
+            {"available": True, "success": True, "manifest": None},
+            "pre_plan_manifest_unread",
+        ),
+    ],
+    ids=["parsed", "no_dbt", "parse_failed", "no_manifest"],
+)
+def test_the_pre_plan_manifest_is_one_parse_of_the_project_with_no_edit(
+    tmp_path, monkeypatch, parsed, expected
+):
+    build = importlib.import_module("exmergo_dex_core.transform.build")
+
+    seen = []
+
+    def shadow_parse(project_dir, edits, **kwargs):
+        seen.append((project_dir, list(edits), kwargs))
+        return parsed
+
+    monkeypatch.setattr(build, "shadow_parse", shadow_parse)
+    manifest, reason = olc.pre_plan_manifest(_Engine(tmp_path))
+    assert seen == [(tmp_path, [], {"target": "dev", "keep_manifest": True})]
+    assert reason == expected
+    assert (manifest == {"nodes": {}}) is (expected is None)
+
+
 # --- through `transform plan`, with a stand-in load --------------------------------
+
+
+def _stand_in(load, kind: str = cc.BOTH_CADENCES, *, standing: bool) -> None:
+    """The graph file the stand-in load writes, holding one case, and the
+    manifest the project had before the plan: with the case, or without."""
+
+    after, before, checks = _made(kind)
+    load.graph = _written(after, checks)
+    load.before = (after if standing else before, None)
 
 
 def test_a_plan_whose_edit_makes_a_case_is_refused_and_stores_nothing(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/mart.sql",)))
-    tagged = (
-        "{{ config(tags=['dex_scheduled', 'dex_every_run']) }}\n"
-        "select id from {{ ref('stg_a') }}\n"
-    )
+    _stand_in(load, standing=False)
     with pytest.raises(olc.CodeLocationLoadError) as raised:
-        _plan(root, sql("mart", tagged))
-    assert f"test.{P}.both_cadences" in str(raised.value)
+        _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
+    assert f"test.{P}.t" in str(raised.value)
     with DexEngine.from_repo(str(root)) as engine:
         assert engine.plans().plans == []
 
@@ -643,12 +777,12 @@ def test_the_same_case_standing_is_noted_on_the_stored_plan(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    # The plan edits the very file that defines the case, adding no mark.
-    load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/mart.sql",)))
+    _stand_in(load, standing=True)
     planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
     assert planned.plan_id
     assert planned.orchestration["held_out_check"]["status"] == "noted"
-    assert any(f"test.{P}.both_cadences" in w for w in planned.warnings)
+    assert planned.orchestration["held_out_check"]["before"] == {"status": "compared"}
+    assert any(f"test.{P}.t" in w for w in planned.warnings)
     # The graph comparison still ran beside it.
     assert planned.orchestration["graph_check"]["status"] == "agree"
 
@@ -660,7 +794,7 @@ def test_an_ejected_location_reads_the_held_out_check_as_not_checked(
 
     root = _repo(tmp_path, monkeypatch)
     (root / ORCH / "dex_ejected.yml").write_text("version: 1\n", "utf-8")
-    load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/mart.sql",)))
+    _stand_in(load, standing=False)
     planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
     assert planned.orchestration["held_out_check"] == {
         "status": "not_checked",
@@ -672,7 +806,7 @@ def test_a_plan_stored_with_no_parse_reads_the_cases_as_not_checked(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    load.graph = _document(_case(cc.BOTH_CADENCES, files=("models/mart.sql",)))
+    _stand_in(load, standing=False)
     planned = _plan(
         root, sql("mart", "select id from {{ ref('stg_a') }}\n"), no_parse=True
     )

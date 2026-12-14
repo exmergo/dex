@@ -483,6 +483,54 @@ def test_the_standing_cases_are_noted_and_the_plan_goes_ahead(by_tag, tmp_path):
     assert (UPPER in noted) is olc.CASE_FOLDS
 
 
+def _data_tests_tag(fixture: OrchestrationFixture, folder: str) -> PlanEdit:
+    """``dbt_project.yml`` with ``+tags: [dex_scheduled]`` under ``data_tests``
+    for the singular tests in ``tests/<folder>/`` alone."""
+
+    path = fixture.dbt_dir / "dbt_project.yml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["data_tests"] = {PROJECT_NAME: {folder: {"+tags": ["dex_scheduled"]}}}
+    return PlanEdit(
+        path="dbt_project.yml",
+        new_content=yaml.safe_dump(document, sort_keys=False),
+        kind=EditKind.PROJECT_YML,
+    )
+
+
+def test_a_tag_moved_between_data_tests_folders_is_refused_where_it_makes_a_case(
+    by_tag, tmp_path
+):
+    """Before the plan, folder ``a`` of the tests carries dex_scheduled, so
+    its singular test over two models is a case already. The plan moves the
+    tag to folder ``b``: the project file writes the tag as often as before,
+    and dbt gives it to ``b``'s singular test, a case the project did not
+    have. The pair: the same move to a folder holding no test makes none."""
+
+    fixture = _copy(by_tag[0], tmp_path)
+    reads_two = (
+        "select 1 as failed from {{ ref('stg_order_items') }} i\n"
+        "join {{ ref('stg_orders') }} o on false\n"
+    )
+    for folder in ("a", "b"):
+        (fixture.dbt_dir / "tests" / folder).mkdir(parents=True)
+        (fixture.dbt_dir / "tests" / folder / f"in_{folder}.sql").write_text(
+            reads_two, encoding="utf-8"
+        )
+    standing = _data_tests_tag(fixture, "a")
+    (fixture.dbt_dir / "dbt_project.yml").write_text(
+        standing.new_content, encoding="utf-8"
+    )
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(fixture, _data_tests_tag(fixture, "b"))
+    assert f"test.{PROJECT_NAME}.in_b" in str(raised.value)
+    assert f"test.{PROJECT_NAME}.in_a" not in str(raised.value)
+    planned = _plan(fixture, _data_tests_tag(fixture, "c"))
+    assert planned.plan_id
+    report = planned.orchestration["held_out_check"]
+    assert report["before"] == {"status": "compared"}
+    assert not [c for c in report["cases"] if c["unique_id"].endswith(".in_b")]
+
+
 def test_a_plan_tagging_a_model_dex_scheduled_is_refused_naming_it(by_tag, tmp_path):
     fixture = _copy(by_tag[0], tmp_path)
     path = fixture.dbt_dir / "models" / "marts" / f"_{CHILD_MODEL}.yml"

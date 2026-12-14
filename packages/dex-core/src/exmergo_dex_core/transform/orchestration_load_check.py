@@ -74,7 +74,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -82,6 +81,7 @@ from typing import Any
 
 import yaml
 
+from ..check_cadence import held_out_cases
 from ..edits import EditOp
 from .plans import PlanEdit, PlanError
 
@@ -949,29 +949,6 @@ def _not_checked(reason: str, why: str) -> LoadCheck:
 #: does on Windows: a case variant is noted here only then.
 CASE_FOLDS = os.name == "nt"
 
-#: The marks that can give each refusable kind (a cadence tag, or ``monitor``
-#: for the ``meta.dex.monitor`` marker), and the top-level keys of
-#: ``dbt_project.yml`` that configure that kind of node.
-_TEST_KEYS = ("data_tests", "tests", "unit_tests")
-_NODE_KEYS = ("models", "seeds", "snapshots")
-_KIND_MARKS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "both_cadences": (("dex_scheduled", "dex_every_run"), _TEST_KEYS),
-    "not_a_check": (("dex_scheduled", "dex_monitor"), _TEST_KEYS),
-    "tag_in_config_only": (("dex_scheduled", "dex_monitor"), _TEST_KEYS),
-    "tagged_node": (("dex_scheduled", "dex_monitor"), _NODE_KEYS),
-    # The marker added, or (below) the tag taken away from beside it.
-    "marker_without_tag": (("monitor",), _TEST_KEYS),
-}
-_CADENCE_TAGS = ("dex_scheduled", "dex_every_run", "dex_monitor")
-#: A mark as text: a cadence tag as a whole word, or a ``monitor:`` key.
-_TEXT_MARKS = {
-    **{
-        tag: re.compile(rf"(?<![A-Za-z0-9_]){tag}(?![A-Za-z0-9_])")
-        for tag in _CADENCE_TAGS
-    },
-    "monitor": re.compile(r"(?<![A-Za-z0-9_])monitor\s*:"),
-}
-
 #: What each case does once the plan lands, and its fix, for a refusal or a
 #: note.
 _CASE_TEXT = {
@@ -1010,128 +987,85 @@ _CASE_TEXT = {
 }
 
 
-def _project_marks(text: str | None) -> Counter[tuple[str, str]]:
-    """How often ``dbt_project.yml`` writes each cadence tag (in a ``+tags`` or
-    ``tags`` value) and the monitor marker (a ``dex.monitor`` under ``+meta``
-    or ``meta``), by the top-level key it sits under. Nothing for a file that
-    does not read."""
-
-    try:
-        document = yaml.safe_load(text) if text else None
-    except yaml.YAMLError:
-        return Counter()
-    found: Counter[tuple[str, str]] = Counter()
-
-    def walk(value: Any, top: str) -> None:
-        if isinstance(value, Mapping):
-            for key, child in value.items():
-                name = str(key)
-                if name in ("+tags", "tags"):
-                    values = [child] if isinstance(child, str) else child
-                    if isinstance(values, list):
-                        for tag in values:
-                            if tag in _CADENCE_TAGS:
-                                found[(top, tag)] += 1
-                elif name in ("+meta", "meta") and isinstance(child, Mapping):
-                    dex = child.get("dex")
-                    if isinstance(dex, Mapping) and "monitor" in dex:
-                        found[(top, "monitor")] += 1
-                walk(child, top)
-        elif isinstance(value, list):
-            for child in value:
-                walk(child, top)
-
-    if isinstance(document, Mapping):
-        for key, value in document.items():
-            walk(value, str(key))
-    return found
-
-
-def _text_marks(text: str | None) -> Counter[str]:
-    """How often a file's text writes each mark (:data:`_TEXT_MARKS`)."""
-
-    return Counter(
-        {
-            mark: len(pattern.findall(text or ""))
-            for mark, pattern in _TEXT_MARKS.items()
-        }
-    )
-
-
-def _gives(kind: str, added: set[str], taken: set[str]) -> bool:
-    """Whether marks ``added`` (and ``taken`` away) can give a case of
-    ``kind``: one of its marks added, or for a marker without its tag, the tag
-    taken away."""
-
-    marks, _ = _KIND_MARKS.get(kind, ((), ()))
-    if added & set(marks):
-        return True
-    return kind == "marker_without_tag" and "dex_monitor" in taken
-
-
-def _made_by_plan(
-    case: Mapping[str, Any],
-    edits: Mapping[str, str],
-    read_before: Callable[[str], str | None],
-    project: tuple[Counter[tuple[str, str]], Counter[tuple[str, str]]] | None,
-) -> bool:
-    """Whether the plan's own edits make ``case``: an edit to a file defining
-    the node that adds a mark that can give it (or, for a marker, takes its tag
-    away), or the same in ``dbt_project.yml`` under the key that configures
-    that kind of node. An edit to the file that adds no such mark (a
-    description, a column) leaves a case already standing a note."""
-
-    kind = str(case.get("kind"))
-    if not case.get("refusable") or kind not in _KIND_MARKS:
-        return False
-    if case.get("in_project"):
-        for path in case.get("files") or ():
-            if path not in edits:
-                continue
-            after, before = _text_marks(edits[path]), _text_marks(read_before(path))
-            added = {m for m in after if after[m] > before[m]}
-            taken = {m for m in after if after[m] < before[m]}
-            if _gives(kind, added, taken):
-                return True
-    if project is None:
-        return False
-    after_marks, before_marks = project
-    _, keys = _KIND_MARKS[kind]
-    added = {
-        m for (k, m), n in after_marks.items() if k in keys and n > before_marks[(k, m)]
-    }
-    taken = {
-        m for (k, m), n in before_marks.items() if k in keys and n > after_marks[(k, m)]
-    }
-    return _gives(kind, added, taken)
-
-
 def _case_line(case: Mapping[str, Any]) -> str:
     text = _CASE_TEXT.get(str(case.get("kind")), str(case.get("kind")))
     return f"{case.get('unique_id')} {text.format(test_kind=case.get('test_kind'))}"
 
 
+#: Where the manifest of the project before the plan comes from: the reason
+#: code a plan reads when it could not be had, else ``None``.
+PrePlanManifest = tuple[Mapping[str, Any] | None, str | None]
+
+_BEFORE_WHY = {
+    "no_scope_recorded": (
+        "the component's graph file records no scope (checks and materialized "
+        "nodes) to judge the project before the plan by"
+    ),
+    "dbt_unavailable": "dbt or the project's profiles.yml is not available",
+    "pre_plan_parse_failed": "the project before the plan does not parse",
+    "pre_plan_manifest_unread": (
+        "the parse of the project before the plan wrote no manifest"
+    ),
+}
+
+
+def pre_plan_manifest(engine: Any) -> PrePlanManifest:
+    """The manifest of the dbt project as it stands before the plan: one
+    ``dbt parse`` of a throwaway copy with no edit overlaid
+    (:func:`~.build.shadow_parse`), on the dev target the plan reads."""
+
+    from .build import shadow_parse
+
+    parsed = shadow_parse(
+        Path(engine.project_dir()),
+        [],
+        target=engine.config.dbt_target,
+        keep_manifest=True,
+    )
+    if not parsed.get("available"):
+        return None, "dbt_unavailable"
+    if not parsed.get("success"):
+        return None, "pre_plan_parse_failed"
+    manifest = parsed.get("manifest")
+    if not isinstance(manifest, Mapping):
+        return None, "pre_plan_manifest_unread"
+    return manifest, None
+
+
+def _scope(split: Mapping[str, Any]) -> tuple[set[str], set[str]] | None:
+    scope = split.get("scope")
+    if not isinstance(scope, Mapping):
+        return None
+    checks, materialized = scope.get("checks"), scope.get("materialized")
+    if not isinstance(checks, list) or not isinstance(materialized, list):
+        return None
+    return {str(u) for u in checks}, {str(u) for u in materialized}
+
+
 def held_out_check(
     document: Mapping[str, Any],
-    dbt_edits: Sequence[PlanEdit],
-    project_before: str | None,
+    manifest_before: Callable[[], PrePlanManifest] | None = None,
     *,
     case_folds: bool | None = None,
-    read_before: Callable[[str], str | None] | None = None,
 ) -> LoadCheck:
     """The cases the component recorded in its graph file
-    (``scheduled_checks.cases``) read against the plan (#1886). ``read_before``
-    reads a file of the dbt project as it stands before the plan (``None``
-    where it does not exist).
+    (``scheduled_checks.cases``) read against the project before the plan
+    (#1886).
 
-    A case the plan's own edits make refuses it, naming each unique id; one
-    that already stands is a note. A case variant is a note on Windows alone,
-    and never refuses."""
+    A refusable case the project did not have before the plan is one the
+    plan's edits make, and refuses it, naming each unique id: the cases are
+    judged again over ``manifest_before()`` (the pre-plan manifest), by the
+    scope the graph file records (``scheduled_checks.scope``), and a case is
+    new where its unique id and kind are not among them. Every other case is
+    a note. ``manifest_before`` is called only where a refusable case is
+    recorded. A case variant is a note on Windows alone, and never refuses.
+    Where the project before the plan cannot be judged, each case is noted
+    and ``before`` says why none was compared."""
 
     folds = CASE_FOLDS if case_folds is None else case_folds
     split = document.get("scheduled_checks")
     cases = split.get("cases") if isinstance(split, Mapping) else None
-    if not isinstance(cases, list):
+    if not isinstance(split, Mapping) or not isinstance(cases, list):
         return LoadCheck(
             report={
                 "held_out_check": {
@@ -1145,61 +1079,76 @@ def held_out_check(
                 "disagree"
             ],
         )
-    edits = {
-        edit.path.replace("\\", "/"): edit.new_content or ""
-        for edit in dbt_edits
-        if edit.op is EditOp.UPSERT
-    }
-    project = None
-    if "dbt_project.yml" in edits:
-        project = (
-            _project_marks(edits["dbt_project.yml"]),
-            _project_marks(project_before),
-        )
-    before = read_before if read_before is not None else (lambda path: None)
-    refused: list[Mapping[str, Any]] = []
-    noted: list[Mapping[str, Any]] = []
-    for case in cases:
-        if not isinstance(case, Mapping) or not isinstance(case.get("unique_id"), str):
-            continue
-        if case.get("kind") == "case_variant" and not folds:
-            continue
-        if _made_by_plan(case, edits, before, project):
-            refused.append(case)
+    recorded = [
+        case
+        for case in cases
+        if isinstance(case, Mapping)
+        and isinstance(case.get("unique_id"), str)
+        and (case.get("kind") != "case_variant" or folds)
+    ]
+    refusable = [
+        c for c in recorded if c.get("refusable") and c.get("kind") != "case_variant"
+    ]
+    before: dict[str, Any] = {"status": "not_needed"}
+    new: list[Mapping[str, Any]] = []
+    if refusable:
+        scope = _scope(split)
+        reason: str | None
+        if scope is None:
+            manifest, reason = None, "no_scope_recorded"
+        elif manifest_before is None:
+            manifest, reason = None, "dbt_unavailable"
         else:
-            noted.append(case)
-    if refused:
+            manifest, reason = manifest_before()
+        if manifest is None or scope is None:
+            before = {"status": "not_compared", "reason_code": reason}
+        else:
+            standing = {
+                (case["unique_id"], case["kind"])
+                for case in held_out_cases(manifest, *scope)
+            }
+            new = [
+                c for c in refusable if (c["unique_id"], c.get("kind")) not in standing
+            ]
+            before = {"status": "compared"}
+    if new:
         raise CodeLocationLoadError(
-            "the plan's own edits make a test that dbt's tag selection and Dex's "
-            "held-out rule read apart: "
-            + "; ".join(_case_line(case) for case in refused)
+            "the plan's edits make a test that dbt's tag selection and Dex's "
+            "held-out rule read apart, one the project before the plan did not "
+            "have: "
+            + "; ".join(_case_line(case) for case in new)
             + ". Fix it, then plan again"
         )
-    exclude = split.get("exclude") if isinstance(split, Mapping) else None
+    exclude = split.get("exclude")
     form = exclude.get("form") if isinstance(exclude, Mapping) else None
     report = {
         "held_out_check": {
-            "status": "noted" if noted else "clean",
+            "status": "noted" if recorded else "clean",
             "exclude": form if form in ("tag", "per_test") else None,
             "cases": [
                 {"unique_id": case["unique_id"], "kind": case.get("kind")}
-                for case in noted
+                for case in recorded
             ],
+            "before": before,
         }
     }
     warnings = [
         f"{_case_line(case)} (it stands in the project, so the plan goes ahead)"
-        for case in noted
+        for case in recorded
     ]
+    if before["status"] == "not_compared":
+        why = _BEFORE_WHY.get(str(before.get("reason_code")), "")
+        warnings.append(
+            f"no held-out case was told new from standing ({why}), so each is "
+            "noted and none refused; see data.orchestration.held_out_check.before"
+        )
     return LoadCheck(report=report, warnings=warnings)
 
 
 def _compare(
     copy: LoadCopy,
     schedule_path: str,
-    dbt_edits: Sequence[PlanEdit] = (),
-    project_before: str | None = None,
-    read_before: Callable[[str], str | None] | None = None,
+    manifest_before: Callable[[], PrePlanManifest] | None = None,
 ) -> LoadCheck:
     """The comparison after a load that succeeded, or why it was not run, and
     the held-out cases the graph file records read against the plan
@@ -1246,8 +1195,8 @@ def _compare(
             f"{schedule_path} (the component names another file), so its "
             "downstream entries are not the ones read here",
         )
-    # Refuses where the plan's own edits make a case, before any comparison.
-    held = held_out_check(document, dbt_edits, project_before, read_before=read_before)
+    # Refuses where the plan's edits make a case, before any comparison.
+    held = held_out_check(document, manifest_before)
 
     manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
     if manifest is None:
@@ -1511,16 +1460,6 @@ def _edited_digests(
     return out
 
 
-def _read_text(path: Path) -> str | None:
-    """A file's text as it stands, or ``None`` where it is absent or does not
-    read."""
-
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-
-
 def _require_dagster(path: str) -> None:
     from ..dagster_dependency import DagsterDependencyError, missing_distributions
 
@@ -1615,16 +1554,8 @@ def check_code_location(
                 f"the code location at {path} does not load as the plan leaves it: "
                 f"{reason}"
             )
-        try:
-            project_before = (dbt_dir / "dbt_project.yml").read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            project_before = None
         compared = _compare(
-            copy,
-            schedule_path,
-            dbt_edits,
-            project_before,
-            read_before=lambda path: _read_text(dbt_dir / path),
+            copy, schedule_path, manifest_before=lambda: pre_plan_manifest(engine)
         )
         report = {"load": {"status": "loaded", "command": "dg check defs"}}
         if without_deps:

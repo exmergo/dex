@@ -54,7 +54,7 @@ import re
 import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
@@ -568,6 +568,11 @@ class Placement:
     #: Where dbt's ``tag:`` reading and Dex's held-out rule disagree
     #: (:func:`~exmergo_dex_core.check_cadence.held_out_cases`), for the plan.
     cases: tuple[Mapping[str, Any], ...] = ()
+    #: What the cases were judged over: the tests this component turned into
+    #: checks, and the models, seeds and snapshots it materializes, so the plan
+    #: can judge the project before it by the same scope.
+    checks: tuple[str, ...] = ()
+    materialized: tuple[str, ...] = ()
 
 
 #: The characters dbt's ``fqn`` method reads as wildcards.
@@ -904,7 +909,11 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
     # dbt's `tag:` compares with fnmatch, which folds case where the platform
     # does (Windows): the load runs where its dbt runs.
     fold = os.path.normcase("A") == "a"
-    where = _placed(nodes, checks, held, not_checks, cases, fold)
+    where = replace(
+        _placed(nodes, checks, held, not_checks, cases, fold),
+        checks=tuple(sorted(checks)),
+        materialized=tuple(sorted(materialized)),
+    )
     # Each case is logged as the exclude this component settled on reads it.
     tag_in_force = where.form == "tag" and bool(where.exclude)
     for case in cases:
