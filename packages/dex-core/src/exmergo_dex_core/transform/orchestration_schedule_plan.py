@@ -61,7 +61,7 @@ from .materialization import (
 )
 from .plans import EditKind, PlanEdit, PlanError
 
-__all__ = ["ScheduleOutcome", "derive_schedule", "now"]
+__all__ = ["ScheduleOutcome", "derive_schedule", "now", "rewrite_entry"]
 
 #: What the derivation reads in it: ``enabled=false``, ``materialized='ephemeral'``.
 _DISABLED_ARG = re.compile(r"\benabled\s*=\s*False\b", re.IGNORECASE)
@@ -901,6 +901,26 @@ def _content_lines(text: str) -> int:
     while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
         lines.pop()
     return max(len(lines), 1)
+
+
+def rewrite_entry(
+    content: str, on_disk: Any, entry: od.Entry
+) -> tuple[str, str | None]:
+    """``content`` with ``entry`` in place of the entry of the same identity, or
+    added after the last one where the file has none, every other byte kept,
+    and why it could not be written (or ``None``). The text comes back as it
+    was where the entry already reads so.
+
+    How ``maintain diagnose`` writes the one entry a schedule repair changes
+    (#1735), through the splice a derivation writes with.
+    """
+
+    written = {(e.kind, e.name): e for e in on_disk.entries}.get(entry.identity)
+    reference = {entry.identity: _normalized(written.text)} if written else {}
+    text, _rows, _divergences, why = _splice(
+        content, on_disk, reference, od.Derivation(entries=[entry]), record=False
+    )
+    return text, why
 
 
 # --- the schedule against its derivation, for maintain (#1736) --------------------
