@@ -196,6 +196,35 @@ def test_a_check_no_test_answers_is_left_unmapped():
     assert found.ambiguous == frozenset()
 
 
+def test_a_dex_verify_check_the_graph_lists_is_counted_apart_and_not_folded():
+    # Dex verify's own checks (#1728) are no dbt test: the graph file lists
+    # them under dex_checks, so they are neither unmapped nor folded.
+    dex_check = "dex_columns_e477d4f2"
+    run = _drun("r1", T0, _check("FAILED", name=dex_check))
+    graph = {"dex_checks": {"checks": [{"asset": ORDERS, "check": dex_check}]}}
+    manifest = _named(_manifest(elementary=False))
+    listed = dagster_history([run], manifest=manifest, claims={}, graph=graph)
+    assert (listed.dex_checks, listed.unmapped, listed.observations) == (1, 0, ())
+    # A Dex check's name is enough: an execution from before its claim
+    # changed is no longer in today's graph, and is still no dbt test.
+    unlisted = dagster_history([run], manifest=manifest, claims={}, graph={})
+    assert (unlisted.dex_checks, unlisted.unmapped) == (1, 0)
+    # The pair: a check of no test and no Dex name is unmapped.
+    other = _drun("r2", T0, _check("FAILED", name="custom_check"))
+    assert (
+        dagster_history([other], manifest=manifest, claims={}, graph={}).unmapped == 1
+    )
+
+
+def test_a_dex_checks_section_that_is_no_list_lists_nothing():
+    run = _drun("r1", T0, _check("FAILED", name="custom_check"))
+    graph = {"assets": [], "dex_checks": {"checks": 1}}
+    built = dagster_history(
+        [run], manifest=_named(_manifest(elementary=False)), claims={}, graph=graph
+    )
+    assert (built.dex_checks, built.unmapped) == (0, 1)
+
+
 # --- a status is an outcome ---------------------------------------------------
 
 

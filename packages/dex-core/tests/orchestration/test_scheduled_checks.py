@@ -266,7 +266,12 @@ def test_the_job_runs_the_held_out_tests_and_never_a_model(cadenced):
     assert _names(nodes) == IN_JOB
     assert all(unique_id.startswith("test.") for unique_id in nodes)
     assert run.materialized == ()
-    assert {c.check for c in run.checks} == IN_JOB
+    # Dex verify's scheduled checks join the job beside the held-out tests
+    # (#1728): each carries its dex_verify entry and is no dbt test.
+    assert {c.check for c in run.checks if c.dex_verify is None} == IN_JOB
+    assert {c.dex_verify["cadence"] for c in run.checks if c.dex_verify} == {
+        "scheduled"
+    }
     # The select reaches order_item_lines (tagged dex_scheduled), its own test,
     # and the tests that are not checks, by dbt's eager selection: none runs.
     assert not _names(nodes) & {CHILD_MODEL, CHILD_TEST, *NOT_CHECKS}
@@ -1020,7 +1025,18 @@ def test_an_ejected_location_holds_the_same_split(cadenced, built, tmp_path):
         selected[name] = sorted(
             key.to_user_string() for key in job.asset_layer.asset_graph.asset_check_keys
         )
-    assert selected["component"] == selected["ejected"]
+    # The eject does not carry Dex verify's checks (#1728): the component's
+    # job holds them beside the held-out tests, the ejected job does not.
+    dex_checks = {
+        key.to_user_string()
+        for checks_def in component.asset_checks or ()
+        for key in checks_def.check_keys
+    }
+    assert dex_checks
+    assert not dex_checks & set(selected["ejected"])
+    assert [k for k in selected["component"] if k not in dex_checks] == selected[
+        "ejected"
+    ]
     # The materialization leaves the held-out tests out, as the component's does.
     before = run_results(ejected.root)
     materialize(definitions, [PARENT])

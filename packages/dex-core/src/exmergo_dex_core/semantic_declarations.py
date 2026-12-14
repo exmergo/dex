@@ -322,13 +322,19 @@ class Freshness(_Strict):
     column must hold a value from that day, on every day or only on ``days``.
     A lag is not a deadline: "no more than six hours behind" is not "updated
     by 07:00", so neither is read as the other. A block states a lag, a
-    deadline, or both; ``timezone`` comes with a deadline and never without."""
+    deadline, or both; ``timezone`` comes with a deadline and never without.
+
+    ``lead`` (#1734) is how long before the deadline the model's run is
+    triggered, where it is not ``orchestration.deadline_lead``: one model whose
+    runs take longer than the project's lead is given its own, under a day. It
+    comes with a deadline and never without."""
 
     max_lag: str | None = None
     basis: TimeProvenance
     deadline: str | None = None
     timezone: str | None = None
     days: list[str] | None = None
+    lead: str | None = None
 
     @field_validator("max_lag", mode="before")
     @classmethod
@@ -341,6 +347,24 @@ class Freshness(_Strict):
                 "text (for example '6h')"
             )
         return normalized_lag(lag_seconds(value))
+
+    @field_validator("lead", mode="before")
+    @classmethod
+    def _lead(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(
+                "lead is a whole number and a unit, s, m, h or d, written as text "
+                "(for example '3h')"
+            )
+        seconds = lag_seconds(value)
+        if seconds < 60 or seconds >= 86400:
+            raise ValueError(
+                f"lead {value.strip()} is not a minute or more and under a day: a "
+                "trigger is a time of day before the deadline"
+            )
+        return normalized_lag(seconds)
 
     @field_validator("deadline", mode="before")
     @classmethod
@@ -414,7 +438,16 @@ class Freshness(_Strict):
                 "freshness.days is only read with freshness.deadline; declare the "
                 "deadline, or drop the days"
             )
+        if self.deadline is None and self.lead is not None:
+            raise ValueError(
+                "freshness.lead is only read with freshness.deadline; declare the "
+                "deadline, or drop the lead"
+            )
         return self
+
+    @property
+    def lead_seconds(self) -> int | None:
+        return lag_seconds(self.lead) if self.lead is not None else None
 
     @property
     def max_lag_seconds(self) -> int | None:

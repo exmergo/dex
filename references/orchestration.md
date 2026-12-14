@@ -349,7 +349,7 @@ that writes `dex_schedule.yml` itself is not derived over
 
 | Declared | Entry |
 |---|---|
-| a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead`, in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
+| a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead` (or the deadline's own `lead`), in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
 | `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence whose largest gap plus `lag_margin` is at most the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
 | `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `on_cron` from `default_schedule` with `evidence: {kind: default}` |
 | nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
@@ -750,6 +750,73 @@ noted `cases`, each `unique_id` and `kind`, and `before`: `compared`,
 `pre_plan_graph_unread`). Each note and refusal says what its case does
 under the exclude the graph file records as in force: the tag exclude,
 or one selector per test or none.
+
+### When the schedule drifts
+
+`maintain snapshot` fingerprints the schedule file and each `defs.yaml` as the
+third project layer, and `maintain check` holds the file to what the
+declarations and the catalog give now (#1736). An entry Dex wrote that would
+now be derived differently is `orchestration_stale`, naming the fields (and,
+for a probe, the `rung` it would take and why); an entry edited by hand is
+`schedule_hand_edited`. `maintain reconcile orchestration` re-derives the stale
+entries as a plan and keeps every hand edit. See
+`skills/maintain/references/axes.md`.
+
+### When a deadline is at risk
+
+A deadline met today can be missed next month as a model's runs grow. Where
+`orchestration.instance` names a Dagster instance, `maintain check` holds each
+`materialized_by` entry to its model's successful runs among the instance's
+newest 100 (#1734): a run's transit is the time from the trigger tick at or
+before its start to its end (from its own start where it started more than 15
+minutes after that tick, so the runs an earlier cron triggered are not
+measured from a new lead's tick), and the lead is the time the schedule as it
+stands leaves from a trigger tick to the next deadline tick. A run answers the
+deadline after the tick it follows, however late it started (a run started at
+07:05 for a 05:00 tick misses a 07:00 deadline, never meets the next day's),
+and only the first successful run after a tick counts: a later one is a rerun. Where the 95th percentile of the transits exceeds the
+lead the finding is `deadline_at_risk` (medium), high where a run already ended
+after its deadline. Below five successful runs, or with the history unread, it
+is `deadline_unchecked` (low), never clean. With no instance configured, a
+warning says the deadlines were not held to their runs.
+
+`maintain reconcile orchestration` proposes a longer lead as a plan
+(`data.deadline_plan_id`, never applied): the percentile rounded up past itself
+to the next 15 minutes, declared as the deadline's own `lead` on the model's
+column, which the same plan derives into the entry's trigger and
+`lower_bound_delta`. A lead is never proposed at or past the deadline's
+smallest interval between ticks, or a day, since the run would then start
+before the previous deadline: there the finding says the deadline cannot be met
+by moving the trigger and names the declaration.
+
+The lead is declared only on a column whose deadline is the one the runs were
+measured against (the same time, zone and days): a deadline declared again
+since `maintain check` gets no lead, with a warning to check again. The
+proposal is mechanical only where the plan moves the entry's trigger: an entry
+edited by hand stands, the declaration alone moves nothing, and the proposal
+stays advisory and says so. A lead plan that would edit a file the project's
+own reconcile plan edits is not offered, since the two would conflict: apply
+that plan, then reconcile again. The same plan re-derives the schedule's stale
+entries only where it writes each as the comparison does; any other stale
+entry waits for the lead plan to be applied. Each re-derived schedule plan is
+pinned to the file as the comparison read it, so a file edited in between
+conflicts at apply rather than being overwritten. With no record of what Dex
+wrote (no applied plan, no snapshot entry), an entry the file lacks is not
+added, since it may have been removed by hand; with no file at all, the whole
+derivation is written.
+
+### Whether the schedule can run as it says
+
+`maintain verify` holds the schedule to the project as it stands, with no
+baseline and no run history (#1737): a declared deadline no trigger reaches in
+its window (one listed under `not_carried` included, judged against the
+trigger that carries the other) or an `on_cron` entry whose ticks miss its own
+window is `deadline_unreachable`; a root model nothing triggers, above a model
+that declares freshness, is `root_untriggered`; an entry naming a model or
+source the project no longer defines is `schedule_entry_dangling`; and a code
+location that does not load is `orchestration_unloadable`. With no
+orchestration block, `data.suppressed.orchestration` says the contract was not
+checked. See `skills/maintain/references/axes.md`.
 
 ## The Dex dbt component
 
@@ -1379,7 +1446,7 @@ same history the sensor read (`extra=[...]`, `exclusive=True`), in full mode.
 | `reason` | the code behind a status other than `diagnosed` |
 | `verdict` | `cause`, `several` or `no_cause`, as `maintain diagnose` answers |
 | `causes`, `ruled_out`, `not_checked` | each candidate's `owner` (`loader`, `seed`, `project`, `package`, `schedule`), `kind` (`duplicate_load`, `source_retyped`, `source_arrived_late`, `project_change`, `seed_edited`, `package_upgraded`, `built_before_parent`, `parent_build_failed`), `status`, `check` (`grain_axis`, `schema_axis`, `verify`, `package_lock`, `seed_hash`, `build_order`, `capture_time`, `onset_commits`), `finding`, `reason`, `relation`, `columns` |
-| `next_steps` | each repair step's `code` (`keep_one_row_per_key`, `profile_retyped_relation`, `verify_changed_models`, `repair_seed`, `pin_packages`, `order_parent_before_child`, `reread_after_late_rows`) and the `relation`, `model`, `parent`, `models` and `packages` it names |
+| `next_steps` | each repair step's `code` (`keep_one_row_per_key`, `profile_retyped_relation`, `verify_changed_models`, `repair_seed`, `pin_packages`, `order_parent_before_child`, `reread_after_late_rows`, and the schedule repairs `schedule_parent_downstream`, `observe_late_source` and `schedule_after_arrival`, #1735) and the `relation`, `model`, `parent`, `models` and `packages` it names; a step's `edits` payload is never projected |
 | `after_run`, `through_run` | the last run that observed the test passing (`unknown` where none precedes the failure) and the first that observed it failing |
 | `unobserved_runs`, `missed_runs` | the runs in the range that recorded nothing, counted |
 | `elided` | relations, columns and step identifiers left out because they are not identifiers (a quoted name with a space) |
@@ -1484,6 +1551,122 @@ source's `unique_id`; no free text.
 | `rung`, `requested_rung` | the rung read and the rung the schedule entry names; they differ only where a connector with no free last-modified time read `scan` for `metadata` |
 | `reason` | an `unchecked` tick's code |
 | `arrived_rows` | the rows that landed in the compared window since the last tick, on a capture-time rung; null on a metadata read or where rows were also removed |
+| `paradigm`, `lock_scope` | the connector's cost paradigm, and how far the store's spend lock reaches |
+
+## Dex verify checks on each asset
+
+The component gives each dbt model's asset one Dagster check per claim
+`maintain verify` can judge on it, read from the manifest when the code
+location loads. A claim is a declared fact (`config.meta.dex` on the model or a
+column) or a contract the project states without one. Every check is
+non-blocking: a finding never fails a run and never stops a child.
+
+| Kind | When | One per |
+|---|---|---|
+| `relation` | each materialization | model that builds a relation (not ephemeral) |
+| `columns` | each materialization | model whose `schema.yml` documents columns |
+| `row_population` | each materialization | model with a parent relation, not incremental |
+| `joins` | the scheduled job | model reading at least two relations |
+| `grain` | the scheduled job | declared `grain` |
+| `unit` | the scheduled job | column declared `unit: fraction` or `percent` |
+| `additivity` | the scheduled job | column declared `additivity: additive` |
+| `population_filter` | the scheduled job | `includes` or `excludes` list of a `population.filters` entry |
+| `population_parent` | the scheduled job | declared `population.parent` |
+| `history` | the scheduled job | declared `history` |
+| `freshness` | the scheduled job | column declaring `freshness.max_lag` |
+| `deadline` | the scheduled job | column declaring `freshness.deadline` |
+
+A package's models and an ephemeral model carry none. A grain the project
+states only through a `unique` test, a semantic primary entity or a naming
+guess is not a claim here: the dbt test is already a check, and a guess is not
+a claim.
+
+**Free after each materialization.** The first three kinds read metadata
+only: the relation in the catalog, its columns against `schema.yml`, and its
+row count against its driving parent's. They sit in one definition,
+`dex_verify_<dbt project>`, with no automation condition, so Dagster runs them
+in every run that materializes their assets, after the dbt step. On a connector
+that bills, a row count the catalog does not keep (a view's) is declined rather
+than paid for, and the check is `unchecked: no_catalog_count`. They run with or
+without a committed ceiling, since they spend nothing, except on Redshift
+Serverless, where opening a connection wakes a billed workgroup:
+`unchecked: metadata_read_billed`.
+
+**Paid on a schedule.** The other kinds run statements, so they sit in a second
+definition, `dex_verify_scheduled_<dbt project>`, which joins the
+`dex_scheduled_checks` job of `dex_schedule.yml` ("Scheduled checks", above) and
+runs on `orchestration.scheduled_checks_cron`. A run that materializes an asset
+selects these checks too (a check rides along with its asset) and gets no
+result from them, as a held-out dbt test gets none, so a busy deployment never
+has every materializing worker spending at once. A connector that bills
+nothing runs them every time. One that bills runs them only under the committed
+`budget.ceiling`, the per-command ceiling the warehouse enforces in every
+worker; with none, every claim is `unchecked: no_committed_budget` and nothing
+opens. A gate refusal is a code on each claim of the run: `ledger_unreachable`
+where the store's ledger cannot be read, `over_ceiling` where the statements do
+not fit, and `session_ceiling_undecided` where the project has never answered
+the one-time cumulative-ceiling question (`budget.session_ceiling`, or its
+recorded decline). Nobody in a run may answer it, so on a billed connector the
+paid checks need that answer committed, or a host pin
+(`DEX_SESSION_CEILING_CAP`), as well as `budget.ceiling`. Each result records the store's `lock_scope`, how far the cumulative
+ceiling bound it; it is never a reason to block. With no
+`dex_scheduled_checks` job in the file, the paid checks run nowhere: the load
+says so, and the graph file lists them under `dex_checks.unscheduled`.
+
+**A failed dbt step skips them.** dagster-dbt fails the dbt step when a test
+fails at `error` severity, and Dagster then runs no step that depends on it: in
+that run the free checks of every model the step built get no result, not
+only the failing model's. No result is not a pass (Dagster reads the check as
+not run for the new materialization), and the next run whose dbt step succeeds
+checks them again.
+
+**What a check reads.** The dbt artifacts of the run that built the model: in a
+materializing run, the directory its own dbt invocation wrote; in the scheduled
+job, which runs no dbt, the newest the component's project holds, else the
+manifest the component loaded. That last has no compiled SQL, so a `joins` or
+`row_population` claim it cannot read is `unchecked: not_compiled`, never
+passed.
+
+**Identity.** Each check is keyed by its claim: a hash of the model's label,
+the claim's kind, its columns and its content as declared, with the check that
+asserts it (`dex_verify`). It is named `dex_<kind>[_<column>]_<claim>` (the
+claim's first eight hexadecimal digits) and carries the claim under the spec's
+`dex/claim` metadata. Moving a model's file, or prefixing its asset keys, keeps
+the claim; changing the declared fact starts a new check. A check's claim never
+equals the claim of a dbt test Dex rendered for the same fact, which names its
+own check. The graph file lists each check under `dex_checks.checks` with its
+asset, model, kind, column, claim, cadence and the jobs that run it.
+
+**Results.** Each result carries one metadata entry, `dex_verify`, and no
+description. A claim is `passed` only where verify measured it and found
+nothing; `failed` where a finding is about it; `not_applicable` where verify's
+own record says there was nothing to judge (an empty input, a deadline not yet
+due, a model whose SQL writes no equality join); otherwise `unchecked` with its
+reason. Dagster records `passed` and `not_applicable` as a pass, everything
+else as a failure. A `high` finding is an `ERROR`, `medium` and `low` a `WARN`,
+so a missed deadline on a business-time column (`medium`) warns and the same
+miss on a capture-time column (`high`) errors. The full report stays with
+`dex maintain verify`, which rebuilds it on demand.
+
+Dex's own build through Dagster ("Building through Dagster on the dev target")
+defines none of these checks: `transform build --verify` verifies that build.
+
+### `dex_verify`, version 1
+
+`dex.dagster.verify` version 1, published as
+`exmergo_dex_core/schemas/dagster-verify.v1.json` and loaded with
+`exmergo_dex_core.maintain.verify_codes.schema()`. Codes, counts and manifest
+identifiers; no free text. A finding's counts are copied only under the names
+the module lists (rows, keys, entities, seconds), so a minimum, a maximum or a
+sampled value a finding holds never leaves.
+
+| Field | Holds |
+|---|---|
+| `schema`, `version` | `dex.dagster.verify`, `1` |
+| `model`, `column` | the model's label, and the column of a column-level claim |
+| `claim`, `kind`, `cadence` | the claim id, its kind, and `materialization` or `scheduled` |
+| `status`, `reason` | `passed`, `failed`, `not_applicable` or `unchecked`, and the code for the last two |
+| `findings` | per finding: its `code`, `severity`, the `columns` it names, a `reason` code where it states one (a missed deadline's `not_today`), `counts` and `ratios` |
 | `paradigm`, `lock_scope` | the connector's cost paradigm, and how far the store's spend lock reaches |
 
 ## Orchestration edits (`orchestration_yml`)
@@ -1602,6 +1785,7 @@ the marker:
 |---|---|
 | `diagnosis_sensor` | `dex_diagnose_<project>` needs the values-free engine the component builds; `dex maintain diagnose` still diagnoses from the CLI |
 | `observation_sensor` | `dex_observe_<project>` and its observable source assets need the same engine; a model on cron that reads an observed source still waits for it to be observed, so observe it with your own code or set its entry to `trigger: none` |
+| `verify_checks` | the `dex_verify_<project>` and `dex_verify_scheduled_<project>` asset checks need the same engine; `dex maintain verify` still verifies from the CLI |
 | `graph_file` | `dex_schedule.graph.json` is written by the component at load; the module writes none |
 | `values_free_engine` | the module makes no Dex call, so it builds no engine and pins neither `DEX_RESULT_MODE` nor `DEX_SESSION_CEILING_CAP` |
 | `template_rule` | Python reads what it likes; the `defs.yaml` template allowlist no longer applies |

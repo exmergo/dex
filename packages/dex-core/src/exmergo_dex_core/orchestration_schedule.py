@@ -309,6 +309,13 @@ def load_schedule(text: str) -> ScheduleFile:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {where}not YAML a schedule can be read from"
         ) from None
+    except ValueError:
+        # A scalar YAML resolves and cannot construct, such as the date
+        # 2026-02-30, raises before the schedule's own checks read it.
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: a value is not one YAML can construct (a date "
+            "that does not exist, for one)"
+        ) from None
     if not isinstance(document, dict):
         raise ScheduleFileError(
             f"{SCHEDULE_FILE} is a mapping with `version`, `entries` and `jobs`"

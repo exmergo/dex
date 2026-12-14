@@ -112,6 +112,7 @@ if TYPE_CHECKING:
         SnapshotResult,
         VerifyResult,
     )
+    from .maintain.verify_codes import VerifyCheckCodes
     from .onboarding import SetupResult
     from .orchestration_observe import ObservedSource, ProbeReading
     from .references import ReferencesResult
@@ -140,6 +141,7 @@ if TYPE_CHECKING:
         RepairResult,
     )
     from .transform.semantic import DefinitionEdit
+    from .verify_claims import Cadence, VerifyClaim
 
 
 class DexEngine:
@@ -1757,6 +1759,30 @@ class DexEngine:
 
         return observe(self, sources, now=now)
 
+    def verify_codes(
+        self,
+        claims: Sequence[VerifyClaim],
+        *,
+        cadence: Cadence,
+        artifacts: str | Path | None = None,
+    ) -> list[VerifyCheckCodes]:
+        """:meth:`verify`, one entry of codes and counts per claim (#1728): the
+        ``dex_verify`` entries the Dex Dagster component's asset checks write,
+        versioned as ``dex.dagster.verify`` 1.
+
+        Runs the classes ``cadence`` holds for ``claims``' models: the free
+        ones read only metadata and free counts; the paid ones run on a billed
+        connector only with a committed ``budget.ceiling``, else every claim is
+        ``unchecked`` with ``no_committed_budget``. ``artifacts`` is the dbt
+        artifact directory whose manifest is judged. A claim verify did not
+        measure is ``unchecked`` with a reason code, never a pass. See
+        :mod:`.maintain.verify_codes`.
+        """
+
+        from .maintain.verify_codes import verify_codes
+
+        return verify_codes(self, claims, cadence=cadence, artifacts=artifacts)
+
     # --- transform --------------------------------------------------------
     #
     # Every method here needs `repo_root`: the dbt project is the source of
@@ -2416,6 +2442,10 @@ _VALUES_FREE_METHODS = frozenset(
         # #1729), its statements held to the values-free shape, running inside
         # `values_free.reduced_scope`.
         "observe_codes",
+        # Returns one entry of codes, counts and manifest identifiers per claim
+        # by its type alone (`maintain.verify_codes`, #1728), running `maintain
+        # verify` inside `values_free.reduced_scope`.
+        "verify_codes",
         # The engine's own plumbing.
         "resolve_result_mode",
         "connection_provenance",

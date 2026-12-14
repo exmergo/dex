@@ -408,7 +408,9 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   exactly one test in the manifest carries it. With a graph file, a check on
   an asset it does not place (another code location's, on a shared instance)
   maps to no test, and a graph `unique_id` that names no test is passed over
-  for the attached name. Any other check is counted
+  for the attached name. A Dex verify check the graph file lists under
+  `dex_checks` is no dbt test: counted under `data.sources.dagster.dex_checks`
+  and not folded. Any other check is counted
   (`unmapped`, or `ambiguous` where several tests carry the name) and never
   guessed. Two graph files under the folder are neither read, with a warning.
 - **A status is an outcome.** `SUCCEEDED` is good; `FAILED` and
@@ -721,8 +723,60 @@ and takes each open incident to a cause, or to none.
   incident read again once the jobs are reordered, and for a late source the
   incident read again after a rebuild once the rows have landed, with a
   declared `freshness.deadline` on the event column, or a later schedule, where
-  the delay recurs (an orchestrator's schedule is not a project file). Nothing
-  here writes it.
+  the delay recurs. Nothing here writes it.
+- **A schedule repair is a plan** (#1735). Where `orchestration.vendor` is set
+  and the orchestration project holds a `dex_schedule.yml` that loads, the
+  schedule is a project file, so those two steps name the `transform plan` that
+  repairs it, its `--edits-file -` payload under the step's `edits` (one
+  `orchestration_yml` edit rewriting the one entry the repair moves, every
+  other byte of the file kept) and the entry under `entry` (`path:line`, or
+  the path for an entry the file does not hold yet):
+  - `built_before_parent`: `schedule_parent_downstream`, where the parent has
+    no entry, is triggered `none`, or runs on a cron no declaration set
+    (evidence other than `declaration`) and the child runs on a cron of its
+    own (a `downstream` child is requested by a consumer the edit could leave
+    with no cron at all). The parent's entry becomes `downstream`, keeping its
+    `partitions` and a `materialized_within` window, so the child's run
+    requests the parent and builds it first. A parent whose cron a
+    declaration set, one with a `materialized_by` deadline (which reads its
+    cron in the entry's zone, and a `downstream` entry takes none), or one
+    already `downstream` keeps its trigger: the step stays
+    `order_parent_before_child`, saying why no edit is proposed and keeping
+    the advice to order the jobs. A parent the file names by its bare name
+    while the incident names a version is not given a second entry, since
+    the component reads the bare name as the latest version. Where the edit
+    would order them but cannot be written, the step says so and why.
+  - `source_arrived_late`: `observe_late_source`, where the source has no
+    `observation` entry and the consumer is triggered `on_cron`
+    (a `downstream` one builds only where a model below it runs on a cron,
+    which diagnosis does not confirm, and a consumer triggered `none` builds
+    when someone runs it, so neither gets an edit). The entry observes it with a `scan` probe on the
+    capture column, so a run on a cron waits for the source to update after
+    its tick, and the plan prices the probe under
+    `data.orchestration.probe_cost`. A source already observed, or any source
+    while `orchestration.observation.enabled` is false (the component then
+    observes nothing), gets `schedule_after_arrival`, which names the
+    consumer's entry and the two remaining routes, a later cron or a declared
+    `freshness.deadline`, with no payload: the time is the person's to choose.
+
+  The schedule is read through the surface an `orchestration_yml` edit is
+  written through, so a file reached through a link is not read. The edit
+  carries `base_sha256`, the file it was written against, and `transform plan`
+  refuses it once the file has changed, rather than showing the change
+  reverted in its diff. With no orchestration or no schedule file the steps
+  keep the wording that names no edit; with a file that does not load or is
+  not read, an edit the splice cannot write (a flow-style entry), a file
+  holding a comment Dex did not write (read by YAML's own rules; a comment is
+  free text, and the payload repeats the whole file into the envelope), a
+  value Dex does not write (an evidence field other than the declaration
+  fields Dex names, a `not_carried` path other than a column's freshness
+  deadline or lag, a column that is not a plain name, a partition start that
+  is not a date, a job selecting other than Dex's scheduled tests, or any
+  value outside the schedule's characters or naming a credential), a model the file names only by its bare name while the
+  incident names a version, a consumer not on a cron of its own, or a file
+  whose line endings apply would change on every line, they name no edit and
+  say why. `base_sha256` is over the file's bytes, so a change of line endings
+  between diagnosis and plan is refused too.
 - **Who reads it.** Beside the cause, `semantic_readers` (#1478) names the
   semantic-layer objects that read the failing test's columns: the model and
   columns come from the test's node in the manifest (a uniqueness test's

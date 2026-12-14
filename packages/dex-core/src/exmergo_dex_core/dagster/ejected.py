@@ -1136,10 +1136,13 @@ def build_jobs(
     *,
     project: Any,
     now: datetime | None = None,
+    extra_checks: Mapping[str, Any] | None = None,
 ) -> list[JobBuilt]:
     """Each ``jobs:`` entry of ``schedule`` as a job of the held-out checks its
     ``select`` reaches, with its schedule. A ``select`` dbt cannot read refuses
-    the load, naming the job."""
+    the load, naming the job. ``extra_checks`` adds, by entry name, checks the
+    caller defined beside the dbt tests (the Dex component's scheduled verify
+    checks, #1728); a job holding only those is built too."""
 
     from dagster_dbt.utils import select_unique_ids
 
@@ -1183,7 +1186,9 @@ def build_jobs(
                 job.cron,
                 job.tz,
             )
-        checks = tuple(where.held_out[u] for u in tests)
+        checks = tuple(where.held_out[u] for u in tests) + tuple(
+            (extra_checks or {}).get(job.name) or ()
+        )
         if not checks:
             _LOG.warning(
                 "%s: job %s reaches no held-out check (select '%s'), so it is not "
