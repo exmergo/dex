@@ -807,6 +807,53 @@ def test_the_same_case_standing_is_noted_on_the_stored_plan(
     assert planned.orchestration["graph_check"]["status"] == "agree"
 
 
+def test_a_file_the_plan_edits_that_changes_during_the_second_load_is_refused(
+    tmp_path, monkeypatch, load
+):
+    """A teammate saves the model while the load of the location before the
+    plan runs: the plan would pin the new text though both loads read the old
+    one, so it is not stored (#1825, for the second load)."""
+
+    root = _repo(tmp_path, monkeypatch)
+    _stand_in(load, monkeypatch, standing=True)
+    model = root / "analytics" / "models" / "mart.sql"
+
+    def save():
+        # Only during the second load: the first load's check passes.
+        if len(load.calls) == 2:
+            model.write_text("select 2 as id\n", "utf-8")
+
+    load.during = save
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
+    assert "analytics/models/mart.sql changed while the code location was loading" in (
+        str(raised.value)
+    )
+    assert len(load.calls) == 2
+    with DexEngine.from_repo(str(root)) as engine:
+        assert engine.plans().plans == []
+
+
+def test_a_file_the_plan_edits_that_stays_put_through_the_second_load_is_stored(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+    _stand_in(load, monkeypatch, standing=True)
+    other = root / "analytics" / "models" / "stg_a.sql"
+
+    def save():
+        # A file the plan does not edit may change; it is not the plan's to pin.
+        if len(load.calls) == 2:
+            other.write_text("select 3 as id\n", "utf-8")
+
+    load.during = save
+    planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
+    assert planned.plan_id
+    # The second load ran.
+    assert len(load.calls) == 2
+    assert planned.orchestration["held_out_check"]["before"] == {"status": "compared"}
+
+
 def test_an_ejected_location_reads_the_held_out_check_as_not_checked(
     tmp_path, monkeypatch, load
 ):

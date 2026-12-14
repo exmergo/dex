@@ -663,8 +663,9 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   leaves `install_deps` unset reaches for the package hub, and the plan is
   refused saying so. Give its `DbtProject` `install_deps=False`.
 - **A file that moves while the load runs.** Each file the plan edits is
-  hashed before the copy is built and again after the load. One that
-  changed in between (a teammate's save) refuses the plan, naming it: the
+  hashed before the copy is built, again after the load, and again after
+  the second load the held-out cases may run (below). One that changed
+  during either load (a teammate's save) refuses the plan, naming it: the
   load read the earlier text, and the plan would pin the later one. The gap
   between the plan's first read and the copy is older than this check.
 - **A load that fails** refuses the plan. Where the component refused, the

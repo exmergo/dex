@@ -1508,6 +1508,20 @@ def _edited_digests(
     return out
 
 
+def _refuse_moved(was: Mapping[str, str | None], now: Mapping[str, str | None]) -> None:
+    """Refuses the plan where a file it edits changed between two digest
+    reads around a load (#1825): the plan would pin the new text, though the
+    load read the earlier one."""
+
+    moved = sorted(name for name in was if was[name] != now.get(name))
+    if moved:
+        raise CodeLocationLoadError(
+            f"{', '.join(moved)} changed while the code location was loading, "
+            "so the load read an earlier text than the plan would pin; the plan "
+            "is not stored. Plan again"
+        )
+
+
 def _require_dagster(path: str) -> None:
     from ..dagster_dependency import DagsterDependencyError, missing_distributions
 
@@ -1583,13 +1597,7 @@ def check_code_location(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
         after = _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
-        moved = sorted(name for name in before if before[name] != after.get(name))
-        if moved:
-            raise CodeLocationLoadError(
-                f"{', '.join(moved)} changed while the code location was loading, "
-                "so the load read an earlier text than the plan would pin; the plan "
-                "is not stored. Plan again"
-            )
+        _refuse_moved(before, after)
         if outcome.timed_out:
             raise CodeLocationLoadError(
                 f"the code location at {path} did not load within the "
@@ -1608,6 +1616,12 @@ def check_code_location(
             cases_before=lambda: pre_plan_cases(
                 repo_root, dbt_dir, path, schedule_path
             ),
+        )
+        # The second load (`pre_plan_cases`, run where the graph records a
+        # refusable case) opens the same window again: a save during it is
+        # read here, against the digests the first load left.
+        _refuse_moved(
+            after, _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
         )
         report = {"load": {"status": "loaded", "command": "dg check defs"}}
         if without_deps:
