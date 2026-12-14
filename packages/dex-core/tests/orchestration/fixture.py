@@ -10,6 +10,8 @@ It needs no network and no credentials, by construction:
 
 - the demo's ``packages.yml`` (Elementary, from the dbt package hub) is left out,
   and the component never installs packages (``install_deps: false``);
+- the demo's mart, with its deadline, is left out: ``test_demo_orchestration.py``
+  covers it end to end through ``dex demo``;
 - the demo's seeded ``target/`` and ``dbt_packages/`` are left out, so every
   manifest the fixture reads is one dbt wrote;
 - the profile names the warehouse by its absolute path: the component runs dbt
@@ -222,7 +224,7 @@ def _dbt_files(warehouse: Path) -> Files:
 
     from exmergo_dex_core.demo import build_tables
     from exmergo_dex_core.demo.elementary import seeded_runs
-    from exmergo_dex_core.demo.project import build_project
+    from exmergo_dex_core.demo.project import MART_MODEL, build_project
 
     # The sources do not depend on the clock: any runs will do, and these are
     # anchored so the files are the same on every call.
@@ -230,6 +232,8 @@ def _dbt_files(warehouse: Path) -> Files:
     project = build_project(build_tables(), WAREHOUSE, runs)
     files = dict(project.sources)
     files.pop("packages.yml")
+    files.pop(f"models/marts/{MART_MODEL}.sql")
+    files.pop(f"models/marts/{MART_MODEL}.yml")
     project_yml = yaml.safe_load(files["dbt_project.yml"])
     # Elementary's folder config would name nothing without the package.
     project_yml.pop("models", None)
