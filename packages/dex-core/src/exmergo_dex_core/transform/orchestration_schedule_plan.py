@@ -24,7 +24,9 @@ text with its line endings, trailing comments and indentation set aside:
 - an entry nothing derived is a hand-added one, and stands.
 
 The new file is the old one with only Dex's own entries replaced, removed or
-added, so its comments, its other entries and its ``jobs`` keep their bytes;
+added, and Dex's own job (:mod:`.orchestration_jobs_plan`, #1725) added or
+brought up to the settings by the same rule, so its comments, its other entries
+and its other jobs keep their bytes;
 the line endings and encoding are the edit kind's. A file whose entries are
 written as one flow sequence, or whose changed entry is a flow mapping, cannot
 be spliced: the derivation is reported and not written. A file the schedule
@@ -50,17 +52,23 @@ from ..orchestration_schedule import (
     ScheduleFileError,
     load_schedule,
 )
+from .materialization import (
+    CONFIG_CALL,
+    effective_yaml_config,
+    materialized,
+    project_configs,
+    strip_comments,
+)
 from .plans import EditKind, PlanEdit, PlanError
 
 __all__ = ["ScheduleOutcome", "derive_schedule", "now"]
 
-#: A model's ``{{ config(...) }}`` call, its arguments in group 1.
-_CONFIG_CALL = re.compile(r"\{\{-?\s*config\s*\((.*?)\)\s*-?\}\}", re.DOTALL)
 #: What the derivation reads in it: ``enabled=false``, ``materialized='ephemeral'``.
 _DISABLED_ARG = re.compile(r"\benabled\s*=\s*False\b", re.IGNORECASE)
 _EPHEMERAL_ARG = re.compile(r"\bmaterialized\s*=\s*['\"]ephemeral['\"]", re.IGNORECASE)
-#: Comments, which hold no config dbt reads: Jinja's, and SQL's.
-_COMMENTS = re.compile(r"\{#.*?#\}|/\*.*?\*/|--[^\n]*", re.DOTALL)
+_INCREMENTAL_ARG = re.compile(
+    r"\bmaterialized\s*=\s*['\"]incremental['\"]", re.IGNORECASE
+)
 
 #: The connectors whose catalog metadata Dex reads partitioning from.
 PARTITION_METADATA = frozenset({"bigquery"})
@@ -103,13 +111,11 @@ def derive_schedule(
         return None
     path = f"{surface.path}/{SCHEDULE_FILE}"
     if any(e.path == path for e in orchestration_edits):
-        return ScheduleOutcome(
-            edit=None,
-            report={
-                "schedule": path,
-                "derived": False,
-                "reason": "the payload writes the schedule file itself",
-            },
+        # Not derived over, and read as the plan leaves it (#1724).
+        from .orchestration_schedule_view import written_by_payload
+
+        return written_by_payload(
+            engine, view, edits, orchestration_edits, path, catalog=catalog
         )
 
     settings = _settings(engine)
@@ -120,7 +126,7 @@ def derive_schedule(
 
     found = surface.read(path)
     report: dict[str, Any] = {"schedule": path, "derived": True}
-    warnings = list(derivation.warnings)
+    warnings = [*after.warnings, *derivation.warnings]
     notes = [*after.notes, *derivation.notes]
 
     reference_kind, reference, reference_plan = _reference(engine, path)
@@ -166,11 +172,16 @@ def derive_schedule(
         if _hand_kept(on_disk, reference, ("model", name))
     )
 
+    from . import orchestration_jobs_plan as jobs_plan
+
+    job = jobs_plan.derived_job(engine)
+    job_reference = None
     if on_disk is None:
-        new_text = derivation.text()
+        new_text = derivation.text() + jobs_plan.jobs_block(job)
         rows = [_row(entry, derivation, "added") for entry in derivation.entries]
         divergences: list[dict[str, Any]] = []
         unwritten = None
+        job_rows = [{**job.row(), "status": "added", "derived": True}]
     else:
         assert found is not None and reference is not None  # noqa: S101
         new_text, rows, divergences, unwritten = _splice(
@@ -180,17 +191,43 @@ def derive_schedule(
             derivation,
             record=reference_kind == "last_plan",
         )
+        # The job, by the entries' rule, spliced into the text they leave.
+        job_reference = jobs_plan.reference_jobs(engine, path)
+        new_text, job_rows, job_divergences, job_unwritten = jobs_plan.splice_jobs(
+            new_text if unwritten is None else found.content,
+            job,
+            job_reference,
+            record=reference_kind == "last_plan",
+        )
+        if unwritten is not None:
+            new_text = found.content
+            report["jobs_written"] = False
+        divergences.extend(job_divergences)
+        if job_unwritten is not None:
+            report["jobs_written"] = False
+            warnings.append(
+                f"{path}: the derived job is not written, since {job_unwritten}; "
+                "it is listed under data.orchestration.jobs"
+            )
+        if job_divergences:
+            warnings.append(
+                f"{path}: job {job.name} edited or removed by hand stands, and "
+                "differs from what orchestration.scheduled_checks_cron and "
+                "orchestration.default_schedule.tz give; listed under "
+                "data.orchestration.divergences"
+            )
 
     report["entries"] = sorted(rows, key=_row_order)
     report["divergences"] = divergences
     if notes:
         report["notes"] = notes
-    if divergences:
+    entry_divergences = [d for d in divergences if d.get("kind") != "job"]
+    if entry_divergences:
         warnings.append(
-            f"{path}: {len(divergences)} entr"
-            + ("y" if len(divergences) == 1 else "ies")
+            f"{path}: {len(entry_divergences)} entr"
+            + ("y" if len(entry_divergences) == 1 else "ies")
             + " edited by hand stand"
-            + ("s" if len(divergences) == 1 else "")
+            + ("s" if len(entry_divergences) == 1 else "")
             + " and differ from what the declarations give; listed under "
             "data.orchestration.divergences"
         )
@@ -211,6 +248,7 @@ def derive_schedule(
     elif found is None and not derivation.entries:
         # Nothing to schedule and no file: a plan writes no empty schedule.
         report["written"] = False
+        job_rows = []
     elif found is None or new_text != found.content:
         edit = PlanEdit(
             path=path,
@@ -221,12 +259,50 @@ def derive_schedule(
         report["written"] = True
     else:
         report["written"] = False
+    # The rows changed first, the orphans, a trigger outside its window and the
+    # probe price, read from the file as the plan leaves it (#1724).
+    from .orchestration_schedule_view import complete
+
+    warnings.extend(
+        complete(
+            engine,
+            report,
+            after.graph,
+            derivation,
+            (
+                edit.new_content
+                if edit is not None
+                else (found.content if found is not None else None)
+            ),
+            path=path,
+            now=settings.now,
+        )
+    )
+    # The job's next ticks and its per-day price (#1725).
+    from .declarations import post_change_files
+
+    left = (
+        edit.new_content
+        if edit is not None
+        else (found.content if found is not None else None)
+    )
+
+    warnings.extend(
+        jobs_plan.report_jobs(
+            engine,
+            report,
+            job_rows,
+            post_change_files(view, edits),
+            now=settings.now,
+        )
+    )
     return ScheduleOutcome(
         edit=edit,
         report=report,
         warnings=warnings,
         # What Dex wrote, for the next plan: nothing, where the derivation was
-        # not written, so the last derivation written stays the reference.
+        # not written, so the last derivation written stays the reference. The
+        # job is recorded as derived, so a job reading as it is Dex's next time.
         record=(
             None
             if unwritten is not None
@@ -239,7 +315,8 @@ def derive_schedule(
                         for identity in (("model", n) for n in derivation.refused)
                         if reference is not None and reference.get(identity)
                     },
-                ),
+                )
+                + jobs_plan.recorded_block(left, job, job_reference),
             }
         ),
     )
@@ -309,6 +386,7 @@ def _catalog(engine: Any, view: Any) -> Callable[[od.SourceNode], od.PartitionRe
 class _Read:
     graph: od.ProjectGraph
     notes: list[str]
+    warnings: list[str] = field(default_factory=list)
 
 
 def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
@@ -338,7 +416,9 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     graph_check.contract_ephemeral(side, through, keep=set())
 
     disabled = _configured(index, nodes, files, manifest, "disabled")
+    incremental = _configured(index, nodes, files, manifest, "incremental")
     notes: list[str] = []
+    warnings: list[str] = []
     models: dict[str, od.ModelNode] = {}
     for key, (node_id, kind, scope) in sorted(side.nodes.items()):
         if kind != "model" or key in disabled:
@@ -356,7 +436,9 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             )
             continue
         models[node_id] = od.ModelNode(
-            name=node_id, declared=_declared(files, node_id, notes)
+            name=node_id,
+            declared=_declared(files, node_id, notes),
+            partitions=_partitions(files, node_id, key in incremental, warnings),
         )
     sources = _sources(files, manifest, view)
     children: dict[str, set[str]] = {}
@@ -370,7 +452,43 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             children={k: frozenset(v) for k, v in children.items()},
         ),
         notes=notes,
+        warnings=warnings,
     )
+
+
+def _partitions(
+    files: Mapping[str, str], label: str, incremental: bool, warnings: list[str]
+) -> tuple[tuple[str, str], ...] | None:
+    """The ``partitions`` (#1738) one model's YAML declares, as the plan leaves
+    it, in the schedule file's key order; ``None`` where it declares none, or
+    where the model is no longer incremental (said as a warning, since the
+    component would refuse to load the entry)."""
+
+    from ..semantic_declarations import Partitions
+    from .drafting import read_declared
+
+    raw = read_declared(files, label).get("partitions")
+    if raw is None:
+        return None
+    try:
+        partitions = Partitions.model_validate(raw)
+    except ValueError:
+        warnings.append(
+            f"model {label}: the partitions it declares do not read as a "
+            "declaration, so its schedule entry carries none"
+        )
+        return None
+    if not incremental:
+        warnings.append(
+            f"model {label}: it declares partitions, but dbt no longer "
+            "materializes it incremental, so its schedule entry carries none; "
+            "make it incremental again, or drop its partitions"
+        )
+        return None
+    out = [("grain", partitions.grain.value), ("start", partitions.start)]
+    if partitions.column is not None:
+        out.append(("column", partitions.column))
+    return tuple(out)
 
 
 def _configured(
@@ -381,7 +499,8 @@ def _configured(
     which: str,
 ) -> set[str]:
     """Node ids, case-folded, of the models ``disabled`` (dbt builds nothing for
-    them) or ``ephemeral`` (dbt inlines them), read with dbt's precedence: the
+    them), ``ephemeral`` (dbt inlines them) or ``incremental`` (#1738), read
+    with dbt's precedence: the
     model's own ``{{ config(...) }}`` (comments read as nothing), else its YAML
     entry's ``config``, else the folder config of ``dbt_project.yml``; and the
     manifest's own answer where one was read."""
@@ -389,26 +508,32 @@ def _configured(
     from ..dbt_project import node_name
     from ..node_ids import manifest_node_label
 
-    key, wanted = (
-        ("enabled", False) if which == "disabled" else ("materialized", "ephemeral")
-    )
-    pattern = _DISABLED_ARG if which == "disabled" else _EPHEMERAL_ARG
-    entries = _yaml_configs(files)
-    project = _project_configs(files)
+    key, wanted = ("enabled", False) if which == "disabled" else ("materialized", which)
+    pattern = {
+        "disabled": _DISABLED_ARG,
+        "ephemeral": _EPHEMERAL_ARG,
+        "incremental": _INCREMENTAL_ARG,
+    }[which]
+    project = project_configs(files)
     found: set[str] = set()
     for path, source in nodes.items():
         if not path.endswith(".sql"):
             continue
-        content = _COMMENTS.sub(
-            "", files.get(path, getattr(source, "content", "")) or ""
-        )
+        content = strip_comments(files.get(path, getattr(source, "content", "")) or "")
         label = index.version_label_of_file(path) or node_name(path)
-        calls = [m.group(1) for m in _CONFIG_CALL.finditer(content)]
+        calls = [m.group(1) for m in CONFIG_CALL.finditer(content)]
         stated = [c for c in calls if re.search(rf"\b{key}\s*=", c, re.IGNORECASE)]
-        if stated:
+        if which == "incremental":
+            # Read as the declaration check reads it, the dictionary form of
+            # `config()` and a version's own config included (#1738).
+            value = (
+                materialized({**files, path: content}, path, node_name(path))
+                == "incremental"
+            )
+        elif stated:
             value = bool(pattern.search(stated[-1]))
-        elif key in entries.get(node_name(path), {}):
-            value = entries[node_name(path)][key] == wanted
+        elif key in (entry := effective_yaml_config(files, path, node_name(path))):
+            value = entry[key] == wanted
         else:
             value = project(path, key) == wanted
         if value:
@@ -424,76 +549,11 @@ def _configured(
                         found.add(
                             manifest_node_label(str(unique_id), dict(node)).lower()
                         )
-        else:
+        elif which == "ephemeral":
             from .. import graph_check
 
             found |= graph_check.ephemeral_nodes(index, manifest)[0]
     return found
-
-
-def _yaml_configs(files: Mapping[str, str]) -> dict[str, dict[str, Any]]:
-    """Each model's YAML ``config``, by model name."""
-
-    out: dict[str, dict[str, Any]] = {}
-    for path, text in sorted(files.items()):
-        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
-            continue
-        try:
-            parsed = yaml.safe_load(text)
-        except yaml.YAMLError:
-            continue
-        listed = parsed.get("models") if isinstance(parsed, dict) else None
-        for entry in listed if isinstance(listed, list) else []:
-            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
-                continue
-            config = entry.get("config")
-            if isinstance(config, dict):
-                out.setdefault(entry["name"], dict(config))
-    return out
-
-
-def _project_configs(files: Mapping[str, str]) -> Callable[[str, str], Any]:
-    """A reader of ``dbt_project.yml``'s ``models:`` folder config: for a model
-    file's path, the value of ``key`` its deepest folder sets (``+key`` or
-    ``key``), under the project's own name or the block itself."""
-
-    try:
-        project = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
-    except yaml.YAMLError:
-        project = {}
-    project = project if isinstance(project, dict) else {}
-    models = project.get("models") if isinstance(project.get("models"), dict) else {}
-    paths = project.get("model-paths") or ["models"]
-    paths = [p.strip("/") for p in paths if isinstance(p, str)]
-    name = project.get("name")
-
-    def setting(block: Mapping[str, Any], key: str) -> Any:
-        for spelled in (f"+{key}", key):
-            if spelled in block and not isinstance(block[spelled], dict):
-                return block[spelled]
-        return None
-
-    def read(path: str, key: str) -> Any:
-        folders = path.split("/")[:-1]
-        for root in paths:
-            if folders[: len(root.split("/"))] == root.split("/"):
-                folders = folders[len(root.split("/")) :]
-                break
-        value = setting(models, key)
-        block = models.get(name) if isinstance(models.get(name), dict) else None
-        for part in [None, *folders]:
-            if block is None:
-                break
-            if part is not None:
-                block = block.get(part) if isinstance(block.get(part), dict) else None
-                if block is None:
-                    break
-            found = setting(block, key)
-            if found is not None:
-                value = found
-        return value
-
-    return read
 
 
 def _declared(
@@ -958,6 +1018,10 @@ def compare_schedule(
         catalog = _catalog(engine, view)
     derivation = od.derive(_graph(view, []).graph, settings, catalog)
     derived = {e.identity: e for e in derivation.entries}
+
+    from . import orchestration_jobs_plan as jobs_plan
+
+    job = jobs_plan.derived_job(engine)
     found = surface.read(path)
     on_disk = load_schedule(found.content) if found is not None else None
     disk = {(e.kind, e.name): e for e in on_disk.entries} if on_disk else {}
@@ -1056,7 +1120,7 @@ def compare_schedule(
             # stays removed.
             text = od.render_file(
                 e for e in derivation.entries if e.identity not in hashes
-            )
+            ) + jobs_plan.jobs_block(job)
         else:
             # The splice replaces what matches its reference: the entries the
             # comparison found Dex's own, by text, so a snapshot's hashes reach
@@ -1074,13 +1138,19 @@ def compare_schedule(
                 found.content, on_disk, mine, derivation, record=True
             )
             text = None if unwritten is not None else spliced
+    # Dex's job, recorded beside the entries as a plan records it (#1725), so
+    # the next plan still reads the job it wrote as Dex's.
+    left = text if text is not None else (found.content if found is not None else None)
+    recorded = _recorded(derivation, carried) + jobs_plan.recorded_block(
+        left, job, jobs_plan.reference_jobs(engine, path)
+    )
     return ScheduleComparison(
         path=path,
         reference=kind,
         stale=stale,
         hand_edited=hand,
         text=text,
-        derived=_recorded(derivation, carried),
+        derived=recorded,
         unwritten=unwritten,
         warnings=list(derivation.warnings),
         refused=kept_refused,

@@ -408,7 +408,9 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   exactly one test in the manifest carries it. With a graph file, a check on
   an asset it does not place (another code location's, on a shared instance)
   maps to no test, and a graph `unique_id` that names no test is passed over
-  for the attached name. Any other check is counted
+  for the attached name. A Dex verify check the graph file lists under
+  `dex_checks` is no dbt test: counted under `data.sources.dagster.dex_checks`
+  and not folded. Any other check is counted
   (`unmapped`, or `ambiguous` where several tests carry the name) and never
   guessed. Two graph files under the folder are neither read, with a warning.
 - **A status is an outcome.** `SUCCEEDED` is good; `FAILED` and

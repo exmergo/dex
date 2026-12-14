@@ -136,39 +136,68 @@ def _needs(job: dict) -> list[str]:
     return [needs] if isinstance(needs, str) else needs
 
 
-def _grouped_job(jobs: dict) -> tuple[str, dict]:
+def _grouped_jobs(jobs: dict) -> list[tuple[str, dict]]:
     grouped = [
         (name, job)
         for name, job in jobs.items()
         if "--ci-group " in json.dumps(job.get("steps", []))
     ]
-    assert len(grouped) == 1, "exactly one ci.yml job runs the suite by group"
-    return grouped[0]
+    assert grouped, "a ci.yml job runs the suite by group"
+    return grouped
 
 
 def test_the_matrix_comes_from_ci_groups_rather_than_a_list_of_its_own(jobs):
-    _, job = _grouped_job(jobs)
-    groups = job["strategy"]["matrix"]["group"]
-    assert isinstance(groups, str) and "fromJSON(needs." in groups
-    producer = groups.split("needs.", 1)[1].split(".", 1)[0]
-    assert producer in _needs(job)
-    assert "check_test_groups.py matrix" in json.dumps(jobs[producer]["steps"])
+    parts = []
+    for _, job in _grouped_jobs(jobs):
+        groups = job["strategy"]["matrix"]["group"]
+        assert isinstance(groups, str) and "fromJSON(needs." in groups
+        producer, output = groups.split("needs.", 1)[1].split(".outputs.", 1)
+        output = output.split(")", 1)[0].strip()
+        assert producer in _needs(job)
+        steps = json.dumps(jobs[producer]["steps"])
+        assert "check_test_groups.py matrix --part" in steps
+        parts.append(output)
+    # One job per part, every part run.
+    assert len(parts) == len(set(parts)) == len(ci_groups.PARTS)
+
+
+def test_each_part_fits_one_matrix_and_together_they_hold_every_group():
+    by_part: dict[str, list[str]] = {}
+    for group in ci_groups.GROUPS:
+        by_part.setdefault(ci_groups.part_of(group), []).append(group)
+    assert set(by_part) == set(ci_groups.PARTS)
+    for part, groups in by_part.items():
+        assert len(groups) * ci_groups.PYTHONS <= ci_groups.MATRIX_LIMIT, part
+    # The break case: the whole suite in one matrix, as it stood when the
+    # orchestration fixture's groups joined it, is past the limit.
+    assert len(ci_groups.GROUPS) * ci_groups.PYTHONS > ci_groups.MATRIX_LIMIT
+
+
+def test_the_pythons_the_limit_counts_are_the_matrixs(jobs):
+    for _, job in _grouped_jobs(jobs):
+        pythons = job["strategy"]["matrix"]["python-version"]
+        assert len(pythons) == ci_groups.PYTHONS
 
 
 def test_every_group_writes_a_report_and_a_gate_verifies_them(jobs):
-    name, job = _grouped_job(jobs)
-    steps = json.dumps(job["steps"])
-    assert "--ci-group-report" in steps
-    assert "--junitxml" in steps
-    assert "upload-artifact" in steps
+    names = []
+    for name, job in _grouped_jobs(jobs):
+        steps = json.dumps(job["steps"])
+        assert "--ci-group-report" in steps
+        assert "--junitxml" in steps
+        assert "upload-artifact" in steps
+        names.append(name)
     gates = [
         gate
         for gate in jobs.values()
-        if name in _needs(gate)
+        if set(names) <= set(_needs(gate))
         and "check_test_groups.py verify" in json.dumps(gate.get("steps", []))
     ]
-    assert gates, "a job that needs the groups runs check_test_groups.py verify"
+    assert gates, "a job that needs every grouped job runs check_test_groups.py verify"
     assert all(gate.get("if") == "always()" for gate in gates)
+    for gate in gates:
+        failed = json.dumps([s.get("if", "") for s in gate["steps"]])
+        assert all(f"needs.{name}.result" in failed for name in names)
 
 
 # --- the proof -------------------------------------------------------------------

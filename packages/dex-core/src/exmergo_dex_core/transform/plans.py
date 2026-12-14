@@ -979,6 +979,11 @@ def apply(
     stored = store.load_plan(plan_id)
     project = Path(repo_root) / stored.project_dir
     preimages = _model_preimages(stored, project)
+    # The schedule as it read before the plan, so a build through Dagster
+    # reads which entries the plan added or changed (#1726).
+    from .orchestration_build import schedule_preimages
+
+    preimages.update(schedule_preimages(stored.edits, Path(repo_root)))
     if (
         stored.edit_target == "project"
         and any(e.kind is EditKind.ORCHESTRATION_YML for e in stored.edits)

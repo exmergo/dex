@@ -18,9 +18,11 @@ marker at the orchestration project's root.
 
 What the module carries is what the component applies to the assets: each
 entry's condition and freshness policy, every dbt test's check blocking on
-``error`` severity, the refusal of Dex's dev target, the commit stamp and the
+``error`` severity (a held-out test's never), the refusal of Dex's dev
+target, the commit stamp and the
 run named to dbt. What it does not carry is named in the plan's ``data.eject``
-and in the marker: the diagnosis sensor, the graph file, the values-free engine
+and in the marker: the diagnosis and observation sensors, the Dex verify asset
+checks, the graph file, the values-free engine
 and its pins, the template rule, and anything the component's file set that
 the eject cannot write as the same Python (that is refused instead, naming the
 attribute).
@@ -31,6 +33,7 @@ Reads files only: no Dagster import, no dbt, no connection.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -118,6 +121,20 @@ NOT_CARRIED: tuple[dict[str, str], ...] = (
         "feature": "diagnosis_sensor",
         "reason": "the dex_diagnose_<project> sensor needs a values-free engine "
         "built by the component; run `dex maintain diagnose` instead",
+    },
+    {
+        "feature": "observation_sensor",
+        "reason": "the dex_observe_<project> sensor and its observable source "
+        "assets need a values-free engine built by the component; a model on "
+        "cron that reads an observed source still waits for that source to be "
+        "observed, so observe it with your own code or set its schedule entry "
+        "to trigger: none",
+    },
+    {
+        "feature": "verify_checks",
+        "reason": "the dex_verify_<project> and dex_verify_scheduled_<project> "
+        "asset checks need a values-free engine built by the component; run "
+        "`dex maintain verify` instead",
     },
     {
         "feature": "graph_file",
@@ -745,7 +762,9 @@ def render_module(
     )
     if rendering.dbt_executable is not None:
         project_kwargs += f"    dbt_executable={rendering.dbt_executable},\n"
-    selection = "".join(f"        {k}={v},\n" for k, v in rendering.selection)
+    selection = (
+        "{" + ", ".join(f"{json.dumps(k)}: {v}" for k, v in rendering.selection) + "}"
+    )
     dev = ", ".join(repr(name.lower()) for name in sorted(set(dev_targets)))
     reads = (
         "It reads " + ", ".join(rendering.reads) + " from the environment.\n"
@@ -760,8 +779,9 @@ it again. dex_schedule.yml stays Dex's, and ScheduleTranslator applies it at
 load through Dex's reader, as the component did.
 {reads}
 Not carried from the component (see dex_ejected.yml): the dex_diagnose_<project>
-sensor, the graph file dex_schedule.graph.json, the values-free engine and its
-pins, and the defs.yaml template rule.
+and dex_observe_<project> sensors, the Dex verify asset checks, the graph file
+dex_schedule.graph.json, the values-free engine and its pins, and the defs.yaml
+template rule.
 
 A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
 (or `dbt parse --target <target>`) where it is built. `dg dev` prepares it.
@@ -793,6 +813,8 @@ def _required_env(name: str) -> str:
 
 
 SCHEDULE_PATH = HERE / {rendering.schedule}
+#: The component's dbt selection attributes, as its defs.yaml wrote them.
+SELECTION: dict[str, Any] = {selection}
 DBT_PROJECT_DIR = HERE / {rendering.project_dir}
 DBT_PROJECT = DbtProject(
     project_dir=DBT_PROJECT_DIR,
@@ -807,24 +829,68 @@ DBT_PROJECT.prepare_if_dev()
 def defs() -> dg.Definitions:
     from dagster_dbt import dbt_assets
 
+    import json
+
     from exmergo_dex_core.orchestration_schedule import read_schedule
 
-    translator = ScheduleTranslator(read_schedule(SCHEDULE_PATH){grouping})
+    schedule = read_schedule(SCHEDULE_PATH)
+    translator = ScheduleTranslator(schedule{grouping})
     commit = commit_of(REPOSITORY)
+    #: Where each held-out test runs, read once the assets are built (#1725).
+    held: list[Placement] = []
+
+    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
+    # Each model a `partitions` entry names is its own dbt assets, partitioned
+    # and backfilled in a single run (#1738); the rest are built as before.
+    groups = partition_groups(
+        schedule, manifest, selected_ids(SELECTION, DBT_PROJECT, manifest)
+    )
+    refuse_partitions_with_selector(SELECTION.get("selector"), groups)
+    base = dict(SELECTION)
+    if groups:
+        base["exclude"] = without_partitioned(SELECTION.get("exclude"), groups)
 
     @dbt_assets(
         manifest=DBT_PROJECT.manifest_path,
         project=DBT_PROJECT,
         dagster_dbt_translator=translator,
         name=DBT_PROJECT.name,
-{selection}    )
+        **base,
+    )
     def dbt_project_assets(
         context: dg.AssetExecutionContext, dbt: DbtCliResource
     ) -> Iterator[Any]:
-        yield from run_dbt(context, dbt, commit)
+        yield from run_dbt(context, dbt, commit, held[0] if held else None)
 
+    def run_partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
+        dbt = DbtCliResource(project_dir=DBT_PROJECT)
+        yield from run_dbt(context, dbt, commit, held[0] if held else None)
+
+    assets = [
+        dbt_project_assets,
+        *(
+            partitioned_dbt_assets(
+                group,
+                manifest=DBT_PROJECT.manifest_path,
+                project=DBT_PROJECT,
+                translator=translator,
+                name=DBT_PROJECT.name,
+                exclude=SELECTION.get("exclude"),
+                run=run_partitioned,
+            )
+            for group in groups
+        ),
+    ]
+    held.append(placement(dg.Definitions(assets=assets), manifest))
+    jobs = [
+        job
+        for job in build_jobs(schedule, manifest, held[0], project=DBT_PROJECT)
+        if job.built
+    ]
     return dg.Definitions(
-        assets=[dbt_project_assets],
+        assets=assets,
+        jobs=[job.definition for job in jobs],
+        schedules=[job.schedule for job in jobs],
         resources={{"dbt": DbtCliResource(project_dir=DBT_PROJECT)}},
     )
 """

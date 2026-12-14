@@ -13,34 +13,64 @@ What the copy applies is what :class:`~.component.DexDbtProjectComponent`
 applies, read from the same ``dex_schedule.yml`` through the same reader
 (:func:`exmergo_dex_core.orchestration_schedule.read_schedule`): the conditions,
 the freshness policies, the blocking checks, the owners and groups
-(:class:`Ownership`, #1752), the commit stamp and the run named to dbt. The
-schedule file stays Dex's, so the copy imports its reader, and the error its
-refusals are, and nothing else from Dex.
+(:class:`Ownership`, #1752), the commit stamp and the run named to dbt, and the
+scheduled-checks split (#1725): the held-out tests excluded from a run that
+materializes, and each ``jobs:`` entry as a job of checks with its schedule.
+The schedule file stays Dex's, so the copy imports its reader, the error its
+refusals are, and the rule that says where a test runs and whether its check
+blocks (:mod:`exmergo_dex_core.check_cadence`), and nothing else from Dex.
 
-The component imports :class:`Ownership` from here, so the two apply one rule.
+The component imports :class:`Ownership` and the scheduled-checks split from
+here, so the two apply one rule.
+
+**The scheduled-checks split** (#1725). A run that materializes any asset runs
+dbt with the held-out tests (``dex_scheduled``, monitors) excluded, each by a
+selector that reaches that test alone (:func:`selector_for_test`), beside whatever
+the run selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
+selection. A held-out check such a run
+selected anyway (a launch from the UI selects every check of an asset) gets no
+result in it. Each ``jobs:`` entry is a Dagster job of checks only and a
+schedule running it on the entry's cron in its zone, running by default. Its
+checks are the held-out ones its ``select`` reaches, read with dbt's own
+selection over the manifest: a model, seed or snapshot it reaches, and a test
+the materialization runs, are left out and counted, so a job never
+materializes anything. A job that reaches no check is not built, nor its
+schedule, and the load says so. Dagster's name for an entry's job carries the
+dbt project and a digest of the entry's name and the project together
+(:func:`job_name`), so two components in one code location never build two
+jobs of one name.
 """
 
 # ejected: begins
+import hashlib
+import json
 import logging
 import os
+import re
 import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
 import dagster as dg
+import yaml
 from dagster_dbt import (
     DagsterDbtTranslator,
     DagsterDbtTranslatorSettings,
     DbtCliResource,
     DbtProject,
 )
+from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 
+from exmergo_dex_core.check_cadence import blocks, held_out, runs_per_day
 from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.orchestration_schedule import (
     SCHEDULE_FILE,
+    Job,
     ScheduleEntry,
     ScheduleFile,
 )
@@ -175,7 +205,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
     - `downstream`: `any_downstream_conditions()`. `none`: no condition.
     - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
-    - every dbt test's check blocks exactly when the test's severity is `error`.
+    - every dbt test's check the materialization runs blocks exactly when
+      the test's severity is `error`; a held-out test's never does.
 
     - owners from `meta.owner`, and groups from folders with
       `group_by_folder` (:class:`Ownership`).
@@ -231,8 +262,9 @@ class ScheduleTranslator(DagsterDbtTranslator):
         if spec is None:
             return None
         test = manifest.get("nodes", {}).get(unique_id, {})
-        severity = str(test.get("config", {}).get("severity") or "error")
-        return spec._replace(blocking=severity.lower() == "error")
+        # A held-out test (a monitor or a dex_scheduled test) never blocks; any
+        # other test blocks at error severity (#1725).
+        return spec._replace(blocking=blocks(test))
 
     def applied(
         self, manifest: Mapping[str, Any], project: DbtProject | None
@@ -477,13 +509,575 @@ def job_environment(run_id: str) -> Iterator[None]:
 
 
 def run_dbt(
-    context: dg.AssetExecutionContext, dbt: DbtCliResource, commit: str | None
+    context: dg.AssetExecutionContext,
+    dbt: DbtCliResource,
+    commit: str | None,
+    where: "Placement | None" = None,
 ) -> Iterator[Any]:
-    """`dbt build` for the selected assets, as the Dex component runs it."""
+    """`dbt build` for the selected assets, as the Dex component runs it: the
+    held-out tests excluded where the run materializes (#1725), and a
+    partitioned run's window passed as vars (#1738)."""
 
     stamp_commit(context, commit)
+    args = ["build", *materialization_args(context, where)]
     with job_environment(context.run_id):
-        yield from dbt.cli(["build"], context=context).stream()
+        yield from dbt.cli(
+            with_window(args, window_vars(context)), context=context
+        ).stream()
+
+
+# --- the scheduled-checks split (#1725) ------------------------------------------
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where each dbt test the component turned into a check runs.
+
+    ``held_out`` maps each held-out test's ``unique_id`` to its check key;
+    ``exclude`` is the dbt selection a materialization excludes them by (one
+    :func:`selector_for_test` per test); ``not_checks`` lists each test carrying a
+    held-out tag that is not a check, and so runs where dbt runs it.
+    """
+
+    held_out: Mapping[str, dg.AssetCheckKey]
+    exclude: tuple[str, ...]
+    not_checks: tuple[str, ...]
+    #: Held-out tests no selector can reach apart from a test that is not held
+    #: out (two tests of one fully qualified name): left in the
+    #: materialization, and logged, never excluded with that test.
+    inseparable: tuple[str, ...] = ()
+
+
+#: The characters dbt's ``fqn`` method reads as wildcards.
+_WILDCARDS = "*?[]"
+
+
+def selector_for_test(fqn: Any, name: Any = None) -> str:
+    """The dbt selector reaching the test whose fully qualified name is
+    ``fqn``, and nothing it is a prefix of.
+
+    dbt-core's ``fqn`` method matches when the selector's parts begin the
+    node's (or the node's without its project), so a bare ``shop.staging.audit``
+    also reaches a model at ``models/staging/audit/customers.sql``. From the
+    first part holding a wildcard, dbt compares the rest of the name with
+    ``fnmatch``, which matches the whole string, so the leaf's last character is
+    written as a one-character class (``audi[t]``): no longer name matches.
+    Each wildcard character of a part is written as its own class, and a space
+    or a comma, which dbt reads as a union or an intersection before any
+    value, as ``?``. ``resource_type:test`` keeps every node but a data test
+    out."""
+
+    parts = [str(part) for part in fqn or ()] or [str(name)]
+    written = []
+    for part in parts:
+        out = ""
+        for char in part:
+            if char in _WILDCARDS:
+                out += f"[{char}]"
+            elif char in " ,":
+                out += "?"
+            else:
+                out += char
+        written.append(out)
+    leaf = written[-1]
+    if leaf and not leaf.endswith(("]", "?")):
+        written[-1] = f"{leaf[:-1]}[{leaf[-1]}]"
+    return f"fqn:{'.'.join(written)},resource_type:test"
+
+
+# --- time partitions (#1738) ------------------------------------------------------
+
+#: The vars a partitioned run passes to dbt: the window's first instant, and the
+#: first instant after it, in UTC (`[min_date, max_date)`).
+WINDOW_VARS = ("min_date", "max_date")
+
+
+@dataclass(frozen=True)
+class PartitionGroup:
+    """The models one partitions definition covers: every `partitions` entry
+    of one grain and start. Each group is its own dbt assets, partitioned, and
+    backfilled in a single run."""
+
+    grain: str
+    start: str
+    unique_ids: tuple[str, ...]
+    #: The dbt selection reaching these models and nothing else.
+    select: str
+
+    @property
+    def suffix(self) -> str:
+        """What the group's op name ends with: `day_20260101`."""
+
+        return f"{self.grain}_{self.start.replace('-', '')}"
+
+    def definition(self) -> dg.PartitionsDefinition:
+        """One partition per UTC day or hour, from `start`'s midnight."""
+
+        if self.grain == "day":
+            return dg.DailyPartitionsDefinition(start_date=self.start, timezone="UTC")
+        return dg.HourlyPartitionsDefinition(
+            start_date=f"{self.start}-00:00", timezone="UTC"
+        )
+
+
+def selector_for_model(fqn: Any, name: Any = None) -> str:
+    """The dbt selector reaching the model whose fully qualified name is
+    `fqn` alone, written as :func:`selector_for_test` writes a test's."""
+
+    # A seed can share a model's fully qualified name: the resource type keeps
+    # the selection to the model.
+    return selector_for_test(fqn, name).rsplit(",", 1)[0] + ",resource_type:model"
+
+
+def partition_groups(
+    schedule: ScheduleFile,
+    manifest: Mapping[str, Any],
+    selected: "set[str] | None" = None,
+) -> tuple[PartitionGroup, ...]:
+    """The `partitions` entries of `schedule`, grouped by grain and start.
+
+    An entry naming a model dbt does not materialize `incremental` refuses
+    the load, naming the entry: a table or a view is rebuilt whole by every
+    run, so a run of one partition would leave only that partition. A model
+    outside `selected` (the component's own selection) is left out."""
+
+    models, _ = _index(manifest)
+    nodes = manifest.get("nodes") or {}
+    found: dict[tuple[str, str], list[str]] = {}
+    for entry in schedule.models():
+        if entry.partitions is None:
+            continue
+        unique_id = _model_id(models, entry)
+        config = nodes.get(unique_id, {}).get("config") or {}
+        materialized = config.get("materialized")
+        if materialized != "incremental":
+            raise ScheduleRefusedError(
+                f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) has "
+                f"partitions, and dbt materializes it as `{materialized}`; "
+                "partitions belong on an incremental model"
+            )
+        if selected is not None and unique_id not in selected:
+            continue
+        key = (entry.partitions.grain, entry.partitions.start)
+        found.setdefault(key, []).append(unique_id)
+    return tuple(
+        PartitionGroup(
+            grain=grain,
+            start=start,
+            unique_ids=tuple(sorted(ids)),
+            select=" ".join(
+                selector_for_model(nodes[u].get("fqn"), nodes[u].get("name"))
+                for u in sorted(ids)
+            ),
+        )
+        for (grain, start), ids in sorted(found.items())
+    )
+
+
+def selected_ids(
+    selection: Mapping[str, Any], project: Any, manifest: Mapping[str, Any]
+) -> set[str]:
+    """The unique ids the component's dbt selection attributes reach."""
+
+    from dagster_dbt.utils import select_unique_ids
+
+    return set(
+        select_unique_ids(
+            selection.get("select") or "fqn:*",
+            selection.get("exclude") or "",
+            selection.get("selector") or "",
+            project,
+            manifest,
+        )
+    )
+
+
+def refuse_partitions_with_selector(
+    selector: str | None, groups: tuple[PartitionGroup, ...]
+) -> None:
+    """A named dbt `selector` takes no `exclude` beside it, so the models a
+    `partitions` entry names cannot be taken out of it: refused, naming both."""
+
+    if selector and groups:
+        names = ", ".join(u.rsplit(".", 1)[-1] for g in groups for u in g.unique_ids)
+        raise ScheduleRefusedError(
+            f"{SCHEDULE_FILE}: partitions on {names} need the dbt selection written "
+            f"as `select` and `exclude`; the component names the selector "
+            f"'{selector}', which dbt takes no exclude beside"
+        )
+
+
+def without_partitioned(exclude: str | None, groups: tuple[PartitionGroup, ...]) -> str:
+    """`exclude` with every partitioned model added, for the assets that are
+    not partitioned."""
+
+    parts = [exclude] if exclude else []
+    parts.extend(group.select for group in groups)
+    return " ".join(parts)
+
+
+def window_vars(context: Any) -> dict[str, str] | None:
+    """The window a partitioned run builds, as dbt vars: `min_date` and
+    `max_date`, half-open, in UTC; `YYYY-MM-DD` at a day grain, `YYYY-MM-DD
+    HH:MM:SS` at an hour grain. `None` for a run with no partition."""
+
+    assets_def = getattr(context, "assets_def", None)
+    definition = getattr(assets_def, "partitions_def", None)
+    if not isinstance(definition, dg.TimeWindowPartitionsDefinition):
+        return None
+    if not (context.has_partition_key or context.has_partition_key_range):
+        return None
+    window = context.partition_time_window
+    fmt = "%Y-%m-%d" if definition.fmt == "%Y-%m-%d" else "%Y-%m-%d %H:%M:%S"
+    start = window.start.astimezone(UTC)
+    end = window.end.astimezone(UTC)
+    return {WINDOW_VARS[0]: start.strftime(fmt), WINDOW_VARS[1]: end.strftime(fmt)}
+
+
+def with_window(args: list[str], window: Mapping[str, str] | None) -> list[str]:
+    """dbt's arguments with the window's vars: merged into the last `--vars`
+    the arguments pass, which is the one dbt reads (the window's own keys
+    win), else added as one."""
+
+    if not window:
+        return list(args)
+    out = list(args)
+    for index in range(len(out) - 1, -1, -1):
+        arg = out[index]
+        if arg == "--vars" and index + 1 < len(out):
+            out[index + 1] = _merged_vars(out[index + 1], window)
+            return out
+        if arg.startswith("--vars="):
+            out[index] = "--vars=" + _merged_vars(arg[len("--vars=") :], window)
+            return out
+    return [*out, "--vars", json.dumps(dict(window), sort_keys=True)]
+
+
+def _merged_vars(text: str, window: Mapping[str, str]) -> str:
+    try:
+        existing = yaml.safe_load(text)
+    except yaml.YAMLError:
+        existing = None
+    if not isinstance(existing, dict):
+        raise ScheduleRefusedError(
+            "the dbt arguments pass --vars that are not a mapping, so the "
+            "partition window cannot be added to them"
+        )
+    clash = sorted(str(k) for k in window if k in existing and existing[k] != window[k])
+    if clash:
+        _LOG.warning(
+            "the dbt arguments set %s, which a partitioned run sets to its window",
+            ", ".join(clash),
+        )
+    merged = {**existing, **window}
+    if _text_keys(merged):
+        return json.dumps(merged, sort_keys=True, default=str)
+    # A key that is not text (`{1: one}`): JSON would turn it into text and
+    # sorting cannot order it, so it is written back as the YAML dbt reads.
+    return yaml.safe_dump(
+        merged, default_flow_style=True, sort_keys=False, width=1 << 30
+    ).strip()
+
+
+def _text_keys(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _text_keys(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_text_keys(v) for v in value)
+    return True
+
+
+def partitioned_dbt_assets(
+    group: PartitionGroup,
+    *,
+    manifest: Any,
+    project: Any,
+    translator: DagsterDbtTranslator,
+    name: str,
+    exclude: str | None,
+    run: Any,
+    pool: str | None = None,
+    op_tags: Mapping[str, Any] | None = None,
+) -> dg.AssetsDefinition:
+    """`group`'s models as their own dbt assets: partitioned by its
+    definition, backfilled in a single run (one dbt invocation for the whole
+    window), each run through `run(context)`, with the component's `pool` and
+    `op_tags`."""
+
+    from dagster_dbt import dbt_assets
+
+    @dbt_assets(
+        manifest=manifest,
+        project=project,
+        dagster_dbt_translator=translator,
+        select=group.select,
+        exclude=exclude or "",
+        name=re.sub(r"[^A-Za-z0-9_]+", "_", f"{name}_{group.suffix}"),
+        partitions_def=group.definition(),
+        backfill_policy=dg.BackfillPolicy.single_run(),
+        # The component's own op settings, as the rest of the project has
+        # them: its concurrency pool and its tags.
+        pool=pool,
+        op_tags=dict(op_tags) if op_tags else None,
+    )
+    def partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
+        yield from run(context)
+
+    return partitioned
+
+
+def _selects(selector: str, fqn: Any) -> bool:
+    """Whether dbt's ``fqn`` part of ``selector`` can reach a node of ``fqn``,
+    or of ``fqn`` without its project: ``fnmatch`` over the whole name, which
+    matches wherever dbt does (dbt compares the parts before the first wildcard
+    exactly, and ``fnmatch`` folds case only where the platform does)."""
+
+    pattern = selector.removeprefix("fqn:").rsplit(",", 1)[0]
+    parts = [str(part) for part in fqn or ()]
+    return any(
+        fnmatch(".".join(p for part in scope for p in part.split(".")), pattern)
+        for scope in (parts, parts[1:])
+        if scope
+    )
+
+
+def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Placement:
+    """The held-out checks among ``definitions``' dbt checks."""
+
+    nodes = manifest.get("nodes") or {}
+    checks: dict[str, dg.AssetCheckKey] = {}
+    for assets_def in definitions.assets or ():
+        if not isinstance(assets_def, dg.AssetsDefinition):
+            continue
+        for spec in assets_def.check_specs:
+            test = spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
+            if isinstance(test, str) and test in nodes:
+                checks[test] = spec.key
+    held = {
+        unique_id: key
+        for unique_id, key in sorted(checks.items())
+        if held_out(nodes[unique_id])
+    }
+    others = [
+        node.get("fqn")
+        for unique_id, node in nodes.items()
+        if node.get("resource_type") == "test" and unique_id not in held
+    ]
+    selectors: dict[str, str] = {}
+    inseparable: list[str] = []
+    for unique_id in held:
+        node = nodes[unique_id]
+        selector = selector_for_test(node.get("fqn"), node.get("name"))
+        if any(_selects(selector, fqn) for fqn in others):
+            inseparable.append(unique_id)
+            _LOG.warning(
+                "%s shares its fully qualified name with a test that is not held "
+                "out, so no dbt selector can exclude it alone: it runs in each "
+                "materialization of its asset",
+                unique_id,
+            )
+            continue
+        selectors[unique_id] = selector
+    exclude = tuple(sorted(selectors.values()))
+    # A unit test sits apart from the nodes, under `unit_tests`.
+    tests = {**nodes, **(manifest.get("unit_tests") or {})}
+    not_checks = tuple(
+        sorted(
+            unique_id
+            for unique_id, node in tests.items()
+            if node.get("resource_type") in ("test", "unit_test")
+            and unique_id not in checks
+            and held_out(node)
+        )
+    )
+    return Placement(
+        held_out=held,
+        exclude=exclude,
+        not_checks=not_checks,
+        inseparable=tuple(inseparable),
+    )
+
+
+def job_name(job: str, project: str | None) -> str:
+    """Dagster's name for the ``jobs:`` entry ``job`` of the dbt project
+    ``project``: ``<job>_<project>_<digest>``, the project with each run of
+    characters Dagster refuses written as ``_``, and the digest the first eight
+    hexadecimal digits of the SHA-256 of ``["<job>","<project>"]`` (compact
+    JSON, the names as written). ``<job>_<project>`` alone joins two pairs into
+    one name (``audit_daily`` of ``sales`` and ``audit`` of ``daily_sales``),
+    and the digest of the pair tells them apart, so two components in one code
+    location never build two jobs of one name. No project name leaves the
+    entry's name as written."""
+
+    if not project:
+        return job
+    part = re.sub(r"[^A-Za-z0-9_]+", "_", project)
+    pair = json.dumps([job, project], separators=(",", ":"))
+    digest = hashlib.sha256(pair.encode("utf-8")).hexdigest()[:8]
+    return f"{job}_{part}_{digest}"
+
+
+def schedule_name(job: str) -> str:
+    """The schedule running the Dagster job ``job`` (:func:`job_name`)."""
+
+    return f"{job}_schedule"
+
+
+@dataclass(frozen=True)
+class JobBuilt:
+    """One ``jobs:`` entry as the component applied it, for the graph file."""
+
+    job: Job
+    checks: tuple[dg.AssetCheckKey, ...]
+    tests: tuple[str, ...]
+    #: Dagster's name for the job (:func:`job_name`).
+    dagster_name: str = ""
+    left_out: Mapping[str, int] = field(default_factory=dict)
+    definition: Any = None
+    schedule: Any = None
+    never_fires: bool = False
+
+    @property
+    def built(self) -> bool:
+        return self.definition is not None
+
+    def record(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.job.name,
+            "text": self.job.text,
+            "built": self.built,
+            "dagster_job": self.dagster_name if self.built else None,
+            "schedule": schedule_name(self.dagster_name) if self.built else None,
+            "cron": self.job.cron,
+            "tz": self.job.tz,
+            "tests": list(self.tests),
+            "left_out": dict(sorted(self.left_out.items())),
+            "never_fires": self.never_fires,
+        }
+        if not self.built:
+            out["reason"] = "reaches_no_check"
+        return out
+
+
+def build_jobs(
+    schedule: ScheduleFile,
+    manifest: Mapping[str, Any],
+    where: Placement,
+    *,
+    project: Any,
+    now: datetime | None = None,
+    extra_checks: Mapping[str, Any] | None = None,
+) -> list[JobBuilt]:
+    """Each ``jobs:`` entry of ``schedule`` as a job of the held-out checks its
+    ``select`` reaches, with its schedule. A ``select`` dbt cannot read refuses
+    the load, naming the job. ``extra_checks`` adds, by entry name, checks the
+    caller defined beside the dbt tests (the Dex component's scheduled verify
+    checks, #1728); a job holding only those is built too."""
+
+    from dagster_dbt.utils import select_unique_ids
+
+    nodes = manifest.get("nodes") or {}
+    project_name = (manifest.get("metadata") or {}).get("project_name")
+    built: list[JobBuilt] = []
+    for job in schedule.jobs:
+        name = job_name(job.name, project_name)
+        try:
+            reached = set(select_unique_ids(job.select, "", "", project, manifest))
+        except Exception as error:
+            raise ScheduleRefusedError(
+                f"{SCHEDULE_FILE}: job {job.name} (line {job.line}): dbt cannot "
+                f"read its select ({type(error).__name__})"
+            ) from None
+        tests = sorted(u for u in reached if u in where.held_out)
+        left_out: dict[str, int] = {}
+        for unique_id in reached:
+            if unique_id in where.held_out:
+                continue
+            node = (
+                nodes.get(unique_id)
+                or (manifest.get("unit_tests") or {}).get(unique_id)
+                or (manifest.get("sources") or {}).get(unique_id)
+            )
+            kind = str((node or {}).get("resource_type") or "other")
+            if kind in ("test", "unit_test"):
+                kind = (
+                    "test_not_a_check"
+                    if unique_id in where.not_checks
+                    else "test_run_by_materialization"
+                )
+            left_out[kind] = left_out.get(kind, 0) + 1
+        never = runs_per_day(job.cron, job.tz, now or datetime.now(UTC)) == 0
+        if never:
+            _LOG.warning(
+                "%s: job %s runs on '%s' in %s, which never fires in the coming "
+                "year; its schedule is built and never ticks",
+                SCHEDULE_FILE,
+                job.name,
+                job.cron,
+                job.tz,
+            )
+        checks = tuple(where.held_out[u] for u in tests) + tuple(
+            (extra_checks or {}).get(job.name) or ()
+        )
+        if not checks:
+            _LOG.warning(
+                "%s: job %s reaches no held-out check (select '%s'), so it is not "
+                "built: a job of no checks would run nothing on every tick",
+                SCHEDULE_FILE,
+                job.name,
+                job.select,
+            )
+            built.append(
+                JobBuilt(
+                    job=job,
+                    checks=(),
+                    tests=(),
+                    dagster_name=name,
+                    left_out=left_out,
+                    never_fires=never,
+                )
+            )
+            continue
+        try:
+            definition = dg.define_asset_job(
+                name=name, selection=dg.AssetSelection.checks(*checks)
+            )
+            trigger = dg.ScheduleDefinition(
+                name=schedule_name(name),
+                job=definition,
+                cron_schedule=job.cron,
+                execution_timezone=job.tz,
+                default_status=dg.DefaultScheduleStatus.RUNNING,
+            )
+        except Exception as error:  # Dagster's own name or cron refusal
+            raise ScheduleRefusedError(
+                f"{SCHEDULE_FILE}: job {job.name} (line {job.line}): Dagster "
+                f"refuses it: {error}"
+            ) from None
+        built.append(
+            JobBuilt(
+                job=job,
+                checks=checks,
+                tests=tuple(tests),
+                dagster_name=name,
+                left_out=left_out,
+                definition=definition,
+                schedule=trigger,
+                never_fires=never,
+            )
+        )
+    return built
+
+
+def materialization_args(context: Any, where: "Placement | None") -> list[str]:
+    """The ``--exclude`` a run adds: the held-out tests, where the run
+    materializes any asset; nothing for a run of checks alone (a job's)."""
+
+    if where is None or not where.exclude:
+        return []
+    if not context.selected_asset_keys:
+        return []
+    return ["--exclude", " ".join(where.exclude)]
 
 
 # ejected: ends

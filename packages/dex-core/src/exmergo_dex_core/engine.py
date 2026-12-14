@@ -77,6 +77,8 @@ from .values_free import (
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from .adapters.base import Adapter
     from .adapters.project import (
         EditableProject,
@@ -110,7 +112,9 @@ if TYPE_CHECKING:
         SnapshotResult,
         VerifyResult,
     )
+    from .maintain.verify_codes import VerifyCheckCodes
     from .onboarding import SetupResult
+    from .orchestration_observe import ObservedSource, ProbeReading
     from .references import ReferencesResult
     from .semantic_source import SemanticCatalogSource
     from .transform.orchestration_eject import EjectResult
@@ -137,6 +141,7 @@ if TYPE_CHECKING:
         RepairResult,
     )
     from .transform.semantic import DefinitionEdit
+    from .verify_claims import Cadence, VerifyClaim
 
 
 class DexEngine:
@@ -1733,6 +1738,51 @@ class DexEngine:
             self, objects, extra=extra, exclusive=exclusive, manifest=manifest
         )
 
+    def observe_codes(
+        self,
+        sources: Sequence[ObservedSource],
+        *,
+        now: datetime | None = None,
+    ) -> list[ProbeReading]:
+        """Each observed source's probe, reduced to counts and digests (#1729):
+        what the Dagster source observation sensor decides new data by.
+
+        Runs on an engine pinned to values-free mode, inside its reduced
+        scope. Every statement goes through the query firewall and the cost
+        gate; on a billed connector it runs only with a committed
+        ``budget.ceiling``. A source that could not be read is returned
+        ``unchecked`` with a reason code, never as no new data. See
+        :mod:`.orchestration_observe`.
+        """
+
+        from .orchestration_observe import observe
+
+        return observe(self, sources, now=now)
+
+    def verify_codes(
+        self,
+        claims: Sequence[VerifyClaim],
+        *,
+        cadence: Cadence,
+        artifacts: str | Path | None = None,
+    ) -> list[VerifyCheckCodes]:
+        """:meth:`verify`, one entry of codes and counts per claim (#1728): the
+        ``dex_verify`` entries the Dex Dagster component's asset checks write,
+        versioned as ``dex.dagster.verify`` 1.
+
+        Runs the classes ``cadence`` holds for ``claims``' models: the free
+        ones read only metadata and free counts; the paid ones run on a billed
+        connector only with a committed ``budget.ceiling``, else every claim is
+        ``unchecked`` with ``no_committed_budget``. ``artifacts`` is the dbt
+        artifact directory whose manifest is judged. A claim verify did not
+        measure is ``unchecked`` with a reason code, never a pass. See
+        :mod:`.maintain.verify_codes`.
+        """
+
+        from .maintain.verify_codes import verify_codes
+
+        return verify_codes(self, claims, cadence=cadence, artifacts=artifacts)
+
     # --- transform --------------------------------------------------------
     #
     # Every method here needs `repo_root`: the dbt project is the source of
@@ -2388,6 +2438,14 @@ _VALUES_FREE_METHODS = frozenset(
         # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
         # `values_free.reduced_scope`; the command itself stays refused.
         "diagnose_codes",
+        # Returns counts and digests by its type alone (`orchestration_observe`,
+        # #1729), its statements held to the values-free shape, running inside
+        # `values_free.reduced_scope`.
+        "observe_codes",
+        # Returns one entry of codes, counts and manifest identifiers per claim
+        # by its type alone (`maintain.verify_codes`, #1728), running `maintain
+        # verify` inside `values_free.reduced_scope`.
+        "verify_codes",
         # The engine's own plumbing.
         "resolve_result_mode",
         "connection_provenance",
