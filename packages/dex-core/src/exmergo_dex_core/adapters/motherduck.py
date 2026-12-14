@@ -172,6 +172,11 @@ class MotherDuckAdapter(DuckDBAdapter):
     dialect = "duckdb"
     paradigm = Paradigm.COMPUTE_TIME
     estimate_quality = EstimateQuality.APPROXIMATE
+    #: DuckDB declares its metadata read free because nothing bills locally;
+    #: MotherDuck bills compute time, and declares no cost for a metadata
+    #: probe, so a plan reports one as unknown rather than inherit the zero
+    #: (#1724).
+    metadata_probe_estimate = None
 
     def __init__(
         self,

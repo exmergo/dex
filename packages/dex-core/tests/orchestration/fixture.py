@@ -34,8 +34,15 @@ It needs no network and no credentials, by construction:
 | ``dev_target`` | the Dex component pointed at Dex's dev target |
 | ``versioned`` | ``scheduled``, plus a versioned ``dim_customers`` and its consumer |
 | ``owned`` | ``scheduled``, plus ``meta.owner`` owners and ``group_by_folder`` |
+| ``packaged`` | ``scheduled``, keeping the demo's package; ``install_deps`` unset |
+| ``cadenced`` | ``scheduled``, plus held-out tests, a stand-in monitor and a job |
+| ``partitioned`` | ``scheduled``, plus ``fct_shipments`` in daily partitions |
+| ``partitioned_cadenced`` | ``partitioned``, held-out tests on both kinds, a job |
+| ``partitioned_pooled`` | ``partitioned``, with a pool and tags on its ``op`` |
+| ``partitioned_table`` | ``partitioned``, with ``fct_shipments`` a table |
+| ``verified`` | ``scheduled``, plus what Dex verify's checks judge, and the job |
 
-The five ``scheduled`` variants load
+The ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
 dbt project, with ``order_item_lines`` reading ``stg_order_items`` so a blocking
 check has a child. ``prod`` is the deployment's target: the same warehouse as
@@ -57,7 +64,8 @@ two-process test (#1727) and the hostile-input test (#1743).
 Opt-in, like the Elementary fixture: set ``DEX_TEST_ORCHESTRATION=1`` and the tests
 marked :data:`requires_orchestration` run; without it they collect as skipped,
 naming the variable. Where it is set, a missing Dagster or dbt fails rather than
-skips, and CI fails any skip (``scripts/check_no_skips.py``).
+skips. CI sets it on ci.yml's test step and runs the tests in their own groups
+of ``tests/ci_groups.py``.
 """
 
 from __future__ import annotations
@@ -109,7 +117,7 @@ VERSIONED_MODEL = "dim_customers"
 VERSIONED_CONSUMER = "customer_count"
 
 #: How a rendered file can read the environment. A variant whose files do needs
-#: something set where it runs, which the fixture's CI job never has.
+#: something set where it runs, which CI never has.
 #: Recognized: dbt's ``env_var(``, a Dagster ``{{ env.X }}`` template, a shell
 #: ``${X}``, and Python's ``os.environ`` and ``getenv``. Anything else a variant
 #: reads it must name in ``secrets``.
@@ -133,7 +141,7 @@ class Variant:
     """One shape of the fixture: an edit over the base files, and what it needs.
 
     ``secrets`` names any environment variable a variant reads a credential
-    from. The fixture's CI job sets none, so a variant naming one is refused at
+    from. CI sets none, so a variant naming one is refused at
     collection rather than left to fail, or skip, where it runs.
     """
 
@@ -185,7 +193,7 @@ class OrchestrationFixture:
 
 
 class SecretVariantError(ValueError):
-    """A variant needs something the fixture's CI job does not have."""
+    """A variant needs something CI does not have."""
 
 
 # --- the base files --------------------------------------------------------------
@@ -527,6 +535,26 @@ def _meta(files: Files, path: str, model: str, meta: dict) -> None:
     files[path] = "version: 2\n\n" + _dump({"models": document["models"]})
 
 
+def _packaged(dbt: Files, orchestration: Files) -> None:
+    """The demo with its package declared, as `dex demo` writes it: its
+    ``packages.yml`` (Elementary, from the dbt package hub) and the record of
+    the installed release in ``dbt_packages/``, with the component's
+    ``install_deps`` left unset, dagster-dbt's default. A load that ran
+    ``dbt deps`` would reach the hub; a plan's load check runs none."""
+
+    from exmergo_dex_core.demo.project import _RECORDED_RELEASE, RELEASE
+
+    _dex_component(dbt, orchestration)
+    dbt["packages.yml"] = _dump(
+        {"packages": [{"package": "elementary-data/elementary", "version": RELEASE}]}
+    )
+    dbt["dbt_packages/elementary/dbt_project.yml"] = _RECORDED_RELEASE
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["project"].pop("install_deps", None)
+    orchestration[path] = _dump(document)
+
+
 def _owned(dbt: Files, orchestration: Files) -> None:
     """Owners from ``meta.owner`` and groups from folders (#1752): one owner, a
     list, one Dagster cannot take, one ``meta.dagster.owners`` overrides, and a
@@ -562,6 +590,289 @@ def _owned(dbt: Files, orchestration: Files) -> None:
     orchestration[path] = _dump(document)
 
 
+#: The ``cadenced`` variant's tests (#1725): a generic test that fails where
+#: told to, and the tests it applies on ``stg_order_items`` and its child.
+ALWAYS_TEST = """\
+{% test always(model, fail=false) %}
+select 1 as failed from {{ model }} where {{ 'true' if fail else 'false' }}
+{% endtest %}
+"""
+SCHEDULED_FAILS = "scheduled_fails"
+SCHEDULED_PASSES = "scheduled_passes"
+SCHEDULED_WARNS = "scheduled_warns"
+BOTH_CADENCES = "both_cadences"
+EVERY_RUN_TEST = "every_run_passes"
+MONITOR_STAND_IN = "monitor_stand_in"
+MARKER_ONLY = "marker_only_monitor"
+TAG_ONLY = "tag_only_monitor"
+MONITOR_AT_ERROR = "monitor_at_error"
+CHILD_TEST = "child_every_run"
+DISABLED = "scheduled_disabled"
+TEMPLATED = "templated_cadence"
+UNIT_SCHEDULED = "unit_scheduled"
+SINGULAR_SCHEDULED = "singular_scheduled"
+SOURCE_SCHEDULED = "source_scheduled"
+SCHEDULED_JOB = "dex_scheduled_checks"
+_MARKER = {"dex": {"monitor": {"vendor": "elementary", "field": "columns.x.role"}}}
+#: A cadence tag dbt renders for the target it parses for.
+_ON_PROD = "{{ 'dex_scheduled' if target.name == 'prod' else 'dex_every_run' }}"
+
+
+def _always(name: str, *, fail: bool, **config: Any) -> dict[str, Any]:
+    return {"always": {"name": name, "arguments": {"fail": fail}, "config": config}}
+
+
+CADENCED_JOBS = """\
+jobs:
+  - name: dex_scheduled_checks
+    cron: "0 3 * * *"
+    tz: Europe/Rome
+    select: "tag:dex_scheduled tag:dex_monitor"
+"""
+
+
+def _cadenced(dbt: Files, orchestration: Files) -> None:
+    """``scheduled``, plus what the scheduled-checks split acts on (#1725): on
+    ``stg_order_items``, held-out tests that fail and pass, one at warn, one
+    carrying both cadences, an every-run one, and stand-in monitors (Dex's two
+    marks, either alone, and both with ``severity: error``), since the fixture
+    cannot install Elementary offline; ``order_item_lines`` tagged
+    ``dex_scheduled`` itself, with an untagged test of its own; and the job."""
+
+    _dex_component(dbt, orchestration)
+    dbt["tests/generic/always.sql"] = ALWAYS_TEST
+    document = yaml.safe_load(dbt[STAGING_YML])
+    (model,) = (m for m in document["models"] if m["name"] == "stg_order_items")
+    model["data_tests"] = [
+        _always(SCHEDULED_FAILS, fail=True, tags=["dex_scheduled"]),
+        _always(SCHEDULED_PASSES, fail=False, tags=["dex_scheduled"]),
+        _always(SCHEDULED_WARNS, fail=True, tags=["dex_scheduled"], severity="warn"),
+        _always(BOTH_CADENCES, fail=False, tags=["dex_every_run", "dex_scheduled"]),
+        _always(EVERY_RUN_TEST, fail=False, tags=["dex_every_run"]),
+        _always(MONITOR_STAND_IN, fail=True, tags=["dex_monitor"], meta=_MARKER),
+        _always(MARKER_ONLY, fail=True, meta=_MARKER),
+        _always(TAG_ONLY, fail=True, tags=["dex_monitor"]),
+        _always(
+            MONITOR_AT_ERROR,
+            fail=True,
+            tags=["dex_monitor"],
+            meta=_MARKER,
+            severity="error",
+        ),
+        _always(DISABLED, fail=True, tags=["dex_scheduled"], enabled=False),
+        # Rendered on the target dbt parses for: held out on the deployment's.
+        _always(
+            TEMPLATED,
+            fail=False,
+            tags=[_ON_PROD],
+        ),
+    ]
+    dbt[STAGING_YML] = "version: 2\n\n" + _dump({"models": document["models"]})
+    sources = yaml.safe_load(dbt[SOURCES_YML])
+    (orders,) = (t for t in sources["sources"][0]["tables"] if t["name"] == "orders")
+    orders["data_tests"] = [
+        {
+            "not_null": {
+                "name": SOURCE_SCHEDULED,
+                "arguments": {"column_name": "order_id"},
+                "config": {"tags": ["dex_scheduled"]},
+            }
+        }
+    ]
+    dbt[SOURCES_YML] = "version: 2\n\n" + _dump({"sources": sources["sources"]})
+    dbt[f"tests/{SINGULAR_SCHEDULED}.sql"] = (
+        "select 1 as failed from {{ ref('stg_order_items') }} i\n"
+        "join {{ ref('stg_orders') }} o on false\n"
+    )
+    dbt[f"tests/{SINGULAR_SCHEDULED}.yml"] = "version: 2\n\n" + _dump(
+        {
+            "data_tests": [
+                {"name": SINGULAR_SCHEDULED, "config": {"tags": ["dex_scheduled"]}}
+            ]
+        }
+    )
+    dbt[f"models/marts/_{CHILD_MODEL}.yml"] = "version: 2\n\n" + _dump(
+        {
+            "models": [
+                {
+                    "name": CHILD_MODEL,
+                    "config": {"tags": ["dex_scheduled"]},
+                    "data_tests": [_always(CHILD_TEST, fail=False)],
+                }
+            ],
+            "unit_tests": [
+                {
+                    "name": UNIT_SCHEDULED,
+                    "model": CHILD_MODEL,
+                    "config": {"tags": ["dex_scheduled"]},
+                    "given": [
+                        {
+                            "input": "ref('stg_order_items')",
+                            "rows": [{"order_item_id": 1, "quantity": 2}],
+                        }
+                    ],
+                    "expect": {"rows": [{"order_item_id": 1, "quantity": 2}]},
+                }
+            ],
+        }
+    )
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + CADENCED_JOBS
+
+
+#: The ``partitioned`` variants' first partition (#1738).
+PARTITIONS_START = "2026-01-01"
+
+_PARTITIONED_ENTRY = f"""\
+  - model: {INCREMENTAL_MODEL}
+    trigger: downstream
+    partitions: {{grain: day, start: "{PARTITIONS_START}"}}
+    evidence: {{kind: consumer}}
+"""
+
+
+def _partitioned(dbt: Files, orchestration: Files) -> None:
+    """``scheduled``, plus ``fct_shipments`` incremental, declaring daily
+    partitions, with its schedule entry carrying them (#1738)."""
+
+    _dex_component(dbt, orchestration)
+    _incremental(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.yml"
+    document = yaml.safe_load(dbt[path])
+    (entry,) = document["models"]
+    entry["config"]["meta"]["dex"]["partitions"] = {
+        "grain": "day",
+        "start": PARTITIONS_START,
+    }
+    dbt[path] = "version: 2\n\n" + _dump(document)
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + _PARTITIONED_ENTRY
+
+
+def _partitioned_table(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with ``fct_shipments`` a table: the component refuses
+    to load the entry's partitions (#1738)."""
+
+    _partitioned(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    dbt[path] = (
+        dbt[path]
+        .replace(
+            "materialized='incremental', unique_key='shipment_id'",
+            "materialized='table'",
+        )
+        .replace(
+            "{% if is_incremental() %}\nwhere loaded_at > (select max(loaded_at) from "
+            "{{ this }})\n{% endif %}\n",
+            "",
+        )
+    )
+
+
+#: The ``partitioned_cadenced`` variant's held-out tests (#1738): one on the
+#: partitioned model, one on an unpartitioned model, and the job reaching both.
+PARTITIONED_SCHEDULED = "partitioned_scheduled"
+UNPARTITIONED_SCHEDULED = "unpartitioned_scheduled"
+
+
+def _partitioned_cadenced(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, plus a ``dex_scheduled`` test on ``fct_shipments`` and
+    one on ``stg_shipments``, and the scheduled-checks job (#1725) reaching
+    both: one job of checks over a partitioned and an unpartitioned asset."""
+
+    _partitioned(dbt, orchestration)
+    dbt["tests/generic/always.sql"] = ALWAYS_TEST
+    for path, model, name in (
+        (
+            f"models/marts/{INCREMENTAL_MODEL}.yml",
+            INCREMENTAL_MODEL,
+            PARTITIONED_SCHEDULED,
+        ),
+        (SHIPMENTS_YML, "stg_shipments", UNPARTITIONED_SCHEDULED),
+    ):
+        document = yaml.safe_load(dbt[path])
+        (entry,) = (m for m in document["models"] if m["name"] == model)
+        entry["data_tests"] = [_always(name, fail=False, tags=["dex_scheduled"])]
+        dbt[path] = "version: 2\n\n" + _dump({"models": document["models"]})
+    orchestration[SCHEDULE] += CADENCED_JOBS
+
+
+#: The ``partitioned_pooled`` variant's op settings (#1738).
+POOL = "dex/fixture_pool"
+OP_TAGS = {"team": "data"}
+
+
+def _partitioned_pooled(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with the component's ``op`` naming a concurrency pool
+    and tags: the partitioned assets carry them as the rest do."""
+
+    _partitioned(dbt, orchestration)
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["op"] = {"pool": POOL, "tags": dict(OP_TAGS)}
+    orchestration[path] = _dump(document)
+
+
+#: The ``verified`` variant (#1728): a documented column ``stg_order_items``
+#: never builds, a model reading ``stg_orders`` whose capture time has a
+#: deadline, and the scheduled-checks job with no held-out test to run.
+GHOST_COLUMN = "ghost_column"
+CAPTURED_MODEL = "orders_captured"
+VERIFIED_JOBS = """\
+jobs:
+  - name: dex_scheduled_checks
+    cron: "0 3 * * *"
+    tz: UTC
+    select: "tag:dex_scheduled"
+"""
+#: A deadline every row of the demo's orders has missed: they are years old,
+#: and midnight in UTC has passed on any clock the tests run on.
+_MIDNIGHT = {"deadline": "00:00", "timezone": "UTC"}
+
+
+def _verified(dbt: Files, orchestration: Files) -> None:
+    """``scheduled``, plus what Dex verify's asset checks judge (#1728): a
+    documented ``ghost_column`` on ``stg_order_items`` that the model never
+    builds; ``orders_captured``, reading ``stg_orders``, whose two timestamps
+    have a midnight deadline, one on business time and one on capture time
+    (the demo's own ``placed_at`` is text, which verify reads as
+    ``not_temporal``); and the scheduled-checks job."""
+
+    _dex_component(dbt, orchestration)
+    document = yaml.safe_load(dbt[STAGING_YML])
+    models = {m["name"]: m for m in document["models"]}
+    models["stg_order_items"]["columns"].append(
+        {"name": GHOST_COLUMN, "description": "Documented, never built."}
+    )
+
+    def deadline(name: str, basis: str) -> dict[str, Any]:
+        return {
+            "name": name,
+            "config": {
+                "meta": {
+                    "dex": {"role": "time", "freshness": {**_MIDNIGHT, "basis": basis}}
+                }
+            },
+        }
+
+    document["models"].append(
+        {
+            "name": CAPTURED_MODEL,
+            "columns": [
+                {"name": "order_id"},
+                deadline("placed_on", "business"),
+                deadline("captured_at", "capture"),
+            ],
+        }
+    )
+    dbt[STAGING_YML] = "version: 2\n\n" + _dump({"models": document["models"]})
+    dbt[f"models/staging/{CAPTURED_MODEL}.sql"] = (
+        "select order_id,\n"
+        "    cast(placed_at as timestamp) as placed_on,\n"
+        "    cast(placed_at as timestamp) as captured_at\n"
+        "from {{ ref('stg_orders') }}\n"
+    )
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + VERIFIED_JOBS
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -586,6 +897,41 @@ VARIANTS: tuple[Variant, ...] = (
         "owned",
         "the Dex component with meta.owner owners and folder groups",
         _owned,
+    ),
+    Variant(
+        "packaged",
+        "the Dex component over the demo with its package declared",
+        _packaged,
+    ),
+    Variant(
+        "cadenced",
+        "the Dex component with held-out tests, monitors and a job",
+        _cadenced,
+    ),
+    Variant(
+        "partitioned",
+        "the Dex component with fct_shipments in daily partitions",
+        _partitioned,
+    ),
+    Variant(
+        "partitioned_cadenced",
+        "partitioned, with held-out tests on both kinds of asset and a job",
+        _partitioned_cadenced,
+    ),
+    Variant(
+        "partitioned_pooled",
+        "partitioned, with a pool and tags on the component's op",
+        _partitioned_pooled,
+    ),
+    Variant(
+        "partitioned_table",
+        "partitions on a model dbt materializes as a table",
+        _partitioned_table,
+    ),
+    Variant(
+        "verified",
+        "the Dex component with what Dex verify's checks judge, and a job",
+        _verified,
     ),
 )
 
@@ -620,7 +966,7 @@ def refuse_secret_variants(variants: Iterable[Variant]) -> None:
     renders reads the environment in a way :data:`_ENV_READS` recognizes (dbt's
     ``env_var``, a Dagster ``{{ env.X }}`` template, a shell ``${X}``, Python's
     ``os.environ`` or ``getenv``). A read of any other shape is not seen, so a
-    variant that makes one names it in ``secrets``. The fixture's CI job runs
+    variant that makes one names it in ``secrets``. CI runs
     with none set, so such a variant could only fail or skip there.
     """
 

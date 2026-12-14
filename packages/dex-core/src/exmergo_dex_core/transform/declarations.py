@@ -917,16 +917,182 @@ def _check(
             )
         )
 
+    partitions = declaration.partitions or _retained_partitions(files, model)
+    if partitions is not None:
+        _check_partitions(declaration, partitions, files, sql_path, produced)
+
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
     warnings.extend(_partial_intent(declaration, produced, declared_columns))
     return warnings
 
 
+def _check_partitions(
+    declaration: Declaration,
+    partitions: Any,
+    files: Mapping[str, str],
+    sql_path: str,
+    produced: set[str] | None,
+) -> None:
+    """Refuse a ``partitions`` (#1738) an orchestrator could not build: on a
+    model dbt does not materialize ``incremental`` (a table or a view rebuilds
+    whole, so a window of partitions would replace it with that window), or
+    with no ``role: time`` column to cut the window on, or with several and
+    none named, or cut on a column the model does not output. Read as the plan
+    leaves the files: the declaration's own ``partitions``, else the one the
+    model's YAML already states, against the roles the declaration leaves."""
+
+    from .materialization import materialized
+
+    model = declaration.model
+    targets = _partition_sql_paths(model, files, sql_path)
+    for label, path in targets:
+        how = materialized(files, path, label)
+        if how != "incremental":
+            which = "" if label == model else f" (its version {label})"
+            raise DeclarationError(
+                f"'{model}'{which} declares partitions, but dbt materializes it as "
+                f"`{how}`; partitions belong on an incremental model, whose run "
+                "adds one window of rows (set `materialized='incremental'` first, "
+                "or drop `partitions`)"
+            )
+    versioned = not (len(targets) == 1 and targets[0][0] == model)
+    for label, path in targets:
+        # A version's own columns replace the shared ones, so each version is
+        # held to its own time roles and its own SELECT list.
+        which = f" (its version {label})" if versioned and label != model else ""
+        times = _time_columns(declaration, files, label if versioned else None)
+        outputs = (
+            select_columns(files[path]) if versioned and path in files else produced
+        )
+        _check_partition_column(
+            model, which, partitions, declaration, files, times, outputs, path
+        )
+
+
+def _check_partition_column(
+    model: str,
+    which: str,
+    partitions: Any,
+    declaration: Declaration,
+    files: Mapping[str, str],
+    times: dict[str, str],
+    produced: set[str] | None,
+    sql_path: str,
+) -> None:
+    named = partitions.column
+    if named is not None:
+        if named.lower() not in times:
+            stated = _role_of(declaration, files, named)
+            role = f"its role is `{stated}`" if stated else "it declares no role"
+            raise DeclarationError(
+                f"'{model}'{which} declares partitions.column '{named}', but "
+                f"{role}; the partitions are cut on a column with role `time`, so "
+                f"declare `role: time` on '{named}' or name the model's time column"
+            )
+        column = named
+    elif not times:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions, but no column of it has role "
+            "`time`; partitions are cut on the model's time column, so declare "
+            "`role: time` on it"
+        )
+    elif len(times) > 1:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions and has several columns with "
+            f"role `time` ({', '.join(sorted(times.values()))}); name the one the "
+            "partitions are cut on as partitions.column"
+        )
+    else:
+        (column,) = times.values()
+    if produced is not None and column.lower() not in produced:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions cut on '{column}', which its "
+            f"SELECT list in {sql_path} does not produce"
+        )
+
+
+def _partition_sql_paths(
+    model: str, files: Mapping[str, str], sql_path: str
+) -> list[tuple[str, str]]:
+    """Each SQL file whose materialization a ``partitions`` on ``model``
+    governs, with the name its config is read under: one version's file for a
+    version's label, every version's for a versioned model's shared entry,
+    else the model's own file."""
+
+    base, version = mv.split_label(model)
+    versioned = mv.lookup(mv.cached_version_map(files), base)
+    if versioned is None:
+        return [(model, sql_path)]
+    items = [versioned.version(version)] if version else list(versioned.versions)
+    return [(item.label, item.file) for item in items if item is not None and item.file]
+
+
+def _retained_partitions(files: Mapping[str, str], model: str) -> Any:
+    """The ``partitions`` the model's YAML already states, which a declaration
+    that leaves the field out keeps: checked against what that declaration
+    changes, as a repeated one would be."""
+
+    from ..semantic_declarations import Partitions
+    from .drafting import read_declared
+
+    raw = read_declared(files, model).get("partitions")
+    if raw is None:
+        return None
+    try:
+        return Partitions.model_validate(raw)
+    except ValueError:
+        return None
+
+
+def _time_columns(
+    declaration: Declaration, files: Mapping[str, str], version: str | None = None
+) -> dict[str, str]:
+    """The model's ``role: time`` columns, lowered to as written: this
+    declaration's roles over the ones its YAML already states, read from one
+    version's effective entry (its own columns replacing the shared ones)
+    where ``version`` names one."""
+
+    out: dict[str, str] = {}
+    entries: list[Any] = []
+    if version is not None:
+        base, v = mv.split_label(version)
+        versioned = mv.lookup(mv.cached_version_map(files), base)
+        item = versioned.version(v) if versioned and v else None
+        if versioned is not None and item is not None:
+            entries = [mv.effective_entry(versioned.entry, item.item)]
+    else:
+        entries = [entry for _label, entry in _entries(files, {declaration.model})]
+    for entry in entries:
+        for item in entry.get("columns") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            column_dex = entry_meta(item).get(DEX_META_KEY)
+            if isinstance(column_dex, dict) and column_dex.get("role") == "time":
+                out[item["name"].lower()] = item["name"]
+    for name, column in declaration.columns.items():
+        if column.role is None:
+            continue
+        if column.role is Role.TIME:
+            out[name.lower()] = name
+        else:
+            out.pop(name.lower(), None)
+    return out
+
+
+def _role_of(
+    declaration: Declaration, files: Mapping[str, str], name: str
+) -> str | None:
+    for declared, column in declaration.columns.items():
+        if declared.lower() == name.lower() and column.role is not None:
+            return column.role.value
+    return _yaml_column_role(files, declaration.model, name)
+
+
 #: Model-level dex keys dbt merges across a version and its shared entry by
 #: concatenating lists and merging mappings, so one stated at both levels is read
 #: back as neither statement.
-_MERGED_KEYS = ("grain", "population", "assumptions", "history")
+_MERGED_KEYS = ("grain", "population", "assumptions", "history", "partitions")
 
 
 def _version_target(
@@ -2936,6 +3102,10 @@ def _model_dex(declaration: Declaration) -> dict[str, Any]:
     if declaration.history is not None:
         dex["history"] = declaration.history.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True
+        )
+    if declaration.partitions is not None:
+        dex["partitions"] = declaration.partitions.model_dump(
+            mode="json", exclude_none=True
         )
     return dex
 

@@ -85,6 +85,10 @@ def _signature(definitions) -> dict[str, Any]:
 
     assets: dict[str, Any] = {}
     for assets_def in definitions.assets:
+        if assets_def.is_observable:
+            # The component's observed sources (#1729): the observation sensor
+            # and its assets are not carried, as the marker says.
+            continue
         for spec in assets_def.specs:
             assets[spec.key.to_user_string()] = {
                 "deps": sorted(dep.asset_key.to_user_string() for dep in spec.deps),
@@ -97,6 +101,9 @@ def _signature(definitions) -> dict[str, Any]:
                 "description": spec.description,
                 "metadata": sorted(set(spec.metadata) - _COMPONENT_ONLY_METADATA),
                 "code_references": _reference_paths(spec),
+                # Partitioned apart, backfilled in a single run (#1738).
+                "partitions_def": assets_def.partitions_def,
+                "backfill_policy": assets_def.backfill_policy,
             }
         for check in assets_def.check_specs:
             assets[f"{check.asset_key.to_user_string()}:{check.name}"] = {
@@ -136,8 +143,30 @@ def pair(built, tmp_path_factory):
 # the acceptance: the same assets and conditions
 
 
+def test_the_ejected_location_partitions_the_same_model(pair):
+    """The pair to the comparison below, for partitions (#1738): the ejected
+    location builds the partitioned model apart, daily and single-run, as the
+    component does, and the rest unpartitioned."""
+
+    import dagster as dg
+
+    from .fixture import INCREMENTAL_MODEL
+
+    _, _, ejected = pair("partitioned")
+    by_key = {
+        key.to_user_string(): assets_def
+        for assets_def in ejected.assets
+        for key in assets_def.keys
+    }
+    own = by_key[INCREMENTAL_MODEL]
+    assert isinstance(own.partitions_def, dg.DailyPartitionsDefinition)
+    assert own.backfill_policy == dg.BackfillPolicy.single_run()
+    assert by_key["stg_shipments"].partitions_def is None
+
+
 @pytest.mark.parametrize(
-    "variant_name", ["scheduled", "scheduled_error", "versioned", "owned"]
+    "variant_name",
+    ["scheduled", "scheduled_error", "versioned", "owned", "partitioned"],
 )
 def test_the_ejected_location_has_the_components_assets_and_conditions(
     pair, variant_name
@@ -194,6 +223,7 @@ def test_the_component_file_is_gone_and_the_project_is_marked(pair):
     )
     assert marker["ejected_from"] == "exmergo_dex_core.dagster.DexDbtProjectComponent"
     assert "diagnosis_sensor" in marker["not_carried"]
+    assert "observation_sensor" in marker["not_carried"]
 
 
 def test_a_second_eject_is_refused(pair):

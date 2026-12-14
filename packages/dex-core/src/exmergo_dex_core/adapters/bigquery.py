@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from ..config import BigQueryTarget
@@ -608,6 +609,25 @@ class BigQueryAdapter:
             "partitioned_on": on,
             "clustered_on": tuple(str(c) for c in clustering),
         }
+
+    def last_modified(self, identifier: str) -> datetime | None:
+        """When the table's data last changed, from ``tables.get``'s
+        ``modified``: free metadata, never a row (#1729). ``LookupError`` where
+        BigQuery has no such table; ``None`` where it keeps no time for its
+        data: a logical view's ``modified`` is the view's own definition, and an
+        external table's data lives outside BigQuery, so neither moves when rows
+        land."""
+
+        try:
+            table = self._get_table(identifier)
+        except self._api_exceptions.NotFound:
+            raise LookupError(identifier) from None
+        if str(getattr(table, "table_type", "TABLE") or "TABLE").upper() != "TABLE":
+            return None
+        modified = getattr(table, "modified", None)
+        if not isinstance(modified, datetime):
+            return None
+        return modified if modified.tzinfo else modified.replace(tzinfo=UTC)
 
     def _note(self, identifier: str, note: str) -> None:
         notes = self._notes.setdefault(identifier, [])
@@ -1358,6 +1378,14 @@ class BigQueryAdapter:
         if len(countable) >= 2:
             reserved += 1  # distinct_combination_counts
         return reserved
+
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724):
+        free, since ``tables.get`` reads no row and bills nothing, as
+        :meth:`partitioning` reads it."""
+
+        return 0.0
 
     def size_estimate(self, byte_sizes: Sequence[int]) -> float:
         """The estimate for one statement that scans tables of these byte sizes
