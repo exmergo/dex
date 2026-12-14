@@ -409,7 +409,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_O}test_orchestration_edits.py",
     ),
     # dex demo's orchestration project, loaded and run (#1741): one module-
-    # scoped demo, a dbt parse and a build (45s on Windows, not yet timed in CI).
+    # scoped demo, a dbt parse and a build (45s to 85s on Windows, not yet timed in CI).
     "orchestration-demo": (f"{_O}test_demo_orchestration.py",),
     # Init, variants and the schedule file, and any new file (112s).
     "orchestration": (_O,),

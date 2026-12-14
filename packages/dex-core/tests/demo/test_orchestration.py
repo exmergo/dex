@@ -621,7 +621,7 @@ def test_a_path_with_spaces_and_non_ascii_round_trips_through_every_file(
     """The demo run from such a path: the profile names the warehouse by it,
     and the printed `dg dev` splits back into it, on every platform."""
 
-    root = tmp_path / "démo rööt"
+    root = tmp_path / "d\u00e9mo r\u00f6\u00f6t"
     root.mkdir()
     payload = _demo(root, capsys)
 
