@@ -27,8 +27,8 @@ takes a `retirement` contract instead
 ([feature-retirement.md](feature-retirement.md)). A command that does not read a
 contract refuses it rather than dropping it, and one payload never carries both.
 
-An `orchestration_yml` edit may carry `base_sha256`, the sha256 of the file it
-was written against (`maintain diagnose` writes it on a schedule repair):
+An `orchestration_yml` edit may carry `base_sha256`, the sha256 of the bytes of
+the file it was written against (line endings included) (`maintain diagnose` writes it on a schedule repair):
 `transform plan` refuses the edit once the file on disk has changed, so a whole
 file written against an older version never reverts a later change. Any other
 kind refuses the key.

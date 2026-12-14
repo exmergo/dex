@@ -556,7 +556,8 @@ def _payload_parts(
         ):
             raise ValueError(
                 f"edits[{i}] carries base_sha256, which only an orchestration_yml "
-                "edit takes, as the sha256 of the file it was written against"
+                "edit takes, as the sha256 of the bytes of the file it was "
+                "written against"
             )
         edits.append(
             PlanEdit(

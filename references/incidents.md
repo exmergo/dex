@@ -747,9 +747,10 @@ and takes each open incident to a cause, or to none.
     the component reads the bare name as the latest version. Where the edit
     would order them but cannot be written, the step says so and why.
   - `source_arrived_late`: `observe_late_source`, where the source has no
-    `observation` entry and the consumer is triggered `on_cron` or
-    `downstream` (a consumer triggered `none` builds when someone runs it, so
-    observing changes nothing and the step names no edit). The entry observes it with a `scan` probe on the
+    `observation` entry and the consumer is triggered `on_cron`
+    (a `downstream` one builds only where a model below it runs on a cron,
+    which diagnosis does not confirm, and a consumer triggered `none` builds
+    when someone runs it, so neither gets an edit). The entry observes it with a `scan` probe on the
     capture column, so a run on a cron waits for the source to update after
     its tick, and the plan prices the probe under
     `data.orchestration.probe_cost`. A source already observed, or any source
@@ -765,9 +766,14 @@ and takes each open incident to a cause, or to none.
   reverted in its diff. With no orchestration or no schedule file the steps
   keep the wording that names no edit; with a file that does not load or is
   not read, an edit the splice cannot write (a flow-style entry), a file
-  holding a comment Dex did not write (a comment is free text, and the payload
-  repeats the whole file into the envelope), or a file whose line endings
-  apply would change on every line, they name no edit and say why.
+  holding a comment Dex did not write (read by YAML's own rules; a comment is
+  free text, and the payload repeats the whole file into the envelope), a
+  value outside the schedule's vocabulary of names, crons, zones, durations
+  and selections, a model the file names only by its bare name while the
+  incident names a version, a consumer not on a cron of its own, or a file
+  whose line endings apply would change on every line, they name no edit and
+  say why. `base_sha256` is over the file's bytes, so a change of line endings
+  between diagnosis and plan is refused too.
 - **Who reads it.** Beside the cause, `semantic_readers` (#1478) names the
   semantic-layer objects that read the failing test's columns: the model and
   columns come from the test's node in the manifest (a uniqueness test's

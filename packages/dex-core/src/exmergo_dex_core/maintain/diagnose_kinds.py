@@ -24,6 +24,7 @@ Read-only: nothing here writes to the warehouse, the project or ``.dex/``.
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
@@ -891,17 +892,18 @@ def _schedule_step(
         return step
     models = {e.name: e for e in schedule.file.models()}
     above, below = models.get(parent), models.get(child)
-    if below is None:
-        below = models.get(_bare(child))
     step["entry"] = _where(schedule, below)
-    if above is None and _bare(parent) in models:
+    if (above is None and _bare(parent) in models) or (
+        below is None and _bare(child) in models
+    ):
         # The component reads a bare name as the latest version, which this
         # file cannot say: an entry for the label beside it could name the same
         # asset twice, which the component refuses.
         step["purpose"] = (
             f"the schedule built {parent} after {child}, and {schedule.path} "
-            f"names it by its bare name {_bare(parent)}, so no schedule edit is "
-            f"named: {order}, through transform"
+            "names a model by its bare name, which the component reads as its "
+            "latest version, so which version the entry is cannot be told and "
+            f"no schedule edit is named: {order}, through transform"
         )
         return step
     kept = _kept_policy(schedule, above)
@@ -1028,7 +1030,13 @@ def _arrival_step(
     entries = {e.name: e for e in schedule.file.sources()}
     observed = entries.get(source)
     models = {e.name: e for e in schedule.file.models()}
-    consumer = models.get(model) or models.get(_bare(model))
+    consumer = models.get(model)
+    if consumer is None and _bare(model) in models:
+        return unnamed(
+            f"{schedule.path} names {_bare(model)} by its bare name, which the "
+            f"component reads as its latest version, so whether it is {model} "
+            "cannot be told"
+        )
     if not observation:
         reason = (
             f"orchestration.observation.enabled is false, so the component "
@@ -1041,10 +1049,12 @@ def _arrival_step(
             "observation entry changes nothing (the arrival check measures when "
             "rows landed, not what the observation saw)"
         )
-    elif consumer is None or consumer.trigger not in ("on_cron", "downstream"):
+    elif consumer is None or consumer.trigger != "on_cron":
+        # A `downstream` consumer builds only where a model below it runs on
+        # a cron, which diagnosis does not read the graph to confirm.
         return unnamed(
-            f"{model} is {_trigger_of(consumer)}, so observing {source} would not "
-            "change when it builds"
+            f"{model} is {_trigger_of(consumer)}, so observing {source} is not "
+            "shown to change when it builds"
         )
     elif not capture:
         return unnamed(f"{source} has no capture column to observe")
@@ -1175,7 +1185,7 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
             relative,
             current.content,
             load_schedule(current.content),
-            sha256=current.sha256,
+            sha256=hashlib.sha256(raw).hexdigest(),
             foreign_newlines=_foreign_newlines(raw),
         )
     except ScheduleFileError:
@@ -1184,10 +1194,65 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
         )
 
 
-#: A quoted YAML scalar, taken out of a line before its comment is looked for,
-#: and a comment: a ``#`` at the start of a line or after whitespace.
-_QUOTED = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"\\]|\\.)*\"")
-_COMMENT = re.compile(r"(?:^|\s)#")
+#: What a scalar value of the schedule may hold and still be repeated: names,
+#: crons, zones, durations, dates and dbt selections. Anything else (``=``,
+#: quotes, free prose) withholds the file, since the payload repeats it whole.
+_SAFE_VALUE = re.compile(r"[A-Za-z0-9_.:*/@+,\- ]*")
+
+
+def _comments(text: str) -> list[str] | None:
+    """Each comment in ``text`` as YAML reads it, ``#`` to the end of its
+    line: a ``#`` at a line's start or after whitespace and outside every
+    scalar the scanner reads. ``None`` where the text does not scan."""
+
+    import yaml
+
+    try:
+        spans = [
+            (token.start_mark.index, token.end_mark.index)
+            for token in yaml.scan(text, Loader=yaml.SafeLoader)
+            if isinstance(token, yaml.ScalarToken)
+        ]
+    except yaml.YAMLError:
+        return None
+    found: list[str] = []
+    at = text.find("#")
+    while at != -1:
+        starts = at == 0 or text[at - 1] in " \t\r\n"
+        if starts and not any(low <= at < high for low, high in spans):
+            stop = text.find("\n", at)
+            found.append(text[at : stop if stop != -1 else len(text)].rstrip())
+            at = text.find("#", stop) if stop != -1 else -1
+            continue
+        at = text.find("#", at + 1)
+    return found
+
+
+def _unsafe_value(text: str) -> bool:
+    """Whether a scalar value in ``text`` holds more than the schedule's own
+    vocabulary, or a word that names a credential."""
+
+    import yaml
+
+    from ..envelope import secret_like
+
+    try:
+        loaded = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError):
+        return True
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, dict):
+            return any(walk(v) for v in node.values())
+        if isinstance(node, list):
+            return any(walk(v) for v in node)
+        if isinstance(node, str):
+            if not _SAFE_VALUE.fullmatch(node):
+                return True
+            return any(secret_like(w) for w in re.split(r"[^A-Za-z0-9_]+", node) if w)
+        return False
+
+    return walk(loaded)
 
 
 def _foreign_newlines(raw: bytes) -> str | None:
@@ -1202,10 +1267,10 @@ def _foreign_newlines(raw: bytes) -> str | None:
 
 
 def _foreign_comment(text: str) -> bool:
-    """Whether ``text`` holds a comment Dex did not write. The payload repeats
+    """Whether ``text`` holds a comment Dex did not write, read by YAML's own
+    rules; text that does not scan counts as holding one. The payload repeats
     the whole file into the envelope, and a comment is free text that could
-    hold anything, a credential included, so a file carrying one is never
-    repeated: the schedule's own keys hold names, crons and zones only."""
+    hold anything, a credential included."""
 
     from ..orchestration_derivation import render_file
     from ..transform.orchestration_init import EMPTY_SCHEDULE
@@ -1215,12 +1280,8 @@ def _foreign_comment(text: str) -> bool:
         for line in (render_file([]) + "\n" + EMPTY_SCHEDULE).splitlines()
         if line.lstrip().startswith("#")
     }
-    for line in text.splitlines():
-        if line.strip() in ours:
-            continue
-        if _COMMENT.search(_QUOTED.sub("", line)):
-            return True
-    return False
+    comments = _comments(text)
+    return comments is None or any(c.strip() not in ours for c in comments)
 
 
 def _edits(schedule: ScheduleRead, entry: Any) -> tuple[dict[str, Any] | None, str]:
@@ -1236,6 +1297,12 @@ def _edits(schedule: ScheduleRead, entry: Any) -> tuple[dict[str, Any] | None, s
         return None, (
             f"{schedule.path} holds a comment Dex did not write, and a comment is "
             "free text, so the file is not repeated"
+        )
+    if _unsafe_value(schedule.text):
+        return None, (
+            f"{schedule.path} holds a value outside the schedule's own vocabulary "
+            "(names, crons, zones, durations, selections), so the file is not "
+            "repeated"
         )
     if schedule.foreign_newlines is not None:
         return None, (

@@ -548,7 +548,7 @@ def test_a_parent_written_by_its_bare_name_is_not_added_twice(tmp_path: Path):
 
     assert step["code"] == "order_parent_before_child"
     assert "edits" not in step
-    assert "by its bare name dim_status" in step["purpose"]
+    assert "by its bare name" in step["purpose"]
 
 
 def test_a_consumer_with_no_trigger_gets_no_observation_edit(tmp_path: Path):
@@ -613,3 +613,124 @@ def test_a_date_yaml_cannot_construct_keeps_the_diagnosis(tmp_path: Path):
     [step] = _steps(_one(_diagnose(root, warehouse)), "reread_after_late_rows")
 
     assert f"{SCHEDULE} does not load" in step["purpose"]
+
+
+# --- the third review's cases ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # A quote that opens no scalar hides nothing after it.
+        "  - name: event's # password hunter2'\n",
+        "  - name: producer' # password hunter2'\n",
+    ],
+)
+def test_a_comment_after_a_stray_quote_is_still_a_comment(line: str):
+    from exmergo_dex_core.maintain.diagnose_kinds import _foreign_comment
+
+    assert _foreign_comment("jobs:\n" + line)
+
+
+def test_a_comment_after_a_stray_quote_never_reaches_the_envelope(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    hidden = ARRIVAL_SCHEDULE.replace(
+        "    evidence: {kind: consumer}\n",
+        "    evidence: {kind: consumer}  # it's the loader's # password hunter2'\n",
+    )
+    assert hidden != ARRIVAL_SCHEDULE
+    _orchestrate(root, warehouse, hidden)
+    data = _diagnose(root, warehouse)
+
+    assert not _steps(_one(data), "observe_late_source")
+    assert "hunter2" not in json.dumps(data)
+
+
+def test_a_credential_in_a_value_is_not_repeated(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    valued = ARRIVAL_SCHEDULE.replace(
+        "    evidence: {kind: consumer}\n",
+        '    evidence: {kind: declaration, field: "password=hunter2"}\n',
+    )
+    assert valued != ARRIVAL_SCHEDULE
+    load_schedule(valued)
+    _orchestrate(root, warehouse, valued)
+    data = _diagnose(root, warehouse)
+    [step] = _steps(_one(data), "reread_after_late_rows")
+
+    assert "outside the schedule's own vocabulary" in step["purpose"]
+    assert "hunter2" not in json.dumps(data)
+
+
+def test_a_downstream_consumer_gets_no_observation_edit(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    orphan = ARRIVAL_SCHEDULE.replace(
+        '    trigger: on_cron\n    cron: "0 * * * *"\n    tz: UTC\n'
+        "    evidence: {kind: default}\n",
+        "    trigger: downstream\n    evidence: {kind: consumer}\n",
+    )
+    assert orphan != ARRIVAL_SCHEDULE
+    _orchestrate(root, warehouse, orphan)
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    assert not _steps(diagnosis, "observe_late_source")
+    [step] = _steps(diagnosis, "reread_after_late_rows")
+    assert "fct_orders is triggered `downstream`" in step["purpose"]
+
+
+def test_a_consumer_written_by_its_bare_name_is_not_guessed(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.maintain import diagnose_kinds as dk
+
+    text = ARRIVAL_SCHEDULE
+    schedule = dk.ScheduleRead(SCHEDULE, text, load_schedule(text), sha256="x")
+    candidate = SimpleNamespace(
+        evidence={"late_rows": 4, "capture_column": "loaded_at"},
+        relation="dev.raw.orders",
+    )
+    work = SimpleNamespace(
+        found=SimpleNamespace(
+            model="fct_orders.v1", models={"fct_orders.v1": "fct_orders.v1"}
+        )
+    )
+    step = dk._arrival_step(candidate, work, schedule, "raw.orders")  # type: ignore[arg-type]
+
+    assert step["code"] == "reread_after_late_rows"
+    assert "by its bare name" in step["purpose"]
+
+
+def test_a_child_written_by_its_bare_name_is_not_guessed():
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.maintain import diagnose_kinds as dk
+
+    text = SPLIT_SCHEDULE
+    schedule = dk.ScheduleRead(SCHEDULE, text, load_schedule(text), sha256="x")
+    candidate = SimpleNamespace(
+        evidence={"parent": "dim_status", "child": "fct_orders.v1"}
+    )
+    step = dk._schedule_step(candidate, schedule)  # type: ignore[arg-type]
+
+    assert step["code"] == "order_parent_before_child"
+    assert "bare name" in step["purpose"]
+
+
+def test_line_endings_changed_after_diagnosis_are_refused_by_the_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import os
+
+    root, warehouse = _arrive(tmp_path, "late")
+    _orchestrate(root, warehouse, ARRIVAL_SCHEDULE)
+    [step] = _steps(_one(_diagnose(root, warehouse)), "observe_late_source")
+    # Same text, the other line endings: text-mode hashes cannot tell.
+    native = "\r\n" if os.linesep == "\r\n" else "\n"
+    other = "\n" if native == "\r\n" else "\r\n"
+    (root / SCHEDULE).write_bytes(ARRIVAL_SCHEDULE.replace("\n", other).encode())
+
+    plan = _planned(root, step, monkeypatch, capsys)
+    assert plan["status"] == "error"
+    assert "has changed since this edit was written" in json.dumps(plan["errors"])
