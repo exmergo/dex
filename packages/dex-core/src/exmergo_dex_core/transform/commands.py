@@ -6929,6 +6929,13 @@ def _build_project(
     from .previous_build import preserve_previous_build
 
     previous_run = preserve_previous_build(artifacts_dir, target)
+    # A build through Dagster runs its dbt steps (the price, a stale seed's
+    # reload, the compile, the build) on exactly the nodes the run
+    # materializes, never on the `--select` as given (#1875); `select` stays
+    # the caller's for the evidence, the sweep and the summary.
+    run_select = select
+    if orchestrated is not None:
+        run_select = orchestrated.build_selector() or select
     from .seed_history import remember_seed_types
 
     # Pricing replaces manifests; preserve applied seed contracts first. Both
@@ -6955,7 +6962,7 @@ def _build_project(
             target=target,
             configured_target=config.dbt_target,
             prod_target=getattr(config, "dbt_prod_target", None),
-            select=select,
+            select=run_select,
             ceiling=ceiling,
             confirmed=engine.confirmed,
             paradigm=paradigm,
@@ -6975,6 +6982,7 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        _restore_selection(summary, select, run_select)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
         verify = verify and not _interrupted(orchestrated)
@@ -7072,7 +7080,7 @@ def _build_project(
         engine,
         checkout,
         target,
-        select,
+        run_select,
         verify=verify,
         artifact_directory=artifacts_dir,
         full_refresh=full_refresh,
@@ -7112,7 +7120,7 @@ def _build_project(
             target=target,
             configured_target=config.dbt_target,
             prod_target=getattr(config, "dbt_prod_target", None),
-            select=select,
+            select=run_select,
             ceiling=ceiling,
             confirmed=engine.confirmed,
             paradigm=paradigm,
@@ -7135,6 +7143,7 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        _restore_selection(summary, select, run_select)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
         verify = verify and not _interrupted(orchestrated)
@@ -7262,6 +7271,20 @@ def _build_project(
             orchestrated=orchestrated,
         ),
     )
+
+
+def _restore_selection(
+    summary: dict[str, Any], select: str | None, run_select: str | None
+) -> None:
+    """The caller's ``--select`` as the summary's selection, where the build
+    ran its dbt steps on the narrowed selector of a build through Dagster."""
+
+    if run_select == select or summary.get("selection") != run_select:
+        return
+    if select is None:
+        summary.pop("selection", None)
+    else:
+        summary["selection"] = select
 
 
 def _interrupted(orchestrated: Any) -> bool:

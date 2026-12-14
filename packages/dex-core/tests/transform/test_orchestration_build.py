@@ -714,3 +714,332 @@ def test_long_partitioned_names_are_cut_to_fit_a_small_budget():
     roomy = summarize_completion(_evidence(statuses), None, orchestration=record)
     assert len(roomy.orchestration.partitions_not_exercised) == 5
     assert "orchestration.partitions_not_exercised" not in roomy.elided
+
+
+# --- what the build selects, refuses and prices (#1875) -----------------------------
+
+
+def _git_with(root: Path, text: str) -> None:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)  # noqa: S603, S607
+    (root / "orchestration").mkdir(exist_ok=True)
+    (root / SCHEDULE).write_bytes(text.encode())
+    for argv in (
+        ["add", SCHEDULE],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s"],
+    ):
+        subprocess.run(["git", "-C", str(root), *argv], check=True)  # noqa: S603, S607
+
+
+def test_a_recorded_schedule_not_hashing_to_the_preimage_is_not_read_as_it(tmp_path):
+    # A hand edit made the plan's change before a confirmed apply overwrote it:
+    # apply recorded that edit, which reads as unchanged against the plan.
+    _git_with(tmp_path, BEFORE)
+    (tmp_path / SCHEDULE).write_text(CHANGED, encoding="utf-8")  # applied
+    models, notes = ob.schedule_changes(
+        [_schedule(CHANGED)], {SCHEDULE: CHANGED}, tmp_path
+    )
+    assert models == ["stg_orders"]
+    assert any("does not hash to the plan's preimage" in n for n in notes)
+
+
+def test_a_recorded_schedule_hashing_to_the_preimage_is_read_as_it(tmp_path):
+    models, notes = ob.schedule_changes(
+        [_schedule(CHANGED)], {SCHEDULE: BEFORE}, tmp_path
+    )
+    assert models == ["stg_orders"]
+    assert notes == []
+
+
+def _node(unique_id: str, **fields) -> dict:
+    kind, package, name = unique_id.split(".")[:3]
+    node = {
+        "resource_type": kind,
+        "name": name,
+        "fqn": [package, "marts", name],
+        "original_file_path": f"models/marts/{name}.sql",
+    }
+    return {**node, **fields}
+
+
+def _manifest(*unique_ids: str) -> dict:
+    return {"nodes": {u: _node(u) for u in unique_ids}}
+
+
+@pytest.mark.parametrize("select", ["stg_shipments", "tag:nightly"])
+def test_a_select_is_refused_when_no_plan_model_is_in_the_manifest(select):
+    with pytest.raises(ob.OrchestrationBuildError, match="none of them is in the dev"):
+        ob.select_plan(
+            ["fct_new"],
+            {"model.p.stg_shipments"},
+            _manifest("model.p.stg_shipments"),
+            select,
+        )
+
+
+def test_with_no_select_a_plan_model_missing_from_the_manifest_is_a_note():
+    chosen = ob.select_plan(["fct_new"], {"model.p.a"}, _manifest("model.p.a"), None)
+    assert chosen.selected == []
+    assert "not in the dev target's manifest" in chosen.notes[0]
+
+
+def test_a_select_naming_a_plan_model_selects_it_and_says_what_it_left_out():
+    manifest = _manifest("model.p.a", "model.p.b")
+    chosen = ob.select_plan(["a"], {"model.p.a", "model.p.b"}, manifest, "a b")
+    assert chosen.selected == ["model.p.a"]
+    assert any("outside the plan's selection" in n for n in chosen.notes)
+
+
+def test_a_select_naming_none_of_a_plan_that_selects_no_model_is_refused():
+    with pytest.raises(ob.OrchestrationBuildError, match="selects no model"):
+        ob.select_plan([], {"model.p.a"}, _manifest("model.p.a"), "a")
+
+
+def _dbt_ls(monkeypatch, *, returncode: int, message: str = "", listed=()):
+    """``subprocess.run`` as dbt ls answers: its error, or its listing and a
+    manifest written where ``--target-path`` points."""
+
+    calls: list[list[str]] = []
+
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        lines = [
+            json.dumps(
+                {
+                    "info": {"name": "PrintEvent", "level": "info", "msg": ""},
+                    "data": {"msg": json.dumps({"unique_id": u})},
+                }
+            )
+            for u in listed
+        ]
+        if message:
+            lines.append(
+                json.dumps(
+                    {
+                        "info": {
+                            "name": "MainEncounteredError",
+                            "level": "error",
+                            "msg": message,
+                        }
+                    }
+                )
+            )
+        if returncode == 0:
+            scratch = Path(argv[argv.index("--target-path") + 1])
+            (scratch / "manifest.json").write_text(
+                json.dumps(_manifest(*listed)), encoding="utf-8"
+            )
+        return subprocess.CompletedProcess(argv, returncode, "\n".join(lines), "")
+
+    monkeypatch.setattr(ob.subprocess, "run", run)
+    return calls
+
+
+def _project(root: Path, *, packages: bool) -> Path:
+    (root / "dbt_project.yml").write_text(
+        "name: p\nversion: '1'\nprofile: p\n", encoding="utf-8"
+    )
+    (root / "profiles.yml").write_text(
+        "p:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n",
+        encoding="utf-8",
+    )
+    if packages:
+        (root / "packages.yml").write_text(
+            "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.3.0\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+def _built(project: Path, edited=("a",)) -> ob.OrchestratedBuild:
+    return ob.OrchestratedBuild(
+        orchestration_dir=project,
+        orchestration_path="o",
+        project_dir=project,
+        edited=list(edited),
+        scheduled=[],
+    )
+
+
+def test_an_unread_selection_with_select_names_the_missing_package(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform.build import MissingPackagesError
+
+    project = _project(tmp_path, packages=True)
+    _dbt_ls(monkeypatch, returncode=2, message="dbt found 1 package(s) not installed")
+    built = _built(project)
+    with pytest.raises(MissingPackagesError, match="dbt_utils") as refused:
+        built.preselect(target="dev", select="a")
+    assert "transform deps" in str(refused.value)
+    assert "no deps, no seed reload, no compile" in str(refused.value)
+
+
+def test_an_unread_selection_with_select_names_dbts_error(tmp_path, monkeypatch):
+    project = _project(tmp_path, packages=False)
+    _dbt_ls(monkeypatch, returncode=2, message="Compilation Error in model a")
+    with pytest.raises(
+        ob.OrchestrationBuildError, match="Compilation Error in model a"
+    ):
+        _built(project).preselect(target="dev", select="a")
+
+
+def test_an_unread_selection_without_select_is_read_by_the_build(tmp_path, monkeypatch):
+    project = _project(tmp_path, packages=True)
+    _dbt_ls(monkeypatch, returncode=2, message="dbt found 1 package(s) not installed")
+    built = _built(project)
+    built.preselect(target="dev", select=None)
+    assert built.preselected is False
+    assert built.build_selector() is None
+
+
+def test_the_build_runs_its_dbt_steps_on_exactly_the_nodes_it_materializes(
+    tmp_path, monkeypatch
+):
+    project = _project(tmp_path, packages=False)
+    _dbt_ls(monkeypatch, returncode=0, listed=("model.p.a", "model.p.expensive"))
+    built = _built(project)
+    built.preselect(target="dev", select="a expensive")
+    assert built.selected == ["model.p.a"]
+    assert built.requested_select == "a expensive"
+    assert built.build_selector() == "package:p,fqn:p.marts.a,file:a.sql"
+
+
+def test_a_versioned_model_is_pinned_by_its_file():
+    from exmergo_dex_core.transform.build import exact_node_selector
+
+    node = _node(
+        "model.p.dim.v2",
+        fqn=["p", "marts", "dim", "v2"],
+        original_file_path="models/marts/dim_v2.sql",
+    )
+    assert exact_node_selector(node) == "package:p,fqn:p.marts.dim.v2,file:dim_v2.sql"
+
+
+def test_an_empty_preselected_selection_runs_the_dbt_steps_on_nothing():
+    built = _built(Path("p"), edited=("fct_new",))
+    built.select_from({"model.p.a"}, _manifest("model.p.a"), None)
+    built.preselected = True
+    assert built.build_selector() == ob.NOTHING_SELECTED
+
+
+def test_a_selection_not_read_ahead_keeps_the_select_as_given():
+    built = _built(Path("p"))
+    built.select_from({"model.p.a"}, _manifest("model.p.a"), "a")
+    assert built.build_selector() is None
+
+
+@pytest.mark.parametrize(
+    ("select", "run_select", "summary", "expected"),
+    [
+        ("a b", "package:p,fqn:p.a,file:a.sql", "package:p,fqn:p.a,file:a.sql", "a b"),
+        (None, ob.NOTHING_SELECTED, ob.NOTHING_SELECTED, None),
+        ("a", "a", "a", "a"),
+        ("a b", "package:p,fqn:p.a,file:a.sql", "dagster's own", "dagster's own"),
+    ],
+)
+def test_the_summary_names_the_callers_selection(select, run_select, summary, expected):
+    from exmergo_dex_core.transform.commands import _restore_selection
+
+    found = {"selection": summary}
+    _restore_selection(found, select, run_select)
+    assert found.get("selection") == expected
+
+
+def _stub_dagster(monkeypatch) -> list:
+    """The Dagster load and run, stubbed: the calls ``run_dev_build`` got."""
+
+    import sys
+    import types
+
+    calls: list = []
+    package = types.ModuleType("exmergo_dex_core.dagster")
+    component = types.ModuleType("exmergo_dex_core.dagster.component")
+    component.DevBuild = lambda **kwargs: SimpleNamespace(**kwargs)
+    dev_build = types.ModuleType("exmergo_dex_core.dagster.dev_build")
+    dev_build.RunTrace = lambda: SimpleNamespace(events=[], returncodes=[])
+
+    def run_dev_build(location, build, selected, *, timeout):
+        calls.append(list(selected))
+        return _run(materialized=tuple(selected))
+
+    dev_build.run_dev_build = run_dev_build
+    for name, module in (
+        ("exmergo_dex_core.dagster", package),
+        ("exmergo_dex_core.dagster.component", component),
+        ("exmergo_dex_core.dagster.dev_build", dev_build),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return calls
+
+
+def _listing_runner(artifacts: Path, listed: tuple[str, ...]):
+    def default(argv):
+        from exmergo_dex_core.transform.artifact_runtime import artifact_paths
+
+        manifest = artifact_paths(str(artifacts)).manifest
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps(_manifest(*listed)), encoding="utf-8")
+        stdout = "\n".join(
+            json.dumps(
+                {
+                    "info": {"name": "PrintEvent"},
+                    "data": {"msg": json.dumps({"unique_id": u})},
+                }
+            )
+            for u in listed
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    return default
+
+
+def _build_argv(tmp_path: Path, select: str) -> list[str]:
+    return [
+        "dbt",
+        "build",
+        "--target",
+        "dev",
+        "--project-dir",
+        str(tmp_path),
+        "--profiles-dir",
+        str(tmp_path),
+        "--target-path",
+        str(tmp_path / "artifacts"),
+        "--select",
+        select,
+    ]
+
+
+def _preselected(tmp_path: Path, edited, listed) -> ob.OrchestratedBuild:
+    built = _built(tmp_path, edited=edited)
+    built.requested_select = "tag:nightly"
+    built.select_from(set(listed), _manifest(*listed), "tag:nightly")
+    built.preselected = True
+    return built
+
+
+def test_a_selection_that_changed_since_it_was_priced_is_refused(tmp_path, monkeypatch):
+    calls = _stub_dagster(monkeypatch)
+    built = _preselected(tmp_path, ("a", "b"), ("model.p.a",))
+    # A tag moved between the two listings: b is now selected too.
+    default = _listing_runner(tmp_path / "artifacts", ("model.p.a", "model.p.b"))
+    with pytest.raises(ob.OrchestrationBuildError, match="now selected: b"):
+        built._build(_build_argv(tmp_path, built.build_selector()), default, {})
+    assert calls == []
+
+
+def test_a_selection_unchanged_since_it_was_priced_is_built(tmp_path, monkeypatch):
+    calls = _stub_dagster(monkeypatch)
+    built = _preselected(tmp_path, ("a", "b"), ("model.p.a",))
+    seen: list[list[str]] = []
+    listing = _listing_runner(tmp_path / "artifacts", ("model.p.a",))
+
+    def default(argv):
+        seen.append(argv)
+        return listing(argv)
+
+    done = built._build(_build_argv(tmp_path, built.build_selector()), default, {})
+    assert done.returncode == 0
+    assert calls == [["model.p.a"]]
+    # The listing read the caller's --select, not the narrowed one argv holds.
+    assert seen[0][seen[0].index("--select") + 1] == "tag:nightly"
