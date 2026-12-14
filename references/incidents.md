@@ -768,8 +768,11 @@ and takes each open incident to a cause, or to none.
   not read, an edit the splice cannot write (a flow-style entry), a file
   holding a comment Dex did not write (read by YAML's own rules; a comment is
   free text, and the payload repeats the whole file into the envelope), a
-  value outside the schedule's vocabulary of names, crons, zones, durations
-  and selections, a model the file names only by its bare name while the
+  value Dex does not write (an evidence field other than the declaration
+  fields Dex names, a `not_carried` path other than a column's freshness
+  deadline or lag, a column that is not a plain name, a partition start that
+  is not a date, a job selecting other than Dex's scheduled tests, or any
+  value outside the schedule's characters or naming a credential), a model the file names only by its bare name while the
   incident names a version, a consumer not on a cron of its own, or a file
   whose line endings apply would change on every line, they name no edit and
   say why. `base_sha256` is over the file's bytes, so a change of line endings

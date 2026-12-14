@@ -114,6 +114,13 @@ def _diagnose(root: Path, warehouse: Path) -> dict[str, Any]:
     (which names the warehouse and the orchestration project), else from the
     warehouse alone."""
 
+    return _diagnose_printed(root, warehouse)[0]
+
+
+def _diagnose_printed(root: Path, warehouse: Path) -> tuple[dict[str, Any], str]:
+    """The envelope's data and the whole envelope as the CLI prints it, so a
+    secret test covers warnings, notes and errors as well as ``data``."""
+
     if (root / ".dex" / "config.yml").is_file():
         engine = DexEngine.from_repo(str(root))
     else:
@@ -121,7 +128,8 @@ def _diagnose(root: Path, warehouse: Path) -> dict[str, Any]:
     with engine:
         result = engine.diagnose()
     assert isinstance(result, DiagnoseResult)
-    return to_envelope(result).data
+    envelope = to_envelope(result)
+    return envelope.data, json.dumps(envelope.model_dump(mode="json"))
 
 
 def _steps(diagnosis: dict[str, Any], code: str) -> list[dict[str, Any]]:
@@ -439,12 +447,12 @@ def test_a_schedule_with_a_hand_written_comment_is_not_repeated(tmp_path: Path):
     # A short credential in a free-form comment reads like any other note.
     secret = "# password hunter2\n"  # noqa: S105 - a fake secret the step must withhold
     _orchestrate(root, warehouse, secret + ARRIVAL_SCHEDULE)
-    data = _diagnose(root, warehouse)
+    data, printed = _diagnose_printed(root, warehouse)
     [step] = _steps(_one(data), "reread_after_late_rows")
 
     assert "edits" not in step
     assert "holds a comment Dex did not write" in step["purpose"]
-    assert "hunter2" not in json.dumps(data)
+    assert "hunter2" not in printed
 
 
 def test_a_hash_inside_a_quoted_value_is_not_a_comment():
@@ -640,10 +648,10 @@ def test_a_comment_after_a_stray_quote_never_reaches_the_envelope(tmp_path: Path
     )
     assert hidden != ARRIVAL_SCHEDULE
     _orchestrate(root, warehouse, hidden)
-    data = _diagnose(root, warehouse)
+    data, printed = _diagnose_printed(root, warehouse)
 
     assert not _steps(_one(data), "observe_late_source")
-    assert "hunter2" not in json.dumps(data)
+    assert "hunter2" not in printed
 
 
 def test_a_credential_in_a_value_is_not_repeated(tmp_path: Path):
@@ -655,11 +663,55 @@ def test_a_credential_in_a_value_is_not_repeated(tmp_path: Path):
     assert valued != ARRIVAL_SCHEDULE
     load_schedule(valued)
     _orchestrate(root, warehouse, valued)
-    data = _diagnose(root, warehouse)
+    data, printed = _diagnose_printed(root, warehouse)
     [step] = _steps(_one(data), "reread_after_late_rows")
 
-    assert "outside the schedule's own vocabulary" in step["purpose"]
-    assert "hunter2" not in json.dumps(data)
+    assert "holds a value Dex does not write" in step["purpose"]
+    assert "hunter2" not in printed
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # A short secret that reads like a name passes every character rule;
+        # only the slot's own vocabulary tells it apart.
+        (
+            "    evidence: {kind: consumer}\n",
+            "    evidence: {kind: declaration, field: hunter2}\n",
+        ),
+        (
+            "    evidence: {kind: consumer}\n",
+            "    evidence: {kind: consumer}\n    not_carried: [hunter2]\n",
+        ),
+    ],
+    ids=["evidence_field", "not_carried"],
+)
+def test_a_value_dex_does_not_write_is_not_repeated(
+    tmp_path: Path, before: str, after: str
+):
+    root, warehouse = _arrive(tmp_path, "late")
+    valued = ARRIVAL_SCHEDULE.replace(before, after)
+    assert valued != ARRIVAL_SCHEDULE
+    load_schedule(valued)
+    _orchestrate(root, warehouse, valued)
+    data, printed = _diagnose_printed(root, warehouse)
+    [step] = _steps(_one(data), "reread_after_late_rows")
+
+    assert "edits" not in step
+    assert "holds a value Dex does not write" in step["purpose"]
+    assert "hunter2" not in printed
+
+
+def test_a_job_selecting_anything_but_dex_tests_is_not_repeated():
+    from exmergo_dex_core.maintain.diagnose_kinds import _unsafe_value
+
+    text = (
+        "version: 1\nentries: []\njobs:\n  - name: hunter2\n    cron: '0 6 * * *'\n"
+        "    tz: UTC\n    select: tag:hunter2\n"
+    )
+    load_schedule(text)
+    assert _unsafe_value(text)
+    assert not _unsafe_value(text.replace("tag:hunter2", "tag:dex_scheduled"))
 
 
 def test_a_downstream_consumer_gets_no_observation_edit(tmp_path: Path):

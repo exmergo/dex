@@ -1163,6 +1163,8 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
     folder = str(surface.path).rstrip("/")
     relative = posixpath.normpath(f"{folder}/{SCHEDULE_FILE}")
     try:
+        # The surface refuses a path an edit could not write (a link, a path
+        # outside orchestration.path); the bytes it vouches for are read once.
         current = surface.read(relative)
     except PlanError:
         return ScheduleRead(
@@ -1176,22 +1178,23 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
         return ScheduleRead(relative, "", None, f"{relative} could not be read")
     if current is None:
         return None
+    # Text, base hash and line endings all come from these one set of bytes,
+    # so a write between two reads can never pair old text with a new hash.
     try:
-        raw = (Path(engine.repo_root) / relative).read_bytes()
-    except OSError:
+        raw = surface.contained(relative).read_bytes()
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, UnicodeDecodeError):
         return ScheduleRead(relative, "", None, f"{relative} could not be read")
     try:
         return ScheduleRead(
             relative,
-            current.content,
-            load_schedule(current.content),
+            text,
+            load_schedule(text),
             sha256=hashlib.sha256(raw).hexdigest(),
             foreign_newlines=_foreign_newlines(raw),
         )
     except ScheduleFileError:
-        return ScheduleRead(
-            relative, current.content, None, f"{relative} does not load"
-        )
+        return ScheduleRead(relative, text, None, f"{relative} does not load")
 
 
 #: What a scalar value of the schedule may hold and still be repeated: names,
@@ -1228,31 +1231,75 @@ def _comments(text: str) -> list[str] | None:
     return found
 
 
+#: The evidence fields Dex writes: a declaration's own field.
+_DEX_FIELDS = frozenset(
+    {"freshness.deadline", "freshness.max_lag", "loaded_at_field", "freshness.basis"}
+)
+#: A plain column name, and a ``not_carried`` path Dex writes.
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NOT_CARRIED = re.compile(
+    r"columns\.[A-Za-z_][A-Za-z0-9_]*\.freshness\.(deadline|max_lag)"
+)
+#: A partition start, a date.
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def _unsafe_value(text: str) -> bool:
-    """Whether a scalar value in ``text`` holds more than the schedule's own
-    vocabulary, or a word that names a credential."""
+    """Whether ``text`` holds a value Dex does not write. The loader holds
+    names, crons, zones, durations and kinds to their grammar; the slots it
+    leaves free (an evidence field, ``not_carried``, a probe's or partition's
+    column, a partition start, a job's selection) must hold what Dex writes
+    there, and every value must keep to the schedule's character set and
+    name no credential. Anything else, a short secret that reads like a name
+    included, withholds the file."""
 
     import yaml
 
+    from ..check_cadence import DERIVED_SELECT, SCHEDULED
     from ..envelope import secret_like
 
     try:
         loaded = yaml.safe_load(text)
     except (yaml.YAMLError, ValueError):
         return True
+    if not isinstance(loaded, dict):
+        return True
 
-    def walk(node: Any) -> bool:
+    def bad(node: Any) -> bool:
         if isinstance(node, dict):
-            return any(walk(v) for v in node.values())
+            return any(bad(v) for v in node.values())
         if isinstance(node, list):
-            return any(walk(v) for v in node)
+            return any(bad(v) for v in node)
         if isinstance(node, str):
-            if not _SAFE_VALUE.fullmatch(node):
-                return True
-            return any(secret_like(w) for w in re.split(r"[^A-Za-z0-9_]+", node) if w)
+            words = (w for w in re.split(r"[^A-Za-z0-9_]+", node) if w)
+            return not _SAFE_VALUE.fullmatch(node) or any(map(secret_like, words))
         return False
 
-    return walk(loaded)
+    if bad(loaded):
+        return True
+    for entry in loaded.get("entries") or []:
+        if not isinstance(entry, dict):
+            return True
+        evidence = entry.get("evidence") or {}
+        if "field" in evidence and evidence["field"] not in _DEX_FIELDS:
+            return True
+        if any(
+            not isinstance(item, str) or not _NOT_CARRIED.fullmatch(item)
+            for item in entry.get("not_carried") or []
+        ):
+            return True
+        for block in ("probe", "partitions"):
+            column = (entry.get(block) or {}).get("column")
+            if column is not None and not _IDENTIFIER.fullmatch(str(column)):
+                return True
+        start = (entry.get("partitions") or {}).get("start")
+        if start is not None and not _DATE.fullmatch(str(start)):
+            return True
+    selects = {DERIVED_SELECT, f"tag:{SCHEDULED}"}
+    return any(
+        not isinstance(job, dict) or job.get("select") not in selects
+        for job in loaded.get("jobs") or []
+    )
 
 
 def _foreign_newlines(raw: bytes) -> str | None:
@@ -1300,9 +1347,9 @@ def _edits(schedule: ScheduleRead, entry: Any) -> tuple[dict[str, Any] | None, s
         )
     if _unsafe_value(schedule.text):
         return None, (
-            f"{schedule.path} holds a value outside the schedule's own vocabulary "
-            "(names, crons, zones, durations, selections), so the file is not "
-            "repeated"
+            f"{schedule.path} holds a value Dex does not write (in an evidence "
+            "field, not_carried, a column, a partition start or a job's "
+            "selection), so the file is not repeated"
         )
     if schedule.foreign_newlines is not None:
         return None, (
