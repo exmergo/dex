@@ -59,7 +59,7 @@ REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 # project, the history and the incident they give (the counts below, the tour),
 # then update the value.
 GOLDEN_PROJECT_DIGEST = (
-    "cfefd1c1c0efe60a5cdc737d9e0ff975eff9d135d2b9fcd046a39cc00113a584"
+    "c969cf5414688b071457098b1caddfa5e997b2cadcf78ea3809e02d348284049"
 )
 GOLDEN_HISTORY_DIGEST = (
     "a115bd32616bd242c2b21f33f0e8557593952e3610718c45198fb978b187aad4"
@@ -280,12 +280,12 @@ def test_the_build_dbt_recorded_is_the_newest_run_elementary_recorded():
 
 
 def test_the_mart_is_skipped_below_a_failed_freshness_test_and_built_otherwise():
-    """``fct_shipments`` reads ``stg_shipments``, whose freshness test failed in
+    """``fct_landed_shipments`` reads ``stg_shipments``, whose freshness test failed in
     the newest build, so that build skipped it, as ``dbt build`` skips a child
     of a failed error-severity test. Its pair: the same build with the
     freshness test passing built it."""
 
-    mart = "model.analytics.fct_shipments"
+    mart = "model.analytics.fct_landed_shipments"
 
     def status(late_weeks: frozenset[int]) -> str:
         runs = seeded.seeded_runs(REFERENCE, late_weeks=late_weeks)

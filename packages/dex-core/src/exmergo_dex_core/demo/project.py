@@ -20,7 +20,7 @@ renders both as files, beside the warehouse :mod:`.warehouse` writes:
   and turns its row samples off, and ``dbt_packages/elementary/dbt_project.yml``
   records that release where the resolver reads it. That file is a record, not
   the package: the demo installs nothing (#1477).
-- **One mart with a deadline** (#1741): ``fct_shipments`` over
+- **One mart with a deadline** (#1741): ``fct_landed_shipments`` over
   ``stg_shipments``, whose ``loaded_at`` declares a daily 07:00
   ``Europe/Rome`` deadline on its capture time. It carries no test, so the
   seeded builds hold the same seven tests. The orchestration project
@@ -41,7 +41,7 @@ renders both as files, beside the warehouse :mod:`.warehouse` writes:
   ``unique_stg_order_items_order_item_id`` fails, for the reason the warehouse
   already plants: a batch of ``order_items`` was loaded twice, and
   ``dex_freshness_stg_shipments_shipped_at__43200`` fails, because the last
-  day's shipments had not landed, so ``fct_shipments``, below it, was
+  day's shipments had not landed, so ``fct_landed_shipments``, below it, was
   skipped. Every other test passes. So ``dex maintain
   incidents`` reads two open incidents, with no build and no warehouse write
   first.
@@ -181,7 +181,7 @@ SHIPMENTS_LAG_SECONDS = _MAX_LAG_SECONDS
 #: on ``loaded_at``, the capture time: what has to hold by 07:00 is that the
 #: loader landed the day's shipments, which a business time (when a parcel
 #: shipped) cannot say for rows that land late.
-MART_MODEL = "fct_shipments"
+MART_MODEL = "fct_landed_shipments"
 MART_DEADLINE = "07:00"
 MART_TIMEZONE = "Europe/Rome"
 MART_DEADLINE_COLUMN = "loaded_at"
@@ -1284,7 +1284,7 @@ def _shipments_entry() -> dict[str, Any]:
 
 
 def _mart_node(database: str) -> dict[str, Any]:
-    """``fct_shipments``, as dbt parses it: its SQL, and what its YAML adds."""
+    """``fct_landed_shipments``, as dbt parses it: its SQL, and what its YAML adds."""
 
     uid = f"model.{PROJECT_NAME}.{MART_MODEL}"
     document = yaml.safe_load(_MART_YAML_TEXT)["models"][0]
@@ -1402,7 +1402,7 @@ def _run_results(tables: tuple[DemoTable, ...], build: SeededRun) -> dict[str, A
     """One ``dbt build`` of the project: the three views build, and of the
     seven tests only the ``unique`` test on ``stg_order_items`` and the
     freshness test on ``stg_shipments`` can fail, where the seeded run says
-    each did. ``fct_shipments`` builds after ``stg_shipments``' tests, and is
+    each did. ``fct_landed_shipments`` builds after ``stg_shipments``' tests, and is
     skipped where its freshness test failed, as ``dbt build`` skips a child."""
 
     results: list[dict[str, Any]] = []
@@ -1610,7 +1610,9 @@ def write_project(
             os.utime(base / relative, (written_at, written_at))
     except BaseException:
         shutil.rmtree(owned, ignore_errors=True)
-        if made is not None and owned in made:
+        # Released to the caller's rollback only once it is gone: a folder the
+        # removal could not finish stays the caller's to remove again.
+        if made is not None and owned in made and not owned.exists():
             made.remove(owned)
         raise
     return [f"{PROJECT_DIR}/{relative}" for relative, _ in project.files]

@@ -107,7 +107,7 @@ names nothing on `orders`, whose metrics read none of `stg_order_items`' columns
 `order_items` holds no measure: the shop's `order_items` has no time column, and
 MetricFlow gives every measure one.
 
-**One mart with a deadline.** `models/marts/fct_shipments` selects
+**One mart with a deadline.** `models/marts/fct_landed_shipments` selects
 `stg_shipments` and declares a daily deadline on `loaded_at`: 07:00
 `Europe/Rome`, on the capture basis, since what has to hold by then is that the
 loader landed the day's shipments, which `shipped_at` cannot say for rows that
@@ -118,7 +118,7 @@ seven tests above; the newest build, whose freshness test failed, skipped it.
 is a Dagster project whose one component is Dex's dbt component over
 `demo_project/dbt/`, with the `dex_schedule.yml` that `transform plan` derives
 for the same tree, written by the demo directly on its one clock:
-`fct_shipments` on `0 5 * * *` in `Europe/Rome` (the deadline less the default
+`fct_landed_shipments` on `0 5 * * *` in `Europe/Rome` (the deadline less the default
 `deadline_lead`), `stg_shipments` downstream of it, the other models on the
 default schedule, and `shop.shipments` observed through its `loaded_at_field`.
 `demo_project/dagster_home/` is the `DAGSTER_HOME` the printed `dg dev` sets, so
@@ -140,12 +140,13 @@ that `dg dev`, as the next steps print it, loads and runs offline:
 
 More than twelve hours after the demo ran, `stg_shipments`' freshness test
 fails on every run, since nothing lands new shipments, and `dbt build` skips
-`fct_shipments` below it: the incident the tour diagnoses, held in Dagster as a
+`fct_landed_shipments` below it: the incident the tour diagnoses, held in Dagster as a
 blocking check. The `prod` schema a run builds is a schema of the same file, so
 `dex explore` lists its relations beside the shop's once a run has built them.
 
 DuckDB takes one writer at a time: a run that meets the observation sensor's
-read fails on the file's lock and is run again; the probe holds the file only
+read fails on the file's lock and is not retried, so run it again once the
+probe has read; the probe holds the file only
 for its read. `.dex/config.yml` names `orchestration.path` alone. The next
 steps after `dg dev` name the two settings the demo leaves to you:
 `dex config set orchestration.instance.url http://localhost:3000/graphql`, so

@@ -42,8 +42,8 @@ PROJECT_SOURCES = [
     "demo_project/dbt/models/staging/stg_shipments.sql",
     "demo_project/dbt/models/semantic/metricflow_time_spine.sql",
     "demo_project/dbt/models/semantic/_semantic.yml",
-    "demo_project/dbt/models/marts/fct_shipments.sql",
-    "demo_project/dbt/models/marts/fct_shipments.yml",
+    "demo_project/dbt/models/marts/fct_landed_shipments.sql",
+    "demo_project/dbt/models/marts/fct_landed_shipments.yml",
 ]
 PROJECT_FILES = [
     *PROJECT_SOURCES,

@@ -55,7 +55,7 @@ REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 WAREHOUSE = Path("/demo/dex_demo.duckdb")
 # If an edit moves it, re-read the rendered project, then update the value.
 GOLDEN_ORCHESTRATION_DIGEST = (
-    "09a97afe1f948b87a7dab6fedc3b00bbb55643b3954d3880c82643fb552b8f06"
+    "4e2176681d1cc37fa82fefb19abae4363b961e67d35660326f4352233acc4b75"
 )
 
 SCHEDULE = f"{ORCHESTRATION_DIR}/dex_schedule.yml"
@@ -129,7 +129,7 @@ def test_the_schedule_holds_the_mart_s_deadline_and_observes_shipments(
     _demo(tmp_path, capsys)
     schedule = load_schedule((tmp_path / SCHEDULE).read_text(encoding="utf-8"))
     by_name = {(e.kind, e.name): e for e in schedule.entries}
-    mart = by_name[("model", "fct_shipments")]
+    mart = by_name[("model", "fct_landed_shipments")]
     assert (mart.trigger, mart.cron, mart.tz) == ("on_cron", "0 5 * * *", "Europe/Rome")
     assert mart.freshness is not None
     shipments = by_name[("source", "shop.shipments")]
@@ -224,8 +224,8 @@ def test_the_plan_reads_the_demo_s_entries_as_its_own_and_a_hand_edit_as_one(
         ).data()["orchestration"]
     # Read as edited by hand, and its tick now outside the deadline's window.
     assert {(d["name"], d["reason"]) for d in report["divergences"]} == {
-        ("fct_shipments", "edited"),
-        ("fct_shipments", "outside_window"),
+        ("fct_landed_shipments", "edited"),
+        ("fct_landed_shipments", "outside_window"),
     }
 
 
@@ -427,6 +427,94 @@ def test_a_failure_rendering_the_orchestration_project_leaves_nothing_behind(
     assert list(tmp_path.rglob("*")) == []
 
 
+@pytest.mark.parametrize("appeared", ["orchestration", "dagster_home"])
+def test_the_orchestration_writer_refuses_a_folder_that_appeared_first(
+    tmp_path: Path, appeared: str
+):
+    """Either folder the writer owns, already there when it starts (another
+    run made it since the demo checked): refused before any file is written,
+    and left as it was. Its pair is the writer on a clean folder, below."""
+
+    from exmergo_dex_core.demo.warehouse import DemoTargetExistsError
+
+    rendered = build_orchestration(WAREHOUSE, REFERENCE, None)
+    (tmp_path / DEMO_DIR / appeared).mkdir(parents=True)
+    (tmp_path / DEMO_DIR / appeared / "theirs.txt").write_text("x", encoding="utf-8")
+
+    with pytest.raises(DemoTargetExistsError, match=appeared):
+        demo_orchestration.write_orchestration(tmp_path, rendered)
+    assert _tree(tmp_path) == {f"{DEMO_DIR}/{appeared}/theirs.txt": b"x"}
+    assert sorted(p.name for p in (tmp_path / DEMO_DIR).iterdir()) == [appeared]
+
+
+def test_a_path_the_writer_could_not_take_back_is_named_on_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failure part way, and one written file that will not unlink: the
+    error raised is the original, it names the file left behind, and every
+    other file and folder is still removed."""
+
+    rendered = build_orchestration(WAREHOUSE, REFERENCE, None)
+    (tmp_path / DEMO_DIR).mkdir()
+    real_open, real_unlink = Path.open, Path.unlink
+
+    def failing_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "x" and self.name == "dex_schedule.yml":
+            raise OSError("disk full")
+        return real_open(self, mode, *args, **kwargs)
+
+    def stuck_unlink(self: Path, *args, **kwargs):
+        if self.name == "pyproject.toml":
+            raise PermissionError("held open")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    monkeypatch.setattr(Path, "unlink", stuck_unlink)
+    with pytest.raises(OSError, match="disk full") as raised:
+        demo_orchestration.write_orchestration(tmp_path, rendered)
+    notes = " ".join(getattr(raised.value, "__notes__", []))
+    assert f"{ORCHESTRATION_DIR}/pyproject.toml" in notes
+    assert sorted(_tree(tmp_path)) == [f"{ORCHESTRATION_DIR}/pyproject.toml"]
+
+
+def test_a_project_folder_the_rollback_could_not_remove_stays_the_caller_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """`write_project`'s own removal fails part way: the demo's folder stays
+    recorded, so the demo's rollback removes it again. Its pair: a removal
+    that succeeds releases it."""
+
+    from exmergo_dex_core.demo import build_tables
+    from exmergo_dex_core.demo import project as project_module
+    from exmergo_dex_core.demo.elementary import seeded_runs
+
+    project = project_module.build_project(
+        build_tables(), DEMO_FILENAME, seeded_runs(REFERENCE)
+    )
+    real_open = Path.open
+
+    def failing_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "x" and self.name == "packages.yml":
+            raise OSError("disk full")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    for removal_works, expected in ((False, [tmp_path / DEMO_DIR]), (True, [])):
+        real_rmtree = project_module.shutil.rmtree
+
+        def rmtree(path, ignore_errors=False, _works=removal_works, _real=real_rmtree):
+            if _works:
+                _real(path, ignore_errors=ignore_errors)
+
+        monkeypatch.setattr(project_module.shutil, "rmtree", rmtree)
+        made: list[Path] = []
+        with pytest.raises(OSError, match="disk full"):
+            project_module.write_project(tmp_path, project, made)
+        assert made == expected
+        monkeypatch.setattr(project_module.shutil, "rmtree", real_rmtree)
+        real_rmtree(tmp_path / DEMO_DIR, ignore_errors=True)
+
+
 @pytest.mark.parametrize("failing", ["defs.yaml", "dagster.yaml"])
 def test_the_orchestration_writer_alone_takes_back_what_it_made(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
@@ -506,8 +594,13 @@ def test_the_printed_instance_url_step_points_the_incident_read_at_dg_dev(
     """The `orchestration.instance.url` step, run as printed with `--confirm`,
     at its receiver: `maintain incidents` asks that address (refused here,
     since no `dg dev` runs) and reads the Dagster source as unreachable rather
-    than unconfigured. Any address but this machine's fails the test."""
+    than unconfigured. Any address but this machine's fails the test.
 
+    A proxy the environment sets is bypassed for this machine, as a person's
+    shell would, so the read reaches the stub whatever runs the suite."""
+
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "localhost,127.0.0.1,::1")
     asked: list[tuple[str, int]] = []
 
     def refuse(address) -> None:
@@ -723,3 +816,8 @@ def test_the_next_steps_name_dg_dev_the_incident_commands_and_both_settings(
     )
     assert commands[-1] == f"dex config set orchestration.vendor dagster{rooted}"
     assert INSTANCE_URL.rsplit("/", 1)[0] in _step(payload, "dg dev")["shows"]
+    # Dagster creates the automation sensor stopped, and moves off a port that
+    # is taken: both are said where the user needs them.
+    assert "default_automation_condition_sensor" in _step(payload, "dg dev")["shows"]
+    shows = _step(payload, "orchestration.instance.url")["shows"]
+    assert "port 3000" in shows and "another port" in shows

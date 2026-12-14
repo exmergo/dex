@@ -135,7 +135,10 @@ def _orchestration_steps(
                 "the prod schema of the same file, never where Dex's dev builds "
                 "go; more than twelve hours after the demo, the shipments' "
                 "freshness test fails and holds the mart back, the incident "
-                "the tour diagnoses. Its run history stays in the demo's "
+                "the tour diagnoses. Dagster creates the sensor that runs the "
+                "schedule, default_automation_condition_sensor, stopped: turn it "
+                "on on Dagster's Automation page, or nothing runs on its cron. "
+                "Its run history stays in the demo's "
                 "dagster_home, which dex maintain incidents reads once the next "
                 "step names the instance. Typed as printed into a POSIX "
                 "shell (bash, zsh); in PowerShell, set $env:DAGSTER_HOME to "
@@ -151,7 +154,9 @@ def _orchestration_steps(
                 "dex maintain diagnose read its run history as the dagster "
                 "source beside Elementary and dbt's run results. The demo does "
                 "not write it: once set, every incident read asks that address, "
-                "and finds it unreachable while dg dev is not running. Shown as "
+                "and finds it unreachable while dg dev is not running. Where "
+                "port 3000 was taken, dg dev serves on another port and says so "
+                "as it starts: put that port in the URL. Shown as "
                 "a diff; the same command with --confirm writes it"
             ),
         },
@@ -292,7 +297,8 @@ def _orchestration_notes(missing: list[str]) -> list[str]:
         "the schedule and load the code location, are next steps for you to "
         "set. DuckDB lets one "
         "process write the file at a time: a run that meets the observation "
-        "probe's read fails on the file's lock, and is run again"
+        "probe's read fails on the file's lock and is not retried: run it "
+        "again once the probe has read"
     ]
     if missing:
         notes.append(

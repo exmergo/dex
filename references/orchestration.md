@@ -223,7 +223,7 @@ with the settings a load with no network needs:
 | `demo_project/orchestration/src/dex_demo/...` | the module `dg dev` loads, as the scaffold writes it |
 | `.../defs/analytics/defs.yaml` | the Dex component: `project` as a mapping (`project_dir` the dbt project, `profiles_dir` the orchestration folder, `target_path: target/dagster`, `install_deps: false`), `schedule`, and `target: prod` |
 | `demo_project/orchestration/profiles.yml` | the `prod` output dbt runs on under Dagster: the demo's DuckDB file, by the absolute path it had when the demo ran, in a `prod` schema |
-| `demo_project/orchestration/dex_schedule.yml` | the derivation `transform plan` writes for the same tree, written by the demo on its own clock with no plan stored: `fct_shipments`' 07:00 `Europe/Rome` deadline, and `shop.shipments` observed |
+| `demo_project/orchestration/dex_schedule.yml` | the derivation `transform plan` writes for the same tree, written by the demo on its own clock with no plan stored: `fct_landed_shipments`' 07:00 `Europe/Rome` deadline, and `shop.shipments` observed |
 | `demo_project/dagster_home/dagster.yaml` | the instance's settings, telemetry off: the `DAGSTER_HOME` the printed `dg dev` sets |
 
 Each setting answers one thing a plain scaffold would stop on offline: a
@@ -257,8 +257,17 @@ written, and the extra's install comes before `dg dev`.
 
 DuckDB takes one writer at a time. The observation probe holds the file only
 for its read, so a materialization that meets it fails on the file's lock and
-is run again, and a probe that meets a materialization reads `unchecked`, never
+is not retried (Dagster retries no run by default): run it again once the probe
+has read. A probe that meets a materialization reads `unchecked`, never
 "no new data".
+
+Dagster creates the sensor that evaluates every asset's automation condition,
+`default_automation_condition_sensor`, stopped. Until it is turned on (on the
+Automation page of the UI `dg dev` serves), the schedule's crons and freshness
+policies are applied but nothing runs on them; the observation sensor, which the
+component defines running, ticks either way. And where port 3000 is taken,
+`dg dev` serves on another port and says so as it starts: put that port in
+`orchestration.instance.url`.
 
 With no network, the demo still sends some requests, and they fail harmlessly.
 Before its first dbt call, dagster-dbt runs `dbt --version`, and dbt answers it

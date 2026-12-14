@@ -9,7 +9,7 @@ so ``dex demo`` then ``dg dev`` runs the dbt project under Dagster, offline:
   ``dex_schedule.yml``. The schedule is derived here, from the declarations the
   demo's dbt project carries, by the derivation ``transform plan`` runs
   (:mod:`~exmergo_dex_core.orchestration_derivation`), on the demo's one clock.
-  It holds ``fct_shipments``' 07:00 deadline and an observation entry for the
+  It holds ``fct_landed_shipments``' 07:00 deadline and an observation entry for the
   ``shipments`` source, which has a ``loaded_at_field``. A test holds the file
   equal to what ``transform plan`` derives for the same tree.
 - ``demo_project/dagster_home/dagster.yaml``: the ``DAGSTER_HOME`` the printed
@@ -50,7 +50,6 @@ asks the installed metadata.
 
 from __future__ import annotations
 
-import contextlib
 import posixpath
 import shlex
 from dataclasses import dataclass
@@ -329,12 +328,34 @@ def write_orchestration(
     and folders it made before raising. Returns what it made, for a caller
     whose own step fails afterwards to take back.
 
-    Every folder it creates is created exclusively, so a folder that appeared
-    since the demo checked (another run) is refused, not written into."""
+    The two folders it owns, ``orchestration/`` and ``dagster_home/`` under the
+    demo's folder, are each claimed with an exclusive ``mkdir`` before anything
+    is written: one that already exists (another run made it since the demo
+    checked) is refused, never written into. Every folder below them is created
+    exclusively too. A path the rollback could not remove is named in a note
+    on the error raised, which stays the original one."""
+
+    from .warehouse import DemoTargetExistsError
 
     made_files: list[Path] = []
     made_dirs: list[Path] = []
+    owned = sorted(
+        {
+            root.joinpath(*Path(relative).parts[:2])
+            for relative, _ in orchestration.files
+        }
+    )
     try:
+        for folder in owned:
+            try:
+                folder.mkdir()
+            except FileExistsError:
+                raise DemoTargetExistsError(
+                    f"'{folder.as_posix()}' appeared while dex demo ran, so another "
+                    "run is likely writing to this directory. It was left as it "
+                    "is, and nothing this run made was kept"
+                ) from None
+            made_dirs.append(folder)
         for relative, text in orchestration.files:
             destination = root / relative
             missing: list[Path] = []
@@ -348,21 +369,37 @@ def write_orchestration(
             with destination.open("x", encoding="utf-8", newline="\n") as handle:
                 made_files.append(destination)
                 handle.write(text)
-    except BaseException:
-        rollback(made_files, made_dirs)
+    except BaseException as error:
+        left = rollback(made_files, made_dirs)
+        if left:
+            error.add_note(
+                "dex demo could not remove what it had written: "
+                + ", ".join(path.as_posix() for path in left)
+            )
         raise
     return made_files, made_dirs
 
 
-def rollback(files: list[Path], directories: list[Path]) -> None:
-    """Remove what a write made, newest first."""
+def rollback(files: list[Path], directories: list[Path]) -> list[Path]:
+    """Remove what a write made, newest first, and return each path that could
+    not be removed: every other path is still tried."""
 
+    left: list[Path] = []
     for path in reversed(files):
-        with contextlib.suppress(OSError):
+        try:
             path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(path)
     for path in reversed(directories):
-        with contextlib.suppress(OSError):
+        try:
             path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(path)
+    return left
 
 
 def dg_dev_command(location: PurePath, home: Path) -> str:

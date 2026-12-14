@@ -2,7 +2,7 @@
 `dg dev` runs the demo's dbt project under Dagster, offline.** Beside the dbt
 project the demo writes `demo_project/orchestration/`, a Dagster project whose
 one component is Dex's dbt component, with the `dex_schedule.yml` that
-`transform plan` derives for the same tree: one mart, `fct_shipments`, with a
+`transform plan` derives for the same tree: one mart, `fct_landed_shipments`, with a
 daily 07:00 `Europe/Rome` deadline on its capture time and no test, scheduled at
 05:00 in that zone, and the `shipments` source observed through its
 `loaded_at_field`. The component names a `prod` target of its own profile (a
