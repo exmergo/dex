@@ -646,11 +646,21 @@ def _declaration(**partitions: Any) -> dict[str, Any]:
     }
 
 
-def _plan(root: Path, *edits: PlanEdit, declarations: list | None = None) -> Any:
+def _plan(
+    root: Path,
+    *edits: PlanEdit,
+    declarations: list | None = None,
+    no_parse: bool = False,
+) -> Any:
     from exmergo_dex_core.engine import DexEngine
 
     with DexEngine.from_repo(str(root)) as engine:
-        return engine.plan("partitions", edits=list(edits), declarations=declarations)
+        return engine.plan(
+            "partitions",
+            edits=list(edits),
+            declarations=declarations,
+            no_parse=no_parse,
+        )
 
 
 def _sql_edit(content: str) -> PlanEdit:
@@ -850,3 +860,201 @@ def test_the_window_rewrite_is_offered_no_comparison_and_another_rewrite_is(
     )
     assert other.refactor_comparison_offer is not None
     assert other.refactor_comparison_offer["models"] == ["fct_events"]
+
+
+# --- each setting, where its receiver reads it --------------------------------------
+
+
+def test_partitions_column_picks_the_window_column_and_another_one_is_refused(
+    events_repo: Path,
+):
+    two = MODEL.replace(
+        "select event_id, kind, loaded_at",
+        "select event_id, kind, loaded_at, loaded_at as seen_at",
+    )
+    _write_model(events_repo, two)
+    columns = {"loaded_at": {"role": "time"}, "seen_at": {"role": "time"}}
+
+    named = {**_declaration(column="loaded_at"), "columns": columns}
+    written = _stored_sql(events_repo, _plan(events_repo, declarations=[named]).plan_id)
+    assert written is not None and "(loaded_at >= '{{" in written
+    other = {**_declaration(column="seen_at"), "columns": columns}
+    with pytest.raises(DeclarationError, match="one column"):
+        _plan(events_repo, declarations=[other])
+
+
+def test_a_partitioned_model_reading_min_date_for_itself_is_rewritten_with_a_warning(
+    events_repo: Path,
+):
+    other = MODEL.replace(
+        "from {{ source('wh', 'events') }}\n",
+        "from {{ source('wh', 'events') }}\n"
+        'where loaded_at >= \'{{ var("min_date", "2000-01-01") }}\'\n',
+    ).replace("{% if is_incremental() %}\nwhere", "{% if is_incremental() %}\nand")
+    _write_model(events_repo, other)
+
+    result = _plan(events_repo, declarations=[_declaration()])
+    written = _stored_sql(events_repo, result.plan_id)
+    assert written is not None and pw.nested_shape(written) is not None
+    assert any("already reads var('min_date')" in w for w in result.warnings)
+
+
+def test_window_vars_the_project_sets_are_named_in_a_warning(events_repo: Path):
+    project = events_repo / "proj" / "dbt_project.yml"
+    plain = _plan(events_repo, declarations=[_declaration()])
+    assert not any("dbt_project.yml sets" in w for w in plain.warnings)
+
+    project.write_text(
+        project.read_text(encoding="utf-8") + "vars:\n  min_date: '2024-01-01'\n",
+        encoding="utf-8",
+    )
+    warned = _plan(events_repo, declarations=[_declaration()])
+    assert any("dbt_project.yml sets min_date" in w for w in warned.warnings)
+
+
+def test_a_no_parse_plan_refuses_the_rewrite_and_plans_a_model_reading_the_vars(
+    events_repo: Path,
+):
+    from exmergo_dex_core.transform.validate import EditValidationError
+
+    with pytest.raises(EditValidationError, match="control flow"):
+        _plan(events_repo, declarations=[_declaration()], no_parse=True)
+    own = MODEL.split("{% if")[0] + (
+        'where loaded_at >= \'{{ var("min_date", "1900-01-01") }}\'\n'
+        '  and loaded_at < \'{{ var("max_date", "9999-01-01") }}\'\n'
+    )
+    _write_model(events_repo, own)
+    assert _plan(events_repo, declarations=[_declaration()], no_parse=True).plan_id
+
+
+def test_the_dialect_reaching_the_plan_is_the_configured_connectors(
+    events_repo: Path,
+):
+    # DuckDB's default is delete+insert: with no strategy and no key the
+    # window would be loaded twice, with a key it is replaced.
+    bare = _config(None, key=None)
+    _write_model(events_repo, bare)
+    with pytest.raises(DeclarationError, match="duckdb adapter's default"):
+        _plan(events_repo, declarations=[_declaration()])
+    _write_model(events_repo, _config(None))
+    assert _plan(events_repo, declarations=[_declaration()]).plan_id
+
+
+@pytest.mark.parametrize(
+    ("grain", "vars"),
+    [
+        ("day", {"min_date": "2024-01-02", "max_date": "2024-01-03"}),
+        (
+            "hour",
+            {"min_date": "2024-01-02 03:00:00", "max_date": "2024-01-02 04:00:00"},
+        ),
+        (None, {"min_date": "2024-01-02", "max_date": "2024-01-03"}),
+    ],
+)
+def test_the_window_test_passes_a_window_at_the_declared_grain(grain, vars):
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.transform.test_scaffold import _edge_values, _window_vars
+
+    meta = (
+        f"        dex: {{partitions: {{grain: {grain}, start: '2024-01-01'}}}}\n"
+        if grain
+        else "        dex: {}\n"
+    )
+    view = SimpleNamespace(
+        files={
+            "models/schema.yml": SimpleNamespace(
+                content="version: 2\nmodels:\n  - name: fct_events\n    config:\n"
+                "      meta:\n" + meta
+            )
+        }
+    )
+
+    assert _window_vars(view, "fct_events") == vars
+    before, on_min, before_max, on_max = _edge_values("TIMESTAMP", vars)
+    assert str(on_min).startswith(vars["min_date"])
+    assert str(on_max).startswith(vars["max_date"])
+    assert before < on_min <= before_max < on_max
+
+
+def _site_text(*parts: str) -> str:
+    import importlib.util
+
+    spec = importlib.util.find_spec("dbt")
+    assert spec is not None and spec.submodule_search_locations
+    base = Path(next(iter(spec.submodule_search_locations)))
+    return (base.joinpath(*parts)).read_text(encoding="utf-8")
+
+
+def test_the_adapter_defaults_are_the_installed_adapters_own():
+    """Each entry of the table, read from the adapter's own source at the
+    version ``uv.lock`` pins: the receiver of an unset strategy is dbt's
+    materialization, and this is what it does."""
+
+    pytest.importorskip("dbt.adapters.duckdb")
+    duckdb = _site_text("include", "duckdb", "macros", "adapters.sql")
+    assert re.search(
+        r"duckdb__get_incremental_default_sql.*?get_incremental_delete_insert_sql",
+        duckdb,
+        re.DOTALL,
+    )
+    postgres = _site_text(
+        "include",
+        "postgres",
+        "macros",
+        "materializations",
+        "incremental_strategies.sql",
+    )
+    assert re.search(
+        r'postgres__get_incremental_default_sql.*?if arg_dict\["unique_key"\].*?'
+        r"delete_insert_sql.*?else.*?append_sql",
+        postgres,
+        re.DOTALL,
+    )
+    snowflake = _site_text(
+        "include", "snowflake", "macros", "materializations", "incremental.sql"
+    )
+    assert re.search(
+        r"snowflake__get_incremental_default_sql.*?get_incremental_merge_sql",
+        snowflake,
+        re.DOTALL,
+    )
+    bigquery = _site_text(
+        "include", "bigquery", "macros", "materializations", "incremental.sql"
+    )
+    assert "config.get(\"incremental_strategy\") or 'merge'" in bigquery
+    databricks = _site_text(
+        "include",
+        "databricks",
+        "macros",
+        "materializations",
+        "incremental",
+        "strategies.sql",
+    )
+    assert "config.get('incremental_strategy') or 'merge'" in databricks
+    trino = _site_text(
+        "include", "trino", "macros", "materializations", "incremental.sql"
+    )
+    assert "trino__get_incremental_default_sql" not in trino
+    core = _site_text(
+        "include",
+        "global_project",
+        "macros",
+        "materializations",
+        "models",
+        "incremental",
+        "strategies.sql",
+    )
+    assert re.search(
+        r"default__get_incremental_default_sql.*?get_incremental_append_sql",
+        core,
+        re.DOTALL,
+    )
+    clickhouse = _site_text("adapters", "clickhouse", "impl.py")
+    assert re.search(r"if not unique_key:\s*return 'append'", clickhouse)
+    redshift = _site_text("adapters", "redshift", "__init__.py")
+    assert 'dependencies=["postgres"]' in redshift
+    assert pw.ADAPTER_DEFAULTS["duckdb"] == "delete+insert"
+    assert pw.ADAPTER_DEFAULTS["postgres"] == ("delete+insert", "append")
+    assert pw.ADAPTER_DEFAULTS["redshift"] == pw.ADAPTER_DEFAULTS["postgres"]
+    assert pw.ADAPTER_DEFAULTS["trino"] == "append"

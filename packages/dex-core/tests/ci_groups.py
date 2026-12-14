@@ -442,6 +442,16 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_O}test_dagster_incident_source.py",
     ),
     "orchestration-partitions": (f"{_O}test_partitions.py",),  # 134s
+    # Replaying a partition with the window rewrite (#1739): each test builds
+    # its own variant, so the file is cut by test (198s whole on a Windows
+    # workstation, not yet timed in CI).
+    "orchestration-partition-window": (
+        f"{_O}test_partition_window_replay.py",
+    ),
+    "orchestration-partition-window-b": _cut(
+        f"{_O}test_partition_window_replay.py",
+        "test_a_day_run_twice_under_append_holds_its_rows_twice",
+    ),
     # One cumulative story of thirteen runs and nine ticks: it cannot be cut,
     # so it runs alone (85s to 115s, and once 215s on 3.13).
     "orchestration-diagnosis": (f"{_O}test_diagnosis_sensor.py",),
