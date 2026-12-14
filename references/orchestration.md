@@ -260,6 +260,13 @@ for its read, so a materialization that meets it fails on the file's lock and
 is run again, and a probe that meets a materialization reads `unchecked`, never
 "no new data".
 
+With no network, the demo still sends some requests, and they fail harmlessly.
+Before its first dbt call, dagster-dbt runs `dbt --version`, and dbt answers it
+by asking pypi.org for the latest dbt-core and the latest version of each
+installed adapter. Offline, each of those requests fails within its one-second
+timeout and dbt goes on without the answer, so `dg dev` loads and runs the demo
+all the same.
+
 ## Reading Dagster's run history
 
 `exmergo_dex_core.maintain.dagster_runs.read_dagster_runs` reads the newest runs
