@@ -184,7 +184,7 @@ def _profiles(warehouse: Path) -> str:
     return (
         "# The profile Dagster runs dbt with. It names the warehouse by its\n"
         "# absolute path, since dagster-dbt runs dbt from a copy of the project.\n"
-        "# Move the demo, and run dex demo again rather than editing this.\n"
+        "# Moved with the demo, it still names the old place: edit the path.\n"
         + yaml.safe_dump(
             {
                 PROJECT_NAME: {

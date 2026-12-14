@@ -98,11 +98,14 @@ _PII_PROBE = 'dex explore query "select email from customers"'
 
 
 def _orchestration_steps(
-    rooted: str, dg_dev: str, missing: list[str]
+    rooted: str, dg_dev: str, missing: list[str], mart: tuple[str, str]
 ) -> list[dict[str, str]]:
     """Running the dbt project under Dagster (#1741): the install, where the
     ``[dagster]`` extra is missing, then ``dg dev``, then the setting that keeps
-    the schedule derived."""
+    the schedule derived. ``mart`` is the cron and zone the schedule gives the
+    mart."""
+
+    cron, zone = mart
 
     install = (
         [
@@ -125,12 +128,17 @@ def _orchestration_steps(
             "shows": (
                 "the dbt project under Dagster, at http://localhost:3000, offline: "
                 "each model an asset, each test a check, and dex_schedule.yml "
-                f"applied, so {MART_MODEL} runs at 05:00 {MART_TIMEZONE}, two "
-                f"hours before its {MART_DEADLINE} deadline, and the shipments "
-                "source is observed for new rows. A run builds into the prod "
-                "schema of the same file, never where Dex's dev builds go. Its "
-                "run history stays in the demo's dagster_home, and while dg dev "
-                "runs, dex maintain incidents reads it as the dagster source"
+                f"applied, so {MART_MODEL} runs on {cron} in {zone}, ahead of "
+                f"its {MART_DEADLINE} {MART_TIMEZONE} deadline, and the "
+                "shipments source is observed for new rows. A run builds into "
+                "the prod schema of the same file, never where Dex's dev builds "
+                "go; more than twelve hours after the demo, the shipments' "
+                "freshness test fails and holds the mart back, the incident "
+                "the tour diagnoses. Its run history stays in the demo's "
+                "dagster_home, and while dg dev runs, dex maintain incidents "
+                "reads it as the dagster source. Typed as printed into a POSIX "
+                "shell (bash, zsh); in PowerShell, set $env:DAGSTER_HOME to "
+                "that folder first and run the rest"
             ),
         },
         {
@@ -180,7 +188,8 @@ def _next_steps(
                     "shipments it checks had not landed yet. dbt's run results "
                     "hold the newest build too, the same run as Elementary's "
                     "newest. Dagster's run history is read too, once dg dev "
-                    "(below) serves it; until then that source reads unreachable"
+                    "(below) serves it; until then that source is refused, as "
+                    "unreachable where nothing listens on port 3000"
                 ),
             },
             {
@@ -262,7 +271,7 @@ def _orchestration_notes(missing: list[str]) -> list[str]:
         "observation of the shipments source, which has a loaded_at_field. "
         "dg dev runs it with no network: it names the prod target of its own "
         "profiles.yml (a schema of the same file, which names it by the absolute "
-        "path it has now, so a moved demo needs a new one), installs no package, "
+        "path it has now: moved, edit that path), installs no package, "
         "and keeps the build the demo seeded in target/. "
         f"{DAGSTER_HOME_DIR}/ is its DAGSTER_HOME, where the run history "
         ".dex/config.yml's orchestration.instance.url reads stays. "
@@ -430,6 +439,48 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             # Under the demo's directory, which this run created: what it
             # writes is removed with it below if any later step fails.
             write_orchestration(root, orchestration)
+            created.append(config_rel)
+            diffs.append(file_diff(config_rel, None, config_text))
+            prefix = named.parent
+            created.extend((prefix / path).as_posix() for path in written)
+            diffs.extend(
+                file_diff((prefix / PROJECT_DIR / path).as_posix(), None, text)
+                for path, text in project.sources
+            )
+            # Every orchestration file is hand-authored, so each is a diff too, as
+            # `transform init --orchestrator dagster` reports its own.
+            created.extend(
+                (prefix / path).as_posix() for path, _ in orchestration.files
+            )
+            diffs.extend(
+                file_diff((prefix / path).as_posix(), None, text)
+                for path, text in orchestration.files
+            )
+            # The config only resolves for commands rooted where it landed, so the
+            # tour names the file unless that is the run directory itself.
+            flags = rerun if named.parent == Path() else explicit
+            rooted = (
+                rerun
+                if named.parent == Path()
+                else f" --repo-root {shlex.quote((run_dir / named.parent).as_posix())}"
+            )
+            # `dg dev` is run from the same shell: the project as the shell names
+            # it, and DAGSTER_HOME by its absolute path, which Dagster requires.
+            base = run_dir / named.parent
+            missing = extra_missing()
+            orchestration_steps = _orchestration_steps(
+                rooted,
+                dg_dev_command(
+                    base / ORCHESTRATION_DIR,
+                    (base / DAGSTER_HOME_DIR).resolve(),
+                ),
+                missing,
+                next(
+                    (entry.cron or "", entry.tz or "")
+                    for entry in orchestration.derivation.entries
+                    if entry.identity == ("model", MART_MODEL)
+                ),
+            )
         except BaseException:
             # Nothing half-made is left for a later command to read as real,
             # and nothing this run did not make is removed: a config another
@@ -444,41 +495,6 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                     config_path.parent.rmdir()
             target.unlink(missing_ok=True)
             raise
-        created.append(config_rel)
-        diffs.append(file_diff(config_rel, None, config_text))
-        prefix = named.parent
-        created.extend((prefix / path).as_posix() for path in written)
-        diffs.extend(
-            file_diff((prefix / PROJECT_DIR / path).as_posix(), None, text)
-            for path, text in project.sources
-        )
-        # Every orchestration file is hand-authored, so each is a diff too, as
-        # `transform init --orchestrator dagster` reports its own.
-        created.extend((prefix / path).as_posix() for path, _ in orchestration.files)
-        diffs.extend(
-            file_diff((prefix / path).as_posix(), None, text)
-            for path, text in orchestration.files
-        )
-        # The config only resolves for commands rooted where it landed, so the
-        # tour names the file unless that is the run directory itself.
-        flags = rerun if named.parent == Path() else explicit
-        rooted = (
-            rerun
-            if named.parent == Path()
-            else f" --repo-root {shlex.quote((run_dir / named.parent).as_posix())}"
-        )
-        # `dg dev` is run from the same shell: the project as the shell names
-        # it, and DAGSTER_HOME by its absolute path, which Dagster requires.
-        base = run_dir / named.parent
-        missing = extra_missing()
-        orchestration_steps = _orchestration_steps(
-            rooted,
-            dg_dev_command(
-                base / ORCHESTRATION_DIR,
-                (base / DAGSTER_HOME_DIR).resolve(),
-            ),
-            missing,
-        )
     else:
         warnings.append(
             f"'{existing_root}' already has a .dex/config.yml and it was left "

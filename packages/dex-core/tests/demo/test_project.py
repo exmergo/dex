@@ -279,6 +279,25 @@ def test_the_build_dbt_recorded_is_the_newest_run_elementary_recorded():
     )
 
 
+def test_the_mart_is_skipped_below_a_failed_freshness_test_and_built_otherwise():
+    """``fct_shipments`` reads ``stg_shipments``, whose freshness test failed in
+    the newest build, so that build skipped it, as ``dbt build`` skips a child
+    of a failed error-severity test. Its pair: the same build with the
+    freshness test passing built it."""
+
+    mart = "model.analytics.fct_shipments"
+
+    def status(late_weeks: frozenset[int]) -> str:
+        runs = seeded.seeded_runs(REFERENCE, late_weeks=late_weeks)
+        project = build_project(build_tables(), DEMO_FILENAME, runs)
+        results = _document(project, "target/run_results.json")["results"]
+        [entry] = [r for r in results if r["unique_id"] == mart]
+        return entry["status"]
+
+    assert status(seeded.LATE_WEEKS) == "skipped"
+    assert status(frozenset()) == "success"
+
+
 def test_every_result_names_a_node_the_manifest_holds_and_the_test_reads_one_source():
     """What diagnosis walks: the failing test's model, and the one source it
     reads, which carries the column the test claims unique."""

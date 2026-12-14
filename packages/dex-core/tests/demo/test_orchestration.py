@@ -27,6 +27,7 @@ from exmergo_dex_core import DexEngine, dagster_dependency
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.demo import DEMO_FILENAME
 from exmergo_dex_core.demo import commands as demo_commands
+from exmergo_dex_core.demo import orchestration as demo_orchestration
 from exmergo_dex_core.demo.orchestration import (
     DAGSTER_HOME_DIR,
     INSTALL_EXTRA,
@@ -53,7 +54,7 @@ REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 WAREHOUSE = Path("/demo/dex_demo.duckdb")
 # If an edit moves it, re-read the rendered project, then update the value.
 GOLDEN_ORCHESTRATION_DIGEST = (
-    "f14c2b6b68590f8a49ba832d405604a451ebcef0c3afe04eb7bde5543025c99e"
+    "09a97afe1f948b87a7dab6fedc3b00bbb55643b3954d3880c82643fb552b8f06"
 )
 
 SCHEDULE = f"{ORCHESTRATION_DIR}/dex_schedule.yml"
@@ -397,6 +398,22 @@ def test_an_interrupt_in_the_orchestration_write_leaves_nothing_behind(
     assert list(tmp_path.rglob("*")) == []
 
 
+def test_a_failure_after_every_file_is_written_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """What the demo reads once its files are written (whether the extra is
+    installed, the next steps) is inside the same rollback: a failure there
+    leaves nothing a second run would refuse. Its pair is any clean run."""
+
+    def broken():
+        raise RuntimeError("planted: the installed metadata does not read")
+
+    monkeypatch.setattr(demo_commands, "extra_missing", broken)
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+    assert payload["status"] == "error"
+    assert list(tmp_path.rglob("*")) == []
+
+
 def test_a_failure_rendering_the_orchestration_project_leaves_nothing_behind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):
@@ -407,6 +424,39 @@ def test_a_failure_rendering_the_orchestration_project_leaves_nothing_behind(
     payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
     assert payload["status"] == "error"
     assert list(tmp_path.rglob("*")) == []
+
+
+@pytest.mark.parametrize("failing", ["defs.yaml", "dagster.yaml"])
+def test_the_orchestration_writer_alone_takes_back_what_it_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+):
+    """The writer's own rollback, called on its own: a failure part way
+    removes each file and folder it made, and none it did not. Its pair: the
+    same write with no failure leaves every file."""
+
+    rendered = build_orchestration(WAREHOUSE, REFERENCE, None)
+    (tmp_path / DEMO_DIR).mkdir()
+    (tmp_path / DEMO_DIR / "mine.txt").write_text("mine", encoding="utf-8")
+    real_open = Path.open
+
+    def failing_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "x" and self.name == failing:
+            raise OSError("disk full")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    with pytest.raises(OSError, match="disk full"):
+        demo_orchestration.write_orchestration(tmp_path, rendered)
+    assert _tree(tmp_path) == {f"{DEMO_DIR}/mine.txt": b"mine"}
+    assert sorted(p.name for p in (tmp_path / DEMO_DIR).iterdir()) == ["mine.txt"]
+
+    monkeypatch.setattr(Path, "open", real_open)
+    files, folders = demo_orchestration.write_orchestration(tmp_path, rendered)
+    assert len(files) == len(rendered.files)
+    assert sorted(_tree(tmp_path)) == sorted(
+        [f"{DEMO_DIR}/mine.txt", *(path for path, _ in rendered.files)]
+    )
+    assert folders and all(folder.is_dir() for folder in folders)
 
 
 def test_a_folder_another_run_made_inside_the_demo_s_own_is_not_where_it_stops(

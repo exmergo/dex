@@ -131,12 +131,18 @@ that `dg dev`, as the next steps print it, loads and runs offline:
   unchanged.
 - That profile names the warehouse by its absolute path when the demo ran,
   because dagster-dbt runs dbt from a copy of the project in the component's
-  state folder, where a relative path names a new, empty file. Move the demo,
-  and run `dex demo` again in the new place.
+  state folder, where a relative path names a new, empty file. Moved with the
+  demo, it still names the old place: edit its `path`.
 - `install_deps: false`, so no load runs `dbt deps` against the package hub.
 - `target_path: target/dagster`, so the `dbt parse` a load runs leaves the build
   the demo seeded in `target/` as it was.
 - Telemetry off, in `dg`'s config and in `dagster.yaml`.
+
+More than twelve hours after the demo ran, `stg_shipments`' freshness test
+fails on every run, since nothing lands new shipments, and `dbt build` skips
+`fct_shipments` below it: the incident the tour diagnoses, held in Dagster as a
+blocking check. The `prod` schema a run builds is a schema of the same file, so
+`dex explore` lists its relations beside the shop's once a run has built them.
 
 DuckDB takes one writer at a time: a run that meets the observation sensor's
 read fails on the file's lock and is run again; the probe holds the file only
