@@ -663,6 +663,13 @@ def test_a_window_that_passes_exactly_at_the_year_end_is_no_miss():
     assert shorter is not None and shorter["day"] == "2028-09-30"
 
 
+def test_a_between_ticks_window_that_passes_at_the_year_end_is_no_miss():
+    # From 2027-12-31 the 366-day gap reaches the 2029-01-01 tick, so the
+    # 365-day window ends 2028-12-31, exactly at the horizon: no miss.
+    start = datetime(2027, 12, 31, tzinfo=UTC)
+    assert view.judge(_lag_entry("0 0 1 1 *", "365d", tz="UTC"), start) is None
+
+
 def test_a_gap_after_the_last_tick_that_passes_after_the_year_is_no_miss():
     # From 2027-03-10 the year's one 29 February tick is 2028-02-29, 356 days
     # on; against 365d its window passes on 2029-02-28, after the year ends on
