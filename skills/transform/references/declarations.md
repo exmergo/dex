@@ -1891,13 +1891,17 @@ time partitions:
   unchanged. CRLF and LF read as one line ending. A rewrite that fails either
   check, Dex's or one in the payload's own `model_sql` edit, is refused,
   naming the model; make any other change to the model in a plan of its own.
+  The window's own tags carry no whitespace control (`{%-`, `-%}`), which
+  would change the fallback as dbt renders it.
 - **Where the window cannot be written,** `partitions` is refused, naming why:
   no `{% if is_incremental() %}` branch, more than one, any other jinja
   statement beside it (a `{% set %}`, a `for`, another or a nested `if`), a
   `{{ this }}` outside it, no single watermark comparison in it (two, or one
   on an expression such as `coalesce(loaded_at, ...)`), a watermark under an
   `OR`, a `NOT` or a `CASE` (the window in its place would not select one
-  partition's rows: it has to be a condition the `WHERE` ANDs), or a watermark that
+  partition's rows: it has to be a condition the `WHERE` ANDs), a watermark
+  on another clock than the partitions' column (the model's column has to
+  pass the compared column through, as it is or cast), or a watermark that
   reads another column from `{{ this }}` than the one the partitions are cut
   on. A model whose SQL already reads both vars is accepted as written, with
   no rewrite. One that reads only one of them for its own purpose is
@@ -1911,7 +1915,8 @@ time partitions:
   `incremental_strategy` and `unique_key`, where that would add its rows
   twice: an effective strategy of `append`, or `merge` or `delete+insert`
   (ClickHouse's `delete_insert`) with no `unique_key` (an empty list is
-  none). Both are read as dbt reads them: the model's `config()`, its YAML
+  none; an explicit `incremental_strategy: default` is the adapter's
+  default). Both are read as dbt reads them: the model's `config()`, its YAML
   `config`, then `dbt_project.yml`'s folder config. Unset, the strategy is the
   connector's adapter default at the version Dex pins:
 
