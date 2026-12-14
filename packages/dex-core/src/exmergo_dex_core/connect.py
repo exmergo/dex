@@ -77,6 +77,9 @@ _PARADIGMS = {
     "postgres": Paradigm.DB_LOAD,
     "clickhouse": Paradigm.DB_LOAD,
     "trino": Paradigm.DB_LOAD,
+    # Never left to the free default below: MotherDuck bills compute, and a
+    # missing entry would read it as a free local file (#822).
+    "motherduck": Paradigm.COMPUTE_TIME,
 }
 
 # Deployments that bill differently from their connector's default. A managed
@@ -427,6 +430,7 @@ _SCOPE_FIELDS = {
     "redshift": "schemas",
     "clickhouse": "databases",
     "trino": "catalogs",
+    "motherduck": "schemas",
 }
 _SCOPE_GRAMMAR = {
     "bigquery": "--scope <dataset> (or <project>.<dataset>)",
@@ -436,7 +440,23 @@ _SCOPE_GRAMMAR = {
     "redshift": "--scope <schema>",
     "clickhouse": "--scope <database>",
     "trino": "--scope <catalog> (or <catalog>.<schema>)",
+    "motherduck": "--scope <schema> (or <database>.<schema>)",
 }
+
+#: Path prefixes that name MotherDuck rather than a local file. Under the duckdb
+#: connector they would open MotherDuck through the free adapter, with no cost
+#: guard, so they are refused and pointed at the motherduck connector (#822).
+_MOTHERDUCK_PREFIXES = ("md:", "motherduck:")
+
+
+def _refuse_motherduck_path(value: str | None, where: str) -> None:
+    if value and value.strip().lower().startswith(_MOTHERDUCK_PREFIXES):
+        raise ConfigurationError(
+            f"{where} names MotherDuck, which bills compute: the duckdb connector "
+            "reads local files only and has no cost guard. Use connector: "
+            "motherduck with motherduck.database: <name> (the token comes from "
+            "MOTHERDUCK_TOKEN), or `dex mirror` for a free local copy"
+        )
 
 
 def open_adapter(
@@ -499,7 +519,17 @@ def open_adapter(
     assert_connection_source(connector, connection)
     assert_deployment_supported(connector, config)
 
+    if connector == "motherduck" and path:
+        raise ConfigurationError(
+            "--path does not apply to the motherduck connector: the target is "
+            "motherduck.database in .dex/config.yml, and the token comes from "
+            "MOTHERDUCK_TOKEN"
+        )
     if connector == "duckdb":
+        _refuse_motherduck_path(path, "--path")
+        _refuse_motherduck_path(
+            config.duckdb.path if config.duckdb else None, "duckdb.path"
+        )
         if path:
             # A live --path is typed in the user's shell, so it stays relative to
             # the process cwd.
@@ -606,7 +636,190 @@ def open_adapter(
             connection=connection,
         )
 
+    if connector == "motherduck":
+        return _open_motherduck(
+            config,
+            repo_root,
+            store=_require_store(store, connector),
+            budget=budget,
+            confirmed=confirmed,
+            command=command,
+            scope_override=scopes,
+        )
+
     return get_adapter(connector)
+
+
+class MotherDuckTokenMissingError(PrerequisiteError):
+    """No MotherDuck token in the environment. Raised before anything opens,
+    because the extension would otherwise start an interactive browser login."""
+
+
+def require_motherduck_token(environ=None) -> None:
+    """Refuse before opening ``md:`` when no token is in the environment."""
+
+    from .motherduck_pricing import TOKEN_VARIABLES, token_present
+
+    if not token_present(os.environ if environ is None else environ):
+        raise MotherDuckTokenMissingError(
+            "no MotherDuck token in the environment: set "
+            f"{' or '.join(TOKEN_VARIABLES)} (a read-scaling token is "
+            "recommended). Dex never opens MotherDuck without one, because the "
+            "extension would start an interactive browser login instead; it "
+            "never reads the MotherDuck CLI's saved login"
+        )
+
+
+def motherduck_scopes(target, scopes: list[str] | None) -> list[str] | None:
+    """``--scope`` entries as schema names: ``<schema>`` or
+    ``<database>.<schema>``, where the database must be the configured one."""
+
+    if not scopes:
+        return scopes
+    narrowed: list[str] = []
+    for entry in scopes:
+        parts = [part.strip() for part in entry.split(".")]
+        if len(parts) == 2 and parts[0].lower() == target.database.lower():
+            narrowed.append(parts[1])
+        elif len(parts) == 1 and parts[0]:
+            narrowed.append(parts[0])
+        else:
+            raise ScopeError(
+                f"scope '{entry}' is outside motherduck.database "
+                f"({target.database}); a command reads one database, scoped with "
+                f"{_SCOPE_GRAMMAR['motherduck']}"
+            )
+    return narrowed
+
+
+def mirror_path(config: DexConfig, repo_root: str | Path) -> Path | None:
+    """Where ``dex mirror`` keeps its copy of the configured MotherDuck
+    database, resolved against the repository root, or None with no target."""
+
+    if config.motherduck is None:
+        return None
+    return Path(repo_root) / config.motherduck.mirror_relative
+
+
+#: The transform subcommands that run dbt against the dev target or read it.
+#: Without a mirror file there is nothing for them to run on, and letting dbt
+#: create an empty one would leave a file `dex mirror` refuses to replace.
+_MIRROR_REQUIRED = frozenset({"plan", "build", "compare", "test", "repair"})
+
+
+def served_from_mirror(
+    config: DexConfig,
+    group: str | None,
+    subcommand: str | None,
+    *,
+    target_dev: bool = False,
+) -> bool:
+    """Whether a command under ``connector: motherduck`` runs on the local
+    mirror instead of MotherDuck (#822).
+
+    dbt never builds on MotherDuck, so everything that authors, builds or reads
+    the dev target does: every ``transform`` subcommand but ``init`` (which
+    writes the profile that points there), the ``semantic`` authoring group,
+    and any command given ``--target dev``. ``explore`` and ``maintain`` read
+    MotherDuck live unless ``motherduck.read_from`` is ``mirror``. ``connect
+    test`` and ``mirror`` always speak to MotherDuck itself.
+    """
+
+    if config.connector != "motherduck" or config.motherduck is None:
+        return False
+    if group == "transform":
+        return subcommand != "init"
+    if group == "semantic":
+        return True
+    if group in {"explore", "maintain"}:
+        return target_dev or config.motherduck.read_from == "mirror"
+    return False
+
+
+def mirror_required(group: str | None, subcommand: str | None) -> bool:
+    """Whether a mirror-served command cannot run before `dex mirror` has
+    written the file: everything that reads rows or runs dbt on it. A
+    repository-only command (a plan export, a reference lookup, semantic
+    authoring) needs no file."""
+
+    if group == "transform":
+        return subcommand in _MIRROR_REQUIRED
+    return group in {"explore", "maintain"}
+
+
+def mirror_view(config: DexConfig) -> DexConfig:
+    """The config as a mirror-served command sees it: the DuckDB connector on
+    the mirror file. The ``motherduck`` block stays, since `dex mirror` and the
+    dev-target preflight read it. Nothing is written to ``.dex/config.yml``."""
+
+    from .config import DuckDBTarget
+
+    if config.motherduck is None:
+        raise ConfigurationError(
+            "there is no motherduck block in .dex/config.yml to mirror"
+        )
+    return config.model_copy(
+        update={
+            "connector": "duckdb",
+            "duckdb": DuckDBTarget(path=config.motherduck.mirror_relative),
+        }
+    )
+
+
+def mirror_refreshed_at(config: DexConfig, repo_root: str | Path) -> str | None:
+    """When the installed mirror was last refreshed, from its sidecar, or None.
+    The sidecar is rewritten only after a refresh is installed, so it describes
+    the file in place; with no file in place there is nothing to report."""
+
+    path = mirror_path(config, repo_root)
+    if path is None or not path.is_file():
+        return None
+    sidecar = path.with_name(path.name.removesuffix(".duckdb") + ".mirror.json")
+    try:
+        import json
+
+        value = json.loads(sidecar.read_text(encoding="utf-8")).get("refreshed_at")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return str(value) if value else None
+
+
+def _open_motherduck(
+    config: DexConfig,
+    repo_root: str | Path,
+    *,
+    store: ExploreStore,
+    budget: float | None,
+    confirmed: bool,
+    command: str | None,
+    scope_override: list[str] | None,
+):
+    target = config.motherduck
+    if target is None:
+        raise ConfigurationError(
+            "connector: motherduck needs a motherduck block in .dex/config.yml "
+            "naming the database: motherduck: {database: <name>, schemas: [main]}"
+        )
+    require_motherduck_token()
+    target = narrow_target(
+        target, "motherduck", motherduck_scopes(target, scope_override)
+    )
+    gate = new_cost_gate(
+        "motherduck",
+        config,
+        store,
+        budget=budget,
+        confirmed=confirmed,
+        command=command,
+    )
+    return get_adapter(
+        "motherduck",
+        target=target,
+        cost_gate=gate,
+        mirror_path=mirror_path(config, repo_root),
+        mirror_refreshed_at=mirror_refreshed_at(config, repo_root),
+        scope_origin=scope_origin("motherduck", "--scope" if scope_override else None),
+    )
 
 
 def _require_store(store: ExploreStore | None, connector: str) -> ExploreStore:
@@ -762,6 +975,10 @@ def dev_target_scope(connector: str, target) -> str | None:
 
     if target is None:
         return None
+    # MotherDuck's dev schema lives in the local mirror, never on MotherDuck
+    # (#1793). It is still named here, so a live read of a dev relation is
+    # refused naming `--target dev`, which is served from the mirror (#822);
+    # under that view the connector is duckdb, whose dev target is the file.
     if connector != "duckdb" and getattr(target, "dev", None):
         return target.dev
     if connector == "bigquery":

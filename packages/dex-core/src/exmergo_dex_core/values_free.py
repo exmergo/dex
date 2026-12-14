@@ -47,7 +47,9 @@ aggregate over a single row is that row's value.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import TypeVar
 
@@ -114,6 +116,7 @@ ALLOWED_COMMANDS = frozenset(
         "explore relationships",
         "explore map",
         "explore diagram",
+        "explore lineage",
         "explore query",
         "explore semantic list",
         # Names and counts from the parsed manifest; a generic test is named by
@@ -126,6 +129,52 @@ ALLOWED_COMMANDS = frozenset(
         "feedback",
     }
 )
+
+# Commands no caller may run in the mode, but one library entry runs on its way to
+# a reduced result: `DexEngine.diagnose_codes` (#1730) runs `maintain diagnose`
+# and the incident read inside it, and returns only codes, counts and manifest
+# identifiers (`maintain.diagnosis_codes`), never the command's payload; the
+# source observation sensor (#1729) runs `orchestration observe`, whose readings
+# are counts and digests (`orchestration_observe`); the Dex verify asset checks
+# (#1728) run `maintain verify` and return one entry of codes and counts per
+# claim (`maintain.verify_codes`). They are admitted only inside
+# `reduced_scope`, which no CLI path opens.
+INTERNAL_COMMANDS = frozenset(
+    {
+        "maintain diagnose",
+        "maintain incidents",
+        "maintain verify",
+        "orchestration observe",
+    }
+)
+
+_REDUCED: ContextVar[str | None] = ContextVar("dex_values_free_reduced", default=None)
+
+
+@contextmanager
+def reduced_scope(entry: str) -> Iterator[None]:
+    """Admit :data:`INTERNAL_COMMANDS` in the mode for the length of ``entry``.
+
+    For a library entry whose own result is reduced to codes by construction.
+    Only the command gate opens: every other rule of the mode (what a profile
+    writes to the cache, what the ledger records, what an error says, the
+    statement shapes ``explore query`` accepts) still keys off the engine's
+    pinned mode. A context variable, so a thread that did not open the scope is
+    not inside it.
+    """
+
+    token = _REDUCED.set(entry)
+    try:
+        yield
+    finally:
+        _REDUCED.reset(token)
+
+
+def in_reduced_scope() -> str | None:
+    """The library entry whose reduced scope is open here, or ``None``."""
+
+    return _REDUCED.get()
+
 
 # Keys `.dex/config.yml` might be expected to carry and never will: the mode is the
 # caller's to select, and the file is one an agent may have written. A file that
@@ -147,10 +196,20 @@ SESSION_CEILING_CAP_MESSAGE = (
     "DexEngine(session_ceiling_cap=...)) and never read from the repository, so it "
     "has no effect here"
 )
+# And for a store under the orchestration block: an orchestrated run spends
+# through the repository's own store, the one `cache.backend` selects, so a
+# second store setting here would only look like it changed something.
+ORCHESTRATION_STORE_MESSAGE = (
+    "has no effect here: what dex runs inside an orchestrated run spends through "
+    "the repository's own store, the one cache.backend selects, so it counts "
+    "against the same cumulative ceiling as the session that started it, as far "
+    "as that store's lock_scope reaches"
+)
 CALLER_ONLY_SETTINGS: dict[str, str] = {
     **dict.fromkeys(CALLER_ONLY_KEYS, CALLER_ONLY_MESSAGE),
     "session_ceiling_cap": SESSION_CEILING_CAP_MESSAGE,
     "budget.session_ceiling_cap": SESSION_CEILING_CAP_MESSAGE,
+    "orchestration.store": ORCHESTRATION_STORE_MESSAGE,
 }
 
 
@@ -305,8 +364,11 @@ def parse_result_mode(value: str | ResultMode | None) -> ResultMode | None:
 def require_allowed(mode: ResultMode, command: str) -> None:
     """Refuse ``command`` in the mode unless it was reviewed for it."""
 
-    if mode is ResultMode.VALUES_FREE and command not in ALLOWED_COMMANDS:
-        raise ValuesFreeError(ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=command)
+    if mode is not ResultMode.VALUES_FREE or command in ALLOWED_COMMANDS:
+        return
+    if command in INTERNAL_COMMANDS and _REDUCED.get() is not None:
+        return
+    raise ValuesFreeError(ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=command)
 
 
 def withhold_values(dataset: Dataset) -> Dataset:

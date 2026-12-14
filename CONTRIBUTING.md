@@ -99,6 +99,17 @@ someone moves it. To reproduce one group locally, run
 between them, ran every collected test exactly once
 (`scripts/check_test_groups.py`).
 
+The integration workflow splits its slow jobs the same way, by
+`tests/integration_groups.py`: the Elementary fixture jobs and the live
+warehouse jobs (BigQuery, Snowflake, Databricks, Redshift) each run as a matrix
+of groups, so each job stays under four minutes. A cut keeps together the tests
+that share a session fixture and, on a live warehouse, every test that writes
+the scratch scope or lists it, since a job's groups run at the same time against
+it. To reproduce one group locally, run its job's pytest command with
+`--integration-group <job>/<group>`. The `integration-groups` job stays red
+unless each split job's groups, between them, collected and selected its whole
+suite exactly once.
+
 Transform groups cover builds, dependencies, artifact edits, retirement,
 refactors, contracts, semantic derivation, monitors, PII and planning. Real dbt
 mutation cases run separately for coverage, equivalence and downstream routing;
@@ -440,6 +451,50 @@ so a continuity check reporting no gap has the window function wrong. Both
 failures are silent by nature: they produce a clean result rather than an
 error.
 
+## Live MotherDuck integration tests
+
+The `motherduck` marker runs against a real MotherDuck database: the catalog, a
+priced profile and query settled in the ledger, a refused write, and a mirror
+created and refreshed. The suite is skipped unless `DEX_TEST_MOTHERDUCK_TOKEN`
+is set.
+
+```bash
+cd packages/dex-core
+uv sync --extra motherduck --extra dev
+DEX_TEST_MOTHERDUCK_TOKEN="<a read-scaling token>" \
+DEX_TEST_MOTHERDUCK_DATABASE=<a small database> \
+  uv run pytest tests/integration -q -m motherduck
+```
+
+- **Use a read-scaling token.** MotherDuck enforces it as read-only, and it runs
+  on a `pulse` instance, which bills per query. A run costs a few
+  compute-seconds.
+- `DEX_TEST_MOTHERDUCK_DATABASE` defaults to `dex_ci`, and
+  `DEX_TEST_MOTHERDUCK_SCHEMA` to `main`. The schema needs at least one table;
+  keep it small, since the mirror test copies it twice.
+- A database created moments ago may not be on the read-scaling replica yet.
+  Run `CREATE SNAPSHOT OF <database>` with a regular token after seeding it.
+
+In CI the `motherduck` job of `integration.yml` is off until it is set up once,
+with `scripts/setup_motherduck_ci.sh`:
+
+```bash
+scripts/setup_motherduck_ci.sh --token-file <file holding the token> --database <name>
+```
+
+It needs `gh` authenticated with admin on the repository, and `uv`. It checks
+that the token opens the database read-only and that the schema (`--schema`,
+default `main`) holds a table, creates the `motherduck-integration` environment
+restricted to `main`, stores the token as its secret
+`DEX_TEST_MOTHERDUCK_TOKEN` and the database and schema as its variables, and
+sets the repository variable `DEX_MOTHERDUCK_CI` to `true` last. The token is
+read from the file and never printed. Run it again with a new file to rotate
+the token, and with `--off` to switch the job off again.
+
+Until the switch is on the job is skipped. After it, a missing token fails the
+job rather than letting the suite skip itself green. The workflow runs on pushes
+to `main`, weekly, and on manual dispatch, not on pull requests.
+
 ## Live Trino integration tests
 
 The Trino suite lives in the same directory: connection discovery and the
@@ -609,13 +664,14 @@ In CI both files run in the integration workflow
 (`.github/workflows/integration.yml`): on a push to `main` that matches the
 workflow's `paths` filter (any change under `packages/dex-core/`, for one), on the
 weekly schedule and on a manual dispatch, never on a pull request, since
-installing the package needs the network. The Postgres file runs in its own step
-of the `postgres` job and the DuckDB file in the `elementary_duckdb` job, each
-with `DEX_TEST_ELEMENTARY=1` on that step. Because a skip counts as a pass, each
-step then runs `scripts/check_no_skips.py` over the JUnit report pytest wrote,
-which fails the step on any skipped case (an expected failure, `xfail`,
+installing the package needs the network. The Postgres file runs in the
+`elementary_postgres` job and the DuckDB file in the `elementary_duckdb` job,
+each with `DEX_TEST_ELEMENTARY=1` on its step. Because a skip counts as a pass,
+each step then runs `scripts/check_no_skips.py` over the JUnit report pytest
+wrote, which fails the step on any skipped case (an expected failure, `xfail`,
 included) or an empty run, so a dropped variable fails rather than reading as
-green.
+green. Both jobs run as parallel groups (`tests/integration_groups.py`), so a
+new case lands in a group's catch-all and runs either way.
 
 ### The release matrix
 
@@ -665,6 +721,48 @@ Adding a new Elementary release:
 Apart from the newest slot moving up, a release leaves the matrix only when the
 floor moves. That changes the supported range, so its pull request carries a
 changelog fragment saying so.
+
+## Orchestration fixture tests
+
+`tests/orchestration/fixture.py` builds the DuckDB demo warehouse and dbt project
+with a minimal Dagster Components project beside it, at
+`demo_project/orchestration/`, whose one component is `dagster_dbt`'s dbt project
+component. `tests/orchestration/harness.py` loads its definitions and
+materializes a selection of assets on an ephemeral Dagster instance, in-process,
+or on a kept instance that `dagster-webserver` serves over GraphQL, which is what
+the run-history reader reads back.
+The Orchestration work is proved on it. It comes in variants that later work
+needs: a freshness deadline, a capture-basis lag, dbt source freshness on a
+source with a `loaded_at_field`, an incremental model, a failing error-severity
+test, and a `defs.yaml` that does not load. The fixture's docstring has the
+table.
+
+It needs no network and no credentials. Collecting the folder's tests fails when
+any registered variant would need a secret, so such a variant never reaches CI.
+A variant needs one when it names it in `Variant.secrets`, or when its files read
+the environment in a way the fixture recognizes: dbt's `env_var(`, a Dagster
+`{{ env.X }}` template, a shell `${X}`, or Python's `os.environ` or `getenv`. A
+variant that reads the environment any other way has to name the variable in
+`secrets` itself. The tests that only render files run with the rest of the
+suite. The tests that run dbt through Dagster need the `[dagster]` extra (part of
+`all`) and are opt-in. Add it to the sync you already use, since `uv sync`
+removes the extras a command does not name:
+
+```
+uv sync --extra duckdb --extra bigquery --extra dagster --extra dev
+DEX_TEST_ORCHESTRATION=1 uv run pytest tests/orchestration
+```
+
+Without the variable they collect as skipped with it named in the skip reason.
+With it set, a missing Dagster or dbt fails the test instead of skipping it.
+
+In CI they run with the rest of the suite: `ci.yml` sets
+`DEX_TEST_ORCHESTRATION=1` on its test step, `[all]` installs Dagster, and
+`tests/ci_groups.py` cuts the fixture into its own `orchestration-*` groups, so
+it runs on every pull request and every supported Python, each group inside the
+five-minute budget. A new file under `tests/orchestration/` lands in the
+`orchestration` group until you move it; when a group becomes the long pole,
+rebalance it there. `tests/test_orchestration_ci.py` holds that arrangement.
 
 ## Agent evals (`evals/`)
 

@@ -129,8 +129,13 @@ the project edits, migrations and dev builds described below.
    change is still open: `data.completion.unverified` names each model and
    reason (`comparison_not_run`, `comparison_contradicted`,
    `undeclared_population_change`, `introduced_high_finding`,
-   `unattributed_high_finding`, `downstream_population_changed`). It is not
-   done.
+   `unattributed_high_finding`, `downstream_population_changed`,
+   `orchestration_disagrees`, `orchestration_not_built`). It is not done.
+   A plan that touched orchestration builds through Dagster in the component's
+   `dev_build` mode on the dev target: `data.completion.orchestration` holds
+   each selected model as Dagster and dbt ran it (`built`, `skipped`,
+   `failed`, `not_run`, `not_an_asset`, `disagrees`) with the blocking checks
+   that failed; a `skipped` child of a failed blocking check is not built.
    `data.verification.introduced` lists the findings this plan introduced,
    judged against the last `--verify` build before it was applied, and they
    lead `findings`; an `existing` finding predates the plan, an `unattributed`
@@ -442,7 +447,9 @@ fetches the engine's dependencies from PyPI or your configured index.
    `data.indeterminate` and decide yourself rather than treating the resolved
    list as exhaustive. Before writing a filter, `CASE` or aggregation on a
    column, ask how the project already treats it:
-   `transform references <model.column> --usage`.
+   `transform references <model.column> --usage`. That index reads the files;
+   when what you derive from it must hold in the graph dbt or an orchestrator
+   runs, `transform graph-check` compares the two edge for edge.
 3. **Author and plan.** Write the content into an edits file and run
    `transform plan "<intent>" --edits-file <path|->`
    (`--scaffold <table>` drafts a staging model from the `.dex/` cache). The

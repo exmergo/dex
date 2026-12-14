@@ -104,6 +104,12 @@ listed and labelled `same_name_elsewhere` rather than dropped. A dotted name rea
 as a source before it reads as a qualified column, since `raw.orders` is the more
 common thing to ask about.
 
+A version is named by its node id, `dim_teams.v2`, everywhere the index reports
+one, and the bare `dim_teams` selects every version. The translations between a
+node id, its manifest unique id, its file stem (a `defined_in` stem included) and
+its warehouse relation live in one module, `node_ids`; see "Naming a node" in
+[`project.md`](project.md).
+
 A seed contributes its header row and never a data row: the header names columns,
 which is what an index is for, and the rows are project data, which never enters
 agent context.

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..manifest_paths import posix
-from .plans import EditOp
+from .plans import EditKind, EditOp
 
 if TYPE_CHECKING:
     from ..dbt_project import DbtProjectView
@@ -151,6 +151,9 @@ def compile_branch(
             shadow.strip_run_hooks()
             if proposed:
                 for edit in stored.edits:
+                    # An orchestration file is not in the dbt project.
+                    if edit.kind is EditKind.ORCHESTRATION_YML:
+                        continue
                     if edit.op is EditOp.DELETE:
                         shadow.remove(edit.path)
                     else:

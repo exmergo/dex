@@ -609,7 +609,7 @@ def _declared_from(entry: dict[str, Any]) -> dict[str, Any]:
         out["description"] = entry["description"]
     dex = entry_meta(entry).get(DEX_META_KEY)
     if isinstance(dex, dict):
-        for key in ("grain", "population", "assumptions", "history"):
+        for key in ("grain", "population", "assumptions", "history", "partitions"):
             if dex.get(key):
                 out[key] = dex[key]
     columns: dict[str, Any] = {}

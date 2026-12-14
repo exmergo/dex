@@ -47,6 +47,7 @@ from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
 from .errors import ProjectError, RequestError
 from .metricflow_dialect import METRIC_TIME
+from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
 from .project_definitions import (
     DeclaredColumnMeaning,
     DeclaredCompositeKey,
@@ -157,8 +158,11 @@ def stale_semantic_files(project: Path | str) -> list[str]:
 # The ref()/source() call shapes as they appear in model SQL, schema YAML test
 # arguments, and semantic-model `model:` fields. Shared by every reader that
 # traces a dbt-level name, so they can never disagree on what counts as a ref.
+# A ref's first positional argument is the package when a second one follows
+# (dbt's `ref('package', 'model')`); group 1 is always the model, never the
+# package, and groups 2/3 carry the optional `v=`/`version=` label.
 REF_PATTERN = re.compile(
-    r"ref\(\s*['\"]([^'\"]+)['\"]"
+    r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]"
     r"(?:\s*,\s*(?:v|version)\s*=\s*(?:['\"]([^'\"]+)['\"]|([^\s,)]+)))?"
 )
 SOURCE_PATTERN = re.compile(r"source\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]")
@@ -305,8 +309,13 @@ def find_project(repo_root: Path | str = ".") -> Path:
     )
 
 
-def load(project_dir: Path | str = ".") -> DbtProjectView:
-    """Load the dbt project (source files + manifest if compiled)."""
+def load(
+    project_dir: Path | str = ".", *, read_manifest: bool = True
+) -> DbtProjectView:
+    """Load the dbt project (source files + manifest if compiled).
+
+    ``read_manifest=False`` reads the source files alone, for a caller whose
+    answer does not rest on the manifest (a corrupt one is then no refusal)."""
 
     root = Path(project_dir)
     project_file = root / PROJECT_FILE
@@ -390,7 +399,7 @@ def load(project_dir: Path | str = ".") -> DbtProjectView:
 
     manifest: dict[str, Any] | None = None
     compiled = manifest_file(root)
-    if compiled.is_file():
+    if read_manifest and compiled.is_file():
         try:
             manifest = json.loads(compiled.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
@@ -504,6 +513,25 @@ def target_identifiers(
         for key, value in output.items()
         if key in _TARGET_IDENTIFIER_KEYS and value is not None
     }
+
+
+def target_names(project_dir: Path | str) -> list[str]:
+    """The output names the project's profile declares, and nothing else.
+
+    Only the names leave this module, never an output's fields, so the list is
+    envelope-safe as :func:`target_identifiers` is. ``dex init`` reads it to
+    propose ``dbt_prod_target`` (#1658). An unreadable profile yields ``[]``.
+    """
+
+    project = Path(project_dir)
+    try:
+        view_profile = load(project).profile_name
+        profiles = _load_profiles(project)
+    except (DbtProjectError, yaml.YAMLError):
+        return []
+    profile = profiles.get(view_profile)
+    outputs = profile.get("outputs") if isinstance(profile, dict) else None
+    return [str(name) for name in outputs] if isinstance(outputs, dict) else []
 
 
 def target_role(project_dir: Path | str, target: str | None = None) -> str | None:
@@ -632,7 +660,7 @@ def _load_profiles(project_dir: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def write_project_file(path: Path, content: str) -> None:
+def write_project_file(path: Path, content: str, *, newline: str | None = None) -> None:
     """Write one file into a dbt project, creating its parent directories.
 
     ``profiles.yml`` is written owner-only (0600) whatever the umask says. What
@@ -644,16 +672,19 @@ def write_project_file(path: Path, content: str) -> None:
     tightened the same way. Windows governs access through ACLs rather than mode
     bits, so there the call changes nothing that matters, and before Python 3.13
     ``fchmod`` does not exist on it at all.
+
+    ``newline`` is :func:`open`'s: ``""`` writes ``content``'s line endings as
+    they are, for a caller that read the file as bytes and splices into it.
     """
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.name != PROFILES_FILE:
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline=newline)
         return
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     if hasattr(os, "fchmod"):
         os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
         handle.write(content)
 
 
@@ -692,43 +723,15 @@ def write_edits(
         current = (
             target_path.read_text(encoding="utf-8") if target_path.is_file() else None
         )
-        current_hash = content_hash(current) if current is not None else None
-
-        if edit.op is EditOp.DELETE and current is None:
-            # Already gone (e.g. a re-run): a no-op, not a conflict.
+        action = stage_action(edit, current, case_renames)
+        if action is None:
             continue
-        if (
-            edit.op is EditOp.UPSERT
-            and current is not None
-            and current == edit.new_content
-            and _casefold_path(edit.path) not in case_renames
-        ):
-            # Already applied (e.g. a re-run): a no-op, not a conflict. A
-            # case-only rename's create looks identical on a case-insensitive
-            # filesystem, so that pair is not skipped here.
-            continue
-        pair = case_renames.get(_casefold_path(edit.path))
-        is_rename_create = (
-            pair is not None
-            and edit.op is EditOp.UPSERT
-            and edit.old_content_hash is None
-            and current_hash in (None, pair[0].old_content_hash)
-        )
-        if (
-            edit.op is EditOp.UPSERT
-            and current is not None
-            and current == edit.new_content
-            and not is_rename_create
-        ):
-            continue
-        if current_hash != edit.old_content_hash and not is_rename_create:
-            # A case-only rename's create resolves to the file being renamed on a
-            # case-insensitive filesystem; that is not a human conflict (#981).
+        if action == "conflict":
             conflicts.append(
                 Conflict(
                     path=edit.path,
                     expected_sha256=edit.old_content_hash,
-                    found_sha256=current_hash,
+                    found_sha256=content_hash(current) if current is not None else None,
                 )
             )
         # A delete renders as a diff against /dev/null (new is None).
@@ -768,6 +771,51 @@ def write_edits(
             write_project_file(target_path, edit.new_content)
         written.append(edit.path)
     return ApplyResult(written=written, diffs=diffs, conflicts=conflicts)
+
+
+def stage_action(
+    edit: Edit,
+    current: str | None,
+    case_renames: dict[str, tuple[Edit, Edit]],
+) -> str | None:
+    """What :func:`write_edits` does with ``edit`` against ``current``, the
+    file as it reads now: None to leave it out, ``"conflict"`` where a human
+    changed the file since planning, ``"write"`` otherwise. Read-only, so a
+    caller that reports conflicts without writing reports these.
+
+    A delete of a file already gone, and an upsert already on disk, are left
+    out (a re-run). A case-only rename's create (``case_renames``, from
+    :func:`case_only_renames`) resolves to the file being renamed on a
+    case-insensitive filesystem; that is neither applied nor a conflict
+    (#981)."""
+
+    current_hash = content_hash(current) if current is not None else None
+    if edit.op is EditOp.DELETE and current is None:
+        return None
+    pair = case_renames.get(_casefold_path(edit.path))
+    is_rename_create = (
+        pair is not None
+        and edit.op is EditOp.UPSERT
+        and edit.old_content_hash is None
+        and current_hash in (None, pair[0].old_content_hash)
+    )
+    if (
+        edit.op is EditOp.UPSERT
+        and current is not None
+        and current == edit.new_content
+        and not is_rename_create
+    ):
+        return None
+    if current_hash != edit.old_content_hash and not is_rename_create:
+        return "conflict"
+    return "write"
+
+
+def case_only_renames(edits: list[Edit]) -> dict[str, tuple[Edit, Edit]]:
+    """The case-only renames among ``edits``, as :func:`stage_action` reads
+    them."""
+
+    return _case_only_renames(edits)
 
 
 def _casefold_path(path: str) -> str:
@@ -1501,61 +1549,6 @@ def _version_alias(entry: dict[str, Any]) -> str | None:
     return alias if isinstance(alias, str) and alias else f"{entry['name']}_v{version}"
 
 
-def manifest_node_label(unique_id: str, node: dict[str, Any] | None = None) -> str:
-    """dbt's own readable name for a manifest node, the one a reader scans.
-
-    A versioned model is labelled ``<name>.v<version>``, which is how dbt spells
-    it in its ``fqn``, in ``dbt ls``, and in ``--select``. The version is always
-    part of the label, the latest one included: two versions of one model are
-    two relations that coexist in the manifest under one ``name``, so the bare
-    name cannot tell them apart. Every other node is its manifest ``name``.
-
-    Without the node, the label is read off the unique id: ``model.<package>.
-    <name>`` is at its name, a versioned model adds a ``v<N>`` segment, and a
-    generic test ``test.<package>.<name>.<hash>`` ends in a content hash, so its
-    name is the segment before it. Taking the last segment for everything named
-    versioned models ``v2`` and warning tests ``3249b83c15``.
-
-    Keep scopes and lookups keyed on the unique id and use this only for what
-    is shown: the label is unique per node, but the id is what run results and
-    the manifest cross-reference on.
-    """
-
-    if isinstance(node, dict):
-        name = node.get("name")
-        if isinstance(name, str) and name:
-            version = node.get("version")
-            if node.get("resource_type") == "model" and version not in (None, ""):
-                return f"{name}.v{version}"
-            return name
-    parts = unique_id.split(".")
-    if len(parts) < 3:
-        return parts[-1] if parts else unique_id
-    if parts[0] == "model" and len(parts) == 4:
-        return f"{parts[2]}.{parts[3]}"
-    # A singular test is `test.<package>.<name>` like a model, so segment count
-    # decides, not the resource type: a three-part id is already at its name.
-    if parts[0] == "test" and len(parts) > 3:
-        return parts[-2]
-    return parts[-1]
-
-
-def strip_relation_quoting(relation: str) -> str:
-    """``"db"."schema"."table"`` / `` `project.dataset.table` `` / bracketed
-    forms down to plain dotted parts, matching adapter-normalized identifiers."""
-
-    text = relation.strip()
-    # BigQuery wraps the whole dotted name in one backtick pair; strip before
-    # splitting so the dots become visible.
-    if text.startswith("`") and text.endswith("`"):
-        text = text.strip("`")
-    parts = [
-        part.strip().strip('"').strip("`").lstrip("[").rstrip("]")
-        for part in text.split(".")
-    ]
-    return ".".join(part for part in parts if part)
-
-
 _BIGQUERY_TYPE_ALIASES: dict[str, str] = {
     "int64": "INT64",
     "integer": "INT64",
@@ -1840,6 +1833,7 @@ _GENERIC_TYPE_ALIASES: dict[str, str] = {
 _CONNECTOR_TYPE_ALIASES: dict[str, dict[str, str]] = {
     "bigquery": _BIGQUERY_TYPE_ALIASES,
     "duckdb": _DUCKDB_TYPE_ALIASES,
+    "motherduck": _DUCKDB_TYPE_ALIASES,
     "postgres": _POSTGRES_TYPE_ALIASES,
     "redshift": _POSTGRES_TYPE_ALIASES,
     "snowflake": _SNOWFLAKE_TYPE_ALIASES,
@@ -2046,7 +2040,9 @@ def _parse_relation_ref(
     When the ref carries ``v=`` / ``version=``, the version label
     (``dim_teams.v2``) is returned. A bare ``ref('x')`` resolves through
     ``vmap`` to the version an unversioned ``ref()`` would read
-    (``latest_version``), matching the manifest reader (#1125).
+    (``latest_version``), matching the manifest reader (#1125). A two-argument
+    ``ref('package', 'model')`` resolves to the model, never the package
+    (#1789); the package is only a namespace, not a referable name.
     """
 
     if not isinstance(value, str):
@@ -2063,7 +2059,7 @@ def _parse_relation_ref(
             if resolved is not None:
                 return resolved
         if version is not None:
-            return f"{name}.v{version}"
+            return label_of(name, version)
         return name
     src = SOURCE_PATTERN.search(value)
     if src:
@@ -2140,6 +2136,13 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
         )
         if declaration is not None:
             defs.model_declarations[label] = declaration
+    # A versioned model whose YAML states no `latest_version` still has a
+    # default: dbt resolves an unversioned ref() to its greatest version (#1710).
+    ids = NodeIds.from_manifest(manifest)
+    for base in ids.versioned_bases():
+        latest = ids.for_edge(base).label
+        if latest is not None:
+            defs.version_defaults.setdefault(base, latest)
     for uid, node in sources.items():
         if not isinstance(node, dict):
             continue

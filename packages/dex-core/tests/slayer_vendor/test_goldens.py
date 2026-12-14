@@ -13,8 +13,9 @@ found to mean what the query asks, and is refused by name otherwise.
   from moving the empty bucket to the top.
 - **Databricks** stayed out. SLayer buckets a Databricks timestamp with Spark's
   ``TRUNC``, which knows only year, quarter, month and week and answers NULL for
-  any finer grain, and renders a median with ``PERCENTILE_APPROX``. Both run and
-  both return the wrong numbers, which is the one failure dex will not ship.
+  any finer grain, and (with a sqlglot before 30.34) renders a median with
+  ``PERCENTILE_APPROX``. Both run and both return the wrong numbers, which is the
+  one failure dex will not ship.
   :func:`test_databricks_stays_out_while_slayer_buckets_with_spark_s_trunc` is
   the tripwire that says when to read it again.
 
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from importlib import metadata
 from typing import Any
 
 import pytest
@@ -60,6 +62,13 @@ from exmergo_dex_core.slayer.render import SLAYER_TYPES, SlayerRenderer
 from exmergo_dex_core.slayer.translate import GRAINS, to_slayer_query
 
 NOW = datetime(2026, 1, 15, 12)
+
+
+def sqlglot_version() -> tuple[int, ...]:
+    """The installed sqlglot's release, as numbers: SLayer renders through it."""
+
+    return tuple(int(part) for part in metadata.version("sqlglot").split(".")[:2])
+
 
 #: The relation each connector's model sits on, spelt the way a model author on
 #: that warehouse would write it: a hyphenated BigQuery project, a lowercase
@@ -301,7 +310,13 @@ def test_databricks_stays_out_while_slayer_buckets_with_spark_s_trunc(monkeypatc
     )
 
     assert "TRUNC(orders.ordered_at, 'DAY')" in day.sql
-    assert "PERCENTILE_APPROX(orders.amount, 0.5)" in median.sql
+    # sqlglot 30.34 moved the median from PERCENTILE_APPROX to an exact
+    # PERCENTILE_CONT; [slayer] still admits older releases, so either may render.
+    # The TRUNC above is what keeps Databricks out on any of them.
+    if sqlglot_version() < (30, 34):
+        assert "PERCENTILE_APPROX(orders.amount, 0.5)" in median.sql
+    else:
+        assert "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY" in median.sql
 
 
 # --- Snowflake weeks (#699) --------------------------------------------------------

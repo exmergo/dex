@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -50,6 +51,7 @@ from ..errors import (
 )
 from ..guards import dialect as dialect_guard
 from ..guards.dialect import DialectDependencyError
+from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
 from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_cache
 from . import declared_facts as facts_mod
@@ -605,6 +607,55 @@ def _check_pinned_profiles(
     return check
 
 
+def _without_mirror_dev(engine: DexEngine, cache: Any) -> tuple[Any, int]:
+    """The cache without what dbt built into a MotherDuck mirror's dev schema
+    (#822), and how many relations that held back.
+
+    Under ``connector: motherduck`` a live read and a mirror-served one share
+    one cache, and ``--target dev`` profiles the models dbt built in the
+    mirror. Those exist nowhere on MotherDuck, so a baseline that pinned them
+    would have the next live ``maintain check`` report each as a dropped table.
+    A dev schema the source allowlist names is a source like any other.
+    """
+
+    target = getattr(engine.config, "motherduck", None)
+    if target is None or not target.dev:
+        return cache, 0
+    live = (engine.connector or engine.config.connector) == "motherduck"
+    if not live and getattr(engine, "_mirror_of", None) is None:
+        return cache, 0
+    dev = target.dev.lower()
+    sources = {schema.lower() for schema in target.schemas}
+    if dev in sources:
+        return cache, 0
+
+    def built(identifier: str) -> bool:
+        parts = identifier.lower().split(".")
+        if len(parts) < 2:
+            return False
+        schema = parts[-2]
+        if schema in sources:
+            return False
+        return schema == dev or schema.startswith(dev + "_")
+
+    dropped = {d.identifier for d in cache.datasets if built(d.identifier)}
+    if not dropped:
+        return cache, 0
+    return (
+        cache.model_copy(
+            update={
+                "datasets": [d for d in cache.datasets if d.identifier not in dropped],
+                "relationships": [
+                    r
+                    for r in cache.relationships
+                    if r.from_dataset not in dropped and r.to_dataset not in dropped
+                ],
+            }
+        ),
+        len(dropped),
+    )
+
+
 def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
@@ -653,6 +704,14 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             usable = False
 
         if usable and cache is not None:
+            cache, held_back = _without_mirror_dev(engine, cache)
+            if held_back:
+                warnings.append(
+                    f"{held_back} relation(s) dbt built into the local mirror's "
+                    "dev schema were left out of the baseline: they are this "
+                    "project's own models, not source tables, and they are not "
+                    "on MotherDuck"
+                )
             warehouse = snapshot_mod.warehouse_from_cache(cache)
             connector = cache.provenance.connector or requested
             warehouse_from = "cache"
@@ -1137,11 +1196,29 @@ def _dev_relations(model_relations: Mapping[str, str], project_dir: Any) -> list
     return relations
 
 
+#: The finding classes a caller may select with ``classes`` (#1728). ``grain``
+#: there is the declared grain, counted with the declared facts.
+SELECTABLE_CLASSES = frozenset(
+    {
+        "no_relation",
+        "column_contract",
+        "row_population",
+        "join_contract",
+        "grain",
+        *facts_mod.CLASSES,
+    }
+)
+
+
 def verify(
     engine: DexEngine,
     objects: list[str] | None = None,
     *,
     target: str | None = None,
+    classes: frozenset[str] | None = None,
+    evidence: dict[str, Any] | None = None,
+    decline_paid: bool = False,
+    classes_by_model: Mapping[str, frozenset[str]] | None = None,
 ) -> VerifyResult:
     """Is the project correct right now, with no baseline required (#224).
 
@@ -1192,10 +1269,31 @@ def verify(
     ``target`` is dev-target only (#715): passing ``target='dev'`` reads the dev
     namespace for the length of the command, judging models built into dev
     without editing the source allowlist. Prod-looking targets are refused.
+
+    ``classes``, ``evidence`` and ``decline_paid`` are for a library caller
+    holding one claim per check (the Dagster asset checks, #1728), never the
+    CLI. ``classes`` runs only the named classes (:data:`SELECTABLE_CLASSES`),
+    skipping the compile check and build status, since that caller reads a
+    manifest a dbt run just wrote; the rest are named in ``suppressed`` as
+    ``not_selected``. ``evidence`` is filled with what each selected class
+    measured, so a claim with no finding is a pass only where it was measured.
+    ``decline_paid`` declines every count that would be paid for, as an offer
+    nobody takes, so only free counts are read. ``classes_by_model`` narrows
+    the declared facts each model is measured for (lowered labels), so a
+    batch of claims prices only the statements its claims need.
     """
 
     from pathlib import Path
 
+    if classes is not None:
+        unknown = set(classes) - SELECTABLE_CLASSES
+        if unknown:
+            raise ValueError(f"unknown verify classes: {sorted(unknown)}")
+
+    def selected(name: str) -> bool:
+        return classes is None or name in classes
+
+    found: dict[str, Any] = evidence if evidence is not None else {}
     reads_dev_target = False
     effective_target = target
     if target is not None:
@@ -1271,7 +1369,11 @@ def verify(
             f"format seam; dbt target-dependent checks were suppressed: "
             f"{artifact_reason}"
         )
-    if project_dir is not None:
+    if project_dir is not None and classes is not None:
+        manifest_target = verify_mod.read_manifest_target(project_dir)
+        for finding_class in ("compile", "build_status"):
+            suppressed[finding_class] = "not_selected"
+    elif project_dir is not None:
         manifest_target = verify_mod.read_manifest_target(project_dir)
         compile_finding, compile_notes = verify_mod.compile_check(project_dir)
         if compile_finding is not None:
@@ -1344,13 +1446,13 @@ def verify(
         model_relations = dict(definitions.model_relations)
         if wanted:
             # A bare model name selects every version of it, the way dbt's own
-            # `--select dim_customers` does; `dim_customers.v2` selects one.
-            # Model names cannot contain a dot, so a label's first segment is
-            # the name it was versioned from.
+            # `--select dim_customers` does; `dim_customers.v2` selects one
+            # (node ids, #1710).
+            ids = NodeIds.from_definitions(definitions)
             wanted |= {
                 label.lower()
-                for label in model_relations
-                if label.split(".", 1)[0].lower() in wanted
+                for name in list(wanted)
+                for label in ids.for_selection(name).labels
             }
             # A version's file stem (`dim_customers_v2`, or a `defined_in`
             # stem) selects the version that file builds, as in `transform
@@ -1421,15 +1523,23 @@ def verify(
                     )
                 ) or None
 
-            relation_findings, relation_notes = verify_mod.missing_relation_findings(
-                model_relations,
-                [o.identifier for o in live],
-                already,
-                dev_scope=dev_scope,
-                judged_namespace=judged_namespace,
-                manifest_target=manifest_target,
-                reads_dev_target=reads_dev_target,
+            found["live"] = [o.identifier for o in live]
+            found["model_relations"] = dict(model_relations)
+            relation_findings, relation_notes = (
+                verify_mod.missing_relation_findings(
+                    model_relations,
+                    [o.identifier for o in live],
+                    already,
+                    dev_scope=dev_scope,
+                    judged_namespace=judged_namespace,
+                    manifest_target=manifest_target,
+                    reads_dev_target=reads_dev_target,
+                )
+                if selected("no_relation")
+                else ([], [])
             )
+            if not selected("no_relation"):
+                suppressed["no_relation"] = "not_selected"
             findings.extend(relation_findings)
             notes.extend(relation_notes)
             if (
@@ -1466,16 +1576,23 @@ def verify(
                 if project_dir is not None
                 else set()
             )
-            grain_findings, grain_warnings, grain_reason = _grain_contract(
-                adapter,
-                definitions,
-                model_relations,
-                live,
-                scope=wanted,
-                counted_elsewhere={m.model for m in facts_plan if m.grain},
-                proven=proven_grains,
-                records=grain_coverage,
-                spine_or_generated=spine_or_generated,
+            # A caller selecting classes takes the declared grain alone, counted
+            # with the declared facts; the grain axis's other sources (a test,
+            # an entity, the naming guess) are not claims it holds.
+            grain_findings, grain_warnings, grain_reason = (
+                _grain_contract(
+                    adapter,
+                    definitions,
+                    model_relations,
+                    live,
+                    scope=wanted,
+                    counted_elsewhere={m.model for m in facts_plan if m.grain},
+                    proven=proven_grains,
+                    records=grain_coverage,
+                    spine_or_generated=spine_or_generated,
+                )
+                if classes is None
+                else ([], [], None)
             )
             findings.extend(grain_findings)
             warnings.extend(grain_warnings)
@@ -1514,67 +1631,108 @@ def verify(
                     fk_offer = keys.offer
 
             if project_dir is not None:
-                column_findings, column_warnings, column_reason = _column_contract(
-                    project_dir, adapter, model_relations, live, scope=wanted
-                )
-                findings.extend(column_findings)
-                warnings.extend(column_warnings)
-                if column_reason is not None:
-                    suppressed["column_contract"] = column_reason
+                if selected("column_contract"):
+                    column_findings, column_warnings, column_reason = _column_contract(
+                        project_dir,
+                        adapter,
+                        model_relations,
+                        live,
+                        scope=wanted,
+                        evidence=found,
+                    )
+                    findings.extend(column_findings)
+                    warnings.extend(column_warnings)
+                    if column_reason is not None:
+                        suppressed["column_contract"] = column_reason
+                else:
+                    suppressed["column_contract"] = "not_selected"
 
+                facts_selected = classes is None or bool(
+                    set(classes) & {"grain", *facts_mod.CLASSES}
+                )
+                if not facts_selected:
+                    facts_plan = []
+                elif classes is not None:
+                    facts_plan = [
+                        _only_selected(
+                            m,
+                            (classes_by_model or {}).get(m.model.lower(), classes),
+                        )
+                        for m in facts_plan
+                    ]
                 prepared = facts_mod.prepare(
                     adapter,
                     facts_plan,
                     [o.identifier for o in live],
-                    check_grain=True,
+                    check_grain=selected("grain"),
                     tested_grain=True,
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                 )
                 row_ask, join_ask, facts_ask, _fk_ask = _combined_scan_handshake(
                     adapter,
-                    lambda: verify_mod.join_contract_cost(
+                    (
+                        lambda: verify_mod.join_contract_cost(
+                            project_dir,
+                            adapter,
+                            model_relations,
+                            [o.identifier for o in live],
+                            scope=wanted,
+                        )
+                    )
+                    if selected("join_contract")
+                    else (lambda: (0.0, 0)),
+                    lambda: facts_mod.cost(adapter, prepared),
+                )
+                if decline_paid and engine.paradigm not in (
+                    None,
+                    env.Paradigm.FREE_LOCAL,
+                ):
+                    # An offer nobody takes: every count that would be paid
+                    # for is deferred, and only the free ones are read. A
+                    # connector that bills nothing has nothing to decline.
+                    row_ask = join_ask = facts_ask = _declined
+                if selected("row_population"):
+                    row_findings, row_warnings, row_notes, row_reason, offer = (
+                        _row_population(
+                            engine,
+                            adapter,
+                            project_dir,
+                            live,
+                            scope=wanted,
+                            handshake=row_ask,
+                            evidence=found,
+                        )
+                    )
+                    findings.extend(row_findings)
+                    notes.extend(row_notes)
+                    warnings.extend(row_warnings)
+                    if row_reason is not None:
+                        suppressed["row_population"] = row_reason
+                else:
+                    suppressed["row_population"] = "not_selected"
+                join_offer = None
+                if selected("join_contract"):
+                    join = _join_contract(
+                        engine,
                         project_dir,
                         adapter,
                         model_relations,
-                        [o.identifier for o in live],
-                        scope=wanted,
-                    ),
-                    lambda: facts_mod.cost(adapter, prepared),
-                )
-                row_findings, row_warnings, row_notes, row_reason, offer = (
-                    _row_population(
-                        engine,
-                        adapter,
-                        project_dir,
                         live,
                         scope=wanted,
-                        handshake=row_ask,
+                        handshake=join_ask,
                     )
-                )
-                findings.extend(row_findings)
-                notes.extend(row_notes)
-                warnings.extend(row_warnings)
-                if row_reason is not None:
-                    suppressed["row_population"] = row_reason
-                join = _join_contract(
-                    engine,
-                    project_dir,
-                    adapter,
-                    model_relations,
-                    live,
-                    scope=wanted,
-                    handshake=join_ask,
-                )
-                findings.extend(join.findings)
-                warnings.extend(join.notes)
-                join_coverage = join.records
-                join_offer = join.offer
-                if not join.records:
-                    suppressed["join_contract"] = (
-                        join.notes[0]
-                        if join.notes
-                        else "no model in scope writes an equality join"
-                    )
+                    findings.extend(join.findings)
+                    warnings.extend(join.notes)
+                    join_coverage = join.records
+                    join_offer = join.offer
+                    if not join.records:
+                        suppressed["join_contract"] = (
+                            join.notes[0]
+                            if join.notes
+                            else "no model in scope writes an equality join"
+                        )
+                else:
+                    suppressed["join_contract"] = "not_selected"
                 facts = facts_mod.findings(
                     adapter,
                     prepared,
@@ -1583,6 +1741,8 @@ def verify(
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                     min_rows=engine.config.maintain.grain_min_rows,
                 )
+                found["facts_measured"] = set(facts.measured)
+                found["facts_empty"] = set(facts.empty)
                 findings.extend(facts.findings)
                 warnings.extend(facts_plan_notes + facts.notes)
                 parent_population = facts.parent_coverage
@@ -1597,7 +1757,11 @@ def verify(
                 # No manifest is the more specific reason than "nothing declared".
                 for finding_class, reason in facts.suppressed.items():
                     suppressed[finding_class] = (
-                        facts_plan_notes[0] if facts_plan_notes else reason
+                        "not_selected"
+                        if classes is not None and finding_class not in classes
+                        else facts_plan_notes[0]
+                        if facts_plan_notes
+                        else reason
                     )
                 # Every axis asks through the same shared cache, so a non-None
                 # offer from any names them all; take whichever answered.
@@ -1639,7 +1803,45 @@ def verify(
     return result if adapter is None else command_args.stamp_spend(result, adapter)
 
 
-def _column_contract(project_dir, adapter, model_relations, live, *, scope=None):
+def _only_selected(model: Any, chosen: frozenset[str]) -> Any:
+    """``model`` with each declared-fact class not in ``chosen`` emptied. A
+    parent population keeps the population filters, since they decide which
+    parent keys are eligible, even where no filter claim was chosen (#1728)."""
+
+    unselected: dict[str, Any] = {
+        attribute: empty
+        for finding_class, attribute, empty in _FACT_FIELDS
+        if finding_class not in chosen
+        and not (finding_class == "population" and "parent_population" in chosen)
+    }
+    return replace(model, **unselected)
+
+
+def _declined(_estimate: float, _count: int) -> object:
+    """A handshake that declines: every paid count it is asked about is
+    deferred behind an offer nobody takes (#1728)."""
+
+    return _DECLINED
+
+
+#: The offer :func:`_declined` returns; never shown, never confirmed.
+_DECLINED = object()
+
+#: Each declared-fact class a :class:`~.declared_facts.DeclaredModel` carries,
+#: its attribute, and what leaves the class unselected (#1728).
+_FACT_FIELDS = (
+    ("unit", "units", ()),
+    ("additivity", "additive", ()),
+    ("population", "filters", ()),
+    ("parent_population", "parent", None),
+    ("temporal", "history", None),
+    ("freshness", "freshness", ()),
+)
+
+
+def _column_contract(
+    project_dir, adapter, model_relations, live, *, scope=None, evidence=None
+):
     """The column-contract half of `maintain verify`, end to end (#230).
 
     No cost decision in it at all, unlike row population beside it: both
@@ -1665,7 +1867,7 @@ def _column_contract(project_dir, adapter, model_relations, live, *, scope=None)
         )
         return [], plan_notes, reason
 
-    findings, finding_notes = verify_mod.column_contract_findings(
+    check = verify_mod.column_contract_check(
         adapter,
         declared_by_model,
         model_relations,
@@ -1673,7 +1875,10 @@ def _column_contract(project_dir, adapter, model_relations, live, *, scope=None)
         undeclared,
         package_entries=getattr(plan, "package_entries", None),
     )
-    return findings, plan_notes + finding_notes, None
+    if evidence is not None:
+        evidence["columns_checked"] = set(check.checked)
+        evidence["columns_unchecked"] = dict(check.unchecked)
+    return check.findings, plan_notes + check.notes, None
 
 
 def _grain_contract(
@@ -1830,6 +2035,7 @@ def _row_population(
     *,
     scope: set[str] | None = None,
     handshake=None,
+    evidence: dict[str, Any] | None = None,
 ):
     """The row-loss and fanout half of `maintain verify`, end to end.
 
@@ -1850,9 +2056,12 @@ def _row_population(
     except DialectDependencyError as exc:
         return [], [], [], str(exc), None
 
+    skipped: dict[str, str] = {}
     checks, plan_notes, informational = verify_mod.row_population_plan(
-        project_dir, adapter.dialect, scope=scope
+        project_dir, adapter.dialect, scope=scope, skipped=skipped
     )
+    if evidence is not None:
+        evidence["rows_skipped"] = dict(skipped)
     warning_notes = [note for note in plan_notes if note not in informational]
     if not checks:
         # The plan's own first note is the reason where it has one (no compiled
@@ -1880,6 +2089,10 @@ def _row_population(
         measured.absent,
         measured.deferred,
     )
+    if evidence is not None:
+        evidence["rows_status"] = verify_mod.row_population_status(
+            checks, measured.counts, measured.absent, measured.deferred
+        )
     warnings = warning_notes + measured.notes + finding_notes
     return findings, warnings, informational, None, measured.offer
 

@@ -111,6 +111,64 @@ class Document(str, Enum):
     MUTATIONS = "mutations"
 
 
+class LockScope(str, Enum):
+    """How far a store's spend lock reaches: the one thing it certifies.
+
+    Every store declares one as a ``lock_scope`` class attribute, and the
+    conformance suite fails a store that declares none. It describes the
+    :class:`SpendLock` alone: the cumulative ceiling (``budget.session_ceiling``)
+    binds among the commands that share the store's ledger *and* its lock, so it
+    binds within this reach and no further. Two commands outside it can each be
+    admitted against the same headroom.
+
+    - ``none``: the store has no spend lock. The ceiling is advisory, and every
+      billed command already warns so.
+    - ``process``: threads of one process (:class:`~.memory.MemoryStore`).
+    - ``host``: every process on one machine that opens the same files
+      (:class:`~.filesystem.FilesystemStore`, :class:`~.sqlite.SqliteStore`). A
+      network filesystem gives no stronger promise, since its file locking is
+      not one dex can rely on.
+    - ``shared``: every process on every host that reaches the store's backend
+      (a lock held by a database server, for example). No shipped store
+      declares it.
+
+    The cumulative ceiling is an agent-session guard: it stops a loop of
+    commands from spending past a day's limit. ``host`` covers the shapes an
+    agent session has, the CLI and an orchestrator run in development on the
+    same machine, because they all share one `.dex/`.
+    """
+
+    NONE = "none"
+    PROCESS = "process"
+    HOST = "host"
+    SHARED = "shared"
+
+
+def lock_scope_of(store: object) -> LockScope | None:
+    """The reach ``store`` declares for its spend lock, or ``None`` when unknown.
+
+    Unknown covers three cases, and all of them read as "nothing is promised":
+    no ``lock_scope`` attribute (a backend written before the declaration
+    existed), a value that is not a :class:`LockScope`, and a reach beyond
+    ``none`` claimed by a store with no callable ``spend_lock``, which is a
+    claim nothing backs.
+
+    A declared attribute rather than a protocol member, deliberately: the tiers
+    are ``runtime_checkable``, so adding a member would make every store written
+    before it fail ``isinstance`` and stop being selectable. The conformance
+    suite is what requires it.
+    """
+
+    declared = getattr(store, "lock_scope", None)
+    try:
+        scope = LockScope(declared)
+    except ValueError:
+        return None
+    if scope is not LockScope.NONE and not callable(getattr(store, "spend_lock", None)):
+        return None
+    return scope
+
+
 @runtime_checkable
 class ExploreStore(Protocol):
     """The state an exploring, profiling, querying host needs, and nothing more.
@@ -148,6 +206,12 @@ class ExploreStore(Protocol):
     **A stored ``schema_version`` is not the store's to police.** Documents carry
     one and the engine reads it (the query firewall degrades on an old cache);
     a backend loads what it was given and lets the engine decide.
+
+    **Declare how far your spend lock reaches** as a ``lock_scope`` class
+    attribute holding a :class:`LockScope` (``none`` when there is no lock). It
+    is not a member of this protocol, so a store without it still satisfies the
+    tier, but the conformance suite fails it and :func:`lock_scope_of` reports
+    its reach as unknown.
     """
 
     # --- documents ------------------------------------------------------------
@@ -266,7 +330,9 @@ class ExploreStore(Protocol):
         it and it errs permissive, so a host federating state per user should key
         stores exactly as it keys principals, and a host that splits stores for
         another reason (one per repo root, say) should know it has split the
-        budget too.
+        budget too. Within one store, the ceiling binds as far as its spend lock
+        reaches and no further: that reach is the store's ``lock_scope``
+        (:class:`LockScope`).
 
         A malformed ledger entry is skipped rather than raised on. This is the
         opposite policy from :meth:`load_cache`, deliberately: an unreadable
@@ -403,6 +469,12 @@ class SpendLock(Protocol):
     Raise the builtin :class:`TimeoutError` when ``timeout`` elapses. The gate
     turns that into a named refusal carrying the cost; the builtin is what the
     protocol asks for so a backend needs no import from dex to satisfy it.
+
+    **Say how far it reaches.** A lock that excludes two threads says nothing
+    about two processes, and one that excludes two processes on a machine says
+    nothing about two machines. Declare the reach as ``lock_scope``
+    (:class:`LockScope`): the store's own claim, which the conformance suite
+    holds to having a lock behind it.
     """
 
     def spend_lock(self, *, timeout: float = 30.0) -> AbstractContextManager[None]:

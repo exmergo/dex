@@ -130,8 +130,13 @@ the project edits, migrations and dev builds described below.
    change is still open: `data.completion.unverified` names each model and
    reason (`comparison_not_run`, `comparison_contradicted`,
    `undeclared_population_change`, `introduced_high_finding`,
-   `unattributed_high_finding`, `downstream_population_changed`). It is not
-   done.
+   `unattributed_high_finding`, `downstream_population_changed`,
+   `orchestration_disagrees`, `orchestration_not_built`). It is not done.
+   A plan that touched orchestration builds through Dagster in the component's
+   `dev_build` mode on the dev target: `data.completion.orchestration` holds
+   each selected model as Dagster and dbt ran it (`built`, `skipped`,
+   `failed`, `not_run`, `not_an_asset`, `disagrees`) with the blocking checks
+   that failed; a `skipped` child of a failed blocking check is not built.
    `data.verification.introduced` lists the findings this plan introduced,
    judged against the last `--verify` build before it was applied, and they
    lead `findings`; an `existing` finding predates the plan, an `unattributed`
@@ -475,7 +480,9 @@ reads Elementary's tables over the newest 20 invocations (`--invocations <n>`
 widens it) and dbt's last run results, and folds them into incidents. Read
 `data.sources` first: each source is `read`, `missing` or `refused` with a
 reason code, and an empty `incidents` list means no failure only where a source
-reads `read`. Relay `first_observed: unknown` as an unknown start, never as
+reads `read`, and only where no note names a test a failed parent left
+unobserved; relay such a note's failed node and run. Relay
+`first_observed: unknown` as an unknown start, never as
 the first run read. A source `refused` for `outside_allowlist` names the
 `dex config set` that would add the schema; that change is the person's, under
 the same rules as any config change. On a metered connector the read is priced
@@ -493,14 +500,19 @@ retyped source column, or rows that landed after the run read them,
 start), the project (a model the range changed, judged by `maintain verify`), a
 package (a version `package-lock.yml` moved), a seed (its file hash) and the
 schedule (a parent model built after its child, from Elementary's build times);
-relay each `not_checked` reason, such as `unpinned`, `no_measured_before` or
-`no_capture_time`, as what the evidence could not show. A late source's repair
+relay each `not_checked` reason, such as `unpinned`, `no_measured_before`,
+`no_capture_time` or `skipped_by_failed_parent` (kind `parent_build_failed`:
+the latest build skipped the test, with the failed node under
+`evidence.caused_by` and the run under `evidence.run`), as what the evidence
+could not show. A late source's repair
 is a rebuild once the rows have landed, and the incident read again; where the
 delay recurs, suggest a declared `freshness.deadline` or a later schedule,
 which is the orchestrator's change and not a project file. `snapshots.series: none` means no baseline was committed, so a
 confirmed cause is present now and when it entered the break is unseen. The
 repair in `next_steps` is a `transform` plan for the transform workflow to
-author; diagnosis writes nothing.
+author; diagnosis writes nothing. Each step also carries a `code` naming the
+repair (`keep_one_row_per_key`, `verify_changed_models`, ...), which is what a
+Dagster asset's `dex_diagnosis` entry holds in place of the command.
 
 Per-axis fields and finding codes are in
 `${CLAUDE_SKILL_DIR}/references/axes.md`. Read it when a finding's code or field
