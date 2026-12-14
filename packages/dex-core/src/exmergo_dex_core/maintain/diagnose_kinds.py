@@ -25,6 +25,7 @@ Read-only: nothing here writes to the warehouse, the project or ``.dex/``.
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -347,8 +348,6 @@ def _moved_since(
     engine: DexEngine, history: Any, through: str | None, files: Sequence[str]
 ) -> list[str]:
     """The files that read otherwise in the working tree than at ``through``."""
-
-    from pathlib import Path
 
     from ..errors import DexError
 
@@ -773,7 +772,13 @@ def run_arrival(
         work.candidates.append(candidate)
         if candidate.status == "confirmed":
             work.next_steps.append(
-                _arrival_step(candidate, work, schedule, probe.source)
+                _arrival_step(
+                    candidate,
+                    work,
+                    schedule,
+                    probe.source,
+                    observation=engine.config.orchestration.observation.enabled,
+                )
             )
 
 
@@ -861,49 +866,55 @@ def _schedule_step(
     parent = str(candidate.evidence.get("parent") or "")
     child = str(candidate.evidence.get("child") or "")
     reread = f"dex maintain incidents {child}"
+    step: dict[str, Any] = {
+        "code": "order_parent_before_child",
+        "model": child,
+        "parent": parent,
+        "command": reread,
+    }
+    order = (
+        f"order the jobs so {parent} is built before {child} (or build both in "
+        "one invocation), then read the incident again"
+    )
     if schedule is None:
-        return {
-            "code": "order_parent_before_child",
-            "model": child,
-            "parent": parent,
-            "command": reread,
-            "purpose": (
-                f"the schedule built {parent} after {child}: order the jobs so "
-                f"{parent} is built before {child} (or build both in one "
-                "invocation), then read the incident again; the orchestrator's "
-                "schedule is not a project file, so diagnosis writes nothing"
-            ),
-        }
+        step["purpose"] = (
+            f"the schedule built {parent} after {child}: {order}; the "
+            "orchestrator's schedule is not a project file, so diagnosis writes "
+            "nothing"
+        )
+        return step
     if schedule.file is None:
-        return {
-            "code": "order_parent_before_child",
-            "model": child,
-            "parent": parent,
-            "command": reread,
-            "purpose": (
-                f"the schedule built {parent} after {child}, and {schedule.path} "
-                "does not load, so no schedule edit is named: repair the file "
-                f"through transform so {parent} is built before {child}, then read "
-                "the incident again"
-            ),
-        }
+        step["purpose"] = (
+            f"the schedule built {parent} after {child}, and {schedule.problem}, "
+            f"so no schedule edit is named: {order}, through transform"
+        )
+        return step
     models = {e.name: e for e in schedule.file.models()}
     above, below = models.get(parent), models.get(child)
+    step["entry"] = _where(schedule, below)
+    kept = _kept_policy(above)
     follows = (
         above is None
         or above.trigger == "none"
         or (above.trigger == "on_cron" and _evidence_kind(above) != "declaration")
     )
-    if follows and below is not None and below.trigger in ("on_cron", "downstream"):
+    if (
+        follows
+        and kept is not None
+        and below is not None
+        and below.trigger in ("on_cron", "downstream")
+    ):
         from ..orchestration_derivation import Entry
 
         entry = Entry(
             kind="model",
             name=parent,
             trigger="downstream",
+            freshness=kept[0],
+            partitions=kept[1],
             evidence=(("kind", "consumer"),),
         )
-        edits = _edits(schedule, entry)
+        edits, why = _edits(schedule, entry)
         if edits is not None:
             return {
                 "code": "schedule_parent_downstream",
@@ -917,33 +928,35 @@ def _schedule_step(
                 "edits": edits,
                 "purpose": (
                     f"the schedule built {parent} after {child}: this edit to "
-                    f"{schedule.path} gives {parent} the trigger `downstream`, so "
+                    f"{schedule.path} gives {parent} the trigger `downstream` "
+                    "(keeping its partitions and any freshness window), so "
                     f"{child}'s run requests {parent} and builds it first. Pipe "
                     "this step's `edits` to the command, review and apply the "
                     f"plan, then read the incident again with `{reread}`; "
                     "diagnosis writes nothing"
                 ),
             }
-    how = (
-        f"{parent} is triggered `{above.trigger}`"
-        if above is not None
-        else f"{parent} has no entry"
+        step["purpose"] = (
+            f"the schedule built {parent} after {child}; making {parent} "
+            f"`downstream` in {schedule.path} would order them, but the edit "
+            f"could not be written ({why}): make it by hand, through transform, "
+            f"or {order}"
+        )
+        return step
+    if above is not None and kept is None:
+        how = f"{parent} carries a materialized_by deadline, which needs its own cron"
+    elif above is not None:
+        how = f"{parent} is {_trigger_of(above)}"
+    else:
+        how = f"{parent} has no entry"
+    step["purpose"] = (
+        f"the schedule built {parent} after {child}, and {schedule.path} names "
+        f"no edit that moves {child} behind it ({how}, {child} is "
+        f"{_trigger_of(below)}): the run that built {child} first was not one "
+        f"this schedule orders, so find what started it, {order}; diagnosis "
+        "writes nothing"
     )
-    return {
-        "code": "order_parent_before_child",
-        "model": child,
-        "parent": parent,
-        "entry": _where(schedule, below),
-        "command": reread,
-        "purpose": (
-            f"the schedule built {parent} after {child}, and {schedule.path} names "
-            f"no edit that moves {child} behind it ({how}, {child} is "
-            f"{_trigger_of(below)}): the run that built {child} first was not one "
-            f"this schedule orders, so find what started it, build {parent} "
-            f"before {child}, then read the incident again; diagnosis writes "
-            "nothing"
-        ),
-    }
+    return step
 
 
 def _arrival_step(
@@ -951,6 +964,7 @@ def _arrival_step(
     work: KindWork,
     schedule: ScheduleRead | None = None,
     source: str | None = None,
+    observation: bool = True,
 ) -> dict[str, Any]:
     evidence = candidate.evidence
     late = evidence.get("late_rows")
@@ -973,31 +987,47 @@ def _arrival_step(
         f"the loader delivered {late} row(s) of {candidate.relation} after the "
         f"run that read it started"
     )
+    later = (
+        f"declare a freshness.deadline on {event} so the next late delivery is "
+        f"caught when it happens, or schedule {model} later"
+    )
+
+    def unnamed(why: str) -> dict[str, Any]:
+        step["purpose"] = (
+            f"{landed}: once they have landed, rebuild {model} and read the "
+            f"incident again. No schedule edit is named ({why}): if the delay "
+            f"recurs, {later}, through transform"
+        )
+        return step
+
     if schedule is None:
         step["purpose"] = (
             f"{landed}: once they have landed, rebuild {model} and read the "
-            "incident again. If the delay recurs, declare a freshness.deadline on "
-            f"{event} so the next late delivery is caught when it happens, or "
-            "schedule the run later; the orchestrator's schedule is not a project "
-            "file, so diagnosis writes nothing"
+            f"incident again. If the delay recurs, {later}; the orchestrator's "
+            "schedule is not a project file, so diagnosis writes nothing"
         )
         return step
-    if schedule.file is None or source is None:
-        why = (
-            f"{schedule.path} does not load"
-            if schedule.file is None
-            else f"{candidate.relation} is no source the schedule can name"
-        )
-        step["purpose"] = (
-            f"{landed}: once they have landed, rebuild {model} and read the "
-            f"incident again. {why}, so no schedule edit is named: if the delay "
-            f"recurs, declare a freshness.deadline on {event}, or schedule "
-            f"{model} later, through transform"
-        )
-        return step
+    if schedule.file is None:
+        return unnamed(str(schedule.problem))
+    if source is None:
+        return unnamed(f"{candidate.relation} is no source the schedule can name")
     entries = {e.name: e for e in schedule.file.sources()}
     observed = entries.get(source)
-    if (observed is None or observed.trigger != "observation") and capture:
+    consumer = {e.name: e for e in schedule.file.models()}.get(model)
+    if observed is not None and observed.trigger == "observation":
+        reason = (
+            f"{source} is already observed in {schedule.path}, so the run saw an "
+            "update before the delivery was whole"
+        )
+    elif not observation:
+        reason = (
+            f"orchestration.observation.enabled is false, so the component "
+            f"observes no source and observing {source} would not make the run "
+            "wait for it"
+        )
+    elif not capture:
+        return unnamed(f"{source} has no capture column to observe")
+    else:
         from ..orchestration_derivation import Entry
 
         basis = (
@@ -1016,31 +1046,31 @@ def _arrival_step(
             probe=(("rung", "scan"), ("column", str(capture))),
             evidence=basis,
         )
-        edits = _edits(schedule, entry)
-        if edits is not None:
-            return {
-                "code": "observe_late_source",
-                "relation": candidate.relation or "",
-                "model": model,
-                "source": source,
-                "entry": _where(schedule, observed),
-                "command": (
-                    f'dex transform plan "observe {source} so {model} waits for its '
-                    'rows (diagnose: source_arrived_late)" --edits-file -'
-                ),
-                "edits": edits,
-                "purpose": (
-                    f"{landed}: this edit to {schedule.path} observes {source} on "
-                    f"{capture}, so a run on a cron waits for the source to update "
-                    "after its tick instead of reading it before the rows land. "
-                    "The probe scans the column; the plan prices it per day under "
-                    "data.orchestration.probe_cost. Pipe this step's `edits` to "
-                    "the command, review and apply the plan, rebuild "
-                    f"{model} once the rows have landed, then read the incident "
-                    f"again with `{reread}`; diagnosis writes nothing"
-                ),
-            }
-    consumer = {e.name: e for e in schedule.file.models()}.get(model)
+        edits, why = _edits(schedule, entry)
+        if edits is None:
+            return unnamed(f"observing {source} could not be written as an edit: {why}")
+        return {
+            "code": "observe_late_source",
+            "relation": candidate.relation or "",
+            "model": model,
+            "source": source,
+            "entry": _where(schedule, observed),
+            "command": (
+                f'dex transform plan "observe {source} so {model} waits for its '
+                'rows (diagnose: source_arrived_late)" --edits-file -'
+            ),
+            "edits": edits,
+            "purpose": (
+                f"{landed}: this edit to {schedule.path} observes {source} on "
+                f"{capture}, so a run on a cron waits for the source to update "
+                "after its tick instead of reading it before the rows land. "
+                "The probe scans the column; the plan prices it per day under "
+                "data.orchestration.probe_cost. Pipe this step's `edits` to "
+                "the command, review and apply the plan, rebuild "
+                f"{model} once the rows have landed, then read the incident "
+                f"again with `{reread}`; diagnosis writes nothing"
+            ),
+        }
     return {
         "code": "schedule_after_arrival",
         "relation": candidate.relation or "",
@@ -1052,13 +1082,12 @@ def _arrival_step(
             'source_arrived_late)" --edits-file <file>'
         ),
         "purpose": (
-            f"{landed}, and {source} is already observed in {schedule.path}, so "
-            f"the run saw an update before the delivery was whole ({model} is "
-            f"{_trigger_of(consumer)}). Either give {model}'s entry a later cron "
-            f"(an orchestration_yml edit), or declare a freshness.deadline on "
-            f"{event} so the plan derives the trigger: the time is yours to "
-            f"choose. Rebuild {model} once the rows have landed, then read the "
-            f"incident again with `{reread}`; diagnosis writes nothing"
+            f"{landed}, and {reason} ({model} is {_trigger_of(consumer)}). Either "
+            f"give {model}'s entry a later cron (an orchestration_yml edit), or "
+            f"declare a freshness.deadline on {event} so the plan derives the "
+            "trigger: the time is yours to choose. Rebuild "
+            f"{model} once the rows have landed, then read the incident again "
+            f"with `{reread}`; diagnosis writes nothing"
         ),
     }
 
@@ -1069,56 +1098,146 @@ def _arrival_step(
 @dataclass(frozen=True)
 class ScheduleRead:
     """``dex_schedule.yml`` as the repair steps read it: its repository-relative
-    path, its text, and what it holds (``None`` where it does not load)."""
+    path, its text, and what it holds. ``file`` is ``None`` where it cannot be
+    used, and ``problem`` then says why."""
 
     path: str
     text: str
     file: Any
+    problem: str | None = None
 
 
 def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
-    """The configured orchestration project's schedule file, or ``None`` where
-    orchestration is off or the file does not exist: a repair step then keeps
+    """The configured orchestration project's schedule file, read through the
+    surface an ``orchestration_yml`` edit is written through, so a path the
+    plan would refuse (a symbolic link, a junction) is not read either. ``None``
+    where orchestration is off or there is no file: a repair step then keeps
     the wording that names no project file."""
 
     from ..orchestration_schedule import SCHEDULE_FILE, ScheduleFileError, load_schedule
+    from ..transform.orchestration_edits import orchestration_surface
+    from ..transform.plans import PlanError
 
-    orchestration = engine.config.orchestration
-    if not orchestration.enabled or engine.repo_root is None:
+    if engine.repo_root is None or not engine.config.orchestration.enabled:
         return None
-    folder = str(orchestration.path)
-    path = Path(engine.repo_root) / folder / SCHEDULE_FILE
-    if not path.is_file():
+    surface = orchestration_surface(engine.config, engine.repo_root)
+    if surface is None:
         return None
-    relative = posixpath.normpath(f"{folder.rstrip('/')}/{SCHEDULE_FILE}")
+    folder = str(surface.path).rstrip("/")
+    relative = posixpath.normpath(f"{folder}/{SCHEDULE_FILE}")
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ScheduleRead(relative, "", None)
+        current = surface.read(relative)
+    except PlanError:
+        return ScheduleRead(
+            relative,
+            "",
+            None,
+            f"{relative} is not a file an orchestration_yml edit writes (a link, "
+            "or a path outside orchestration.path)",
+        )
+    except OSError:
+        return ScheduleRead(relative, "", None, f"{relative} could not be read")
+    if current is None:
+        return None
     try:
-        return ScheduleRead(relative, text, load_schedule(text))
+        return ScheduleRead(relative, current.content, load_schedule(current.content))
     except ScheduleFileError:
-        return ScheduleRead(relative, text, None)
+        return ScheduleRead(
+            relative, current.content, None, f"{relative} does not load"
+        )
 
 
-def _edits(schedule: ScheduleRead, entry: Any) -> dict[str, Any] | None:
+#: A comment naming a credential (``# token: ...``, ``# password=...``), and a
+#: long run of key-shaped characters with letters and digits in a comment.
+_COMMENT_KEY = re.compile(r"([A-Za-z_][\w.-]*)\s*[:=]")
+_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+
+
+def _holds_credential(text: str) -> bool:
+    """Whether a comment in ``text`` reads as holding a credential. The
+    payload repeats the whole file, so such a file is never repeated: the
+    schedule's own keys hold names, crons and zones only, and a credential
+    could ride only in a comment."""
+
+    from ..envelope import secret_like
+
+    for line in text.splitlines():
+        if "#" not in line:
+            continue
+        comment = line.split("#", 1)[1]
+        if any(secret_like(name) for name in _COMMENT_KEY.findall(comment)):
+            return True
+        for run in _TOKEN.findall(comment):
+            if any(c.isdigit() for c in run) and any(c.isalpha() for c in run):
+                return True
+    return False
+
+
+def _edits(schedule: ScheduleRead, entry: Any) -> tuple[dict[str, Any] | None, str]:
     """The ``--edits-file`` payload writing ``entry`` into the schedule, every
-    other byte kept, or ``None`` where it cannot be spliced, changes nothing,
-    or would not load."""
+    other byte kept, or ``None`` and why it is not named: the splice refuses
+    the file, the entry already reads so, the result would not load, or the
+    file holds what reads as a credential."""
 
     from ..orchestration_schedule import ScheduleFileError, load_schedule
     from ..transform.orchestration_schedule_plan import rewrite_entry
 
+    if _holds_credential(schedule.text):
+        return None, (
+            f"a comment in {schedule.path} reads as holding a credential, so its "
+            "text is not repeated"
+        )
     text, why = rewrite_entry(schedule.text, schedule.file, entry)
-    if why is not None or text == schedule.text:
-        return None
+    if why is not None:
+        return None, why
+    if text == schedule.text:
+        return None, f"the entry already reads so in {schedule.path}"
     try:
         load_schedule(text)
     except ScheduleFileError:
-        return None
+        return None, "the edited file would not load"
     return {
         "edits": [{"path": schedule.path, "kind": "orchestration_yml", "content": text}]
-    }
+    }, ""
+
+
+def _kept_policy(
+    entry: Any,
+) -> (
+    tuple[tuple[tuple[str, str], ...] | None, tuple[tuple[str, str], ...] | None] | None
+):
+    """The freshness and partitions a ``downstream`` entry keeps from ``entry``,
+    in the file's own form, or ``None`` where it cannot keep them: a
+    ``materialized_by`` deadline reads its cron in the entry's zone, and a
+    ``downstream`` entry takes no zone."""
+
+    if entry is None:
+        return None, None
+    if entry.freshness is not None and entry.freshness.kind == "materialized_by":
+        return None
+    raw = _raw_entry(entry.text)
+
+    def pairs(key: str) -> tuple[tuple[str, str], ...] | None:
+        value = raw.get(key)
+        if not isinstance(value, dict):
+            return None
+        return tuple((str(k), str(v)) for k, v in value.items())
+
+    return pairs("freshness"), pairs("partitions")
+
+
+def _raw_entry(text: str) -> dict[str, Any]:
+    import textwrap
+
+    import yaml
+
+    try:
+        loaded = yaml.safe_load(textwrap.dedent(text))
+    except yaml.YAMLError:
+        return {}
+    if isinstance(loaded, list) and loaded:
+        loaded = loaded[0]
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def _evidence_kind(entry: Any) -> str | None:

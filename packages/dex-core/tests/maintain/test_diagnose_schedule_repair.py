@@ -279,7 +279,7 @@ def test_a_parent_whose_cron_is_declared_keeps_its_trigger(tmp_path: Path):
 
     assert "edits" not in step
     assert f"{SCHEDULE} names no edit" in step["purpose"]
-    assert "dim_status is triggered `on_cron`" in step["purpose"]
+    assert "dim_status is triggered on_cron 50 * * * * (UTC)" in step["purpose"]
     assert step["command"] == "dex maintain incidents fct_orders"
 
 
@@ -303,3 +303,132 @@ def test_the_named_edit_carries_no_value_from_the_data(tmp_path: Path):
     # Names, crons and counts only: no order id, amount or timestamp.
     for value in ("order_id", "amount", "2026-"):
         assert value not in text
+
+
+# --- the review's cases ---------------------------------------------------------------
+
+
+def test_a_parent_made_downstream_keeps_its_partitions_and_freshness_window(
+    tmp_path: Path,
+):
+    root, warehouse = _build(tmp_path, Shop(builds=_split(parent_last=True)))
+    kept = SPLIT_SCHEDULE.replace(
+        '    cron: "50 * * * *"\n    tz: UTC\n    evidence: {kind: default}\n',
+        '    cron: "50 * * * *"\n    tz: UTC\n'
+        "    freshness:\n      kind: materialized_within\n      fail_window: 6h\n"
+        '    partitions: {grain: day, start: "2026-01-01", column: updated_at}\n'
+        "    evidence: {kind: default}\n",
+    )
+    assert kept != SPLIT_SCHEDULE
+    _orchestrate(root, warehouse, kept)
+    [step] = _steps(_one(_diagnose(root, warehouse)), "schedule_parent_downstream")
+    parent = {e.name: e for e in load_schedule(_edited(step)).models()}["dim_status"]
+
+    assert parent.trigger == "downstream"
+    assert (parent.cron, parent.tz) == (None, None)
+    assert parent.freshness is not None
+    assert parent.freshness.kind == "materialized_within"
+    assert parent.freshness.fail_window == 6 * 3600
+    assert parent.partitions is not None
+    assert (parent.partitions.grain, parent.partitions.column) == ("day", "updated_at")
+
+
+def test_a_parent_with_a_deadline_policy_is_not_made_downstream(tmp_path: Path):
+    root, warehouse = _build(tmp_path, Shop(builds=_split(parent_last=True)))
+    deadline = SPLIT_SCHEDULE.replace(
+        '    cron: "50 * * * *"\n    tz: UTC\n    evidence: {kind: default}\n',
+        '    cron: "50 * * * *"\n    tz: UTC\n'
+        "    freshness:\n      kind: materialized_by\n"
+        '      deadline_cron: "0 7 * * *"\n      lower_bound_delta: 2h\n'
+        "    evidence: {kind: default}\n",
+    )
+    _orchestrate(root, warehouse, deadline)
+    diagnosis = _one(_diagnose(root, warehouse))
+    [step] = _steps(diagnosis, "order_parent_before_child")
+
+    assert "edits" not in step
+    assert "materialized_by deadline" in step["purpose"]
+    assert not _steps(diagnosis, "schedule_parent_downstream")
+
+
+def test_a_flow_style_parent_entry_says_the_edit_could_not_be_written(
+    tmp_path: Path,
+):
+    root, warehouse = _build(tmp_path, Shop(builds=_split(parent_last=True)))
+    flow = SPLIT_SCHEDULE.replace(
+        '  - model: dim_status\n    trigger: on_cron\n    cron: "50 * * * *"\n'
+        "    tz: UTC\n    evidence: {kind: default}\n",
+        "  - {model: dim_status, trigger: none}\n",
+    )
+    assert flow != SPLIT_SCHEDULE
+    _orchestrate(root, warehouse, flow)
+    [step] = _steps(_one(_diagnose(root, warehouse)), "order_parent_before_child")
+
+    assert "edits" not in step
+    assert "could not be written" in step["purpose"]
+    assert "flow mapping" in step["purpose"]
+    assert "not one this schedule orders" not in step["purpose"]
+
+
+def test_with_observation_off_no_observation_edit_is_named(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    _orchestrate(root, warehouse, ARRIVAL_SCHEDULE)
+    config = root / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text(encoding="utf-8") + "  observation:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    diagnosis = _one(_diagnose(root, warehouse))
+    [step] = _steps(diagnosis, "schedule_after_arrival")
+
+    assert "edits" not in step
+    assert "orchestration.observation.enabled is false" in step["purpose"]
+    assert "later cron" in step["purpose"]
+    assert not _steps(diagnosis, "observe_late_source")
+
+
+def test_an_observation_edit_that_cannot_be_spliced_keeps_the_reread_step(
+    tmp_path: Path,
+):
+    root, warehouse = _arrive(tmp_path, "late")
+    flow = (
+        "version: 1\n"
+        'entries: [{model: fct_orders, trigger: on_cron, cron: "0 * * * *", '
+        "tz: UTC}]\n"
+    )
+    _orchestrate(root, warehouse, flow)
+    diagnosis = _one(_diagnose(root, warehouse))
+    [step] = _steps(diagnosis, "reread_after_late_rows")
+
+    assert "edits" not in step
+    assert "could not be written as an edit" in step["purpose"]
+    assert not _steps(diagnosis, "schedule_after_arrival")
+
+
+def test_a_schedule_reached_through_a_link_is_not_read(tmp_path: Path):
+    root, warehouse = _arrive(tmp_path, "late")
+    _orchestrate(root, warehouse, None)
+    outside = tmp_path / "elsewhere.yml"
+    outside.write_text(ARRIVAL_SCHEDULE, encoding="utf-8")
+    try:
+        (root / SCHEDULE).symlink_to(outside)
+    except OSError:
+        pytest.skip("this platform does not let the test create a symbolic link")
+    [step] = _steps(_one(_diagnose(root, warehouse)), "reread_after_late_rows")
+
+    assert "edits" not in step
+    assert "is not a file an orchestration_yml edit writes" in step["purpose"]
+
+
+def test_a_schedule_whose_comment_holds_a_credential_is_not_repeated(
+    tmp_path: Path,
+):
+    root, warehouse = _arrive(tmp_path, "late")
+    secret = "# api_token: abcd1234efgh5678ijkl9012mnop3456qrst\n"  # noqa: S105 - a fake token the check must withhold
+    _orchestrate(root, warehouse, secret + ARRIVAL_SCHEDULE)
+    data = _diagnose(root, warehouse)
+    [step] = _steps(_one(data), "reread_after_late_rows")
+
+    assert "edits" not in step
+    assert "reads as holding a credential" in step["purpose"]
+    assert "abcd1234" not in json.dumps(data)
