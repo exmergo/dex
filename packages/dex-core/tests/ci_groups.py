@@ -445,9 +445,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # Replaying a partition with the window rewrite (#1739): each test builds
     # its own variant, so the file is cut by test (198s whole on a Windows
     # workstation, not yet timed in CI).
-    "orchestration-partition-window": (
-        f"{_O}test_partition_window_replay.py",
-    ),
+    "orchestration-partition-window": (f"{_O}test_partition_window_replay.py",),
     "orchestration-partition-window-b": _cut(
         f"{_O}test_partition_window_replay.py",
         "test_a_day_run_twice_under_append_holds_its_rows_twice",

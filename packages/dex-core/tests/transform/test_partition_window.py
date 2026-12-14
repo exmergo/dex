@@ -320,7 +320,10 @@ def test_crlf_does_not_fool_the_check_either_way():
     # A changed fallback is refused whatever the line endings.
     tampered = rewritten.replace("loaded_at > (", "loaded_at >= (")
     assert "fallback" in (pw.check_rewrite(crlf, tampered) or "")
-    # A carriage return inside a line is a change, not a line ending.
+    # A lone CR is a line ending too, as the project reads a file...
+    cr = MODEL.replace("\n", "\r")
+    assert pw.check_rewrite(cr, _rewrite(cr).replace("\r", "\n")) is None
+    # ...and one where the branch had a space is still a change.
     split = rewritten.replace("loaded_at > (", "loaded_at >\r(")
     assert "fallback" in (pw.check_rewrite(crlf, split) or "")
 

@@ -636,7 +636,10 @@ def rewrite(sql: str, model: str, column: str) -> str:
 
 
 def _lf(text: str) -> str:
-    return text.replace("\r\n", "\n")
+    """``text`` with its line endings read as Python's universal newlines
+    read a model file, as the project view does: CRLF and a lone CR are LF."""
+
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def check_rewrite(original: str, rewritten: str) -> str | None:
@@ -645,7 +648,7 @@ def check_rewrite(original: str, rewritten: str) -> str | None:
     The fallback arm must be the original branch verbatim, the text between the
     outer tags and the inner block whitespace at most, and every byte of the
     full build (outside the branch, the branch's own tags, an ``{% else %}``
-    and its body) unchanged. CRLF and LF are one line ending.
+    and its body) unchanged. CRLF, a lone CR and LF are one line ending.
     """
 
     block = flat_block(original)
