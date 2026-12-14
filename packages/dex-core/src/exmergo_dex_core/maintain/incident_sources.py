@@ -1445,6 +1445,7 @@ def _dagster(
             "unmapped": built.unmapped,
             "ambiguous": built.ambiguous,
             "superseded": built.superseded,
+            "dex_checks": built.dex_checks,
             "graph": graph_status,
         },
         observations=built.observations,
