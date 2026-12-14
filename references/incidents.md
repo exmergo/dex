@@ -723,8 +723,34 @@ and takes each open incident to a cause, or to none.
   incident read again once the jobs are reordered, and for a late source the
   incident read again after a rebuild once the rows have landed, with a
   declared `freshness.deadline` on the event column, or a later schedule, where
-  the delay recurs (an orchestrator's schedule is not a project file). Nothing
-  here writes it.
+  the delay recurs. Nothing here writes it.
+- **A schedule repair is a plan** (#1735). Where `orchestration.vendor` is set
+  and the orchestration project holds a `dex_schedule.yml` that loads, the
+  schedule is a project file, so those two steps name the `transform plan` that
+  repairs it, its `--edits-file -` payload under the step's `edits` (one
+  `orchestration_yml` edit rewriting the one entry the repair moves, every
+  other byte of the file kept) and the entry under `entry` (`path:line`, or
+  the path for an entry the file does not hold yet):
+  - `built_before_parent`: `schedule_parent_downstream`, where the parent has
+    no entry, is triggered `none`, or runs on a cron no declaration set
+    (evidence other than `declaration`) and the child is triggered `on_cron`
+    or `downstream`. The parent's entry becomes `downstream`, so the child's
+    run requests the parent and builds it first. A parent whose cron a
+    declaration set, or one already `downstream`, keeps its trigger: the step
+    stays `order_parent_before_child`, saying the schedule names no edit and
+    the run that built the child first was not one it orders.
+  - `source_arrived_late`: `observe_late_source`, where the source has no
+    `observation` entry. The entry observes it with a `scan` probe on the
+    capture column, so a run on a cron waits for the source to update after
+    its tick, and the plan prices the probe under
+    `data.orchestration.probe_cost`. A source already observed gets
+    `schedule_after_arrival`, which names the consumer's entry and the two
+    remaining routes, a later cron or a declared `freshness.deadline`, with no
+    payload: the time is the person's to choose.
+
+  With no orchestration, no schedule file, a file that does not load (named in
+  the step), or an edit the splice cannot write (a flow-style entry), the
+  steps keep the wording that names no edit.
 - **Who reads it.** Beside the cause, `semantic_readers` (#1478) names the
   semantic-layer objects that read the failing test's columns: the model and
   columns come from the test's node in the manifest (a uniqueness test's

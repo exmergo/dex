@@ -378,7 +378,7 @@ class DiagnoseResult(Result):
     window: dict[str, Any] = Field(default_factory=dict)
     price: dict[str, Any] | None = None
     scope: dict[str, Any] | None = None
-    next_steps: list[dict[str, str]] = Field(default_factory=list)
+    next_steps: list[dict[str, Any]] = Field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
