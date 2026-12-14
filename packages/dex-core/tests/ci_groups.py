@@ -40,6 +40,7 @@ _INPUTS = f"{_O}test_build_through_dagster_inputs.py"
 _COMPONENT = f"{_O}test_component.py"
 _SCHEDULED = f"{_O}test_scheduled_checks.py"
 _LOAD_CHECK = f"{_O}test_plan_load_check.py"
+_BY_TAG = f"{_O}test_exclude_by_tag.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
@@ -384,6 +385,48 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_an_ejected_location_loads_and_is_not_compared",
         "test_the_same_component_on_its_own_target_loads",
         "test_the_same_project_with_no_package_installed_is_refused_naming_it",
+    ),
+    # The tag exclude (#1886), not yet timed in ci.yml: cut by the module
+    # fixtures each test builds (a copy and a `dbt parse` each). The rest,
+    # materializations over `by_tag`, stays in the first group.
+    "orchestration-exclude-by-tag": (_BY_TAG,),
+    # Plans through a real load: each two `dg check defs` (the location as
+    # the plan leaves it, and as it stood) and the plan's own parse, so two
+    # to a group.
+    "orchestration-exclude-by-tag-b": _cut(
+        _BY_TAG,
+        "test_a_plan_adding_the_second_cadence_tag_is_refused_naming_the_test",
+        "test_the_standing_cases_are_noted_and_the_plan_goes_ahead",
+    ),
+    "orchestration-exclude-by-tag-e": _cut(
+        _BY_TAG,
+        "test_a_plan_tagging_a_model_dex_scheduled_is_refused_naming_it",
+        "test_the_same_model_already_tagged_is_noted_with_the_fallback",
+    ),
+    "orchestration-exclude-by-tag-f": _cut(
+        _BY_TAG,
+        "test_a_tag_moved_between_data_tests_folders_is_refused_where_it_makes_a_case",
+        "test_the_same_move_to_a_folder_holding_no_test_makes_no_case",
+    ),
+    "orchestration-exclude-by-tag-g": _cut(
+        _BY_TAG,
+        "test_a_case_new_on_the_components_target_is_refused_though_dev_had_it",
+        "test_a_case_standing_on_the_components_target_alone_stays_a_note",
+    ),
+    "orchestration-exclude-by-tag-c": _cut(  # the per-test form
+        _BY_TAG,
+        "test_the_per_test_form_over_200_still_runs_them_as_main_does",
+        "test_the_twins_on_the_per_test_form_leave_the_held_out_one_in",
+        "test_a_tagged_model_builds_with_its_own_tests_over_200",
+        "test_the_tag_exclude_on_a_tagged_model_would_drop_it_and_its_tests",
+        "test_on_the_per_test_form_the_same_case_is_logged_as_that_form_runs_it",
+    ),
+    "orchestration-exclude-by-tag-d": _cut(  # the configured variants
+        _BY_TAG,
+        "test_a_tag_a_test_inherits_reaches_its_node_tags_and_is_excluded",
+        "test_a_tagged_model_the_component_leaves_out_does_not_hold_the_tag_form",
+        "test_source_tests_made_checks_are_held_out_not_refused_cases",
+        "test_with_asset_checks_off_a_tagged_test_stays_where_dbt_runs_it",
     ),
     "orchestration-build-through": (f"{_O}test_build_through_dagster.py",),  # 152s
     "orchestration-runs": (  # 67s
