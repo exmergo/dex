@@ -36,6 +36,10 @@ It needs no network and no credentials, by construction:
 | ``owned`` | ``scheduled``, plus ``meta.owner`` owners and ``group_by_folder`` |
 | ``packaged`` | ``scheduled``, keeping the demo's package; ``install_deps`` unset |
 | ``cadenced`` | ``scheduled``, plus held-out tests, a stand-in monitor and a job |
+| ``partitioned`` | ``scheduled``, plus ``fct_shipments`` in daily partitions |
+| ``partitioned_cadenced`` | ``partitioned``, held-out tests on both kinds, a job |
+| ``partitioned_pooled`` | ``partitioned``, with a pool and tags on its ``op`` |
+| ``partitioned_table`` | ``partitioned``, with ``fct_shipments`` a table |
 
 The ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
@@ -59,7 +63,8 @@ two-process test (#1727) and the hostile-input test (#1743).
 Opt-in, like the Elementary fixture: set ``DEX_TEST_ORCHESTRATION=1`` and the tests
 marked :data:`requires_orchestration` run; without it they collect as skipped,
 naming the variable. Where it is set, a missing Dagster or dbt fails rather than
-skips, and CI fails any skip (``scripts/check_no_skips.py``).
+skips. CI sets it on ci.yml's test step and runs the tests in their own groups
+of ``tests/ci_groups.py``.
 """
 
 from __future__ import annotations
@@ -111,7 +116,7 @@ VERSIONED_MODEL = "dim_customers"
 VERSIONED_CONSUMER = "customer_count"
 
 #: How a rendered file can read the environment. A variant whose files do needs
-#: something set where it runs, which the fixture's CI job never has.
+#: something set where it runs, which CI never has.
 #: Recognized: dbt's ``env_var(``, a Dagster ``{{ env.X }}`` template, a shell
 #: ``${X}``, and Python's ``os.environ`` and ``getenv``. Anything else a variant
 #: reads it must name in ``secrets``.
@@ -135,7 +140,7 @@ class Variant:
     """One shape of the fixture: an edit over the base files, and what it needs.
 
     ``secrets`` names any environment variable a variant reads a credential
-    from. The fixture's CI job sets none, so a variant naming one is refused at
+    from. CI sets none, so a variant naming one is refused at
     collection rather than left to fail, or skip, where it runs.
     """
 
@@ -187,7 +192,7 @@ class OrchestrationFixture:
 
 
 class SecretVariantError(ValueError):
-    """A variant needs something the fixture's CI job does not have."""
+    """A variant needs something CI does not have."""
 
 
 # --- the base files --------------------------------------------------------------
@@ -713,6 +718,98 @@ def _cadenced(dbt: Files, orchestration: Files) -> None:
     orchestration[SCHEDULE] = SCHEDULE_TEXT + CADENCED_JOBS
 
 
+#: The ``partitioned`` variants' first partition (#1738).
+PARTITIONS_START = "2026-01-01"
+
+_PARTITIONED_ENTRY = f"""\
+  - model: {INCREMENTAL_MODEL}
+    trigger: downstream
+    partitions: {{grain: day, start: "{PARTITIONS_START}"}}
+    evidence: {{kind: consumer}}
+"""
+
+
+def _partitioned(dbt: Files, orchestration: Files) -> None:
+    """``scheduled``, plus ``fct_shipments`` incremental, declaring daily
+    partitions, with its schedule entry carrying them (#1738)."""
+
+    _dex_component(dbt, orchestration)
+    _incremental(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.yml"
+    document = yaml.safe_load(dbt[path])
+    (entry,) = document["models"]
+    entry["config"]["meta"]["dex"]["partitions"] = {
+        "grain": "day",
+        "start": PARTITIONS_START,
+    }
+    dbt[path] = "version: 2\n\n" + _dump(document)
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + _PARTITIONED_ENTRY
+
+
+def _partitioned_table(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with ``fct_shipments`` a table: the component refuses
+    to load the entry's partitions (#1738)."""
+
+    _partitioned(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    dbt[path] = (
+        dbt[path]
+        .replace(
+            "materialized='incremental', unique_key='shipment_id'",
+            "materialized='table'",
+        )
+        .replace(
+            "{% if is_incremental() %}\nwhere loaded_at > (select max(loaded_at) from "
+            "{{ this }})\n{% endif %}\n",
+            "",
+        )
+    )
+
+
+#: The ``partitioned_cadenced`` variant's held-out tests (#1738): one on the
+#: partitioned model, one on an unpartitioned model, and the job reaching both.
+PARTITIONED_SCHEDULED = "partitioned_scheduled"
+UNPARTITIONED_SCHEDULED = "unpartitioned_scheduled"
+
+
+def _partitioned_cadenced(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, plus a ``dex_scheduled`` test on ``fct_shipments`` and
+    one on ``stg_shipments``, and the scheduled-checks job (#1725) reaching
+    both: one job of checks over a partitioned and an unpartitioned asset."""
+
+    _partitioned(dbt, orchestration)
+    dbt["tests/generic/always.sql"] = ALWAYS_TEST
+    for path, model, name in (
+        (
+            f"models/marts/{INCREMENTAL_MODEL}.yml",
+            INCREMENTAL_MODEL,
+            PARTITIONED_SCHEDULED,
+        ),
+        (SHIPMENTS_YML, "stg_shipments", UNPARTITIONED_SCHEDULED),
+    ):
+        document = yaml.safe_load(dbt[path])
+        (entry,) = (m for m in document["models"] if m["name"] == model)
+        entry["data_tests"] = [_always(name, fail=False, tags=["dex_scheduled"])]
+        dbt[path] = "version: 2\n\n" + _dump({"models": document["models"]})
+    orchestration[SCHEDULE] += CADENCED_JOBS
+
+
+#: The ``partitioned_pooled`` variant's op settings (#1738).
+POOL = "dex/fixture_pool"
+OP_TAGS = {"team": "data"}
+
+
+def _partitioned_pooled(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with the component's ``op`` naming a concurrency pool
+    and tags: the partitioned assets carry them as the rest do."""
+
+    _partitioned(dbt, orchestration)
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["op"] = {"pool": POOL, "tags": dict(OP_TAGS)}
+    orchestration[path] = _dump(document)
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -748,6 +845,26 @@ VARIANTS: tuple[Variant, ...] = (
         "the Dex component with held-out tests, monitors and a job",
         _cadenced,
     ),
+    Variant(
+        "partitioned",
+        "the Dex component with fct_shipments in daily partitions",
+        _partitioned,
+    ),
+    Variant(
+        "partitioned_cadenced",
+        "partitioned, with held-out tests on both kinds of asset and a job",
+        _partitioned_cadenced,
+    ),
+    Variant(
+        "partitioned_pooled",
+        "partitioned, with a pool and tags on the component's op",
+        _partitioned_pooled,
+    ),
+    Variant(
+        "partitioned_table",
+        "partitions on a model dbt materializes as a table",
+        _partitioned_table,
+    ),
 )
 
 NAMES: tuple[str, ...] = tuple(v.name for v in VARIANTS)
@@ -781,7 +898,7 @@ def refuse_secret_variants(variants: Iterable[Variant]) -> None:
     renders reads the environment in a way :data:`_ENV_READS` recognizes (dbt's
     ``env_var``, a Dagster ``{{ env.X }}`` template, a shell ``${X}``, Python's
     ``os.environ`` or ``getenv``). A read of any other shape is not seen, so a
-    variant that makes one names it in ``secrets``. The fixture's CI job runs
+    variant that makes one names it in ``secrets``. CI runs
     with none set, so such a variant could only fail or skip there.
     """
 

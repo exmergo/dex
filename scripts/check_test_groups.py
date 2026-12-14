@@ -3,6 +3,7 @@
 
 Usage:
     python scripts/check_test_groups.py matrix [--suite engine|evals]
+    python scripts/check_test_groups.py matrix --part engine|orchestration
     python scripts/check_test_groups.py verify REPORT_DIR [--suite engine|evals]
     python scripts/check_test_groups.py matrix --suite integration
     python scripts/check_test_groups.py verify REPORT_DIR --suite integration
@@ -229,6 +230,15 @@ def main(argv: list[str]) -> int:
     suite = "engine"
     if len(argv) >= 2 and argv[-2] == "--suite" and argv[-1] in SUITES:
         suite, argv = argv[-1], argv[:-2]
+    if argv[:2] == ["matrix", "--part"] and len(argv) == 3 and suite == "engine":
+        # One ci.yml job per part: a job's matrix holds at most 256 entries.
+        module = _module(suite)
+        if argv[2] not in module["PARTS"]:
+            print(f"error: no part {argv[2]!r}", file=sys.stderr)
+            return 2
+        part_of = module["part_of"]
+        print(json.dumps([g for g in _groups(suite) if part_of(g) == argv[2]]))
+        return 0
     if argv[:1] == ["matrix"] and len(argv) == 1:
         if suite == "integration":
             # One output per split job, for integration.yml's `groups` job.
