@@ -753,7 +753,7 @@ def completion_input(
         # Nothing materialized: the mode is the one the stored run carries,
         # else nothing proves it.
         mode = MODE if getattr(run, "run_mode", None) == MODE else "unproven"
-    return {
+    out = {
         "mode": mode,
         "run": state,
         "selected": len(orchestrated.selected),
@@ -761,3 +761,11 @@ def completion_input(
         "agrees": stamped and not any(m["status"] == "disagrees" for m in models),
         "models": models,
     }
+    # A model a `partitions` entry names is built unpartitioned in dev_build,
+    # as plain `dbt build` builds it (#1738): its windowed run is unproven.
+    unexercised = getattr(run, "partitions_not_exercised", ()) or ()
+    if unexercised:
+        out["partitions_not_exercised"] = sorted(
+            labels.get(unique_id, unique_id) for unique_id in unexercised
+        )
+    return out

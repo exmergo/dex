@@ -35,12 +35,23 @@ from __future__ import annotations
 CATCH_ALL = "rest"
 
 _T = "tests/transform/"
+_O = "tests/orchestration/"
+_INPUTS = f"{_O}test_build_through_dagster_inputs.py"
+_COMPONENT = f"{_O}test_component.py"
+_SCHEDULED = f"{_O}test_scheduled_checks.py"
+_LOAD_CHECK = f"{_O}test_plan_load_check.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
     """Prefixes naming single tests of ``file`` (relative to ``tests/transform``)."""
 
     return tuple(f"{_T}{file}::{name}" for name in names)
+
+
+def _cut(file: str, *names: str) -> tuple[str, ...]:
+    """Prefixes naming single tests of ``file`` (relative to the package)."""
+
+    return tuple(f"{file}::{name}" for name in names)
 
 
 GROUPS: dict[str, tuple[str, ...]] = {
@@ -280,6 +291,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "transform": (_T,),  # 82s
     # Explore and maintain (654s on 2026-11-26, Python 3.12), split by file.
     "explore": ("tests/explore/", "tests/demo/"),  # 125s
+    # What dex demo writes for Dagster, held without Dagster (#1741): about 35
+    # demo runs (35s on Windows, not yet timed in CI).
+    "demo-orchestration": ("tests/demo/test_orchestration.py",),
     "maintain-incidents": (  # 157s
         "tests/maintain/test_elementary_incidents.py",
         "tests/maintain/test_incident_sources.py",
@@ -306,8 +320,116 @@ GROUPS: dict[str, tuple[str, ...]] = {
     ),
     # Connectors, guards, storage, top-level contracts, integration (skipped
     # without credentials), and any new test directory.
+    # The orchestration fixture (tests/orchestration/, #1719): real Dagster and
+    # real dbt over the demo warehouse, run here since DEX_TEST_ORCHESTRATION is
+    # set on the test step. The figures are the slowest Python's seconds of
+    # test time in ci.yml (2026-12-14), where each dbt run is slower than in a
+    # job that installs only DuckDB and Dagster; a job also spends about 75s
+    # on setup and on collecting the whole suite, so a group holds at most
+    # about 170s. Each module builds its fixture variants once per group
+    # (`built`, module-scoped, a `dbt parse` each), so a file cut test by test
+    # pays that again in each of its groups.
+    "orchestration-build-inputs": (_INPUTS,),  # 134s
+    "orchestration-build-inputs-b": _cut(  # 135s
+        _INPUTS,
+        "test_a_dbt_that_outlives_the_cap_is_stopped_and_the_build_says_so",
+        "test_a_run_that_succeeds_after_dbt_exits_0_is_a_successful_build",
+        "test_a_second_asset_over_a_dbt_key_is_refused",
+        "test_a_team_defs_file_that_raises_is_refused_naming_the_file",
+        "test_an_unapplied_plan_builds_the_tree_as_a_plain_build_does_and_says_so",
+        "test_dbt_ran_on_the_dev_target_with_the_builds_flags",
+        "test_select_naming_none_of_the_plans_selection_is_refused",
+    ),
+    "orchestration-build-inputs-c": _cut(  # 138s
+        _INPUTS,
+        "test_a_component_over_another_dbt_project_is_refused",
+        "test_a_dex_error_a_team_file_raises_is_withheld_like_any_other",
+        "test_a_hanging_dbt_is_stopped_at_the_cap",
+        "test_a_plan_with_orchestration_off_builds_as_it_always_has",
+        "test_a_run_that_fails_after_dbt_exits_0_is_a_failed_build",
+        "test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so",
+        "test_the_run_runs_only_dbt_no_team_check_and_no_metadata_query",
+    ),
+    "orchestration-component": (_COMPONENT,),  # 120s
+    "orchestration-component-b": _cut(  # 121s
+        _COMPONENT,
+        "test_a_component_file_named_defs_yml_with_its_attributes_alone_loads",
+        "test_a_policy_dagster_refuses_refuses_naming_the_entry",
+        "test_a_schedule_naming_a_model_the_manifest_lacks_refuses_naming_it",
+        "test_a_target_set_through_a_dbt_variable_loads",
+        "test_an_on_cron_entry_is_exactly_its_condition_when_every_source_is_observed",
+        "test_an_owner_dagster_cannot_take_is_left_out_and_logged",
+        "test_code_references_turned_off_leave_none",
+        "test_dexs_own_build_runs_dbt_on_the_dev_target",
+        "test_dg_check_defs_loads_the_same_project_on_its_own_target",
+        "test_dg_check_defs_refuses_a_defs_yaml_on_dexs_dev_target",
+        "test_the_clean_schedule_loads_and_each_asset_carries_its_condition",
+        "test_the_graph_gives_a_ref_of_a_versioned_model_the_latest_versions_key",
+        "test_with_the_ignore_the_consumer_materializes_on_its_tick",
+    ),
+    "orchestration-scheduled-checks": (_SCHEDULED,),  # 115s
+    "orchestration-scheduled-checks-b": _cut(  # 122s
+        _SCHEDULED,
+        "test_a_bare_fqn_exclusion_drops_the_model_under_the_test",
+        "test_a_dev_build_leaves_the_held_out_tests_out",
+        "test_a_dex_every_run_test_runs_in_the_materialization",
+        "test_a_failed_error_severity_scheduled_test_does_not_stop_the_child",
+        "test_a_held_out_check_never_blocks_so_a_parent_re_run_does_not_stop_the_child",
+        "test_a_model_under_a_held_out_tests_name_is_still_built",
+        "test_the_job_runs_the_held_out_tests_and_never_a_model",
+    ),
+    "orchestration-load-check": (_LOAD_CHECK,),  # 93s
+    "orchestration-load-check-b": _cut(  # 92s
+        _LOAD_CHECK,
+        "test_a_python_error_in_a_teams_defs_file_is_refused_naming_it",
+        "test_a_schedule_naming_a_model_the_manifest_lacks_is_refused",
+        "test_a_stale_state_copied_into_the_load_is_refreshed_not_read",
+        "test_an_ejected_location_loads_and_is_not_compared",
+        "test_the_same_component_on_its_own_target_loads",
+        "test_the_same_project_with_no_package_installed_is_refused_naming_it",
+    ),
+    "orchestration-build-through": (f"{_O}test_build_through_dagster.py",),  # 152s
+    "orchestration-runs": (  # 67s
+        f"{_O}test_dagster_reader.py",
+        f"{_O}test_dagster_incident_source.py",
+    ),
+    "orchestration-partitions": (f"{_O}test_partitions.py",),  # 134s
+    # One cumulative story of thirteen runs and nine ticks: it cannot be cut,
+    # so it runs alone (85s to 115s, and once 215s on 3.13).
+    "orchestration-diagnosis": (f"{_O}test_diagnosis_sensor.py",),
+    "orchestration-sensors": (  # 117s
+        f"{_O}test_diagnosis_sensor.py::test_the_canary_finds_every_sentinel_where_it_was_planted",
+        f"{_O}test_diagnosis_sensor.py::test_a_reader_that_takes_event_messages_turns_the_canary_red",
+        f"{_O}test_observation_sensor.py",
+        f"{_O}test_derived_schedule.py",
+    ),
+    "orchestration-fixture": (f"{_O}test_fixture.py",),  # 114s
+    "orchestration-edits": (  # 137s
+        f"{_O}test_eject.py",
+        f"{_O}test_orchestration_edits.py",
+    ),
+    # dex demo's orchestration project, loaded and run (#1741): one module-
+    # scoped demo, a dbt parse and a build (45s on Windows, not yet timed in CI).
+    "orchestration-demo": (f"{_O}test_demo_orchestration.py",),
+    # Init, variants and the schedule file, and any new file (112s).
+    "orchestration": (_O,),
     CATCH_ALL: (),  # 118s
 }
+
+
+#: The parts the groups run in, one ci.yml job each: GitHub expands a job's
+#: matrix to at most 256 jobs, and every group runs on every supported Python.
+PARTS = ("engine", "orchestration")
+#: The Pythons every group runs on, as ci.yml's matrix lists them.
+PYTHONS = 4
+MATRIX_LIMIT = 256
+
+
+def part_of(group: str) -> str:
+    """The ci.yml job ``group`` runs in: the orchestration fixture's groups
+    in their own, everything else in the engine's."""
+
+    return "orchestration" if group.startswith("orchestration") else "engine"
 
 
 def matches(nodeid: str, prefix: str) -> bool:

@@ -83,6 +83,9 @@ class RunTrace:
     #: Set once the build's cap has passed: a dbt the run starts after it
     #: is stopped as it starts.
     expired: threading.Event = field(default_factory=threading.Event)
+    #: The unique ids of the models a ``partitions`` entry names (#1738),
+    #: which the component built unpartitioned in ``dev_build``.
+    partitions_not_exercised: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,8 @@ class DevBuildRun:
     run_mode: str | None = None
     interrupted: bool = False
     timed_out: bool = False
+    #: The models a ``partitions`` entry names, built unpartitioned (#1738).
+    partitions_not_exercised: tuple[str, ...] = ()
 
 
 # --- the load ------------------------------------------------------------------------
@@ -487,6 +492,11 @@ def materialize(
         for evaluation in result.get_asset_check_evaluations()
     )
     return DevBuildRun(
+        # Only the models this run selected: the component fills the trace
+        # from every partitioned model it loaded.
+        partitions_not_exercised=tuple(
+            sorted(set(trace.partitions_not_exercised) & set(unique_ids))
+        ),
         run_id=result.run_id,
         success=bool(result.success),
         materialized=tuple(materialized),
