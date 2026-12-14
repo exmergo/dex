@@ -1131,12 +1131,12 @@ def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:
 
     from pathlib import Path
 
+    from ..dbt_project import DbtProjectError
     from ..dbt_project import load as load_project
     from .declarations import post_change_files
 
     edits = list(edits)
-    files = post_change_files(load_project(project), edits)
-    held: set[str] = set()
+    candidates: list[tuple[PlanEdit, str]] = []
     for edit in edits:
         if (
             edit.kind is not EditKind.MODEL_SQL
@@ -1152,10 +1152,21 @@ def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:
             continue
         if reads_window_vars(edit.new_content) != set(WINDOW_VARS):
             continue
+        candidates.append((edit, before))
+    if not candidates:
+        return set()
+    # Read only where an edit could be a window rewrite; a project that cannot
+    # be read cannot say a model is partitioned, so its offer stands.
+    try:
+        files = post_change_files(load_project(project), edits)
+    except (DbtProjectError, OSError):
+        return set()
+    held: set[str] = set()
+    for edit, before in candidates:
         model = _model_of(edit.path, files)
         if (
             _partitioned(files, model)
-            and check_rewrite(before, edit.new_content) is None
+            and check_rewrite(before, edit.new_content or "") is None
         ):
             held.add(PurePosixPath(edit.path).stem)
     return held
