@@ -531,11 +531,19 @@ def test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so(
 
     def started(cls, *args, **kwargs):
         invocation = real(cls, *args, **kwargs)
-        threading.Timer(1.0, _thread.interrupt_main).start()
+        timer = threading.Timer(1.0, _thread.interrupt_main)
+        timers.append(timer)
+        timer.start()
         return invocation
 
+    timers: list[threading.Timer] = []
     monkeypatch.setattr(DbtCliInvocation, "run", classmethod(started))
-    result = build(fixture, plan_id)
+    try:
+        result = build(fixture, plan_id)
+    finally:
+        for timer in timers:
+            timer.cancel()
+            timer.join()
     assert result.completion.orchestration.run == "interrupted"
     # The build stopped there: no sweep ran after the interrupt.
     assert result.completion.verification.ran is False
