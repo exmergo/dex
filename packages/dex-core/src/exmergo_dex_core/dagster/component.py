@@ -112,7 +112,7 @@ from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
-from ..check_cadence import blocks
+from ..check_cadence import SCHEDULED_CHECKS_JOB, blocks
 from ..config import CONFIG_FILE, DEX_DIR, DexConfig, load_config
 from ..errors import DexError
 from ..orchestration_schedule import (
@@ -138,6 +138,7 @@ from ..session_cap import (
     parse_session_ceiling_cap,
 )
 from ..values_free import ResultMode
+from ..verify_claims import Cadence, verify_claims
 from . import observation
 from .ejected import (
     Ownership,
@@ -156,6 +157,7 @@ from .ejected import (
 )
 from .reader import CheckTarget
 from .sensor import Diagnoser, diagnosis_sensor, sensor_name
+from .verify_checks import PlacedClaim, invocation_directory, place, verify_checks
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -939,9 +941,41 @@ class DexDbtProjectComponent(DbtProjectComponent):
         self._applied = self._apply(manifest, project)
         definitions = self._partitioned_defs(context, state_path, project, manifest)
         self._placement: Placement = placement(definitions, manifest)
-        self._jobs_built = build_jobs(
-            self._schedule_file, manifest, self._placement, project=project
+        # Dex verify's claims as checks on each model's asset (#1728). Not in
+        # Dex's own build, which verifies with `transform build --verify`.
+        self._verify_placed: list[PlacedClaim] = (
+            []
+            if getattr(self, "_dev_build", None) is not None
+            else self._verify_claims(definitions, manifest)
         )
+        verify_defs = verify_checks(
+            self._verify_placed,
+            self._verify_engine,
+            project=(manifest.get("metadata") or {}).get("project_name"),
+            artifacts=self._verify_artifacts(project),
+        )
+        scheduled_keys = [
+            p.key for p in self._verify_placed if p.claim.cadence is Cadence.SCHEDULED
+        ]
+        self._jobs_built = build_jobs(
+            self._schedule_file,
+            manifest,
+            self._placement,
+            project=project,
+            extra_checks={SCHEDULED_CHECKS_JOB: scheduled_keys},
+        )
+        if scheduled_keys and not any(
+            job.job.name == SCHEDULED_CHECKS_JOB and job.built
+            for job in self._jobs_built
+        ):
+            _LOG.warning(
+                "%d scheduled Dex verify check(s) run nowhere: %s has no built "
+                "%s job; the graph file lists them under "
+                "dex_checks.unscheduled",
+                len(scheduled_keys),
+                Path(self.schedule).name,
+                SCHEDULED_CHECKS_JOB,
+            )
         unscheduled = set(self._placement.held_out) - {
             test for job in self._jobs_built for test in job.tests
         }
@@ -986,6 +1020,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
             definitions,
             dg.Definitions(
                 assets=observed_assets,
+                asset_checks=list(verify_defs.values()),
                 sensors=sensors,
                 jobs=[job.definition for job in built],
                 schedules=[job.schedule for job in built],
@@ -1091,6 +1126,67 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 [entry for entry, _ in entries], manifest, unique_ids, keys
             ),
         )
+
+    def _verify_claims(
+        self, definitions: dg.Definitions, manifest: Mapping[str, Any]
+    ) -> list[PlacedClaim]:
+        """Each claim Dex verify checks on a model, on the key the dbt assets
+        give that model (#1728), so a ``translation`` that prefixes keys
+        prefixes these checks too."""
+
+        keys: dict[str, dg.AssetKey] = {}
+        for assets_def in definitions.assets or ():
+            if not isinstance(assets_def, dg.AssetsDefinition):
+                continue
+            for spec in assets_def.specs:
+                unique_id = spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY)
+                if isinstance(unique_id, str):
+                    keys[unique_id] = spec.key
+        return place(verify_claims(manifest), keys)
+
+    def _verify_artifacts(self, project: DbtProject | None) -> Any:
+        """Where a check reads the dbt artifacts it judges (#1728): the
+        directory the run's own dbt invocation wrote, for the checks after a
+        materialization; the newest any run wrote, for the scheduled job, which
+        runs no dbt; else the manifest the component loaded."""
+
+        if project is None:
+            return lambda _context, _cadence: None
+        root = Path(project.project_dir) / os.environ.get("DBT_TARGET_PATH", "target")
+        loaded = Path(project.manifest_path).parent
+
+        def artifacts(context: Any, cadence: Cadence) -> Path | None:
+            run_id = getattr(context, "run_id", None)
+            if cadence is Cadence.MATERIALIZATION and run_id:
+                found = invocation_directory(root, run_id)
+                if found is not None:
+                    return found
+            return invocation_directory(root, None) or loaded
+
+        return artifacts
+
+    def _verify_engine(self) -> "DexEngine":
+        """The engine the Dex verify checks run on: its own, built once, as the
+        sensors' are, since a check step may run beside them on another thread.
+        Values-free, on the same store and under the same pins, and confirmed:
+        nobody is present to confirm in a run, and ``verify_codes`` admits a
+        paid class on a billed connector only under the committed
+        ``budget.ceiling``."""
+
+        from ..engine import DexEngine
+
+        held = getattr(self, "_verifying_engine", None)
+        if held is None:
+            held = DexEngine(
+                config=self._config,
+                store=self.engine.store,
+                repo_root=self._root,
+                result_mode=ResultMode.VALUES_FREE,
+                session_ceiling_cap=self.session_ceiling_cap,
+                confirmed=True,
+            )
+            self._verifying_engine = held
+        return held
 
     def _diagnosis_engine(self) -> "DexEngine":
         """The engine the diagnosis sensor diagnoses with.
@@ -1226,6 +1322,38 @@ class DexDbtProjectComponent(DbtProjectComponent):
             "jobs": [job.text for job in self._schedule_file.jobs],
             # Where each held-out test runs, and what each job holds (#1725).
             "scheduled_checks": self._scheduled_checks_record(manifest),
+            # Dex verify's checks on each model, keyed by claim (#1728).
+            "dex_checks": self._dex_checks_record(),
+        }
+
+    def _dex_checks_record(self) -> dict[str, Any]:
+        placed: list[PlacedClaim] = getattr(self, "_verify_placed", [])
+        jobs = getattr(self, "_jobs_built", [])
+        in_jobs = {
+            key: sorted(j.job.name for j in jobs if key in j.checks)
+            for key in (p.key for p in placed)
+        }
+        checks = [
+            {
+                "asset": p.key.asset_key.to_user_string(),
+                "check": p.key.name,
+                "model": p.claim.model,
+                "kind": p.claim.kind.value,
+                "column": p.claim.column,
+                "claim": p.claim.claim,
+                "cadence": p.claim.cadence.value,
+                "in_jobs": in_jobs[p.key],
+            }
+            for p in placed
+        ]
+        return {
+            "checks": sorted(checks, key=lambda c: (c["asset"], c["check"])),
+            # A scheduled check no job holds runs nowhere: said, never silent.
+            "unscheduled": sorted(
+                c["check"]
+                for c in checks
+                if c["cadence"] == Cadence.SCHEDULED.value and not c["in_jobs"]
+            ),
         }
 
     def _scheduled_checks_record(self, manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -1247,6 +1375,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
             "unscheduled": sorted(set(where.held_out) - reached),
             "not_checks": list(where.not_checks),
             "jobs": [job.record() for job in jobs],
+            # How a materializing run excludes the held-out tests, and each
+            # place dbt's tag reading and Dex's rule disagree, for the plan's
+            # load check (#1886).
+            "exclude": {"form": where.form, "items": list(where.exclude)},
+            "cases": [dict(case) for case in where.cases],
         }
 
     def _write_graph(

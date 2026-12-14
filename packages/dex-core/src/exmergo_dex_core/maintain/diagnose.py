@@ -530,7 +530,7 @@ class _Work:
     incident: Incident
     specs: list[_Spec]
     candidates: list[diag.Candidate] = field(default_factory=list)
-    next_steps: list[dict[str, str]] = field(default_factory=list)
+    next_steps: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _uniqueness_columns(node: Mapping[str, Any]) -> tuple[str, ...] | None:

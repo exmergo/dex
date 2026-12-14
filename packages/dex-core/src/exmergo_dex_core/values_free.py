@@ -135,10 +135,17 @@ ALLOWED_COMMANDS = frozenset(
 # and the incident read inside it, and returns only codes, counts and manifest
 # identifiers (`maintain.diagnosis_codes`), never the command's payload; the
 # source observation sensor (#1729) runs `orchestration observe`, whose readings
-# are counts and digests (`orchestration_observe`). They are admitted only inside
+# are counts and digests (`orchestration_observe`); the Dex verify asset checks
+# (#1728) run `maintain verify` and return one entry of codes and counts per
+# claim (`maintain.verify_codes`). They are admitted only inside
 # `reduced_scope`, which no CLI path opens.
 INTERNAL_COMMANDS = frozenset(
-    {"maintain diagnose", "maintain incidents", "orchestration observe"}
+    {
+        "maintain diagnose",
+        "maintain incidents",
+        "maintain verify",
+        "orchestration observe",
+    }
 )
 
 _REDUCED: ContextVar[str | None] = ContextVar("dex_values_free_reduced", default=None)

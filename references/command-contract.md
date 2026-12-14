@@ -1285,7 +1285,15 @@ own file failed, and saying so where `dg` could not start; the
 `[dagster]` extra missing refuses it naming the extra and `--no-parse`, and
 each edge the component's graph and the derivation's disagree on is listed
 under `data.orchestration.graph_disagreements`, a `downstream` entry reached
-through one refusing the plan; `--no-parse` runs neither ("Loading the code
+through one refusing the plan; a test or node where dbt's `tag:` selection and
+Dex's held-out rule disagree, as the component's graph file records it, refuses
+the plan where it is a refusable case the code location did not have
+before the plan (read from a second load of the location as it stood) and
+is a note under `data.orchestration.held_out_check` otherwise: where it
+already stands, where it is a `tagged_parent` or a `case_variant`, which
+never refuse, and where the location before the plan could not be loaded,
+when no case refuses (#1886);
+`--no-parse` runs neither ("Loading the code
 location before a plan is stored" in `references/orchestration.md`). Each edit also has an `op`:
 `upsert` (create or update, the default, carrying `content`) or `delete` (remove
 the file, no `content`). A delete is a reviewable diff pinned to the file's hash

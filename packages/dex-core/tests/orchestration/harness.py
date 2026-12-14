@@ -56,6 +56,8 @@ class CheckEvaluation:
     severity: str
     #: Whether Dagster held the check as blocking when it evaluated (#1725).
     blocking: bool | None = None
+    #: The ``dex_verify`` entry a Dex verify check wrote (#1728), else ``None``.
+    dex_verify: Any = None
 
 
 @dataclass(frozen=True)
@@ -201,10 +203,16 @@ def materialize(
                 passed=evaluation.passed,
                 severity=evaluation.severity.value,
                 blocking=getattr(evaluation, "blocking", None),
+                dex_verify=_dex_verify(evaluation),
             )
             for evaluation in result.get_asset_check_evaluations()
         ),
     )
+
+
+def _dex_verify(evaluation: Any) -> Any:
+    value = (evaluation.metadata or {}).get("dex_verify")
+    return getattr(value, "data", value)
 
 
 def _result(result: Any) -> Materialization:
@@ -225,6 +233,7 @@ def _result(result: Any) -> Materialization:
                 passed=evaluation.passed,
                 severity=evaluation.severity.value,
                 blocking=getattr(evaluation, "blocking", None),
+                dex_verify=_dex_verify(evaluation),
             )
             for evaluation in result.get_asset_check_evaluations()
         ),

@@ -760,6 +760,19 @@ def plan(
                     f"nothing to delete at '{edit.path}': the orchestration "
                     "project has no such file"
                 )
+            # An edit written against a file (the payload's base_sha256, over
+            # its bytes) is refused once that file has changed, its line
+            # endings included: the edit repeats the whole file, so planning
+            # it would revert the change unannounced.
+            base = edit.old_content_hash
+            if base is not None and (
+                found is None or base != _raw_sha256(orchestration, edit.path)
+            ):
+                raise PlanError(
+                    f"{edit.path} has changed since this edit was written against "
+                    "it (base_sha256): produce the edit again from the file as it "
+                    "is now"
+                )
             pinned.append(
                 edit.model_copy(
                     update={"old_content_hash": found.sha256 if found else None}
@@ -1080,6 +1093,18 @@ def apply(
             stored.baseline_sources = preimages
         store.save_plan(stored)
     return result
+
+
+def _raw_sha256(surface: Any, rel_path: str) -> str | None:
+    """The sha256 of ``rel_path``'s bytes as they are on disk, line endings
+    included, which a base written against the raw file is held to."""
+
+    import hashlib
+
+    try:
+        return hashlib.sha256(surface.contained(rel_path).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _model_preimages(stored: TransformPlan, project: Path) -> dict[str, str]:

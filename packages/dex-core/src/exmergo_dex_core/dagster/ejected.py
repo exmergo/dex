@@ -24,10 +24,14 @@ The component imports :class:`Ownership` and the scheduled-checks split from
 here, so the two apply one rule.
 
 **The scheduled-checks split** (#1725). A run that materializes any asset runs
-dbt with the held-out tests (``dex_scheduled``, monitors) excluded, each by a
-selector that reaches that test alone (:func:`selector_for_test`), beside whatever
-the run selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
-selection. A held-out check such a run
+dbt with the held-out tests (``dex_scheduled``, monitors) excluded by
+``tag:dex_scheduled tag:dex_monitor`` (#1886), beside whatever the run
+selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
+selection, and for a run over 200 resources into a generated YAML selector,
+where only a comma-free item keeps its meaning. Where a node the tag would drop
+carries a held-out tag, each test is excluded by a selector that reaches it
+alone (:func:`selector_for_test`) instead, and :func:`placement` records the
+cases for the plan and logs them. A held-out check such a run
 selected anyway (a launch from the UI selects every check of an asset) gets no
 result in it. Each ``jobs:`` entry is a Dagster job of checks only and a
 schedule running it on the entry's cron in its zone, running by default. Its
@@ -66,7 +70,15 @@ from dagster_dbt import (
 )
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
 
-from exmergo_dex_core.check_cadence import blocks, held_out, runs_per_day
+from exmergo_dex_core.check_cadence import (
+    TAG_EXCLUDE,
+    blocks,
+    exclude_by_tag,
+    held_out,
+    held_out_cases,
+    runs_per_day,
+    tag_reaches,
+)
 from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.orchestration_schedule import (
     SCHEDULE_FILE,
@@ -534,9 +546,10 @@ class Placement:
     """Where each dbt test the component turned into a check runs.
 
     ``held_out`` maps each held-out test's ``unique_id`` to its check key;
-    ``exclude`` is the dbt selection a materialization excludes them by (one
-    :func:`selector_for_test` per test); ``not_checks`` lists each test carrying a
-    held-out tag that is not a check, and so runs where dbt runs it.
+    ``exclude`` is the dbt selection a materialization excludes them by (the
+    two tag criteria, or one :func:`selector_for_test` per test, as ``form``
+    says); ``not_checks`` lists each test carrying a held-out tag that is not
+    a check of this component.
     """
 
     held_out: Mapping[str, dg.AssetCheckKey]
@@ -544,8 +557,17 @@ class Placement:
     not_checks: tuple[str, ...]
     #: Held-out tests no selector can reach apart from a test that is not held
     #: out (two tests of one fully qualified name): left in the
-    #: materialization, and logged, never excluded with that test.
+    #: materialization, and logged, never excluded with that test. Only the
+    #: per-test form has any.
     inseparable: tuple[str, ...] = ()
+    #: How ``exclude`` reaches the held-out tests (#1886): ``tag``
+    #: (:data:`~exmergo_dex_core.check_cadence.TAG_EXCLUDE`), or ``per_test``
+    #: (one :func:`selector_for_test` per test) where a node the tag would
+    #: drop carries a held-out tag.
+    form: str = "per_test"
+    #: Where dbt's ``tag:`` reading and Dex's held-out rule disagree
+    #: (:func:`~exmergo_dex_core.check_cadence.held_out_cases`), for the plan.
+    cases: tuple[Mapping[str, Any], ...] = ()
 
 
 #: The characters dbt's ``fqn`` method reads as wildcards.
@@ -858,6 +880,58 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
         for unique_id, key in sorted(checks.items())
         if held_out(nodes[unique_id])
     }
+    # A unit test sits apart from the nodes, under `unit_tests`.
+    tests = {**nodes, **(manifest.get("unit_tests") or {})}
+    not_checks = tuple(
+        sorted(
+            unique_id
+            for unique_id, node in tests.items()
+            if node.get("resource_type") in ("test", "unit_test")
+            and unique_id not in checks
+            and held_out(node)
+        )
+    )
+    materialized = {
+        unique_id
+        for assets_def in definitions.assets or ()
+        if isinstance(assets_def, dg.AssetsDefinition)
+        for spec in assets_def.specs
+        if isinstance(
+            unique_id := spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY), str
+        )
+    }
+    cases = tuple(held_out_cases(manifest, set(checks), materialized))
+    # dbt's `tag:` compares with fnmatch, which folds case where the platform
+    # does (Windows): the load runs where its dbt runs.
+    fold = os.path.normcase("A") == "a"
+    where = _placed(nodes, checks, held, not_checks, cases, fold)
+    # Each case is logged as the exclude this component settled on reads it.
+    tag_in_force = where.form == "tag" and bool(where.exclude)
+    for case in cases:
+        _log_case(case, fold, tag_in_force=tag_in_force)
+    return where
+
+
+def _placed(
+    nodes: Mapping[str, Any],
+    checks: Mapping[str, dg.AssetCheckKey],
+    held: dict[str, dg.AssetCheckKey],
+    not_checks: tuple[str, ...],
+    cases: tuple[Mapping[str, Any], ...],
+    fold: bool,
+) -> Placement:
+    if exclude_by_tag(list(cases), fold=fold):
+        # Only where one of this component's checks carries the tag: with asset
+        # checks off (no test a check, so no job can run one) a tagged test
+        # stays where dbt runs it, as before.
+        reached = any(tag_reaches(nodes[u], fold=fold) for u in checks)
+        return Placement(
+            held_out=held,
+            exclude=TAG_EXCLUDE if reached else (),
+            not_checks=not_checks,
+            form="tag",
+            cases=cases,
+        )
     others = [
         node.get("fqn")
         for unique_id, node in nodes.items()
@@ -879,23 +953,119 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
             continue
         selectors[unique_id] = selector
     exclude = tuple(sorted(selectors.values()))
-    # A unit test sits apart from the nodes, under `unit_tests`.
-    tests = {**nodes, **(manifest.get("unit_tests") or {})}
-    not_checks = tuple(
-        sorted(
-            unique_id
-            for unique_id, node in tests.items()
-            if node.get("resource_type") in ("test", "unit_test")
-            and unique_id not in checks
-            and held_out(node)
-        )
-    )
     return Placement(
         held_out=held,
         exclude=exclude,
         not_checks=not_checks,
         inseparable=tuple(inseparable),
+        form="per_test",
+        cases=cases,
     )
+
+
+#: What each case of :func:`held_out_cases` does in a run where the tag
+#: exclude is in force, for the load's log.
+_CASE_LOG = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: tag:dex_scheduled "
+        "excludes it from each materialization and no job holds it, so it runs "
+        "nowhere; drop one of the two tags"
+    ),
+    "not_a_check": (
+        "is not an asset check and carries a held-out tag: the tag excludes it "
+        "from each materialization and no job of checks can reach it; drop the "
+        "tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: no "
+        "dbt criterion reaches the marker, so it runs in each materialization; "
+        "add the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags and not in its node tags, which "
+        "dbt's tag: method reads, so it runs in each materialization"
+    ),
+    "tagged_node": (
+        "carries a held-out tag, so tag:dex_scheduled tag:dex_monitor would drop "
+        "it and its tests from its own materialization: the held-out tests are "
+        "excluded by one selector each instead, which dagster-dbt folds into a "
+        "YAML selector above 200 resources, where dbt reads each as matching "
+        "nothing; a model's tags never reach its tests, so remove the tag"
+    ),
+    "tagged_parent": (
+        "carries a held-out tag and a test this component runs reads it, so "
+        "tag:dex_scheduled tag:dex_monitor would drop that test too: the "
+        "held-out tests are excluded by one selector each instead, which fails "
+        "above 200 resources; remove the tag"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform: it is excluded here though Dex does "
+        "not hold it out"
+    ),
+}
+
+
+#: The same where no tag exclude is in force: the component kept one selector
+#: per held-out test, or excludes nothing (no check carries a held-out tag).
+#: The two node kinds only arise there, and read as above.
+_CASE_LOG_KEPT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: dex_every_run keeps it "
+        "in each materialization while this component excludes by one selector "
+        "per test, but tag:dex_scheduled would leave it running nowhere; drop "
+        "one of the two tags"
+    ),
+    "not_a_check": (
+        "is not an asset check and carries a held-out tag: no tag exclude is in "
+        "force here, so it runs where dbt runs it, but the tag exclude would "
+        "leave it running nowhere; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: its "
+        "own selector excludes it while this component excludes by one "
+        "selector per test, but no dbt tag criterion reaches the marker; add "
+        "the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags and not in its node tags: its "
+        "own selector excludes it while this component excludes by one "
+        "selector per test, but dbt's tag: method reads the node tags alone"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform: Dex does not hold it out, and no tag "
+        "exclude is in force here, so it runs where dbt runs it"
+    ),
+}
+
+
+def _log_case(
+    case: Mapping[str, Any], fold: bool, *, tag_in_force: bool = True
+) -> None:
+    """One line at load per case, naming the unique id, as the exclude in
+    force reads it (``tag_in_force``: the tag exclude, rather than one
+    selector per test or none). A case variant is logged only where dbt
+    folds case."""
+
+    kind = str(case.get("kind"))
+    if kind == "case_variant" and not fold:
+        return
+    texts = _CASE_LOG if tag_in_force else {**_CASE_LOG, **_CASE_LOG_KEPT}
+    if kind == "case_variant" and case.get("node"):
+        # A case-variant node is what keeps the selectors per test.
+        texts = _CASE_LOG_NODE
+    _LOG.warning("%s %s", case.get("unique_id"), texts.get(kind, kind))
+
+
+_CASE_LOG_NODE = {
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform, so tag:dex_scheduled tag:dex_monitor "
+        "would drop it and its tests: the held-out tests are excluded by one "
+        "selector each instead, which fails above 200 resources; remove the tag"
+    ),
+}
 
 
 def job_name(job: str, project: str | None) -> str:
@@ -966,10 +1136,13 @@ def build_jobs(
     *,
     project: Any,
     now: datetime | None = None,
+    extra_checks: Mapping[str, Any] | None = None,
 ) -> list[JobBuilt]:
     """Each ``jobs:`` entry of ``schedule`` as a job of the held-out checks its
     ``select`` reaches, with its schedule. A ``select`` dbt cannot read refuses
-    the load, naming the job."""
+    the load, naming the job. ``extra_checks`` adds, by entry name, checks the
+    caller defined beside the dbt tests (the Dex component's scheduled verify
+    checks, #1728); a job holding only those is built too."""
 
     from dagster_dbt.utils import select_unique_ids
 
@@ -1013,7 +1186,9 @@ def build_jobs(
                 job.cron,
                 job.tz,
             )
-        checks = tuple(where.held_out[u] for u in tests)
+        checks = tuple(where.held_out[u] for u in tests) + tuple(
+            (extra_checks or {}).get(job.name) or ()
+        )
         if not checks:
             _LOG.warning(
                 "%s: job %s reaches no held-out check (select '%s'), so it is not "

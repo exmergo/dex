@@ -40,6 +40,7 @@ It needs no network and no credentials, by construction:
 | ``partitioned_cadenced`` | ``partitioned``, held-out tests on both kinds, a job |
 | ``partitioned_pooled`` | ``partitioned``, with a pool and tags on its ``op`` |
 | ``partitioned_table`` | ``partitioned``, with ``fct_shipments`` a table |
+| ``verified`` | ``scheduled``, plus what Dex verify's checks judge, and the job |
 
 The ``scheduled`` variants load
 :class:`~exmergo_dex_core.dagster.DexDbtProjectComponent` (#1720) over the same
@@ -810,6 +811,68 @@ def _partitioned_pooled(dbt: Files, orchestration: Files) -> None:
     orchestration[path] = _dump(document)
 
 
+#: The ``verified`` variant (#1728): a documented column ``stg_order_items``
+#: never builds, a model reading ``stg_orders`` whose capture time has a
+#: deadline, and the scheduled-checks job with no held-out test to run.
+GHOST_COLUMN = "ghost_column"
+CAPTURED_MODEL = "orders_captured"
+VERIFIED_JOBS = """\
+jobs:
+  - name: dex_scheduled_checks
+    cron: "0 3 * * *"
+    tz: UTC
+    select: "tag:dex_scheduled"
+"""
+#: A deadline every row of the demo's orders has missed: they are years old,
+#: and midnight in UTC has passed on any clock the tests run on.
+_MIDNIGHT = {"deadline": "00:00", "timezone": "UTC"}
+
+
+def _verified(dbt: Files, orchestration: Files) -> None:
+    """``scheduled``, plus what Dex verify's asset checks judge (#1728): a
+    documented ``ghost_column`` on ``stg_order_items`` that the model never
+    builds; ``orders_captured``, reading ``stg_orders``, whose two timestamps
+    have a midnight deadline, one on business time and one on capture time
+    (the demo's own ``placed_at`` is text, which verify reads as
+    ``not_temporal``); and the scheduled-checks job."""
+
+    _dex_component(dbt, orchestration)
+    document = yaml.safe_load(dbt[STAGING_YML])
+    models = {m["name"]: m for m in document["models"]}
+    models["stg_order_items"]["columns"].append(
+        {"name": GHOST_COLUMN, "description": "Documented, never built."}
+    )
+
+    def deadline(name: str, basis: str) -> dict[str, Any]:
+        return {
+            "name": name,
+            "config": {
+                "meta": {
+                    "dex": {"role": "time", "freshness": {**_MIDNIGHT, "basis": basis}}
+                }
+            },
+        }
+
+    document["models"].append(
+        {
+            "name": CAPTURED_MODEL,
+            "columns": [
+                {"name": "order_id"},
+                deadline("placed_on", "business"),
+                deadline("captured_at", "capture"),
+            ],
+        }
+    )
+    dbt[STAGING_YML] = "version: 2\n\n" + _dump({"models": document["models"]})
+    dbt[f"models/staging/{CAPTURED_MODEL}.sql"] = (
+        "select order_id,\n"
+        "    cast(placed_at as timestamp) as placed_on,\n"
+        "    cast(placed_at as timestamp) as captured_at\n"
+        "from {{ ref('stg_orders') }}\n"
+    )
+    orchestration[SCHEDULE] = SCHEDULE_TEXT + VERIFIED_JOBS
+
+
 VARIANTS: tuple[Variant, ...] = (
     Variant("clean", "the demo; a whole-project build succeeds", _clean),
     Variant("deadline", "a 07:00 Europe/Rome deadline on shipped_at", _deadline),
@@ -864,6 +927,11 @@ VARIANTS: tuple[Variant, ...] = (
         "partitioned_table",
         "partitions on a model dbt materializes as a table",
         _partitioned_table,
+    ),
+    Variant(
+        "verified",
+        "the Dex component with what Dex verify's checks judge, and a job",
+        _verified,
     ),
 )
 

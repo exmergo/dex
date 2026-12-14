@@ -67,7 +67,9 @@ a connector that bills is unknown (``monitor_unpriced``): an Elementary monitor
 reads its own run history beside the model, which no size-based estimate
 covers. A singular test is unknown (``singular_test``), since the YAML does not
 say which model it reads. A job that holds no test is priced at zero, its
-schedule still written: the component builds no job for it and says so.
+schedule still written: the component builds it only where Dex verify's
+scheduled asset checks (#1728) join it, and says so where none do. Those checks
+are not in this price.
 """
 
 from __future__ import annotations
@@ -803,7 +805,11 @@ def _price(
             "tests": 0,
             "per_run": {"estimate": 0, "complete": True},
             "per_day": {"estimate": 0, "complete": True},
-            "note": "the job holds no test: the component builds no job for it",
+            "note": (
+                "the job holds no dbt test: the component builds it only where "
+                "Dex verify's scheduled checks join it, which this price does "
+                "not cover"
+            ),
         }
         return []
     rows = [

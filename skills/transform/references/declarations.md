@@ -45,7 +45,7 @@ exist.
 | `additivity` | `additive`; `semi_additive` (does not add across time: a balance, a running or season-to-date total); `non_additive` (a ratio, a share, a distinct count) |
 | `unit` | `currency:<ISO code>`, `fraction` (0 to 1), `percent` (0 to 100), `count`, or a plain unit such as `days` |
 | `null_rule` | `never`, or a sentence saying what NULL means in this column |
-| `freshness` | on the column with role `time` only: `{"max_lag": "<n><unit>", "deadline": "HH:MM", "timezone": "<IANA zone>", "days": [...], "basis": "business" \| "capture"}`, how far the column's newest value may trail the warehouse's clock, by when each day it must hold that day's data, or both ([below](#freshness-how-old-the-newest-row-may-be)). `max_lag` is a whole number and one of `s`, `m`, `h`, `d`, `w` (`30m`, `6h`, `2d`), written back in its largest unit (`360m` is `6h`); `deadline` is a 24-hour time of day (`07:00`), `timezone` is required with it, and `days` (`mon` to `sun`, or the full names) limits it to those weekdays; a block states a `max_lag`, a `deadline`, or both; `basis` is `business` where the column is the event's own time and `capture` where it is when the row was loaded |
+| `freshness` | on the column with role `time` only: `{"max_lag": "<n><unit>", "deadline": "HH:MM", "timezone": "<IANA zone>", "days": [...], "lead": "<n><unit>", "basis": "business" \| "capture"}`, how far the column's newest value may trail the warehouse's clock, by when each day it must hold that day's data, or both ([below](#freshness-how-old-the-newest-row-may-be)). `max_lag` is a whole number and one of `s`, `m`, `h`, `d`, `w` (`30m`, `6h`, `2d`), written back in its largest unit (`360m` is `6h`); `deadline` is a 24-hour time of day (`07:00`), `timezone` is required with it, and `days` (`mon` to `sun`, or the full names) limits it to those weekdays; `lead` (with a `deadline` only, a minute or more and under a day) is how long before the deadline the model's run is triggered where it is not `orchestration.deadline_lead`, the lead `maintain reconcile` proposes for a deadline at risk (#1734); a block states a `max_lag`, a `deadline`, or both; `basis` is `business` where the column is the event's own time and `capture` where it is when the row was loaded |
 | `continuity` | on the column with role `time` only: `{"grain": "<grain>", "by": ["<column>", ...]}`, that the column has no gap ([below](#continuity-no-gap-in-the-time-column)). `grain` is `second`, `minute`, `hour`, `day` (the default), `week` (ISO, starting Monday), `month`, `quarter` or `year`; `by` names the key columns gaps are searched per value of, and is empty by default (the whole model) |
 | `partitions` | model-level, on an incremental model only: `{"grain": "day" \| "hour", "start": "YYYY-MM-DD", "column": "<time column>"}`, that an orchestrator builds the model in UTC time partitions from `start`'s midnight ([below](#partitions-an-incremental-model-built-in-time-windows)). `column` names the `role: time` column the window is cut on, and may be left out where the model has one |
 | `references` | `<model>.<column>`, a model, seed or snapshot the project has, or one an installed package has (a package's staging model, say) where the project defines none of that name |
@@ -266,10 +266,17 @@ so two rules hold:
   apart: `dbt build --exclude tag:dex_scheduled` on every run, and
   `dbt build --select tag:dex_scheduled` on its own schedule. The Dex
   component does this for a Dagster project: each materialization leaves the
-  `dex_scheduled` tests and the monitors out, and the `dex_scheduled_checks`
+  `dex_scheduled` tests and the monitors out, by `tag:dex_scheduled
+  tag:dex_monitor` (#1886), and the `dex_scheduled_checks`
   job `transform plan` derives runs them on
   `orchestration.scheduled_checks_cron`. The built-ins
-  carry no cadence tag, so they run with every build.
+  carry no cadence tag, so they run with every build. Keep the cadence tags
+  on tests: a model, seed, snapshot or source carrying one is dropped by such
+  an exclude together with its tests, so where the component materializes
+  that node, or runs a test reading it, it falls back to one selector per
+  test, which fails above 200 resources. A plan that puts the tag on a model,
+  seed or snapshot the component materializes is refused; any other such
+  node is noted.
 
 A generated test checks the declaration as the entry states it once the plan's
 declaration is merged in, not only the facts the payload restates. Declaring a

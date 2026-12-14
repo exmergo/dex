@@ -209,10 +209,17 @@ def test_a_job_of_checks_reaches_a_partitioned_asset_with_no_partition(
 
     assert run.success
     assert run.materialized == ()
-    assert {c.check: c.passed for c in run.checks} == {
+    assert {c.check: c.passed for c in run.checks if c.dex_verify is None} == {
         PARTITIONED_SCHEDULED: True,
         UNPARTITIONED_SCHEDULED: True,
     }
+    # Dex verify's scheduled checks (#1728) join the job, the partitioned
+    # asset's declared grain among them, and run with no partition too.
+    dex = [c for c in run.checks if c.dex_verify is not None]
+    assert dex and all(c.passed for c in dex)
+    assert any(
+        c.asset == "fct_shipments" and c.dex_verify["kind"] == "grain" for c in dex
+    )
     assert started and all("--vars" not in args for args in started)
 
 
