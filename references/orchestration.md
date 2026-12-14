@@ -47,6 +47,8 @@ orchestration:
   observation:
     enabled: true
     minimum_interval: 15m
+  source_keys:
+    shop.orders: fivetran/shop/orders
 ```
 
 | Key | Default | What it is |
@@ -59,6 +61,7 @@ orchestration:
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the `dex_scheduled_checks` job runs: the `dex_scheduled` tests and the monitors every materialization leaves out (see "Scheduled checks" below). The job's zone is `default_schedule.tz`. |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
+| `source_keys` | `{}` | The asset key each dbt source takes in Dagster, keyed `source_name.table`, so a model reading a source depends on the asset an ingestion tool already defines (see "Source asset keys" below). A key is `a/b/c` or a list of parts. |
 
 What each refuses, and why:
 
@@ -74,6 +77,9 @@ What each refuses, and why:
 - **A duration is the declarations' grammar**, a whole number and one of
   `s`, `m`, `h`, `d` or `w`, stored in the largest unit that divides it
   (`120m` is `2h`, and `config get` shows what was written beside it).
+- **A source key is plain parts.** Each part is letters, digits, `_` and
+  `-`, not starting with `-`, and two sources mapped to one key are refused,
+  naming both, since one asset cannot stand for two tables.
 - **`deadline_lead` is under a day.** Dagster refuses a freshness window
   longer than the smallest interval between a deadline's ticks, which is a day
   for any daily or weekday deadline, and it refuses it when the code location
@@ -1090,6 +1096,44 @@ target's profile, and a macro that reads `target.name`, such as
 `.dex/config.yml` at or above the dbt project, and refuses to load without
 one.
 
+### Source asset keys
+
+dagster-dbt keys a dbt source `[source_name, table]`. An ingestion tool's
+Dagster integration (Fivetran, Airbyte, dlt, Sling) keys the table it loads
+its own way, so without a mapping the two are separate assets in one code
+location: the model depends on a source asset nothing materializes, and the
+ingestion asset has no downstream. `orchestration.source_keys` names the key
+each source takes, the one the ingestion asset already has:
+
+```yaml
+orchestration:
+  source_keys:
+    shop.orders: fivetran/shop/orders
+    shop.customers: [fivetran, shop, customers]
+```
+
+The component applies the mapped key to the source, with no `translation`
+prefix, so every model reading it depends on the ingestion asset and the
+lineage is one chain. Everything that reads a source's key reads the mapped
+one: the dependencies, the `.ignore()` over unobserved sources, the source
+observation sensor and the graph file.
+
+dagster-dbt already honours a source's own `meta.dagster.asset_key`. Where a
+source sets it and `source_keys` maps it too, the two must agree: equal keys
+load, and different ones refuse the load, naming both, rather than one
+winning silently. A mapped name the project defines no source for, and a
+name two of the manifest's sources share, refuse the load too.
+
+An observed source (`trigger: observation`) that is mapped keeps its probe:
+the sensor still reads the dbt source's table and writes each observation on
+the mapped key, but the component defines no observable asset for it, since
+the ingestion asset already is that key and Dagster refuses two definitions
+of one. An unobserved mapped source is ignored by its consumers' conditions,
+as any unobserved source is, so a model on cron is not held waiting for an
+ingestion asset this location's schedule does not manage; a model that should
+run when the ingestion lands sets its entry to `trigger: downstream` or reads
+an observed source.
+
 ## Scheduled checks
 
 Dex tags what it generates by cadence: `dex_every_run` and `dex_scheduled` on
@@ -1536,7 +1580,8 @@ it is not observed and its consumers keep the cron the derivation named.
 `orchestration.observation.enabled: false` turns every observation off: no
 sensor and no observable asset, and every consumer ignores its sources, as it
 does an unobserved one. The graph file marks each source `observed: true` or
-`false`.
+`false`. A source `orchestration.source_keys` maps is observed on the mapped
+key and gets no observable asset of its own (see "Source asset keys").
 
 **What a tick reads.** Each observed source's probe at its rung, with
 `DexEngine.observe_codes` on the component's values-free engine:
@@ -1839,7 +1884,9 @@ loads as well as the ones the eject read (and of a load naming no target), the
 dbt each step starts. The component's `project`, `schedule`, `target`,
 `dbt_executable`, `select`, `exclude`, `selector` and `group_by_folder` are
 written as the same
-Python: `{{ context.project_root }}` as the Dagster project's root, a relative
+Python, and `orchestration.source_keys` is written into the translator as a
+literal (`data.eject.carried` lists `source_keys`), so each mapped source keeps
+its key and a meta key that disagrees still refuses the load: `{{ context.project_root }}` as the Dagster project's root, a relative
 path resolved from the component's folder, and `{{ env.NAME }}` as the variable
 read where the module loads (the whole value: `None` when unset, which the
 target refusal then names; part of a value: refused at load when unset).

@@ -773,9 +773,31 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> dg.AssetKey:
         """A source's key as the models' dependencies carry it: through the
         component's translator, so a ``translation`` that changes keys (a
-        ``key_prefix``) changes this one too."""
+        ``key_prefix``) changes this one too, and a mapped source's key is the
+        key of the asset that loads it (#1747)."""
 
         return self.translator.get_asset_spec(manifest, unique_id, project).key
+
+    def _mapped_sources(self, manifest: Mapping[str, Any]) -> dict[str, dg.AssetKey]:
+        """Each source ``orchestration.source_keys`` maps, by ``unique_id``, with
+        the key of the asset that loads it (#1747). Refuses a mapping naming a
+        source the manifest lacks, or disagreeing with the source's own
+        ``meta.dagster.asset_key``."""
+
+        cached = getattr(self, "_source_keys_resolved", None)
+        if cached is not None:
+            return cached
+        from ..orchestration_source_keys import SourceKeyError, resolve
+
+        config = getattr(self, "_config", None)
+        mapping = config.orchestration.source_keys if config is not None else {}
+        try:
+            resolved = resolve(manifest, mapping)
+        except SourceKeyError as error:
+            raise DexComponentError(str(error)) from error
+        keys = {uid: dg.AssetKey(list(parts)) for uid, parts in resolved.items()}
+        self._source_keys_resolved = keys
+        return keys
 
     def _apply(
         self, manifest: Mapping[str, Any], project: DbtProject | None
@@ -861,8 +883,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         if unique_id in manifest.get("sources", {}):
             # No entry applies anything to a source, and the schedule's own
             # source keys are read through here (_source_key), so a source never
-            # reaches the entries.
-            return spec
+            # reaches the entries. A mapped source takes the key of the asset
+            # that loads it, exactly, with no `translation` prefix (#1747).
+            mapped = self._mapped_sources(manifest).get(unique_id)
+            return spec if mapped is None else spec.replace_attributes(key=mapped)
         found = self._applied_for(manifest, project).get(unique_id)
         if found is None:
             return spec
@@ -1123,7 +1147,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
         return observation.Observer(
             engine=self._observation_engine,
             assets=observation.observed_assets(
-                [entry for entry, _ in entries], manifest, unique_ids, keys
+                [entry for entry, _ in entries],
+                manifest,
+                unique_ids,
+                keys,
+                # A mapped source's key is the ingestion asset's, which that
+                # asset defines: Dex defines none of its own there, and still
+                # probes the source (#1747).
+                external=frozenset(self._mapped_sources(manifest)),
             ),
         )
 
