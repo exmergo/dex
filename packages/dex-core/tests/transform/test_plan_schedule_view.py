@@ -653,6 +653,16 @@ def test_a_window_that_passes_after_the_year_is_no_miss_within_it():
     assert early is not None and early["day"] == "2027-10-28"
 
 
+def test_a_window_that_passes_exactly_at_the_year_end_is_no_miss():
+    # From 2027-10-01 the year ends 2028-10-01, 215 days after the only leap-day
+    # tick at 2028-02-29. A 215d window passes exactly at that edge, so it is no
+    # miss within the year; a 214d one passes a day earlier, on 2028-09-30.
+    start = datetime(2027, 10, 1, tzinfo=UTC)
+    assert view.judge(_lag_entry("0 0 29 2 *", "215d", tz="UTC"), start) is None
+    shorter = view.judge(_lag_entry("0 0 29 2 *", "214d", tz="UTC"), start)
+    assert shorter is not None and shorter["day"] == "2028-09-30"
+
+
 def test_a_gap_after_the_last_tick_that_passes_after_the_year_is_no_miss():
     # From 2027-03-10 the year's one 29 February tick is 2028-02-29, 356 days
     # on; against 365d its window passes on 2029-02-28, after the year ends on
