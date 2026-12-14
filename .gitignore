@@ -5,6 +5,11 @@
 CLAUDE.md
 CLAUDE.local.md
 
+# ─── Private planning docs (maintainer's steering docs; NEVER commit) ─────────
+# The maintainer's private steering docs. They guide the project but are private;
+# committed files must never reference them or their versions.
+unversioned-docs/
+
 # ─── Secrets & credentials (NEVER commit — dex connects to prod warehouses) ──
 .env
 .env.*
