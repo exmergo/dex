@@ -775,6 +775,19 @@ wrote (no applied plan, no snapshot entry), an entry the file lacks is not
 added, since it may have been removed by hand; with no file at all, the whole
 derivation is written.
 
+### Whether the schedule can run as it says
+
+`maintain verify` holds the schedule to the project as it stands, with no
+baseline and no run history (#1737): a declared deadline no trigger reaches in
+its window (one listed under `not_carried` included, judged against the
+trigger that carries the other) or an `on_cron` entry whose ticks miss its own
+window is `deadline_unreachable`; a root model nothing triggers, above a model
+that declares freshness, is `root_untriggered`; an entry naming a model or
+source the project no longer defines is `schedule_entry_dangling`; and a code
+location that does not load is `orchestration_unloadable`. With no
+orchestration block, `data.suppressed.orchestration` says the contract was not
+checked. See `skills/maintain/references/axes.md`.
+
 ## The Dex dbt component
 
 `exmergo_dex_core.dagster.DexDbtProjectComponent` (the `[dagster]` extra) is

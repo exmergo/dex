@@ -387,6 +387,9 @@ class _Read:
     graph: od.ProjectGraph
     notes: list[str]
     warnings: list[str] = field(default_factory=list)
+    #: Every model node id the project defines, disabled, ephemeral and
+    #: package models included: what an entry may name and still exist.
+    known_models: frozenset[str] = frozenset()
 
 
 def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
@@ -402,6 +405,9 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     index = _post_change_index(view, edits)
     files = post_change_files(view, edits)
     side = graph_check.from_index(index)
+    known_models = frozenset(
+        node_id for node_id, kind, _scope in side.nodes.values() if kind == "model"
+    )
     manifest = getattr(view, "manifest", None) or None
     nodes = node_files(index.view)
     ephemeral = _configured(index, nodes, files, manifest, "ephemeral")
@@ -453,6 +459,7 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         ),
         notes=notes,
         warnings=warnings,
+        known_models=known_models,
     )
 
 

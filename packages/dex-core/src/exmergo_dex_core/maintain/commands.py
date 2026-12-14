@@ -57,6 +57,7 @@ from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
 from . import foreign_keys as fk_mod
+from . import orchestration_contract
 from . import package_relations as package_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
@@ -1328,6 +1329,7 @@ def verify(
                 "join_contract": reason,
                 **dict.fromkeys(facts_mod.CLASSES, reason),
                 "compile": reason,
+                **dict.fromkeys(orchestration_contract.CLASSES, reason),
             },
             warnings=[f"maintain verify could not read the project format: {reason}"],
             target=effective_target,
@@ -1394,6 +1396,7 @@ def verify(
                     "grain": reason,
                     "join_contract": reason,
                     **dict.fromkeys(facts_mod.CLASSES, reason),
+                    **dict.fromkeys(orchestration_contract.CLASSES, reason),
                 },
                 warnings=[
                     "build-status, no-relation, row-population, column-contract, "
@@ -1782,6 +1785,22 @@ def verify(
         grain_coverage = _complete_grain_coverage(
             definitions, grain_coverage, scope=wanted
         )
+    # Whether the project runs when it says (#1737): the schedule against the
+    # graph and declarations, and the code location's load, which a sweep of
+    # chosen models or classes does not run.
+    if classes is not None:
+        suppressed.update(dict.fromkeys(orchestration_contract.CLASSES, "not_selected"))
+    else:
+        contract = orchestration_contract.check(engine, load=not wanted)
+        findings.extend(
+            f
+            for f in contract.findings
+            if not wanted
+            or f.code == "orchestration_unloadable"
+            or (f.identifier or "").lower() in wanted
+        )
+        suppressed.update(contract.suppressed)
+        warnings.extend(contract.warnings)
     result = VerifyResult(
         findings=drift_mod.rank_findings(findings),
         suppressed=suppressed,
