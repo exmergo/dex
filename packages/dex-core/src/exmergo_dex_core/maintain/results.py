@@ -86,6 +86,22 @@ class SnapshotResult(Result):
     transform_layer: LayerFingerprint | None = None
     semantic_layer: LayerFingerprint | None = None
 
+    def _orchestration_data(self) -> dict[str, Any] | None:
+        """The orchestration layer pinned (#1736), as counts: ``None`` where
+        orchestration is off."""
+
+        layer = self.snapshot.orchestration_layer if self.snapshot else None
+        if layer is None:
+            return None
+        return {
+            "schedule": layer.schedule,
+            "entry_count": len(layer.entries),
+            "definition_count": len(layer.definitions),
+            "definitions_unread": list(layer.definitions_unread),
+            "definitions_complete": layer.definitions_complete,
+            "unread": layer.unread,
+        }
+
     def data(self) -> dict[str, Any]:
         return {
             "snapshot_path": self.snapshot_path,
@@ -109,6 +125,7 @@ class SnapshotResult(Result):
                 if self.semantic_layer is not None
                 else None
             ),
+            "orchestration_layer": self._orchestration_data(),
         }
 
 
@@ -392,6 +409,9 @@ class ReconcileResult(Result):
     #: that vendor's authoring route. Separate from ``plan_id`` because the two
     #: plans land in different trees and are validated by different rules.
     semantic_plan_id: str | None = None
+    #: The plan re-deriving the schedule's stale entries (#1736), apart from
+    #: the project's: it writes into the orchestration project.
+    orchestration_plan_id: str | None = None
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -412,4 +432,6 @@ class ReconcileResult(Result):
             payload["plan_id"] = self.plan_id
         if self.semantic_plan_id is not None:
             payload["semantic_plan_id"] = self.semantic_plan_id
+        if self.orchestration_plan_id is not None:
+            payload["orchestration_plan_id"] = self.orchestration_plan_id
         return payload
