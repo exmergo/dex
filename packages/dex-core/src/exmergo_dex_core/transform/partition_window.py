@@ -671,7 +671,10 @@ def rewrite(sql: str, model: str, column: str) -> str:
         raise refuse(
             "has a watermark comparison dex could not place in its text"
             if not found
-            else f"compares {len(found)} columns with `{{{{ this }}}}` in its branch"
+            else (
+                f"compares a column with `{{{{ this }}}}` {len(found)} times in "
+                "its branch"
+            )
         )
     (comparison,) = found
     if (

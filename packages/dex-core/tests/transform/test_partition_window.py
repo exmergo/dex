@@ -208,6 +208,15 @@ def test_two_watermark_comparisons_are_refused_and_one_rewrites():
     for sql in (two, same):
         with pytest.raises(DeclarationError, match=r"single watermark|2 |under an OR"):
             _rewrite(sql)
+    # The same comparison ANDed twice is one boundary to the tree, but two
+    # places to put a window in the text: refused by the text's own count.
+    anded = MODEL.replace(
+        "(select max(loaded_at) from {{ this }})",
+        "(select max(loaded_at) from {{ this }}) and loaded_at > "
+        "(select max(loaded_at) from {{ this }})",
+    )
+    with pytest.raises(DeclarationError, match=r"`\{\{ this \}\}` 2 times"):
+        _rewrite(anded)
     assert pw.check_rewrite(MODEL, _rewrite(MODEL)) is None
 
 
@@ -462,30 +471,34 @@ def test_a_strategy_set_by_jinja_is_a_note_not_a_refusal():
 
 
 @pytest.mark.parametrize(
-    ("dialect", "keyed", "refused"),
+    ("dialect", "keyed", "strategy"),
     [
-        ("duckdb", False, True),
-        ("duckdb", True, False),
-        ("postgres", False, True),
-        ("postgres", True, False),
-        ("redshift", False, True),
-        ("snowflake", False, True),
-        ("snowflake", True, False),
-        ("bigquery", False, True),
-        ("databricks", True, False),
-        ("trino", True, True),
-        ("clickhouse", True, False),
-        ("clickhouse", False, True),
+        ("duckdb", False, "delete+insert"),
+        ("duckdb", True, None),
+        ("postgres", False, "append"),
+        ("postgres", True, None),
+        ("redshift", False, "append"),
+        ("snowflake", False, "merge"),
+        ("snowflake", True, None),
+        ("bigquery", False, "merge"),
+        ("databricks", True, None),
+        ("trino", True, "append"),
+        ("clickhouse", True, None),
+        ("clickhouse", False, "append"),
     ],
 )
-def test_the_adapter_default_decides_where_no_strategy_is_set(dialect, keyed, refused):
+def test_the_adapter_default_decides_where_no_strategy_is_set(dialect, keyed, strategy):
     files = _files(_config(None, key="event_id" if keyed else None))
 
     refusal, note = _refusal(files, dialect)
-    assert (refusal is not None) is refused
     assert note is None
-    if refused:
-        assert "adapter's default" in refusal
+    if strategy is None:
+        assert refusal is None
+    else:
+        # The refusal names the default the adapter runs, not only that one
+        # was refused: a keyless default that replaced by key would be wrong.
+        assert refusal is not None and "adapter's default" in refusal
+        assert f"incremental_strategy is `{strategy}`" in refusal
 
 
 def test_an_unknown_adapter_default_is_a_note():
