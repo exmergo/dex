@@ -1252,12 +1252,6 @@ class DexDbtProjectComponent(DbtProjectComponent):
             # load check (#1886).
             "exclude": {"form": where.form, "items": list(where.exclude)},
             "cases": [dict(case) for case in where.cases],
-            # The scope the cases were judged over, for the plan to judge the
-            # project before it by (#1886).
-            "scope": {
-                "checks": list(where.checks),
-                "materialized": list(where.materialized),
-            },
         }
 
     def _write_graph(

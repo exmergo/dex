@@ -21,8 +21,9 @@ never reaches the node's tests.
 
 `transform plan` now reads, from the component's graph file, each test where
 dbt's tag selection and Dex's held-out rule disagree, and refuses one the
-project did not have before the plan, naming its unique id: it judges the
-cases again over one more `dbt parse` of the project as it stood. One that
+project did not have before the plan, naming its unique id: it reads the
+cases before the plan from a second load of the code location as it stood.
+One that
 already stands is a note under `data.orchestration.held_out_check`, and the
 load logs it. Each case
 that already stands changes once held-out tests are excluded by tag:

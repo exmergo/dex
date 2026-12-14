@@ -23,7 +23,7 @@ fail, and one built to hold it, which must pass.
 from __future__ import annotations
 
 import copy
-import importlib
+from pathlib import Path
 
 import pytest
 
@@ -43,12 +43,8 @@ def load(monkeypatch):
     """The stand-in load, as ``test_plan_load_check`` gives it."""
 
     stand_in = _Load(AGREEING)
-    #: The manifest of the project before the plan, as the plan's own parse of
-    #: it would give it.
-    stand_in.before = (_manifest(), None)
     monkeypatch.setattr(olc, "run_load", stand_in)
     monkeypatch.setattr(olc, "_require_dagster", lambda path: None)
-    monkeypatch.setattr(olc, "pre_plan_manifest", lambda engine: stand_in.before)
     return stand_in
 
 
@@ -398,28 +394,22 @@ def test_a_package_node_is_not_in_the_project():
 
 # --- the plan's reading of the graph file ---------------------------------------
 #
-# The plan refuses a case the project did not have before it: the cases are
-# judged again over the pre-plan manifest, by the scope the graph file records.
-# Each test below writes the manifest before and after the plan; the graph
-# file is what the component writes for the one after.
+# The plan refuses a case the code location did not have before it: a second
+# load, of the location with no edit overlaid, gives the cases before the plan.
+# Each test below writes the manifest before and after the plan; each graph
+# file is what the component writes for one of them.
 
 
-def _document(*cases: dict, form: str = "tag", scope=None) -> dict:
+def _document(*cases: dict, form: str = "tag", items=cc.TAG_EXCLUDE) -> dict:
     graph = copy.deepcopy(AGREEING)
     graph["scheduled_checks"] = {
         "held_out": [],
         "unscheduled": [],
         "not_checks": [],
         "jobs": [],
-        "exclude": {"form": form, "items": list(cc.TAG_EXCLUDE)},
+        "exclude": {"form": form, "items": list(items)},
         "cases": list(cases),
     }
-    if scope is not None:
-        checks, materialized = scope
-        graph["scheduled_checks"]["scope"] = {
-            "checks": sorted(checks),
-            "materialized": sorted(materialized),
-        }
     return graph
 
 
@@ -427,11 +417,14 @@ def _written(manifest: dict, checks, materialized=(STG, MART)) -> dict:
     """The graph file the component writes for ``manifest``."""
 
     cases = cc.held_out_cases(manifest, set(checks), set(materialized))
-    return _document(*cases, scope=(checks, materialized))
+    return _document(*cases)
 
 
-def _before(manifest: dict):
-    return lambda: (manifest, None)
+def _before(manifest: dict, checks=(), materialized=(STG, MART)):
+    """The cases the second load gives for the code location before the
+    plan, ``manifest`` being its project."""
+
+    return lambda: (cc.held_out_cases(manifest, set(checks), set(materialized)), None)
 
 
 def _case(kind: str, files=("models/schema.yml",), *, in_project=True, **extra) -> dict:
@@ -494,12 +487,12 @@ def test_a_case_new_after_the_plan_refuses_and_one_standing_before_is_noted(kind
     (case,) = document["scheduled_checks"]["cases"]
     assert case["kind"] == kind
     with pytest.raises(olc.CodeLocationLoadError) as raised:
-        olc.held_out_check(document, _before(before))
+        olc.held_out_check(document, _before(before, checks))
     assert case["unique_id"] in str(raised.value)
     assert "did not have" in str(raised.value)
     assert str(raised.value).endswith("Fix it, then plan again")
     # The pair: the same case standing before the plan is a note.
-    checked = olc.held_out_check(document, _before(after))
+    checked = olc.held_out_check(document, _before(after, checks))
     report = checked.report["held_out_check"]
     assert report["status"] == "noted"
     assert report["cases"] == [{"unique_id": case["unique_id"], "kind": kind}]
@@ -520,14 +513,14 @@ def test_a_description_mentioning_the_tag_makes_no_case():
     checks = {_uid(standing), _uid(every)}
     before = _manifest(standing, every)
     checked = olc.held_out_check(
-        _written(_manifest(described, every), checks), _before(before)
+        _written(_manifest(described, every), checks), _before(before, checks)
     )
     assert checked.report["held_out_check"]["status"] == "noted"
     tagged = copy.deepcopy(every)
     tagged["tags"].append("dex_scheduled")
     with pytest.raises(olc.CodeLocationLoadError) as raised:
         olc.held_out_check(
-            _written(_manifest(standing, tagged), checks), _before(before)
+            _written(_manifest(standing, tagged), checks), _before(before, checks)
         )
     assert _uid(tagged) in str(raised.value)
 
@@ -548,7 +541,7 @@ def test_a_tag_moved_between_tests_of_one_file_that_makes_a_case_is_refused():
     document = _written(after, checks)
     assert document["scheduled_checks"]["exclude"]["items"] == list(cc.TAG_EXCLUDE)
     with pytest.raises(olc.CodeLocationLoadError) as raised:
-        olc.held_out_check(document, _before(_manifest(a, b, c)))
+        olc.held_out_check(document, _before(_manifest(a, b, c), checks))
     assert _uid(moved_b) in str(raised.value)
 
 
@@ -574,7 +567,7 @@ def test_a_tag_moved_between_data_tests_folders_that_makes_a_case_is_refused():
         singular("in_a", "a"), singular("in_b", "b", tags=["dex_scheduled"]), keep
     )
     with pytest.raises(olc.CodeLocationLoadError) as raised:
-        olc.held_out_check(_written(after, {_uid(keep)}), _before(before))
+        olc.held_out_check(_written(after, {_uid(keep)}), _before(before, {_uid(keep)}))
     assert _uid(in_b) in str(raised.value)
     assert "singular_test" in str(raised.value)
 
@@ -592,7 +585,7 @@ def test_a_move_that_makes_no_new_case_is_not_refused():
     moved_a["tags"], moved_b["tags"] = [], ["dex_scheduled"]
     checked = olc.held_out_check(
         _written(_manifest(moved_a, moved_b, both), checks),
-        _before(_manifest(a, b, both)),
+        _before(_manifest(a, b, both), checks),
     )
     report = checked.report["held_out_check"]
     assert report["status"] == "noted"
@@ -606,47 +599,68 @@ def test_a_new_test_that_is_a_case_refuses():
 
 
 @pytest.mark.parametrize(
-    ("scope", "reason"),
-    [
-        (None, "no_scope_recorded"),
-        (({f"test.{P}.both_cadences"}, {STG}), "pre_plan_parse_failed"),
-    ],
-    ids=["no_scope", "no_pre_plan_manifest"],
+    "reason", ["pre_plan_not_loadable", "pre_plan_load_failed", "pre_plan_graph_unread"]
 )
-def test_where_the_project_before_the_plan_cannot_be_judged_each_case_is_noted(
-    scope, reason
+def test_where_the_location_before_the_plan_cannot_be_judged_each_case_is_noted(
+    reason,
 ):
-    document = _document(_case(cc.BOTH_CADENCES), scope=scope)
-    checked = olc.held_out_check(document, lambda: (None, "pre_plan_parse_failed"))
+    document = _document(_case(cc.BOTH_CADENCES))
+    checked = olc.held_out_check(document, lambda: (None, reason))
     report = checked.report["held_out_check"]
     assert report["status"] == "noted"
     assert report["before"] == {"status": "not_compared", "reason_code": reason}
     assert any("none refused" in w for w in checked.warnings)
+    # No second load to ask is read the same way.
+    report = olc.held_out_check(document).report["held_out_check"]
+    assert report["before"] == {
+        "status": "not_compared",
+        "reason_code": "pre_plan_not_loadable",
+    }
 
 
-def test_the_project_before_the_plan_is_parsed_only_for_a_refusable_case():
+def test_the_location_before_the_plan_is_loaded_only_for_a_refusable_case():
     def refuse() -> None:
-        raise AssertionError("parsed the project before the plan")
+        raise AssertionError("loaded the code location before the plan")
 
-    scope = (set(), {STG})
     for kind in (cc.TAGGED_PARENT, cc.CASE_VARIANT):
-        checked = olc.held_out_check(
-            _document(_case(kind), scope=scope), refuse, case_folds=True
-        )
+        checked = olc.held_out_check(_document(_case(kind)), refuse, case_folds=True)
         assert checked.report["held_out_check"]["before"] == {"status": "not_needed"}
     # The pair: a refusable case asks for it.
     called = []
     with pytest.raises(olc.CodeLocationLoadError):
         olc.held_out_check(
-            _document(_case(cc.BOTH_CADENCES), scope=scope),
-            lambda: called.append(1) or (_manifest(), None),
+            _document(_case(cc.BOTH_CADENCES)),
+            lambda: called.append(1) or ([], None),
         )
     assert called == [1]
 
 
+@pytest.mark.parametrize(
+    ("form", "items", "said", "unsaid"),
+    [
+        ("tag", cc.TAG_EXCLUDE, "leaves it out of each materialization", "keeps it"),
+        ("per_test", ("fqn:shop.t,resource_type:test",), "keeps it", "leaves it out"),
+        ("tag", (), "keeps it", "leaves it out"),
+    ],
+    ids=["tag_in_force", "per_test", "nothing_excluded"],
+)
+def test_a_case_is_described_as_the_exclude_in_force_runs_it(form, items, said, unsaid):
+    """Under the tag exclude a test with both cadence tags runs nowhere; under
+    one selector per test, or no exclude, dex_every_run keeps it in each
+    materialization. The note and the refusal both say which."""
+
+    case = _case(cc.BOTH_CADENCES)
+    document = _document(case, form=form, items=items)
+    (warning,) = olc.held_out_check(document, lambda: ([case], None)).warnings
+    assert said in warning and unsaid not in warning
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        olc.held_out_check(document, lambda: ([], None))
+    assert said in str(raised.value) and unsaid not in str(raised.value)
+
+
 def test_a_tagged_nodes_note_names_the_fallback_and_its_limit():
     after, _, checks = _made(cc.TAGGED_NODE)
-    checked = olc.held_out_check(_written(after, checks), _before(after))
+    checked = olc.held_out_check(_written(after, checks), _before(after, checks))
     (warning,) = checked.warnings
     assert "one exclude selector per held-out test" in warning
     assert "above 200 resources" in warning
@@ -655,9 +669,7 @@ def test_a_tagged_nodes_note_names_the_fallback_and_its_limit():
 
 def test_a_tagged_parent_is_noted_even_where_the_plan_makes_it():
     case = _case(cc.TAGGED_PARENT, files=("models/sources.yml",))
-    checked = olc.held_out_check(
-        _document(case, scope=(set(), {STG})), _before(_manifest())
-    )
+    checked = olc.held_out_check(_document(case), _before(_manifest()))
     assert checked.report["held_out_check"]["status"] == "noted"
 
 
@@ -665,7 +677,7 @@ def test_a_tagged_parent_is_noted_even_where_the_plan_makes_it():
 def test_a_case_variant_is_noted_on_windows_alone_and_never_refused(folds):
     case = _case(cc.CASE_VARIANT)
     checked = olc.held_out_check(
-        _document(case, scope=(set(), {STG})), _before(_manifest()), case_folds=folds
+        _document(case), _before(_manifest()), case_folds=folds
     )
     noted = checked.report["held_out_check"]["cases"]
     if folds:
@@ -682,7 +694,7 @@ def test_a_case_the_component_recorded_as_unrefusable_is_only_noted():
     after, before, checks = _made(cc.BOTH_CADENCES)
     document = _written(after, checks)
     document["scheduled_checks"]["cases"][0]["refusable"] = False
-    checked = olc.held_out_check(document, _before(before))
+    checked = olc.held_out_check(document, _before(before, checks))
     assert checked.report["held_out_check"]["status"] == "noted"
     assert checked.report["held_out_check"]["before"] == {"status": "not_needed"}
 
@@ -695,7 +707,7 @@ def test_a_graph_file_with_no_cases_is_not_checked_never_clean():
     }
     assert checked.warnings
     # The pair: a graph file that records none clean.
-    clean = olc.held_out_check(_document(scope=(set(), {STG})), _before(_manifest()))
+    clean = olc.held_out_check(_document(), _before(_manifest()))
     assert clean.report["held_out_check"] == {
         "status": "clean",
         "exclude": "tag",
@@ -704,71 +716,79 @@ def test_a_graph_file_with_no_cases_is_not_checked_never_clean():
     }
 
 
-class _Engine:
-    class config:  # noqa: N801 - the engine's own attribute name
-        dbt_target = "dev"
+def _location(root):
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.transform.orchestration_edits import SCHEDULE_FILE
 
-    def __init__(self, root) -> None:
-        self.root = root
-
-    def project_dir(self):
-        return self.root
+    with DexEngine.from_repo(str(root)) as engine:
+        path = engine.config.orchestration.path
+        return root, Path(engine.project_dir()), path, f"{path}/{SCHEDULE_FILE}"
 
 
-@pytest.mark.parametrize(
-    ("parsed", "expected"),
-    [
-        ({"available": True, "success": True, "manifest": {"nodes": {}}}, None),
-        ({"available": False, "success": None}, "dbt_unavailable"),
-        (
-            {"available": True, "success": False, "manifest": None},
-            "pre_plan_parse_failed",
-        ),
-        (
-            {"available": True, "success": True, "manifest": None},
-            "pre_plan_manifest_unread",
-        ),
-    ],
-    ids=["parsed", "no_dbt", "parse_failed", "no_manifest"],
-)
-def test_the_pre_plan_manifest_is_one_parse_of_the_project_with_no_edit(
-    tmp_path, monkeypatch, parsed, expected
+def test_the_cases_before_the_plan_are_a_second_load_with_no_edit(
+    tmp_path, monkeypatch, load
 ):
-    build = importlib.import_module("exmergo_dex_core.transform.build")
+    root = _repo(tmp_path, monkeypatch)
+    mart = (root / "analytics" / "models" / "mart.sql").read_text("utf-8")
+    case = _case(cc.BOTH_CADENCES)
+    load.graph = _document(case)
+    assert olc.pre_plan_cases(*_location(root)) == ([case], None)
+    assert len(load.calls) == 1
+    # The load read the tree as it stands: no plan edit is overlaid.
+    assert load.seen["mart"] == mart
 
-    seen = []
 
-    def shadow_parse(project_dir, edits, **kwargs):
-        seen.append((project_dir, list(edits), kwargs))
-        return parsed
+@pytest.mark.parametrize("broken", ["returncode", "no_graph", "no_cases", "ejected"])
+def test_each_way_the_second_load_fails_is_named(tmp_path, monkeypatch, load, broken):
+    from .schedule_helpers import ORCH
 
-    monkeypatch.setattr(build, "shadow_parse", shadow_parse)
-    manifest, reason = olc.pre_plan_manifest(_Engine(tmp_path))
-    assert seen == [(tmp_path, [], {"target": "dev", "keep_manifest": True})]
-    assert reason == expected
-    assert (manifest == {"nodes": {}}) is (expected is None)
+    root = _repo(tmp_path, monkeypatch)
+    load.graph = _document(_case(cc.BOTH_CADENCES))
+    if broken == "returncode":
+        load.returncode = 1
+    elif broken == "no_graph":
+        load.graph = None
+    elif broken == "no_cases":
+        load.graph = copy.deepcopy(AGREEING)
+    else:
+        (root / ORCH / "dex_ejected.yml").write_text("version: 1\n", "utf-8")
+    expected = {
+        "returncode": "pre_plan_load_failed",
+        "no_graph": "pre_plan_graph_unread",
+        "no_cases": "pre_plan_graph_unread",
+        "ejected": "pre_plan_not_loadable",
+    }[broken]
+    assert olc.pre_plan_cases(*_location(root)) == (None, expected)
 
 
 # --- through `transform plan`, with a stand-in load --------------------------------
 
 
-def _stand_in(load, kind: str = cc.BOTH_CADENCES, *, standing: bool) -> None:
-    """The graph file the stand-in load writes, holding one case, and the
-    manifest the project had before the plan: with the case, or without."""
+def _stand_in(load, monkeypatch, kind: str = cc.BOTH_CADENCES, *, standing: bool):
+    """The stand-in load gives the plan's copy a graph file holding one case,
+    and the second load, of the location before the plan, one with the case
+    or without it."""
 
     after, before, checks = _made(kind)
-    load.graph = _written(after, checks)
-    load.before = (after if standing else before, None)
+    graphs = [_written(after, checks), _written(after if standing else before, checks)]
+
+    def run(location, scratch, *, timeout):
+        load.graph = graphs[min(len(load.calls), 1)]
+        return _Load.__call__(load, location, scratch, timeout=timeout)
+
+    monkeypatch.setattr(olc, "run_load", run)
 
 
 def test_a_plan_whose_edit_makes_a_case_is_refused_and_stores_nothing(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    _stand_in(load, standing=False)
+    _stand_in(load, monkeypatch, standing=False)
     with pytest.raises(olc.CodeLocationLoadError) as raised:
         _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
     assert f"test.{P}.t" in str(raised.value)
+    # The second load ran, on the location before the plan.
+    assert len(load.calls) == 2
     with DexEngine.from_repo(str(root)) as engine:
         assert engine.plans().plans == []
 
@@ -777,7 +797,7 @@ def test_the_same_case_standing_is_noted_on_the_stored_plan(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    _stand_in(load, standing=True)
+    _stand_in(load, monkeypatch, standing=True)
     planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
     assert planned.plan_id
     assert planned.orchestration["held_out_check"]["status"] == "noted"
@@ -794,7 +814,7 @@ def test_an_ejected_location_reads_the_held_out_check_as_not_checked(
 
     root = _repo(tmp_path, monkeypatch)
     (root / ORCH / "dex_ejected.yml").write_text("version: 1\n", "utf-8")
-    _stand_in(load, standing=False)
+    _stand_in(load, monkeypatch, standing=False)
     planned = _plan(root, sql("mart", "select id from {{ ref('stg_a') }}\n"))
     assert planned.orchestration["held_out_check"] == {
         "status": "not_checked",
@@ -806,7 +826,7 @@ def test_a_plan_stored_with_no_parse_reads_the_cases_as_not_checked(
     tmp_path, monkeypatch, load
 ):
     root = _repo(tmp_path, monkeypatch)
-    _stand_in(load, standing=False)
+    _stand_in(load, monkeypatch, standing=False)
     planned = _plan(
         root, sql("mart", "select id from {{ ref('stg_a') }}\n"), no_parse=True
     )

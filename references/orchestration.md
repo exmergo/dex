@@ -717,22 +717,27 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   plan's warnings (`load.status: not_run`, `reason_code: no_parse`).
 
 - **The held-out cases** the graph file records (`scheduled_checks.cases`,
-  see "Scheduled checks" below) are read against the project before the plan
-  (#1886). A case the project did not have before the plan is one the plan's
-  edits make, and refuses it, naming each unique id. The plan judges the
-  cases again over the manifest of the project before it, by the scope the
-  graph file records (`scheduled_checks.scope`: the component's checks and
-  the nodes it materializes), and a case whose unique id and kind are not
-  among them is new. That manifest is one `dbt parse` of a throwaway copy of
-  the project with no edit overlaid, on the plan's dev target, and runs only
-  where the graph file records a case that can refuse. A case already
-  standing is a warning naming it, and the plan is stored. A `case_variant`
-  is a note on Windows alone and never refuses, nor does a `tagged_parent`.
-  Where the project before the plan cannot be judged (no scope recorded, dbt
-  or its profile missing, a parse that fails or writes no manifest), each
-  case is a note and `before` says why. Where the graph is not compared for
-  one of the reasons above, nor are the cases; a graph file that records
-  none reads `no_cases_recorded`.
+  see "Scheduled checks" below) are read against the code location as it
+  stood before the plan (#1886). A refusable case the location did not have
+  before the plan is one the plan's edits make, and refuses it, naming each
+  unique id. The cases before the plan come from a second `dg check defs`,
+  on a throwaway copy of the repository with no edit overlaid, so dbt parses
+  on the component's own target and settings, as in the load of the plan's
+  copy; a case whose unique id and kind are not among them is new. The
+  second load runs only where the graph file records a case that can
+  refuse, and costs as much as the first. A case already standing is a
+  warning naming it, and the plan is stored. A `case_variant` is a note on
+  Windows alone and never refuses, nor does a `tagged_parent`, new or not.
+  Where the location before the plan cannot be judged (it holds no Dex
+  component a load reads, its load fails, or the load writes no graph file
+  recording cases), each case is a note, none refuses, and `before` says
+  why. The cases are read whenever the graph file is: with `ejected`,
+  `no_dex_component`, `graph_not_written`, `graph_unreadable` or
+  `schedule_mismatch` above they are not, while with a `manifest_*` reason
+  the graph comparison is skipped but the cases are still read, and can
+  still refuse the plan. A graph file whose `scheduled_checks.cases` is
+  absent or not a list reads `no_cases_recorded`; one whose list is empty
+  is `clean`.
 
 `data.orchestration` adds `load` (`status`: `loaded` or `not_run`, and any
 `skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
@@ -741,8 +746,10 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 `not_checked`, with its `reason_code`; checked, the `exclude` form, the
 noted `cases`, each `unique_id` and `kind`, and `before`: `compared`,
 `not_needed` where no case can refuse, or `not_compared` with its
-`reason_code`: `no_scope_recorded`, `dbt_unavailable`,
-`pre_plan_parse_failed` or `pre_plan_manifest_unread`).
+`reason_code`: `pre_plan_not_loadable`, `pre_plan_load_failed` or
+`pre_plan_graph_unread`). Each note and refusal says what its case does
+under the exclude the graph file records as in force: the tag exclude,
+or one selector per test or none.
 
 ## The Dex dbt component
 
@@ -1016,10 +1023,11 @@ each one, naming its unique id and what it does under the exclude the
 component settled on. The plan's load check reads them (see "The plan's load
 check" above): a case the project did not have before the plan refuses it,
 naming the unique id; a case already standing is a note on every plan. The
-cases before the plan are read as dbt resolves them, so a description that
-names a tag makes none, and a tag moved from one test to another, or from
-one folder to another under `data_tests`, makes a case wherever the test it
-lands on becomes one. Only this component's tests count: a test it never runs
+cases before the plan are read as the component records them on a second
+load, with dbt resolving the tags on the component's target, so a
+description that names a tag makes none, and a tag moved from one test to
+another, or from one folder to another under `data_tests`, makes a case
+wherever the test it lands on becomes one. Only this component's tests count: a test it never runs
 (a unit test on a model it does not build, a singular test beside no model it
 builds) is no case here. The cases, each with how it moves once held-out tests
 are excluded by tag:

@@ -390,8 +390,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # fixtures each test builds (a copy and a `dbt parse` each). The rest,
     # materializations over `by_tag`, stays in the first group.
     "orchestration-exclude-by-tag": (_BY_TAG,),
-    # Plans through a real load: each a `dg check defs` and two dbt parses
-    # (the plan's own, and the project before it), so two to a group.
+    # Plans through a real load: each two `dg check defs` (the location as
+    # the plan leaves it, and as it stood) and the plan's own parse, so two
+    # to a group.
     "orchestration-exclude-by-tag-b": _cut(
         _BY_TAG,
         "test_a_plan_adding_the_second_cadence_tag_is_refused_naming_the_test",
@@ -405,6 +406,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "orchestration-exclude-by-tag-f": _cut(
         _BY_TAG,
         "test_a_tag_moved_between_data_tests_folders_is_refused_where_it_makes_a_case",
+        "test_the_same_move_to_a_folder_holding_no_test_makes_no_case",
     ),
     "orchestration-exclude-by-tag-c": _cut(  # the per-test form
         _BY_TAG,

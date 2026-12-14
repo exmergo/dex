@@ -497,14 +497,10 @@ def _data_tests_tag(fixture: OrchestrationFixture, folder: str) -> PlanEdit:
     )
 
 
-def test_a_tag_moved_between_data_tests_folders_is_refused_where_it_makes_a_case(
-    by_tag, tmp_path
-):
-    """Before the plan, folder ``a`` of the tests carries dex_scheduled, so
-    its singular test over two models is a case already. The plan moves the
-    tag to folder ``b``: the project file writes the tag as often as before,
-    and dbt gives it to ``b``'s singular test, a case the project did not
-    have. The pair: the same move to a folder holding no test makes none."""
+def _two_folders(by_tag, tmp_path) -> OrchestrationFixture:
+    """The fixture with a singular test over two models in each of the test
+    folders ``a`` and ``b``, and ``dbt_project.yml`` tagging folder ``a``
+    dex_scheduled before the plan: ``a``'s test is a case already."""
 
     fixture = _copy(by_tag[0], tmp_path)
     reads_two = (
@@ -520,10 +516,28 @@ def test_a_tag_moved_between_data_tests_folders_is_refused_where_it_makes_a_case
     (fixture.dbt_dir / "dbt_project.yml").write_text(
         standing.new_content, encoding="utf-8"
     )
+    return fixture
+
+
+def test_a_tag_moved_between_data_tests_folders_is_refused_where_it_makes_a_case(
+    by_tag, tmp_path
+):
+    """The plan moves the tag from folder ``a`` to folder ``b``: the project
+    file writes it as often as before, and dbt gives it to ``b``'s singular
+    test, a case the code location did not have before the plan."""
+
+    fixture = _two_folders(by_tag, tmp_path)
     with pytest.raises(olc.CodeLocationLoadError) as raised:
         _plan(fixture, _data_tests_tag(fixture, "b"))
     assert f"test.{PROJECT_NAME}.in_b" in str(raised.value)
     assert f"test.{PROJECT_NAME}.in_a" not in str(raised.value)
+
+
+def test_the_same_move_to_a_folder_holding_no_test_makes_no_case(by_tag, tmp_path):
+    """The pair of the test above: moved to folder ``c``, the tag reaches no
+    test, so the plan makes no new case and goes ahead."""
+
+    fixture = _two_folders(by_tag, tmp_path)
     planned = _plan(fixture, _data_tests_tag(fixture, "c"))
     assert planned.plan_id
     report = planned.orchestration["held_out_check"]

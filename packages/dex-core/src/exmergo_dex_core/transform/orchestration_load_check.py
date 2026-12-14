@@ -81,7 +81,6 @@ from typing import Any
 
 import yaml
 
-from ..check_cadence import held_out_cases
 from ..edits import EditOp
 from .plans import PlanEdit, PlanError
 
@@ -949,8 +948,8 @@ def _not_checked(reason: str, why: str) -> LoadCheck:
 #: does on Windows: a case variant is noted here only then.
 CASE_FOLDS = os.name == "nt"
 
-#: What each case does once the plan lands, and its fix, for a refusal or a
-#: note.
+#: What each case does once the plan lands where the tag exclude is in force,
+#: and its fix, for a refusal or a note.
 _CASE_TEXT = {
     "both_cadences": (
         "carries both dex_scheduled and dex_every_run, so the tag exclude leaves "
@@ -985,82 +984,135 @@ _CASE_TEXT = {
         "method matches on Windows: excluded there though Dex does not hold it out"
     ),
 }
-
-
-def _case_line(case: Mapping[str, Any]) -> str:
-    text = _CASE_TEXT.get(str(case.get("kind")), str(case.get("kind")))
-    return f"{case.get('unique_id')} {text.format(test_kind=case.get('test_kind'))}"
-
-
-#: Where the manifest of the project before the plan comes from: the reason
-#: code a plan reads when it could not be had, else ``None``.
-PrePlanManifest = tuple[Mapping[str, Any] | None, str | None]
-
-_BEFORE_WHY = {
-    "no_scope_recorded": (
-        "the component's graph file records no scope (checks and materialized "
-        "nodes) to judge the project before the plan by"
+#: The same where the tag exclude is not in force: the component keeps one
+#: selector per held-out test, or excludes nothing (no check carries a
+#: held-out tag). The node kinds only arise there, and read as above.
+_CASE_TEXT_KEPT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: dex_every_run keeps it in "
+        "each materialization while the component excludes by one selector per "
+        "test, but the tag exclude would leave it running nowhere; drop one of "
+        "the two"
     ),
-    "dbt_unavailable": "dbt or the project's profiles.yml is not available",
-    "pre_plan_parse_failed": "the project before the plan does not parse",
-    "pre_plan_manifest_unread": (
-        "the parse of the project before the plan wrote no manifest"
+    "not_a_check": (
+        "is not an asset check ({test_kind}) and carries a held-out tag: no tag "
+        "exclude is in force, so it runs where dbt runs it, but the tag exclude "
+        "would leave it running nowhere; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: its own "
+        "selector excludes it while the component excludes by one selector per "
+        "test, but no dbt tag criterion reaches the marker; add the dex_monitor "
+        "tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags alone: its own selector excludes "
+        "it while the component excludes by one selector per test, but dbt's "
+        "tag: method reads the node tags alone"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on Windows: Dex does not hold it out, and no tag exclude "
+        "is in force, so it runs where dbt runs it"
     ),
 }
 
 
-def pre_plan_manifest(engine: Any) -> PrePlanManifest:
-    """The manifest of the dbt project as it stands before the plan: one
-    ``dbt parse`` of a throwaway copy with no edit overlaid
-    (:func:`~.build.shadow_parse`), on the dev target the plan reads."""
+def _tag_in_force(split: Mapping[str, Any]) -> bool:
+    """Whether the graph file records the tag exclude as the one in force: the
+    ``tag`` form excluding something, rather than one selector per test, or
+    nothing."""
 
-    from .build import shadow_parse
-
-    parsed = shadow_parse(
-        Path(engine.project_dir()),
-        [],
-        target=engine.config.dbt_target,
-        keep_manifest=True,
-    )
-    if not parsed.get("available"):
-        return None, "dbt_unavailable"
-    if not parsed.get("success"):
-        return None, "pre_plan_parse_failed"
-    manifest = parsed.get("manifest")
-    if not isinstance(manifest, Mapping):
-        return None, "pre_plan_manifest_unread"
-    return manifest, None
+    exclude = split.get("exclude")
+    if not isinstance(exclude, Mapping):
+        return True
+    return exclude.get("form") == "tag" and bool(exclude.get("items"))
 
 
-def _scope(split: Mapping[str, Any]) -> tuple[set[str], set[str]] | None:
-    scope = split.get("scope")
-    if not isinstance(scope, Mapping):
-        return None
-    checks, materialized = scope.get("checks"), scope.get("materialized")
-    if not isinstance(checks, list) or not isinstance(materialized, list):
-        return None
-    return {str(u) for u in checks}, {str(u) for u in materialized}
+def _case_line(case: Mapping[str, Any], tag_in_force: bool = True) -> str:
+    kind = str(case.get("kind"))
+    texts = _CASE_TEXT if tag_in_force else {**_CASE_TEXT, **_CASE_TEXT_KEPT}
+    if kind == "case_variant" and case.get("node"):
+        texts = _CASE_TEXT
+    text = texts.get(kind, kind)
+    return f"{case.get('unique_id')} {text.format(test_kind=case.get('test_kind'))}"
+
+
+#: The held-out cases of the code location as it stood before the plan, or
+#: ``None`` with the reason code they could not be had for.
+PrePlanCases = tuple[list[Mapping[str, Any]] | None, str | None]
+
+_BEFORE_WHY = {
+    "pre_plan_not_loadable": (
+        "the code location before the plan holds no Dex component a load reads "
+        "(no Dagster project, no Dex component, or an ejected location)"
+    ),
+    "pre_plan_load_failed": "the code location before the plan does not load",
+    "pre_plan_graph_unread": (
+        "the load of the code location before the plan wrote no graph file "
+        "recording held-out cases"
+    ),
+}
+
+
+def pre_plan_cases(
+    repo_root: Path, dbt_dir: Path, path: str, schedule_path: str
+) -> PrePlanCases:
+    """The held-out cases the Dex component records when the code location
+    loads as it stood before the plan: a second ``dg check defs``, on a
+    throwaway copy with no edit overlaid, so dbt parses on the component's own
+    target and settings, exactly as the load of the plan's copy did."""
+
+    from ..orchestration_templates import DEX_COMPONENT_TYPE
+    from .orchestration_eject import read_marker
+
+    with post_plan_copy(repo_root, dbt_dir, path, (), ()) as copy:
+        location = copy.orchestration_dir
+        if (
+            not _is_dg_project(location)
+            or read_marker(location) is not None
+            or not _holds_component(location, DEX_COMPONENT_TYPE)
+        ):
+            return None, "pre_plan_not_loadable"
+        skip_package_install(location)
+        scratch = copy.root.parent / "s"
+        scratch.mkdir()
+        outcome = run_load(location, scratch, timeout=LOAD_TIMEOUT_SECONDS)
+        if outcome.timed_out or outcome.returncode != 0:
+            return None, "pre_plan_load_failed"
+        graph_path = copy.root / PurePosixPath(schedule_path).parent / GRAPH_FILE
+        try:
+            document = json.loads(graph_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None, "pre_plan_graph_unread"
+        split = (
+            document.get("scheduled_checks") if isinstance(document, Mapping) else None
+        )
+        cases = split.get("cases") if isinstance(split, Mapping) else None
+        if not isinstance(cases, list):
+            return None, "pre_plan_graph_unread"
+        return [case for case in cases if isinstance(case, Mapping)], None
 
 
 def held_out_check(
     document: Mapping[str, Any],
-    manifest_before: Callable[[], PrePlanManifest] | None = None,
+    cases_before: Callable[[], PrePlanCases] | None = None,
     *,
     case_folds: bool | None = None,
 ) -> LoadCheck:
     """The cases the component recorded in its graph file
-    (``scheduled_checks.cases``) read against the project before the plan
-    (#1886).
+    (``scheduled_checks.cases``) read against the code location as it stood
+    before the plan (#1886).
 
-    A refusable case the project did not have before the plan is one the
-    plan's edits make, and refuses it, naming each unique id: the cases are
-    judged again over ``manifest_before()`` (the pre-plan manifest), by the
-    scope the graph file records (``scheduled_checks.scope``), and a case is
-    new where its unique id and kind are not among them. Every other case is
-    a note. ``manifest_before`` is called only where a refusable case is
+    A refusable case the code location did not have before the plan is one
+    the plan's edits make, and refuses it, naming each unique id: a case is
+    new where its unique id and kind are not among ``cases_before()`` (a
+    second load, of the code location with no edit overlaid). Every other
+    case is a note. ``cases_before`` is called only where a refusable case is
     recorded. A case variant is a note on Windows alone, and never refuses.
-    Where the project before the plan cannot be judged, each case is noted
-    and ``before`` says why none was compared."""
+    Where the code location before the plan cannot be judged, each case is
+    noted and ``before`` says why. Notes and refusals say what each case does
+    under the exclude the component recorded as in force."""
 
     folds = CASE_FOLDS if case_folds is None else case_folds
     split = document.get("scheduled_checks")
@@ -1079,6 +1131,7 @@ def held_out_check(
                 "disagree"
             ],
         )
+    in_force = _tag_in_force(split)
     recorded = [
         case
         for case in cases
@@ -1092,21 +1145,15 @@ def held_out_check(
     before: dict[str, Any] = {"status": "not_needed"}
     new: list[Mapping[str, Any]] = []
     if refusable:
-        scope = _scope(split)
-        reason: str | None
-        if scope is None:
-            manifest, reason = None, "no_scope_recorded"
-        elif manifest_before is None:
-            manifest, reason = None, "dbt_unavailable"
+        found: list[Mapping[str, Any]] | None
+        if cases_before is None:
+            found, reason = None, "pre_plan_not_loadable"
         else:
-            manifest, reason = manifest_before()
-        if manifest is None or scope is None:
+            found, reason = cases_before()
+        if found is None:
             before = {"status": "not_compared", "reason_code": reason}
         else:
-            standing = {
-                (case["unique_id"], case["kind"])
-                for case in held_out_cases(manifest, *scope)
-            }
+            standing = {(case.get("unique_id"), case.get("kind")) for case in found}
             new = [
                 c for c in refusable if (c["unique_id"], c.get("kind")) not in standing
             ]
@@ -1114,9 +1161,9 @@ def held_out_check(
     if new:
         raise CodeLocationLoadError(
             "the plan's edits make a test that dbt's tag selection and Dex's "
-            "held-out rule read apart, one the project before the plan did not "
-            "have: "
-            + "; ".join(_case_line(case) for case in new)
+            "held-out rule read apart, one the code location before the plan "
+            "did not have: "
+            + "; ".join(_case_line(case, in_force) for case in new)
             + ". Fix it, then plan again"
         )
     exclude = split.get("exclude")
@@ -1133,7 +1180,8 @@ def held_out_check(
         }
     }
     warnings = [
-        f"{_case_line(case)} (it stands in the project, so the plan goes ahead)"
+        f"{_case_line(case, in_force)} (it stands in the project, so the plan "
+        "goes ahead)"
         for case in recorded
     ]
     if before["status"] == "not_compared":
@@ -1148,7 +1196,7 @@ def held_out_check(
 def _compare(
     copy: LoadCopy,
     schedule_path: str,
-    manifest_before: Callable[[], PrePlanManifest] | None = None,
+    cases_before: Callable[[], PrePlanCases] | None = None,
 ) -> LoadCheck:
     """The comparison after a load that succeeded, or why it was not run, and
     the held-out cases the graph file records read against the plan
@@ -1196,7 +1244,7 @@ def _compare(
             "downstream entries are not the ones read here",
         )
     # Refuses where the plan's edits make a case, before any comparison.
-    held = held_out_check(document, manifest_before)
+    held = held_out_check(document, cases_before)
 
     manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
     if manifest is None:
@@ -1555,7 +1603,11 @@ def check_code_location(
                 f"{reason}"
             )
         compared = _compare(
-            copy, schedule_path, manifest_before=lambda: pre_plan_manifest(engine)
+            copy,
+            schedule_path,
+            cases_before=lambda: pre_plan_cases(
+                repo_root, dbt_dir, path, schedule_path
+            ),
         )
         report = {"load": {"status": "loaded", "command": "dg check defs"}}
         if without_deps:
