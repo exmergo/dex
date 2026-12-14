@@ -65,6 +65,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "relationships",
         "map",
         "diagram",
+        "lineage",
         "query",
         "cluster",
         "semantic",
@@ -78,6 +79,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "plans",
         "macro",
         "references",
+        # The index compared with the graph that runs (#1714): the manifest's
+        # `depends_on` or an orchestrator's graph file. Repo-only and free.
+        "graph-check",
         "rename",
         "remove",
         "place",
@@ -97,6 +101,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "ground",
         "classify",
         "preflight",
+        # The Dex component written out as Python @dbt_assets, once (#1751):
+        # one stored plan, repo-only and free.
+        "orchestration",
     ],
     # `define`/`update`/`plan` author the dbt semantic layer; each vendor whose
     # native documents dex authors gets a subcommand of its own name for them.
@@ -133,10 +140,14 @@ COMMAND_SURFACE: dict[str, list[str]] = {
     # and a file that cannot build one is exactly when these are needed.
     "config": ["get", "validate", "set", "unset"],
     # demo: the on-ramp. No subcommands, because there is exactly one thing to
-    # do and it is the first command a new user runs. It is also the only verb
-    # that creates a data file, which is why it lives on its own path (see
-    # `demo/warehouse.py`) rather than anywhere near a connector.
+    # do and it is the first command a new user runs. With `mirror`, it is one
+    # of the two verbs that create a data file, which is why it lives on its own
+    # path (see `demo/warehouse.py`) rather than anywhere near a connector.
     "demo": [],
+    # mirror: a Dex-owned local DuckDB copy of a MotherDuck database (#1793).
+    # No subcommands. With demo, the only verb that creates a data file, and it
+    # writes through `mirror/writer.py`, off the connector path like demo's.
+    "mirror": [],
     # procedure: the agent procedure (#502), the one text every SKILL.md and
     # AGENTS.md carries between markers. No subcommands, and routed in `main`
     # before an engine is built, like `config`: an agent with only the package,
@@ -298,6 +309,8 @@ _GROUP_HELP: dict[str, str] = {
     "config": "read, check and change .dex/config.yml, as reviewable diffs",
     "demo": "create a seeded local DuckDB warehouse to try dex against "
     "(no credentials, no network)",
+    "mirror": "copy a MotherDuck database into a local DuckDB file dex owns "
+    "(priced, confirmed; refresh by running it again)",
     "procedure": "print the agent procedure, or the block to paste into "
     "CLAUDE.md / AGENTS.md (no connection)",
     "feedback": "report a bug or suggest an improvement: the environment to "
@@ -340,6 +353,14 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "draw the cached map as a Mermaid ER diagram",
         "Serialize the .dex/ map as a Mermaid erDiagram. Free and "
         "connectionless: it reads only the cache.",
+    ),
+    ("explore", "lineage"): (
+        "the manifest's graph, and what a plan reached",
+        "Read the dbt manifest's graph: sources, models, seeds, snapshots, "
+        "semantic models and metrics, with typed edges, declarations, PII flags "
+        "and attached tests. With --for-plan, mark each node edited, reached or "
+        "outside, with the comparison and build evidence for each. Free and "
+        "connectionless: it reads the manifest and the .dex/ store only.",
     ),
     ("explore", "query"): (
         "run guarded SELECTs through the query firewall",
@@ -403,6 +424,22 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "and installed packages, and say how complete the answer is. With "
         "--usage, also how other models filter, branch on or aggregate each "
         "model.column. Repo-only and free.",
+    ),
+    ("transform", "graph-check"): (
+        "compare the reference index with the graph that runs",
+        "Compare the project graph dex reads from the files (the reference "
+        "index) with the graph dbt runs: the manifest's depends_on, or a graph "
+        "file an orchestrator wrote (--graph-file). Reports each edge found on "
+        "one side only, as identifiers and codes. Repo-only and free; runs no "
+        "dbt and opens no connection.",
+    ),
+    ("transform", "orchestration"): (
+        "eject the Dex Dagster component to Python @dbt_assets",
+        "`orchestration eject` stores one plan that replaces the Dex component's "
+        "defs.yaml with a Python module the team owns (@dbt_assets with a "
+        "translator reading dex_schedule.yml) and marks the orchestration project "
+        "ejected. One time: a project already ejected is refused. Repo-only and "
+        "free; imports no Dagster and runs no dbt.",
     ),
     ("transform", "rename"): (
         "plan every edit a rename needs",
@@ -1087,6 +1124,48 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="dbt Cloud runs the query; no cost guard applies",
                     )
+                if group == "explore" and name == "lineage":
+                    sp.add_argument(
+                        "--select",
+                        nargs="+",
+                        action="extend",
+                        default=None,
+                        metavar="SELECTOR",
+                        help="dbt selection; a method only dbt evaluates is refused",
+                    )
+                    for flag, direction in (
+                        ("--upstream", "ancestors"),
+                        ("--downstream", "descendants"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            nargs="?",
+                            const="unbounded",
+                            default=None,
+                            metavar="N",
+                            help=(
+                                f"add the selection's {direction}, all of them or "
+                                "within N hops"
+                            ),
+                        )
+                    sp.add_argument(
+                        "--for-plan",
+                        default=None,
+                        metavar="PLAN-ID",
+                        help="mark what this stored plan edited and reached",
+                    )
+                    sp.add_argument(
+                        "--for-plan-file",
+                        default=None,
+                        metavar="FILE",
+                        help="the same for an exported plan document (edits only)",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="lift every node, edge, test and PII cap",
+                    )
                 # `map --full` profiles every object rather than the top-ranked;
                 # `diagram --full` draws every eligible object and column rather
                 # than the connected-and-profiled default. Same word, same sense
@@ -1328,6 +1407,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="scaffold into the current directory instead of <name>/",
                     )
+                    # Not `choices=`: argparse's refusal is not an envelope, and
+                    # the engine's names the supported set the same way on every
+                    # surface (#1722).
+                    sp.add_argument(
+                        "--orchestrator",
+                        default=None,
+                        metavar="NAME",
+                        help=(
+                            "also scaffold a Dagster project; with no name, "
+                            "around the existing dbt project"
+                        ),
+                    )
                 if group == "transform" and name == "plan":
                     # The agent-authored edits payload: a JSON file, or - for stdin.
                     sp.add_argument(
@@ -1470,6 +1561,36 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="also report how other models use each model.column",
+                    )
+                if group == "transform" and name == "orchestration":
+                    # The action is validated in the command, not by argparse
+                    # `choices`, so a typo still returns one JSON envelope.
+                    sp.add_argument(
+                        "action",
+                        nargs="?",
+                        default=None,
+                        help="what to do: eject",
+                    )
+                    sp.add_argument(
+                        "--component",
+                        default=None,
+                        metavar="FOLDER",
+                        help="the Dex component's folder, where the project "
+                        "holds more than one",
+                    )
+                if group == "transform" and name == "graph-check":
+                    sp.add_argument(
+                        "--graph-file",
+                        default=None,
+                        metavar="PATH",
+                        help="a dex.project_graph file to compare against "
+                        "(default: the dbt manifest on disk)",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=False,
+                        help="lift the cap of 100 entries per list",
                     )
                 if group == "transform" and name in {"rename", "remove"}:
                     # The write half of `references`, so it sits behind the
@@ -1841,11 +1962,40 @@ def _build_parser() -> argparse.ArgumentParser:
                     sp.add_argument(
                         "drift_class",
                         nargs="?",
-                        choices=["schema", "volume", "grain", "semantic"],
+                        choices=[
+                            "schema",
+                            "volume",
+                            "grain",
+                            "semantic",
+                            "orchestration",
+                        ],
                         default=None,
                         help="reconcile only this drift class (default: all)",
                     )
     return parser
+
+
+def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
+    """Under ``connector: motherduck``, switch the engine onto the local mirror
+    for the commands that never run on MotherDuck (#822): dbt, and any read of
+    the dev target. Applied once, before dispatch."""
+
+    from . import connect
+
+    if (engine.connector or engine.config.connector) != "motherduck":
+        return
+    group = getattr(args, "group", None)
+    subcommand = getattr(args, "subcommand", None)
+    if connect.served_from_mirror(
+        engine.config,
+        group,
+        subcommand,
+        # Any dbt target names the dev side: a prod-looking one is refused by
+        # name further in, and nothing dbt builds is ever on MotherDuck.
+        target_dev=getattr(args, "target", None) is not None
+        or bool(getattr(args, "mutate", False)),
+    ):
+        engine.serve_from_mirror(required=connect.mirror_required(group, subcommand))
 
 
 def dispatch(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -1934,6 +2084,11 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
 
         return cmd_demo(args, engine)
 
+    if args.group == "mirror":
+        from .mirror.commands import cmd_mirror
+
+        return cmd_mirror(args, engine)
+
     if args.group == "connect" and args.subcommand == "test":
         from .results import to_envelope
 
@@ -1952,6 +2107,12 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             from .explore.semantic.commands import cmd_semantic
 
             return cmd_semantic(args, engine)
+        # `lineage` reads the manifest and parses no SQL, so it runs on a base
+        # install too, ahead of the dialect gate.
+        if args.subcommand == "lineage":
+            from .explore.lineage import cmd_lineage
+
+            return cmd_lineage(args, engine)
 
         ensure_dialect_available()
         from .explore import commands as explore_cmds
@@ -2039,6 +2200,17 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .references import cmd_references
 
         return cmd_references(args, engine)
+    # The graph check reads files and a manifest, for the same reason.
+    if args.group == "transform" and args.subcommand == "graph-check":
+        from .graph_check import cmd_graph_check
+
+        return cmd_graph_check(args, engine)
+    # The eject reads the orchestration project's files and renders text: no
+    # dialect engine, no Dagster, no dbt (#1751).
+    if args.group == "transform" and args.subcommand == "orchestration":
+        from .transform.orchestration_eject import cmd_orchestration
+
+        return cmd_orchestration(args, engine)
 
     # Native semantic authoring is routed around the table for the same trade,
     # and without `ensure_dialect_available`: it authors whole documents through
@@ -2105,7 +2277,7 @@ def _apply_authors_sql(args: argparse.Namespace, engine: Any) -> bool:
             if latest is None:
                 return True
             plan_id = latest.plan_id
-        return store.load_plan(plan_id).edit_target != "semantic"
+        return store.load_plan(plan_id).edit_target == "project"
     except Exception:
         return True
 
@@ -2287,6 +2459,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_ceiling_cap=session_cap,
             )
             try:
+                _serve_from_mirror(args, engine)
                 envelope = dispatch(args, engine)
             finally:
                 # Unlike an adapter, the paradigm survives a connection that could

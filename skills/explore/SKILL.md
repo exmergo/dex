@@ -128,8 +128,13 @@ the project edits, migrations and dev builds described below.
    change is still open: `data.completion.unverified` names each model and
    reason (`comparison_not_run`, `comparison_contradicted`,
    `undeclared_population_change`, `introduced_high_finding`,
-   `unattributed_high_finding`, `downstream_population_changed`). It is not
-   done.
+   `unattributed_high_finding`, `downstream_population_changed`,
+   `orchestration_disagrees`, `orchestration_not_built`). It is not done.
+   A plan that touched orchestration builds through Dagster in the component's
+   `dev_build` mode on the dev target: `data.completion.orchestration` holds
+   each selected model as Dagster and dbt ran it (`built`, `skipped`,
+   `failed`, `not_run`, `not_an_asset`, `disagrees`) with the blocking checks
+   that failed; a `skipped` child of a failed blocking check is not built.
    `data.verification.introduced` lists the findings this plan introduced,
    judged against the last `--verify` build before it was applied, and they
    lead `findings`; an `existing` finding predates the plan, an `unattributed`
@@ -422,7 +427,9 @@ fetches the engine's dependencies from PyPI or your configured index.
   of seconds. Offer `run.py --warm` once at setup to pay that up front; do not run
   it before ordinary commands.
 - With no warehouse to point at, `demo` generates a seeded local DuckDB warehouse
-  and its `.dex/config.yml`, after which every command runs with no flags. Offer
+  and its `.dex/config.yml`, after which every command runs with no flags, beside
+  a small dbt project and a Dagster project that runs it (`dg dev`, as its next
+  steps print it, needs the `[dagster]` extra and no network). Offer
   it rather than assume it: a user who has a warehouse wants that one read. It
   only ever creates, and refuses rather than touch an existing file.
 - `config validate` checks `.dex/config.yml` and `config get [key]` shows what
@@ -468,15 +475,21 @@ fetches the engine's dependencies from PyPI or your configured index.
    none). **Never redraw or tidy it by hand.** The glyphs are claims derived from
    evidence, and a cardinality you supplied is exactly the overclaim this
    command exists to prevent. Read `notes` before presenting it.
-7. `explore query "<SELECT ...>" ["<SELECT ...>" ...]` answers questions the
+7. `explore lineage [--select <selector>] [--upstream|--downstream [N]]`
+   returns the dbt graph (sources, models, seeds, snapshots, semantic models,
+   metrics) from the manifest, free and connectionless. Add `--for-plan <id>` to
+   see which nodes a plan edited and reached and what checked each one. Relay
+   every `unchecked` node with its `reason_code`; never call it verified. Use
+   `diagram` for joins and `transform references` for code sites.
+8. `explore query "<SELECT ...>" ["<SELECT ...>" ...]` answers questions the
    fixed commands do not. Read `${CLAUDE_SKILL_DIR}/references/probe-playbook.md`
    before writing a probe, and follow the query rules below.
-8. `explore cluster <object> [--features a,b] [-k N]` finds segments. Run `map`
+9. `explore cluster <object> [--features a,b] [-k N]` finds segments. Run `map`
    first, so the inferred joins keep foreign keys out of the features. Read the
    notes before trusting a result: a cluster under 1% of the sample is an outlier
    pocket, so report it as outlier detection or re-run with `-k`, and when
    `sample_repeatable` is false, never compare one run with another.
-9. `explore semantic list|values|query` reads the semantic layer. Read
+10. `explore semantic list|values|query` reads the semantic layer. Read
    `${CLAUDE_SKILL_DIR}/references/semantic-playbook.md` before running a metric
    query, because a metric's `time_axis`, `filter`, and measures decide what the
    number is. Narrow `list` with `--metric` or `--for-dimension`; use `--search`

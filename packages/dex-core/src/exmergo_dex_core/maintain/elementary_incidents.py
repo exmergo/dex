@@ -152,6 +152,9 @@ UNREADABLE_VERSION = "an unreadable value"
 UNMAPPED_STATUS = "an unmapped status"
 _SEVERITY = re.compile(SEVERITY_PATTERN)
 _COMMIT = re.compile(r"^[0-9A-Fa-f]{7,64}$")
+#: A Dagster run id as ``job_run_id`` holds it: a UUID, or any id of letters,
+#: digits and ``-_.:``, at most 128 characters.
+_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 _INVOCATION_COLUMNS = (
     "invocation_id",
@@ -159,6 +162,8 @@ _INVOCATION_COLUMNS = (
     "created_at",
     "git_sha",
     "elementary_version",
+    "orchestrator",
+    "job_run_id",
 )
 _RESULT_COLUMNS = (
     "id",
@@ -264,6 +269,10 @@ class ElementaryRead:
     #: ``pass`` for any test with zero failures, from a test not known to fail
     #: only on a nonzero count: unobserved, since the row cannot tell (#1470).
     passes_unobserved: int = 0
+    #: Each Dagster run id the invocations read record as their ``job_run_id``
+    #: (under ``orchestrator: dagster``), to those invocations' ids in
+    #: invocation order: a run whose dbt steps ran apart holds several (#1732).
+    dagster_runs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -273,6 +282,10 @@ class _Invocation:
     created: datetime | None
     commit: str | None
     version: str | None
+    #: The Dagster run that executed the invocation, where the package recorded
+    #: ``orchestrator: dagster`` and a ``job_run_id`` that reads as a run id
+    #: (#1732); ``None`` otherwise.
+    dagster_run: str | None = None
 
 
 @dataclass
@@ -397,6 +410,7 @@ def read_elementary(
         commits_unread=sum(1 for run in runs if run.commit is None),
         severities_unread=built.severities_unread,
         passes_unobserved=built.passes_unobserved,
+        dagster_runs=_dagster_runs(runs),
     )
 
 
@@ -668,12 +682,40 @@ def _commit(value: Any) -> str | None:
     return text if text is not None and _COMMIT.match(text) else None
 
 
+def _dagster_run(orchestrator: Any, job_run_id: Any) -> str | None:
+    """The Dagster run an invocation names, or ``None``: only where the package
+    recorded ``orchestrator: dagster``, and only a ``job_run_id`` shaped like a
+    run id, so no other text is kept."""
+
+    if not isinstance(orchestrator, str) or orchestrator.strip().lower() != "dagster":
+        return None
+    text = _text(job_run_id)
+    if text is None or not _RUN_ID.fullmatch(text.strip()):
+        return None
+    return text.strip()
+
+
 def _invocation(row: Sequence[Any]) -> _Invocation | None:
-    run, started, created, commit, version = row
+    run, started, created, commit, version, orchestrator, job_run_id = row
     run, moment = _text(run), _time(started)
     if not run or moment is None or len(run) > _MAX_RUN_CHARS:
         return None
-    return _Invocation(run, moment, _time(created), _commit(commit), _text(version))
+    return _Invocation(
+        run,
+        moment,
+        _time(created),
+        _commit(commit),
+        _text(version),
+        _dagster_run(orchestrator, job_run_id),
+    )
+
+
+def _dagster_runs(runs: Sequence[_Invocation]) -> dict[str, tuple[str, ...]]:
+    held: dict[str, list[str]] = {}
+    for run in runs:
+        if run.dagster_run is not None:
+            held.setdefault(run.dagster_run, []).append(run.run)
+    return {dagster: tuple(invocations) for dagster, invocations in held.items()}
 
 
 def _release_label(value: str | None) -> str:

@@ -70,13 +70,13 @@ def forbid_dbt(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(build_module, "_default_runner", exploded)
 
 
-def test_unconfirmed_build_on_free_local_runs_and_warns_instead_of_asking(
+def test_unconfirmed_build_on_free_local_runs_without_a_handshake_warning(
     dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
 ):
-    """Issue #197: a confirm handshake is emitted only where spend is possible.
-    DuckDB is free, so an unconfirmed build runs rather than asking the caller
-    to confirm spending nothing, and the envelope says so instead of staying
-    silent about the skipped ask."""
+    """Issue #197 and #1520: a confirm handshake is emitted only where spend
+    is possible. DuckDB is free, so an unconfirmed build runs rather than
+    asking the caller to confirm spending nothing, and the envelope does not
+    carry a warning about the skipped ask."""
 
     _fake_runner_factory(monkeypatch, returncode=0)
     rc, envelope = _run(
@@ -86,7 +86,7 @@ def test_unconfirmed_build_on_free_local_runs_and_warns_instead_of_asking(
     assert envelope["status"] == "ok"
     assert envelope["cost"]["paradigm"] == "free_local"
     assert envelope["cost"]["estimate"] == 0.0
-    assert any("no confirm handshake" in w for w in envelope["warnings"])
+    assert not any("no confirm handshake" in w for w in envelope["warnings"])
 
 
 def test_confirmed_build_on_free_local_carries_no_skipped_handshake_note(

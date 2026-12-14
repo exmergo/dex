@@ -134,9 +134,16 @@ def check(
     than running it.
     """
 
-    from ..connect import assert_deployment_supported
+    from ..connect import assert_deployment_supported, mirror_view
     from ..errors import ConfigurationError
 
+    if config.connector == "motherduck" and config.motherduck is not None:
+        # The dev target of a MotherDuck project is its local mirror, read
+        # through the DuckDB connector (#822). A caller that has not switched
+        # yet (setup, which preflights before any command runs) is held to the
+        # same view, so a correct profile is never refused as a connector
+        # mismatch.
+        config = mirror_view(config)
     try:
         # First, and here as well as at connect: a build whose pricing
         # connection fails degrades to a note and runs dbt anyway, so this is
@@ -320,6 +327,7 @@ def _assert_no_drift(
     config_rel = f"{DEX_DIR}/{CONFIG_FILE}"
     profile_rel = _relative(project / PROFILES_FILE, repo_root)
 
+    _refuse_motherduck_output(profile, target, profile_rel, env)
     profile_type = profile.get("type")
     if profile_type:
         profile_type_resolved = _profile_scalar(profile_type, env) or profile_type
@@ -392,6 +400,7 @@ def _assert_no_drift(
         divergent.append(
             f"  {config_key}: {want}\n  {PROFILES_FILE} {target}.{profile_key}: {got}"
         )
+    divergent.extend(_mirror_schema_drift(config, profile, target, repo_root, env))
     if divergent:
         raise DevTargetError(
             f"{config_rel} and {profile_rel} disagree about the dev target:\n"
@@ -400,6 +409,73 @@ def _assert_no_drift(
             "profile you may have hand-edited)"
         )
     return warnings
+
+
+def _refuse_motherduck_output(
+    profile: dict[str, str],
+    target: str,
+    profile_rel: str,
+    env: dict | os._Environ,
+) -> None:
+    """dbt has no route to MotherDuck (#822): a profile output whose path is an
+    ``md:`` or ``motherduck:`` target is refused by name, whatever the target is
+    called. dbt-duckdb would open it writable and unpriced, and Dex withholds
+    the token from dbt, so the extension would fall back to a browser login."""
+
+    raw = profile.get("path")
+    if raw is None:
+        return
+    path = (_profile_scalar(raw, env) or str(raw)) if "{{" in str(raw) else str(raw)
+    if path.strip().lower().startswith(("md:", "motherduck:")):
+        raise DevTargetError(
+            f"{profile_rel} target '{target}' names MotherDuck as its path, and "
+            "dbt never builds on MotherDuck through Dex: a build there is "
+            "unpriced and writable. Point the output at the local mirror "
+            "(`type: duckdb`, `path:` the file `dex mirror` writes, "
+            "motherduck.mirror.path) and build into that"
+        )
+
+
+def _is_mirror(config: DexConfig, repo_root: Path | str) -> bool:
+    """Whether this config is the mirror view of a MotherDuck project: the
+    DuckDB connector on the file `dex mirror` writes."""
+
+    if config.connector != "duckdb" or config.duckdb is None:
+        return False
+    if config.motherduck is None:
+        return False
+    base = Path(repo_root)
+    return _resolve_declared_path(config.duckdb.path, base) == _resolve_declared_path(
+        config.motherduck.mirror_relative, base
+    )
+
+
+def _mirror_schema_drift(
+    config: DexConfig,
+    profile: dict[str, str],
+    target: str,
+    repo_root: Path | str,
+    env: dict | os._Environ,
+) -> list[str]:
+    """On a mirror, the profile's schema has to be ``motherduck.dev``. A build
+    into another schema lands in ``main`` or in a copied source schema, where
+    the next refresh replaces it and `--target dev` reads something else."""
+
+    if not _is_mirror(config, repo_root):
+        return []
+    want = config.motherduck.dev if config.motherduck else None
+    if not want:
+        return []
+    raw = profile.get("schema")
+    got = (
+        (_profile_scalar(raw, env) if raw is not None and "{{" in str(raw) else raw)
+        if raw is not None
+        else "main"
+    )
+    if got is None or str(got).lower() == want.lower():
+        return []
+    shown = got if raw is not None else "unset (main)"
+    return [f"  motherduck.dev: {want}\n  {PROFILES_FILE} {target}.schema: {shown}"]
 
 
 def _assert_namespace_exists(
@@ -422,7 +498,7 @@ def _assert_namespace_exists(
     """
 
     if config.connector == "duckdb":
-        return _duckdb_namespace(project, target)
+        return _duckdb_namespace(project, target, config)
     if config.connector == "snowflake":
         return _snowflake_namespace(project, config, open_probe)
     if config.connector == "databricks":
@@ -558,7 +634,9 @@ def seed_relation_columns(
     return read
 
 
-def _duckdb_namespace(project: Path, target: str) -> list[str]:
+def _duckdb_namespace(
+    project: Path, target: str, config: DexConfig | None = None
+) -> list[str]:
     """A duckdb target whose file does not exist yet is legitimate when the
     project builds everything from models, but a project reading from ``sources:``
     would get a fresh empty database and then fail every source relation with a
@@ -568,6 +646,18 @@ def _duckdb_namespace(project: Path, target: str) -> list[str]:
     db_path = duckdb_target_path(project, target)
     if db_path is None or db_path.exists():
         return []
+    mirror = config.motherduck if config is not None else None
+    if mirror is not None and db_path.name == f"{mirror.database}.duckdb":
+        # The dev target of a MotherDuck project is the mirror (#822). dbt
+        # would create an empty file here, which `dex mirror` then refuses to
+        # replace as one it does not own, so this is a refusal with or without
+        # sources.
+        raise DevTargetError(
+            f"the dev target database {db_path} does not exist: it is the local "
+            f"mirror of MotherDuck database '{mirror.database}', which `dex "
+            "mirror` writes. Run `dex mirror` to see what the copy costs, then "
+            "`dex mirror --confirm`, and build again"
+        )
     if _declares_sources(project):
         raise DevTargetError(
             f"the dev target database {db_path} does not exist and the project "

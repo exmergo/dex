@@ -383,7 +383,7 @@ def test_malformed_yaml_and_a_missing_file_are_refused_with_the_file_named(tmp_p
     }
 
 
-def test_a_file_symlinked_out_of_the_repository_is_not_read(tmp_path):
+def test_a_file_symlinked_out_of_the_repository_is_not_read(tmp_path, symlinks):
     outside = tmp_path.parent / f"{tmp_path.name}-secret.yml"
     outside.write_text("password: hunter2\n", encoding="utf-8")
     link = tmp_path / "model" / "orders.yml"

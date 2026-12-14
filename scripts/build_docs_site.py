@@ -216,6 +216,17 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "motherduck.md",
+        "connectors/motherduck",
+        PageMeta(
+            "MotherDuck connector",
+            "Connect dex to MotherDuck with a read-scaling token: free catalog "
+            "reads, compute-seconds priced per instance size, and a free local "
+            "mirror copy.",
+            "MotherDuck",
+        ),
+    ),
+    ReferencePage(
         "trino.md",
         "connectors/trino",
         PageMeta(
@@ -410,6 +421,16 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "orchestration.md",
+        "reference/orchestration",
+        PageMeta(
+            "Orchestration",
+            "Where a project's orchestration lives in .dex/config.yml: the "
+            "orchestrator, its folder, the default schedule, the deadline lead, "
+            "and what each setting refuses.",
+        ),
+    ),
+    ReferencePage(
         "dex-telemetry.md",
         "reference/dex-telemetry",
         PageMeta(
@@ -503,10 +524,16 @@ GENERATED_PAGES: dict[str, PageMeta] = {
     ),
     "cli/demo": PageMeta(
         "dex demo",
-        "Reference for dex demo: create a seeded local DuckDB warehouse with "
-        "realistic data quality problems, no credentials or network, to try every "
-        "dex command on.",
+        "Reference for dex demo: a seeded local DuckDB warehouse with real data "
+        "quality problems, a dbt project, and a Dagster project dg dev runs, all "
+        "offline.",
         "demo",
+    ),
+    "cli/mirror": PageMeta(
+        "dex mirror",
+        "Reference for dex mirror: copy a MotherDuck database into a local "
+        "DuckDB file dex owns: the free dbt dev target and an offline copy to explore.",
+        "mirror",
     ),
     "cli/procedure": PageMeta(
         "dex procedure",

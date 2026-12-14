@@ -41,6 +41,10 @@ AUTH = {
         "Use your connection environment; "
         "keep secrets in `TRINO_PASSWORD` or `TRINO_JWT_TOKEN`."
     ),
+    "motherduck": (
+        "Set a read-scaling token in `MOTHERDUCK_TOKEN`; dbt builds into the "
+        "local mirror `dex mirror` writes, never on MotherDuck."
+    ),
 }
 
 

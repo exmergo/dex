@@ -234,6 +234,13 @@ are counted. `diagram` reads that cache without connecting and returns Mermaid
 ER text under `data.mermaid`. Declared joins are solid, inferred joins dotted,
 and cardinality appears only where measured.
 
+`explore lineage` (`engine.lineage()`) reads the dbt manifest instead: sources,
+models, seeds, snapshots, semantic models and metrics with typed edges, dbt
+selection (`--select metric:revenue --upstream`), and, with `--for-plan`, which
+nodes a plan edited and reached and whether each was compared or built. It is
+free and connectionless, and its payload validates against the JSON schema
+`exmergo_dex_core.explore.lineage.schema()` returns.
+
 Use `explore query` for ad-hoc SELECTs. Results are capped and returned as
 `columns`, `types`, and `cells`, with `shape: "columnar"`. An unprofiled table is
 profiled on demand before its columns can pass the firewall; on a metered
@@ -275,6 +282,8 @@ Other useful entry points:
   dev profile when none exists.
 - `transform references <name>` finds uses across SQL, YAML, macros, and packages,
   reporting any limits to its analysis.
+- `transform graph-check` compares the project graph read from the files with the
+  graph dbt runs (the manifest, or an orchestrator's graph file), edge for edge.
 - `transform rename`, `remove`, and `place` turn refactors into stored plans.
 - `semantic define|update|plan` authors dbt semantic YAML; `semantic ossie`,
   `semantic slayer` and `semantic cube` author native documents. Apply all of them with

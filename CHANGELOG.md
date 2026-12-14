@@ -14,6 +14,278 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.19.5] - 2026-12-09
+
+### Added
+
+- **`dex init` proposes `dbt_prod_target` from the profile when adopting a
+  project.** Where `dbt_prod_target` is not set and exactly one profile output
+  beside the dev target has a name `transform build` refuses as production
+  (`prod`, `production`, `prd`, `live`, `release`, `main`, any case),
+  `data.prod_target` is `proposed` with the
+  `dex config set dbt_prod_target ... --comment` that sets it, listed as a
+  non-blocking missing input. Several such
+  outputs are listed under `candidates` with none chosen. Init reads output names
+  only and never writes the setting: `config set` shows the diff and writes on
+  `--confirm`. ([#1698](https://github.com/exmergo/dex/pull/1698))
+- **An `orchestration:` block in `.dex/config.yml`.** It says where a project's
+  orchestration lives and the defaults a schedule is derived with: `vendor`
+  (`dagster`, or unset for orchestration off), `path` (default `orchestration`),
+  `default_schedule` (`{cron: "0 5 * * *", tz: UTC}`), `deadline_lead` (`2h`),
+  `scheduled_checks_cron` (`"0 3 * * *"`), `instance` (`{url, token_env}`) and
+  `observation` (`{enabled: true, minimum_interval: 15m}`). A cron is held to five
+  plain fields and refused naming the field at fault; a zone to an IANA name; a
+  duration to the declarations' grammar. `deadline_lead` is refused at 24h or more,
+  since Dagster refuses that window when the code location loads in production.
+  `path` must stay inside the repository's own folders, a symbolic link out of it
+  included. `instance.token_env` names an environment variable: it is the one
+  setting with a credential-like name that `dex config` writes and shows, and a
+  value that reads as a token is refused without being repeated. The block holds no
+  store, which the deployment selects; a `store` key is reported as having no
+  effect. `dex config get|set|unset|validate` cover the block like every other
+  setting. No command reads it yet. `references/orchestration.md` describes it.
+
+  Hardening on the way: a refused `semantic.cube.url` (and the new
+  `orchestration.instance.url`) no longer repeats the URL, so a password or a
+  query-string token written into one is not echoed; and a `DexConfig` validation
+  error no longer carries the values it refused. ([#1778](https://github.com/exmergo/dex/pull/1778))
+- **Every store says how far its spend lock reaches.** The cumulative ceiling
+  (`budget.session_ceiling`) binds among the commands that share a store's ledger
+  and its spend lock, and until now how far that lock reached was nowhere stated. Each
+  store now declares it as `lock_scope`, a `LockScope`: `none` (no lock, the
+  ceiling is advisory), `process` (`MemoryStore`), `host` (`FilesystemStore` and
+  `SqliteStore`: every process on one machine opening the same files) or `shared`
+  (no shipped store). `connect test` reports it as `data.lock_scope`, and
+  `lock_scope_of(store)` reads it back, answering `None` where a store declares
+  nothing or claims a reach with no lock behind it. The ceiling is an agent-session
+  guard, and `host` covers an agent session and the checks dex runs inside an
+  orchestrator it starts in development from the same checkout, which spend
+  through the same `.dex/`.
+
+  **Conformance:** every tier's contract now fails a store that declares no
+  `lock_scope`, has a lock and declares `none`, or claims a reach with no lock. A
+  third-party backend adds one class attribute (a plain string is enough), and
+  `expected_lock_scope` on its conformance subclass holds it to the value it means.
+  `references/storage.md` describes the scopes. ([#1784](https://github.com/exmergo/dex/pull/1784))
+- **A Dex dbt component for Dagster, which applies `dex_schedule.yml`.**
+  `exmergo_dex_core.dagster.DexDbtProjectComponent` (the `[dagster]` extra) is
+  `dagster_dbt.DbtProjectComponent` plus the schedule file: each model's entry
+  becomes its automation condition (`on_cron` in the entry's zone, with
+  `all_deps_blocking_checks_passed()`, or `any_downstream_conditions()`) and its
+  freshness policy (`FreshnessPolicy.cron` for `materialized_by`,
+  `FreshnessPolicy.time_window` for `materialized_within`), and a dbt test's
+  check blocks its children exactly when the test's severity is `error`. An `on_cron` condition ignores the dbt sources
+  no `observation` entry names, since nothing ever updates them and the model
+  reading one would otherwise never run; the keys it ignored are recorded. The
+  schedule file's version 1 schema, and what it refuses to load (naming the
+  entry), live in `exmergo_dex_core.orchestration_schedule`, which needs no
+  Dagster. At load the component writes the graph it built beside the schedule
+  file (`dex_schedule.graph.json`), refuses any template but
+  `{{ context.project_root }}` and a non-credential `{{ env.DEX_* }}` or
+  `{{ env.DBT_* }}` in `target`, `project` or `schedule` (and refuses
+  `post_processing` and `template_vars_module`), pins values-free mode and the committed daily ceiling for
+  the process, and builds its engine on the store its `store` attribute names. A
+  deployment load refuses Dex's dev target; only Dex's own build, in-process,
+  loads on it. `references/orchestration.md` describes the file and the
+  component. ([#1785](https://github.com/exmergo/dex/pull/1785))
+- **A Dagster sensor writes a failing dbt test's cause onto its asset.** The Dex
+  dbt component now registers `dex_diagnose`, running by default: for each dbt
+  test's check a finished run evaluated as failed, it diagnoses the incident the
+  failure belongs to, once, and writes the answer onto the check's asset as one
+  `dex_diagnosis` metadata entry (`dex.dagster.diagnosis` version 1, published as
+  `exmergo_dex_core/schemas/dagster-diagnosis.v1.json`): the verdict, each
+  candidate cause's owner, kind, check, finding and reason, the repair steps as
+  codes, and the identifiers they name, never free text. The incident comes from
+  the check's own history in the Dagster instance, read from typed fields only,
+  so the incident read spends nothing. On a billed connector the diagnosis runs
+  only under the committed `budget.ceiling`, records `no_committed_budget`
+  without one, and records the checks the ceiling leaves no room for as the
+  offer; the store's `lock_scope` is recorded on every entry.
+  `DexEngine.diagnose_codes` is the library entry behind it, the one way to
+  diagnose on an engine pinned to values-free mode, and each `maintain diagnose`
+  repair step now carries a `code`. `references/orchestration.md` describes the
+  sensor and the entry. ([#1795](https://github.com/exmergo/dex/pull/1795))
+- **A `motherduck` connector reads one MotherDuck database's catalog, priced by
+  instance size.** `connector: motherduck` with a `motherduck` block (`database`,
+  a `schemas` allowlist, and the `instance` the token runs on) makes
+  `connect test` and `explore inventory` read tables, columns, row counts and
+  sizes from free catalog metadata, and prices compute per query on `pulse` and as
+  wall clock plus a stated cooldown and a one-minute minimum on every other size.
+  The token comes from `MOTHERDUCK_TOKEN` or `motherduck_token` alone; with
+  neither set every command refuses before anything opens, so the extension never
+  starts a browser login. dbt never builds on MotherDuck, and reading rows live is
+  refused for now, naming `dex mirror`. Install the `[motherduck]` extra. ([#1796](https://github.com/exmergo/dex/pull/1796))
+- **`dex mirror` copies a MotherDuck database into a local DuckDB file Dex
+  owns.** The allowlisted tables of `motherduck.database` are copied into
+  `.dex/mirror/<database>.duckdb`, whose three-part identifiers match the live
+  database's, so the file is the free dbt dev target for MotherDuck and an offline
+  copy every command reads once `duckdb.path` points at it; running it again
+  refreshes the copy, so a refresh then `maintain check` makes drift a cheap loop.
+  The copy is priced from free catalog metadata and asks before it spends, runs
+  under a watchdog that stops it when the budget runs out, is settled per table in
+  the spend ledger, and is swapped into place only when complete. A file at the
+  path that Dex did not create, or one another process holds open, is refused with
+  no flag to override it, and `.dex/mirror/` gets a `.gitignore` of `*`. Views are
+  skipped, flagged personal data is named, and the command is refused in
+  values-free mode. ([#1796](https://github.com/exmergo/dex/pull/1796))
+- **dbt under `connector: motherduck` builds into the local mirror, with no
+  config switch.** `transform init` writes a `type: duckdb` dev output on the file
+  `dex mirror` keeps, building into `motherduck.dev`. Every `transform` command
+  but `init`, the `semantic` authoring commands and any command given
+  `--target dev` then run on that mirror, free, while `explore` and `maintain`
+  keep reading MotherDuck; `motherduck.read_from: mirror` sends those to the
+  mirror too. Both reads share one `.dex/` cache. A profile whose path names
+  `md:`, or whose schema is not `motherduck.dev`, is refused, and so is a build
+  before the mirror exists, naming `dex mirror`. dbt has no route to MotherDuck. ([#1799](https://github.com/exmergo/dex/pull/1799))
+- **MotherDuck is read live, priced and inside the budget.** Under
+  `connector: motherduck`, `explore profile`, `explore query`, `explore map`,
+  `explore relationships --verify` and the scanning half of `maintain` now run on
+  MotherDuck itself instead of refusing. Each returns `needs_confirmation` with an
+  estimate in compute-seconds priced from the tables' storage bytes, charges every
+  statement against the confirmed budget before it runs, interrupts it on
+  MotherDuck when the budget runs out, and settles what it ran for in the spend
+  ledger with a dollar translation. On a wall-clock instance the cooldown after
+  the last statement is quoted once per command and settled as a line of its own.
+  The catalog stays free, and `connect test` reports `live_reads: priced`. ([#1799](https://github.com/exmergo/dex/pull/1799))
+- **A read-only reader of Dagster's run history.** `exmergo_dex_core.maintain.dagster_runs`
+  reads the newest runs of the Dagster or Dagster+ instance
+  `orchestration.instance.url` names, with the token from the variable
+  `orchestration.instance.token_env` names, through a field allowlist that never
+  requests event messages, error text, run config or tags, and bounded by a run
+  count (20 by default, at most 2,000, a larger ask cut and counted). An
+  unreachable instance, a refused token or an unrecognised answer is a reason code,
+  never an empty history. Counts and shares are typed (`exmergo_dex_core.readings`:
+  `Count` and `Ratio`). No command calls the reader yet. The `[dagster]` extra now
+  also installs `dagster-webserver`.
+- **Dagster's run history as an incident source.** `dex maintain incidents` reads
+  a third source, `dagster`, where `orchestration.instance.url` names an instance:
+  its newest runs (as many as `--invocations`), each check execution of a dbt test
+  an observation and each run's commit read from the `dagster/git-sha` and
+  `dex/git-sha` tags alone (`commit_basis: orchestrator`). No instance reports
+  `dagster: missing`, never an empty history. Where Elementary recorded the dbt
+  invocation a Dagster run executed, Elementary's row stands and Dagster supplies
+  the commit. The Dex Dagster component now tags each run it executes with
+  `dex/git-sha`, runs dbt with `ORCHESTRATOR=dagster` and `JOB_RUN_ID=<run id>`
+  so Elementary records the run, and names each check's dbt test in its graph
+  file.
+
+### Fixed
+
+- **`maintain coverage` no longer counts Elementary history monitors as asserting tests.** A model whose only tests are monitors (`volume_anomalies`, `freshness_anomalies`, `column_anomalies`, `dimension_anomalies` and the other history tests) now reads as untested, monitors are counted apart in `summary.tests.by_kind.monitor`, and the summary ratios name the exclusion in their `of` text. `data_freshness_sla` still counts: it judges this run's rows, not earlier runs' history. ([#1763](https://github.com/exmergo/dex/pull/1763))
+- **`maintain coverage --mutate` now skips models whose only in-scope tests are
+  Elementary monitoring tests.** Instead of attempting them on every refresh and
+  returning a generic refusal, the batch skips them from the manifest under
+  `elementary_monitoring_only` (while still attempting them on free local connectors
+  when regular downstream tests are in scope) and maps direct mutation refusals
+  with the same reason code. ([#1776](https://github.com/exmergo/dex/pull/1776))
+- **A billed command on the SQLite store no longer fails with "database is
+  locked".** `cache.backend: sqlite` held its spend lock as a `BEGIN IMMEDIATE`
+  on one connection while the cost gate read the day's spend and booked its
+  reservation through another, which SQLite would not let write while the lock was
+  open. Every billed command waited five seconds and failed, as `database is
+  locked` with a `budget.session_ceiling` set and as an unreadable ledger on a new
+  `.dex/dex.db` without one. While a thread holds the lock, the store's own reads
+  and writes of that file now run inside the lock's transaction, so the reading and
+  the booking are one step, and the file is created before the lock is taken. ([#1784](https://github.com/exmergo/dex/pull/1784))
+- **A `ref('package', 'model')` in a schema-YAML relationships test no longer
+  reads as a join to the package.** The shared `ref()` pattern took the first
+  quoted argument as the model, so a two-argument ref named the package instead
+  of the model it points at. The pattern now takes the second positional argument
+  as the model, with the version rules unchanged, so every reader that traces a
+  dbt-level name agrees. ([#1792](https://github.com/exmergo/dex/pull/1792))
+
+### Security
+
+- **The duckdb connector refuses an `md:` or `motherduck:` path.** `--path md:<db>`
+  or `duckdb.path: md:<db>` opened MotherDuck, which bills compute, through the
+  free local adapter with no cost guard. Both are now refused, naming the
+  `motherduck` connector. MotherDuck tokens are also withheld from every dbt child
+  Dex starts, and a JSON Web Token in any message is redacted. ([#1796](https://github.com/exmergo/dex/pull/1796))
+
+
+## [1.19.4] - 2026-12-06
+
+### Added
+
+- **A `[dagster]` extra carries the Dagster runtime.** `pip install
+  "exmergo-dex-core[dagster]"` installs Dagster, dagster-dbt (with its dbt-core),
+  dagster-dg-cli and dagster-graphql, importable as `exmergo_dex_core.dagster`, the
+  first piece of running dex inside Dagster (#1716). `[all]` includes it. Without
+  the extra, importing that package refuses with `reason: prerequisite`, naming
+  the install, rather than failing with an ImportError, and no other part of the
+  engine imports Dagster, so every other install is unchanged.
+
+  The skill wrapper installs the extra wherever `.dex/config.yml` sets
+  `orchestration.vendor: dagster`, for every command and for `--warm`; without that
+  setting it resolves exactly the extras it did before.
+
+  Installing the extra holds dbt-core below 1.13 (dagster-dbt's cap) and typer
+  below 0.26 (dagster-dg-cli's). ([#1764](https://github.com/exmergo/dex/pull/1764))
+- **`dex explore lineage` returns the project graph, and what a plan reached in it.**
+  It reads the dbt manifest on disk: sources, models, seeds, snapshots, semantic
+  models and metrics, with typed edges, each node's declared grain, population
+  shape, PII flags and attached tests. `--select` takes dbt selection syntax with
+  `--upstream`/`--downstream` depth, and refuses a method only dbt evaluates.
+  `--for-plan` marks each node edited, reached or outside, with the comparison and
+  build evidence for each, and `unchecked` with a reason code where nothing checked
+  it. Free, connectionless and values-free; the payload is versioned and validates
+  against a JSON schema shipped in the package. `DexEngine.lineage()` returns the
+  same payload. ([#1770](https://github.com/exmergo/dex/pull/1770))
+- **One node id for a project node, with every translation in one place.** Inside a project a node is its model label: `<name>` for an unversioned model, `<name>.v<N>` for a version, as dbt spells it in `--select`. A versioned model's bare name is never a node of its own; as a reference it reads the latest version, and as a selection every version. Between projects, the join is the warehouse relation. The new `exmergo_dex_core.node_ids` module translates a node id to and from its manifest unique id, its file stem (a `defined_in` stem included) and its warehouse relation, built from a dbt manifest, from the project's files with no compile, or from any format's `ProjectDefinitions`. A name that names nothing, such as a version the model does not have, comes back empty with a reason code rather than a guess. `references/project.md` describes the rule under "Naming a node" (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+- **`dex transform graph-check` compares the project graph Dex reads from the files with the graph that runs.**
+  Dex reads a plan that is not yet applied from the project files, while dbt runs
+  what its manifest holds, so a plan that relies on both should pass this check
+  (#1714). It names every node
+  with its node id (`<name>`, or `<name>.v<N>` for a version) and reports each edge
+  found on one side only, each built node one side lacks, and each endpoint that
+  names no node, such as a versioned model's bare name, as identifiers and codes.
+  It reads the manifest on disk, or with `--graph-file` a `dex.project_graph` file an
+  orchestrator writes. A model there may be named by its label, unique id, file
+  stem or warehouse relation. A model disabled through a var reads as
+  `reason: disabled`. An ephemeral model the orchestrator does not list is
+  contracted out of the comparison. Free on every connector: it opens no
+  connection and runs no dbt. `exmergo_dex_core.graph_check` writes and reads the
+  graph file and runs the check on a project held in memory. `references/project.md`
+  states the rule under "Which graph answers what". ([#1773](https://github.com/exmergo/dex/pull/1773))
+
+### Changed
+
+- **A free local connector no longer warns that there was no confirm handshake.**
+  On DuckDB, every command that would have asked for cost confirmation put a
+  `no confirm handshake` note at the top of `warnings`, even though nothing went
+  wrong and nothing was asked of the reader. Those commands still run without
+  asking; the envelope just no longer carries that note. A billed connector still
+  returns `needs_confirmation` when the handshake is required (#1520). ([#1675](https://github.com/exmergo/dex/pull/1675))
+
+### Fixed
+
+- **`transform compare` names a held DuckDB lock instead of blaming the model.** When another `DexEngine` in the same process, or another process, held the dev DuckDB file open, dbt could not open it to compile and the comparison came back `baseline_not_compilable`, pointing at the SQL and at `dbt compile`. It is now `not_checked` with `reason_code: dev_target_locked` and a fixed detail naming the held connection, and that verdict is not recorded on the plan. On DuckDB, `transform build` now releases the engine's connection when the build finishes, with or without `--verify`, as `transform compare` already did, so a second engine in the same process can compare or build against the same file without the first calling `close()`; an engine that ran `explore`, `transform plan`, `transform repair` or `transform test` still holds its handle until it is closed. ([#1601](https://github.com/exmergo/dex/pull/1601))
+- **`transform plan` names an edit path written from the repository root.** Edit
+  paths are relative to the dbt project directory. Where the project sits below the
+  repository root (the demo's `demo_project/dbt`, or a `dbt_project_dir` pin), an
+  edit addressed from the root, such as
+  `demo_project/dbt/models/staging/stg_orders.sql`, was refused as outside the
+  project's authored paths or, with a declaration, as a model whose SELECT list
+  did not produce the declared columns, which sent an agent to rewrite the SQL
+  rather than the path. Where the path, with the project directory removed, names
+  an existing project file, the plan now refuses naming the path, the project
+  directory it should be relative to, and the path to write instead. ([#1692](https://github.com/exmergo/dex/pull/1692))
+- **An over-ceiling refusal on Snowflake names the idle tail when it sets the
+  price.** On a warehouse with a long `AUTO_SUSPEND` (600 seconds by default), a
+  command that resumes it is priced at the idle tail, so a small read such as a
+  first `maintain incidents` could be refused under a modest `budget.ceiling` with
+  nothing saying why the estimate was so large. Where the tail is most of the
+  estimate, the refusal now states the command's own work, what `AUTO_SUSPEND`
+  makes it bill, and the remedies `connect test` names: a 60-second
+  `AUTO_SUSPEND`, or `snowflake.suspend_after_command` with the `OPERATE` grant it
+  needs. It also says that the setting lowers the estimate only after a run whose
+  budget covers the tail has suspended the warehouse once. It applies to every
+  command that refuses through the shared cost handshake. The estimate and the
+  ceiling are unchanged. ([#1693](https://github.com/exmergo/dex/pull/1693))
+- **`maintain incidents` and `maintain diagnose` name the failed model behind a skipped test.** When a model failed to build, dbt skipped its tests, which read as unobserved, so no incident opened and `maintain diagnose` could report nothing on a project whose model was failing. `maintain incidents` now adds a note for each selected test its latest build skipped because a parent failed, naming the failed node and the run, as `maintain verify`'s build status reads it, so an empty list is not read as healthy. `maintain diagnose` gives an open incident whose test was skipped this way a `not_checked` `parent_build_failed` candidate with the failed node (`evidence.caused_by`) and its run (`evidence.run`) (#1659). ([#1697](https://github.com/exmergo/dex/pull/1697))
+- **A failed or changed model version is named by its version.** `transform build` named a failed version of a versioned model by its bare model name in `data.prerequisites`, so two failing versions read the same. It also missed that the plan had edited the version a deliverable required, and reported the failure as `independent`, the claim that the plan could not have caused it. Both now name the version, `dim_customers.v2`, and an edited version reads `edited`. `maintain diagnose` could never confirm a project change on a versioned model, because it asked `maintain verify` about the bare name while verify reports each version by its own; it now asks about the version (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+
+
 ## [1.19.3] - 2026-12-03
 
 ### Added

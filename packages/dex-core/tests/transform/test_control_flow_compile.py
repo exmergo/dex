@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1229,3 +1233,51 @@ def test_duckdb_table_columns_reads_the_catalog_only(duckdb_file, monkeypatch):
         adapter.close()
     assert [c.name for c in columns] == ["id", "email"]
     assert not any("count(" in sql.lower() for sql in statements)
+
+
+# --- stopping the worker stops the interpreter it runs in ---------------------------
+
+
+def _running(pid: int) -> bool:
+    if os.name == "nt":
+        listed = subprocess.run(  # noqa: S603
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return f'"{pid}"' in listed.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_stopping_the_worker_ends_the_interpreter_it_started():
+    """On Windows a virtual environment's python.exe is a launcher that runs the
+    real interpreter as its own child. Killing only the launcher left the worker
+    running, holding dbt.log open in the copy dex then failed to delete, so a
+    compile-time refusal came back as an internal error. Everywhere else the two
+    are one process, and the same check holds."""
+
+    from exmergo_dex_core.transform.compile import _stop
+
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys, time; print(os.getpid(), flush=True); time.sleep(120)",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    with child:
+        interpreter = int(child.stdout.readline())
+        assert _running(interpreter)
+        _stop(child)
+        child.wait(timeout=30)
+        deadline = time.monotonic() + 10
+        while _running(interpreter) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _running(interpreter)

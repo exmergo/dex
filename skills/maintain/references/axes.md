@@ -68,6 +68,20 @@ fingerprints of the dbt project and of the semantic layer.
 Sweeps every axis against the snapshot and returns one report ranked by blast
 radius. Read-only. `check` warns when the baseline looks stale.
 
+On MotherDuck, `maintain` reads the database live and priced by default: the
+schema and volume axes are free catalog reads, and the grain axis is offered
+with an estimate. A view has no catalog row count, so volume names it as not
+compared. `maintain snapshot` leaves the models dbt built in the mirror's dev
+schema out of the baseline and says how many.
+
+On a MotherDuck source read through its local mirror (`motherduck.read_from:
+mirror`, or `duckdb.path` set to `.dex/mirror/<database>.duckdb`), refresh the
+mirror before checking:
+`dex mirror --confirm --budget <seconds>` then `dex maintain check`. The check
+reads the refreshed copy for free, so a fast-moving source costs one priced
+copy per loop. A read-scaling token reads a replica that can lag the primary by
+tens of seconds, so a change made a moment ago may not be in the copy yet.
+
 On a project that runs the Elementary dbt package, the package's own relations
 (`dbt_run_results`, `data_monitoring_metrics`, its `__tmp_` tables and the rest)
 are left out of the schema, volume and grain axes: every run grows their history
@@ -81,6 +95,58 @@ like none of its models is still checked, a relation named in `<objects>` is
 checked whatever it is, and `--include-elementary` checks them with the rest,
 on `check`, `schema`, `volume` and `grain` alike. Whether the package is running
 is `maintain incidents`'s answer, not drift's.
+
+## The orchestration layer (#1736)
+
+Where `orchestration.vendor` is set, the orchestration project is the third
+project layer. `maintain snapshot` fingerprints it from its files alone, with
+no connection: each entry of `dex_schedule.yml` by the sha256 of its text, and
+each `defs.yaml` under `orchestration.path` by its path and sha256
+(`data.orchestration_layer` counts them). `maintain check` then reads it on its
+own axis, `orchestration`, free on every connector, by deriving the schedule
+from the declarations and the catalog as `transform plan` would and holding
+the file to it. What Dex wrote is the derivation the newest applied plan
+recorded, else each entry as the snapshot pinned it.
+
+- `orchestration_stale` (medium): an entry Dex wrote that the declarations or
+  the catalog would now derive differently, or that they would add or drop.
+  `data.fields` names what differs (`cron`, `freshness.deadline_cron`, ...); a
+  probe that would now take another rung names it under `data.rung`, with the
+  derivation's `probe_reason`, so a source repartitioned on its
+  `loaded_at_field` reads `rung: pruned`.
+- `schedule_hand_edited` (low): an entry that differs from what Dex wrote,
+  edited, added or removed by hand. A person owns it.
+- `orchestration_definition_changed` (low): a `defs.yaml` added, removed or
+  changed since the snapshot.
+- `deadline_at_risk` (#1734): where `orchestration.instance` names a Dagster
+  instance, each `materialized_by` entry is held to its model's successful
+  runs among the newest 100. A run's transit is the time from the trigger tick
+  at or before its start to its end, or from its own start where it started
+  more than 15 minutes after that tick (a run an earlier cron triggered); the
+  lead is the time the schedule as it stands leaves from a trigger tick to the
+  next deadline tick. Medium where the 95th percentile of the transits
+  (`data.transit_seconds`: `value`, `percentile`, `sample_size`) exceeds the
+  lead (`data.lead_seconds`), high where a run already ended after its
+  deadline (`data.late`). The declaration's basis changes nothing.
+- `deadline_unchecked` (low): a deadline whose runs were not read, or fewer
+  than five successful ones (`too_few_runs`): unknown, never safe. No instance
+  configured is a warning instead.
+
+`maintain reconcile orchestration` derives the schedule again and stores the
+stale entries' re-derivation as a plan of its own (`data.orchestration_plan_id`),
+recording the derivation as `transform plan` does, so the next check reads it
+as what Dex wrote. Every hand edit is kept as written and proposed as advisory,
+and so is a `defs.yaml` change. An at-risk deadline gets a longer lead
+(`data.proposed_lead`: the percentile rounded up past itself to the next 15
+minutes), declared as the deadline's own `lead` on the model's column and
+stored as a plan of its own (`data.deadline_plan_id`), which derives the
+entry's trigger in the same plan and carries any stale entry with it. No lead
+is proposed at or past the deadline's smallest interval between ticks (or a
+day): the finding then says the deadline cannot be met by moving the trigger,
+names the declaration (`data.declaration`), and its proposal is advisory. A
+baseline pinned before the layer existed says
+so in a warning and still compares the schedule against the last plan's
+derivation.
 
 ## `maintain schema [<objects>]`: structural drift
 
@@ -487,6 +553,38 @@ Needs no baseline. The classes of finding:
   format declares none (in scope), declares nothing readable, or the warehouse
   is unreachable.
 
+- **Orchestration contract** (#1737): where `orchestration.vendor` is set,
+  whether the project runs when it says, read from the repository alone (the
+  schedule file, the project's graph and its declarations; no warehouse, no
+  run history):
+  - `deadline_unreachable` (high): a declared `freshness.deadline` whose model
+    no trigger in `dex_schedule.yml` reaches in the window before it
+    (`lower_bound_delta`, as the plan derives it) on some day of the coming
+    year, in the declaration's zone. The triggers are the model's own
+    `on_cron` entry, or the `on_cron` entries below a `downstream` one. Every
+    declared deadline is judged, one listed under `not_carried` (one policy
+    per asset) included, against the trigger that carries the other
+    (`data.not_carried: true`), and the finding names the declaration. An
+    `on_cron` entry whose ticks miss its own `freshness` window (a hand edit)
+    is the same finding, with `data.policy` and `data.day`. One per model.
+  - `root_untriggered` (high): a model with no model above it that no trigger
+    reaches (no entry, `trigger: none`, or `downstream` with no `on_cron`
+    model below), where it or a model below it declares freshness. An
+    `on_cron` consumer waits for every dependency to update after its tick, so
+    it waits on a root nothing runs. `data.consumers` names them.
+  - `schedule_entry_dangling` (medium): an entry naming a model or source the
+    project no longer defines (a disabled or ephemeral model still exists; a
+    bare name matches a versioned model).
+  - `orchestration_unloadable` (high): the code location does not load (`dg
+    check defs` on a copy of the tree, as before a plan is stored).
+
+  `data.suppressed` names `orchestration` where no orchestration project is
+  configured, the schedule file is missing or does not load, or there is no
+  dbt project, so an unconfigured project is never read as clean; and
+  `orchestration_load` where the load was not run (no `[dagster]` extra, or a
+  sweep of chosen models). A caller that selects classes (the Dagster asset
+  checks) gets both as `not_selected`.
+
 A project that does not compile is reported first and suppresses everything
 else. `data.suppressed` names every class that did not run and why.
 
@@ -504,9 +602,13 @@ it refreshes stale and missing mutation scores, and that runs dbt (see below).
   names them with the reason, and counts disabled tests and tests on an excluded
   resource.
 - **Own tests.** `own_tests` counts `generic` (attached to the resource),
-  `singular` (a test file that reads it), `unit` (a unit test on that model) and
-  `freshness` (a source's declared check) apart, and `severity` splits its data
-  tests into `error` and `warn`. `tested` is true when any own test exists.
+  `singular` (a test file that reads it), `unit` (a unit test on that model),
+  `freshness` (a source's declared check) and `monitor` (an Elementary history
+  test, which judges this run against earlier runs' history and asserts neither
+  the model nor any column) apart, and `severity` splits its data tests other
+  than monitors into `error` and `warn`. A monitor counts toward no assertion
+  figure: `tested` is true when any own test other than a monitor exists, so a
+  model whose only tests are monitors reads `tested: false`.
 - **Downstream.** `downstream_tests.count` is the data tests on the resources
   that read this one, and `on` names those resources. They never count as its
   own coverage. A unit test on a downstream model is not one: it reads fixtures.
@@ -660,7 +762,8 @@ one coverage number.
 ## `maintain reconcile [<class>]`
 
 Proposes the dbt edits that bring the project back in sync, as reviewable diffs,
-optionally scoped to `schema`, `volume`, `grain`, or `semantic`. It composes every
+optionally scoped to `schema`, `volume`, `grain`, `semantic` or `orchestration`
+(the last re-derives a stale schedule; see the orchestration layer above). It composes every
 layer's declarations first, so a grain the semantic layer already declares is not
 proposed as though nothing declared it.
 
@@ -859,6 +962,7 @@ that no metric downstream reads the column.
 | Axis | Cost |
 |---|---|
 | `schema`, `volume`, semantic definitions | free metadata, everywhere |
+| `orchestration` | free: repository files and the catalog's partitioning metadata |
 | `grain`, semantic dimension cardinality | scans; billed handshake on a metered connector |
 | `verify` build status | free (artifacts on disk) |
 | `verify` row counts | free object metadata, except a view, which keeps no count: those are batched into one aggregate-only statement, priced, and returned in `data.offer` |

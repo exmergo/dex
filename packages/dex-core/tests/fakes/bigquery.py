@@ -35,6 +35,8 @@ class FakeTable:
     table_type: str = "TABLE"
     require_partition_filter: bool = False
     location: str = "US"
+    #: ``tables.get``'s ``modified``: when the table's data last changed.
+    modified: Any = None
 
     @property
     def identifier(self) -> str:

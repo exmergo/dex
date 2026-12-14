@@ -263,8 +263,19 @@ so two rules hold:
   `dex_scheduled` one that scans whole tables (an anti-join, a gap search). The
   tag is fixed per kind, never chosen per project. An orchestrator runs them
   apart: `dbt build --exclude tag:dex_scheduled` on every run, and
-  `dbt build --select tag:dex_scheduled` on its own schedule. The built-ins
-  carry no cadence tag, so they run with every build.
+  `dbt build --select tag:dex_scheduled` on its own schedule. The Dex
+  component does this for a Dagster project: each materialization leaves the
+  `dex_scheduled` tests and the monitors out, by `tag:dex_scheduled
+  tag:dex_monitor` (#1886), and the `dex_scheduled_checks`
+  job `transform plan` derives runs them on
+  `orchestration.scheduled_checks_cron`. The built-ins
+  carry no cadence tag, so they run with every build. Keep the cadence tags
+  on tests: a model, seed, snapshot or source carrying one is dropped by such
+  an exclude together with its tests, so where the component materializes
+  that node, or runs a test reading it, it falls back to one selector per
+  test, which fails above 200 resources. A plan that puts the tag on a model,
+  seed or snapshot the component materializes is refused; any other such
+  node is noted.
 
 A generated test checks the declaration as the entry states it once the plan's
 declaration is merged in, not only the facts the payload restates. Declaring a

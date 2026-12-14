@@ -155,8 +155,11 @@ def runs_full_build(
 
 #: The kinds a test is counted under, apart: a generic data test (a macro
 #: applied in YAML, ``test_metadata`` set), a singular data test (a SELECT file
-#: under the test paths), a native unit test, and a source's freshness check.
-TEST_KINDS = ("generic", "singular", "unit", "freshness")
+#: under the test paths), a native unit test, a source's freshness check, and
+#: an Elementary history monitor (#1656: a generic test that reaches one of
+#: the package's history tests, which judges this run against earlier runs'
+#: stored history and so asserts nothing about this run's rows).
+TEST_KINDS = ("generic", "singular", "unit", "freshness", "monitor")
 
 
 def data_test_kind(test: dict[str, Any]) -> str:
@@ -179,9 +182,21 @@ def generic_test_name(test: dict[str, Any]) -> str:
 
 
 def test_severity(test: dict[str, Any]) -> str:
-    """The configured severity, lowercased: dbt writes ``ERROR`` by default."""
+    """The configured severity, lowercased: dbt writes ``ERROR`` by default.
 
-    severity = str((test.get("config") or {}).get("severity") or "error").lower()
+    The one rule for a severity (#1725), which the Dex component's checks block
+    by too (:func:`~exmergo_dex_core.check_cadence.blocks`, for every test but
+    a held-out one, which never blocks): ``warn`` in any
+    case, padded or not, is ``warn``; anything else, absent, blank, or a value
+    dbt does not know (dbt refuses one at parse, so only a file read before dbt
+    renders it holds one), is dbt's own default, ``error``. Read as ``error``
+    rather than as not blocking, since a check that wrongly blocks stops a child
+    until someone looks, while one that wrongly does not lets it build on rows
+    a failed test flagged.
+    """
+
+    severity = str((test.get("config") or {}).get("severity") or "error")
+    severity = severity.strip().lower()
     return severity if severity in {"error", "warn"} else "error"
 
 
