@@ -25,6 +25,8 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .errors import DexError
+
 __all__ = [
     "KEY_PART",
     "SOURCE_NAME",
@@ -45,7 +47,7 @@ KEY_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_\-]*")
 _SETTING = "orchestration.source_keys"
 
 
-class SourceKeyError(ValueError):
+class SourceKeyError(DexError, ValueError):
     """A mapping the component cannot apply, with the reason in its message
     and the mapped source's name as ``source``."""
 
