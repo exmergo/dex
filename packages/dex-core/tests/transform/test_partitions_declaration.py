@@ -452,20 +452,41 @@ def test_a_project_macro_of_the_name_is_left_as_it_is(tmp_path, monkeypatch):
 
 # --- the macro beside a model SQL edit (#1740) ----------------------------------------
 
-WINDOW_MODULE = "exmergo_dex_core.transform.partition_window"
+#: An incremental model with a watermark in its one ``is_incremental()``
+#: branch, which the plan declaring ``partitions`` rewrites into the window
+#: (#1739). The rewrite carries jinja control flow, so these plans are parsed.
+WATERMARKED = (
+    "{{ config(materialized='incremental', unique_key='order_id', "
+    "incremental_strategy='delete+insert') }}\n"
+    "select order_id, loaded_at, shipped_at from {{ source('shop', 'orders') }}\n"
+    "{% if is_incremental() %}\n"
+    "where loaded_at > (select max(loaded_at) from {{ this }})\n"
+    "{% endif %}\n"
+)
 
 
-def _window_rewrites(monkeypatch, held: set[str]) -> None:
-    """#1739's window rewrite detection, as the plan reads it once that item
-    is on the tree: ``held_by_construction`` names the models whose edit is a
-    window rewrite its plan check holds."""
+def _parsed_plan(monkeypatch, root, *edits, **kwargs):
+    """A plan dbt parses, as a window rewrite needs: the model's control flow
+    is checked by dbt's compile. The code location the plan would load (#1724)
+    is not this fixture's: the load check, which reads nothing the macro's
+    placement does, is not run."""
 
-    import sys
-    import types
+    pytest.importorskip("dbt.cli.main")
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.transform import commands
 
-    module = types.ModuleType(WINDOW_MODULE)
-    module.held_by_construction = lambda project, edits: set(held)  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, WINDOW_MODULE, module)
+    monkeypatch.setattr(commands, "_check_code_location", lambda *a, **k: None)
+    # dbt's compile runs on the dev target, which has to exist.
+    duckdb = pytest.importorskip("duckdb")
+    with duckdb.connect(str(root / "dev.duckdb")) as connection:
+        connection.execute("create schema if not exists shop")
+        connection.execute(
+            "create table if not exists shop.orders "
+            "(order_id integer, loaded_at timestamp, shipped_at timestamp)"
+        )
+
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.plan("schedule", edits=list(edits), **kwargs)
 
 
 def test_a_plan_editing_other_model_sql_withholds_the_macro(tmp_path, monkeypatch):
@@ -486,16 +507,12 @@ def test_a_plan_editing_other_model_sql_withholds_the_macro(tmp_path, monkeypatc
 
 
 def test_a_window_rewrite_alone_keeps_the_macro(tmp_path, monkeypatch):
-    from .schedule_helpers import sql
+    root = _repo(tmp_path, monkeypatch, WATERMARKED)
+    result = _parsed_plan(monkeypatch, root, declarations=[_declaration()])
 
-    root = _repo(tmp_path, monkeypatch)
-    _window_rewrites(monkeypatch, {"fct_orders"})
-    result = plan(
-        root,
-        sql("fct_orders", INCREMENTAL + "-- the window\n"),
-        declarations=[_declaration()],
-    )
-
+    # The plan writes the window into the model's branch, and that edit alone
+    # is no other model SQL edit.
+    assert "models/fct_orders.sql" in result.paths
     assert f"macros/{MACRO}.sql" in result.paths
     assert not [w for w in result.warnings if MACRO in w]
 
@@ -506,15 +523,15 @@ def test_a_window_rewrite_beside_another_sql_edit_withholds_the_macro(
     from .schedule_helpers import sql
 
     pin_clock(monkeypatch)
-    root = repo(tmp_path, {"fct_orders": INCREMENTAL, "dim_x": TABLE})
-    _window_rewrites(monkeypatch, {"fct_orders"})
-    result = plan(
+    root = repo(tmp_path, {"fct_orders": WATERMARKED, "dim_x": TABLE})
+    result = _parsed_plan(
+        monkeypatch,
         root,
-        sql("fct_orders", INCREMENTAL + "-- the window\n"),
         sql("dim_x", TABLE + "-- touched\n"),
         declarations=[_declaration()],
     )
 
+    assert "models/fct_orders.sql" in result.paths
     assert _macro_paths(result) == []
     (warning,) = [w for w in result.warnings if MACRO in w]
     assert "dim_x" in warning

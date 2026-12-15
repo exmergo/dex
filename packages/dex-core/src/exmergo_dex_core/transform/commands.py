@@ -855,20 +855,12 @@ def _with_relations_macro(
 
 def _window_rewrites(engine: DexEngine, edits: list[PlanEdit]) -> set[str]:
     """The models whose edit in this plan is a partition window rewrite whose
-    plan check holds the full build unchanged (#1739), read by that item's
-    ``partition_window.held_by_construction``. A tree without that module has
-    no window rewrite, so every model SQL edit is another edit there."""
+    plan check holds the full build unchanged (#1739), read by
+    :func:`.partition_window.held_by_construction`."""
 
-    import importlib
+    from .partition_window import held_by_construction
 
-    try:
-        window = importlib.import_module(f"{__package__}.partition_window")
-    except ImportError:
-        return set()
-    held = getattr(window, "held_by_construction", None)
-    if held is None:
-        return set()
-    return set(held(engine.project_dir(), edits))
+    return set(held_by_construction(engine.project_dir(), edits))
 
 
 def _check_code_location(

@@ -475,8 +475,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
         _FIRST_INPUTS, "test_each_group_judges_the_range_on_its_own_definition"
     ),
     # Replaying a partition with the window rewrite (#1739): each test builds
-    # its own variant, so the file is cut by test (198s whole on a Windows
-    # workstation, not yet timed in CI).
+    # its own variant and opens with the model's whole-range first full refresh
+    # (#1740), so the file is cut by test (166s for one replay alone on a
+    # Windows workstation, not yet timed in CI).
     "orchestration-partition-window": (f"{_O}test_partition_window_replay.py",),
     "orchestration-partition-window-b": _cut(
         f"{_O}test_partition_window_replay.py",
