@@ -15,6 +15,7 @@ what an agent does (#489). Four properties are held here:
   so where a policy matters the body states its consequence instead.
 - Each frontmatter fits the Agent Skills specification's caps, which the strictest
   directories and agents enforce.
+- No skill file cites an issue number (#1742).
 """
 
 from __future__ import annotations
@@ -40,6 +41,8 @@ SKILL_DIR_PATH = re.compile(r"\$\{CLAUDE_SKILL_DIR\}/([\w./-]+)")
 # A bare `references/x.md`, not preceded by `${CLAUDE_SKILL_DIR}/` or by a URL
 # path segment. Inside a skill that names the repository's root directory.
 ROOT_REFERENCE = re.compile(r"(?<![/\w])references/[\w-]+\.md")
+# `#1739`, `exmergo/dex#1739`: a `#` then digits, not inside a word or a URL path.
+ISSUE_NUMBER = re.compile(r"(?<![\w&/])#\d+\b")
 
 
 def body(skill: str) -> str:
@@ -216,6 +219,25 @@ def test_every_shipped_reference_is_cited_by_the_body(skill: str):
         if f"${{CLAUDE_SKILL_DIR}}/references/{path.name}" not in text
     ]
     assert not uncited, f"skills/{skill}/SKILL.md never cites: {uncited}"
+
+
+@pytest.mark.parametrize("skill", SKILLS)
+def test_no_skill_cites_an_issue_number(skill: str):
+    """A skill tells an agent what to do, not when it shipped. An issue number
+    gives an installed agent nothing to open and dates the text, so the history
+    stays in commits and pull requests. A heading anchor holds no `#` followed
+    by digits, so this catches only an issue reference."""
+
+    offenders = [
+        f"{path.relative_to(ROOT)}:{line_no}: {line.strip()}"
+        for path, text in skill_markdown(skill).items()
+        for line_no, line in enumerate(text.splitlines(), start=1)
+        if ISSUE_NUMBER.search(line)
+    ]
+    assert not offenders, (
+        "a skill cites an issue number. Say what the behaviour is and leave the "
+        "issue to the commit and the pull request.\n  " + "\n  ".join(offenders)
+    )
 
 
 @pytest.mark.parametrize("skill", SKILLS)

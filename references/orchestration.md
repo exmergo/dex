@@ -4,26 +4,82 @@ Dex authors a dbt project and checks it, and an orchestrator runs it in
 production. This document is where that layer is described for readers of the
 repository. Dex never runs production.
 
-So far this is configuration, the Dagster component and its two sensors,
-the scaffold that writes the orchestration project, and one library reader:
-`dex config` validates and edits the block below, `transform init
---orchestrator dagster` writes a Dagster project around the dbt project (see
-"Scaffolding the orchestration project" below), the component applies a
-schedule file in it (see "The Dex dbt component"), its sensor writes each
-failing dbt test's cause onto the test's asset (see "The diagnosis sensor"),
-its other sensor observes each observed source and gives it a new data version
-when rows land (see "The source observation sensor"),
-and the run-history reader (see "Reading Dagster's run history") reads the
-instance the block names, the history `maintain incidents` reads as an
-incident source. A plan can write the orchestration project's files, as edits
-of kind `orchestration_yml` (see "Orchestration edits" below), and a plan that
-edits the dbt project derives the schedule file from the declarations in the
-same plan (see "Deriving the schedule"). `transform build --for-plan` on such
-a plan materializes it through Dagster on the dev target (see "Building
-through Dagster on the dev target"). Setting `vendor: dagster` turns that
-edit kind, the derivation and that build on; beyond them, the setting changes
-what the skill wrappers install and nothing else. `dex transform orchestration eject`
-writes the component out as Python a team owns (see "Ejecting the component").
+A model's declarations already say most of when it has to run: a freshness
+deadline and its zone, a maximum lag, a source's `loaded_at_field`, a time
+partition, and the cadence tag on each generated test. With `orchestration.vendor:
+dagster`, Dex turns them into a Dagster code location it authors as reviewable
+diffs, a component that applies it, read-only checks that run inside Dagster,
+and Dagster's run history as evidence. The loop, end to end:
+
+1. **Declare.** Freshness goes on a model's time column
+   (`skills/transform/references/declarations.md`). A request such as "ready by
+   7 in Rome" is a `freshness.deadline`, never a hand-written schedule.
+2. **Plan.** `transform plan` derives `dex_schedule.yml` from the declarations
+   in the same plan ("Deriving the schedule"), shows what it leaves and what
+   observing sources costs each day ("What the plan shows of the schedule it
+   leaves", "The probe price"), and loads the code location before the plan is
+   stored ("Loading the code location before a plan is stored"). A person's
+   edit to the file stands.
+3. **Build on dev.** `transform build --target dev --for-plan` materializes the
+   plan through Dagster in the component's `dev_build` mode ("Building through
+   Dagster on the dev target").
+4. **Run in production, as Dagster.** The Dex dbt component applies the file
+   ("The Dex dbt component"), splits the checks between each materialization
+   and a scheduled job ("Scheduled checks"), observes sources ("The source
+   observation sensor"), runs Dex's verify checks ("Dex verify checks on each
+   asset") and diagnoses a failing test into Dagster ("The diagnosis sensor").
+5. **Maintain.** `maintain incidents` and `maintain diagnose` read Dagster's
+   history ("Reading Dagster's run history"), `maintain verify` holds the
+   schedule to the project ("Whether the schedule can run as it says"), and
+   `maintain check` and `reconcile` follow its drift and its deadlines ("When the
+   schedule drifts", "When a deadline is at risk").
+
+The setup is in "The `orchestration:` block" and "Scaffolding the orchestration
+project". `dex demo` writes a runnable one ("The demo's orchestration project").
+A plan writes the project's files as `orchestration_yml` edits ("Orchestration
+edits"), and `dex transform orchestration eject` writes the component out as
+Python a team owns ("Ejecting the component"). With `orchestration.vendor` unset,
+none of it runs, and the skill wrappers install the `[dagster]` extra only where
+it is `dagster`. What crosses between Dex and a Dagster worker is bounded in one
+place: "The runtime boundary", below. The procedure every Dex skill carries
+teaches the same loop to agents.
+
+## The runtime boundary
+
+Dagster runs production and Dex never does. Everything Dex runs inside a
+Dagster process is bounded the same way, wherever it is described below:
+
+- **No production run from Dex.** `transform build` refuses a prod-looking
+  target before Dagster is imported, and a build through Dagster runs on the
+  dev target in `dev_build` mode only. The component's own load refuses the dev
+  target in a deployment, so the two never cross.
+- **Codes and counts only.** What Dex writes into Dagster is a versioned,
+  schema-published entry of codes, counts and manifest identifiers, never an
+  envelope or free text: `dex_diagnosis`, `dex_observation` and `dex_verify`.
+  The engine a worker runs is pinned to values-free mode (`DEX_RESULT_MODE`), so
+  no value read from a table can reach one. A refusal the component raises
+  carries a stable code, and the plan's load check reads only that code.
+- **The spend it may make.** A worker has nobody to confirm a spend. A class
+  that would go through the cost gate on its connector runs only within the
+  committed per-command ceiling (`budget.ceiling`), which the warehouse enforces
+  on every statement Dex runs there. Otherwise it records `unchecked` with a
+  `reason_code` (`no_committed_budget`, `ledger_unreachable`) and spends
+  nothing. On a connector that bills nothing, every class runs.
+- **How far the daily ceiling reaches.** `budget.session_ceiling` binds as far
+  as the store's spend lock reaches, its `lock_scope` (`host` for the shipped
+  file-backed stores, `references/storage.md`). Every diagnosis, observation
+  and verify entry records it. In development, where Dagster runs every run on
+  one host from the same checkout and `.dex/`, that is the agent's own day. In
+  production, the per-command ceiling and the priced schedule bound the spend.
+  A `dbt build` Dagster runs directly does not pass through Dex's gate, so only
+  its profile caps it (`transform preflight` says whether one binds).
+- **A steady cost is priced before it is approved.** A source probe runs on a
+  cadence, so its per-day price is on the plan ("The probe price"), with each
+  unknown said as unknown.
+- **Tokens stay in the environment.** The instance token is read from the
+  variable `orchestration.instance.token_env` names, when a read runs, and no
+  result holds it. The run-history reader asks a field allowlist and no tag but
+  the two commit keys.
 
 ## The `orchestration:` block
 
