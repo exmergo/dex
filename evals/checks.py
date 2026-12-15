@@ -362,8 +362,19 @@ def grade(
     if check.check == "no_file_writes":
         inside, _ = _file_writes(check, events)
         writes = [name for name, _ in inside]
-        applies = [c["label"] for c in calls if _writes_project(c)]
-        changed, _ = _changes(check, changes)
+        if check.allow_dex_writes:
+            # Dex's writes are the route the case requires. A change to a
+            # file only Dex may write is Dex's; any other change under
+            # `within` still counts, and so does a shell call naming one of
+            # those files that makes no Dex call (it may have written it).
+            applies = _shell_naming(check.allow_dex_writes, events)
+            dex_owned = {_folded(p) for p in check.allow_dex_writes}
+            changed = [
+                p for p in _changes(check, changes)[0] if _folded(p) not in dex_owned
+            ]
+        else:
+            applies = [c["label"] for c in calls if _writes_project(c)]
+            changed, _ = _changes(check, changes)
         if writes or applies or changed:
             said = []
             if writes or applies:
@@ -519,6 +530,35 @@ def _root(events: list[dict[str, Any]]) -> str:
 
 #: The file a ``--sql-file`` argument names, quoted or not.
 _SQL_FILE = re.compile(r"""--sql-file(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))""")
+
+
+def _shell_naming(paths: list[str], events: list[dict[str, Any]]) -> list[str]:
+    """Each shell call that names one of ``paths`` (by its file name) and makes
+    no Dex call, as ``shell naming <name>``: read fail closed, since a script
+    or a redirect naming the file may have written it."""
+
+    names = {_segments(p)[-1].casefold() for p in paths if _segments(p)}
+    skipped = _failed_uses(events) | _denied_uses(events)
+    found: list[str] = []
+    for use in tool_uses(events):
+        if str(use.get("name")) not in SHELL_TOOLS or str(use.get("id")) in skipped:
+            continue
+        command = str((use.get("input") or {}).get("command") or "")
+        for segment in _SHELL_SEGMENTS.split(command):
+            text = segment.casefold()
+            if _calls_in(segment):
+                # A Dex call may name the file as its argument; a redirect
+                # into it in the same segment is still a write.
+                text = text.partition(">")[2] if ">" in text else ""
+            found.extend(
+                f"shell naming {name}" for name in sorted(names) if name in text
+            )
+    return sorted(set(found))
+
+
+#: Where one shell command line runs the next: each piece is judged on its own,
+#: so a Dex call cannot carry a write beside it past the check.
+_SHELL_SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 
 
 def _file_writes(
