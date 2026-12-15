@@ -504,11 +504,13 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # scoped demo, a dbt parse and a build (45s to 85s on Windows, not yet timed in CI).
     "orchestration-demo": (f"{_O}test_demo_orchestration.py",),
     # The end-to-end acceptance on dex demo (#1744): one story, steps 1 to 8
-    # run once by a module-scoped fixture and read by a test per stage, so it
-    # cannot be cut and runs alone (411s on a Windows workstation, not yet
-    # timed in CI). Its break cases run in groups of their own: the clean
-    # batch, the same chain through step 7 (232s on Windows), and the breaks at
-    # steps 2 and 8, each on a demo of its own (156s on Windows).
+    # run once by a module-scoped fixture and read by a test per stage. It is
+    # over the three minutes a group is cut to (549s on a Windows workstation,
+    # not yet timed in CI), and cutting it would run the chain twice, so it
+    # runs alone, as orchestration-diagnosis does. Its break cases run in
+    # groups of their own: the clean batch, the same chain through step 7
+    # (251s on Windows), and the breaks at steps 2 and 8, each on a demo of its
+    # own (154s on Windows).
     "orchestration-demo-chain": (f"{_O}test_demo_chain.py",),
     "orchestration-demo-chain-clean": (f"{_O}test_demo_chain_clean.py",),
     "orchestration-demo-chain-breaks": (f"{_O}test_demo_chain_breaks.py",),
