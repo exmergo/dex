@@ -10,6 +10,7 @@ and the honest hosted cost posture.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import ClassVar
 
@@ -48,6 +49,7 @@ from exmergo_dex_core.explore.semantic.local import (
     _unprofiled_note,
 )
 from exmergo_dex_core.results import to_envelope
+from exmergo_dex_core.semantic_declarations import with_population
 from exmergo_dex_core.storage import MemoryStore
 
 
@@ -264,6 +266,14 @@ def test_screen_blocks_pii_name_allows_clean():
     assert "user__pricing_tier" not in blocked
 
 
+def test_screen_reads_a_dotted_token_as_separated_words():
+    # SLayer names a dimension `model.column`. Read as one word, `orders.email`
+    # matched no pattern and passed the heuristic it should have failed.
+    blocked = dict(screen_dimension_refs(["orders.email", "orders.status"]))
+    assert "orders.email" in blocked
+    assert "orders.status" not in blocked
+
+
 def test_screen_meta_lookup_is_authoritative():
     blocked = dict(
         screen_dimension_refs(
@@ -314,6 +324,91 @@ def test_cap_columnar_cell_truncation():
         max_payload_bytes=100_000,
     )
     assert data["cells"][0][0] == "abc..."
+
+
+def test_cap_columnar_array_cell_truncation():
+    data = cap_columnar(
+        ["a"],
+        ["VARCHAR[]"],
+        [[["abcdefghij", "xy"]]],
+        max_rows=50,
+        max_cell_chars=3,
+        max_payload_bytes=100_000,
+    )
+    cell = data["cells"][0][0]
+    assert isinstance(cell, list)
+    assert cell == ["abc...", "xy"]
+    assert any("1 cell(s) truncated to 3 chars" in n for n in data["notes"])
+
+
+def test_cap_columnar_notes_when_truncated_by_source():
+    # Adapter already returned exactly max_rows with truncated=True; the engine-cap
+    # hint must still land in notes (plain explore query already says this).
+    cells = [[i] for i in range(50)]
+    data = cap_columnar(
+        ["a"],
+        ["int"],
+        cells,
+        max_rows=50,
+        max_cell_chars=256,
+        max_payload_bytes=100_000,
+        truncated_by_source=True,
+    )
+    assert data["row_count"] == 50
+    assert data["truncated"] is True
+    assert data["cells"] == cells
+    note = next(n for n in data["notes"] if "engine cap" in n)
+    assert "truncated to 50 rows" in note
+    assert "query.max_rows" in note
+
+
+def test_semantic_query_warns_when_limit_exceeds_max_rows(monkeypatch):
+    from exmergo_dex_core.explore.semantic.commands import semantic_query
+
+    cells = [[i] for i in range(50)]
+
+    class _Backend:
+        def query(self, q):
+            assert q.limit == 200
+            return SemanticQueryResult(
+                backend="local",
+                columns=["a"],
+                types=["int"],
+                cells=cells,
+                row_count=50,
+                truncated=True,
+            )
+
+    monkeypatch.setattr(sem, "resolve_backend", lambda *a, **k: _Backend())
+    result = semantic_query(_engine(), ["sessions"], limit=200, local=True)
+    assert result.row_count == 50
+    assert result.cells == cells
+    warning = next(w for w in result.warnings if "exceeds query.max_rows" in w)
+    assert "--limit 200" in warning
+    assert "(50)" in warning
+    assert "capped at 50" in warning
+    assert "query.max_rows" in warning
+    assert ".dex/config.yml" in warning
+
+
+def test_semantic_query_no_warning_when_limit_within_max_rows(monkeypatch):
+    from exmergo_dex_core.explore.semantic.commands import semantic_query
+
+    class _Backend:
+        def query(self, q):
+            return SemanticQueryResult(
+                backend="local",
+                columns=["a"],
+                types=["int"],
+                cells=[[1]],
+                row_count=1,
+                truncated=False,
+            )
+
+    monkeypatch.setattr(sem, "resolve_backend", lambda *a, **k: _Backend())
+    result = semantic_query(_engine(), ["sessions"], limit=10, local=True)
+    assert result.row_count == 1
+    assert not any("exceeds query.max_rows" in w for w in result.warnings)
 
 
 def test_resolve_backend_selection(monkeypatch):
@@ -370,7 +465,7 @@ def test_a_semantic_vendor_dex_does_not_ship_is_refused():
     # Refused at the config seam, by name, rather than resolving to whatever
     # happens to be the default backend.
     with pytest.raises(ValidationError, match=r"semantic\.vendor"):
-        DexConfig(semantic={"vendor": "cube"})
+        DexConfig(semantic={"vendor": "lookml"})
 
 
 def test_the_backend_declares_who_executes():
@@ -597,7 +692,7 @@ def test_hosted_discloses_name_only_screening():
     # adjudicated by the layer, so absent; unknown to the layer, so named
     assert "user__pricing_tier" not in note
     assert "session__mode" in note
-    assert "meta: {pii: true}" in note
+    assert "config: {meta: {pii: true}}" in note
 
 
 def test_hosted_says_nothing_when_the_layer_adjudicated_everything():
@@ -790,6 +885,127 @@ def test_local_list_reads_manifest(tmp_path: Path):
     assert any(e.name == "order" for e in catalog.entities)
 
 
+def _applied_after_parse(tmp_path: Path) -> Path:
+    """The manifest of `_write_manifest`, then a semantic YAML written after it, as
+    `transform apply` leaves a project until the next `dbt parse` (#1269, #1417)."""
+
+    project = _write_manifest(tmp_path)
+    (project / "dbt_project.yml").write_text("name: proj\nmodel-paths: [models]\n")
+    (project / "models").mkdir()
+    semantic = project / "models" / "orders.yml"
+    semantic.write_text(
+        "metrics:\n  - name: revenue\n    type: simple\n"
+        "    type_params:\n      measure: order_count\n"
+    )
+    (project / "models" / "docs.yml").write_text("models:\n  - name: orders\n")
+    manifest = project / "target" / "semantic_manifest.json"
+    os.utime(manifest, (1_000, 1_000))
+    return project
+
+
+def test_stale_semantic_files_names_only_newer_semantic_yaml(tmp_path: Path):
+    project = _applied_after_parse(tmp_path)
+    assert dbt_project_module.stale_semantic_files(project) == ["models/orders.yml"]
+
+    # Read as YAML, so a quoted or indented top-level key counts too.
+    (project / "models" / "quoted.yml").write_text('"metrics":\n  - name: margin\n')
+    (project / "models" / "indented.yml").write_text(
+        "  semantic_models:\n    - name: x\n"
+    )
+    assert dbt_project_module.stale_semantic_files(project) == [
+        "models/indented.yml",
+        "models/orders.yml",
+        "models/quoted.yml",
+    ]
+    for name in ("quoted.yml", "indented.yml"):
+        (project / "models" / name).unlink()
+
+    manifest = project / "target" / "semantic_manifest.json"
+    manifest.touch()
+    os.utime(project / "models" / "orders.yml", (500, 500))
+    assert dbt_project_module.stale_semantic_files(project) == []
+
+
+def test_stale_semantic_files_reads_a_null_model_paths_as_unreadable(tmp_path: Path):
+    project = _applied_after_parse(tmp_path)
+    (project / "dbt_project.yml").write_text("name: proj\nmodel-paths:\n")
+    assert dbt_project_module.stale_semantic_files(project) == []
+
+
+def test_local_list_warns_when_the_manifest_is_older_than_the_yaml(
+    tmp_path: Path, monkeypatch
+):
+    backend = _local(_applied_after_parse(tmp_path))
+    monkeypatch.setattr(sem, "resolve_backend", lambda *a, **k: backend)
+    envelope = to_envelope(semantic_commands.semantic_list(_engine()))
+
+    assert [m["name"] for m in envelope.data["metrics"]] == ["orders"]
+    assert len(envelope.warnings) == 1
+    assert "models/orders.yml" in envelope.warnings[0]
+    assert "`dbt parse`" in envelope.warnings[0]
+
+
+def test_local_list_of_an_applied_metric_names_the_stale_manifest(
+    tmp_path: Path, monkeypatch
+):
+    backend = _local(_applied_after_parse(tmp_path))
+    monkeypatch.setattr(sem, "resolve_backend", lambda *a, **k: backend)
+    with pytest.raises(sem.SemanticBackendError) as raised:
+        semantic_commands.semantic_list(_engine(), metrics=["revenue"])
+    assert "no such metric in this semantic layer: revenue" in str(raised.value)
+    assert "older than models/orders.yml" in str(raised.value)
+
+
+def test_local_query_of_an_applied_metric_names_the_stale_manifest(tmp_path: Path):
+    backend = _local(_applied_after_parse(tmp_path))
+
+    def unknown(_q):
+        raise ValueError("The given input does not exactly match any known metrics.")
+
+    backend._render = unknown
+    with pytest.raises(sem.SemanticBackendError) as raised:
+        backend.query(SemanticQuery(metrics=["revenue"]))
+    assert "does not exactly match any known metrics" in str(raised.value)
+    assert "older than models/orders.yml" in str(raised.value)
+    assert "`dbt parse`" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("ask", "refusal"),
+    [
+        (lambda b: b.values("order__status", ["revenue"]), "no such metric"),
+        (lambda b: b.values("order__is_big", []), "no such dimension"),
+        (
+            lambda b: semantic_commands.semantic_list(
+                _engine(), for_dimensions=["order__is_big"]
+            ),
+            "no such dimension",
+        ),
+    ],
+    ids=["values-metric", "values-dimension", "list-for-dimension"],
+)
+def test_local_refusals_of_an_applied_name_name_the_stale_manifest(
+    tmp_path: Path, monkeypatch, ask, refusal
+):
+    backend = _local(_applied_after_parse(tmp_path))
+    monkeypatch.setattr(sem, "resolve_backend", lambda *a, **k: backend)
+    with pytest.raises(sem.SemanticBackendError) as raised:
+        ask(backend)
+    assert refusal in str(raised.value)
+    assert "older than models/orders.yml" in str(raised.value)
+
+
+def test_local_list_says_nothing_when_the_manifest_is_current(
+    tmp_path: Path, monkeypatch
+):
+    project = _applied_after_parse(tmp_path)
+    (project / "target" / "semantic_manifest.json").touch()
+    os.utime(project / "models" / "orders.yml", (500, 500))
+    backend = _local(project)
+    monkeypatch.setattr(sem, "resolve_backend", lambda *a, **k: backend)
+    assert to_envelope(semantic_commands.semantic_list(_engine())).warnings == []
+
+
 def _described_manifest(tmp_path: Path) -> Path:
     """Two semantic models, unevenly documented, which is how a real project
     looks: one dimension labelled and described and one bare, and an entity whose
@@ -878,6 +1094,98 @@ def test_local_list_invents_no_words_for_metric_time(tmp_path: Path):
     )
     assert metric_time.type == "time"
     assert metric_time.label is None and metric_time.description is None
+
+
+POPULATION = {
+    "rule": "population_rule_sentinel_997",
+    "filters": [{"column": "id", "excludes": [123456]}],
+}
+
+
+def _populated_manifest(tmp_path: Path, description: str, meta: dict) -> Path:
+    project = tmp_path / "populated"
+    (project / "target").mkdir(parents=True)
+    manifest = {
+        "semantic_models": [
+            {
+                "name": "customers",
+                "description": description,
+                "entities": [{"name": "customer", "type": "primary", "expr": "id"}],
+                "measures": [{"name": "customer_count", "agg": "count", "expr": "id"}],
+                **meta,
+            }
+        ],
+        "metrics": [
+            {
+                "name": "customer_count",
+                "type": "simple",
+                "type_params": {"input_measures": [{"name": "customer_count"}]},
+            }
+        ],
+    }
+    (project / "target" / "semantic_manifest.json").write_text(json.dumps(manifest))
+    return project
+
+
+@pytest.mark.parametrize(
+    ("authored", "expected"),
+    [("Customer grain.", "Customer grain."), (None, None)],
+)
+@pytest.mark.parametrize("where", ["config", "top"])
+def test_local_list_omits_the_generated_population_sentence(
+    tmp_path: Path, authored, expected, where
+):
+    """#1005: the compiled description ends in the sentence Dex generated from
+    ``dex.population``; the catalog drops exactly that suffix, before search."""
+
+    dex = {"meta": {"dex": {"population": POPULATION}}}
+    meta = {"config": dex} if where == "config" else dex
+    description = with_population(authored, POPULATION)
+    assert "population_rule_sentinel_997" in description
+    backend = _local(_populated_manifest(tmp_path, description, meta))
+
+    catalog = backend.list_definitions()
+
+    assert catalog.semantic_models[0].description == expected
+    assert "population_rule_sentinel_997" not in repr(catalog)
+    assert "123456" not in repr(catalog)
+    matched, unmatched = catalog.matching(["sentinel_997"])
+    assert matched.metrics == [] and unmatched == ["sentinel_997"]
+
+
+@pytest.mark.parametrize(
+    "population",
+    [
+        {"rule": "a rule the description no longer states"},
+        {"filters": [{"column": "id", "excludes": "not a list"}]},
+        "not a mapping",
+    ],
+)
+def test_local_list_withholds_a_stale_or_malformed_population_sentence(
+    tmp_path: Path, population
+):
+    description = "Customer grain. Population: population_rule_sentinel_997."
+    meta = {"config": {"meta": {"dex": {"population": population}}}}
+    backend = _local(_populated_manifest(tmp_path, description, meta))
+
+    catalog = backend.list_definitions()
+
+    assert catalog.semantic_models[0].description is None
+    assert any("population sentence" in note for note in catalog.notes)
+    assert "sentinel_997" not in json.dumps(catalog.notes)
+
+
+def test_local_list_leaves_author_prose_naming_a_population_alone(tmp_path: Path):
+    """No ``dex.population`` metadata means no generated sentence to find, so an
+    author's own ``Population:`` stays exactly as written."""
+
+    description = "Customer grain. Population: everyone who ever signed up."
+    backend = _local(_populated_manifest(tmp_path, description, {}))
+
+    catalog = backend.list_definitions()
+
+    assert catalog.semantic_models[0].description == description
+    assert not any("population" in note for note in catalog.notes)
 
 
 def test_local_list_missing_manifest_errors(tmp_path: Path):
@@ -2637,6 +2945,8 @@ def test_a_source_returning_nothing_is_refused_not_fallen_back_from(no_ambient_t
     instead of as this request's principal, which is the failure the seam exists to
     prevent, so an empty token is a refusal."""
 
+    pytest.importorskip("httpx", reason="needs the [semantic-api] extra")
+
     from exmergo_dex_core import SemanticSource
 
     engine = _engine(_hosted_config(), semantic_source=SemanticSource(token=lambda: ""))
@@ -2649,6 +2959,8 @@ def test_missing_hosted_coordinates_name_the_config_not_the_environment(
 ):
     """The fix a host has is editing the object it passed, so telling it to export
     a variable would be wrong advice."""
+
+    pytest.importorskip("httpx", reason="needs the [semantic-api] extra")
 
     from exmergo_dex_core import SemanticSource
 

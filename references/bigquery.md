@@ -39,6 +39,7 @@ bigquery:
     - bigquery-public-data.samples   # qualified names read another project
   location: EU                   # optional job-location override
   dev_dataset: dbt_dev           # where dbt dev builds write (never a source)
+  prod: analytics                # where models build in production (catalog metadata only)
   max_full_profile_bytes: null   # opt-in TABLESAMPLE threshold for huge tables
 budget:
   ceiling: 1000000000            # per-command bytes (1 GB); --budget overrides
@@ -53,29 +54,17 @@ budget:
 - **Billed:** profiling aggregates, `explore query`, relationship verification
   probes, and `transform build`.
 
-`explore query` and `explore cluster` profile an object they name that this connection has but the `.dex/` cache cannot adjudicate. That scan is billed, and it is priced into the same handshake as the statements rather than added afterward, so the estimate you confirm is the whole cost. A call carrying several statements is quoted once for all of them, itemized per statement, and an object two of them share is scanned once rather than twice. Resolving which objects need it stays free: it is object listing and column metadata, the same reads the inventory uses. Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
+`explore query` and `explore cluster` bill an auto-profile of an object this connection has that the `.dex/` cache cannot adjudicate, priced into the same handshake as the statements: see [`cost-controls.md`](cost-controls.md). Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
 
-Every billed command is estimated first with free dry-runs. Without
-`--confirm` it returns a `needs_confirmation` envelope carrying the byte
-estimate (per table where relevant); re-issue with `--confirm` and
-`--budget <bytes>`. Nothing executes unconfirmed or without a ceiling, and an estimate
-over the ceiling is refused outright (confirmation cannot override it).
+Every billed command is estimated first with free dry-runs, which is why the
+estimate here is `exact` rather than modelled. Budgets are bytes; the handshake
+itself is in [`cost-controls.md`](cost-controls.md).
 
 On the confirmed run, every statement is dry-run again and charged against the
 budget, and every job carries a server-side `maximum_bytes_billed` cap, so a
-drifting estimate cannot overrun the budget. Billed bytes are appended to
-`.dex/spend.jsonl` (byte counts, job ids, and statement hashes; never SQL text
-or values), and `budget.session_ceiling` binds cumulatively against that
-ledger per UTC day.
-
-The ledger gates billing and nothing else. A gate is built whenever a BigQuery
-connection is assembled, free commands included, but the day's spend is read only
-where it is needed: billed admission reads it and refuses if it cannot (a named
-`reason: guard` refusal saying nothing ran), settlement tolerates a failure, and a
-free command never reaches it. So a store keeping the ledger somewhere that can be
-unreachable does not put `explore inventory` behind it. `connect test` is the one
-free exception, because reporting the budget is its job: it takes one guarded read
-and reports `budget.session_spent_today: null` when the ledger cannot be reached.
+drifting estimate cannot overrun the budget. Where the billed bytes land
+afterwards, and when a ledger that cannot be read refuses a command, are in
+[`cost-controls.md`](cost-controls.md).
 
 BigQuery bills a 10 MB minimum per query; a remaining budget below that is
 refused with the math rather than letting the job fail server-side. Query-cache
@@ -93,6 +82,15 @@ where an object's metadata already rules the query out: a table known to hold no
 rows, a table of nested or repeated columns only (no approximate distinct, which
 every probe starts from), a table too small for a value domain, or one with too
 few countable columns to form a composite pair.
+
+The reserve cannot mirror every reason a composite probe ends up issuing nothing.
+A pair built on a continuous measure, or one that merely completes a column
+already unique on almost every row, is excluded before the probe runs, and both
+verdicts come from distinct counts that do not exist at estimate time. So a table
+whose every candidate pair is excluded that way still carries its reserve and
+then spends nothing. That is the loose direction and it is the safe one:
+reserving for a query that does not run costs a caller headroom, while failing to
+reserve for one that does is an overrun.
 
 An object BigQuery keeps no row count for, meaning every view and every external
 table, reserves all three. Unknown is not empty: the count arrives inside the
@@ -135,6 +133,30 @@ star schema over seven tables the estimate falls from 180 MiB to 70 MiB, against
 measurement. The per-join results are identical, and `--infer-by-overlap`'s sweep
 is batched the same way, which matters more there because it runs up to fifty
 probes.
+
+### What a drift sweep costs
+
+`maintain grain` and the scanning half of `maintain check` ask each table several
+things: an exact distinct count over its proven keys, a distinct count per
+composite or declared grain, one per join whose declared arity makes that side a
+key, a null-fraction survey, and, under `check`, a distinct count for the
+categorical dimensions the semantic layer reads from it. Issued separately, each
+of those paid its own 10 MB floor on the same table, so a sweep's bill tracked how
+many questions it asked rather than what they read.
+
+So a table's probes run as one statement, and the sweep floors once per table it
+scans. The statement reads no column the separate probes would not have, and the
+findings are identical. A table that owes only one probe runs it exactly as
+before. A table large enough to be profiled from a block sample keeps its null
+survey as a statement of its own, since the survey reads the sample and the
+distinct counts must read every row. Where the remaining budget cannot cover the
+combined statement, each probe runs on its own and skips or narrows with its own
+note, as it always has.
+
+Folding several *tables* into one statement would save nothing: the floor is
+charged per table a statement references, not only per statement. `maintain
+volume` runs no query at all; it reads the row counts BigQuery keeps in table
+metadata.
 
 ## Profiling behavior
 
@@ -191,7 +213,10 @@ The `[bigquery]` extra carries `dbt-bigquery`. Running
 `transform init --connector bigquery`
 renders a single `dev` target with `method: oauth` (ADC; no secret
 is ever written), pointed at `bigquery.dev_dataset` (default `dbt_dev`), and
-refuses a dev dataset that is also a source. When `budget.ceiling` is set, the
+refuses a dev dataset that is also a source. Passing `--project <id>` picks the
+project explicitly: it wins over a configured or discovered one, and init
+records the same value as `bigquery.project`, so a fresh repository needs no
+prior config edit and no gcloud default project. When `budget.ceiling` is set, the
 profile carries `maximum_bytes_billed` so every statement dbt runs is capped
 server-side. `transform build` surfaces an upfront byte estimate: it runs a free
 `dbt compile`, dry-runs each compiled node the same way `explore` prices a query,
@@ -199,21 +224,52 @@ and sums the result (downstream nodes whose dev inputs are not built yet cannot
 be dry-run, so on a cold target the total is a partial floor). It still requires
 `--confirm` and a `--budget`, and its billed bytes land in the spend ledger.
 
-`transform build --verify` prices its row counts into the same estimate as the
-build itself, as a `(row counts)` entry in the per-table breakdown, so one
-`--budget` covers both phases. Only a relation the warehouse keeps no row count
-for costs anything, which is any view (dbt's default materialization); a table's
-count is free metadata and its verdict is reported `exact: false` to say so. On
-a cold dev target the counts cannot be dry-run priced before the build has
-written the relations, so a note says so and they are priced again afterwards as
-a phase drawn against the reservation the build is already holding. A phase that
-does not fit returns `ok` with the counts in `data.offer`, never
-`needs_confirmation` for a build that has already run and billed.
+`transform build --verify` costs only where the warehouse keeps no row
+count, so a table's count is free metadata; how the counts are priced into
+the build's own estimate is in
+[`cost-controls.md`](cost-controls.md).
 
-`--verify` also folds `bigquery.dev_dataset` into its read scope for the length of that one
-command, because dbt writes the relations it is judging there and that namespace
-is refused as a source everywhere else. The widening shows in the envelope's
-`connection.target`; nothing is written back to `.dex/config.yml`.
+`--verify` also reads `bigquery.dev_dataset` for the length of that one command,
+because dbt writes the relations it is judging there and that dataset is refused
+as a source everywhere else. The dataset need not exist yet: dbt creates it on a
+first build. A build that writes every model into a custom schema never creates
+it, and row population is then suppressed with a reason that names the gap. How
+that read is bounded is under **Read scope** in
+[`command-contract.md`](command-contract.md).
+
+`transform test --mutate` prices the whole batch upfront and confirms it once.
+Each mutant is spliced into each of the model's compiled data tests and dry-run
+priced as the statement the warehouse will actually run, which matters here more
+than on any other connector: dropping or flipping a predicate on a partitioned
+table changes what the scan prunes, so a mutant can legitimately cost more than
+the model it came from and pricing the batch at the baseline's cost would
+under-report it. The breakdown names `(baseline)` and each mutant by id, so one
+`--budget` covers the run and the caller sees where it goes. Unit tests read
+fixtures rather than the warehouse and are not priced. If the confirmed budget
+runs out partway, the run stops and the remaining mutants come back `not_run`.
+Nothing is materialized: mutants build as ephemeral models, so no table or view
+is created in `bigquery.dev_dataset` and none of the run needs cleaning up.
+
+Comparing each survivor with the unmutated model on the dev data is opt-in here,
+with `--check-equivalence`, and goes into the same estimate rather than a second
+ask. The comparison is dry-run priced once as the self-check and once per mutant
+with the mutant spliced in, since a mutant that widens a partition scan widens
+its comparison too. It is priced as if every mutant survives, as
+`(equivalence checks, if every mutant survives)`, and only survivors run one,
+so the settled spend is at most that line. Each comparison is one statement, and
+the 10 MB per-query minimum applies to each. A comparison the dry run refuses
+turns the check off with a reason, before anything is spent. Without the flag,
+survivors report `equivalence.status: not_checked`.
+
+With `--downstream`, the tests of the models that read the mutated one run
+against each mutant too, routed through those models as ephemeral, so nothing
+is materialized there either. It is opt-in here because each downstream test
+recomputes the chain beneath it, and it is priced into the same single estimate:
+each mutant's line grows by the downstream tests it will run.
+Each downstream test is dry-run priced with the mutant spliced in beneath the
+models it reads, so the estimate is exact, and the 10 MB per-query minimum
+applies to each.
+
 
 
 With `--layered-schemas`, the scaffolded `generate_schema_name` override makes

@@ -68,6 +68,38 @@ def _log_entries(repo: Path) -> list[dict]:
 # --- the cache gate --------------------------------------------------------------
 
 
+@pytest.mark.parametrize("dialect", ["duckdb", "bigquery"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM (DESCRIBE SELECT 1 AS due_at) AS d",
+        "WITH d AS (DESCRIBE SELECT 1 AS due_at) SELECT * FROM d",
+    ],
+)
+def test_nested_describe_is_a_guard_refusal_without_opening_a_warehouse(
+    tmp_path, capsys, monkeypatch, dialect, sql
+):
+    from exmergo_dex_core.engine import DexEngine
+
+    def unexpected_adapter(*args, **kwargs):
+        pytest.fail("unsupported nested statements must not open a warehouse")
+
+    monkeypatch.setattr(DexEngine, "_adapter", unexpected_adapter)
+    save_config(
+        DexConfig(connector=dialect, bigquery={"project": "test-project"}),
+        tmp_path,
+    )
+    payload = _run(
+        ["--repo-root", str(tmp_path), "explore", "query", sql],
+        capsys,
+        expect_error=True,
+    )
+    assert payload["reason"] == "guard"
+    assert "Describe" in payload["errors"][0]
+    assert "explore profile" in payload["errors"][0]
+    assert _log_entries(tmp_path)[-1]["decision"] == "refused"
+
+
 def test_query_without_cache_is_refused_with_the_fix(
     airbnb_duckdb: Path, tmp_path: Path, capsys
 ):
@@ -636,6 +668,57 @@ def test_cell_and_payload_caps_apply_with_notes(
     assert len(json.dumps(data["cells"])) <= 40
 
 
+def test_query_results_serialize_array_cells_as_json_lists(
+    airbnb_duckdb: Path, tmp_path: Path, capsys
+):
+    repo = _mapped_repo(airbnb_duckdb, tmp_path, capsys)
+    payload = _query(
+        "SELECT ['alpha', 'beta', 'gamma'] AS tags FROM RAW_LISTINGS LIMIT 1",
+        airbnb_duckdb,
+        repo,
+        capsys,
+    )
+    data = payload["data"]
+    assert "VARCHAR[]" in data["types"][0]
+    cell = data["cells"][0][0]
+    assert isinstance(cell, list)
+    assert cell == ["alpha", "beta", "gamma"]
+
+    # Also test integer array aggregates
+    agg_payload = _query(
+        "SELECT list(distinct HOST_ID) AS host_ids FROM RAW_LISTINGS",
+        airbnb_duckdb,
+        repo,
+        capsys,
+    )
+    agg_data = agg_payload["data"]
+    assert "INTEGER[]" in agg_data["types"][0]
+    agg_cell = agg_data["cells"][0][0]
+    assert isinstance(agg_cell, list)
+    assert sorted(agg_cell) == [1, 2]
+
+
+def test_query_results_array_cells_truncate_long_elements_without_malforming(
+    airbnb_duckdb: Path, tmp_path: Path, capsys
+):
+    repo = _mapped_repo(airbnb_duckdb, tmp_path, capsys)
+    save_config(
+        DexConfig(query=QueryLimits(max_cell_chars=4, max_payload_bytes=2000)),
+        repo,
+    )
+    payload = _query(
+        "SELECT ['superlongtag', 'short'] AS tags FROM RAW_LISTINGS LIMIT 1",
+        airbnb_duckdb,
+        repo,
+        capsys,
+    )
+    data = payload["data"]
+    cell = data["cells"][0][0]
+    assert isinstance(cell, list)
+    assert cell == ["supe...", "shor..."]
+    assert any("1 cell(s) truncated to 4 chars" in n for n in data["notes"])
+
+
 # --- the audit log -------------------------------------------------------------------
 
 
@@ -1144,3 +1227,170 @@ def test_arguments_and_a_file_together_are_refused(
     )
     assert payload["reason"] == "request"
     assert "not both" in payload["errors"][0]
+
+
+def test_query_on_warehouse_error_reports_warehouse_refused_the_statement(
+    airbnb_duckdb: Path, tmp_path: Path, capsys
+):
+    repo = _mapped_repo(airbnb_duckdb, tmp_path, capsys)
+    payload = _query(
+        "SELECT CAST('abc' AS INTEGER) FROM RAW_LISTINGS",
+        airbnb_duckdb,
+        repo,
+        capsys,
+        expect_error=True,
+    )
+    assert payload["reason"] == "execution_failure"
+    assert "the warehouse refused the statement:" in payload["errors"][0]
+    assert "dex built" not in payload["errors"][0]
+
+
+def test_query_batch_warehouse_error_reports_warehouse_refused_the_statement(
+    airbnb_duckdb: Path, tmp_path: Path, capsys
+):
+    repo = _mapped_repo(airbnb_duckdb, tmp_path, capsys)
+    payload = _query(
+        ["SELECT 1 AS a", "SELECT CAST('abc' AS INTEGER) FROM RAW_LISTINGS"],
+        airbnb_duckdb,
+        repo,
+        capsys,
+        expect_error=True,
+    )
+    assert payload["reason"] == "execution_failure"
+    assert "the warehouse refused the statement:" in payload["errors"][0]
+    assert "dex built" not in payload["errors"][0]
+    results = payload["data"]["results"]
+    assert results[0]["status"] == "ok"
+    assert results[1]["status"] == "failed"
+    assert results[1]["reason"] == "execution_failure"
+    assert "the warehouse refused the statement:" in results[1]["error"]
+    assert "dex built" not in results[1]["error"]
+
+
+def test_target_dev_answers_and_names_the_no_op_on_duckdb(
+    airbnb_duckdb: Path, tmp_path: Path, capsys
+):
+    """On DuckDB the flag answers as before and notes it widened nothing."""
+
+    # #1133: the flag exists (an agent got `unrecognized arguments: --target
+    # dev`). DuckDB's dev target is the file it already reads, so the answer is
+    # the plain one and a note says the flag widened nothing.
+    repo = _mapped_repo(airbnb_duckdb, tmp_path, capsys)
+    sql = "SELECT COUNT(*) - COUNT(DISTINCT HOST_ID) AS dupes FROM RAW_LISTINGS"
+    plain = _query(sql, airbnb_duckdb, repo, capsys)["data"]
+    dev = _run(
+        [
+            "explore",
+            "query",
+            sql,
+            "--target",
+            "dev",
+            "--path",
+            str(airbnb_duckdb),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+    )["data"]
+    assert dev["cells"] == plain["cells"]
+    assert any("--target dev widened nothing" in note for note in dev["notes"])
+    assert not any("--target dev" in note for note in plain["notes"])
+
+    batch = _run(
+        [
+            "explore",
+            "query",
+            sql,
+            "SELECT COUNT(*) AS n FROM RAW_LISTINGS",
+            "--target",
+            "dev",
+            "--path",
+            str(airbnb_duckdb),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+    )["data"]
+    assert batch["ok_count"] == 2
+    assert any("--target dev widened nothing" in note for note in batch["notes"])
+
+
+@pytest.mark.parametrize("target", ["prod", "production"])
+def test_target_prod_is_refused_before_anything_runs(
+    airbnb_duckdb: Path, tmp_path: Path, capsys, target: str
+):
+    """`--target prod` is refused and nothing is ledgered."""
+
+    repo = _mapped_repo(airbnb_duckdb, tmp_path, capsys)
+    before = (
+        (repo / ".dex" / QUERIES_FILE).read_text()
+        if (repo / ".dex" / QUERIES_FILE).exists()
+        else ""
+    )
+    payload = _run(
+        [
+            "explore",
+            "query",
+            "SELECT COUNT(*) FROM RAW_LISTINGS",
+            "--target",
+            target,
+            "--path",
+            str(airbnb_duckdb),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+        expect_error=True,
+    )
+    assert "looks like production" in payload["errors"][0]
+    after = (
+        (repo / ".dex" / QUERIES_FILE).read_text()
+        if (repo / ".dex" / QUERIES_FILE).exists()
+        else ""
+    )
+    assert after == before
+
+
+def test_an_uncached_relation_behind_an_unopenable_connection_names_the_connection(
+    airbnb_duckdb: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """An uncached relation behind a dead connection names the connection error."""
+
+    # #1133: with the warehouse unreachable (a DuckDB file another process holds
+    # locked, in the ADE-bench run), a relation the cache cannot speak for was
+    # refused as "not in the exploration cache; run `explore map`", which fails
+    # the same way. The refusal now carries why the on-demand profile could not
+    # run, and still refuses.
+    repo = _mapped_repo(airbnb_duckdb, tmp_path, capsys)
+    unreachable_warehouse(monkeypatch)
+
+    payload = _query(
+        "SELECT COUNT(*) FROM main_marts.fct_orders",
+        airbnb_duckdb,
+        repo,
+        capsys,
+        expect_error=True,
+    )
+
+    message = payload["errors"][0]
+    assert "not in the exploration cache" in message
+    assert "could not be opened" in message
+    assert "connector extra is not installed" in message
+    assert _log_entries(repo)[-1]["decision"] == "refused"
+
+
+def test_no_cache_behind_an_unopenable_connection_names_the_connection(
+    airbnb_duckdb: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """A missing cache behind a dead connection names the connection error."""
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    unreachable_warehouse(monkeypatch)
+
+    payload = _query(
+        "SELECT COUNT(*) FROM RAW_HOSTS", airbnb_duckdb, repo, capsys, expect_error=True
+    )
+    message = payload["errors"][0]
+    assert "no exploration cache yet" in message
+    assert "connector extra is not installed" in message

@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ..config import RedshiftTarget
@@ -56,6 +56,7 @@ from .base import (
     ValueDomainSample,
     affordable_combinations,
     blame,
+    dev_target_entries,
     distinct_combination_sql,
     is_blob_type,
     is_integer_type,
@@ -64,14 +65,15 @@ from .base import (
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_units_for,
     type_contradiction_aggregate_kwargs,
     type_contradiction_expressions,
     warehouse_refusal,
+    with_dev_target,
 )
 
 PARADIGM = "compute_time"
@@ -140,6 +142,8 @@ _OID_TYPE_NAMES = {
     1700: "numeric",
     2950: "uuid",
     3802: "super",
+    # What SUPER reports on a live workgroup. The driver names no constant for it.
+    4000: "super",
 }
 
 _ESTIMATE_QUALITY_NOTE = (
@@ -290,15 +294,8 @@ class RedshiftAdapter:
         from redshift_connector import error as rs_errors
 
         self._rs_errors = rs_errors
-        # Catalog results are cached per command: the estimate pass and the
-        # confirmed run share table facts, and each lookup is cheap but a
-        # round-trip.
-        self._objects: dict[str, dict] = {}
-        self._columns: dict[str, list[ColumnMeta]] = {}
-        self._exact_rows: dict[str, int] = {}
-        self._inventory_loaded = False
-        self._resolved_schemas: list[str] | None = None
-        self._visible_schemas: set[str] | None = None
+        self._dev_target: tuple[str, ...] | None = None
+        self.forget_metadata()
         self._database: str | None = None
         self._notes: dict[str, list[str]] = {}
         # The 60s wake minimum is charged once per command, by whichever
@@ -307,7 +304,6 @@ class RedshiftAdapter:
         self._wake_floor_quoted = False
         self._session_prepared = False
         self._session_read_only: bool | None = None
-        self._size_facts_denied = False
 
     # --- capabilities (free-tier metadata) --------------------------------------
 
@@ -550,14 +546,69 @@ class RedshiftAdapter:
             self._resolved_schemas = self._resolve_schemas()
         return self._resolved_schemas
 
+    def forget_metadata(self) -> None:
+        """Drop everything this command has listed, because the warehouse changed.
+
+        Catalog results are cached per command: the estimate pass and the
+        confirmed run share table facts, and each lookup is cheap but a
+        round-trip. That holds while the warehouse holds still, and a build is
+        the one command where it does not: dbt writes between the pricing pass
+        and the verification that judges its output, so a schema that did not
+        exist, or a table's row estimate, is stale by then. The schema list goes
+        too, since dbt creates its dev schema.
+
+        What survives is what this command has paid for or prepared: the
+        session, the connected database, the wake charge, and its notes.
+        """
+
+        self._objects: dict[str, dict] = {}
+        self._columns: dict[str, list[ColumnMeta]] = {}
+        self._exact_rows: dict[str, int] = {}
+        self._inventory_loaded = False
+        self._resolved_schemas: list[str] | None = None
+        self._visible_schemas: set[str] | None = None
+        # Re-learned with the inventory it was learned from.
+        self._size_facts_denied = False
+
+    def read_dev_target(self, scope: str | Sequence[str] | None) -> None:
+        """Also read ``dev_schema``, the schema this command's build writes into,
+        or stop reading it with ``None``.
+
+        Kept apart from the committed allowlist because it is not a source the
+        user committed: it is dex reading its own output for one command, and it
+        may not exist yet (see :func:`~exmergo_dex_core.adapters.base.with_dev_target`).
+        A change forgets what was listed, since the scope that produced it has
+        changed.
+        """
+
+        scope = dev_target_entries(scope, str)
+        if scope != self._dev_target:
+            self._dev_target = scope
+            self.forget_metadata()
+
+    def in_scope(self, namespace: str) -> bool:
+        """Whether a dotted namespace lies inside this Redshift scope (#984)."""
+        token = namespace.strip().lower()
+        if "." in token:
+            db, _, schema = token.partition(".")
+            if db != self._current_database().lower():
+                return False
+        else:
+            schema = token
+        if not self.target.schemas:
+            return True
+        return schema in {s.lower() for s in self._schema_scope()}
+
     def _resolve_schemas(self) -> list[str]:
         visible = self._schemas()
         if not self.target.schemas:
+            # Every visible schema, which includes the dev target once it exists.
             return sorted(visible)
         with blame(self._scope_origin, RedshiftConnectionError):
-            return sorted(
+            scopes = sorted(
                 {self._resolve_schema(entry, visible) for entry in self.target.schemas}
             )
+        return with_dev_target(scopes, self._dev_target, visible.__contains__)
 
     def _resolve_schema(self, entry: str, visible: set[str]) -> str:
         """One scope entry, proven to exist. A Redshift scope is always a bare
@@ -666,6 +717,24 @@ class RedshiftAdapter:
 
     # --- the RPU translation ------------------------------------------------------
 
+    def catalog_read_billed(self) -> bool:
+        """Whether a catalog read bills (#1462): on Serverless any statement,
+        a catalog query included, can wake the workgroup and bill its 60-second
+        minimum, so a plan does not read production sizes here unasked."""
+
+        return self._is_serverless()
+
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724),
+        in seconds, told without a connection: on Serverless a catalog query is
+        billed activity, at least the 60-second minimum each time, so a probe
+        every tick bills it every tick; on a provisioned cluster, whose
+        node-hours bill flat, nothing more, as :meth:`catalog_read_billed`
+        reads it."""
+
+        return _WAKE_MINIMUM_SECONDS if serverless else 0.0
+
     def _is_serverless(self) -> bool:
         return self.compute.get("kind") == "serverless"
 
@@ -760,6 +829,16 @@ class RedshiftAdapter:
             batches = max((len(scan_columns) + _COLUMN_BATCH - 1) // _COLUMN_BATCH, 1)
             per_table[identifier] = batches * self._scan_seconds(meta.byte_size)
         return sum(per_table.values()) + self._estimate_floor(), per_table
+
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): their summed bytes over the
+        scan rate. What a generated test costs per production run, priced from
+        the production tables' catalog sizes; nothing this command bills (a
+        startup, wake or uptime charge) is added, since the run it prices is not
+        dex's."""
+
+        return self._scan_seconds(sum(int(b) for b in byte_sizes))
 
     def query_estimate(self, sql: str) -> float:
         """The heuristic estimate for one firewall-approved query: the summed
@@ -896,7 +975,11 @@ class RedshiftAdapter:
                 # per statement (verified live) while HLL() carries no such
                 # limit, so a wide batch stays a single pass.
                 select_parts.append(f"HLL({qcol}) AS nd_{i}")
-            wants_min_max = (col.name in safe) and not degraded
+            # MIN and MAX take no boolean here, so asking for them refuses the
+            # whole statement (Elementary's dbt_invocations.full_refresh, #1470).
+            wants_min_max = (
+                (col.name in safe) and not degraded and not _is_boolean(col.data_type)
+            )
             if wants_min_max:
                 select_parts.append(f"MIN({qcol}) AS mn_{i}")
                 select_parts.append(f"MAX({qcol}) AS mx_{i}")
@@ -1002,13 +1085,7 @@ class RedshiftAdapter:
                     max_value=(
                         json_safe(values.get(f"mx_{i}")) if wants_min_max else None
                     ),
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -1160,6 +1237,23 @@ class RedshiftAdapter:
 
     # --- execution (the single billed door) --------------------------------------
 
+    #: A ``LIMIT 0`` still runs on the cluster, and on Serverless wakes it at its
+    #: 60-second minimum, so a comparison prices before it reads a schema here.
+    describe_query_free = False
+
+    def describe_query(self, sql: str) -> list[ColumnMeta]:
+        """Output columns of one SELECT, from a ``LIMIT 0`` that reads no rows."""
+
+        checked = assert_select_only(sql, dialect=self.dialect)
+        _rows, labels, types = self._run_rows(
+            f"select * from ({checked}) as dex_describe limit 0",  # noqa: S608
+            fetch_rows=1,
+        )
+        return [
+            ColumnMeta(name=label, data_type=kind, nullable=True, ordinal=ordinal)
+            for ordinal, (label, kind) in enumerate(zip(labels, types, strict=True))
+        ]
+
     def run_query(
         self,
         sql: str,
@@ -1228,6 +1322,17 @@ class RedshiftAdapter:
         types = [self._description_type(d) for d in cursor.description]
         return rows, labels, types
 
+    def pin_utc_session(self) -> None:
+        """Run this adapter's later statements in a UTC session.
+
+        For SQL rendered by a layer that assumes one: Cube's own drivers set the
+        session time zone to UTC, and a statement it renders reads a timestamp
+        with no zone through that setting, so run under another zone it buckets
+        rows differently. Only UTC, so nothing caller-supplied is interpolated.
+        """
+
+        self._utc_session = True
+
     def _billed_cursor(self, timeout_seconds: float | None = None) -> tuple[Any, bool]:
         """A cursor prepared for spend: the session prepared once, and the
         server-side statement timeout wound down to what remains of the
@@ -1238,6 +1343,9 @@ class RedshiftAdapter:
         remaining = self.cost_gate.statement_cap(unit="compute-second")
         self._ensure_session()
         cursor = self._conn.cursor()
+        if getattr(self, "_utc_session", False):
+            # dex-built session statement, a constant.
+            cursor.execute("SET timezone = 'UTC'")
         timeout_ms: int | None = None
         budget_bound = False
         if remaining is not None:
@@ -1382,6 +1490,12 @@ def _schema_filter(column: str) -> str:
 
     names = ", ".join(f"'{name}'" for name in _SYSTEM_SCHEMAS)
     return f"{column} NOT IN ({names}) AND {column} NOT LIKE 'pg\\_%'"
+
+
+def _is_boolean(data_type: str) -> bool:
+    """A boolean column, which MIN and MAX do not take on this connector."""
+
+    return data_type.strip().lower() in {"boolean", "bool"}
 
 
 def _truthy(value: Any) -> bool:

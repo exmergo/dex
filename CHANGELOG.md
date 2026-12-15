@@ -7,39 +7,5358 @@ The engine version is derived from the git tag and follows
 [PEP 440](https://peps.python.org/pep-0440/); the plugin follows semver. A single
 tag releases both in lockstep, so entries below are keyed by the engine version.
 
-## [Unreleased]
+Changes merged since the latest release are not listed here yet. Each one is a
+fragment in [`changelog.d/`](changelog.d/), and preparing a release collects the
+pending fragments into a new section below. See
+[Changelog fragments](CONTRIBUTING.md#changelog-fragments) to add one.
+
+<!-- towncrier release notes start -->
+
+## [1.19.5] - 2026-12-09
 
 ### Added
 
-- **The file-exploration contract, with no command yet** ([#450]). A new
-  `exmergo_dex_core.files` package defines how a document collection (a BigQuery
-  object table, a Snowflake directory table, a Databricks volume or manifest) and
-  the processing results already materialized about it will be read. It holds:
-  - the fixed vocabularies: document families, format buckets, processing
-    statuses, and limitation codes
-  - optional connector protocols
-  - the request types
-  - a capability model
-  - the aggregate result types the coming `explore files` commands return
+- **`dex init` proposes `dbt_prod_target` from the profile when adopting a
+  project.** Where `dbt_prod_target` is not set and exactly one profile output
+  beside the dev target has a name `transform build` refuses as production
+  (`prod`, `production`, `prd`, `live`, `release`, `main`, any case),
+  `data.prod_target` is `proposed` with the
+  `dex config set dbt_prod_target ... --comment` that sets it, listed as a
+  non-blocking missing input. Several such
+  outputs are listed under `candidates` with none chosen. Init reads output names
+  only and never writes the setting: `config set` shows the diff and writes on
+  `--confirm`. ([#1698](https://github.com/exmergo/dex/pull/1698))
+- **An `orchestration:` block in `.dex/config.yml`.** It says where a project's
+  orchestration lives and the defaults a schedule is derived with: `vendor`
+  (`dagster`, or unset for orchestration off), `path` (default `orchestration`),
+  `default_schedule` (`{cron: "0 5 * * *", tz: UTC}`), `deadline_lead` (`2h`),
+  `scheduled_checks_cron` (`"0 3 * * *"`), `instance` (`{url, token_env}`) and
+  `observation` (`{enabled: true, minimum_interval: 15m}`). A cron is held to five
+  plain fields and refused naming the field at fault; a zone to an IANA name; a
+  duration to the declarations' grammar. `deadline_lead` is refused at 24h or more,
+  since Dagster refuses that window when the code location loads in production.
+  `path` must stay inside the repository's own folders, a symbolic link out of it
+  included. `instance.token_env` names an environment variable: it is the one
+  setting with a credential-like name that `dex config` writes and shows, and a
+  value that reads as a token is refused without being repeated. The block holds no
+  store, which the deployment selects; a `store` key is reported as having no
+  effect. `dex config get|set|unset|validate` cover the block like every other
+  setting. No command reads it yet. `references/orchestration.md` describes it.
 
-  The protocols sit beside the warehouse adapter rather than inside it, and they
-  are tiered: metadata aggregation, then result assessment, with collection
-  discovery as its own optional capability. A connector that implements none of
-  them reports each capability unavailable with a named reason, and no shipped
-  connector implements one yet.
+  Hardening on the way: a refused `semantic.cube.url` (and the new
+  `orchestration.instance.url`) no longer repeats the URL, so a password or a
+  query-string token written into one is not echoed; and a `DexConfig` validation
+  error no longer carries the values it refused. ([#1778](https://github.com/exmergo/dex/pull/1778))
+- **Every store says how far its spend lock reaches.** The cumulative ceiling
+  (`budget.session_ceiling`) binds among the commands that share a store's ledger
+  and its spend lock, and until now how far that lock reached was nowhere stated. Each
+  store now declares it as `lock_scope`, a `LockScope`: `none` (no lock, the
+  ceiling is advisory), `process` (`MemoryStore`), `host` (`FilesystemStore` and
+  `SqliteStore`: every process on one machine opening the same files) or `shared`
+  (no shipped store). `connect test` reports it as `data.lock_scope`, and
+  `lock_scope_of(store)` reads it back, answering `None` where a store declares
+  nothing or claims a reach with no lock behind it. The ceiling is an agent-session
+  guard, and `host` covers an agent session and the checks dex runs inside an
+  orchestrator it starts in development from the same checkout, which spend
+  through the same `.dex/`.
 
-  The result types are built so that they cannot carry document content:
-  - every field is a strict count, a fixed category, a timestamp, or a relation
-    name that refuses anything shaped like a path or a URL
-  - unknown keys are refused
-  - no field admits `None`, so an absent measurement is always an explicit
-    `{"reason": ...}` and never confused with an observed zero
+  **Conformance:** every tier's contract now fails a store that declares no
+  `lock_scope`, has a lock and declares `none`, or claims a reach with no lock. A
+  third-party backend adds one class attribute (a plain string is enough), and
+  `expected_lock_scope` on its conformance subclass holds it to the value it means.
+  `references/storage.md` describes the scopes. ([#1784](https://github.com/exmergo/dex/pull/1784))
+- **A Dex dbt component for Dagster, which applies `dex_schedule.yml`.**
+  `exmergo_dex_core.dagster.DexDbtProjectComponent` (the `[dagster]` extra) is
+  `dagster_dbt.DbtProjectComponent` plus the schedule file: each model's entry
+  becomes its automation condition (`on_cron` in the entry's zone, with
+  `all_deps_blocking_checks_passed()`, or `any_downstream_conditions()`) and its
+  freshness policy (`FreshnessPolicy.cron` for `materialized_by`,
+  `FreshnessPolicy.time_window` for `materialized_within`), and a dbt test's
+  check blocks its children exactly when the test's severity is `error`. An `on_cron` condition ignores the dbt sources
+  no `observation` entry names, since nothing ever updates them and the model
+  reading one would otherwise never run; the keys it ignored are recorded. The
+  schedule file's version 1 schema, and what it refuses to load (naming the
+  entry), live in `exmergo_dex_core.orchestration_schedule`, which needs no
+  Dagster. At load the component writes the graph it built beside the schedule
+  file (`dex_schedule.graph.json`), refuses any template but
+  `{{ context.project_root }}` and a non-credential `{{ env.DEX_* }}` or
+  `{{ env.DBT_* }}` in `target`, `project` or `schedule` (and refuses
+  `post_processing` and `template_vars_module`), pins values-free mode and the committed daily ceiling for
+  the process, and builds its engine on the store its `store` attribute names. A
+  deployment load refuses Dex's dev target; only Dex's own build, in-process,
+  loads on it. `references/orchestration.md` describes the file and the
+  component. ([#1785](https://github.com/exmergo/dex/pull/1785))
+- **A Dagster sensor writes a failing dbt test's cause onto its asset.** The Dex
+  dbt component now registers `dex_diagnose`, running by default: for each dbt
+  test's check a finished run evaluated as failed, it diagnoses the incident the
+  failure belongs to, once, and writes the answer onto the check's asset as one
+  `dex_diagnosis` metadata entry (`dex.dagster.diagnosis` version 1, published as
+  `exmergo_dex_core/schemas/dagster-diagnosis.v1.json`): the verdict, each
+  candidate cause's owner, kind, check, finding and reason, the repair steps as
+  codes, and the identifiers they name, never free text. The incident comes from
+  the check's own history in the Dagster instance, read from typed fields only,
+  so the incident read spends nothing. On a billed connector the diagnosis runs
+  only under the committed `budget.ceiling`, records `no_committed_budget`
+  without one, and records the checks the ceiling leaves no room for as the
+  offer; the store's `lock_scope` is recorded on every entry.
+  `DexEngine.diagnose_codes` is the library entry behind it, the one way to
+  diagnose on an engine pinned to values-free mode, and each `maintain diagnose`
+  repair step now carries a `code`. `references/orchestration.md` describes the
+  sensor and the entry. ([#1795](https://github.com/exmergo/dex/pull/1795))
+- **A `motherduck` connector reads one MotherDuck database's catalog, priced by
+  instance size.** `connector: motherduck` with a `motherduck` block (`database`,
+  a `schemas` allowlist, and the `instance` the token runs on) makes
+  `connect test` and `explore inventory` read tables, columns, row counts and
+  sizes from free catalog metadata, and prices compute per query on `pulse` and as
+  wall clock plus a stated cooldown and a one-minute minimum on every other size.
+  The token comes from `MOTHERDUCK_TOKEN` or `motherduck_token` alone; with
+  neither set every command refuses before anything opens, so the extension never
+  starts a browser login. dbt never builds on MotherDuck, and reading rows live is
+  refused for now, naming `dex mirror`. Install the `[motherduck]` extra. ([#1796](https://github.com/exmergo/dex/pull/1796))
+- **`dex mirror` copies a MotherDuck database into a local DuckDB file Dex
+  owns.** The allowlisted tables of `motherduck.database` are copied into
+  `.dex/mirror/<database>.duckdb`, whose three-part identifiers match the live
+  database's, so the file is the free dbt dev target for MotherDuck and an offline
+  copy every command reads once `duckdb.path` points at it; running it again
+  refreshes the copy, so a refresh then `maintain check` makes drift a cheap loop.
+  The copy is priced from free catalog metadata and asks before it spends, runs
+  under a watchdog that stops it when the budget runs out, is settled per table in
+  the spend ledger, and is swapped into place only when complete. A file at the
+  path that Dex did not create, or one another process holds open, is refused with
+  no flag to override it, and `.dex/mirror/` gets a `.gitignore` of `*`. Views are
+  skipped, flagged personal data is named, and the command is refused in
+  values-free mode. ([#1796](https://github.com/exmergo/dex/pull/1796))
+- **dbt under `connector: motherduck` builds into the local mirror, with no
+  config switch.** `transform init` writes a `type: duckdb` dev output on the file
+  `dex mirror` keeps, building into `motherduck.dev`. Every `transform` command
+  but `init`, the `semantic` authoring commands and any command given
+  `--target dev` then run on that mirror, free, while `explore` and `maintain`
+  keep reading MotherDuck; `motherduck.read_from: mirror` sends those to the
+  mirror too. Both reads share one `.dex/` cache. A profile whose path names
+  `md:`, or whose schema is not `motherduck.dev`, is refused, and so is a build
+  before the mirror exists, naming `dex mirror`. dbt has no route to MotherDuck. ([#1799](https://github.com/exmergo/dex/pull/1799))
+- **MotherDuck is read live, priced and inside the budget.** Under
+  `connector: motherduck`, `explore profile`, `explore query`, `explore map`,
+  `explore relationships --verify` and the scanning half of `maintain` now run on
+  MotherDuck itself instead of refusing. Each returns `needs_confirmation` with an
+  estimate in compute-seconds priced from the tables' storage bytes, charges every
+  statement against the confirmed budget before it runs, interrupts it on
+  MotherDuck when the budget runs out, and settles what it ran for in the spend
+  ledger with a dollar translation. On a wall-clock instance the cooldown after
+  the last statement is quoted once per command and settled as a line of its own.
+  The catalog stays free, and `connect test` reports `live_reads: priced`. ([#1799](https://github.com/exmergo/dex/pull/1799))
+- **A read-only reader of Dagster's run history.** `exmergo_dex_core.maintain.dagster_runs`
+  reads the newest runs of the Dagster or Dagster+ instance
+  `orchestration.instance.url` names, with the token from the variable
+  `orchestration.instance.token_env` names, through a field allowlist that never
+  requests event messages, error text, run config or tags, and bounded by a run
+  count (20 by default, at most 2,000, a larger ask cut and counted). An
+  unreachable instance, a refused token or an unrecognised answer is a reason code,
+  never an empty history. Counts and shares are typed (`exmergo_dex_core.readings`:
+  `Count` and `Ratio`). No command calls the reader yet. The `[dagster]` extra now
+  also installs `dagster-webserver`.
+- **Dagster's run history as an incident source.** `dex maintain incidents` reads
+  a third source, `dagster`, where `orchestration.instance.url` names an instance:
+  its newest runs (as many as `--invocations`), each check execution of a dbt test
+  an observation and each run's commit read from the `dagster/git-sha` and
+  `dex/git-sha` tags alone (`commit_basis: orchestrator`). No instance reports
+  `dagster: missing`, never an empty history. Where Elementary recorded the dbt
+  invocation a Dagster run executed, Elementary's row stands and Dagster supplies
+  the commit. The Dex Dagster component now tags each run it executes with
+  `dex/git-sha`, runs dbt with `ORCHESTRATOR=dagster` and `JOB_RUN_ID=<run id>`
+  so Elementary records the run, and names each check's dbt test in its graph
+  file.
 
-  Native document processing is reported unavailable with the specific reason:
-  no supported path offers a provider-enforced hard spend cap that dex can
-  verify. It has no settable field, so no configuration or confirmation can
-  report it available. Nothing is exported from the package root yet, and no
-  existing behavior changes.
+### Fixed
+
+- **`maintain coverage` no longer counts Elementary history monitors as asserting tests.** A model whose only tests are monitors (`volume_anomalies`, `freshness_anomalies`, `column_anomalies`, `dimension_anomalies` and the other history tests) now reads as untested, monitors are counted apart in `summary.tests.by_kind.monitor`, and the summary ratios name the exclusion in their `of` text. `data_freshness_sla` still counts: it judges this run's rows, not earlier runs' history. ([#1763](https://github.com/exmergo/dex/pull/1763))
+- **`maintain coverage --mutate` now skips models whose only in-scope tests are
+  Elementary monitoring tests.** Instead of attempting them on every refresh and
+  returning a generic refusal, the batch skips them from the manifest under
+  `elementary_monitoring_only` (while still attempting them on free local connectors
+  when regular downstream tests are in scope) and maps direct mutation refusals
+  with the same reason code. ([#1776](https://github.com/exmergo/dex/pull/1776))
+- **A billed command on the SQLite store no longer fails with "database is
+  locked".** `cache.backend: sqlite` held its spend lock as a `BEGIN IMMEDIATE`
+  on one connection while the cost gate read the day's spend and booked its
+  reservation through another, which SQLite would not let write while the lock was
+  open. Every billed command waited five seconds and failed, as `database is
+  locked` with a `budget.session_ceiling` set and as an unreadable ledger on a new
+  `.dex/dex.db` without one. While a thread holds the lock, the store's own reads
+  and writes of that file now run inside the lock's transaction, so the reading and
+  the booking are one step, and the file is created before the lock is taken. ([#1784](https://github.com/exmergo/dex/pull/1784))
+- **A `ref('package', 'model')` in a schema-YAML relationships test no longer
+  reads as a join to the package.** The shared `ref()` pattern took the first
+  quoted argument as the model, so a two-argument ref named the package instead
+  of the model it points at. The pattern now takes the second positional argument
+  as the model, with the version rules unchanged, so every reader that traces a
+  dbt-level name agrees. ([#1792](https://github.com/exmergo/dex/pull/1792))
+
+### Security
+
+- **The duckdb connector refuses an `md:` or `motherduck:` path.** `--path md:<db>`
+  or `duckdb.path: md:<db>` opened MotherDuck, which bills compute, through the
+  free local adapter with no cost guard. Both are now refused, naming the
+  `motherduck` connector. MotherDuck tokens are also withheld from every dbt child
+  Dex starts, and a JSON Web Token in any message is redacted. ([#1796](https://github.com/exmergo/dex/pull/1796))
+
+
+## [1.19.4] - 2026-12-06
+
+### Added
+
+- **A `[dagster]` extra carries the Dagster runtime.** `pip install
+  "exmergo-dex-core[dagster]"` installs Dagster, dagster-dbt (with its dbt-core),
+  dagster-dg-cli and dagster-graphql, importable as `exmergo_dex_core.dagster`, the
+  first piece of running dex inside Dagster (#1716). `[all]` includes it. Without
+  the extra, importing that package refuses with `reason: prerequisite`, naming
+  the install, rather than failing with an ImportError, and no other part of the
+  engine imports Dagster, so every other install is unchanged.
+
+  The skill wrapper installs the extra wherever `.dex/config.yml` sets
+  `orchestration.vendor: dagster`, for every command and for `--warm`; without that
+  setting it resolves exactly the extras it did before.
+
+  Installing the extra holds dbt-core below 1.13 (dagster-dbt's cap) and typer
+  below 0.26 (dagster-dg-cli's). ([#1764](https://github.com/exmergo/dex/pull/1764))
+- **`dex explore lineage` returns the project graph, and what a plan reached in it.**
+  It reads the dbt manifest on disk: sources, models, seeds, snapshots, semantic
+  models and metrics, with typed edges, each node's declared grain, population
+  shape, PII flags and attached tests. `--select` takes dbt selection syntax with
+  `--upstream`/`--downstream` depth, and refuses a method only dbt evaluates.
+  `--for-plan` marks each node edited, reached or outside, with the comparison and
+  build evidence for each, and `unchecked` with a reason code where nothing checked
+  it. Free, connectionless and values-free; the payload is versioned and validates
+  against a JSON schema shipped in the package. `DexEngine.lineage()` returns the
+  same payload. ([#1770](https://github.com/exmergo/dex/pull/1770))
+- **One node id for a project node, with every translation in one place.** Inside a project a node is its model label: `<name>` for an unversioned model, `<name>.v<N>` for a version, as dbt spells it in `--select`. A versioned model's bare name is never a node of its own; as a reference it reads the latest version, and as a selection every version. Between projects, the join is the warehouse relation. The new `exmergo_dex_core.node_ids` module translates a node id to and from its manifest unique id, its file stem (a `defined_in` stem included) and its warehouse relation, built from a dbt manifest, from the project's files with no compile, or from any format's `ProjectDefinitions`. A name that names nothing, such as a version the model does not have, comes back empty with a reason code rather than a guess. `references/project.md` describes the rule under "Naming a node" (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+- **`dex transform graph-check` compares the project graph Dex reads from the files with the graph that runs.**
+  Dex reads a plan that is not yet applied from the project files, while dbt runs
+  what its manifest holds, so a plan that relies on both should pass this check
+  (#1714). It names every node
+  with its node id (`<name>`, or `<name>.v<N>` for a version) and reports each edge
+  found on one side only, each built node one side lacks, and each endpoint that
+  names no node, such as a versioned model's bare name, as identifiers and codes.
+  It reads the manifest on disk, or with `--graph-file` a `dex.project_graph` file an
+  orchestrator writes. A model there may be named by its label, unique id, file
+  stem or warehouse relation. A model disabled through a var reads as
+  `reason: disabled`. An ephemeral model the orchestrator does not list is
+  contracted out of the comparison. Free on every connector: it opens no
+  connection and runs no dbt. `exmergo_dex_core.graph_check` writes and reads the
+  graph file and runs the check on a project held in memory. `references/project.md`
+  states the rule under "Which graph answers what". ([#1773](https://github.com/exmergo/dex/pull/1773))
+
+### Changed
+
+- **A free local connector no longer warns that there was no confirm handshake.**
+  On DuckDB, every command that would have asked for cost confirmation put a
+  `no confirm handshake` note at the top of `warnings`, even though nothing went
+  wrong and nothing was asked of the reader. Those commands still run without
+  asking; the envelope just no longer carries that note. A billed connector still
+  returns `needs_confirmation` when the handshake is required (#1520). ([#1675](https://github.com/exmergo/dex/pull/1675))
+
+### Fixed
+
+- **`transform compare` names a held DuckDB lock instead of blaming the model.** When another `DexEngine` in the same process, or another process, held the dev DuckDB file open, dbt could not open it to compile and the comparison came back `baseline_not_compilable`, pointing at the SQL and at `dbt compile`. It is now `not_checked` with `reason_code: dev_target_locked` and a fixed detail naming the held connection, and that verdict is not recorded on the plan. On DuckDB, `transform build` now releases the engine's connection when the build finishes, with or without `--verify`, as `transform compare` already did, so a second engine in the same process can compare or build against the same file without the first calling `close()`; an engine that ran `explore`, `transform plan`, `transform repair` or `transform test` still holds its handle until it is closed. ([#1601](https://github.com/exmergo/dex/pull/1601))
+- **`transform plan` names an edit path written from the repository root.** Edit
+  paths are relative to the dbt project directory. Where the project sits below the
+  repository root (the demo's `demo_project/dbt`, or a `dbt_project_dir` pin), an
+  edit addressed from the root, such as
+  `demo_project/dbt/models/staging/stg_orders.sql`, was refused as outside the
+  project's authored paths or, with a declaration, as a model whose SELECT list
+  did not produce the declared columns, which sent an agent to rewrite the SQL
+  rather than the path. Where the path, with the project directory removed, names
+  an existing project file, the plan now refuses naming the path, the project
+  directory it should be relative to, and the path to write instead. ([#1692](https://github.com/exmergo/dex/pull/1692))
+- **An over-ceiling refusal on Snowflake names the idle tail when it sets the
+  price.** On a warehouse with a long `AUTO_SUSPEND` (600 seconds by default), a
+  command that resumes it is priced at the idle tail, so a small read such as a
+  first `maintain incidents` could be refused under a modest `budget.ceiling` with
+  nothing saying why the estimate was so large. Where the tail is most of the
+  estimate, the refusal now states the command's own work, what `AUTO_SUSPEND`
+  makes it bill, and the remedies `connect test` names: a 60-second
+  `AUTO_SUSPEND`, or `snowflake.suspend_after_command` with the `OPERATE` grant it
+  needs. It also says that the setting lowers the estimate only after a run whose
+  budget covers the tail has suspended the warehouse once. It applies to every
+  command that refuses through the shared cost handshake. The estimate and the
+  ceiling are unchanged. ([#1693](https://github.com/exmergo/dex/pull/1693))
+- **`maintain incidents` and `maintain diagnose` name the failed model behind a skipped test.** When a model failed to build, dbt skipped its tests, which read as unobserved, so no incident opened and `maintain diagnose` could report nothing on a project whose model was failing. `maintain incidents` now adds a note for each selected test its latest build skipped because a parent failed, naming the failed node and the run, as `maintain verify`'s build status reads it, so an empty list is not read as healthy. `maintain diagnose` gives an open incident whose test was skipped this way a `not_checked` `parent_build_failed` candidate with the failed node (`evidence.caused_by`) and its run (`evidence.run`) (#1659). ([#1697](https://github.com/exmergo/dex/pull/1697))
+- **A failed or changed model version is named by its version.** `transform build` named a failed version of a versioned model by its bare model name in `data.prerequisites`, so two failing versions read the same. It also missed that the plan had edited the version a deliverable required, and reported the failure as `independent`, the claim that the plan could not have caused it. Both now name the version, `dim_customers.v2`, and an edited version reads `edited`. `maintain diagnose` could never confirm a project change on a versioned model, because it asked `maintain verify` about the bare name while verify reports each version by its own; it now asks about the version (#1710). ([#1771](https://github.com/exmergo/dex/pull/1771))
+
+
+## [1.19.3] - 2026-12-03
+
+### Added
+
+- **`maintain coverage` matches a declared fact to the tests that carry its claim.** A test Dex rendered for a grain, a reference or a `never` null rule names the fact it checks in `config.meta.dex.claim` (#1448); the declarations section now matches it to that fact by the claim, whatever its kind or column, and shows `claim` on the test's entry in the resource's `tests` list. A test with no claim, hand-written or rendered before #1448, is matched by kind and column as before, as is a generated test such as `dex_freshness`, and each fact says which under `matched_by`. A test whose claim names no fact the declaration still states, a stale render or a test of a model or column renamed since, is listed under `declarations.stale_claims` (a generated test never is, since its claim depends on more than the declaration); it still counts where its kind and column match, so a rename keeps its coverage. Where the declared fact changed, remove the test and declare the fact again to render it with a current claim; a test of a renamed model or column keeps its claim on purpose, so its history stays with it: leave it as it is (#1498). ([#1504](https://github.com/exmergo/dex/pull/1504))
+
+### Changed
+
+- **A changed freshness lag or continuity grain now replaces its old test.**
+  Changing `max_lag`, or a continuity `grain` or `by`, used to render the new
+  test beside the old one, which kept running and failing the build on the old
+  lag. The plan's `schema_yml` diff now removes the superseded `dex_freshness` or
+  `dex_continuity` where it is exactly as Dex rendered it and its replacement is
+  listed. The row reads `status: retired`, with `replaced_by` naming the new
+  claim. A test someone configured, one with nothing to replace it, and one shared
+  through a YAML alias stay listed as `stale`, with `kept` saying why. A version
+  that overrides a shared declaration no longer carries the shared entry's old
+  test into its own entry, and `transform declare` proposes the retirement for a
+  model an earlier plan left with both tests. ([#1636](https://github.com/exmergo/dex/pull/1636))
+
+### Fixed
+
+- `dex maintain check` no longer reports the Elementary dbt package's own tables as drift. Every run grows the package's history tables, leaves some of them empty and some columns NULL, and an upgrade adds a column, none of which is the project's to act on. The schema, volume and grain axes now leave those tables out, on `check` and on `maintain schema`, `volume` and `grain`, so nothing is scanned or priced on them. `data.excluded` names what was left out and a note says so. Your own tables in the same schema are still checked, a table you name is checked whatever it is, and `--include-elementary` checks the package's tables too. ([#1635](https://github.com/exmergo/dex/pull/1635))
+- **`maintain snapshot` no longer pins a cached profile a build has moved past.**
+  Before pinning the exploration cache, it compares each profile's columns with
+  the relation's free table metadata and reads the relation's last successful dbt
+  build. A profile whose columns changed is pinned from the metadata, so the next
+  `maintain check` no longer reports the columns a build added as `column_added`;
+  one older than the relation's last build is pinned with refreshed row counts.
+  Both are reported under `data.baseline.profile_check` with the
+  `explore profile --refresh` that restores them, and a half the snapshot could
+  not check says `unchecked` with a reason. ([#1637](https://github.com/exmergo/dex/pull/1637))
+- Declaring a column again with another `references` now moves the
+  `relationships` test Dex rendered for the old parent: its `to:`, `field:` and
+  claim are rewritten in the same plan, and the rest of the test is kept. A
+  `relationships` test Dex cannot prove it rendered (no claim, or the claim of
+  another fact) stays as written, and the plan warns that the column's test checks
+  a different parent than its declaration names. ([#1638](https://github.com/exmergo/dex/pull/1638))
+- **A build estimate that leaves work out is no longer labelled `exact`.** On a
+  cold BigQuery dev target some nodes cannot be dry-run, and a `--verify` phase
+  can fail to price before the build creates what it reads. The total was then a
+  floor, yet `cost.estimate_quality` still read `exact`. Those gaps are now named
+  in `cost.unpriced` as `build_nodes` and `verification`, beside the Elementary
+  codes. `estimate_quality` follows the list on the ask, on every refusal, on the
+  finished build and on the library's `Result.cost`: `approximate` for a partial
+  total, `unknown` for a zero total that leaves work out, and `exact` only when
+  nothing was left out.
+  A build whose estimate leaves out only Elementary work now reads `approximate`
+  too, since `cost.unpriced` already called that estimate a floor. The warnings
+  naming the unpriced nodes and phases, the spending gates and settlement are
+  unchanged. ([#1639](https://github.com/exmergo/dex/pull/1639))
+- **`transform plan` no longer writes a unit or measure monitor on a column the cached profile types as non-numeric.** A `unit: fraction` or `unit: percent` column, or a measure, on a text, boolean or temporal type was given monitors the package never computes, so they always passed. The monitor is now withheld as `not_numeric`, and its row names the cached type, the profile that typed it and the `explore profile` that would refresh it. A column with no cached profile is still written, and its row names the `explore profile` that would settle its type only where the type is unsettled. The type now settles the column even where the profile carries no distinct count, a list, struct, or map spelling no longer reads as numeric through its element type, and a non-numeric type on any version of a versioned model withholds the shared monitor. ([#1683](https://github.com/exmergo/dex/pull/1683))
+- **The Elementary monitor gate no longer misreads `target.name in ('x')`.**
+  Jinja reads a parenthesised single item with no trailing comma as a string, so
+  `in` and `not in` there test for a substring, not for one of a set of names.
+  The gate read it as a one-name set, so `{{ target.name not in ('nonprod') }}`
+  counted the package as enabled on `prod`, where dbt disables it, and monitors
+  were written that never ran. Such an expression is now read as `unknown` with
+  `expression_unread`, like any expression dex cannot read. Add a trailing comma,
+  `('nonprod',)`, or write a list, `['nonprod']`, to have it evaluated. ([#1695](https://github.com/exmergo/dex/pull/1695))
+
+
+## [1.19.2] - 2026-11-28
+
+### Added
+
+- **`dex maintain diagnose` names a source whose rows arrived after the run
+  read them.** The pipeline ran on time and the loader was late, so the run
+  built the model without rows that had not landed yet. Diagnosis now reads that
+  as a cause, `source_arrived_late`, owned by the loader. It is confirmed when
+  some rows of the failing run's window landed after that run started, and every
+  row of the last passing run's window had landed before it started. The arrival
+  time is the source's dbt `loaded_at_field`, or a column a staging model
+  declares with `freshness.basis: capture`, and never a business timestamp. The
+  window is read from the failing test's own time column, or from the time
+  column the tested model declares. The read is one count statement per source,
+  priced with the other checks, and returns counts only. Where no arrival time
+  or window can be read, the answer says `no_capture_time`, `no_run_times` or
+  `window_unknown` instead of ruling the loader out. `dex demo` now seeds this
+  case too: a `shipments` source whose last day landed minutes after the newest
+  build started, so the tour ends at two incidents and a cause for each. ([#1629](https://github.com/exmergo/dex/pull/1629))
+
+### Fixed
+
+- **A statement BigQuery will not plan inside a statistics probe reads
+  `execution_failure`, not `internal`.** The exact distinct-count, composite-key,
+  value-domain and combined table probes that `explore profile`, `explore map`,
+  `explore relationships` and the `maintain` commands run on BigQuery let a
+  `BadRequest` or `NotFound` from the dry run or the job insert escape bare, so
+  the envelope read `internal`, which a host takes for a crash and may retry. They
+  now raise the same typed refusal `explore query` already did, carrying
+  BigQuery's own words and `data.stage: "plan"`: nothing ran and nothing was
+  billed, so the statement has to change (#1000).
+
+  The job insert is typed this way for every BigQuery statement. A bytes-billed
+  refusal answered there is a budget verdict rather than a plan refusal: it takes
+  the same widen-and-retry it takes when the job fails on it, and past the budget
+  it refuses on cost. That includes profiling, which used to fall back to
+  metadata on that answer at the insert. It now gets its aggregates where the
+  budget covers them, and `explore profile` otherwise stops with its usual budget
+  refusal, keeping what it already profiled. The combined table probe still hands
+  back to the separate probes when its own dry run is refused, now on a `NotFound`
+  as well as a `BadRequest`. Profiling still degrades to metadata when BigQuery
+  will not plan an aggregate batch, at the dry run or the insert. ([#1628](https://github.com/exmergo/dex/pull/1628))
+
+
+## [1.19.1] - 2026-11-27
+
+### Added
+
+- **A unit or a measure's additivity now writes an Elementary column monitor.**
+  With `monitors.vendor: elementary`, a column declared `unit: fraction` or
+  `unit: percent` gets an `elementary.column_anomalies` under the column with
+  the monitors `min` and `max`, which watch it shift inside the bound
+  `dex_unit_range` already checks. A column declared `role: measure` gets one
+  with the monitors its `additivity` makes meaningful: `sum`, `average` and
+  `zero_count` for `additive`, `min`, `max` and `average` for `semi_additive`,
+  and `average` for `non_additive`, so `sum` is never written where adding the
+  column means nothing. A column both rows reach gets one test whose list is
+  the union. Each is written on the model's one time column, carries the
+  population's `where_expression`, is reported in `data.monitors` with the
+  declaration fields it came from, and names them in `data.decisions`. A
+  hand-written `column_anomalies` on the same column and time column is left
+  as written, and a column flagged as personal data gets none. ([#1610](https://github.com/exmergo/dex/pull/1610))
+- **A declared daily deadline now writes an Elementary `data_freshness_sla`, and
+  `maintain verify` judges it.** A time column's `freshness` may state a
+  `deadline` (`"07:00"`), its required IANA `timezone`, and optional `days`,
+  beside or instead of a `max_lag`; a lag is never read as a deadline. With
+  `monitors.vendor: elementary`, the plan writes `elementary.data_freshness_sla`
+  with that `timestamp_column`, `sla_time`, `timezone` and `day_of_week`, carrying
+  the population's `where_expression`, reported in `data.monitors` and named in
+  `data.decisions` by its `freshness.deadline` field (withheld below Elementary
+  0.23.1, which first ships it, and where a population value holds a quote on a
+  connector that escapes it with a backslash, which the package's own message
+  re-escaping breaks). `maintain verify` and `transform build --verify`
+  raise `deadline_missed` once the deadline has passed with no value from today,
+  by counts alone, with one `data.freshness` record per check. A deadline on a
+  `business` basis column is written with a warning: the test needs a value from
+  today, which a load of the previous day's events never holds. ([#1611](https://github.com/exmergo/dex/pull/1611))
+- **`dex init` proposes the schema the Elementary package writes in production
+  for the source allowlist.** Where the package is present or offered,
+  `data.elementary.allowlist` says whether the committed allowlist reaches that
+  schema, and where it does not, init lists the entry as a non-blocking missing
+  input with the `dex config set ... --comment` that adds it. Init never writes
+  it: `config set` shows the diff and writes on `--confirm`. A schema the
+  connection cannot open yet (the package has not run in production) is reported
+  `not_created` and not proposed, since an allowlist entry naming a schema that
+  does not exist makes every command refuse. The schema is dbt's
+  naming of the package's `+schema` for production, read from `<connector>.prod`
+  or the profile output `dbt_prod_target` names, never from the dev namespace;
+  where a project's own `generate_schema_name` or a Jinja `+schema` keeps it
+  unknown, the missing input says what to commit. A missing input marked
+  `blocking: false` no longer makes init an error. `dex config set` gains
+  `--comment`, which writes the reason beside the value, and a list it extends
+  keeps every line it had, comments included. ([#1618](https://github.com/exmergo/dex/pull/1618))
+- **`dex maintain incidents` reads Elementary 0.16.4's tables.** The reader
+  records the package's layouts at 0.16.4, the series most installs pin, beside
+  0.26.1's, each matched exactly; a 0.16.4 project's failing test is now an
+  incident rather than `elementary_release_untested`. Both releases write the
+  columns the reader reads alike, so a table upgraded from one to the other reads
+  as one history. 0.16.4 records `pass` for any test with zero failures, whatever
+  dbt said, so in a run it wrote a pass from a test whose `warn_if` or `error_if`
+  can hold at zero failures is read as unobserved, counted under
+  `passes_unobserved` with a warning, never as a pass. A column the reader uses
+  that a release does not have (0.16.4's `test_result_rows.row_index`) is
+  reported unobserved at that release. ([#1619](https://github.com/exmergo/dex/pull/1619))
+- **`dex maintain diagnose` checks every cause owner, not only a duplicate
+  delivery.** Each open incident now gets an answer for each owner. All are
+  judged over the failing test's lineage, at the runs that bound the break:
+
+  - the loader retyping a source column, from the schema axis between the
+    bounding snapshot and the warehouse after it;
+  - the project changing a model in the commit range, from `maintain verify` on
+    the changed model;
+  - a package upgrade, from the versions `package-lock.yml` pins at the two
+    commits;
+  - an edited seed, from the seed file's git hash at the two commits;
+  - the schedule building a parent model after its child, from both models'
+    build times in Elementary's `dbt_run_results`.
+
+  The build-times read is one bounded statement of ids and times, priced with
+  the other checks. A profile of `dbt_run_results` withholds its compiled SQL,
+  messages and adapter responses. Where the evidence is missing, a candidate is
+  `not_checked` with a reason, such as `unpinned` with no lock committed or
+  `no_measured_before` with no snapshot. A `no_cause` answer therefore names
+  what it could not rule out.
+
+  ([#1620](https://github.com/exmergo/dex/pull/1620))
+- **Dex Telemetry has an overview page.** It covers how `dex init`, your
+  declarations, `maintain incidents` and `maintain diagnose` work together to
+  monitor a dbt pipeline, and the README has a matching section.
+
+### Fixed
+
+- **The refactor comparison now treats a `profiles.yml` edit as global.** A plan that rewrites a model and also edits `profiles.yml` is compiled through the ancestors of the model on both sides, so a profile edit that moves the dev schema or database no longer makes the two sides resolve `ref()` to different relations without saying so. A plan that only rewrites the model is compared as before. ([#1617](https://github.com/exmergo/dex/pull/1617))
+- **Profiling a boolean column on Postgres or Redshift no longer fails the whole
+  profile.** Neither warehouse takes `MIN` or `MAX` of a boolean, so the profile
+  statement of any table holding one was refused; this stopped the first
+  `dex maintain incidents` read of Elementary's tables on Postgres
+  (`dbt_invocations.full_refresh`). A boolean column now gets its non-null count
+  and no minimum or maximum. ([#1619](https://github.com/exmergo/dex/pull/1619))
+- **`dex demo`'s batch loaded twice now holds copies of loaded rows.** The 1,000 extra `order_items` rows repeat the row already loaded with each `order_item_id`, in every column, where before they reused the key with new values. So the repair `maintain diagnose` offers, keeping one row per `order_item_id`, now loses no line item. Every other table, the rows loaded first, and every count the demo quotes (14,000 rows, 13,000 distinct ids, 1,000 rows to remove, 92.9%) are unchanged. Column pairs that held no repeat before, such as `(order_item_id, order_id)`, now repeat with the batch, since every repeated id repeats its whole row. ([#1622](https://github.com/exmergo/dex/pull/1622))
+
+
+## [1.19.0] - 2026-11-26
+
+### Added
+
+- **A declared population filter becomes the `where_expression` of the model's Elementary monitors.**
+  With `monitors.vendor: elementary`, every monitor a declaration writes now
+  carries the model's `population.filters` as its `where_expression`, so the
+  monitors measure the rows the model promises and a row outside them bends no
+  training history. `includes` is written `<column> in (...)` and `excludes`
+  `(<column> not in (...) or <column> is null)`, which keeps the NULL rows an
+  `excludes` keeps, unless the column declares `null_rule: never`; several filters
+  join with `and`.
+
+  - Each part holding an `or` is parenthesised, because Elementary appends the
+    expression to its own time-bucket filter with a bare `and`.
+  - Values are literals typed as declared, never cast, with text escaped as the
+    `dex_population_filter_literal` macro escapes it on the connector, so write
+    them in the column's type. The column is quoted as the adapter quotes it
+    where it must be.
+  - A filter Dex cannot write withholds the model's monitors
+    (`filter_column_not_output`, `filter_unwritable`) rather than writing them
+    unfiltered, and a monitor Dex wrote on another population is `stale` and
+    kept.
+
+  ([#1571](https://github.com/exmergo/dex/pull/1571))
+- **`dex maintain incidents` returns the incidents the run history holds for the selected models' tests.**
+  It reads Elementary's tables (`dbt_invocations` and `elementary_test_results`)
+  where the package is installed and uploading, and dbt's `run_results.json`, and
+  folds both through the one incident lifecycle rule. Elementary is read over the
+  newest 20 invocations by default (`--invocations <n>`, up to 2000): a run count,
+  so the price does not depend on the schedule. Every statement goes through the
+  query firewall and the source allowlist, and the whole read is priced before
+  anything runs, so on a billed connector the first call answers
+  `needs_confirmation` having sent no statement. `data.sources` reports each source as
+  `read`, `missing` or `refused` with a reason code. A schema outside the
+  committed allowlist is refused before any connection opens, with the
+  `dex config set` that adds it. With no package, the next steps name the install
+  `dex init` offers. `data.window` names the invocations read, `data.price` the
+  estimate and what it settled at, and each incident carries its coverage and
+  retention bound. `DexEngine.incidents()` returns the same result. ([#1572](https://github.com/exmergo/dex/pull/1572))
+- **`explore semantic query|values` on a Cube layer now runs `--local` on ClickHouse and Trino.**
+  Cube renders the SQL and Dex executes it through its own connector, under the PII gate and the cost guard, as on DuckDB, Postgres, BigQuery, Snowflake and Redshift.
+  Both dialects are held to a recorded golden of what Cube Core v1.8.14 renders.
+  The statement runs in a UTC session on both, so a timestamp with no zone means what Cube means whatever the machine's or the server's time zone.
+  A rolling window is the exception on ClickHouse: Cube renders a join on inequalities alone, which ClickHouse 25.3 refuses.
+  Databricks is still refused by name on `--local`. ([#1573](https://github.com/exmergo/dex/pull/1573))
+- **`dex maintain diagnose` takes each open test incident to a cause, or says no cause was confirmed.**
+  It reads the incidents as `dex maintain incidents` does and bisects each one
+  over its coverage timeline: after the last observed-good run, through the first
+  observed-bad one, where a run that recorded nothing widens the range and never
+  narrows it. The committed `maintain snapshot` series (the versions of
+  `.dex/snapshot.json` in the repository's history) bounds the break where there
+  is one; on a project's first day there is none, and the answer names the window
+  no recorded state of the warehouse covers. Each candidate cause is confirmed or
+  ruled out by a check Dex already has, named in the answer. This release checks
+  a uniqueness test failing because the loader delivered a key twice, with the
+  grain axis of `dex maintain check` on each source the tested model reads. With
+  no confirmed cause the answer lists what was ruled out and the unseen window,
+  and never names the likeliest candidate. A confirmed cause's repair is handed
+  to `transform` as a next step, never written. `DexEngine.diagnose()` returns the
+  same result. ([#1574](https://github.com/exmergo/dex/pull/1574))
+- **A plan tags the columns Dex marks as personal data so Elementary keeps no sample of them.**
+  With `monitors.vendor: elementary` and the package installed, each column a
+  written model's YAML marks as PII, at any confidence, gets Elementary's tag in
+  `config.meta.tags`, the model gets it in `config.tags`, and the plan adds
+  `disable_samples_on_pii_tags: true` under `vars:` in `dbt_project.yml`. The
+  project's own tests, not only Dex's, then keep no sample of those columns in
+  `test_result_rows`.
+
+  - The tag is `pii`, or the first entry of the project's own `pii_tags`.
+  - A plan that rewrites an existing model's SQL gets the tags without the
+    switch, which `transform declare` then adds in a plan of its own, so the
+    rewrite keeps its refactor comparison and downstream impact check.
+  - A warning states the trade: every test on a tagged model, the project's own
+    included, keeps no sample of its failing rows.
+  - `data.pii_tags.rule` says what the installed release does with the tags:
+    nothing before 0.19.2, the model tag only from 0.19.2 to 0.19.4, both from
+    0.20.0.
+  - A `false` a person wrote under a PII flag is never tagged, and a
+    `disable_samples_on_pii_tags` the project sets is kept as written.
+  - `transform declare` proposes a model whose marks predate the tag.
+
+  ([#1576](https://github.com/exmergo/dex/pull/1576))
+- **`dex demo` now shows an incident and its cause, offline.** Beside the warehouse
+  and its config, the demo writes a small dbt project under `demo_project/dbt/`: a source
+  over `orders` and `order_items`, a staging model over each, and a `unique` and a
+  `not_null` test on each key. Its `target/` holds the artifacts of a seeded
+  `dbt build` in which `unique_stg_order_items_order_item_id` failed, because of
+  the batch the demo loads twice.
+
+  - `dex maintain incidents` then returns that incident, open, with no build
+    first.
+  - `dex maintain diagnose` names the loader's duplicate delivery of
+    `order_item_id` as the cause, measured on the source the model reads.
+  - The printed next steps end with both commands.
+  - The demo still runs no dbt, installs no package and opens no network
+    connection; the artifacts are generated and pinned by a digest.
+  - The project sits one level down, so `analytics/`, the directory the docs give
+    your own project, stays free and `dex transform init analytics` still works
+    after the demo. An existing `demo_project/` beside the target is refused
+    before anything is written. Under an existing `.dex/config.yml` no project is
+    written, as no config is.
+  - Once the warehouse is written, a config or project write that fails or is
+    interrupted part way removes the project, the config and the warehouse it
+    made, and nothing it did not make: a config another `dex demo` wrote in the
+    same directory meanwhile is refused, never replaced. A failure while the
+    warehouse itself is loading removes it, as before; an interrupt there can
+    still leave it.
+
+  ([#1587](https://github.com/exmergo/dex/pull/1587))
+- **`dex demo` now shows the incident from Elementary's tables, with when it began.**
+  The demo seeds the history of seven weekly builds of its dbt project.
+
+  - **Elementary's tables**, in `main_elementary`: `dbt_invocations` and
+    `elementary_test_results`, built from the reader's recorded 0.26.1 layout, and
+    the layout's two other tables, empty. One week the package's hooks were off,
+    and it holds no row.
+  - **The package**, declared at 0.26.1 in `packages.yml`, with that release
+    recorded where the resolver reads it.
+
+  `unique_stg_order_items_order_item_id` passes in four builds and fails in the last
+  two, because of the batch the demo loads twice. So `dex maintain incidents`
+  returns the incident from the `elementary` source, with the build it was first
+  observed in, and the week with the hooks off read as a missed run inside its
+  onset. `dex maintain diagnose` names the loader's duplicate delivery over that
+  break.
+
+  - The builds are dated back from when `dex demo` ran, so the incident stays open
+    for about three weeks. The project's source files are dated a day before the
+    oldest build, so they move too. Every other date in the demo is still fixed.
+  - `explore map` leaves the package's tables out of the ranking, so the tour's
+    counts are unchanged.
+  - The demo still runs no dbt, installs no package and opens no network
+    connection. To build its project, run `dex transform deps` first: the build
+    reads the recorded release as an installed package and would not install it.
+
+  ([#1588](https://github.com/exmergo/dex/pull/1588))
+- **`maintain diagnose` names who reads what broke.** Each diagnosis carries
+  `semantic_readers`: the semantic models on the failing test's model whose
+  entities, dimensions and measures read its columns, and the metrics built on
+  those measures, read from dbt's semantic layer with no warehouse query. A
+  semantic model on a model built from the tested one is not followed, and each
+  read says so. A member whose expression is computed is listed as `unresolved`
+  rather than guessed, and so is a member reading a versioned model's column,
+  since the fingerprint records a `ref()` by name and not by version. A project with no semantic layer reads `absent`, not
+  an empty list. ([#1598](https://github.com/exmergo/dex/pull/1598))
+- **`dex demo` writes a semantic layer that reads its failing column.** The demo's
+  dbt project gains `models/semantic/`: the time spine dbt requires, an `orders`
+  semantic model with the metrics `orders`, `revenue` and `average_order_value`,
+  and an `order_items` semantic model whose primary entity is `order_item_id`,
+  the column the seeded test fails on. `maintain diagnose` names that entity
+  beside the cause, and the seeded `target/semantic_manifest.json` lets
+  `explore semantic list --local` read the layer with no `dbt parse` first. ([#1600](https://github.com/exmergo/dex/pull/1600))
+- **A small-domain dimension column writes an Elementary `dimension_anomalies`.**
+  With `monitors.vendor: elementary`, a column declared `role: dimension` whose
+  cached domain is at most 20 distinct values gets its own
+  `elementary.dimension_anomalies` (`dimensions: [<column>]`) on the model's one
+  time column, carrying the population's `where_expression`. Each column gets its
+  own test, because the package groups a `dimensions` list by the columns'
+  combination. The domain is read from the exploration cache, never measured. A
+  column over the bound is `domain_too_large`. A column with no cached count is
+  `not_profiled`, and a warning names the `explore profile` that would supply
+  one. A column Dex flags as personal data is `pii_flagged` at any size. A
+  monitor Dex wrote on a column that no longer qualifies is reported `stale` and
+  kept. `transform declare` now also returns `data.monitors`. ([#1609](https://github.com/exmergo/dex/pull/1609))
+
+### Changed
+
+- **Dex spells each connector's dev target as `dev`, beside `prod`, keeping the previous keys as aliases.**
+  Connector configuration now unifies the dev target namespace under the canonical `dev` key across all connectors, matching `prod`:
+
+  - DuckDB: `duckdb.dev` (database name)
+  - BigQuery: `bigquery.dev` (dataset or project.dataset)
+  - Snowflake: `snowflake.dev` (database.schema)
+  - Databricks: `databricks.dev` (catalog.schema)
+  - PostgreSQL: `postgres.dev` (schema)
+  - Redshift: `redshift.dev` (schema)
+  - ClickHouse: `clickhouse.dev` (database)
+  - Trino: `trino.dev` (catalog.schema)
+
+  The connector-specific keys (`dev_dataset`, `dev_database`, `dev_schema`, `dev_catalog`) remain supported as backward-compatible aliases. Existing configuration files validate without warnings and produce identical runtime behavior. New projects initialized with `transform init` render `dev`, while existing files retain their written spelling.
+
+  ([#1541](https://github.com/exmergo/dex/pull/1541))
+- **The agent procedure sends an agent to `dex maintain incidents` first when a test fails or a model is wrong.**
+  Step 6, **Maintain**, now opens with that routing: `dex maintain incidents` first, then `dex maintain diagnose` for an open incident's cause and `dex maintain verify` on the models whose tests they name. It also says what an empty answer means: where `data.sources` reports Elementary `missing` or `refused`, the run history was not read, which is not a clean history; the source's `reason_code` says why, and for a project without the package `data.next_steps` names the install `dex init` offers, which starts it. The `maintain` skill now triggers on "when did this test start failing" and "what changed when it broke".
+
+  `dex procedure` returns the new text and a new `digest`, so a copy pasted into a repository's own `CLAUDE.md` or `AGENTS.md` now reads `stale` under `dex procedure --check`, which exits as an error. Refresh it with `dex procedure --block`. ([#1597](https://github.com/exmergo/dex/pull/1597))
+
+### Fixed
+
+- **A mart whose grain is a single time column now derives a semantic model dbt parses.** The primary entity took the column's name, the same as the time dimension, so dbt rejected the model in any project that defines a metric. The entity is now named `<stem>_<column>` with `expr: <column>`, where the stem is the model name without its layer prefix (`fct_`, `fact_`, `dim_`, `mart_` or `marts_`), so `fct_daily` with grain `output_day` gets `daily_output_day`. It is chosen before the foreign keys so one that joins by the column's old name still joins. A plan settles every mart's primary entity name in a first pass, then drafts the foreign entities that join an existing entity or a settled primary until the drafts settle, and resolves every foreign key in the plan against those drafts and the layer as it stands. A mart therefore joins the same name whatever order the plan derives them in, including marts that reference each other and a reference to a parent column that is itself a foreign key. A foreign key that cannot join what it references (the plan derives that column with no entity, or its entity is one this model already uses) is not derived, and says so, rather than offered under a name that joins nothing. A dimension of the child that already has the parent's entity name is renamed `<stem>_<name>` with `expr: <name>` so the join name stays. Each replacement name, and a foreign key's fallback name, is numbered when the model's own elements, the entities its foreign keys join by, an entity name the layer or plan already uses, or another element type anywhere in the semantic layer or in another mart of the same plan already hold it. ([#1439](https://github.com/exmergo/dex/pull/1439))
+- **Stored plan IDs scope to the dbt project.** When multiple dbt projects share
+  a repository and plan store, identical edits and intent generated colliding plan
+  IDs, causing the second plan to overwrite the first plan's recorded project
+  directory. `_plan_id` now incorporates normalized relative project paths,
+  ensuring stable, portable identities across checkouts and operating systems
+  while existing stored plans remain retrievable and applicable by ID. ([#1547](https://github.com/exmergo/dex/pull/1547))
+- **`maintain incidents` no longer says no failure has a known start when
+  Elementary dates it.** When dbt's `run_results.json` has a place in
+  Elementary's order, as an invocation Elementary also recorded
+  (`placed: in_window`) or one that started after Elementary's newest run
+  (`placed: after_window`), the run-results note saying no failure has a known
+  start is left out, since a failure Elementary saw pass before that run is
+  dated. Where the run itself opened incidents with no known start (a test
+  Elementary holds no result for), a note in the same place counts those
+  incidents alone, so it holds beside an incident that is dated. A run read
+  alone, or with no place in Elementary's order, keeps the note as before. ([#1593](https://github.com/exmergo/dex/pull/1593))
+
+
+## [1.18.5] - 2026-11-23
+
+### Added
+
+- **Test failures fold into incidents by one rule, whatever their source.**
+  `exmergo_dex_core.maintain.incidents` adds an `Incident` value type and
+  `fold_incidents`, which turns the outcomes every test-result source records into
+  incidents: an observed failure opens or extends one, two consecutive passes from
+  the source that opened it close it (set per check), an unobserved run neither
+  opens nor closes one, a check that stopped running ends `no_longer_observed`
+  against a schedule derived from its history, and a source that disagrees is
+  attached as evidence. A first failure no source holds a pass before is reported
+  `unknown`. Incidents carry ids, statuses and times, never a value from the data.
+  The command that returns them comes in a later release. ([#1556](https://github.com/exmergo/dex/pull/1556))
+- **A coverage timeline that never reads an unobserved interval as good.**
+  `exmergo_dex_core.maintain.timeline` lays one source's runs out in invocation
+  order on a named heartbeat (`dbt_invocations`, else the orchestrator's run
+  history, else the `maintain snapshot` series, and it says which and why), and
+  marks every interval that recorded no outcome as unobserved with its reason: a
+  gap longer than the expected schedule allows, a run with Elementary's hooks or
+  test uploads off, a missed snapshot, the time before retention, or a run that
+  did not check the test. Each run carries its commit, or `unknown`. Per test, the
+  history gives the last verified run and each break, after the last observed
+  pass up to and including the first observed failure, widened by any unobserved
+  interval between them. Incidents now carry their coverage on that timeline and
+  their `onset` break. ([#1561](https://github.com/exmergo/dex/pull/1561))
+- **The Elementary reader holds the package's tables to a recorded layout, and refuses one it does not know.**
+  Dex reads `elementary_test_results`, `dbt_invocations`, `test_result_rows` and
+  `data_monitoring_metrics` as evidence, and their columns can change between
+  releases without the package calling it a breaking change.
+  `exmergo_dex_core.maintain.elementary_layouts` records each table's columns at
+  Elementary 0.26.1, copied from the package's model files at that tag, and
+  checks the warehouse's catalog before a read touches the tables:
+
+  - A release with no recorded layout is refused with `elementary_release_untested`
+    (or `elementary_release_unknown` where none can be read), before the catalog
+    is asked. The reader's releases are held to the ones the Elementary fixture
+    runs, so they can be fewer and never more.
+  - A column the reader uses that is gone is `elementary_column_missing`, one in
+    another type family is `elementary_column_retyped`, and a table the catalog
+    lists nothing for is `elementary_table_missing`, each naming the table and the
+    column. A catalog listing past 500 columns is refused as
+    `elementary_catalog_too_large`.
+
+  The refusal is `ElementaryLayoutError`, importable from `exmergo_dex_core`. No
+  command reads the tables yet: the incident reader (#1471) and
+  `dex maintain incidents` (#1472) build on this check.
+
+  ([#1562](https://github.com/exmergo/dex/pull/1562))
+- **The engine reads test outcomes from Elementary's tables as incident observations.**
+  `exmergo_dex_core.maintain.elementary_incidents` reads `dbt_invocations` and
+  `elementary_test_results` in the schema the package writes, and returns the
+  observations and run history `fold_incidents` and `build_timeline` take. It
+  selects ids, status and severity tokens, an anomaly test's column and metric,
+  each run's times, commit and package version, and counts. It never selects a
+  sampled row or a value a test failed on.
+
+  - `plan_read` holds both tables to the release's recorded layout before writing
+    a statement, and refuses where the layout check refuses.
+  - `read_elementary` sends every statement through the query firewall, the
+    source allowlist, the cost handshake and the query ledger, as `explore query`
+    does. The first read on a fresh cache profiles the two tables and reports
+    `first_read` with what the profiling was priced at.
+  - One call reads at most 2,000 invocations and 100,000 result rows. It counts
+    first and refuses past either bound (`elementary_read_too_large`) before it
+    reads a row. `since` reads a later window.
+  - Result rows are deduplicated on `id`, and each run gets one place in the
+    order, by `run_started_at` and never by `created_at` alone. A result whose
+    run has no `dbt_invocations` row is counted and not observed.
+  - It refuses, each with its own code: an empty history, an invocation with no
+    readable start, an invocation written twice with different starts, a run
+    written by a release other than the one checked, a status it does not map,
+    one result id holding two records, and an id too long to hold.
+
+  The refusal is `ElementaryReadError`, importable from `exmergo_dex_core` with no
+  extra installed. No command calls the reader yet: `dex maintain incidents`
+  (#1472) builds on it.
+
+  A profile of the package's own models no longer computes or caches a value
+  domain, minimum or maximum for `test_results_description`, `test_results_query`
+  or `test_params`, the text columns that can quote a value (a result message,
+  compiled SQL, a test's arguments). This holds for every profile, whether
+  `explore profile`, `explore map` or the one a query triggers, and a cache
+  written before it drops those values when loaded. `explore query` still projects
+  the three columns under the cache's PII flags.
+
+  ([#1564](https://github.com/exmergo/dex/pull/1564))
+- **A declared time column writes the Elementary monitors that watch it, behind a new `monitors.vendor` setting.**
+  With `monitors.vendor: elementary` in `.dex/config.yml`, a plan that renders a
+  declaration also writes `elementary.volume_anomalies` and
+  `elementary.freshness_anomalies` into the model's YAML entry, each with the
+  column declared `role: time` as its `timestamp_column`, in the same plan and
+  diff as the declaration. Several time columns give a freshness monitor on each
+  and no volume monitor; no time column gives neither. Dex chooses no training
+  setting: sensitivity, `days_back` and seasonality stay the package's defaults.
+
+  - A monitor is written only where the package is installed and the repository's
+    `dbt_project.yml` enables it on the production target, read with `target.name`
+    replaced by `dbt_prod_target`. Disabled, or not readable, and nothing is
+    written; a warning says which.
+  - A monitor the project wrote by hand is reported `hand_written` and never
+    touched, and one Dex wrote that the declaration no longer gives is reported
+    `stale` and never removed.
+  - `data.monitors` reports the package and production reading and one row per
+    monitor, and each monitor Dex wrote is a `data.decisions` entry naming the
+    declaration field it came from, read back from the YAML. `transform declare`
+    writes the monitors an earlier declaration owes.
+
+  Unset (the default), nothing changes. The rest of #1444's mapping rows build on
+  this setting.
+
+  ([#1565](https://github.com/exmergo/dex/pull/1565))
+- **A break's commit range is read from the repository's history, not from run order.**
+  Each run on the coverage timeline now carries where its commit came from: the
+  invocation's `git_sha`, else the commit the orchestrator records for the run,
+  else `unknown`. Given the repository's history (`GitHistory` for a local
+  checkout, `MappedHistory` for a commit graph held in memory), each break and
+  each incident's `onset` also carries `commits`: the commits the first failing
+  commit has that no earlier passing ancestor commit has, as `git bisect` would
+  search them. A passing run whose commit descends from the failing one (a
+  rollback, or a branch deployed in turn) is left out of the bound, and the range
+  says the run order disagreed. Two commits on diverged branches are reported as
+  `not_ordered`, and a failing commit that passed before as `same_commit`, with
+  no commit in the range. A commit is a hexadecimal object name and nothing else. ([#1568](https://github.com/exmergo/dex/pull/1568))
+- **The engine reads test outcomes from dbt's `run_results.json` as incident observations.**
+  `exmergo_dex_core.maintain.run_results_incidents` turns the test results in the
+  newest `run_results.json` a dbt `build`, `test`, `run`, `seed` or `snapshot`
+  left into the observations and run history `fold_incidents` and
+  `build_timeline` take, under the source name `dbt_run_results`. It needs no
+  warehouse connection and no Elementary package.
+
+  - A later run that ran no test (a `dbt run`, a `dbt seed`) is passed over, with
+    a note, so it does not hide the failures of the build before it. Runs that
+    never tested read `missing` (`no_test_results`), not clean.
+  - One invocation is all the file holds, so every incident read from it alone
+    has `first_observed: unknown`, and every interval before the run is
+    unobserved.
+  - `pass` is observed good; `fail`, `error` and `warn` are observed bad, a
+    warning keeping severity `warn`; `skipped` is unobserved, never good.
+  - Only a test the current manifest still has, enabled, is observed. A test
+    carrying a claim id in `config.meta.dex.claim` is keyed by it.
+  - A `compile`, `parse` or `ls` is never read. A run no dbt log beside the file
+    names is refused (`unlogged_invocation`), and a file naming no invocation is
+    refused (`no_invocation_id`).
+  - From a result row it reads the test's id and status only, never its message,
+    compiled SQL or failure count.
+
+  `exmergo_dex_core.transform.claims.manifest_claims` reads each test's claim id
+  from a compiled manifest. No command calls the adapter yet: `dex maintain
+  incidents` builds on it.
+
+  ([#1570](https://github.com/exmergo/dex/pull/1570))
+
+### Changed
+
+- **Dex states the Elementary releases it supports, and reports a result it cannot vouch for on any other release as unchecked.**
+  The supported range is the releases the Elementary fixture runs, from the oldest
+  to the newest (0.15.2 to 0.26.1 today), and the engine's list is held to the
+  fixture's by a test. On a release outside it, a patch above the newest included,
+  or one Dex cannot read from the installed package's `dbt_project.yml`, Dex no
+  longer acts on what the package does as if the release were one it knows:
+
+  - `transform build` lists every passing Elementary test whose compiled SQL is
+    not the package's no-results query under
+    `data.completion.assurance.unchecked_tests` with `elementary_release_untested`
+    or `elementary_release_unknown`, so none counts toward a model's assurance,
+    and a warning names the release read and the newest tested.
+  - The unpriced Elementary work (#1309) is counted wherever it may run, a default
+    `days_back` is `unknown`, and `data.unpriced` carries `release` and
+    `release_reason_code`.
+  - The #1381 sampling warning also fires above the newest tested release.
+  - A mutation run still makes the copy inert the same way, and warns.
+
+  A consumer that reads `assurance.unchecked_tests` reason codes or `data.unpriced`
+  sees the two new codes and fields only on a release outside the range.
+
+  ([#1560](https://github.com/exmergo/dex/pull/1560))
+
+### Fixed
+
+- **`fold_incidents` counts the passes that close an incident by run, and refuses
+  input it cannot order.** Two rows for one test in one run counted as two passes,
+  so an incident could close after a single passing run, and a run that both
+  failed and passed counted toward the close. Each source now has one outcome per
+  run, a failure over a pass, as the coverage timeline already merges a run.
+
+  A run id that carries two `sequence` values, or a `sequence` that carries two
+  run ids, across the observations, the sources' runs and the timelines is refused
+  with a `FoldInputError` (`run_sequence_conflict` or `sequence_run_conflict`),
+  rather than read in an order that sets one source's outcomes against another's
+  wrongly. Where two sources fail in the run that opens an incident, the source
+  named first in `sources` opens it; a tie that involves a source `sources` does
+  not name is refused (`opener_tie_undeclared`). Before, the
+  alphabetically first source opened it, which could leave an incident that no
+  source could close. ([#1563](https://github.com/exmergo/dex/pull/1563))
+- **Windows: manifest paths and CRLF files no longer break plan matching.**
+  dbt writes a node's `original_file_path` and `patch_path` with backslashes on
+  Windows, and the engine compared them with the forward-slash paths a plan
+  names, so some results came out wrong on Windows:
+
+  - `transform build --verify --for-plan` measured no downstream impact
+    (`no_rewritten_model`) and did not attribute findings on new models.
+  - `transform remove var` with a `retirement` contract read column coverage as
+    `partial` and missed reads that a macro emits.
+  - A `toggle` contract missed macro reads and reported a test's file with
+    backslashes.
+  - `package_entry` paths were shown with backslashes.
+
+  Every manifest path is now read with `/`. A git `HEAD` baseline committed with
+  CRLF line endings now matches its recorded hash. A `transform repair` override
+  drafted from a CRLF package file is restated with LF, so its build is no
+  longer reported `stale`.
+
+  ([#1570](https://github.com/exmergo/dex/pull/1570))
+
+
+## [1.18.4] - 2026-11-22
+
+### Added
+
+- `transform plan` renders `dex_referenced_key` under the parent column a declared
+  `references` names, in the parent's YAML entry, where
+  `declarations.render_tests` turns it on: a count-only uniqueness test, tagged
+  `dex_every_run`, that fails with the rows repeating a non-NULL key, so a join to
+  that key cannot multiply rows unnoticed. A parent whose one-column grain or
+  `unique` test already covers the column renders none (`covered_by_builtin`), and
+  a parent with no YAML entry, a seed, a snapshot or a package's model renders
+  none (`parent_undeclared`, `parent_in_package`). `transform declare <parent>`
+  proposes it where nothing else is owed. ([#1534](https://github.com/exmergo/dex/pull/1534))
+- `transform plan` renders `dex_temporal_contract` for each measure a declared
+  `history` names, where `declarations.render_tests` turns it on: a count-only
+  model-level test, tagged `dex_scheduled`, that fails with the entities whose
+  column disagrees with what the snapshot's versions and the declared policy give,
+  the same count `maintain verify`'s `temporal_transition_count_mismatch`,
+  `temporal_latest_transition_mismatch` or `temporal_first_attainment_mismatch`
+  states. A measure `maintain verify` would leave unchecked renders none, with its
+  reason: `snapshot_not_ancestor`, `lineage_unavailable`, `hard_delete_records`,
+  `policy_missing`, or `snapshot_config_unread` where the snapshot's config is an
+  expression. `transform declare` proposes it for a history declared before the
+  switch was on. ([#1535](https://github.com/exmergo/dex/pull/1535))
+- **A declaration can say how fresh a model's data should be.** The column with
+  role `time` takes `freshness: {max_lag: 6h, basis: business|capture}`.
+  `maintain verify` and `transform build --verify` read the column's newest value
+  against the warehouse's own clock and raise `freshness_exceeded` where it trails
+  by more than `max_lag`, or where the column holds no value (no rows is not
+  fresh): high on a `capture` basis, medium on `business`, which a backfill can
+  leave legitimately old. Each declared freshness gets a `data.freshness` record.
+  With `declarations.render_tests` on it also renders `dex_freshness`, a
+  count-only column test tagged `dex_every_run` that fails on the same columns on
+  every connector, and the plan writes its macro as a reviewable diff. dbt's own
+  `freshness` covers sources only; this one covers a model's data. A changed
+  `freshness` is high-severity declaration drift in `maintain semantic`, and
+  `maintain coverage` lists it as a declared fact. ([#1537](https://github.com/exmergo/dex/pull/1537))
+- **A declaration can say its time column has no gap.** The column with role
+  `time` takes `continuity: {grain: day, by: [region]}`, at a grain from `second`
+  to `year` (`week` is the ISO week), for the whole model or per value of the `by`
+  columns. With `declarations.render_tests` on it renders `dex_continuity`, a
+  count-only column test tagged `dex_scheduled` that fails with the number of
+  gaps: runs of empty buckets between two buckets holding rows. An edge is never a
+  gap, so the answer does not depend on today's date. Buckets are read in UTC from
+  each value's epoch seconds, with no date spine, the same on every connector. A
+  changed `continuity` is high-severity declaration drift in `maintain semantic`,
+  and `maintain coverage` lists it as a declared fact. ([#1539](https://github.com/exmergo/dex/pull/1539))
+- **A plan says what each generated test costs per production run.** Generated
+  tests run in production, where Dex never connects, so every one a plan leaves in
+  the YAML now carries a `cost`: an estimate in the connector's unit, built from
+  the relations the test reads (a view followed to the tables it reads) and their
+  sizes in production's catalog, or
+  `unknown` with the reason. `data.generated_tests.cost.per_run` totals the
+  `dex_every_run` and `dex_scheduled` tests apart, and says when a total is
+  partial. Production is named in committed config: `<connector>.prod`, the
+  namespace the project's models build into there (spelled as the dev namespace
+  is, never equal to it), and `dbt_prod_target`, the production dbt target. `prod`
+  is not a source allowlist: explore reads exactly what it read before, and Dex
+  reads only `prod`'s catalog metadata, never a row. Every guarded dbt call now
+  refuses `dbt_prod_target` by name, including a name the hard production
+  denylist misses. ([#1542](https://github.com/exmergo/dex/pull/1542))
+- **`dex init` installs the Elementary package.** Every project init creates or
+  adopts is read for the package (declared, installed, release) under
+  `data.elementary`, from the repository alone. A project init creates declares
+  it in `packages.yml` (pinned to 0.26.1) and configures it in `dbt_project.yml`
+  (disabled on the dev target, schema `elementary`, `test_sample_row_count: 0`),
+  shown in init's own diff. A project init adopts gets the same two edits as a
+  stored `transform` plan to review and apply, and init changes neither file. A
+  project that already declares it gets its release reported. `--no-elementary`,
+  or "no" to the terminal question, leaves it out. The next steps name
+  `dex transform deps` and the production commands that are yours to run. ([#1546](https://github.com/exmergo/dex/pull/1546))
+
+### Changed
+
+- **`explore diagram` and `explore relationships` leave the Elementary package's own tables out, as `explore map` does.** Where a project installs `elementary-data/elementary`, `explore inventory --rank` and `explore map` already left the package's metadata tables out of ranking by their signature. The diagram still drew every one a cache held a profile for (after a `map --include-elementary` or a hand-run `explore profile`), and relationship inference profiled the whole inventory, package tables included, and inferred the joins among them, at a cost on a metered connector. Both now apply the same rule, with the same recogniser: `explore diagram` reads the signature over the cache's identifiers, names only, so it stays free, and draws none of the package's tables, `--full` included, with none of them counted as an elided entity (an edge onto one is counted in `elided_edge_count`, and connects nothing, so a project table whose only join is onto one is drawn only with `--full`); the signature has to be in the cache, so a lone package table profiled by hand into a cache only `explore relationships` has written, which holds no entry for the tables it left out (a `map` keeps their inventory entries, and no later write drops them), is drawn by `--full` until `explore map` writes the rest. `explore relationships` leaves them out before anything is priced or profiled, so its estimate prices none of them and no join among them is inferred, while a profile of one the cache already holds is left as it is and the joins among them an earlier `--include-elementary` run cached are dropped from the cache, as on `map` (carried from outside a narrower `--scope`, they stay in the cache and out of `data.relationships`, and `carried_relationship_count` counts only the carried joins the list reports). Only the package's own tables are left out, so a project table sharing their schema is still drawn and profiled. Each command reports `data.excluded` in the shape `map` does, always present, and a note names the namespaces and the way back: `--include-elementary` on either command draws or profiles them with the rest (#1494). ([#1538](https://github.com/exmergo/dex/pull/1538))
+- **A rendered `unique`, `not_null` or `relationships` on a column marked as
+  personal data stores no failures.** The built-ins stay dbt's own tests, which
+  dbt, its packages and tools such as dbt_project_evaluator read by name. On a
+  column whose `config.meta` marks personal data, including the mark a plan
+  stamps on a model it creates, each one a declaration, the scaffold or
+  `maintain reconcile` adds also carries `config: {store_failures: false,
+  store_failures_as: ephemeral}`, so a failure's values are not copied into an
+  audit table, whatever the project's `store_failures` or `store_failures_as`
+  setting or dbt's `--store-failures` flag. A test the column
+  already lists is kept as written. ([#1546](https://github.com/exmergo/dex/pull/1546))
+
+### Fixed
+
+- `maintain verify`'s temporal contract check runs on ClickHouse: its statement
+  read each entity's previous version with `lag()`, which ClickHouse does not
+  have, and now uses `lagInFrame` over an explicit frame with a NULL default, as
+  the cumulative detector already did. ([#1535](https://github.com/exmergo/dex/pull/1535))
+- **A declaration renders into an entry whose lists are written indentless.** A
+  `schema.yml` written by PyYAML's `safe_dump` puts a list's dashes at its key's
+  own column, and `transform plan` refused to write a declaration into a model
+  whose `data_tests:` list was written that way ("does not parse as YAML:
+  ParserError"). The declaration now renders into the entry, a test it adds to
+  an indentless list keeps the list indentless, and the rest of the file is kept
+  as written. The same holds for an indentless `columns:` list and a column's
+  indentless `data_tests:` list. ([#1495](https://github.com/exmergo/dex/issues/1495)) ([#1536](https://github.com/exmergo/dex/pull/1536))
+- **`transform repair` no longer breaks a `dbt_project.yml` that ends in an
+  indentless list.** Writing `+enabled: false` after a last key such as
+  `model-paths:` followed by `- models` at the same column (the form Dex's own
+  scaffold writes) inserted the new key between the key and its list. And
+  `transform build --verify` no longer prints a sqlglot warning to stderr for each
+  installed package statement it cannot read, such as the Snowflake grant macros
+  the Elementary package ships. ([#1546](https://github.com/exmergo/dex/pull/1546))
+
+
+## [1.18.3] - 2026-11-21
+
+### Added
+
+- **`transform plan --no-parse` stores a plan without running dbt.** The library
+  form is `DexEngine.plan(..., no_parse=True)`. It is for a host that must not run
+  repository-controlled code where it authors and parses the plan in a sandbox of
+  its own. Unlike `semantic_plan(no_parse=True)`, which still parses a
+  derivation it adds, nothing starts dbt. No parse of the post-change project runs, none of a declared mart's
+  derived semantic model (reported `unvalidated`, left out of the plan and offered
+  for `semantic plan`), and no
+  compile. Every structural check still runs. A model with Jinja control flow is
+  refused, since only dbt's compile can check it, and so is a `toggle` contract. ([#1533](https://github.com/exmergo/dex/pull/1533))
+
+### Fixed
+
+- **`transform test --mutate` names a unit test's overrides when it leaves the
+  test out.** A mutant is compiled once with the project's own vars and macros, so
+  a unit test with `overrides: vars` (or `env_vars`, or a macro other than
+  `is_incremental`) can fail the baseline and still pass in `transform build`. Its
+  entry in `data.baseline.excluded` now names the overridden keys as the reason
+  instead of calling the test already failing, and the refusal when no test passes
+  says which tests set overrides. ([#1396](https://github.com/exmergo/dex/pull/1396))
+
+
+## [1.18.2] - 2026-11-21
+
+### Added
+
+- **`transform test --mutate` measures one version of a versioned model.** Name it
+  by its label, `<model>.v<N>`, the spelling `transform declare` takes. The bare
+  name measures the version an unversioned `ref()` resolves to (its
+  `latest_version`), with a warning, and `data.model` names the version measured.
+  Each version keeps its own mutation record, which `maintain coverage` reads as
+  that version's strength, and `--downstream` routes a mutant only to the models
+  that `ref()` that version. A version the model does not list is refused naming
+  the versions it has, and a version's file stem naming its label.
+
+  `maintain coverage --mutate` now refreshes each version of a versioned model by
+  its label instead of listing it under `refresh.skipped` with `versioned_model`.
+
+  The batch price splices each mutant into the CTE dbt names after the model's
+  alias, which for a version is `<name>_v<N>`, so a mutant of a version or of any
+  model with a custom alias is no longer priced at the unmutated baseline. An
+  ephemeral parent with an alias is matched the same way. ([#1405](https://github.com/exmergo/dex/pull/1405))
+- **A declared population filter renders a test, `dex_population_filter`.** With
+  `declarations.render_tests` on, each `includes` or `excludes` list in a
+  model's `population.filters` renders a count-only column test, tagged
+  `dex_every_run`, that fails on every run where a row breaks the filter, and the
+  plan writes its macro as a reviewable diff. It agrees with `maintain verify`'s
+  `population_contradicted` count for count on every connector: a NULL breaks an
+  `includes` list and never an `excludes` one. A filter on a column the model
+  does not output renders nothing and says `column_not_output`. ([#1516](https://github.com/exmergo/dex/pull/1516))
+- **A declared parent population renders a test, `dex_parent_population`, in both
+  directions.** With `declarations.render_tests` on, each `population.parent`
+  renders two count-only model tests, tagged `dex_scheduled`: `missing` fails
+  with the number of eligible parent keys the model lacks, and `unexpected` with
+  the number of the model's keys the parent lacks, and the plan writes its macro
+  as a reviewable diff. Each agrees with `maintain verify`'s
+  `parent_population_missing` and `parent_population_unexpected` count for count
+  on every connector, with the declared `population.filters` scoping which parent
+  keys are owed and a filter on a column the parent lacks skipped, as
+  `maintain verify` skips it. A grain or key column the model does not output now
+  renders no model-level test and says `column_not_output`. Each
+  `data.generated_tests` row of a kind that renders several tests on one model
+  names which one it is under `variant` (`missing` or `unexpected`, `includes` or
+  `excludes`). ([#1525](https://github.com/exmergo/dex/pull/1525))
+- **A column declared a fraction renders a test, `dex_unit_range`.** With
+  `declarations.render_tests` on, each column declared `unit: fraction` renders a
+  count-only column test, tagged `dex_every_run`, that fails on every run where a
+  value sits below 0 or above 1, and the plan writes its macro as a reviewable
+  diff. It agrees with `maintain verify`'s `unit_out_of_range` count for count on
+  every connector: a NULL never counts, and a column that is not a number is
+  checked by neither. The fraction finding now states that count as
+  `out_of_range_rows`. A column declared `unit: percent` renders no test and says
+  `heuristic_only`: `maintain verify`'s percent rule is a question that correct
+  small percentages also raise, so it stays with `maintain verify`. ([#1527](https://github.com/exmergo/dex/pull/1527))
+- **An INNER join a `references` requires renders a test, `dex_join_coverage`.**
+  With `declarations.render_tests` on, a model whose key column declares a
+  `references` naming the model it INNER-joins renders a count-only model test,
+  tagged `dex_scheduled`, that fails with the join's driving rows that find no
+  parent row. An INNER join drops those rows, so the model's output, and the
+  `relationships` test on it, never shows them: the test reads the join's two
+  inputs and the filters the model applies to each, as the plan reads them from
+  the model's SQL, and agrees with `maintain verify`'s join contract count for
+  count on every connector. A NULL key is a missing reference, counted only where
+  the column is declared `null_rule: never`. A required LEFT join to the whole
+  parent renders nothing
+  (`covered_by_builtin`, since `relationships` already counts those rows), nor
+  does a key conversion or a grouped side (`join_shape_unsupported`) or SQL whose
+  joins the plan cannot read (`join_unread`). A listed test whose join the SQL no
+  longer writes is reported `stale` with a warning. ([#1531](https://github.com/exmergo/dex/pull/1531))
+
+### Fixed
+
+- **The join-contract coverage probe resolves a model's key columns on Snowflake, Postgres and Redshift.** The probe that `transform build --verify` and `maintain verify` run quoted each join key column as the model's SQL spelled it, so on Snowflake a model written in lower case (`customer_id`) asked for a column the relation stores as `CUSTOMER_ID`, the statement was refused as an invalid identifier, and every such join came back `unchecked` with `reason_code: probe_refused`: `join_no_match`, `join_zero_overlap` and `join_orphans` never fired. Postgres and Redshift had the same defect for a model written in upper case. A key column not already spelled the way the connector folds unquoted names is now looked up in the relation's columns: a name the relation holds exactly keeps its spelling (a quoted mixed-case column), otherwise the folded name is used. A column the relation does not hold still comes back `probe_refused` with the warehouse's reason (#1366). ([#1413](https://github.com/exmergo/dex/pull/1413))
+- **The plan's `--expect` hint names the key value.** `data.refactor_comparison_offer.intended_change` now says `"key": "unchanged"` instead of "that the key holds", and shows the same whole expectation shape a refused `--expect` ends with, so following the hint does not take a refusal to learn the field's value. ([#1426](https://github.com/exmergo/dex/pull/1426))
+- **`transform plan` skips an edit that matches the file on disk.** A payload that resent an unchanged file counted it as a change: an unchanged seed made `transform compare` return `inputs_unsynchronized` for the model the plan did change, and an unchanged model was offered a comparison the build then reported as `comparison_not_run`. An edit whose content matches the file on disk is now left out of the plan, its diffs, `paths`, the comparison offer and the seed and snapshot check, and one warning names the skipped files ("N edits match the tree and were skipped"). A declaration whose rendered YAML is already the file is skipped the same way, and a payload whose every edit matches the tree, declarations included, stores no plan and returns `plan_id: null`, as `transform declare` does. A model file the payload's `declarations` name is kept even when it matches, so resending a model's SQL beside its declaration still brings the model into the plan and its `--for-plan` verification. ([#1431](https://github.com/exmergo/dex/pull/1431))
+- **A versioned deliverable a plan names by its file stem is `asserted` when a test checked it.** With `--for-plan`, a deliverable may be the version's file stem (`dim_customers_v2`) while a test names its model by label (`dim_customers.v2`), so a version a passing test checked read `build_only`, and one a failing test checked was missing from `failed_checks`. `data.completion.assurance` now matches the stem to the version it builds, as the deliverables block already does (#1499). ([#1503](https://github.com/exmergo/dex/pull/1503))
+- **A population filter stating both `includes` and `excludes` is judged on each
+  list.** `maintain verify` and `transform build --verify` compared the
+  `excludes` check against the `includes` values, so every included value read as
+  a contradiction. Each list is now its own rule with its own finding. ([#1516](https://github.com/exmergo/dex/pull/1516))
+- **A test declared on a column whose test list is a YAML alias lands on that
+  column only.** A list two columns share through an anchor and its aliases was
+  appended to as written, so the test reached every column using the list. The
+  declared column now gets its own copy of the list first: an alias is expanded
+  in place, and an anchor moves with a copy of the tests to the list's first
+  alias, so every other column parses to the same tests as before.
+  A column whose whole entry is shared, through a merge key (`<<: *base`) or an
+  alias, is refused with the anchor named, since no copy of its list alone keeps
+  the test off the other columns.
+  A test list whose last item is an alias to a test in another column now takes
+  the new tests itself, where they used to be written under that other column. ([#1522](https://github.com/exmergo/dex/pull/1522))
+- **`maintain verify` holds a join to a declared `references` whatever the column's role, on a LEFT join too.** A `references` renders dbt's `relationships` test, which fails on any non-null value the parent lacks. `maintain verify` required the join only where the column was also declared `role: foreign_key`, so a `references` with no role, or with role `key` or `dimension`, on a LEFT join recorded its orphans as an optional relationship and withheld `join_orphans`: the build's test failed while verify called the same rows fine. A `references` now makes the join into the parent it names required on every join side, any non-null orphan contradicts it at the contract threshold (`threshold_source: contract`, `threshold: 0`, high), and NULL keys stay excluded, since a NULL is a missing reference both checks accept. A version label (`dim_teams.v2.team_id`) is matched to that version's relation, and a bare name to the version an unversioned `ref()` resolves to; before, a versioned parent was never matched. This can raise new `join_orphans` or `join_zero_overlap` findings on a project that declares `references` on LEFT-joined columns: each names the declaration it rests on under `required_by` (`<column> declares references <model>.<column>`), so it reads as the declaration's meaning, not a change in the model (#1459). ([#1528](https://github.com/exmergo/dex/pull/1528))
+- **`maintain verify` judges a node's build status by the latest run that attempted it, and names that run on every build finding.** It read the `run_results.json` beside whichever `manifest.json` was newest, so a `dbt parse` after a Dex build (which rewrites the project's manifest and runs nothing) paired a fresh manifest with an older hand-run `dbt test` and reported a failure the build had since fixed, at high severity and with nothing to date it. Build status now reads every building run on disk (the project's target path and Dex's artifact directory, each with its `cold/`), ordered by dbt's `generated_at`. A compile is never read, and a node the current manifest no longer has is not reported. A run no dbt log names is still read, with a warning, since a rotated or cleaned log is no proof it came from elsewhere. Because Dex's builds share one artifact directory and each replaces the last one's results, `transform build` now also keeps one entry per node in `dex_node_runs.json` beside them (status, invocation, time and command, never a dbt message), so a node an earlier Dex build passed is not judged by an older hand run. Each `node_failed`, `node_skipped` and `node_warned` carries `data.run` (`invocation_id`, `generated_at`, `command`, `artifact`, `cold`, `source`, `invoked_by`, `logged` and `latest`), its `detail` names the run, and a failure from an earlier run than the latest says so. A skipped node's `caused_by` is read from its own run only. `data.build_status_runs` lists the runs read (#1524). ([#1529](https://github.com/exmergo/dex/pull/1529))
+- **A Cube time bucket reads the same under `--api` and `--local`.** The same grouped query returned `2025-03-01T00:00:00.000` typed `time` when Cube executed it over `/v1/load`, and the warehouse's own spelling and type name when Dex ran Cube's SQL (`2025-03-01T00:00:00` typed `TIMESTAMP` on DuckDB, `2025-03-01T00:00:00+00:00` on BigQuery). Both paths now spell every bucket as a UTC ISO timestamp with an explicit offset, `2025-03-01T00:00:00+00:00`, typed `timestamp`, on every connector and at every grain, so switching `execution` or `semantic.deployment` no longer changes the cells or `types` of a grouped time bucket. A time dimension grouped without a grain is passed through as each path returns it (#1497). ([#1530](https://github.com/exmergo/dex/pull/1530))
+- **`maintain verify` measures a join read through a filtering CTE on Snowflake.**
+  The join contract carries a filtering CTE's `WHERE` into its coverage probe, and
+  respelled the probe's key columns the way the relation stores them, but not the
+  filter's columns: on Snowflake a lower-case `status` named no column of a
+  relation storing `STATUS`, the probe was refused, and the join was left
+  unchecked. The filter's columns are now respelled the same way. ([#1531](https://github.com/exmergo/dex/pull/1531))
+
+
+## [1.18.1] - 2026-11-20
+
+### Added
+
+- **Join coverage measures a CTE grouped by exactly the join's key columns**
+  (#1324). The common customer rollup, a parent roster left-joined to one row per
+  child key, was `unchecked` as `filtered_cte`, so verify could not tell "every
+  parent with a child matched" from "none did". A side read through a scope whose
+  only reducing clauses are a supported `WHERE` and a `GROUP BY` over exactly the
+  join's key columns (one input, no `HAVING`, window, `LIMIT` or set operation) is
+  now probed over its groups, never the ungrouped relation underneath: the
+  record's `effective_input` names the `grouped_by` key columns and
+  `measured.group_rows` is the grouped input's own denominator. `maintain verify`
+  and `transform build --verify` report the same shape, so a LEFT join's parents
+  with no group stay `satisfied` (`optional_unmatched`), a required reference's
+  unmatched parents are `join_orphans`, and a grouped input with no groups is
+  `not_applicable` with `empty_input` rather than a zero-match join. Any other
+  grouping shape (an extra grouping column, a subset of a composite key, an
+  expression, a grouping inside another grouping) stays `unchecked` as
+  `filtered_cte`. ([#1352](https://github.com/exmergo/dex/pull/1352))
+- **Warn when the installed Elementary release ignores the sampling flag.** Elementary honors `disable_test_samples` only from package 0.20.0 onwards. When Dex renders a test with the flag into a project where Elementary's test materialization is active and the installed package release is below 0.20.0 (or indeterminate), the result carries a warning naming the installed release, explaining that the flag has no effect, and advising either to upgrade the package to 0.20.0 or later or set `test_sample_row_count: 0` for the project (#1381). ([#1381](https://github.com/exmergo/dex/pull/1381))
+- **`explore semantic query` and `values` run on Databricks Metric Views.** Under `semantic.vendor: databricks`, dex renders `SELECT ... MEASURE(...) FROM <deployed view> GROUP BY ALL` from the repository's Metric View files and executes it through its own Databricks connector, priced from the base tables the request reaches and run under `STATEMENT_TIMEOUT`. Tokens are `view.field` and `view.measure`; a grain suffix buckets a field formatted `date` or `date_time`, and `--where` is a Databricks predicate over the view's fields. The PII gate screens every grouped and filtered field and every column a value-returning measure reads. Window and `partition` measures, views declaring `parameters` or a `materialization`, a measure in `--where`, two views in one query and any other connector are refused by name before anything is sent. The deployed view is found by its file's stem among the Metric Views the source allowlist holds; its definition is not yet compared with the file, and every result says so. ([#1392](https://github.com/exmergo/dex/pull/1392))
+- **`transform plan` stamps PII metadata on the models it creates.** A new model
+  that carries a PII-flagged input column through, unchanged, under an alias or
+  through a value-preserving function, gets `config.meta.contains_pii` and
+  `pii_category` on that column and `contains_pii` on the model, as a scaffolded
+  model always did, with or without a declaration. `data.pii_metadata` reports
+  every judged column: measuring aggregates (`measured`) and constants standing
+  in for a flagged column (`redacted`) are not stamped, a hash or other
+  expression is `unresolved` with a warning, a hand-written mark is kept, and a
+  model that already exists is reported rather than written (#1100). ([#1395](https://github.com/exmergo/dex/pull/1395))
+- **Governed Metric View queries are held to the reviewed file, and `explore semantic list --deployed` reads the deployed views on Databricks.** Under `semantic.vendor: databricks`, before a governed `query` or `values` is priced, dex reads the deployed Metric View back from Unity Catalog (`tables.get`, no warehouse) and compares everything the query relies on with the repository's file: the `source` and `filter`, each named field and measure and every member it reads, a grained field's `format`, and the joins those reach. A difference refuses the query, naming the member and the field; reserialized YAML, whitespace and identifier case are not differences. `list --deployed` lists the views deployed from the configured files, with per-view coverage (`full`, `limited` or `refused`), so a view this identity can browse but not read back is named rather than missing. A plain `list` never contacts Databricks. The coverage shape and the read-back refusals are now shared with Snowflake. ([#1399](https://github.com/exmergo/dex/pull/1399))
+- **Databricks Metric Views read from Unity Catalog alone: `semantic.deployment: databricks_workspace`.** The Databricks counterpart of `snowflake_account`, read by `explore` only. `explore semantic list` lists every Metric View the source allowlist's scopes hold (`tables.list`, then `tables.get`, no SQL warehouse woken), validated as a file is, each named by its Unity Catalog name with per-view coverage (`full`, `limited`, `refused`); a name held in two allowlisted schemas is refused, naming both and `--scope`. `query` and `values` run through the same governed spine as `local`: dex renders `MEASURE()` and executes it under the cost guard and the PII gate, which still refuses before any SQL session opens. No file is needed, and nothing is held to one: every result carries `definition_source: account` and a warning that its definition was not checked against a reviewed file. A configured file describing a deployed view is named on it, and `--local` holds the deployment to it. `explore relationships|map --use-hosted-semantic-layer` fold the deployed views' joins and `rely` keys in, and the skill wrapper takes `[metric-views]` for that flag under this deployment. ([#1400](https://github.com/exmergo/dex/pull/1400))
+- **`transform compare` says when an input changed after the last build.** The baseline is the model's current SQL re-run on today's inputs, so rows loaded into a source, or a parent rebuilt, after the model's last build gave a baseline no build ever wrote, and a verdict such as `unexpected` could blame the change for what the new inputs did (#1387). The verdict now carries `data.baseline_never_built` with the build time and the evidence (`rebuilt_after`, the upstream models a later run rebuilt, and on DuckDB `row_count`, the built relation's count against the baseline's), plus a `warnings` line. The verdict itself is unchanged. ([#1402](https://github.com/exmergo/dex/pull/1402))
+- **Cube Cloud, and Cube executing a query with `--api`.** `semantic.deployment:
+  cube_cloud` reads a Cube Cloud deployment of the repository's Cube model files:
+  by default Cube Cloud executes the query over `/v1/load`, and the catalog is the
+  deployment's compiled `/v1/meta`, which answers JavaScript, Jinja and `extends`
+  definitions, with every result saying it was not checked against the files.
+  `--local` has Cube Cloud render the SQL for Dex to execute under the cost guard,
+  held to the reviewed files. On a Cube Core, `--api` now has the Core execute
+  instead of being refused. Wherever Cube executes, the PII gate runs before
+  anything is sent, results report `execution: vendor` with a cost-guard
+  unavailable warning, and relayed warehouse errors are masked. The Cube Cloud
+  token is `CUBE_API_TOKEN`, sent only to a Cube Cloud host or one named in
+  `DEX_CUBE_ALLOWED_HOSTS`, and `DEX_CUBE_URL` overrides `semantic.cube.url`.
+  `scripts/setup_cube_dev.sh --execute` starts an executing Cube Core, and the
+  integration workflow gains `--api` cases and a narrow Cube Cloud job (#914, #915). ([#1411](https://github.com/exmergo/dex/pull/1411))
+- **The query firewall holds the columns of Elementary's schema that carry source rows.** `test_result_rows.result_row` and `result_rows` on `elementary_test_results` and its alert views hold failing rows of tests, serialized, and are held at the blocking threshold whatever the cache says (a measuring aggregate over them runs). `dimension_value` carries the PII flags of the columns the reading SELECT bounds it to with `WHERE dimension = '<column>'` (or `IN (...)`), and is held without that bound, since rows a removed monitoring test wrote stay in the table. A relation in an `elementary` or `*_elementary` schema that is none of the package's models, such as a test result `tests_use_temp_tables` leaves there, is refused as a whole. `explore profile` records no minimum, maximum or value domain for any of them, and a `pii_overrides` entry does not clear them (#1310). ([#1427](https://github.com/exmergo/dex/pull/1427))
+- **A billed build's estimate says when the Elementary package makes it a floor.** `transform build` prices compiled nodes, and Elementary runs work no node shows: its `on-run-start` and `on-run-end` hooks, its monitoring tests' metric queries and tables over their `days_back` window, and its test materialization's failed-row count and sample query for each test it handles. Keyed off what the package does for the target (the resolver from #1305), never off whether it is installed, the ask, the over-ceiling refusal and the finished build now carry `cost.unpriced` (`elementary_hooks`, `elementary_monitoring_tests`, `elementary_test_extras`), the record under `data.unpriced` with each anomaly test's window, and one warning per kind. `cost.unpriced` is a new envelope field, `null` wherever nothing is claimed (#1309). ([#1427](https://github.com/exmergo/dex/pull/1427))
+- **`transform plan` lists the tests a plan removes.** A plan that rewrote a model's YAML as a stub deleted its `unit_tests:` block with no warning, and nothing else at plan time noticed (#1420). `data.change_scope.removed_tests` now names each unit test, data test (on a model or one of its versions, a snapshot, a seed or a source table, and on a column) and singular test the plan removes, by name and what it tests, with the path it was read from, and a `warnings` line lists them. It covers a deleted YAML block, a rewritten YAML file and a deleted test file. Editing a test, moving it to another file, or carrying it to a model the plan renames is not a removal. The plan is still stored: keep the test, or say the request asks to drop it. ([#1428](https://github.com/exmergo/dex/pull/1428))
+- **`explore inventory --rank` and `explore map` leave the Elementary package's own tables out of the ranking.** In a warehouse where a project installs `elementary-data/elementary`, the package's metadata tables (`dbt_run_results`, `data_monitoring_metrics`, `elementary_test_results` and the rest), written on every run, could outrank the project's own tables on size, and `explore map` spent its profiling scans on them. They are now recognised from the warehouse by their signature (a namespace holding at least three of the package's table names, one of them a name only the package uses) and left out by default: not scored, not profiled by `map` (`--full` included), and not described in its `data.objects`. Only the package's tables are left out, so a project that builds the package into its own schema keeps its own tables ranked. `data.excluded` names them (`count`, `reason: elementary`, `by_namespace`, `objects`) and a note says so. They stay readable: an unranked `explore inventory` lists them, `explore profile` and `explore query` read them as any other table, and `--include-elementary` ranks them with the rest (#1311). ([#1441](https://github.com/exmergo/dex/pull/1441))
+- **Each test a declaration renders names the claim it checks.** The `unique`, `not_null` and `relationships` tests Dex writes from a declaration now carry `config.meta.dex.claim`, an id of the declared fact the test checks. A test's name and `unique_id` change with its model, column, arguments or `name:`, so the claim id is what to key incidents and "last verified" history on. It is a hash of the model's label, the declared field, its columns and its parameters, and never of the test's name, so two facts on one column get two ids. After the first render the file holds the id: declaring again or renaming the test leaves it as written, and a plan shows no diff on it. A test exactly as Dex rendered it before this release (the sampling flag, nothing else) gets its claim on the next render; a bare test stays bare (#1448). ([#1448](https://github.com/exmergo/dex/pull/1448))
+- **An opt-in switch and a cadence tag for the tests Dex generates from declarations.** A new setting, `declarations.render_tests` in `.dex/config.yml`, decides whether a declaration renders Dex's generated tests, the ones that check a declared fact dbt's `unique`, `not_null` and `relationships` cannot. It is off by default, because those tests run in the project's production runs; `true` turns on every kind, and a list turns on the kinds it names, by test name or by cadence (`[dex_every_run]` for the cheap ones first). Every generated test carries a dbt tag fixed per kind, `dex_every_run` or `dex_scheduled`, so an orchestrator runs the whole-table scans on its own schedule with `dbt build --select tag:dex_scheduled` and leaves them out of every other run with `--exclude`. A plan lists each generated test its declarations give under `data.generated_tests`, with its tag, its claim and whether it rendered. The tests follow the facts the model's YAML declares, so on a project whose models were declared before the switch was on, `transform declare` proposes them without restating a fact. Turning the switch off removes no test already written. The built-in tests are unchanged and always render. Each kind arrives with its own issue; the first is `dex_unique_combination`, for a composite grain (#1449). ([#1449](https://github.com/exmergo/dex/pull/1449))
+- **A composite grain is checked on every run, by a test Dex renders.** A model that declares a `grain` of two or more columns now renders `dex_unique_combination` on its YAML entry when `declarations.render_tests` turns it on, tagged `dex_every_run`. It fails when two rows share the grain, and agrees with `maintain verify`'s `grain_broken`: dbt's failure count is the same duplicate count, and a NULL in a grain column counts as a value on both sides. The test returns that count and never a key value, so Elementary keeps no key from a failing run. The plan that first renders it writes the test's macro into the project's macro paths as a reviewable diff; `transform macro dex_unique_combination` scaffolds or diffs it on its own. Each generated test states the connectors it supports, and on any other it renders nothing and the plan says `dialect_unsupported`; this one supports every connector (#1452, #1451). ([#1505](https://github.com/exmergo/dex/pull/1505))
+
+### Changed
+
+- **Expectation and definition-delete refusals show the accepted shape.** A `transform compare --expect` or `--expect-file` refusal now ends with the whole expectation object (`added`, `removed`, `changed_columns`, `key`), and a refused delete in `semantic plan --definitions-file` shows `{"kind": ..., "op": "delete", "name": ...}`, so one error shows every field's accepted form. The agent procedure says `"key": "unchanged"` and shows a complete expectation. ([#1391](https://github.com/exmergo/dex/pull/1391))
+- **A seed the plan creates warns at the PII threshold instead of refusing.** When
+  `transform plan` creates a seed file whose column's strongest PII flag sits
+  exactly at the block threshold and comes from its header name alone (a `*_note`
+  column read as free text), the plan warns and names the `pii_overrides` entry
+  rather than refusing. A column a profile already flagged, a rewrite of an
+  existing seed, and any stronger flag still refuse (#647). ([#1395](https://github.com/exmergo/dex/pull/1395))
+
+### Fixed
+
+- **A passing Elementary test that checked nothing no longer makes a model `asserted`.** `transform build` counted any passing data test as a check of the model it reads, and an Elementary test can pass having read nothing: with the package's models disabled for the target, every test that checks `is_elementary_enabled()` compiles to the package's no-results query, and with them enabled, the anomaly tests, `schema_changes`, `volume_threshold`, `metric_stability` and `execution_sla` judge the run against history earlier runs stored and pass where it is missing, as on a fresh dev target. So a model whose only test was `volume_anomalies` read `asserted`. Such a pass now counts for no model, and `data.completion.assurance.unchecked_tests` lists each that reads a model the assurance covers (a deliverable, with `--for-plan`), at most five with the rest counted in `data.completion.elided`, with its `models` and a `reason_code`: `package_disabled` or `compiled_to_no_results` for a test whose compiled SQL is the no-results query (read from the build's manifest, so a project's own test wrapping one is caught too, and `collect_metrics`, which always compiles to it), and `history_unmeasured` for the history tests whenever the package is enabled (dex does not count the history, so the code says the pass is not counted, not that the test read no rows). A line in the build's warnings gives the total and points at the list. A failing one still counts as a failed check. dbt's own tests and the `*_with_context` tests are never listed; `json_schema`, `schema_changes_from_baseline` and `data_freshness_sla` read no stored history, so they are listed only where they compiled to the no-results query (#1308). ([#1308](https://github.com/exmergo/dex/pull/1308))
+- **`dex transform references` discovers static `var()` calls in dbt YAML files.**
+  Previously, reference discovery read `var()` invocations only within SQL files
+  and macro definitions, while YAML configuration files like `dbt_project.yml` and
+  model properties YAML were omitted. `ReferenceIndex` now indexes static `var()`
+  calls in YAML configuration under form `var_call`, while reporting dynamic or
+  unresolvable `var()` calls as indeterminate so reference completeness verdicts
+  stay honest. Renaming a variable via `dex transform rename var` rewrites both the
+  YAML declaration and YAML `var()` read sites, and `dex transform remove var`
+  refuses plain removals that would leave surviving YAML readers behind. ([#1339](https://github.com/exmergo/dex/pull/1339))
+- **A test Dex renders tells Elementary to keep no sample of its failing rows.** The `not_null`, `unique` and `relationships` tests Dex writes from a declaration, and the `not_null` and `unique` tests `maintain reconcile` adds, return key values when they fail, and where the Elementary package's test materialization runs, it copied up to `test_sample_row_count` of them into `test_result_rows`. Each of them now carries `config: {meta: {disable_test_samples: true}}`, which Elementary 0.20.0 and later honor and which does nothing without Elementary. Tests already in a project are left as written; only tests Dex adds carry the flag, so remove it in review to keep samples on a Dex test. dbt's own `store_failures` and Elementary's `tests_use_temp_tables` path are not affected (#1306). ([#1348](https://github.com/exmergo/dex/pull/1348))
+- **A scaffolded test tells Elementary to keep no sample of its failing rows.** The `not_null` and `unique` column tests written by staging model scaffolds now carry `config: {meta: {disable_test_samples: true}}`, matching the unsampled test mapping emitted by declaration renders. Downstream drift reconciliation (`maintain reconcile`) recognizes the unsampled mapping and surgically modifies or removes tests when nullability changes (#1351). ([#1351](https://github.com/exmergo/dex/pull/1351))
+- Fix `explore relationships` and `explore map` to attribute native semantic layer joins accurately in summary notes as declared by the layer's own relationships rather than claiming a relationships test when no test declares them. ([#1371](https://github.com/exmergo/dex/pull/1371))
+- `maintain check` skips baseline sources that the current project no longer
+  declares, preventing removed source declarations from reporting as `dangling_source`. ([#1383](https://github.com/exmergo/dex/pull/1383))
+- `transform compare --key` now accepts comma-separated column names as well as
+  repeated flags, so both forms pass the same composite key to the comparison. ([#1389](https://github.com/exmergo/dex/pull/1389))
+- **A mutation run leaves the dev warehouse alone in a project that installs Elementary.** `transform test --mutate` stripped `on-run-start` and `on-run-end` from the root `dbt_project.yml` only, and dbt also runs the hooks an installed package declares, so with Elementary installed every baseline and mutant run uploaded to its dev schema. The copy a mutation run works in now strips every installed package's run hooks too, disables Elementary's models unless something outside the package refers to one, and leaves Elementary's monitoring tests (anomaly tests, `schema_changes` and the others that check the package is enabled) out of every run, a project's own test that wraps one of them included. A package an absolute `packages-install-path` puts outside the project keeps its hooks, since the copy cannot reach them, so a run where one declares a hook is refused. Each one the run would have reached is listed in `baseline.excluded` with status `not_run` and a `reason_code`, `elementary_disabled` or `elementary_history`, and a model whose only tests are these is refused, since nothing would measure it. Where Elementary's models must stay enabled, the copy has dbt run the tests under its own test materialization, since Elementary's fails every test without the hooks that were stripped; where a test materialization in the project still hands them to Elementary's, directly or through macros of its own, or dbt will not parse the copy with that setting, the run is refused. The resolver also reads hooks that return before they read `edr_cli_run` as `return_early` where that var is written as Jinja, rather than `unknown` (#1307). ([#1390](https://github.com/exmergo/dex/pull/1390))
+- **Organization-name columns no longer hold a person-name PII flag.** A `*_name`
+  column qualified by an organization (`team_name`, `lab_name`, `org_name`,
+  `university_name` and similar) is no longer flagged as a person's name, and a
+  generic name column whose values mostly end in an organization suffix
+  ("Acme Inc", "Stability AI", "Bell Labs") is de-rated below the query
+  firewall's threshold by a new value-shape statistic, which also stops such
+  values counting as person-shaped. Every refined name flag now reports the rule
+  that decided it as `refinement` (`person_shape`, `organization`, `unsettled`,
+  ...), and a refusal names the verdict of a flag that still blocks (#647). ([#1395](https://github.com/exmergo/dex/pull/1395))
+- **A derived semantic model names a column MetricFlow reserves instead of failing dbt's parse.** A declared mart column named for a time granularity (`year`, `month`, `day`, `week`, `quarter` and the rest, in any case) became a dimension, entity or measure of the same name, which MetricFlow refuses, so the plan warned with a raw dbt parse error. The derivation now fails before the parse, and `data.semantic_proposal.models.<model>` and the plan warning name each such column with the fix: rename the output column, or name the element `<model>_<column>` with `expr: <column>` and pass the definition to `semantic plan --definitions-file`. ([#1401](https://github.com/exmergo/dex/pull/1401))
+- **An argument dex cannot parse now prints an error envelope.** A missing argument, an unknown flag or command, or a bad value used to exit 2 with nothing on stdout, so a host could not tell it from a crash. It now prints one `reason: request` error envelope whose `errors` carry the parser's message (and the bare-subcommand tip when one applies) and exits 1 like every other error envelope. The usage still goes to stderr, and `--help` and a bare `dex` are unchanged. ([#1406](https://github.com/exmergo/dex/pull/1406))
+- **A conversion error's quoted value is masked when it spans a line break.** A
+  warehouse or dbt message that quoted a value holding a line break left the
+  value unmasked, because the mask read one line at a time and the quoted value
+  was whole on none of them. The whole message is now masked before it is cut to
+  its first line or capped, so warehouse refusals, failure notes and dbt build
+  messages carry `<value withheld>` in its place (#1412). An unquoted value, such
+  as BigQuery's `Bad int64 value: x`, is still masked only up to the line break. ([#1425](https://github.com/exmergo/dex/pull/1425))
+- **Three query-firewall paths no longer let a flagged value out.** An output name used twice (`SELECT a AS x, b AS x`, or one column in two sources under `*`) kept only the last projection's flags; the name now carries both. A set operation pairs columns by position, so where either side repeats a name its taints are merged across every column rather than paired by name. And a measuring aggregate no longer hides the subquery inside it: `SUM((SELECT x FROM t LIMIT 1))` is one value of `x`, so the subquery is resolved, its relations checked and its flags kept. A relation Elementary's schema holds whole is refused wherever a statement names it, cached or not, and a profile cached before this release drops any minimum, maximum or value domain of Elementary's row-value columns when it is loaded (#1310). ([#1427](https://github.com/exmergo/dex/pull/1427))
+- **`transform compare` refuses a seed or snapshot change only for the models that read it.** A plan that changed a seed returned `inputs_unsynchronized` for every model it rewrote, including ones with no path to the seed, so none of them could be compared. The check now reads the proposed model's own upstream graph: a model that does not read the project's changed seed or snapshot compares as usual and reports its real `input_scope`, and one that does is refused with a detail that names the file and says to plan it on its own, apply and build it, then plan the model edits again. ([#1436](https://github.com/exmergo/dex/pull/1436))
+- **A local semantic read says when the compiled manifest is older than the YAML.** `transform apply` writes semantic YAML and leaves `semantic_manifest.json` as it was, so until `dbt parse` ran, `explore semantic list` silently returned the old layer and `explore semantic query` of a metric applied a moment ago failed as if its name were a typo. A local list, values or query now warns, naming the semantic YAML files newer than the manifest and `dbt parse`, and its refusal of an unknown metric or dimension, or a query that fails to resolve, carries the same note (#1269, #1417). ([#1437](https://github.com/exmergo/dex/pull/1437))
+- **A `macro_sql` edit can carry a generic test.** A macro file holding a `{% test %}` block beside its macros, the shape a package ships a test in, was refused as loose content. dbt reads generic tests from macro paths, so the edit kind now accepts them, holding test and macro blocks each to its own balance. ([#1505](https://github.com/exmergo/dex/pull/1505))
+
+
+## [1.18.0] - 2026-11-16
+
+### Added
+
+- **`maintain verify` judges a project format's declared foreign keys without dbt
+  artifacts.** A project format other than dbt (one named under `project.format`)
+  can declare foreign keys, but nothing measured them: verify suppressed the join
+  contract and parent population for want of a dbt `target/`, and dbt's own
+  `relationships` test result was the only judge. Each declared foreign key is now
+  measured against its parent with the join contract's coverage probe, placed
+  where the format's `model_relations` puts each side, and reported as one record
+  per key under `data.foreign_key_coverage` (`model`, `column`, `to_model`,
+  `to_column`, and a `status` of `satisfied`, `contradicted`, `not_applicable` or
+  `unchecked` with a `reason_code`). Any non-NULL child value the parent lacks is a
+  high `foreign_key_orphans` finding, since a foreign key states containment. A
+  model the format places in no relation is `unchecked` with
+  `no_declared_relation`, never found by name. On a metered connector the probe is
+  priced in verify's one offer. A dbt project is unchanged: dbt still judges these
+  through its own `relationships` tests. ([#1217](https://github.com/exmergo/dex/pull/1217))
+- **`dex maintain coverage` inventories the tests a dbt project declares.** It
+  reads a fresh `dbt parse` of a copy of the project, so it is free on every
+  connector, opens no connection and needs no baseline. For each enabled model,
+  source, snapshot and seed it counts its own generic, singular, unit and
+  freshness tests (with each test's severity), lists the tests on downstream
+  resources apart, says whether an incremental model has a unit test that takes
+  its `is_incremental()` branch, and splits documented columns into asserted and
+  unasserted. Every ratio in `data.summary` names its numerator, denominator and
+  what the denominator counts; package and disabled resources are counted and
+  named under `excluded`. It takes the `maintain verify` selector and `--full`,
+  reports only (never fails on low coverage), and is reviewed for values-free
+  mode. `DexEngine.coverage()` is the library spelling. ([#1328](https://github.com/exmergo/dex/pull/1328))
+- `transform build --verify --for-plan` now measures what a plan did to the models below its edits (#1231). The models the plan rewrote and every unedited model below them are re-executed against the tree before the plan, which `transform apply` now records on the plan as `baseline_sources` (else the git `HEAD` blob whose hash the plan recorded). Per model, `data.verification.impact` counts rows and keys on each side (kept, removed, added, duplicated; keys compared as text, so a retyped key still matches) and, on a mart, the kept keys each column changed on; counts and names only. An unedited model whose rows or keys moved is a `downstream_population_changed` finding naming the edit upstream, attributed `introduced`, and an `unverified` reason that keeps the build from reading `validated`, unless its declaration records the population as an assumption at `request` or `contract` tier. `data.completion.impact` leads with the largest changes. On billed connectors the statements are priced with the build as `(downstream impact)`, and a model above a quarter of the command ceiling is `unchecked: cost`. `data.change_scope.downstream` names, at plan time and for free, the unedited models below each rewrite. ([#1333](https://github.com/exmergo/dex/pull/1333))
+- **`dex maintain coverage` reports last-run status, recorded mutation strength
+  and declared-fact coverage beside the test inventory.** Each test carries its
+  status in the newest `run_results.json` a dbt build wrote (Dex's or a plain
+  `dbt build`'s), `not_run` where that run did not include it, with the run's
+  invocation and age. `transform test --mutate` now records each model's result
+  in `.dex/`, and coverage reads it back as the model's `strength`: `fresh`,
+  `stale` (naming whether the model's SQL, its tests or a downstream test it ran
+  changed), `missing` or `untestable`, counted per status with score bands and
+  no project score. A `declarations` section names, for each declared fact, the
+  dbt tests and `maintain verify` checks that can judge it, or that nothing does.
+  All of it is free and connectionless. Store backends gain an optional
+  `MutationRecords` capability, held to the conformance suite as
+  `MutationRecordsContract`. ([#1343](https://github.com/exmergo/dex/pull/1343))
+- **`maintain coverage --mutate` refreshes stale and missing mutation scores, and coverage lists the columns singular tests read.** `--mutate` runs `transform test --mutate` for each model whose recorded score is `stale` or `missing`, in selector order (else missing first, upstream first), at most 25 per run (`--max-models` narrows), and reports what it did under `data.refresh`. On a metered connector the whole batch is priced and confirmed once, each run draws on what the budget has left, and the models it did not reach are `not_run`; it is free on DuckDB, dev target only, and refused in values-free mode. Without `--mutate` the command still opens no connection. A model with no SQL to plant a defect in is now recorded and reads `untestable` until it changes, so a refresh always moves on. Each resource's `columns.referenced_columns` lists the columns its singular tests read, with the role each is read in (`predicate`, `join`, `aggregation`, `grouping`, `projection`), counted apart as `columns_referenced_only` and never as asserted; `data.singular_tests` names every test that could not be read, with a reason code. ([#1349](https://github.com/exmergo/dex/pull/1349))
+- **Governed `explore semantic query` and `values` on Snowflake Semantic Views, and `explore semantic list --deployed`.** Under `semantic.vendor: snowflake`, Dex renders `SELECT * FROM SEMANTIC_VIEW(<deployed view> DIMENSIONS ... METRICS ... [WHERE ...])` from the repository's catalog and runs it through its own Snowflake connector under the cost guard (`execution: dex`); every other connector is refused by name. Tokens are the catalog's (`sales.orders.revenue`, `sales.revenue_per_customer`), one view per query, and result columns carry them. A grain-suffixed time dimension (`sales.orders.order_date__month`) renders as `DATE_TRUNC`, `--where` is a Snowflake predicate over dimensions and facts, and a query of facts alone takes `--group-by <fact>` and no metric. Refused by name before anything is sent: facts beside metrics or dimensions, a private, window, level-of-detail or `using_relationships` member, a view declaring `variables`, a dimension the metric's table does not reach many-to-one, a grain on a categorical dimension, a bare `--grain`, and a `--where` naming a metric or one Dex cannot read. The PII gate screens grouped and filtered members and the inputs of a metric that returns one of its values, through the catalog's lineage. Before the cost handshake, Dex locates the deployed view with a warehouse-free `SHOW SEMANTIC VIEWS` over the source allowlist, reads it back with `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW` (which resumes no warehouse), and refuses the query when anything it relies on differs from the repository's file, naming the member and the field; a view defined only in the repository, or in two allowlisted schemas, is refused by name. The statement is priced from the base tables the members reach, since Snowflake keeps no bytes for a semantic view. `explore semantic list --deployed` reads the deployed views instead of the files, with `source: deployed` and per-view `coverage` (`full`, `limited`, `refused`); a plain `list` never contacts Snowflake. ([#1355](https://github.com/exmergo/dex/pull/1355))
+- **A live integration suite for Snowflake Semantic Views, and the CI role it deploys with.** `tests/integration/test_snowflake_semantic_views.py` deploys two corpus views over the TPC-H sample data into a scratch schema and holds Dex to them: the read-back comparing clean, `list --deployed`, five governed queries and values against SQL written by hand over the base tables, the stale-definition refusal, and the `maintain` drift loop through `reconcile` and `apply`. `scripts/setup_snowflake_ci.sh` provisions `DEX_CI_SV_DEPLOYER`, the role the suite deploys with, kept apart from the role Dex runs as, and `scripts/setup_snowflake_semantic_views.sh` grants the read role OPERATE on its warehouse so `snowflake.suspend_after_command` works. The docs now state plainly what the Snowflake Semantic View vendor does not do in this release. ([#1356](https://github.com/exmergo/dex/pull/1356))
+- **`maintain coverage` lists a native semantic layer's declarations.** Under `semantic.vendor` set to Ossie, SLayer, Cube, Databricks or Snowflake, the declarations section adds the layer's own facts beside the dbt manifest's, and every record names its `source`. The keys and joins the layer declares are the ones `maintain grain` re-verifies, so they read `dex_verify` with `declared_grain_not_unique`, `declared_join_orphans` and, for a join declared `many_to_one` or `one_to_one`, `join_cardinality_exceeded`. What the layer's `dex` metadata states (roles, references, population, unit, additivity) reads `none`, since nothing checks it on that layer. A fact a dbt model and the layer both declare on the same relation, spelled alike, is listed once per source with `also_declared_by` and counted once. Still free and connectionless, and no population value or rule text is shown. ([#1358](https://github.com/exmergo/dex/pull/1358))
+- **Snowflake Semantic Views read from the account alone: `semantic.deployment: snowflake_account`.** Under `semantic.vendor: snowflake`, the new deployment reads the catalog from every semantic view in the source allowlist's scopes, with no repository file needed: a warehouse-free `SHOW SEMANTIC VIEWS` per scope, then `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW` per view, each read-back checked by the same validator that reads a file. It is the Snowflake counterpart of `dbt_cloud` and, like it, is read only by `explore semantic list|values|query` and by `explore relationships|map --use-hosted-semantic-layer`, which now fold in the account's keys and joins on their base tables. Dex still renders `SEMANTIC_VIEW(...)` and runs it through its own Snowflake connector (`execution: dex`), so the cost guard, the source allowlist and the PII gate apply exactly as under `local`. What changes is trust. The deployed definition is the only one, so nothing is checked against a file, and every result says so: `list` carries `source: account`, `query` and `values` carry `definition_source: account`, and each carries a warning. `coverage` names every view: `full`; `limited`, where a read-back reads a member it does not carry; or `refused`, for a read-back that was refused or failed validation, or for a name held in two allowlisted scopes, with both copies named and `--scope` suggested. The deployment is opt-in only and never a fallback when `semantic.snowflake.files` is empty. Configured files stay optional and keep serving `maintain`, `transform`, `--use-project` and `--local`, which checks the deployment against them. A deployed view that a configured file describes is named on its result (`repository_file`), takes the file's spelling, and is never silently passed over. ([#1360](https://github.com/exmergo/dex/pull/1360))
+
+### Changed
+
+- **A build says what the plan introduced, and an unfinished change no longer reads as validated.**
+  A `transform build --verify --for-plan` now classifies each finding as
+  `introduced`, `unattributed` or `existing`, judged against the last `--verify`
+  build recorded before the plan was applied and against the manifest's lineage,
+  and lists the introduced ones first, in `data.verification.introduced` and at the
+  head of `data.completion.verification`, so a new high-severity finding is never
+  cut or buried below inherited ones. Where every deliverable built but part of the
+  change is still open (a rewrite applied uncompared while its baseline was ready,
+  an undeclared population change, or an introduced high-severity finding),
+  `data.outcome` reads `built_unverified` with each reason under
+  `data.completion.unverified`; `data.evidence.outcome` keeps `validated`.
+  `transform apply` now refuses a plan whose change scope records an undeclared
+  population change, naming each under `data.undeclared_population_changes`, until
+  an assumption records it or `--accept-population-change "<reason>"` accepts it,
+  which is recorded on the plan. ([#1329](https://github.com/exmergo/dex/pull/1329))
+- **The skills stay on a supported Python when your newest is 3.15.** Dex supports
+  Python 3.11 to 3.14. The skill wrappers now hold both their own interpreter and
+  the engine's environment to that range, so uv picks an installed 3.14 or older,
+  or downloads one, instead of installing the engine on 3.15, where dependencies
+  that ship no 3.15 wheels fail to build (the Databricks extra did). An explicit
+  `UV_PYTHON` still wins. The README, the installation page and the package README
+  state the range, and the installation page shows `uv tool install --python 3.14`
+  for a standalone install on a machine whose newest Python is 3.15. ([#1335](https://github.com/exmergo/dex/pull/1335))
+- **Query results now serialize list and array cells as JSON arrays instead of Python repr strings.** Cells with array types previously fell back to string coercion in `json_safe`, emitting Python repr strings like `"[1, 2]"`. Array cells now serialize as JSON arrays, with nested cell-width truncation applied to long string elements and payload-byte caps preserved. ([#1337](https://github.com/exmergo/dex/pull/1337))
+
+### Fixed
+
+- **Qualifying a GROUP BY key is no longer reported as a grain change.**
+  Table qualifiers on GROUP BY keys are stripped during comparison so alias-only
+  refactors do not trigger `group_by_changed` and keep the population classified
+  as kept. Real grain changes, including case changes in quoted identifiers and
+  string literals, continue to be reported. ([#1174](https://github.com/exmergo/dex/pull/1174))
+- **Honor runtime error and partial success dbt statuses in standalone maintain verify.** The standalone build status sweep now reuses shared build status classification, reporting `runtime error` and `failed` as `node_failed` findings, tracing skipped descendants back to their failed ancestors, and noting unrecognized statuses like `partial success` and `no-op` as unchecked rather than omitting them. ([#1338](https://github.com/exmergo/dex/pull/1338))
+- **Establish build completion and coverage for plans that only add dbt tests.** `required_nodes` now resolves singular test edits (`EditKind.TEST_SQL`) and native unit test definitions (`unit_tests:` in schema YAML) to their expected test nodes, including across configured test paths. Build completion recognizes passing and warning test runs as satisfied test deliverables without conflating test execution with model rebuilds. Skipped, disabled, failed, or missing tests are reported explicitly and prevent validated completion, while unrelated model builds report `unrelated` outcome. ([#1340](https://github.com/exmergo/dex/pull/1340))
+- **SLayer authoring and retype checks resolve measure references read through joins.** Saved measures that aggregate a column across single-hop or multi-hop joins now evaluate that column's allowed aggregation rules, including primary key restrictions and type defaults for ARRAY and TEXT columns. When a joined column is retyped, maintain schema lists affected dependent measures under `breaks_measures` and advises on the required measure rewrites. Unknown or unresolvable joins remain explicitly unchecked during authoring validation. ([#1344](https://github.com/exmergo/dex/pull/1344))
+- **Reconcile links covered advisories to the native semantic plan.**
+  When a mechanical semantic plan is validated during reconcile, advisories that
+  the plan already repairs are linked to it instead of being repeated as
+  independent manual proposals. Uncovered advisories, such as removals held back
+  by guards or unrepresentable repairs, remain separate manual proposals. ([#1345](https://github.com/exmergo/dex/pull/1345))
+- **A nation, country, region or continent name is no longer flagged as a personal name.** The generic `*_name` PII match now treats `nation`, `country`, `region` and `continent` as non-person qualifiers, so `nation_name` can be grouped by in a governed semantic query instead of being refused as PII. A bare `name`, a `customer_name`, an ambiguous `n_name` and a `city_name` (address data) are still flagged. ([#1356](https://github.com/exmergo/dex/pull/1356))
+- **Ossie snapshots record which key is the primary key and which are `unique_keys`.** A violated or lapsed `unique_keys` entry was worded as a primary-key claim, in the finding and in the `maintain reconcile` advice. The snapshot now records `key_claims` for each Ossie key, so both say the layer declares the columns unique. A key left out because a field links no column drops its claim too. Snapshots taken before this read as they did.
+
+
+## [1.17.9] - 2026-11-13
+
+### Added
+
+- **`semantic derivation` normalizes double underscores in derived semantic model names.**
+  Marts following Fivetran naming conventions (such as `intercom__threads`) derive
+  valid MetricFlow semantic model names (`intercom_threads`) while preserving the
+  underlying `ref('intercom__threads')` reference. ([#1214](https://github.com/exmergo/dex/pull/1214))
+- **Ambiguous `ref()` inputs resolve through compiled dbt manifest.** When an input matches multiple cached relations (such as legacy and dev builds), `transform plan` and `transform declare` resolve it against the compiled manifest's relation for target when fresh and matching. ([#1242](https://github.com/exmergo/dex/pull/1242))
+- **`semantic.vendor: snowflake` reads Snowflake Semantic View files as the
+  semantic layer.** Name the Semantic View YAML files in
+  `semantic.snowflake.files` (the form `SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML` takes
+  and `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW` returns) and `explore semantic list`
+  (with `--metric`, `--for-dimension` and `--search`, which also matches
+  synonyms) answers from them. The files are read statically with no Snowflake
+  connection, and validated by dex's own port of Snowflake's specification and
+  validation rules, qualified against `verify_only` on a live account. Every
+  refusal names the file and the element, and a `.sql` file and a legacy Cortex
+  Analyst model are refused by name.
+
+  Every name carries its view:
+  - logical tables are semantic models `view.table`;
+  - dimensions, time dimensions and facts are `view.table.member`, with facts
+    marked never groupable;
+  - a metric that is one aggregate is a measure and a simple metric, and one
+    metric over another is a ratio.
+
+  Primary keys are entities, and every primary and unique key and every
+  relationship (with its arity) reach
+  `explore relationships|map|profile --use-project` at confidence 1.0.
+  `maintain snapshot` fingerprints the layer so
+  that a view read back from Snowflake matches its file, and `maintain grain`
+  measures the keys and arities. Sample values are never surfaced. Governed `query`
+  and `values` are not available yet and refuse by name. Install with
+  `exmergo-dex-core[semantic-views]`.
+
+  A deployed semantic view is never inventoried or probed: `SHOW VIEWS` does not
+  list one, and the inventory skips its members in `SHOW COLUMNS`. The dev-namespace
+  check still counts it as content.
+
+  ([#1313](https://github.com/exmergo/dex/pull/1313))
+- **`semantic snowflake define|update|plan` authors Snowflake Semantic View files,
+  and a declared mart derives a logical table.** Whole files listed in
+  `semantic.snowflake.files` are validated together with dex's port of Snowflake's
+  rules and stored as a reviewable plan that `transform apply` writes byte for
+  byte, keeping each file's mode. A path off the list, a `.sql` file, another
+  suffix and a delete are refused by name, the first with the `dex config set`
+  that adopts it. Every error anywhere in the set refuses the plan. In a file the
+  plan writes, an unknown key, `access_modifier` on a dimension, and a read
+  qualified with its own table that names no member also refuse it. Reading
+  reports that last one as the new `unresolved_member` warning.
+
+  Each logical table and derived metric is reported `defined`, `updated` or
+  `unchanged`, compared as YAML 1.2, so reformatting is not a change. Nothing is
+  deployed: dex runs no `CREATE SEMANTIC VIEW`, no YAML procedure and no grant, and
+  opens no Snowflake connection.
+
+  On `transform plan`, a declared mart becomes a logical table:
+  - the grain as its primary key;
+  - dimensions and time dimensions from its roles;
+  - a fact per measure, and a metric per declared aggregation, held non-additive
+    over time where the measure is semi-additive;
+  - a relationship to each parent table keyed on its foreign key.
+
+  The table is spliced into the file that holds its parents, or proposed as a view
+  of its own. A `declarations` payload on `semantic snowflake plan` annotates an
+  existing table, rewriting only the lines it changes, comments inside the table
+  included. The population is the last sentence of the table's description, which
+  the catalog withholds. Units, NULL rules and assumptions are reported as not
+  carried.
+
+  ([#1314](https://github.com/exmergo/dex/pull/1314))
+- **`maintain` holds Snowflake Semantic Views to the warehouse, and reconciles them
+  through `semantic snowflake update`.** Under `semantic.vendor: snowflake`,
+  `maintain schema` reports four codes, with no Snowflake object created. Each
+  names the view and the element; a column finding also names the column, and a
+  dependency finding lists the elements it takes under `data.reasons`:
+
+  - `declared_column_missing`: a dimension, time dimension, fact, metric,
+    relationship column, key or `base_table.definition` reads a column its table
+    lost.
+  - `declared_relation_missing`: a logical table's `base_table` is gone since the
+    baseline.
+  - `declared_type_conflict`: `SUM`/`AVG` over text, a time dimension over a
+    column that is not temporal, or a declared `data_type` in another family.
+  - `declared_dependency_dropped`: whatever Dex's reader then refuses, to a
+    fixpoint.
+
+  The severities follow what Snowflake does with each conflict, probed on an
+  account. It fails every query that sums text. It answers a text time dimension
+  with the column's values, so that finding is advised, never cut. It ignores a
+  declared `data_type`.
+
+  `maintain reconcile` cuts the removals out of the files as a plan the reader
+  validates, with the comments written directly above each removed entry, keeping
+  every other byte. A gone `base_table`, a key or `definition` naming a dropped
+  column, and a removal that empties the view stay advisory.
+
+  The fingerprint records which key is the primary key and which a uniqueness
+  claim (`key_claims`), and each table's primary key as its declaration, so a
+  changed primary key is `declaration_changed`. A contradicted key or
+  relationship arity is worded as the view's claim and carries `declared_by` and
+  `claim`, since Snowflake trusts a declared key without checking it.
+  `key_lost_uniqueness` names the claim too, and `join_cardinality_exceeded`
+  carries `declared_by` and `claim` for every native vendor.
+
+  ([#1315](https://github.com/exmergo/dex/pull/1315))
+
+### Fixed
+
+- **Metric View query sources with an aggregate or `HAVING` claim no relation.** A `source` query that aggregates its table (for example `SELECT SUM(b) AS a FROM t`), or filters with `HAVING` and no `GROUP BY`, no longer claims that table as its relation, since the view holds fewer rows than the table. A window function keeps the claim, as it keeps the row count. ([#1302](https://github.com/exmergo/dex/pull/1302))
+- **`maintain reconcile` no longer refuses a repository whose only layer is a
+  native semantic layer without a schema route of its own.** Its findings are
+  advisory there, as they already were for vendors with one. A contradicted primary
+  key's advice now names a `semantic <vendor> update` route only where dex authors
+  that vendor, and says to change the key in its file otherwise. ([#1313](https://github.com/exmergo/dex/pull/1313))
+- **`maintain reconcile` advice follows the semantic layer's claim, and no longer
+  promises a test edit with no project to put it in.**
+
+  - A lapsed key a semantic layer declares used to get the dbt advice ("change
+    the declared grain"). It now names the layer's route to change the key.
+  - A Snowflake relationship's arity is no longer advised as a cardinality to
+    declare. It is inferred from the referenced table's key.
+  - In a repository whose only layer is a semantic one, a lost key no longer
+    warns that a `unique` test has nowhere to go.
+
+  ([#1315](https://github.com/exmergo/dex/pull/1315))
+
+
+## [1.17.8] - 2026-11-12
+
+### Added
+
+- Make `dex init` a complete project setup command: create a dbt-backed Dex project or local demo, adopt existing dbt, or configure exploration without dbt. Generate managed README and agent instructions, preserve existing content on reruns, verify the connection, and report readiness and recovery steps in one JSON envelope. Terminal users get guided setup and a concise Enterprise handoff. The legacy `dex transform init` scaffolder and repository-level `.dex/` layout remain available. ([#1232](https://github.com/exmergo/dex/pull/1232))
+- **`semantic databricks define|update|plan` authors Databricks Metric View files,
+  and a declared mart derives one.** Whole Metric View YAML files on
+  `semantic.databricks.files` are validated by dex's port of the YAML 1.1 rules,
+  stored as a plan and written byte-for-byte by `transform apply`, with no
+  workspace connection and nothing deployed. Writing is stricter than reading: an
+  unknown key (`rely` included) and `fields` beside `dimensions` refuse a file the
+  plan writes, since Databricks refuses the first and drops `fields` for the second.
+  Under `semantic.vendor: databricks`, `transform plan` on a declared mart derives a
+  Metric View (fields, `date`/`date_time` formats, measures `<column>_<agg>` with
+  currency or percentage formats, `many_to_one` joins with `rely.at_most_one_match`
+  where the parent declares that key), included as a second plan where its path is
+  configured and proposed otherwise; a `declarations` payload on `semantic
+  databricks plan` annotates an existing view, splicing only what changes. A Metric
+  View has no metadata key, so a population is carried only as the last sentence
+  of the view's `comment`, never as a `filter`, and the catalog withholds it. Dex's
+  own writers read and write YAML 1.2, so a join's `on:` key stays text.
+  `maintain reconcile` now names `semantic databricks update` as the route. ([#1258](https://github.com/exmergo/dex/pull/1258))
+- **`maintain` holds Databricks Metric Views to the warehouse, and reconciles them
+  through `semantic databricks update`.** Under `semantic.vendor: databricks`,
+  `maintain schema` reports `declared_column_missing` (a field, measure, `filter`,
+  join condition or query `source` reading a column its table lost),
+  `declared_relation_missing` (a view's or a join's `source` gone since the
+  baseline), `declared_type_conflict` (a `date`/`date_time` format on a column that
+  is not temporal, a numeric format on text, `SUM`/`AVG` over text) and
+  `declared_dependency_dropped` (a field, measure, window or nested join that loses
+  an input, `MEASURE()` included), each naming the view, the element and the
+  column, with no workspace connection. `maintain reconcile` cuts the removals out
+  of the view files as a `semantic databricks update` plan the reader validates,
+  keeping every other byte; a gone `source`, a `filter` or query source reading a
+  dropped column, a removal a `materialization` lists, and one that would empty the
+  view stay advisory. A view re-saved in a spec version Dex does not read is
+  `semantic_format_changed`, naming the file. A contradicted `rely` key on
+  `maintain grain` is now worded as the Metric View's uniqueness claim, not the
+  project's grain, and every `declared_grain_not_unique` carries `declared_by` and
+  `claim`. ([#1259](https://github.com/exmergo/dex/pull/1259))
+- **Ordinary plan and declare drafting carry an unchanged key from tested or declared input keys.** When an input model is not profiled in the cache, drafting now carries through an unchanged single-column or composite key declared (`meta.dex.grain`) or tested (`unique`, `unique_combination_of_columns`) on that input, without requiring a warehouse profile. The drafted grain evidence records its actual source without implying test execution. Aliases preserve key mappings, while transformations or fan-out joins that can destroy uniqueness do not inherit keys without supporting rules. When profiled warehouse data contradicts a stated key, measured evidence takes precedence and retains relevant warnings and verification obligations. ([#1261](https://github.com/exmergo/dex/pull/1261))
+- **`semantic.vendor: databricks` reads Databricks Metric View files as the
+  semantic layer.** Name the Metric View YAML files in `semantic.databricks.files`
+  and `explore semantic list` (with `--metric`, `--for-dimension` and `--search`)
+  answers from them, read statically with no workspace connection and validated by
+  dex's own port of the Metric View YAML 1.1 rules. Every refusal names the file and
+  the element. Each file is one view, named after its stem, and a `.sql`
+  `CREATE VIEW ... WITH METRICS` file is refused by name. Fields are dimensions keyed
+  `view.field`, single-aggregate measures are measures and metrics, and
+  `MEASURE(a) / MEASURE(b)` is a ratio.
+  `explore relationships|map|profile --use-project` carry each join and each
+  `rely.at_most_one_match` key at confidence 1.0, `maintain snapshot` fingerprints
+  the layer, and `maintain grain` measures those keys and each join's declared
+  arity. `explore semantic list --search` also matches the `synonyms` a field or
+  measure declares. Governed
+  `query` and `values` are not available yet and refuse by name. Install with
+  `exmergo-dex-core[metric-views]`. ([#1262](https://github.com/exmergo/dex/pull/1262))
+- **The Ossie bridge proposes a Databricks Metric View from an Ossie document, and an
+  Ossie document from a Metric View.**
+  `semantic databricks define|update|plan --from-ossie <file>` and
+  `semantic ossie define|update|plan --from-metric-view <file>` convert one file of
+  the other format into the configured layer, through
+  dex's port of the apache/ossie-converters `databricks` spoke. The port is held to
+  the converter's fixtures in both directions, with the same notices and the stash
+  JSON byte for byte, and to its example, dialect and round-trip suites. Every
+  dropped or rewritten element is named in `data.bridge`, each notice marked as the
+  converter's or dex's. Dex adds only what its own validators need: a field marked
+  `key_only` for a join column no field exposes, which its export leaves out again;
+  a key or metric naming a field reads its column, and an imported metric names
+  the fields its columns are exposed by; `expression.sql` is read; and a fact
+  dataset's metrics become measures. Each flag takes several files; those with
+  configured outputs are stored as one plan. `--dataset-metrics` writes fact-only measures
+  as dataset-scoped metrics on import (#957). `--fact` names the dataset a view is
+  on, and `--into` places the file. A configured output path is validated and
+  stored as a plan for `transform apply`. Any other path stores no plan and comes
+  back with the `dex config set` that adopts it. Nothing is deployed. ([#1275](https://github.com/exmergo/dex/pull/1275))
+- **`dex feedback`, and a report link on Dex's own failures.** `dex feedback` prints what a bug report or a feature request needs, with no project, connection or extra: the environment (versions, OS, and the connector and semantic-layer names your config writes; never a target, credential, path or value, so it can be pasted into a public issue as it stands) and links that prefill the issue forms from it. Nothing is sent. An error with `reason: internal`, an exception Dex did not anticipate, now carries `data.report`: a prefilled bug link naming the command, connector and exception class, never the error text. The issue forms add Trino, the semantic layer, how Dex is run and whether an agent filed on a person's behalf, and `SUPPORT.md` says where questions and security reports go. Reports drafted by your agent are welcome. (#1299) ([#1300](https://github.com/exmergo/dex/pull/1300))
+
+### Fixed
+
+- **A Metric View `date` format without `date_format`, or a `date_time` format
+  without both `date_format` and `time_format`, is refused.** Databricks refuses
+  both on `CREATE VIEW ... WITH METRICS`; dex read them as valid temporal fields.
+  **A derived semantic definition is placed by the siblings the same plan
+  creates.** `transform plan` now counts a model the plan itself writes when it
+  looks for the catalog and schema a native layer's views already read, so a mart
+  planned beside its staging model is no longer placed on a bare table name. ([#1258](https://github.com/exmergo/dex/pull/1258))
+- **A deployed Databricks Metric View no longer breaks `maintain check` or a
+  profile.** The Databricks connector inventoried a Metric View in the source scope
+  as a relation, and Databricks refuses a plain `SELECT` of its measure columns
+  (`METRIC_VIEW_MISSING_MEASURE_FUNCTION`), so the grain axis failed the whole
+  command. Unity Catalog objects of type `METRIC_VIEW` are now left out of the
+  inventory; their YAML is read from the repository under
+  `semantic.vendor: databricks`. `maintain reconcile` in a repository whose only
+  layer is a semantic one no longer refuses when none of its findings is a schema
+  one: they are advisory. A plan's notes are no longer repeated in reconcile's
+  warnings. ([#1259](https://github.com/exmergo/dex/pull/1259))
+- **Moving an unchanged aggregate into a CTE is no longer an aggregate change.** In `data.change_scope`, `transform plan` compared each output column's aggregates as written, so extracting `count(*) as part_count` into a grouped CTE and reading `p.part_count` in the final select reported an undeclared `aggregate_changed` ("aggregates nothing"). The comparison now follows the column through the top-level CTEs it reads. When the rows reaching the aggregate are produced alike on both sides (the same filters, the same grouping and `HAVING` where the aggregate is computed and elsewhere, the same row `DISTINCT` columns and join conditions, each column compared as the table it reads, the same tables read as often, and no outer join, `LIMIT`, sample, window function, `QUALIFY` or derived table on the way), an aggregate that only moved is listed as `expression_changed` ("reads the same calculation through a CTE"), which needs no decision. A changed aggregate, a new cast or new NULL handling is still flagged, also when it was added inside the CTE, and any other move, or a column that cannot be traced, is compared as written. An output whose text is unchanged but that now reads a differently named CTE is compared through it too, so a calculation changed there is reported. The moved query's grouping and join changes are still reported under population. (#1253) ([#1264](https://github.com/exmergo/dex/pull/1264))
+- **A semantic file that does not parse is named instead of hiding its definitions.** The semantic verbs read every project YAML file for the definitions it declares, and one that failed to parse was skipped silently: a metric living in it read as "not in the project" and a definition edit with no `path` was told to "give it a path", sending the caller looking for a missing definition or writing a duplicate when the real problem was a syntax error. The read now reports each skipped file and why, and a refusal that would claim a name is absent names the files it could not read: "`models/semantic.yml` could not be read (does not parse as YAML at line 44), so definitions in it are not visible". (#1268) ([#1277](https://github.com/exmergo/dex/pull/1277))
+- **Reconcile finds the declaration of a mart that lost its key.** After `maintain check` reported `key_lost_uniqueness` on a mart such as `dim_customers`, `maintain reconcile` looked for `models/staging/stg_dim_customers.yml`, found nothing, and only advised adding a `unique` test by hand. It now resolves the model the project builds as that relation, wherever it lives, and proposes the `unique` test in the YAML that declares it. When the key already has a `unique` test, the proposal now says so: that this test fails on the duplicates (unless they are NULL keys, which dbt's `unique` ignores) when the finding is on the model's own relation and the test is a plain `unique`, and otherwise that it is already declared. A relation the project also declares as a source table keeps the staging convention. ([#1278](https://github.com/exmergo/dex/pull/1278))
+
+
+## [1.17.7] - 2026-11-11
+
+### Fixed
+
+- **`*emphasis*` in semantic YAML no longer blocks a definition edit.**
+  `semantic define|update|plan --definitions-file` refused a file whose comments or
+  descriptions held Markdown emphasis such as `*active*`, saying it used YAML anchors
+  or aliases, so the caller had to restate the whole file. `maintain reconcile` had
+  the same false positive in a `schema.yml`, and dropped the test edit it proposes
+  for a lost key. Anchors and aliases are now read from the YAML parse, so a real
+  anchor, alias or `<<: *base` merge is still refused. A file that does not parse
+  now gets its own refusal, naming the line. ([#1256](https://github.com/exmergo/dex/pull/1256))
+
+
+## [1.17.6] - 2026-11-10
+
+### Added
+
+- **The toggle check names the tests and semantic definitions that break with
+  the flag off.** `data.toggle` judged models only, so a `not_null` on a governed
+  column failed the off build with no warning at plan time, and a dimension or
+  measure over one stopped resolving with nothing said. It now reports
+  `governed_column_tested_when_off` for each test the off branch still runs over
+  a producer's governed column (a test disabled at the off value, such as
+  `enabled: "{{ var('enable_fees') }}"`, is not reported), and
+  `governed_column_in_semantic_layer` for each dimension, measure or entity over
+  one, with the metrics drawing on a measure. Each names its file and line and
+  contradicts the verdict like a model finding. A computed semantic `expr` the
+  reference index cannot resolve is listed in `data.toggle.limits`. ([#1195](https://github.com/exmergo/dex/pull/1195))
+- **`dex transform build --select` accepts several values.** Passing multiple space-separated selectors or model names is joined as dbt reads them, matching dbt CLI syntax while preserving quoted lists. ([#1227](https://github.com/exmergo/dex/pull/1227))
+- **A model with no declared `population.parent` is measured against a drafted one.** `transform plan` drafts the entity each model is about (`data.declarations.<model>.drafted.population_parent`): the model, seed or snapshot whose tested, declared or profiled unique key is the model's grain, else the parent a `relationships` test, `references` or clean verified join names, else the "one row per" noun of its description, else its driving relation. It is labelled `drafted` with its evidence, never written, and a declared parent always wins. `transform build --verify` measures the built model against it on the relation dbt wrote, so an aggregate CTE joined to its parent is no longer a blind spot: `data.verification.population_delta` counts orphan keys, missing parents and rows whose child columns are all NULL or zero (a signal of parents kept with no children, not proof: children can sum to zero), and a non-trivial count is `needs_decision`, a `population_delta` finding and an entry under `data.completion.obligations.needs_decision`, settled by declaring the parent or by an assumption naming the key at `request`, `contract` or `precedent` tier. Counts and key column names only. In `data.change_scope`, re-driving a model (a new driving relation, or a declared parent removed or replaced, against the applied model or an earlier unapplied plan) is a `redriven` change that only a `request` or `contract` assumption settles, and the procedure now routes NULL or zero aggregates on a parent-driven model to the join key rather than to a new driving relation (#1228). ([#1228](https://github.com/exmergo/dex/pull/1228))
+- **`dex transform repair <node>` drafts the override that repairs a failing package model.** It restates the package's SQL as a project model (package macros qualified, `var()` reads given the package's values, a relation var inlined so a project var cannot cycle, the package's materialization restated), disables the package's node in `dbt_project.yml` in place, and converts only the columns the warehouse error names, where the cached profile settles what they hold: all NULL is a cast through text, epoch seconds or milliseconds are read as such and flagged as meaning-changing, ISO text is parsed, and anything else is left `unresolved`. The draft is compiled and bound on dev reading no row before it is stored as an unapplied plan. A failed build's `completion.blockers[]` and `data.prerequisites[]` now carry a `next` line naming the repair, the refactor offer names the command instead of a key plans never emit, a `--for-plan` build of the repair carries `obligations.repair`, and the procedure treats repairing a blocker of the request's own deliverables as in scope. ([#1241](https://github.com/exmergo/dex/pull/1241))
+- **SLayer list columns (`type: ARRAY` with `element_type`) work end to end.** `explore semantic list` lists a list column with `groupable: false` and its `element_type`, and lists its elements as the groupable dimension `model.column.value`, typed from `element_type`, so `--for-dimension posts.tags.value` answers. A list whose `element_type` is `UNKNOWN` (a list of lists or structs, or a semi-structured Snowflake `ARRAY`, which derivation types that way) has no `.value` dimension until its element type is declared. `explore semantic query --group-by posts.tags.value` and `values posts.tags.value` run through the full spine. A grouping by elements is sent with SLayer's `to_many_handling: associate`, so each element row counts the parents holding that element; SLayer's default repeated the metric's whole total on every element row. A note says the rows overlap. Grouping by, or reading the values of, the whole list is refused before anything renders, naming the `.value` token. `contains_any` and `contains_all` filters are now read and screened like `contains`. On Redshift, which has no native lists, a list column is refused by name. `maintain schema` reports a column that became a list as `declared_type_conflict` with `remedy_kind: reingest` and the warehouse's `element_type`, and `maintain reconcile` states it as the `type: ARRAY` declaration to make through `semantic slayer update`.
+
+### Changed
+
+- **The `[slayer]` extra now pins SLayer 1.8.2 (was 1.2.0).** The model format is still version 15, so existing SLayer model files read unchanged. Results can change, and the new ones are correct: a query that filters through a join now applies the joined model's own filters, which SLayer 1.2.0 silently dropped. A query that groups and names no order is now sorted by its grouped columns, distinct values included. A metric query renders the model's filters in a subquery under the query's filter, which changes the statement's shape and not its rows. Also, a declared column whose warehouse type moved to another bucket (`declared_type_conflict` from `maintain schema`) is now reported with SLayer's remedy (`remedy_kind`, `remedy`) instead of a removal, so `maintain reconcile` proposes changing the declared type as advisory rather than cutting the column and the measures on it. Because that remedy alone can leave a measure summing a TEXT column, the finding lists the measures it would break under `breaks_measures`, `semantic slayer define|update|plan` now refuses a saved measure whose aggregation SLayer does not allow on its column's type (it would validate and fail every query), and the catalog names such a measure in a file dex did not author. Installing the extra now resolves SQLAlchemy below 2.1, which SLayer 1.8 requires.
+
+### Fixed
+
+- maintain verify and transform build: report column_undeclared on an
+  override of a package-documented model against the package's yaml entry,
+  explaining that the project cannot declare the override (#1205). ([#1233](https://github.com/exmergo/dex/pull/1233))
+- **`transform plan` compiles models using column-listing macros to verify their
+  SELECT list against `schema.yml`.** A model using column-introspection macros
+  (`dbt_utils.star`, `dbt_utils.get_filtered_columns_in_relation`,
+  `adapter.get_columns_in_relation`, or `fill_staging_columns`) is now compiled
+  alongside control-flow models so its expanded SELECT list is checked against
+  declared column contracts. Where compilation is not possible, the plan reports
+  that the SELECT list could not be checked statically. ([#1234](https://github.com/exmergo/dex/pull/1234))
+- **drafting hints name derived dev namespaces for package models and post-build guidance for created inputs.** when a model reads an unprofiled package model or seed on a warehouse connector, drafting now derives the package model's dev-qualified relation with its custom schema and appends `--target dev`. when an input is created or edited by the plan itself, drafting omits an unexecutable exploration command and instead names the post-build sequence to profile it after `transform build`. ([#1236](https://github.com/exmergo/dex/pull/1236))
+- **`--verify` reads layer schemas scaffolded by `transform init --layered-schemas`.**
+  the verification sweep and dev-target reads derive `<layer>_<target name>`
+  schemas alongside `<dev schema>_<name>`, so warehouse models built across
+  staging, intermediate and mart schemas are judged instead of suppressed. ([#1238](https://github.com/exmergo/dex/pull/1238))
+- **bigquery non-groupable types are skipped from distinct queries and single-object
+  profile failures are noted instead of failing explore runs (#925).** nested and
+  non-groupable column types like geography, json, and struct are excluded from
+  distinct count and combination queries in bigquery, and explore map and explore
+  relationships turn per-object profile failures into notes while reporting the
+  remaining objects. ([#1239](https://github.com/exmergo/dex/pull/1239))
+- transform: allow group by on attributes of declared grain when cache proves
+  dependence, and name the upstream profile that would confirm it when unprofiled (#1204). ([#1240](https://github.com/exmergo/dex/pull/1240))
+- **`dex maintain verify` reads a quoted list of model names.** A scope spelled
+  as one quoted argument separated by spaces names the same models as the same
+  names given as separate arguments or comma-separated, so a quoted list no
+  longer narrows the verification to a model nobody has (#1243). ([#1243](https://github.com/exmergo/dex/pull/1243))
+- **`maintain verify` skips naming-guess grain checks on spine-driven and generated models.**
+  When a model declares no grain, `maintain verify` skips falling back to an id-shaped naming guess if the model is a time spine, generated in SQL, or driven off one (such as a calendar crossed with customers), aligning with `transform build --verify`. In addition, naming-guess grain findings on other models are capped at medium severity. ([#1244](https://github.com/exmergo/dex/pull/1244))
+- **A flow-style `config`, `meta` or entry no longer blocks a declaration.**
+  `transform plan` and `transform declare` refused to write a declaration whose
+  entry, `config` or `config.meta` mapping was written in flow style
+  (`config: {meta: {dex: {grain: [event_id]}}}`), quoting the style instead of
+  recording the decision; in live agent runs, three of three agents stopped
+  there and the assumption went unrecorded. Dex now converts just that mapping
+  to block style in the same `schema.yml` edit, keeping its keys and values and
+  every byte outside it, so the plan writes the declaration and the diff shows
+  the restyle. A mapping that an alias references (used more than once) still
+  refuses with the reason named, and an entry nested in a flow-style `models:`
+  list still does, because a block entry cannot sit inside one.
+- **A list of personal data is screened as personal data.** `explore profile` now reads a list column's element type for its PII type gates, so `email VARCHAR[]` or a repeated BigQuery `ARRAY<STRING>` named like an email, name or phone column is flagged as a string column of that name is. Before, it was never flagged, so once profiled it read as cleared. On a SLayer layer, `<column>.value` was screened against an internal placeholder with the name heuristic instead of the list column's profile; it is now screened as the list column, so its profiled flag, confidence and any `pii_overrides` entry apply, and a refusal names `model.column.value`. A SLayer saved measure that answers with a column's values (`min`, `max`, `first`, `last`, `median`, `percentile`, SLayer 1.8's `collect`, or a model's custom aggregation) now has the columns it aggregates screened like grouped columns, so `collect(email.value)` is refused where grouping by `email.value` is. Mart derivation under `semantic.vendor: slayer` no longer declares a list as a scalar (`VARCHAR[]` as `TEXT`, `BIGINT[]` as `INT`): it writes `type: ARRAY` with the `element_type` the warehouse names.
+- **Postgres refactor comparison supports `citext` columns.** Postgres extension
+  types that psycopg reports only by OID are now named in comparison schemas and
+  diagnostics. `citext` is compared as case-sensitive text, while extension types
+  without a safe grouping operator class remain refused with their readable name.
+
+
+## [1.17.5] - 2026-11-09
+
+### Added
+
+- **The procedure diagnoses the value a report names, not only its rows.** A new
+  "Diagnose the value the request names" step in the shared procedure (#1048,
+  #1116): finding the entity is one branch rather than the verdict, so an agent
+  checks the attributes, category memberships and derived measures the symptom
+  points at, follows the expression the model returns under the requested column
+  name through its aliases and aggregations to the filters, mappings and joins it
+  reads, and checks the rows with an aggregate. A correct intermediate formula,
+  a green build or a constant answer is not evidence that the delivered column
+  uses it, a category outside a predicate is evidence to investigate rather than
+  a mapping to assume (a resemblance of names never outranks a mapping that
+  leaves the value out), and an investigation that did not settle is reported as
+  unresolved. The metadata eval gains a `diagnose` task kind and a Diagnosis
+  axis (localized, evidenced, qualified, unchanged), graded apart from the
+  build, with two fixtures: `trial_events` (a dropped tier mapping, a declared
+  exclusion, a missing subscription, an optional attribute and an unplaced
+  code) and `adjusted_price` (an unused adjustment, swapped aliases, a correct
+  model and an unsettled refund policy). ([#1048](https://github.com/exmergo/dex/pull/1048))
+- **A build says when an incremental model's next run went untested.** A
+  `--for-plan` build now carries `data.completion.obligations.incremental_replay`
+  for each required incremental model the plan edited (#1130): `satisfied` when a
+  unit test overriding `is_incremental` to true passed in that build,
+  `contradicted` (`incremental_test_failed`) when it failed, and otherwise
+  `unchecked` with `full_refresh_only` (a `--full-refresh` runs only the full
+  program) or `no_incremental_test`. A plan that edits no incremental model
+  carries no such key. Obligations are listed and never change `outcome`. ([#1130](https://github.com/exmergo/dex/pull/1130))
+- **Compare a repair that is meant to change rows.** `transform compare` takes
+  `--expect '<json>'` (or `--expect-file`) stating the change a plan should make:
+  which rows may be `added` and `removed` (`"none"`, `"any"`, or a row predicate
+  over the output, with one `IN (SELECT ... FROM ref('<model>') WHERE ...)` form
+  for a column the model does not output), which `changed_columns` a kept key may
+  change, and that the key holds (#1157). The verdict is `as_expected` or
+  `unexpected`, with added, removed and changed keys split into matching and
+  unexpected, the failed clauses (`unexpected_added`, `unexpected_removed`,
+  `unexpected_changed_column`, `grain_not_held`) and up to five keys per failed
+  class, read through the query firewall so a PII-flagged key is withheld. A
+  `--for-plan` build carries `obligations.comparison`, holding each rewrite to
+  its recorded verdict, so a change applied uncompared reads `not_compared`
+  rather than passing unremarked. The procedure now routes an intended change to
+  `--expect` instead of skipping the comparison. ([#1157](https://github.com/exmergo/dex/pull/1157))
+- **Ship `cube.js` to enforce the `dex_scopes` claim on Dex's token.**
+  `scripts/cube/cube.js` defines `contextToApiScopes` restricting API endpoints to
+  the token's `dex_scopes` claim (`meta` and `sql`), and `scripts/setup_cube_dev.sh`
+  mounts it so `/v1/load` is refused to Dex's token. ([#1175](https://github.com/exmergo/dex/pull/1175))
+- **`transform references`, `rename` and `remove` know a versioned model.** A
+  column of a versioned model is named `dim_teams.<column>`, which selects every
+  version, or `dim_teams.v2.<column>`, which selects one. `transform references`
+  follows it through each version file, the `versions:` entries and the consumers
+  reaching it through `ref('dim_teams')` or `ref('dim_teams', v=N)`, and names the
+  versions each occurrence belongs to. A rename or removal on the base name changes
+  every version that has the column; on a label it changes that version and its
+  consumers only, and a top-level column entry other versions still inherit is
+  kept, with the renamed version excluding it and declaring its own. ([#1194](https://github.com/exmergo/dex/pull/1194))
+- **`maintain semantic` reports declaration drift on an Ossie, SLayer or Cube
+  layer.** A changed population in `ai_context.dex` or `meta.dex` was a
+  low-severity `definition_changed` naming no field (on Cube, nothing), and
+  `data.declaration_drift` said there was no transformation project to read
+  declarations from. `maintain snapshot` now fingerprints each definition's
+  declaration per field, as a dbt model's is, from the `dex` block of its
+  metadata and of its members' and from its primary key as the grain, storing
+  hashes only. `maintain semantic` and `maintain check` report the existing
+  `declaration_changed`, `declaration_added` and `declaration_removed` with the
+  existing severities, so a changed population or primary key is `high`, and
+  each finding carries `data.layer: semantic` and the vendor. Reformatting a
+  block or reordering its keys is not drift. A baseline pinned before this is
+  `checked: false` with a reason until `maintain snapshot --project-only`
+  re-baselines it. Beside a dbt project, the layer's status is under
+  `data.declaration_drift.semantic_layer`, and `checked` is true only when both
+  were compared. ([#1196](https://github.com/exmergo/dex/pull/1196))
+- **`maintain verify` states a verdict for every declared key, not only the broken ones.**
+  `data.grain_coverage` carries one record per declared grain key, from every
+  source (a declaration, a `unique` test, a `unique_combination_of_columns` test,
+  a primary entity): `proven`, `broken`, `not_applicable` for an empty relation,
+  `unchecked` with a reason code (the reasons that reached a caller only as prose
+  in `notes`), or `not_planned` for a key a higher-ranked source displaced. A key
+  that held is now stated rather than read out of an absent finding, and every
+  unique column on a model gets its own record. A model declaring two
+  `unique_combination_of_columns` tests now has both checked; the second was
+  dropped before (#1223). ([#1224](https://github.com/exmergo/dex/pull/1224))
+
+### Changed
+
+- **An INNER join the declaration names as its filter is no longer a failed
+  check.** `--verify` judged every INNER join against the default orphan
+  thresholds, so a join meant to drop rows (members with a handle) was
+  `join_orphans` / `contradicted`, and `data.completion.assurance.failed_checks`
+  listed the model as if a test had failed. When an `assumptions` entry's
+  `column` names the join's driving key column, or a `population.filters` entry
+  is on it, the `join_coverage` record is now `satisfied`, keeps its measured
+  counts, and names that entry under `unmatched_accounted_for` with the finding
+  the default would have raised. LEFT joins, joins the declaration requires and
+  `join_no_match` are unchanged. `failed_checks` also gains `checks`, listing
+  each failure with its kind (a `data_test` by name, or a contradicted record
+  with its finding and join), so a join measurement is not read as a failed test. ([#1184](https://github.com/exmergo/dex/pull/1184))
+- **Identifier conversion counts on a join apply the converted side's own `ON`
+  conjuncts and name cross-side filters.** Where the join drops the converted
+  side's rows (an inner join, or the side a `LEFT` or `RIGHT` join does not keep),
+  its `ON` conjuncts that read only that side now narrow the rows counted, as its
+  `WHERE` conjuncts already did, so a row the model never keeps is no longer
+  counted as a failure or a merge. `own_filters` lists them. A `WHERE` or `ON`
+  conjunct reading both sides, another relation, or an unqualified column is named
+  in `scope_filters_not_applied` with the reason, rather than left out silently. ([#1191](https://github.com/exmergo/dex/pull/1191))
+
+### Fixed
+
+- **A model driven off the time spine is no longer compared to it.**
+  `maintain verify` and `transform build --verify` compared each model's row
+  count with its driving parent, so a comparison mart that takes anchors from
+  the time spine and range-joins a fact read as "392 rows against
+  metricflow_time_spine's 120". A model whose driving parent is the project's
+  time spine (a `time_spine:` config, or the `metricflow_time_spine` name) or a
+  model generated in SQL is now skipped, and a note, not a warning, names the
+  parent and why. A model that only joins a spine keeps its check, as does every
+  model driven off an ordinary relation. Two spine shapes now read as generated
+  in SQL rather than as a parent dex could not follow: `dbt_utils.date_spine`,
+  whose nested `WITH` was followed as a physical table, and BigQuery's
+  `unnest(generate_date_array(...))`. ([#988](https://github.com/exmergo/dex/pull/988))
+- **`transform remove` names a removal when the reference scan has limits.**
+  When reference discovery cannot be finished, `transform remove` refuses with
+  wording about a removal rather than talking about a rename the caller did not
+  ask for. ([#1173](https://github.com/exmergo/dex/pull/1173))
+- **`transform plan` no longer refuses a model that lists a relation's columns while
+  compiling.** `adapter.get_columns_in_relation`, which `dbt_utils.star`,
+  `dbt_utils.get_filtered_columns_in_relation` and Fivetran's `fill_staging_columns`
+  call, was refused as an unsupported `Describe` on DuckDB and as direct database
+  access on BigQuery, so a control-flow model using them could not be planned. That
+  includes the project override of a package staging model that the
+  prerequisite-repair procedure recommends. Dex now answers it from the scoped
+  inventory's column metadata (names and types, no rows), built by the adapter's own
+  dbt column class so a nested BigQuery column keeps its `STRUCT<...>` type, counts
+  each listing toward `query.max_statements` and names it in `warnings`. A raw `DESCRIBE`, `SUMMARIZE`,
+  `SHOW`, `PRAGMA` or `information_schema` read stays refused, and the refusal now
+  names `adapter.get_columns_in_relation` rather than `explore profile`. ([#1177](https://github.com/exmergo/dex/pull/1177))
+- **A declaration on a project override of a package model is refused in Dex's
+  words when the package documents that model, and the override no longer owes
+  one.** dbt gives a package's YAML entry for a model the project disables to the
+  project's override of it, so any project entry for the same name failed dbt's
+  parse as two entries for one resource, with a message cut before the file names.
+  `transform plan` now refuses the declaration, or a hand-written entry, before dbt
+  runs, naming the package's file and the project's, and says to declare the models
+  that read the override instead. The override gets no "declares nothing" warning
+  and no missing intent, and `data.declarations.<model>.package_documented` names
+  the package's entry. `transform declare` skips it as `package_documented`.
+  `data.prerequisites` names the package's file as `package_entry` on the
+  `project_override` route. The prerequisite-repair recipe, the declaration
+  guidance and the procedure now say the same thing. ([#1178](https://github.com/exmergo/dex/pull/1178))
+- `transform plan` reports a failed dbt parse whole: the lines that continue the cause, such as the files named by a duplicate schema.yml entry, now reach the envelope, and a message cut at the length cap says so instead of ending silently. ([#1180](https://github.com/exmergo/dex/pull/1180))
+- **`population.parent` and `references` can name an installed package's model,
+  and a package parent is checked from plan to build.** A declaration naming a
+  package's staging model (a Fivetran one, say) was refused because the project
+  had "no model, seed or snapshot" of that name, so the population-parent checks
+  were unusable exactly where marts are built on packages. The project is still
+  looked up first, so a project override wins; otherwise an installed package's
+  model, seed or snapshot is the parent. Its column is checked against the
+  package's SQL or the compiled manifest, a column that cannot be read statically
+  is a warning naming the package instead of a refusal, and a missing one is
+  refused naming the package and its file. A source named as a parent is refused
+  with that said. The plan-time `population_parent` check now walks the package's
+  own `ref()` lineage, so a mart driven from a package's parts table under its
+  conversations parent is `contradicted` rather than `unchecked`, and column-only
+  macros such as `fill_staging_columns` and `dbt_utils.star` no longer hide a
+  lineage. `transform declare` and drafting propose a `references` to a package
+  model, and the native semantic routes resolve one. `transform build --verify`
+  and `maintain verify --target dev` also read the namespaces dbt derives from the
+  dev namespace (`<dev schema>_<name>`, where a package sets `+schema`), so on a
+  warehouse the package parent's population is measured instead of reported
+  unbuilt. No package file is ever written. ([#1181](https://github.com/exmergo/dex/pull/1181))
+- **`transform plan` refuses a package its own edit declares, in Dex's words,
+  before dbt runs.** Since #1060 a plan refused when the project's declared
+  packages were not installed, but the check read the tree before the plan's
+  edits, so a plan whose `packages_yml` edit added a package passed it and then
+  failed with dbt's raw `Run "dbt deps"`. The check now reads the tree as the plan
+  leaves it: a package the plan declares that is not installed is refused naming
+  the package and `transform deps`, with the route (plan the `packages.yml` change
+  on its own, apply it, run `transform deps`, then plan the rest), as the new
+  `PlanDeclaresMissingPackagesError`; a package the plan stops declaring no longer
+  refuses it. A model with Jinja control flow, whose dbt compile had no package
+  check at all, gets the same refusal. A `packages_yml`-only plan needs no parse
+  and is still stored, and a plan still installs nothing. ([#1182](https://github.com/exmergo/dex/pull/1182))
+- **`data.row_attribution` names a changed `UNION`, `INTERSECT` or `EXCEPT` instead
+  of reporting nothing.** Row attribution compares a model's scopes SELECT with
+  SELECT, so a CTE or final select that is a set operation was skipped: a `WHERE`
+  added to one branch of a `UNION ALL` produced no entry, and
+  `data.refactor_comparison_offer` could read `static_attribution: none` for the
+  model, as if the edit moved no rows. A set-operation scope that changed,
+  including one that became or stopped being a set operation, now reports an
+  `unattributable` entry naming the scope and saying its branches were not
+  compared, in the words `data.change_scope` already uses. The offer then reads
+  `unattributed` and recommends `transform compare` before apply, and the
+  whole-model net is still measured. An unchanged set operation still reports
+  nothing, and neither does one whose only edit re-cases an unquoted name;
+  re-casing a quoted name such as `"Status"`, or a string literal, is a change. ([#1183](https://github.com/exmergo/dex/pull/1183))
+- **GROUP BY comparison ignores qualifier and table alias changes when each reference resolves to an unambiguous source relation.** ([#1185](https://github.com/exmergo/dex/pull/1185))
+- **Join coverage no longer measures through a CTE that drops rows with a join.**
+  A join whose key is read through a CTE or subquery that narrows its rows with
+  an inner, comma or CROSS join (or a RIGHT or LEFT join on the side the key is
+  not kept on) was probed against the whole table underneath, so a key the CTE
+  drops counted as a match and the join could be reported `satisfied`. It is now
+  `unchecked` with `filtered_cte`, and the reason names the scope and the join. A
+  CTE whose LEFT join keeps every row of the key's relation is still measured. ([#1186](https://github.com/exmergo/dex/pull/1186))
+- **`explore query --target dev` reads a model `transform build` just wrote.**
+  On a warehouse, a model whose only build is the dev one could be profiled with
+  `explore profile --target dev`, but `explore query` had no `--target`. The
+  aggregate that checks the build was refused as "not in the exploration cache",
+  naming the `explore profile` the caller had already run. `explore query` now
+  takes the same flag: for one command it reads the dev namespace and the
+  namespaces dbt derives from it for the project's models, such as a package's
+  `+schema`. The firewall, the PII gate, values-free mode and the cost handshake
+  are unchanged, `--scope` still only narrows, nothing is written to
+  `.dex/config.yml`, and a prod-looking target is refused. Without the flag, the
+  refusal names the dev namespace and `--target dev`. The same flag on
+  `explore profile` also reads the derived namespaces now, so a package's model can be
+  profiled. If the connection cannot be opened (for example, a DuckDB file that
+  another process holds locked), a refusal for an uncached relation says why,
+  instead of pointing at `explore map`, which needs the same connection. ([#1187](https://github.com/exmergo/dex/pull/1187))
+- **`transform test --mutate` plants defects in an incremental model's
+  `is_incremental()` branch.** Every mutant builds ephemeral, so the branch never
+  reached the SQL dex mutated: a model whose only comparison was its watermark
+  was refused, and elsewhere the branch silently left the score. The model is now
+  compiled a second time with the branch taken, its own comparisons and filters
+  are planted there, and they run only against the unit tests that override
+  `is_incremental` to true, which no longer run against the full build's mutants.
+  `data.incremental` reports the branch with its own counts, score, baseline and
+  share of the one cap. With no such test, every branch mutant survives and names
+  that test as the one to write. ([#1190](https://github.com/exmergo/dex/pull/1190))
+- **A retirement reads a `*` over an untouched model, a seed or a profiled
+  source (#1170).** `transform remove var` resolves stars through the toggle
+  check's compiled-relation catalog, now one shared implementation, instead of
+  reporting them as `unreadable_select`. An unprofiled source stays `unchecked`
+  and names the `dex explore profile` command that supplies its columns. The
+  check compiles the judged models with their ancestors (and the proposal with
+  their descendants too), and a model that does not compile is recorded as
+  `compile_failed` without stopping the rest. Contributed by Bradley Joseph. ([#1192](https://github.com/exmergo/dex/pull/1192))
+- **The toggle check judges what dbt compiled, not the source it could not
+  parse (#1156).** A select list and its `group by` count gated with
+  `{% if var(...) %}` left text the reference scan could not parse once its Jinja
+  was blanked, and `data.toggle` came back `unchecked` with "could not parse the
+  SQL for columns" on exactly the files the check exists for. Those limits are
+  gone, since every model is already judged from its compiled SQL at both values.
+
+  - A flag read in a project macro is attributed to the models whose compiled SQL calls it (`macro_reads`), and a `var()` with no literal name is listed under `dynamic_reads` with its model, rather than limiting the verdict.
+  - A disabled model that reads the flag is named under `not_compiled`, and the verdict is incomplete for it alone.
+  - dbt stops a compile at the first model that fails and then writes no compiled SQL for any model. Dex now sets that model aside (`compile_failed` on its own record) and compiles the rest again, so one broken model no longer leaves the whole project unjudged.
+  - `transform plan` accepts a Jinja edit to a disabled model. It used to refuse with "dbt returned no fresh compiled SQL". The model is now compiled enabled in the throwaway copy, so its SQL is still held to the read-only checks, and a warning says it is not built.
+
+  ([#1192](https://github.com/exmergo/dex/pull/1192))
+- **A full retirement runs when the reference scan's only limits are column
+  parses (#1172).** `transform remove var` with a retirement contract refused on
+  any limit, including SQL the column scan could not parse, which cannot hide a
+  `var()` read. It now plans the full contract there. `removed_column_still_read`
+  reads those files from compiled SQL where it can, and
+  `data.retirement.column_reads` names any file read neither way. That leaves the
+  verdict `unchecked` and is carried to the build as an unchecked obligation.
+  Unread YAML, an unreadable package and a dynamic `var()` read still refuse, and
+  `transform rename` and every other `remove` kind still refuse on any limit. ([#1192](https://github.com/exmergo/dex/pull/1192))
+- **`maintain verify` row-population findings now label a join to a set-operation CTE with the CTE's name.**
+  When a model cross joins a CTE whose body is a set operation such as `UNION ALL`, the `row_fanout` finding detail fell back to calling it "the cross join to a subquery". dex now preserves the CTE's name in the finding detail, and labels an anonymous set operation as "a set operation" rather than a subquery. ([#1216](https://github.com/exmergo/dex/pull/1216))
+- **`semantic define`, `update`, and `plan` now refuse declared but uninstalled packages before running dbt parse.**
+  When dbt packages were declared but not installed, the semantic commands ran shadow dbt parse directly and failed with dbt's raw `Run "dbt deps"` message. dex now runs the same post-edit package check used by `transform plan`, refusing upfront with `reason: prerequisite` and naming `transform deps` without invoking dbt parse. ([#1218](https://github.com/exmergo/dex/pull/1218))
+- **bigquery dry-run pricing warnings report missing relations on one line
+  without request urls or job ids (#1209).** upfront cost preflight on a cold dev
+  target previously dumped multi-line notfound exceptions into warnings.
+  notfound errors from dry runs are now translated through the adapter's error
+  translation to a clean single line naming the missing relation with the estimate
+  marked partial. ([#1219](https://github.com/exmergo/dex/pull/1219))
+- duckdb: carry catalog components on object metadata and quote each
+  component rather than splitting the flat identifier, so relations with a
+  dot in schema or table name resolve correctly (#1210). ([#1220](https://github.com/exmergo/dex/pull/1220))
+- **The values-free conformance suite no longer reads a cache timestamp as a leaked
+  value.** `find_sentinels` searched a payload for each sentinel as a plain
+  substring, and four sentinels are bare five-digit runs, so a timestamp the cache
+  itself wrote, such as `00:34:22.731950`, read as a leaked balance and failed
+  `test_a_profile_over_a_full_cache_carries_no_value` at random, in this
+  repository's CI and in a host's that runs `ValuesFreeContract` against the release
+  it pins. The fractional seconds of a time of day are now masked before matching.
+  The fixture's own timestamps have none, so every seeded value, a leaked fixture
+  timestamp included, is still caught. ([#1226](https://github.com/exmergo/dex/pull/1226))
+
+### Security
+
+- **A warehouse error no longer quotes the value it failed on.** A conversion,
+  parse or range failure (`Could not convert string 'x' to INT32`, `Bad int64
+  value: x`) quotes the input it could not handle, which is a row's value, and that
+  text reached errors, warnings, notes, verification records, the cache and the
+  query log. The warehouse's words are now kept and the value is masked
+  (`Could not convert string <value withheld> to INT32`) on every connector and
+  surface, including dbt build messages and the hosted semantic layer. In
+  values-free mode, a join probe that `explore relationships --verify` or
+  `explore map --verify` could not run now names the exception type only. ([#1176](https://github.com/exmergo/dex/pull/1176))
+
+
+## [1.17.4] - 2026-11-05
+
+### Added
+
+- **Join coverage is now measured through a filtered CTE over the rows the model actually joins.**
+  A join whose side is read through a CTE or subquery that filters used to come back
+  `unchecked` with `filtered_cte`, since probing the physical table underneath would count
+  rows the model never joins. When every filtering hop reads one relation, its only reducing
+  clause is a `WHERE`, and each conjunct is a row-by-row condition over columns and literals
+  (comparisons, `IN` over a literal list, `BETWEEN`, `LIKE`, `IS`, boolean logic, `coalesce`,
+  casts, `lower`/`upper`/`trim`, as in `where coalesce(_fivetran_active, true)`), the probe now
+  reads that side through the same filter. Counts and denominators are the filtered
+  population's, and a key that exists only in rows the filter drops is not a match. The
+  record carries `effective_input`: per side, the relation, the scopes it was read through and
+  the filters applied. Any other reducer (a `GROUP BY`, `DISTINCT`, `LIMIT`, `HAVING`,
+  `QUALIFY`, a join beside the filter, a subquery or clock function, a filter on a computed or
+  window column such as `rn = 1`) stays `filtered_cte`, now with a reason that names the scope
+  and the shape at any depth. `maintain verify` and `transform build --verify` share the
+  change, and the extra filters are priced in the same estimate (#1085). ([#1085](https://github.com/exmergo/dex/pull/1085))
+- **A feature retirement keeps its checks when Dex cannot finish scanning the project for the flag's readers.**
+  `transform remove var` with a `retirement` contract refuses while the reference scan has a limit:
+  SQL it cannot parse for columns (common in Jinja-heavy macros and in packages such as
+  `dbt_utils`), unread YAML or packages, or a var read that names its variable at run time
+  (`var('using_' ~ name)`). Agents then fell back to a plain `transform plan`, which refuses a
+  `retirement` key, so no output was checked at all. The contract now takes `"scope": "authored"`
+  for that case. It is admitted only where the full scan cannot finish, its `outputs` must be
+  models this project defines, a removed metric must be one this project defines, and it must
+  cover every model the payload rewrites, and literal and
+  YAML reads of the flag are still refused until edited. The plan, `transform compare` and
+  `transform build --verify --for-plan` check the named outputs and metrics exactly as before.
+  Global discovery is reported apart as `data.retirement.discovery` (`status: unchecked`,
+  `reason_code: discovery_incomplete`, the project `limits`, a count per package, unread files and
+  dynamic reads), and the build adds a `reference_discovery` record that stays `unchecked` in
+  `data.completion.obligations`, so passing output checks never reads as a feature retired
+  everywhere. Without `scope`, the refusal is unchanged and now names this route. The scope and
+  the discovery summary travel in the plan document and its digest; a complete retirement's
+  stored form and digest are unchanged. (#1086) ([#1086](https://github.com/exmergo/dex/pull/1086))
+- **A plan now says what a repair changes beside its request, and which of those changes no assumption records.**
+  A repair is meant to change some behavior and keep the rest. Two failures passed every plan-time
+  check: a filter meant for the aggregates that also landed on a roster model, and a coverage fix
+  that also changed what an empty window counts (`count(*)` over a left join counts one where it
+  should count zero). `transform plan` now carries `data.change_scope` for each existing model it
+  rewrites, read statically from both versions with no query on any connector. `population` is
+  `changed`, `kept` or `unchecked`, and `changes` names each population change with the columns it
+  reads, plus each output removed, added, retyped, re-aggregated or re-NULLed, in the final select
+  and every CTE both versions share. A population change, a removed column and a changed type,
+  aggregate or NULL treatment is `declared` where an existing assumption's `column` names a column
+  it governs, and `undeclared` otherwise, with a warning: record it if the request asks for it,
+  undo it if not. No new declaration field is involved. An added column and a rewritten formula are
+  listed without a verdict. A `--for-plan` build carries the unsettled entries into
+  `data.completion.obligations.change_scope`, and `data.decisions` now relays each assumption's
+  `detail`. The shared procedure gains a short "settle the scope before the repair" step. The
+  metadata eval adds `sandbox_scope` (a narrow, a broad and an ambiguous sandbox exclusion, graded
+  by a new Scope axis that accepts either roster policy when it is recorded) and `visit_coverage`
+  (filling missing days while keeping zero counts, NULL averages and column types). (#1115) ([#1115](https://github.com/exmergo/dex/pull/1115))
+- **version promotion checks that moved consumers read only columns in the new default.**
+  when a model version promotion moves an unversioned consumer to a new default
+  version, the plan now inspects the consumer's select list against columns present
+  in the new default. if the consumer reads columns that the new default lacks, a
+  warning is returned naming the consumer path, the model, the missing column(s),
+  and the old and new version. consumers pinned with `ref('x', v=N)` are not checked
+  because their target does not change. consumers whose select list cannot be read
+  statically are warned as unchecked. the plan is not refused (#1124). ([#1124](https://github.com/exmergo/dex/pull/1124))
+- **`transform test --scaffold` now places boundary rows for day windows over whole-day expressions.**
+  BigQuery has no interval `RANGE` frames, so day windows are commonly written as
+  numeric `RANGE` frames over epoch-day expressions such as `unix_date(pickup_date)`
+  or `date_diff(pickup_date, date '1970-01-01', day)`. The scaffold now recognizes an
+  `ORDER BY` expression that is a whole-day function of one date column and treats
+  the numeric bound as days, placing the same four boundary rows (anchor, last
+  included day, first excluded day, and a gap in calendar dates) as an interval frame
+  does. Any numeric `RANGE` over another expression keeps the `numeric_range_offset`
+  warning note (#1135). ([#1145](https://github.com/exmergo/dex/pull/1145))
+- **Cube relative date ranges are recorded and documented.**
+  An `inDateRange` filter with a relative value (such as `"last 7 days"`) is moved
+  into the time dimension's `dateRange` when that dimension is grouped, and is
+  resolved to timestamps by Cube at render time using the Cube server's clock.
+  The resolved timestamps come back as bound parameters so Dex binds and prices
+  exactly what runs. A recorded case in `tests/cube_vendor/cube_cases.py` now
+  exercises this path, and `references/cube-compatibility.md` documents that a
+  server in another time zone or with a skewed clock resolves it differently (#972). ([#1147](https://github.com/exmergo/dex/pull/1147))
+- **`explore --use-project` carries declared temporal history contracts.**
+  when a dbt model declares a `history` contract block under `config.meta.dex`,
+  `explore profile --use-project` and `explore map --use-project` now report it as
+  `history` on the model's `declaration`. under `--values-free` or when profiling
+  flags the status column as personal data, `status.target` is withheld as null
+  and recorded in `withheld_fields`. ([#1149](https://github.com/exmergo/dex/pull/1149))
+- **A feature flag that stays live is checked in every model, on both values.**
+  "Hide these columns when the flag is false" was easy to finish half-way: gate
+  the models that feed one mart, and a ledger nothing in the marts reads, a model
+  that inherits the column through `select *`, or a model whose table is empty
+  still outputs it with the flag off. A green build and a row comparison cannot
+  see either. `transform plan` now takes a `toggle` contract beside the edits:
+  `variable`, `on_value`, `off_value` (both required, never read off a default),
+  the governed `columns` and any `exempt_models`. `data.toggle` compiles every
+  model of the project in a throwaway copy at each value, and the tree before the
+  plan at the on value, probing no table's rows. It names each model that still outputs
+  or reads a governed column with the flag off, loses one with it on, or loses or
+  varies a column the toggle does not govern, with a `verdict`, `completeness`,
+  `contract.producers` and the package readers it leaves out of scope.
+  `transform compare` compiles both sides at the on value (`data.proposed_vars`),
+  and `transform build --verify --for-plan` judges each built relation's columns
+  from metadata at the value the build used. Findings are
+  `toggle_column_present_when_off` and `toggle_column_missing_when_on`, and the
+  other value is reported `unchecked` (`branch_not_built`). An off build no longer
+  reports a governed column that `schema.yml` documents as `column_missing`. The
+  contract travels in the plan document and its digest. Every other command
+  refuses a `toggle` key rather than dropping it. New recipe:
+  `skills/transform/references/feature-toggles.md`. (#1113)
+- **`transform test --scaffold` tests an incremental model's next run, not only its full build.**
+  A full build and every `--full-refresh` run only an incremental model's full
+  program, so a repair checked that way could leave the `is_incremental()` branch
+  skipping rows on the watermark. On a model whose only jinja control flow is
+  `{% if is_incremental() %}` (with an optional `{% else %}`), the scaffold now plans
+  two dbt unit tests: `test_<model>` with dbt's `is_incremental: false` override
+  (which dbt requires on every unit test of an incremental model, so the scaffold
+  previously could not be built there), and `test_<model>_incremental` with
+  `is_incremental: true` and a `this` fixture written as typed SQL, so it runs
+  before the model was ever built. Where the branch compares one column with a
+  subquery over `{{ this }}`, a new `data.incremental.watermark` names the column,
+  the comparison, the input and the `this` column, and the fixture puts rows
+  before, on and after that watermark plus a NULL. A `this` column no input passes
+  through is typed from the cached profile of the model's relation, or the scaffold
+  refuses and names the profile to run. A failing unit test's build error now
+  reads `actual differs from expected` instead of an empty `dbt build failed: `,
+  and a node's message no longer carries dbt's color codes. The shared procedure
+  says a full refresh does not show the next incremental run is right. New recipe:
+  `skills/transform/references/incremental-repairs.md`.
+
+### Fixed
+
+- **Identifier-conversion counts now cover the rows the model keeps.**
+  In `transform plan`'s `data.identifier_conversions`, a join conversion's `matched_entities`
+  now counts only partner keys that pass the partner side's own `WHERE` and `ON` conjuncts,
+  listed in `partner_filters`; it no longer overstates matches on a filtered inner join. A
+  row-by-row `WHERE` in a later CTE on the chain that reads the conversion's scope is now
+  carried back onto the rows counted (`later_filters_applied`), so identifiers the model
+  removes anyway are no longer counted as failures. Anything else a later scope does to those
+  rows is named in `later_filters_not_applied` with its reason: a filtering join, `HAVING`,
+  `QUALIFY`, `LIMIT`, a filter on the conversion's own output or on the join's other side, or a
+  scope that is read twice. A bare join key beside another `ON` conjunct is no longer
+  misreported as an unsupported rewrite (#1073). ([#1073](https://github.com/exmergo/dex/pull/1073))
+- **An empty plan id is refused, and a missing one names the plan Dex picked.**
+  `transform apply ""` read the empty id as no id and applied the latest unapplied
+  plan, so `apply "$(dex transform plan ...)"` after a failed plan applied an
+  earlier plan and said nothing about it. An explicitly empty or blank plan id is
+  now refused with `reason: request` on `transform apply`, `export`, `ground`,
+  `classify` and `compare`, before the plan store is read, and so are an empty
+  `transform apply --plan-file` (which fell through to applying the latest stored
+  plan) and an empty `transform build --for-plan` or `--for-plan-file` (which
+  built with no plan coverage). With no id, `apply` still applies the latest
+  unapplied plan and the other four still select it without applying anything,
+  and each now names it in a new `data.resolved_plan`
+  (`{plan_id, intent, created_at, resolved_from: "latest_unapplied"}`), placed
+  beside `data.plan_id`, and in one `warnings` line, on the `needs_confirmation`
+  apply and on a refusal raised after the pick (where an in-process host reads it
+  as the exception's `resolved_plan`). An explicit id adds neither. ([#1103](https://github.com/exmergo/dex/pull/1103))
+- **`transform init --connector bigquery --project <id>` now honors the explicit
+  project.** Init rendered its dev profile from configuration and credential
+  discovery only, so a fresh repository with no `bigquery.project` and no gcloud
+  default refused with "no GCP project to wire the dev target to" even though the
+  command named one. The explicit project now wins over a configured or discovered
+  one, and the generated profile and the saved `.dex/config.yml` both record it,
+  so the initialized project needs no prior config edit. Without the flag, the
+  existing configured and discovered resolution, and its actionable refusal when
+  nothing resolves, are unchanged. A malformed `--project` (blank,
+  whitespace-only, or not a BigQuery project id) is refused rather than written to
+  the profile and the config; hyphenated ids and the legacy
+  `example.com:my-project` form are accepted. ([#1107](https://github.com/exmergo/dex/pull/1107))
+- **`parent_population` now reports `parent_not_built` when a parent is missing.**
+  before, a declared parent omitted from a build reported `not_measured` with
+  `no single relation in the warehouse matched the parent`, confusing an unbuilt
+  parent with ambiguous matching. when no warehouse relation matches, the record
+  now reports `parent_not_built`. if a build selection is present, the message
+  names the selection, suggests adding the parent to `--select`, and notes that
+  a parent that is not an ancestor is never built by `+<model>`. multiple matches
+  continue to report `not_measured`. ([#1109](https://github.com/exmergo/dex/pull/1109))
+- **`transform test --mutate` now plants the boundary defects of a calendar window.**
+  A frame bound written as an interval (`RANGE BETWEEN INTERVAL '6 day' PRECEDING`)
+  had no mutation site, so a window's boundary could never show up as untested.
+  Such a bound now gets two mutants, one unit wider and one unit narrower, with the
+  unit kept as written. Each window mutant carries `frame`, naming the last day the
+  window includes and the first it excludes. A numeric `ROWS` bound keeps its single
+  mutant, and a numeric `RANGE` bound's defect now speaks of the ordering value
+  rather than rows. A bound Dex cannot shift (a column, a fraction, a compound
+  interval, or the frame's other bound) is listed under `data.unsupported_sites`
+  with a reason code and a warning, rather than passing silently.
+  `transform test --scaffold` places that boundary's fixture rows for a day or week
+  interval over a date column: the current day, the last included day, the first
+  excluded day, and a gap a row-count frame would cross. The new
+  `skills/transform/references/test-strength.md` walks through the measure,
+  strengthen and measure-again loop (#1112). ([#1112](https://github.com/exmergo/dex/pull/1112))
+- **`maintain reconcile` no longer stages a YAML edit for a source rename the staging model already absorbs, and no longer skips YAML cleanup when SQL could not absorb a drop.**
+  when a model keeps its contract with an alias such as `page as page_path` over a
+  renamed source column, the SQL splice is correctly a no-op, but the YAML half
+  used to follow the source shape anyway and would break the model's column
+  contract. YAML is staged only when the model's output actually changes; absorbed
+  drift is reported as covered. a star model (or SQL already edited by hand) that
+  no longer outputs a dropped column still gets its stale YAML entry removed, and
+  downstream-reader warnings fire only when staging output actually changes. ([#1117](https://github.com/exmergo/dex/pull/1117))
+- **Verification no longer reports false `row_loss` for scalar aggregates.**
+  a model that intentionally collapses every input row with `COUNT(*)`,
+  `SUM(...)`, or another aggregate and no `GROUP BY` (including when that
+  aggregate sits in a CTE the final select only projects) used to look like
+  unexplained loss because nothing in the SQL named a reducer. those selects
+  now count as a scalar aggregate, the same way a `GROUP BY` already did. a
+  window such as `COUNT(*) OVER ()` still does not, so real join loss stays
+  visible. ([#1119](https://github.com/exmergo/dex/pull/1119))
+- **`maintain grain` judges keys and joins on databricks tables with no `numrows`.**
+  databricks tables whose `describe detail` reports no `numrows` have no catalog
+  row count, and distinct probes previously did not select `count(*) as n_total`.
+  as a result, `maintain grain` could not verify key uniqueness or join
+  cardinality and produced warnings. the distinct-count and composite-key
+  probes now select `count(*) as n_total` in the same priced scan, updating
+  the cached row count so keys that lost uniqueness and join fanouts are
+  verified without warnings. ([#1121](https://github.com/exmergo/dex/pull/1121))
+- **A governed Cube query now holds each cube to its own table.** Cube's `/v1/meta`
+  carries no `sql_table`, so a plan was refused only when it read a table no cube in
+  the repository sits on. A Cube server whose cubes swapped tables passed. Cube
+  writes each cube's relation as `FROM <table> AS "<cube>"`, so the plan is now
+  refused when a cube is read from another table than the `sql_table` its file
+  declares. ([#1136](https://github.com/exmergo/dex/pull/1136))
+- **YAML-mode relationship tests keep the version on `ref(x, v=N)`.**
+  without a manifest, a relationships test's `to: ref('dim_teams', v=2)` was
+  read as `dim_teams`, so declared joins disagreed with the compiled project.
+  the version label is kept, and a bare `ref()` to a versioned model resolves
+  to `latest_version` the same way the manifest reader does. ([#1141](https://github.com/exmergo/dex/pull/1141))
+- **Generated dbt unit tests for incremental models without an `is_incremental()` branch now include the required `is_incremental: false` macro override.**
+  dbt requires an `is_incremental` macro override for every unit test of an incremental model, even when the model SQL does not contain an explicit incremental branch. dex previously omitted this override when no incremental block was present in SQL, causing dbt unit test parsing to fail. dex now resolves model materialization and includes `is_incremental: false` in the generated full-build test. ([#1144](https://github.com/exmergo/dex/pull/1144))
+- **Build evidence no longer lists a skipped model's stale relation as generated, and an unrecognized node status can no longer read as `validated`.**
+  `data.evidence.generated` now lists only the relations of models, seeds and snapshots that succeeded in the run, so a relation an earlier run left behind is not reported as fresh when this run skipped its model (#1104). Node statuses are now read against an allow-list: `success`, `pass` and `warn` succeeded, `error`, `runtime error`, `fail` and `failed` failed, and `skipped` was not attempted. Any other status, such as a microbatch model's `partial success` or `no-op`, is unrecognized: it never counts as built, never validates, and is not reported as a failure. The new outcome `indeterminate` says so, `data.completion.deliverables.unrecognized` names such a deliverable, and `transform compare` treats a parent on such a status as not rebuilt. A required node that is present without succeeding, beside passing nodes and with nothing failed, now makes the outcome `partial`, agreeing with `coverage.not_built` (#1105). Downstream-visible: hosts that store `generated`, or recompute and compare outcomes, will see the new values, and `verify_build_evidence` now refuses a document claiming `validated` over an unrecognized status. A new conformance vector covers `indeterminate`, a forged vector covers that refusal, and the `build-skipped` vector's `generated` is now empty. ([#1153](https://github.com/exmergo/dex/pull/1153))
+- **A Postgres table with a text column under a nondeterministic collation can be profiled.**
+  Postgres refuses a regular expression and `replace()` under a nondeterministic
+  collation (an ICU collation created with `deterministic = false`, such as a
+  case-insensitive one), and the value-shape probes in `explore profile` use
+  both, so one such column failed the profile statement for the whole table, and
+  with it `explore map` and the on-demand profile behind `explore query`. The
+  probes now read the column as `text` under the `C` collation. The patterns are
+  ASCII, so matches on text columns are unchanged. Two string types were matched
+  wrongly before and are now read as text: a `char(n)` value shorter than `n`
+  no longer has its padding defeat the patterns' end anchors, and a `citext`
+  column is matched case-sensitively, as on every other connector.
+- **A refactor blocked by a failing prerequisite can now be compared once the repair is built, including by a `--cold-deps` build.**
+  `transform compare` judged a refactor's inputs by the ordinary build's
+  `run_results.json` alone, while a `--cold-deps` build writes its own under
+  `cold/`. A package prerequisite repaired and proven with `--cold-deps`, as the
+  procedure asks, still compared `inputs_unsynchronized`, naming the failure that
+  build had repaired. It now reads each upstream model's latest build attempt,
+  ordinary or cold, with the manifest of the newest; a compile no longer counts as
+  one. The `inputs_unsynchronized` detail names the order that clears it: the
+  repair in a plan of its own, applied and built (`--cold-deps` for a package's
+  model), then the refactor's plan compared while still unapplied. A recorded
+  verdict includes `inputs_built_by` (`invocation_id`, `generated_at`, `cold`) when
+  an upstream build exists: the latest build among the compared model's upstream
+  models, recorded on the plan and reported by `transform apply` and a
+  `--for-plan` build. It names one run; other inputs may come from earlier builds.
+  It is absent where no build attempted those models, and on
+  `awaiting_confirmation` and `plan_applied`, which are not recorded. `data.refactor_comparison_offer` on
+  `transform plan` now says before any comparison whether the baseline builds:
+  `baseline_ready`, and `per_model[].blocked_inputs` with each input's status and
+  owner, with `data.next` leading with the repair. A plan that carries the repair
+  beside the rewrite, whose comparison could only read the failed build, is named
+  in `mixed_with_repair` with a warning. `transform deps` and the shared procedure
+  say that installing a project's declared packages is not installing or upgrading
+  a tool. New eval task `refactor_prerequisite/package_blocked_refactor`, and two
+  procedure steps, `rebuilt_before_compare` and `cold_deps_after_repair` (#1114).
+
+### Security
+
+- **Concurrent commands no longer revert each other's exploration cache writes.**
+  A command that writes the cache (`explore profile`, `explore relationships`,
+  `explore map`, and `explore query` or `explore cluster` when they profile an
+  object on demand) merged its profiles into the copy it loaded at its start and
+  saved that, so a profile another command saved in the meantime was overwritten.
+  That included a PII flag a refresh had just raised, which the query firewall then
+  read at its old confidence until the next refresh. Only commands running at the
+  same time against one `.dex/` were affected; one command at a time never was.
+
+  - Every cache write now re-reads the stored cache under a new store-level cache
+    lock, folds its own profiles into it, keeps any stored profile newer than the
+    copy it carried, and saves before releasing the lock. No warehouse query runs
+    under the lock.
+  - The filesystem and SQLite backends hold the lock on `.dex/cache.lock`, apart
+    from the spend lock. The in-memory backend holds it across threads.
+  - A storage backend you wrote can offer the same lock through the new optional
+    `CacheLock` protocol (`cache_lock(timeout=...)`). Without it, dex still re-reads
+    the cache before merging, which narrows the window without closing it.
+
+  Reported by [@catincloudlabs](https://github.com/catincloudlabs).
+
+
+## [1.17.3] - 2026-11-04
+
+### Added
+
+- **Declare one version of a versioned model.** A declaration naming `dim_teams.v2` renders into that version's item under `versions:`, and every other byte is kept. A fact about a column the version inherits is written as dbt's own override, and a model-level fact the shared entry also states is refused, because dbt concatenates the two lists. `transform declare dim_teams.v2` proposes for that version instead of skipping it. `explore --use-project`, `maintain snapshot` and declaration drift, `maintain verify` and drafting all read a version under its label.
+- **Plan and verify native dbt model versions.** A plan that touches a versioned model reports it under `data.model_versions`: each version's file and relation, the default an unversioned `ref()` resolves to before and after, and what every consumer's `ref` resolves to. dbt's own parse of the post-change project confirms it. A version no file builds (dbt only warns about it), two versions on one file, or a plain entry beside a version is refused with a typed code. A promotion and a warehouse relation that would move are warnings, and a new `<model>_v<N>` copy is named as an independent model, not a version. `transform build --verify --for-plan` holds the plan's versioned models to the manifest it built, with one record per version, default and consumer under `data.verification.model_versions`, each reaching the completion obligations. New recipe: `skills/transform/references/model-versions.md`.
+- **Show earlier prerequisite statuses.** Failed prerequisites include context from the last available build artifact, preserved across pricing and confirmation retries without another warehouse build. The evidence is historical and does not change `plan_relation`.
+
+### Changed
+
+- **stale-renderer check compares join sql and relationship.**
+  the stale-renderer check in `cube/query.py` previously compared every member
+  a query names and references, but skipped joins. queries against a cube whose
+  join condition or relationship changed in the repository after the server
+  started were rendered with outdated conditions. the stale check now compares
+  the join sql and canonical relationship for every cube the query reaches,
+  refusing when the server's `/v1/meta` disagrees. ([#969](https://github.com/exmergo/dex/pull/969))
+- `explore profile` now reports `mixed_identifier_shapes` for id-shaped columns that are not proven unique, so `transform plan` can cite that evidence on the common nullable-key repair case (#1072). ([#1072](https://github.com/exmergo/dex/pull/1072))
+- **A key cast to an integer is measured on Postgres.** Postgres has no cast that
+  returns NULL on failure, so `transform plan` (`data.identifier_conversions`)
+  and `maintain verify` (join coverage) reported every cast key there as
+  `unchecked` with `reason_code: no_safe_cast_on_connector`. A cast to
+  `smallint`, `integer` or `bigint` is now measured through a guarded cast: a
+  value that is not an integer, or is out of range for the type, counts as
+  failed instead of failing the probe. A cast to any other type still reports
+  `no_safe_cast_on_connector`. ([#1087](https://github.com/exmergo/dex/pull/1087))
+- **The agent procedure repairs the layer the request names.** Before choosing a
+  remedy for a failing prerequisite, the procedure now has the agent settle whether
+  the request asks for a change to the input data or to the project. A project
+  override no longer stands in for a request to modify the data, and a request to
+  adapt the project never changes the input. A project-owned seed changes through
+  its CSV or `+column_types` and a build. A source a loader owns cannot be changed
+  from Dex, so any migration is a reviewable file marked as not run, and that part
+  is reported incomplete. The agent checks the requested postcondition on the
+  original relation, and `--cold-deps` evidence is no longer read as proof that
+  data changed. The prerequisite-repair recipe gains a section on choosing the
+  layer. No guard changes: Dex stays read-only against data.
+
+### Fixed
+
+- **snowflake uptime settlement applies resume minimum when warehouse resumes mid-run.**
+  when another command suspended a shared snowflake warehouse between statements of a
+  running command, the next statement resumed the warehouse, but settlement charged no
+  resume floor because the warehouse was found running at the start. settlement now
+  detects that `resumed_on` moved during the command and applies the 60-second floor
+  from the statement that resumed it. ([#938](https://github.com/exmergo/dex/pull/938))
+- Identity comparison on an identifier conversion now follows a repair that casts and renames the key column, naming both the prior and authored outputs; two authored outputs from one source column still report `no_shared_key_column`. ([#1074](https://github.com/exmergo/dex/pull/1074))
+- **identifier conversion probe preserves quoted mixed-case cte names.**
+  `conversion_probe` previously re-emitted cte names lowercased and unquoted
+  in the probe's from clause, which failed to resolve on case-sensitive
+  connectors like snowflake and postgres when a cte name was quoted and
+  mixed-case. the probe now re-emits the cte's original identifier node,
+  preserving quotes and casing as written. ([#1077](https://github.com/exmergo/dex/pull/1077))
+- Grain drafting no longer picks a PII-flagged column as the grain when a non-PII candidate exists, and when every candidate is flagged the draft evidence says so instead of staying silent. The PII preference also reads profiles stored under a model's configured alias, and the contradiction check matches a declared grain against every proven key, so an edit that strips the declared key of its proof still warns when another key remains. ([#1079](https://github.com/exmergo/dex/pull/1079))
+- ``macro_dispatch`` repair now walks through plain package macros that a model depends on, so models that depend on a macro which itself dispatches still get the prerequisite. ([#1081](https://github.com/exmergo/dex/pull/1081))
+- **`maintain grain` now checks a join declared after the baseline.** Before, `join_orphans_increased` covered only joins the baseline already held, so a relationship declared since the snapshot, or re-declared on other columns, was never checked. A join that was already wrong when the baseline was pinned was never reported either, because its orphan fraction became the "before". The grain axis now reads the joins declared today, the same way it reads declared grains. These come from the project (`relationships` tests, `references:` declarations, declared relationships) and from a native semantic layer (Ossie, Cube, SLayer); a dbt semantic layer's entity joins are not read here. A join the baseline measured under the bound is still compared with its earlier orphan fraction. Any other declared join is checked against a fixed bound and reported as `declared_join_orphans` at 20% orphaned or more (`high` from 50%). `data.baseline` (`absent`, `unmeasured` or `measured`) says why the bound applied, and a join that `join_orphans_increased` already reports is not reported twice. A declared join that does not resolve to the warehouse, or that names a missing column, is listed in `warnings`. `maintain check` runs the same probes. On a billed connector the new probes are priced in the same estimate, so a baseline mapped without `--verify` can now make `maintain grain` ask for confirmation, or `maintain check` make an offer, where it ran free before. ([#1097](https://github.com/exmergo/dex/pull/1097))
+- **A version's build no longer answers for another version.** A `--for-plan` build named a versioned model's deliverables by file stem, so a v2 that built could cover a v1 that failed. Deliverables are now each version's label (`dim_teams.v1`). A declared `population.parent` naming a versioned model now resolves to its default version, not to whichever version the manifest listed first.
+- **Agents preserve authorized protected columns when inspection is refused.** The
+  shared procedure distinguishes a protected-value read refusal from a supported
+  transformation: retain the requested or existing column contract, validate with
+  metadata and permitted aggregates, and redact only when an applicable instruction
+  or contract requires it. Privacy guards and human-only PII clearing are unchanged.
+- **Deleting a project override of a package model is no longer refused.** A plan
+  that deletes a project model overriding a package model, and removes the
+  `+enabled: false` that disabled the package's own copy, was refused because a
+  surviving `ref()` still named the model. The package's model answers that `ref()`
+  once it is enabled again, so the delete guard now accepts it. It is the step that
+  undoes a project adaptation, for instance when the request turns out to be a repair
+  to the data. A deletion that leaves the package model disabled is still refused.
+- **Honor repair and evaluation boundaries.** Removing a seed column type declaration rebuilds the selected dev seed using CSV inference, retaining applied declarations across pricing and narrow selections. Restored package models cannot satisfy references pinned to another package. Evaluation flags exclude shell comments, and incomplete-report scoring recognizes straight and curly apostrophes in contractions. Shared guidance hands repairs from read-only workflows to transform and profiles built seeds on dev.
+- **Nested `DESCRIBE` queries now return an actionable refusal.** Queries with
+  unsupported nested statement shapes are rejected before warehouse access rather
+  than raising an internal planning error. The refusal directs metadata requests
+  to `explore inventory` or `explore profile`; ordinary SELECTs and existing
+  privacy and read-only guards keep their behavior.
+- **Report which models actually built.** Verification scope excludes failed and skipped models and names them under `scope_not_built`. Build coverage preserves `covered` as presence in run results and adds `built` and `not_built` for successful execution.
+- **`transform build` applies a changed seed `+column_types` on DuckDB.** dbt
+  reloads a seed into the table it already built, so a `column_types` entry added
+  or changed after the first build was ignored and the column kept the type
+  inferred from the CSV, with a green build. The pre-build seed check now also
+  compares each selected seed's declared column types with its table in the dev
+  target, through the connector's type aliases, and rebuilds a seed that differs
+  with `dbt seed --full-refresh`. `data.full_refresh` names it and a warning says
+  why.
+- Package readers (`installed_packages`, `needs_deps`, grounding and reference scans) honour `packages-install-path` instead of hardcoding `dbt_packages/`.
+
+
+## [1.17.2] - 2026-11-02
+
+### Added
+
+- **`transform remove var` records and verifies which behavior survives a flag.**
+  "Retire this feature" and "make it permanent" both remove a variable's spelling,
+  so a search for the name cannot tell them apart. A `retirement` key in the
+  `--edits-file` payload now states the outcome: the flag value whose behavior
+  survives, the columns each output then holds, and the metrics that remain.
+  Dex never chooses the branch and never reads one off a default. The plan compiles
+  the baseline at each value and holds the proposal to the contract under
+  `data.retirement`, `transform compare` compiles its baseline at the retained value,
+  and `transform build --verify --for-plan` checks the built relations' columns under
+  `data.verification.retirement` and `data.completion.obligations`, which judges an
+  empty table too. Package readers are reported and never edited, a read-only
+  `var('x', true)` can be retired, and repeating a finished retirement is a no-op.
+  Commands without a contract behave as before, and existing plan digests do not move. ([#858](https://github.com/exmergo/dex/pull/858))
+- **A rewritten model's plan now points to `transform compare` before apply, and apply reports what it found.**
+  The plan's `data.refactor_comparison_offer` gives each rewritten model its own
+  command and `static_attribution`, which says whether row attribution established
+  anything (it cannot when the SQL calls a macro). `data.next` names the comparison
+  ahead of `transform apply`. Each verdict is recorded on the plan, and
+  `transform apply` and `transform build --for-plan` report it, or report
+  `not_compared`, without refusing anything. `transform compare` now returns
+  `inputs_unsynchronized` when the last build left a parent errored or skipped,
+  because both sides would read that parent's outdated relation. The shared
+  procedure tells agents to compare a change meant to keep results, and how to act
+  on each verdict.
+- **Join coverage is measured through a cast key.** `maintain verify` and
+  `transform build --verify` used to report a join such as
+  `try_cast(a.k as int) = b.k` as an unchecked `non_equality_join`. They now probe
+  it through the same conversion (a hard cast is measured as its safe form) and
+  record it under `key_conversion`. Keys the conversion fails on stay unmatched and
+  are counted as `conversion_failed_rows` and `conversion_failed_keys`. A key
+  rewritten by any other function is `unsupported_key_expression`. `explore profile`
+  also restates a candidate key mixing value shapes as the finding
+  `mixed_identifier_shapes` (#861).
+- **`transform build` leads its payload with a bounded `data.completion` summary.**
+  The summary comes first and stays under 4096 bytes, so a reader whose harness cuts
+  the output after a few kilobytes still sees whether the change was done. With
+  `--for-plan` it lists the required deliverables that were built, failed, skipped,
+  missing or stale, and what blocked each one. A skipped model is never counted as
+  built, even when dev still holds a relation from an earlier run. It also shows
+  which deliverables anything checked (`asserted` or `build_only`), what
+  verification ran, found and suppressed, and the declared obligations by status.
+  Without a plan, coverage is `unknown` rather than empty. It appears on
+  failed builds too, and Python callers get the same typed `BuildCompletion`.
+  `success`, `outcome` and every existing field are unchanged.
+- **`transform build` says who owns a failed prerequisite, and `--cold-deps` proves a
+  repair survives a reinstall.** `data.prerequisites` names each failed node's owner
+  (project or package), its relation to the named plan, the required models behind
+  it, and the repair routes dbt supports, including why an override does not apply
+  (a reader pinned with `ref('pkg', 'model')`, a versioned or Python model).
+  `--cold-deps` reinstalls packages into an isolated copy and builds from it, under
+  the usual dev-only and cost gates. `data.cold_verification` lists the pins and every
+  file the installed tree held that the reinstall did not reproduce, so an edit under
+  `dbt_packages/` shows up as lost. An ordinary build never reinstalls. The recipe is in
+  `skills/transform/references/prerequisite-repairs.md`.
+- **`transform plan` reports what an identifier conversion does to a model's
+  entities.** Each `cast`, safe cast (`try_cast`, `safe_cast`, `try_to_number`),
+  `lower`, `upper` or `trim` that a plan adds to an identifier column is listed under
+  `data.identifier_conversions`. It covers filters, joins and projections, on new and
+  edited models. Aggregate counts show how many distinct identifiers reach the
+  conversion, how many fail it (NULL keys counted apart), how many merge into one key
+  (`7` and `007`), how many change spelling, and how many still match across a join.
+  On an edited model, the prior and authored identity sets are compared too, so an
+  identity change shows even when the row count is unchanged. Each count states its
+  denominator. An intentional filter elsewhere in the model is respected. Status is
+  `lossless`, `declared`, `undeclared` (with a warning listing the
+  contract-compatible options) or `unchecked` with a `reason_code`. Assumptions
+  take an optional `column`, which is how a deliberate exclusion becomes
+  `declared`. The counts are free on DuckDB and priced with row attribution
+  elsewhere. No value is returned. An unsettled conversion on a required model
+  appears under `data.completion.obligations.identifier_conversions` on a
+  `--for-plan` build (#861).
+  With `--attribute-rows`, a plan for a new model can now spend on these counts, and a
+  cost-guard refusal is raised as it is for row attribution.
+- **`transform plan` warns when a model declaring `population.parent` is driven from
+  an unrelated relation, on a new model as well as an edited one.** The warning names
+  the driving relation, the parent and both fixes, under
+  `data.declarations.<model>.contradictions` (`check: population_parent`). A relation
+  in the parent's lineage, either direction, stays silent, as does a RIGHT, FULL or
+  CROSS join that keeps the parent's rows. A driver Dex cannot read is `unchecked`.
+  `population_contract` says whether a population is `prose` or `executable`, and
+  `data.completion.obligations.prose_population` names required models nothing can
+  check.
+
+### Changed
+
+- **`maintain reconcile` cuts a Cube view source whose includes all go.**
+  when a dropped column removes every member in a view source's `includes` list,
+  reconcile cuts that whole source entry from `cubes` rather than leaving
+  `includes: []`. if that removal empties all sources for the view, the proposal
+  is kept advisory with an explanation instead of writing a plan that would
+  leave an empty view. ([#1051](https://github.com/exmergo/dex/pull/1051))
+
+### Fixed
+
+- **keep the model file on a case-only rename apply.**
+  On a case-insensitive filesystem, `transform apply` treated the create half of a
+  case-only rename as already applied (the delete path resolved to the same file)
+  and then deleted that file, so the model disappeared. `write_edits` now detects
+  a create+delete pair that differs only by case and applies them as one rename
+  through a temporary sibling, so the create's spelling and content remain. ([#981](https://github.com/exmergo/dex/pull/981))
+- **`explore profile` no longer counts distinct values of a column whose type its
+  connector skips.**
+  A null-free `VARIANT`, `MAP`, `SUPER`, `GEOGRAPHY` or similar column reports no
+  distinct count, which reads the same as a column the catalog has no statistics
+  for, so dex sent it to the exact count. On a warehouse that cannot group the
+  type, one such column could fail the profile of its table, and with it
+  `explore map` and `explore relationships` (#925). Where the warehouse can count
+  it, as DuckDB and ClickHouse do, the profile reported the count and could offer
+  the column as a candidate key.
+
+  Such a column now reports no `distinct_count`, and its null fraction where the
+  connector measures one, and is no longer offered as a candidate key. A table
+  whose aggregate scan read no rows or was refused gets no exact count either.
+  Postgres views and unanalyzed tables are still measured, and a degraded column
+  no longer uses up the columns measured there.
+
+  This changes output you may store or compare. Once you profile again, a column
+  that only held a `candidate_keys` place through this count leaves it, and after
+  a new `maintain snapshot` `maintain check` stops watching it; declare the grain
+  to keep it watched. ([#1052](https://github.com/exmergo/dex/pull/1052))
+- `transform compare` names `transform build --select …` when a compare input has not been built, instead of pointing agents at raw `dbt run`. ([#1067](https://github.com/exmergo/dex/pull/1067))
+- **`transform plan` names `transform deps` when declared packages are missing.** dbt refuses to parse a project whose declared packages are not installed, and its message points at raw `dbt deps`; plan now runs the declared-package check first and refuses with the verb dex has. Planning installs nothing, because deps can reach the network.
+- **`transform plan` row attribution no longer copies a warehouse error into
+  `reason`.** A failed cast's error quotes the value it could not convert, so a
+  value from the data could reach the envelope. The reason now keeps the context
+  and the exception type (#861).
+  On BigQuery, a prior model that did not compile also made its dry-run pricing raise
+  out of the batch, so nothing was measured. Each statement is now priced on its own.
+- `semantic ossie|slayer|cube` refuse a `population.parent` that names nothing (or columns the layer does not expose), matching the dbt-route check (#1030).
+
+
+## [1.17.1] - 2026-11-01
+
+### Added
+
+- **Verification checks the temporal contract of a snapshot-backed status history.**
+  A snapshot can build while a model over it disagrees about whether the first
+  observation is a transition, whether an unrelated edit counts, or whether a
+  timestamp is business or capture time. A model can now declare `history`: its
+  snapshot, entity and status, and those policies. `maintain verify` and
+  `transform build --verify` derive each entity's expected transition count, latest
+  transition and first attainment from the snapshot's versions and the declared
+  policy, and report disagreements as entity counts (`temporal_*`). Each contract
+  gets a `temporal_contracts` record keeping the snapshot's execution, the assertions
+  checked, and what stayed unchecked apart. A policy left out, late-arriving data
+  whose business and capture order disagree, or a run in which no entity made a
+  transition is never reported as clean. Supported today: one dbt snapshot, one status
+  column, one output row per entity.
+- **Verification measures join coverage and checks a declared parent population.**
+  A left join can keep every driving row and match nothing, so a model builds with
+  plausible row counts and every joined field NULL. `maintain verify` and
+  `transform build --verify` now measure every equality join a model writes, rows
+  and distinct keys apart, and record each one under `join_coverage` as
+  satisfied, contradicted, not applicable (an empty input, never reported as full
+  coverage) or unchecked with a reason code. A join that matches nothing is
+  `join_no_match`; a join the declaration requires is judged against the contract
+  rather than a default threshold; and a column a join supplies that came back all
+  NULL is reported against its declared NULL rule or the cached profile. A model
+  can now declare `population.parent`, the entity it holds one row per, and
+  verification counts the parents missing from it and the keys the parent does not
+  have. The build path runs the join contract for the first time, priced into the
+  build's estimate as `(join overlap probes)`.
+
+### Changed
+
+- **`transform plan` reads set operations from their first branch.**
+  a model whose outermost query is a `UNION`, `UNION ALL`, `EXCEPT`, or
+  `INTERSECT` previously skipped contract comparison because set operations were
+  treated as unresolvable. `transform plan` now reads the model's output columns
+  from its first branch (or from the union of branches for `UNION ALL BY NAME`).
+  declarations pick this up, refusing a declared column absent from a union as
+  they do for a direct SELECT list. ([#1042](https://github.com/exmergo/dex/pull/1042))
+- **A temporal contract no longer reads as `satisfied` for a model that does not
+  descend from its declared snapshot.** Verification walks the manifest's dependencies, free and
+  with no connection. A model that does not descend from `history.snapshot` is
+  `unchecked` with `reason_code: snapshot_not_ancestor`, naming the snapshot and any
+  other snapshot it descends from, and no mismatch is reported against a history it
+  never read. A manifest that cannot answer is `lineage_unavailable`.
+- **The agent procedure separates what a request settles from an inferred default.**
+  The procedure now names `request` or `contract` as an assumption's evidence only
+  when that source actually settles the choice: "event rate per account" alone does
+  not say whether accounts with no events belong, so a reasonable choice there is
+  recorded as `default`, explained in a line, and the work continues. Observed counts
+  describe the data and do not establish an intended population or NULL policy. The
+  metadata-quality eval gains an attribution score, graded apart from the SQL, over
+  four new tasks.
+- **`transform build --full-refresh --verify` checks the rows of the incremental
+  models it rebuilt.** A rebuilt model holding materially fewer or more rows than its
+  driving parent is now reported as `row_loss` or `row_fanout`, as a table is, and
+  the parent's row count is priced in the build's one estimate. An incremental
+  model this build did not rebuild, one whose `full_refresh: false` made dbt ignore
+  the flag, and a microbatch model keep the skip, named in `warnings`. A microbatch
+  model is no longer told to run `dbt compile`, which would not have helped.
+  `maintain verify` compares no incremental model, as before.
+- **`transform plan` checks the column contract through `select *`.** The comparison
+  with `schema.yml` was skipped for every model ending in `select * from final`. It now
+  follows a star through CTEs, subqueries and joins, then to a referenced model's SQL,
+  then to a cached profile, which the warning names. A skipped comparison says what
+  stopped it. Existing projects may see new warnings. Two checks that read the same SELECT
+  list also see through CTEs: a declaration naming a column absent from `final` is now
+  refused, as it already was for a direct SELECT list, and the resolved-key convention
+  warning can fire on more models.
+
+### Fixed
+
+- **Deriving an Ossie document at an already configured path produces a plan.**
+  When the document did not exist yet, `transform plan` and `transform declare`
+  only proposed its contents and incorrectly asked to add the same path to
+  `semantic.ossie.files` again. The derived document is now validated with the
+  configured layer and stored as a companion plan that `transform apply` can write.
+  Unconfigured paths still require explicit adoption. ([#1024](https://github.com/exmergo/dex/pull/1024))
+- **A Snowflake estimate no longer recommends `snowflake.suspend_after_command`
+  when it is already on.** With the setting on, dex still quotes a project's first
+  command that resumes the warehouse the whole `AUTO_SUSPEND` tail, because it
+  counts on a suspend only once it has seen one succeed. The note beside the
+  estimate now says so, and says that later commands get the resume minimum. The
+  advice next to it used to recommend turning the setting on and running
+  `GRANT OPERATE` even when both were done. It now names the `dex config set` only
+  while the setting is off and the grant only after a suspend was refused for
+  lacking it, and dex drops it once a suspend keeps the tail out of the quote. ([#1025](https://github.com/exmergo/dex/pull/1025))
+- **dropped schemas are no longer carried forward as out-of-scope.** when a
+  schema holding cached relations was dropped from the warehouse or left empty,
+  `explore map` treated it as an unobserved namespace and carried its relations
+  forward indefinitely, causing recurring `table_dropped` findings after every
+  snapshot. observed namespaces are now derived from what the adapter examined,
+  so relations in dropped schemas are dropped from the cache while namespaces
+  outside a narrowed `--scope` continue to be carried forward untouched. ([#1032](https://github.com/exmergo/dex/pull/1032))
+- **A star's EXCLUDE/EXCEPT, REPLACE and RENAME now match columns the way the
+  warehouse does.** A qualified modifier (`exclude (a.id)`, `rename (a.id as
+  a_id)`) used to be read as its bare column name, so over a join it also hit the
+  other table's same-named column: an exclusion dropped a column the warehouse
+  keeps, and a rename swallowed it whole. A renamed column now also keeps its
+  star's qualifier, so its lineage resolves in a join instead of being reported
+  unreadable, and a REPLACE of a renamed column decides what the column produces
+  under its new name (Snowflake runs both clauses), rather than the replacement
+  being silently dropped. ([#1036](https://github.com/exmergo/dex/pull/1036))
+- **equivalent column data type aliases are no longer reported as mismatches.**
+  the column contract in `maintain verify` and `transform build --verify`
+  previously compared declared and actual types with a raw case-insensitive
+  string match, reporting equivalent spellings like bigquery `int64` against
+  reported `INTEGER` or duckdb `int` against `INTEGER` as `column_type_mismatch`.
+  type comparison now normalizes connector-specific aliases across integer,
+  string, float, boolean, and temporal families, treats parameterized types
+  compatibly when metadata reflection omits parameters, and falls back to exact
+  matching for unnormalizable types. ([#1037](https://github.com/exmergo/dex/pull/1037))
+- **The metadata eval now counts Dex commands invoked through a wrapper bound in
+  the same command string.** A shell function (`R() { uv ... run.py "$@"; }`) or
+  a variable (`R="uv ... run.py"`) wrapping a Dex invocation used to be invisible
+  to the command tally; calls through the bound name now count like direct ones,
+  while quoted mentions of the bound name (an `echo` inside the wrapper's own
+  body) still stay uncounted. ([#1043](https://github.com/exmergo/dex/pull/1043))
+- **Trino profiling no longer counts distinct values of nested and sketch columns.**
+  Since the exact-count pass began measuring columns with no distinct count,
+  `explore profile` and `explore map` on Trino could run `COUNT(DISTINCT)` on columns
+  such as `array(varchar)`, `json` or `hyperloglog`, which report only a non-null
+  count. Those columns are now skipped, so they keep no distinct count and cannot
+  fail the scan for the rest of the table.
+- **`transform build --verify` reports the column contract `maintain verify` does.**
+  A verified build could return no findings while `maintain verify` reported
+  `column_undeclared` on the same models. The build now reports `column_missing`,
+  `column_undeclared` and `column_type_mismatch` for the models it built, from
+  metadata, with no added statement or estimate. `data.verification.column_contract`
+  names the models checked, those declaring no columns, and those not checked with a
+  reason, such as a failed model whose older relation is still in place. Findings do
+  not change the build's status. `maintain verify` now reports a relation whose
+  metadata cannot be read and carries on, instead of stopping.
+
+
+## [1.17.0] - 2026-10-31
+
+### Added
+
+- **Declarations come back from native semantic layers.** `explore profile|map --use-project` read a declaration back from Ossie `ai_context.dex` and SLayer and Cube `meta.dex`, with no dbt project needed. Native layers now store `role` and `references` in that metadata. Where a dbt model declares the same relation its declaration is reported and `notes` says so, and a malformed block is a note, never an error.
+- **One agent procedure, emitted by the engine.** `dex procedure` prints the procedure every Dex skill and `AGENTS.md` carry, held once in the package, so an agent driving the CLI from PyPI gets it too. `--block` returns it ready to paste into a repository's `CLAUDE.md` or `AGENTS.md`, and `--check <file>` reports a stale copy as an error, so it can gate CI. Dex never writes either file. The procedure now covers declaring every model a plan creates or changes, reading the drafted facts and supplying the intent, building with `--verify`, deciding ambiguous questions on ranked evidence and recording them as assumptions rather than stopping to ask, and checking that a green build also holds the right rows. It needs no project, config, connector or connection, and runs in values-free mode.
+- **`transform build --full-refresh` rebuilds an incremental model after its logic changes.** An incremental run keeps the rows the old logic wrote, so the flag passes dbt's `--full-refresh`, on the dev target only. The cost preflight prices each rebuilt incremental model as the full rebuild that runs, so on BigQuery its line is no upper bound; a model whose `full_refresh: false` keeps its watermark filter is still named under `data.upper_bounds`. `data.full_refresh` names the models and seeds rebuilt, and separately lists any model that a `full_refresh: false` config kept from being rebuilt. `data.evidence.invocation.full_refresh` records the flag. A full refresh with no `--select` warns with the count of what it rebuilds (the whole project, unless a default selector narrows it).
+- **`transform compare` says whether a refactor kept its results.** A join rewrite can build, keep its row count and still change a measure. The command compiles one model with and without a stored plan, each in its own project copy with every touched model inlined, so a same-plan intermediate is tested and nothing is built. It compares output names and types and then the exact row multiset, including duplicates and NULLs, and returns counts rather than rows, plus per-key counts when a key is given or declared. It runs on BigQuery, Snowflake, Databricks, Redshift, Postgres, ClickHouse, Trino and DuckDB, is priced before spend on metered connectors, and reports `not_checked` with a reason code when it cannot give an exact answer, such as for a nondeterministic model, a parent missing from dev or changed by a macro edit, or a column the connector cannot group. `--map` states a rename and `--accept-type` states a type change within one family, and neither hides a changed value. `equivalent` holds for the compared inputs only. `transform plan` adds a free pointer to the command when a plan rewrites an existing model.
+
+### Changed
+
+- **Documentation now starts with a guided local quickstart and task-based workflows.** Installation, connection setup, exploration, dbt changes, maintenance, semantic layers, and troubleshooting have dedicated guides. Detailed connector and integration material lives in Reference, and CLI pages offer a command index with expandable usage and options. Existing documentation URLs are preserved.
+
+### Removed
+
+- **Removed the unimplemented `dex viz preview` command.** It is no longer listed in CLI help, skill references, or the current documentation. Invoking it now reports an unknown command.
+
+### Fixed
+
+- **The local dbt catalog no longer repeats population values.**
+  `explore semantic list --local` copied each semantic model's compiled
+  description verbatim, so the population sentence Dex appends when it derives a
+  semantic model (the rule and every filter value) appeared in the catalog in both
+  full and values-free mode, and a search term found only in that sentence
+  selected the model's metrics. The catalog now omits that sentence, matched
+  exactly against the model's `config.meta.dex.population`, and keeps the authored
+  description before it. Any other description that mentions population,
+  whatever its separator or spelling, is withheld with a note that names no
+  value. Existing compiled artifacts are screened on read, with no rebuild, and a
+  description without Dex population metadata is left as written. The hosted dbt
+  Cloud catalog is unchanged. ([#1017](https://github.com/exmergo/dex/pull/1017))
+- **`transform plan` measures a model that builds rows from an inline `VALUES` list.** A comparison mart that forms its windows with `cross join (values (7), (28)) as windows (window_days)` had every change on it reported as `attributed: false` with "unsupported FROM source: Values", because the query firewall knew no such source. A named, literal-only `VALUES` list reads nothing from the warehouse, so the firewall now admits it beside tables, views and CTEs, and the model's predicate, join and `GROUP BY` changes get their measured `rows` and `delta`. Only plain literals are admitted in its rows (numbers, strings, `NULL` and booleans): a list whose rows hold an expression (a typed literal such as `DATE '2020-01-01'` counts as one), a column or a subquery, or whose columns are unnamed, is still refused. ([#954](https://github.com/exmergo/dex/pull/954))
+- **Semantic PII clearance discloses a sub-threshold flag.** `explore semantic query` now warns when a grouped or filtered dimension is profiled below the block threshold, matching `explore query`. ([#965](https://github.com/exmergo/dex/pull/965))
+- **Reconcile dangling-reference advice names the configured vendor's authoring command.** Under Ossie, SLayer or Cube the advisory now points at `semantic <vendor> update` instead of MetricFlow's `semantic update`. ([#979](https://github.com/exmergo/dex/pull/979))
+- Drafted grain evidence now says "carried through unchanged" once across CTE hops, instead of once per hop. ([#993](https://github.com/exmergo/dex/pull/993))
+- **`transform plan` accepts inline `config()` headers when SQL follows on the same line.** Rather than refusing models with a leading Jinja placeholder error, recognized leading `config()` headers are blanked out prior to expression replacement, permitting valid queries formatted on the same or subsequent lines to plan successfully. ([#1011](https://github.com/exmergo/dex/pull/1011))
+- **A declared grain narrower than the GROUP BY is no longer called wrong.** `transform plan` used to warn that a model grouping by `customer_id, country_code` and declaring the grain `[customer_id]` had "one of them wrong", which pushes an agent toward the wider, weaker grain. It now says the narrower grain holds if `customer_id` determines `country_code`, which the uniqueness test proves at build, and a wider one is named as such. Grains that disagree any other way are still flagged as before.
+- **A fan-out the model declares no longer ranks with a wrong key.** `maintain verify` and `transform build --verify` cap a `row_fanout` at `low` when the same run proved the model's declared grain unique (a `config.meta.dex.grain`, a `unique` or `unique_combination_of_columns` test, or a primary entity, never the naming guess), naming it in `data.grain_proven`, so a model that expands by design (anchors times windows off a time spine) needs no allowlist. A fan-out through joins whose key Dex cannot read, such as a range join, is capped at `medium` with `data.join_key_read: false`, and each join is now shown beside its own key rather than every key beside the first join (#841).
+- **A native primary key is the grain at either arity.** `explore profile --use-project` and `explore map --use-project` report a native semantic layer's `primary_key` as the grain at either arity, with the same `grain_status` and notes, and no longer report an Ossie `unique_keys` entry as the grain. A composite primary key now takes precedence over a measured single-column key. A declared key that never held stays `declared_grain_not_unique` in `maintain grain` rather than reading as `key_lost_uniqueness`.
+- **Declarations can be drafted from a dev-only build.** `explore profile --target dev` reads the dev namespace for one command, as `maintain verify --target dev` does, without widening the source allowlist. When a mart reads a project model whose only build is in a dev namespace the allowlist does not reach, `transform declare` and `transform plan` now name `explore profile <dev namespace>.<model> --target dev` instead of a plain profile that could not find it, and an input matching several profiled relations is reported with the reason and no command, since no profile run settles it (#893).
+- **Dex's dbt builds no longer write the project's shared `target/`, so a project or CI runtime of another dbt version no longer fails on what they left behind.** Every dbt invocation a build runs (the build, the compile that prices it, the seed check) now writes `<target-path>/dex/<dbt-version>/`, and `data.artifact_directory` names it. This prevents, for example, dbt 1.10 raising `IsADirectoryError` on a snapshot path dbt 1.12 left as a directory. `transform.artifacts: shared` writes the project's own target path instead, and refuses one another runtime left incompatible rather than writing over it or deleting anything. The target path honors `DBT_ENGINE_TARGET_PATH`, `DBT_TARGET_PATH` and `target-path` in `dbt_project.yml`. Every manifest reader takes the newer of Dex's directory and the project's own, except a build's own pricing and `--verify` reads, which stay on the directory it wrote and on its own invocation. A `run_results.json` from another dbt invocation is never reported as the build's success, and yields no build evidence.
+- **Jinja control-flow models validate against dbt compilation.** `transform plan` accepts UNION loops and conditional SQL, checks the fresh compiled SELECT in a throwaway project, and governs compile-time queries through Dex's dev-target, PII, scope and cost controls.
+- **Population prose follows its withholding policy.** A PII-flagged population filter now withholds the entire free-text rule in profile/map. Native semantic catalogs omit Dex-generated population sentences, including from existing files, while preserving the authored description where identifiable.
+- **The literal check and precedent read a join's ON clause.** A column compared to literals inside a join condition (`left join stg_orders o on o.customer_id = c.customer_id and o.status <> 'Cancelled'`) is now checked against the column's profiled values like a `WHERE` filter, and counted as precedent with `usage: join`. That is where a filter has to live under a LEFT JOIN that keeps every parent, and a misspelled literal there silently kept every row. The key equalities beside it are not usages.
+- **`maintain verify` no longer says a filtered join has no key.** A join written `on o.customer_id = c.customer_id and o.status <> 'cancelled'` is still skipped by the join contract, since a probe of the key alone would count the orders the filter excludes as matches and hide customers left with none, but the warning now says that instead of claiming the condition has no column-to-column equality.
+- **`transform plan` validates a model with Jinja control flow on BigQuery.** Validating an `{% if %}` or `{% for %}` model, every `{% if is_incremental() %}` model included, failed on BigQuery with "plan-time dbt attempted direct database access" before any model compiled. dbt-bigquery opened a database handle only to close a connection that had never been used. Closing such a connection no longer opens it. Database access during planning is still refused.
+- **Mutation and refactor-comparison runs also drop dbt 1.12's `DBT_ENGINE_*` settings.** The throwaway dbt runs behind `transform test --mutate` and `transform compare` already ignored a caller's `DBT_FULL_REFRESH`, `DBT_SELECTOR`, `DBT_TARGET_PATH` and similar settings. dbt 1.12 reads each of those first as `DBT_ENGINE_<NAME>`, and that spelling now goes too, so a setting in the caller's shell cannot change what a run means.
+
+
+## [1.16.6] - 2026-10-30
+
+### Added
+
+- **Declarations reach native Ossie layers.** The Ossie layer implements the
+  derivation hook the other semantic layers do. In a repository that pairs a dbt
+  project with an Ossie layer, `transform plan` and `transform declare` on a
+  declared mart derive an Ossie dataset for it: a field per declared column with
+  its `datatype`, `primary_key` on every grain field, declared aggregations as
+  dataset-scoped metrics `<column>_<agg>`, a relationship from each foreign key to
+  the parent's field, descriptions native, and population, assumptions, unit, NULL
+  rule and additivity in `ai_context` (prose `instructions` plus a structured `dex`
+  key; never `custom_extensions`, and never a filter). It is appended to the
+  configured document holding the datasets its foreign keys reference, every other
+  byte kept, and stored as a plan of its own beside the mart's; otherwise it is
+  proposed as a document of its own with the `dex config set` that adopts it.
+  `semantic ossie define|update|plan` take a `declarations` payload too, annotating
+  a dataset field by field.
+- **Every `maintain` axis runs on a Cube layer.** Under `semantic.vendor: cube`,
+  beside a dbt project or with none, and without a Cube server or Node:
+
+  - **Compiled-only definitions are recorded by their content.** A JS model, a
+    Jinja-templated file or an `extends` cube lands in the baseline under
+    `opaque_definitions`. A change is `compiled_only_changed`, and every
+    `maintain semantic` and `maintain check` warns that these were never compared
+    structurally, so a layer holding one never reads clean.
+  - **The schema axis holds cubes and views to Dex's warehouse metadata.**
+    - `declared_relation_missing`: a cube's table is gone since the baseline. A
+      table the connection was never scoped to is a note, not a finding.
+    - `declared_column_missing`: a member's `sql`, a measure filter or a segment
+      reads a dropped column.
+    - `declared_type_conflict`: a `time` dimension on a non-temporal column, or a
+      `number` dimension or summing measure on text.
+    - `declared_dependency_dropped`: a member, join or view include that reads
+      something that goes.
+
+    An expression Dex cannot read is named as unchecked.
+  - **The grain axis measures each join's `relationship`.** A join that fans out
+    is `join_cardinality_exceeded`, beside the `primary_key` checks already there.
+  - **`maintain reconcile` plans the removals through `semantic cube update`.** It
+    cuts only the entries that go, keeps every other byte, and stores the edit
+    under `data.semantic_plan_id`, even in a repository with no dbt project. A
+    cube whose table is gone, and a view source that walks a removed join, stay
+    advisory.
+- **Snowflake commands can stop paying the warehouse's idle tail.** A short
+  command on a warehouse at Snowflake's default 600-second `AUTO_SUSPEND` used to
+  cost about 600 warehouse-seconds for a second or two of work. With
+  `snowflake.suspend_after_command: true` and `OPERATE` granted on the pinned
+  warehouse, Dex suspends it at the end of a command that woke it and left it
+  idle, so the command bills its statement time floored at Snowflake's 60-second
+  resume minimum. Dex never suspends a warehouse that was already running, that
+  other queries are using, that has `AUTO_RESUME` off, or that is not the pinned
+  one, and the statement comes
+  from one typed method the query firewall never sees. Without the grant the
+  command completes, names the grant to add, and settles the tail as before.
+  `connect test` reports `budget.warehouse.suspend_after_command` and, when
+  `AUTO_SUSPEND` is longer than 60 seconds with no suspend in place, recommends a
+  60-second `AUTO_SUSPEND` or the setting; Dex never changes `AUTO_SUSPEND`
+  itself.
+
+  Every warning about the idle tail now prints the two commands that stop it:
+  `dex config set snowflake.suspend_after_command true`, and the `GRANT OPERATE`
+  with the warehouse and the session's own role filled in.
+- **`explore semantic query` and `values` answer on a Cube layer: Cube renders,
+  Dex executes.** Under `semantic.vendor: cube`, Dex asks the Cube server at
+  `semantic.cube.url` (a local Cube Core by default) to render the query over
+  `/v1/sql`, which plans without executing, and runs the SQL through its own
+  connector under the PII gate and the cost guard (`execution: dex`). It works on
+  DuckDB, Postgres, BigQuery, Snowflake and Redshift.
+
+  - **Before anything is sent**, the PII gate screens every grouped and filtered
+    member against the profiled columns behind it.
+  - **Before anything is rendered**, every member the query names is held to the
+    server's `/v1/meta`: its kind, aggregation, SQL, filters and custom
+    granularities. A server still serving a model the repository has since
+    changed is refused, naming the member. Cube outside dev mode never reloads an
+    edited file, so this is the normal state after an edit until the server
+    restarts.
+  - **Before anything runs**, Dex refuses a plan Cube would answer from a
+    pre-aggregation (Cube matches a rollup it never built, and the SQL reads that
+    table), a plan of more than one statement, an external store, another data
+    source, a relation no cube in the repository sits on, and SQL rendered for
+    another warehouse. Cube's parameters are written in as literals of the
+    connector's dialect, and the statement runs in a UTC session, the setting
+    Cube's own drivers use.
+  - **The dialect is Cube's.** Members are `cube.member`; a time grouping is
+    `--group-by orders.ordered_at__month` (custom granularities included);
+    `--where` takes Cube's JSON filter, and a date range on the grouped time
+    dimension bounds a rolling window.
+  - **The server is a renderer, nothing more.** Dex calls `/v1/meta` and `/v1/sql`
+    only, never `/v1/load`, and gives Cube no warehouse credential. It signs each
+    request with a minute-long token minted from `CUBEJS_API_SECRET`, read from
+    the environment only and never shown. A Cube server other than one on this
+    machine must be named in `DEX_CUBE_ALLOWED_HOSTS`.
+  - **Needs `[cube]` and `[semantic-api]`**, which the skill wrappers already
+    select. `scripts/setup_cube_dev.sh` starts a hardened, render-only Cube Core
+    for local use.
+- **`semantic cube define|update|plan` authors Cube model files, and a declared
+  mart derives a cube.** Whole plain-YAML files listed in `semantic.cube.files`
+  are validated as one prospective set by Dex's port of Cube's model rules, with
+  a key Cube does not declare refused in a file the plan writes and a `fan_out`
+  warning for a summing cube with no `primary_key` on the one side of a join.
+  JavaScript models, `globals.py`, `cube.py`/`cube.js` and compiled-only files are
+  refused by name, and each cube and view is reported `defined`, `updated` or
+  `unchanged`. `transform apply` writes the authored bytes, all files or none.
+  Under `semantic.vendor: cube`, a declared dbt mart now gets a cube of its own in
+  `data.semantic_proposal` (grain as `primary_key`, foreign keys as `many_to_one`
+  joins, declared aggregations as measures, the population as `meta.dex` and never
+  a filter), and `semantic cube` takes `declarations` that annotate one cube
+  without touching the rest of its file. No Node, no Cube server and no warehouse
+  connection is opened.
+
+### Changed
+
+- **Native Ossie documents follow upstream's current schema: one flat model per
+  document, open dialects, and `OSSIE_SQL_2026`.** dex now pins Apache Ossie at
+  `7a8de20`, whose schema changed under the same `0.2.0.dev0` version string, so
+  dex read no current upstream document and upstream refused every one dex wrote.
+
+  - **A document is one semantic model, flat at its root** (`version`, `name`,
+    `datasets`, `relationships`, `metrics`). A document in the earlier wrapped
+    `semantic_model: [...]` shape is refused by a rule of its own,
+    `wrapped_document`, whose message names the migration: lift the model to the
+    root, drop root-level `dialects` and `vendors`, one document per model. Catalog
+    names stay `<model>.<dataset>`, so a migrated document reads under the names it
+    had.
+  - **`Dialect` is an open string.** `OSSIE_SQL_2026` is read and parsed as SQL,
+    and an expression's top-level `sql` is read as it, ahead of `ANSI_SQL` and over
+    an `OSSIE_SQL_2026` dialect entry. Any other token (`DAX`, `THOUGHTSPOT`, or
+    one no registry names) is accepted, kept verbatim, never parsed or linked, and
+    named in the `non_sql_dialect` note.
+  - **Dataset-scoped metrics** (`datasets[].metrics`) are listed by
+    `explore semantic list` as `dataset.metric`, with lineage to their dataset.
+  - **`maintain snapshot` records the pinned schema's hash** as the layer's
+    `format_version`, so a baseline taken under another pin reports
+    `semantic_format_changed` rather than a layer of changed definitions.
+  - Every upstream example and portability-compliance document at the pin loads
+    with no error and no warning, and the corpus records the verdicts that moved:
+    `post_pin_thoughtspot_is_refused` is now `opaque_dialects_are_metadata`
+    (accepted, with a note), and unequal relationship arity is now upstream's rule
+    as well as dex's.
+
+### Fixed
+
+- **`maintain reconcile` no longer assumes cardinality drift introduces a new value.** Dimension-cardinality advisories now distinguish contraction from expansion, avoid claiming that a particular category changed, and warn when the counts are approximate. ([#898](https://github.com/exmergo/dex/pull/898))
+- **`explore relationships --verify` and `explore map --verify` no longer fail when the warehouse refuses one probed join.** A refused batch is retried edge by edge, so the joins the warehouse accepts are still measured; on ClickHouse, a join refused for lack of a common key type (signed against unsigned, for example Int32 against UInt64) is retried with both key sides compared as Int128. An edge that still refuses is reported in notes instead of failing the command. ([#950](https://github.com/exmergo/dex/pull/950))
+- **On DuckDB, `transform build` finishes a seed change that adds, drops or
+  reorders a column.** dbt loads a seed into the table it already built, so a CSV
+  that gained or lost a column failed to load, every model reading the seed was
+  skipped, and the only way out was a `dbt seed --full-refresh` run outside Dex.
+  A CSV that only reordered its columns loaded each value under the wrong name.
+  `transform build` now compares each seed's header with the columns of its
+  relation in the dev target and rebuilds a seed that differs with
+  `dbt seed --full-refresh` before the build, only when the build selects it.
+  The envelope names the rebuilt seeds under `data.full_refresh` and says why in
+  `warnings`. ([#952](https://github.com/exmergo/dex/pull/952))
+- **`additivity_contradicted` ignores ties when detecting running totals.**
+  Consecutive observations whose values do not change no longer count as evidence
+  that an additive measure is a running total or snapshot, avoiding false
+  contradictions on sparse daily counts. ([#953](https://github.com/exmergo/dex/pull/953))
+- **A Snowflake `--verify` estimate includes the warehouse's uptime again.** With
+  every profile cached, `explore relationships --verify` and
+  `explore map --verify` quoted the probes alone (about a second) and then billed the resume
+  minimum and idle tail, or returned `ok` with nothing verified when the budget
+  could not cover them. The uptime is now added once per command by whichever
+  handshake shows the caller an estimate, as its own `(warehouse uptime)` line,
+  so the quote matches what settles and a budget too small for it returns
+  `needs_confirmation` with the real figure.
+- **A Snowflake database scope no longer inventories `INFORMATION_SCHEMA`.** With
+  `snowflake.databases` naming a whole database, `SHOW ... IN DATABASE` listed that
+  database's `INFORMATION_SCHEMA` views beside its own objects, so `explore` and
+  `maintain` profiled Snowflake's catalog as data (findings on
+  `INFORMATION_SCHEMA.COLUMNS`) and a probe could fail on a view such as
+  `CORTEX_SEARCH_SERVICES`. Those rows are now skipped, as the scope resolver
+  already skipped the schema.
+- **Ossie keys and relationships resolve through the fields they name.** Under
+  upstream's Name Resolution, `primary_key`, `unique_keys` and a relationship's
+  `from_columns` and `to_columns` name a dataset's **fields**, not its source
+  columns. dex read them as columns, so a field `customer_id` defined as
+  `o_custkey` sent `explore relationships --verify`,
+  `explore profile --use-project`, `maintain grain` and `maintain semantic` to a column that does not
+  exist, or to a different one of that name. Each member now reaches its column
+  through its field's expression; a key or relationship naming no declared field is
+  refused (`undeclared_key_field`, `undeclared_relationship_field`); and one with a
+  member whose field links no column (a computed field, for instance) is named in a
+  note and never verified or probed, so a composite is never checked on part of its
+  tuple. The snapshot fingerprints a relationship's fields as well as its columns,
+  so renaming either is drift.
+- **Snowflake commands run back to back no longer each pay a full idle tail.**
+  Each command now records its claim on the warehouse's resume cycle in
+  `.dex/spend.jsonl` (a zero-amount settlement row carrying `warehouse_claim`),
+  and a command that finds the warehouse still running in the same cycle is
+  quoted and charged only the gap since the previous command plus its own span.
+  Ten commands half a minute apart settle about one tail, as Snowflake bills
+  them, instead of ten. The charge never exceeds statement time plus one tail, so
+  a warehouse other users keep running cannot make Dex claim their uptime.
+- **`--verify` measures a declared join on Snowflake whatever case the project
+  wrote it in.** A dbt `relationships` test or a declaration's `references` names
+  `customer_id` where Snowflake stores `CUSTOMER_ID`, and the overlap probe quoted
+  the name as written, so `explore relationships --verify` and
+  `explore map --verify` failed with an invalid identifier. A declared join now takes the
+  spelling its profiled dataset records before it is probed, where exactly one
+  column matches.
+- **`maintain` no longer passes checks it could not run.**
+
+  - **Categorical dimensions are re-counted on SLayer and Cube models.** The
+    dimension-cardinality check found a model's table only through a dbt model,
+    so a layer whose models name their table directly (`sql_table`) was never
+    checked. A `definition_changed` on such a model now names its table too.
+  - **A declared join is checked where the warehouse keeps no free row count.**
+    On Postgres before `ANALYZE`, Trino's memory tables and any view, the join
+    arity check was dropped without a word. It now runs, and the scan supplies
+    the count.
+  - **An unjudged check is named.** Where nothing counts a table's rows (no free
+    count, and a scan that does not count), the key and join checks it needed
+    appear in `warnings` instead of reading as passed.
+  - **A semantic-only repository can reconcile.** `maintain reconcile` no longer
+    refuses outright when there is no dbt project. A semantic layer's own schema
+    findings are planned through their own route, and the rest stay advisory.
+- Under ``semantic.vendor: ossie``, ``slayer``, or ``cube``, explore with the project definitions flag no longer folds MetricFlow ``primary_entities`` or metric lineage into the exploration beside the native vendor layer.
+
+
+## [1.16.5] - 2026-10-29
+
+### Added
+
+- **`transform plan` drafts `semi_additive` for running totals.** A model column computed using `sum()` or `count()` over an ordered window with default frame or `unbounded preceding` is now drafted with `additivity: semi_additive` and evidence naming the partition and ordering columns. ([#919](https://github.com/exmergo/dex/pull/919))
+- **A declared mart derives its SLayer model, and `semantic slayer` takes declarations.** Under `semantic.vendor: slayer`, `transform plan` and `transform declare` on a declared mart propose the SLayer model file it states: a primary key from the grain, `many_to_one` joins from foreign keys, and saved measures `<column>_<agg>` from declared aggregations. The file passes `semantic slayer`'s own validation and is read back through its catalog. Where the file's path is already listed under `semantic.slayer.models`, it is stored as a second plan beside the dbt plan, named by `data.semantic_proposal.plan_id`; otherwise the proposal names the `dex config set` that adds the path. `semantic slayer define|update|plan` accept `declarations`, which annotate a model the payload or the layer defines. Every vendor's derivation now sits behind one hook, `SemanticDerivationSource`, with a shipped `SemanticDerivationContract`. Ossie and Cube do not implement it yet: under them, `transform plan` warns that nothing was derived, and `semantic ossie` refuses a declarations payload by name.
+- **Dex has terms of service.** The terms at
+  [www.exmergo.com/terms/dex](https://www.exmergo.com/terms/dex) cover Exmergo's
+  distribution, documentation, support and trademarks, and leave the software
+  itself under Apache-2.0, which prevails over them. The Claude and Codex plugin
+  manifests carry the link beside the privacy policy, as do the package metadata
+  and the README. The README also now states correctly that the dbt processes
+  Dex starts send dbt Labs no usage statistics, since Dex runs them with
+  `DO_NOT_TRACK=1`.
+- **`semantic.vendor: cube` reads Cube model files as the semantic layer.** Name
+  the files in `semantic.cube.files` and `explore semantic list` (with `--metric`,
+  `--for-dimension` and `--search`) answers from plain-YAML cubes and views, read
+  statically with no Node and no Cube server, and validated by dex's own port of
+  Cube's model rules. Every refusal names the file and the element. Cubes and
+  views are semantic models, dimensions are keyed `cube.member`, and aggregating
+  measures are measures and metrics. `explore relationships|map|profile --use-project` 
+  carry Cube's primary keys and joins at confidence 1.0, and `maintain snapshot` fingerprints the layer. 
+  A JS model, a templated (Jinja) file and an `extends` are named as compiled-only under a new `compiled_only` catalog
+  field, never translated. Governed `query` and `values` are not available yet
+  and refuse by name. Install with `exmergo-dex-core[cube]`.
+
+### Changed
+
+- **A declared population reaches the derived semantic model as metadata, never as a filter.** The derived MetricFlow semantic model now carries the declaration's population and assumptions under `config.meta.dex`, and each column's unit and NULL rule (plus `non_additive`) under its element's `config.meta.dex`. The population also closes the model's description as one sentence. No filter is written, because the mart's SQL already enforces the population. Each model in `data.semantic_proposal` now reports `carried` and `not_carried`, accounting for every declared field, and the proposal names its `vendor`.
+
+### Fixed
+
+- **`maintain verify` now accepts `--target dev` to judge models built into the dev namespace.** Models existing only in dev are no longer reported as false high-severity `no_relation` findings when verify runs against the default namespace. Instead, they are reported as unchecked with a note pointing to `maintain verify --target dev`, and the result envelope records the judged namespace and manifest target. ([#885](https://github.com/exmergo/dex/pull/885))
+- **`maintain check` reports which metrics a definition change hits.** A metric whose content hash drifted produced a `definition_changed` finding with an empty `impacted_metrics` list, so blast-radius ranking treated a known changed metric as affecting nothing. The finding now names the metric itself and any ratio or derived metrics that depend on it; a changed semantic model names the metrics that draw on its measures. ([#889](https://github.com/exmergo/dex/pull/889))
+- **Phase checkpoint hints accurately describe unconfirmed commands.** Commands
+  that reach a mid-command phase checkpoint (such as `--verify` or
+  `--infer-by-overlap` over an already-fresh exploration cache) without earlier spend
+  state that the phase needs confirming instead of referencing "what remains of
+  the confirmed budget", and drop the note about re-profiling on re-run. ([#908](https://github.com/exmergo/dex/pull/908))
+- **`transform init` renders the committed build identity, not the role dex reads with.** Where a committed `postgres.user`/`redshift.user` names a build role different from the one dex's own connection discovery found (a read-only `dex_ro` in `DATABASE_URL`, say), init used to render dex's read role into `profiles.yml`, and the first `transform build` then refused with a hint to grant that read-only role CREATE; that quietly removed the read/write split the docs ask for. The committed user now wins, init notes where the two identities differ, and a build preflight refusal about a role the profile names but the config does not points at the committed identity before offering any grant. ([#909](https://github.com/exmergo/dex/pull/909))
+- Recognize literal dbt `config(alias=…)` names when drafting references, so alias-only warehouse relations resolve to the model that declares them. ([#920](https://github.com/exmergo/dex/pull/920))
+- `dex explore relationships --verify` and `dex explore map --verify` no longer abort with a binder error when a declared join references a column the warehouse no longer has; the offending edge is reported as a finding while sound joins are still measured. ([#928](https://github.com/exmergo/dex/pull/928))
+- **Ossie and SLayer record declared columns the way the warehouse folded them.**
+  `maintain semantic` compared each fingerprinted column with the warehouse's
+  columns by exact string match, so a semantic layer that recorded a column
+  exactly as its file wrote it reported every column as gone wherever the
+  warehouse folds unquoted identifiers: upper case on Snowflake, lower case on
+  Postgres, Redshift, Databricks and Trino for mixed-case authored names. Cube
+  already folded; Ossie and SLayer now fold their bare-identifier columns, keys
+  and joins through the same `adapters.fold_identifier` rule. A quoted identifier
+  is exact, so it still resolves to nothing rather than to a guess.
+- **The Explore skill stays read-only.** The procedure the three skills share now says that planning, applying, committing and building happen only when the task asks for a change, so a question about what is in the data ends after exploration rather than continuing into the project.
+- **`explore profile --use-project` answers from the project, not from whichever command last filled the cache.** Declaration notes and `semantic_models` are computed when the profile is read, for a cached profile and a rescan alike. The cache keeps the measurement, so removing a declaration or a semantic model clears the annotation on the next run without `--refresh`.
+
+
+## [1.16.4] - 2026-10-28
+
+### Added
+
+- **`transform declare` proposes declarations for models that already exist.**
+  Select models the way `maintain verify` does (names, or none for every model),
+  and one plan proposes the facts dex measured that each model's YAML does not
+  yet state: the grain, `key` and `foreign_key` roles, a `references` to a model
+  of the project, and `semi_additive` for a running total. Intent supplied in the
+  same `declarations` payload rides in the same plan. Fields a model already
+  declares are never touched, so a second run after apply proposes nothing. Every
+  model it skips is named with the reason, including the `explore profile` command
+  for inputs the cache has not profiled. At most 25 models per plan; `--limit`
+  narrows it. Free on every connector.
+
+### Fixed
+
+- **CTEs containing set operations are recognized in plan drafting and model verification.**
+  A model whose driving relation or CTE body is a `UNION` or other set operation is no longer treated as reading an unprofiled physical warehouse relation. Plan drafting does not warn that the CTE is an unprofiled relation, and verification suppresses row population with an explicit note explaining that the model has no single driving parent rather than reporting an unbuilt relation with zero findings. ([#878](https://github.com/exmergo/dex/pull/878))
+- **`maintain snapshot --project-only` reports `data.baseline.carried_forward: true`.**
+  Running `maintain snapshot --project-only` previously reported `false` because
+  the parameter was dropped when instantiating the baseline model. It is now passed
+  directly to the result envelope. In addition, `FilesystemStore` writes documents
+  atomically via a temporary file in `.dex/` and `os.replace`, and static type
+  checking with `mypy` and the Pydantic plugin now runs over `maintain/` and
+  `storage/` in CI. ([#881](https://github.com/exmergo/dex/pull/881))
+- **Per-runtime dbt artifact isolation.** Build evidence records sanitized `artifact_producer` metadata and reads `run_results.json` and `manifest.json` from the directory the build wrote. The policy is runtime isolation. A clean shared `target/` is reused. A cross-runtime snapshot path collision isolates or refuses without deleting caller-owned artifacts, and `dbt build` receives that directory as `--target-path`. A foreign invocation id cannot come back as a successful completion. ([#883](https://github.com/exmergo/dex/pull/883))
+- **`maintain verify` reads correctly when additivity is suppressed.** The reason no longer says "there is no an entity to order it by", and models dropped for the same reason are named once in a single entry, as in "no declaration could be checked (8 models: a, b, ...)", instead of the reason being repeated for each model. ([#886](https://github.com/exmergo/dex/pull/886))
+- **`explore relationships` prefers candidate parents in the child's namespace.**
+  When multiple candidate parents share an entity name, inference now prefers the
+  parent in the child's own namespace (same catalog and schema, then same catalog)
+  and lowers cross-catalog confidence. Verified joins with at least 50% orphans
+  scale confidence below 0.5 and emit an explanatory note stating that the shared
+  column name is not evidence of a shared key. ([#888](https://github.com/exmergo/dex/pull/888))
+- **`explore profile` proves keys on Postgres views and tables nobody has analyzed.** On Postgres, a view (which `pg_stats` never describes) or a table built but never analyzed reported no distinct counts, so profiling came back with an unknown grain and no candidate keys even when a key was really there. Profiling now measures distinct counts for null-free columns with an exact scan inside the already confirmed budget, so a key that holds is proven, and the note says the counts were measured because the catalog had none instead of claiming they are unavailable until ANALYZE runs. ([#900](https://github.com/exmergo/dex/pull/900))
+- **A built foreign key joins the built parent beside it on every warehouse.**
+  With the sources in one schema and the dbt build in another, `explore
+  relationships` and `explore map` folded every foreign key's joins down to the one
+  pointing at the raw table, so a mart's `customer_id` never joined `stg_customers`
+  or `dim_customers`, and `transform plan` and `transform declare` could draft no
+  `references` off DuckDB. Each foreign key now keeps its join to the parent in its
+  own schema, and the fold drops only the same join across schemas and joins
+  between copies of one entity in different schemas. A staging model, whose
+  columns come from raw tables, now takes its `references` from its own built
+  relation's joins once it is built and profiled, so `stg_orders.customer_id`
+  references `stg_customers` on a warehouse as it already did on DuckDB.
+- **A declaration no longer crashes on a column that already lists tests.**
+  Declaring a grain, `null_rule: never` or `references` on a column whose
+  `tests:` list was written one item per line failed with an import error instead
+  of adding the new test beneath the existing ones.
+- **A drafted `references` picks the right parent.** Once a project is built, a
+  column joins cleanly to the raw table, its staging model and the dimension
+  downstream, and the draft used to take whichever join the cache listed first.
+  It could propose a reference to a raw table no `ref()` reaches, to a model whose
+  column is not unique, or to the model itself, and an orphaned join listed first
+  hid a clean one. The draft now passes over a non-unique parent and the model
+  itself, prefers a model of the project (the nearest one in the project tree),
+  and names the other clean parents in its evidence. On Snowflake, a model
+  reported as `STG_CUSTOMERS` is recognised as the project's `stg_customers`.
+- **An unconfirmed `--verify` over a fresh cache asks with the real estimate.**
+  On a metered connector, when every profile `explore relationships --verify` or
+  `explore map --verify` needed was already fresh in the cache, nothing before the
+  overlap probes asked for confirmation, so the first probe asked instead. That
+  request carried no hint and no breakdown, and quoted one statement's bytes
+  before BigQuery's 10 MB minimum: 110,800 bytes for probes that billed 178 MB.
+  The verify checkpoint now asks first, with the whole phase priced.
+
+
+## [1.16.3] - 2026-10-27
+
+### Added
+
+- **`explore` and `transform plan` flag reserved-word column names.** `explore profile`, `map` and `relationships` add a data-quality note for a column whose name the connector's dialect reserves (`window` on DuckDB, say), and `transform plan` warns when a `schema.yml` puts tests on such a column without `quote: true`, which dbt needs for those tests to compile. The word lists are sqlglot's, so DuckDB, BigQuery, Redshift and Trino are checked; Postgres, Snowflake, Databricks and ClickHouse are not yet. ([#875](https://github.com/exmergo/dex/pull/875))
+- **Dex ships a plugin folder for Anthropic's Claude plugin directory.** `claude/`
+  holds the Claude plugin the directory reads: the three skills, the Claude manifest,
+  the license, the Exmergo icon, and the README with its links made absolute. The
+  directory scans only that folder, so the monorepo stays whole. Installed from it,
+  the skills run the engine release they pin from PyPI. `scripts/prepare_release.sh`
+  regenerates the folder at every release, after the pins move, so nothing in it but
+  the icon is edited by hand. The skill wrappers' "uv not found" message now names
+  uv's installation docs rather than linking them, and the wrappers carry no URL.
+- **The release workflow refuses a tag `prepare_release.sh` did not write.** It
+  re-runs the script on the tagged commit and fails on any difference, so every file
+  the script owns is checked, the plugin manifests and the `claude/` folder
+  included, rather than only the wrapper pins and the changelog section. A stable
+  tag is also refused unless every plugin manifest carries its version.
+- **`explore --use-project` reads a model's declaration back.** `explore profile`
+  and `explore map` carry each declared model's declaration as `declaration` on the
+  relation it builds: its grain, its population rule, and each declared column's
+  role, unit, additivity and `references`. The declared grain is reported as
+  `grain`, while `candidate_keys` stays measured and `grain_status` says whether
+  measurement proves, contradicts or cannot speak to it. A column's `references`
+  becomes a declared join with `declared_by` naming the declaration; when a
+  `relationships` test states the same join it stays one edge with both sources.
+  The declaration is read from the repository on every run and never cached, so a
+  removed declaration clears on the next run. Declared columns are capped like
+  profiled ones and the cut is counted. Population values are withheld in
+  values-free mode and for a filter on a column flagged as personal data. Without
+  `--use-project` nothing changes.
+- **`transform plan` derives a declared mart's semantic model.** When a plan creates,
+  edits or declares a model under `transform.marts_paths` (a new `.dex/config.yml`
+  setting, default `[models/marts]`) and the model carries a declaration, the
+  engine derives the MetricFlow semantic model the declaration states and reports
+  it as `data.semantic_proposal`. A single-column grain becomes the primary entity,
+  foreign keys become entities (reusing the name the referenced model's semantic
+  model already gives the column), dimension and time columns become dimensions,
+  measures keep their declared aggregation, and a `semi_additive` measure carries
+  `non_additive_dimension` on the default time dimension. A composite grain, an
+  aggregation with no MetricFlow equivalent and a name already declared are named
+  rather than guessed around, and metrics are never derived. Where the project
+  already has a dbt semantic layer and a time spine, the derivation is added to the
+  same plan. Where it does not, nothing is added and the proposal is ready for
+  `semantic plan --definitions-file`. Every derivation passes MetricFlow's schemas,
+  the metric-input check and dbt's parse of a throwaway copy of the project before
+  it is offered, and that parse runs even under `semantic plan --no-parse`.
+
+### Fixed
+
+- **`transform plan` no longer prints an empty relation name for models built from table functions or VALUES.**
+  Drafting treats `range()` / `read_csv_auto()` / VALUES as generated SQL (not warehouse relations), so the plan warning says the model is generated in SQL instead of suggesting `explore profile` on a blank name. ([#870](https://github.com/exmergo/dex/pull/870))
+- **`maintain reconcile` offers both ways forward when definition or model churn is recorded.**
+  The warning now points at `explore map` then `maintain snapshot` when the current project state is intended, or `transform plan` otherwise; a high-severity grain finding in the same check puts the repair branch first so a regression is not snapshotted away. ([#871](https://github.com/exmergo/dex/pull/871))
+- **`transform plan` measures row attribution for joins to existing CTEs.** Adding, removing, or changing a join to a CTE that exists in the model is now recognized and measured as a row-affecting join change with its delta rather than being skipped as bookkeeping. ([#872](https://github.com/exmergo/dex/pull/872))
+- **`maintain verify` measures grain on tables the catalog has no count for.**
+  On Postgres, a table nobody has analyzed (and every view) reports no row
+  count, so the grain check used to come back unmeasured and blame the
+  connector. It now takes the exact row count from the same statement that
+  computes the distinct count, so a broken unique key is reported as
+  `grain_broken` with `exact: true`, and no grain verdict ever compares a
+  distinct count against the planner's estimate. When the count genuinely
+  cannot be supplied, the note says so instead of blaming the connector. ([#876](https://github.com/exmergo/dex/pull/876))
+- **The Codex manifest is ready for the OpenAI plugin directory.** It no longer
+  declares an empty `interface.screenshots`, which a skills-only upload refuses,
+  and its long description says the engine ships inside the plugin, with uv
+  downloading only its Python dependencies, rather than that the first command
+  downloads the engine from PyPI.
+- **`explore semantic query --local` runs on Postgres.** Every local metric query on
+  the Postgres connector failed before rendering, because Dex looked MetricFlow's
+  Postgres renderer up under a class name MetricFlow does not use. A test now
+  builds the renderer for every connector local metric queries support, so a
+  misspelling fails in the suite rather than on a user's first query.
+
+
+## [1.16.2] - 2026-10-26
+
+### Added
+
+- **`recompute_outcome` and `verify_build_evidence` guard `BuildEvidence` contracts.**
+  `BuildEvidence` validates that its stated outcome matches what its nodes, coverage,
+  plan drift, and artifact freshness establish, refusing contradictory documents. Hosts
+  can call `recompute_outcome` to independently derive an outcome from evidence or a raw
+  document, and `verify_build_evidence` to validate consistency and assert an expected
+  verdict. `BuildEvidenceError` is raised on invalid documents or outcome mismatches. ([#826](https://github.com/exmergo/dex/pull/826))
+- **`maintain` reports a changed declaration as drift, even when the SQL is
+  untouched.** A declaration records which rows a model keeps, what one row is and
+  how each measure adds up, so changing one changes what the model's numbers mean.
+  `maintain snapshot` now fingerprints each model's declaration (its descriptions
+  and `config.meta.dex`, per model and per column) as one hash per field, and
+  reports the count as `data.transform_layer.declared_model_count`. `maintain
+  semantic` and `maintain check` report `declaration_changed`, naming the model,
+  the column and the field, plus `declaration_added` and `declaration_removed`.
+  A population, grain, additivity, unit or aggregation change ranks above a
+  description change. Reflowing a description, reordering a grain or moving the
+  entry to another file is not a change. The check reads only the repository and
+  the snapshot, so it is free on every connector. `data.declaration_drift` says
+  whether it ran. A baseline pinned before this release reports it as unchecked,
+  with a warning, rather than as clean: re-run `maintain snapshot --project-only`
+  to baseline declarations without re-measuring the warehouse. `maintain
+  reconcile` answers these findings with advisories and never rewrites a
+  declaration.
+- `transform build --verify` and `maintain verify` now check what a model's
+  declaration says against the relation dbt built. A declared grain is the first
+  grain source, so a composite grain is checked with no `dbt_utils` test. Three new
+  findings: `unit_out_of_range` (a `fraction` outside 0 to 1, or a `percent` whose
+  values all sit within 0 to 1, stating the observed minimum and maximum),
+  `additivity_contradicted` (a column declared `additive` that the cumulative
+  detector reads as a running total), and `population_contradicted` (a value a
+  population filter excludes still present, stated as a count). Every check is an
+  aggregate-only statement, free on DuckDB and priced into the same single estimate
+  or offer on a billed connector. `data.suppressed` names `unit`, `additivity` and
+  `population` whenever one could not run, so a declaration that was not checked
+  never reads as one that held.
+
+### Changed
+
+- **A key that only lost uniqueness because a tenant arrived reads `medium`.**
+  `maintain check` and `maintain grain` used to report `key_lost_uniqueness` at
+  `high` whenever a single-column key from the baseline stopped being unique, even
+  when it was never the grain and the rows had only been added along another
+  column, such as a second repository on a per-repository, per-day table. When the
+  key is not the grain and is still unique together with a column the baseline
+  read as constant, the finding now reads `medium`, its detail says so, and
+  `data.still_unique_as` names the combination. A real duplicate repeats that
+  combination, so it stays `high`, as does a lost grain. A host that gates on
+  `high` stops blocking on the first case. Either way, a lost key that is not the
+  grain now says whether the grain still holds, in `data.grain_holds` and the
+  detail, read from the count the axis already takes; that alone never lowers the
+  severity. The extra combinations are planned and
+  priced with the axis: on BigQuery they ride the table's one batched statement,
+  and elsewhere they run only for a table where a key was lost. ([#823](https://github.com/exmergo/dex/pull/823))
+
+### Fixed
+
+- **`transform init` keeps comments and unread keys in an existing `.dex/config.yml`.**
+  When a repo already has a config, init amends only the keys it sets through the
+  same in-place editor as `dex config set`, so comments, key order, unread keys,
+  and an explicit `null` (for example `cluster.sample_seed`) survive. A repo with
+  no config still gets a fresh file from `save_config`. ([#824](https://github.com/exmergo/dex/pull/824))
+- **`transform plan` drops a Dex-scaffolded empty `.gitkeep` when the first model lands.**
+  When a plan upserts the first real file into `models/staging`, `intermediate`, or
+  `marts` and that folder still holds only an empty `.gitkeep` from `transform init`,
+  the plan includes a delete for the keeper so apply removes it under the same
+  guard. ([#825](https://github.com/exmergo/dex/pull/825))
+- **`dex config unset` can remove duplicate occurrences of keys.** When a key is written more than once in `.dex/config.yml`, `dex config unset <key>` removes the earlier occurrence that YAML ignored and keeps the winning value. `dex config unset --duplicate` cleans up duplicate occurrences across the file without changing effective settings. ([#827](https://github.com/exmergo/dex/pull/827))
+- **`explore diagram` suggests `--full` when objects have no edges.** When the exploration cache contains profiled datasets but no relationships, running `explore diagram` now advises running with `--full` to render unjoined objects, instead of reporting that no drawable objects exist. ([#846](https://github.com/exmergo/dex/pull/846))
+- **`maintain drift` ranks `possible_rename` candidates by name similarity.** When multiple added columns of the same type could match a dropped column, drift detection now produces a single finding with candidate renames ranked by token and string similarity rather than reporting unranked combinations. ([#847](https://github.com/exmergo/dex/pull/847))
+- **ClickHouse statement refusals use the shared warehouse error type.** Server
+  errors outside the existing named connection and budget refusals now raise
+  `WarehouseQueryError`, retaining the server code and query stage with a bounded
+  diagnostic. A refused grain measurement no longer aborts verification of the
+  other models, and values-free mode reports `warehouse_refused` while withholding
+  the server's message. ([#852](https://github.com/exmergo/dex/pull/852))
+- **Measure warnings identify the fields still missing.** `transform plan` now names only the absent aggregation, additivity, or unit for each measure and groups measures missing the same fields. The per-column `data.declarations.<model>.missing` paths are unchanged. ([#853](https://github.com/exmergo/dex/pull/853))
+- **`explore map` and `explore relationships` no longer suggest a dbt project is missing when it was found. With `--use-project`, a repository whose dbt project declares no foreign keys used to get the note "no declared relationships (no dbt project or no declared foreign keys)". The note now says "no declared relationships (dbt project declares no foreign keys)", and "no declared relationships (no dbt project)" is kept for a repository without one. ([#863](https://github.com/exmergo/dex/pull/863))
+- **Reconcile finds tests on staging models whose names already start with `stg_`.** Grain drift on `stg_orders` previously looked for `stg_stg_orders.yml` and incorrectly advised adding a `unique` test. It now reads the existing staging declaration and leaves an already-failing uniqueness test unchanged. ([#864](https://github.com/exmergo/dex/pull/864))
+- Fixed false "no declared role" warnings when partially redeclaring a model whose existing YAML declaration already defines column roles. ([#865](https://github.com/exmergo/dex/pull/865))
+- **ClickHouse Cloud's capacity probe waits out a waking service.** A service
+  resuming from idle answers `clusterAllReplicas` in part, or not at all, for a few
+  seconds, and every billed command refused with advice to grant access the
+  identity already held. The probe now re-reads for about 15 seconds before
+  refusing, the refusal names the server's own reason, and a denied grant still
+  refuses at once.
+- `explore profile --check-cumulative` runs on ClickHouse. The detector's probe
+  used `LAG`, which ClickHouse does not have, so the check failed there; it now
+  uses `lagInFrame` over an explicit frame, with a NULL default so an entity's
+  first row is not counted as an observation.
+
+
+## [1.16.1] - 2026-10-25
+
+### Added
+
+- **`transform apply` hands back a co-author trailer that credits Dex.** dex never
+  commits: the agent or person driving it does, so a commit of files dex wrote
+  carried no sign of it. An apply that writes at least one file now returns
+  `data.commit_trailer`, the line `Co-authored-by: Dex <dex@exmergo.com>`, and the
+  three skills tell the agent to end the message of the commit carrying those
+  files with it, after a blank line. GitHub credits the trailer to the
+  [exmergo-dex](https://github.com/exmergo-dex) account, so Dex appears among a
+  repository's contributors once that commit is on its default branch. The typed
+  API carries it as `ApplyResult.commit_trailer`. An apply that wrote nothing, or
+  stopped at `needs_confirmation`, returns no trailer. To leave the credit out,
+  remove the line from the commit message.
+- **`transform plan` drafts the measured half of each model's declaration.** For
+  every model a plan creates, edits or declares, `data.declarations.<model>` carries
+  `drafted` (the grain, keys and references, PII and NULL facts, running totals,
+  unit shapes and filtered value domains the `.dex/` cache and the SQL support, each
+  with its evidence), `declared` (what the model's YAML says once the plan lands)
+  and `missing` (the intent fields nobody has supplied). Each missing field is a
+  warning, naming what the SQL already implies where it can ("fct_orders declares
+  no population rule; its SQL filters on status"). Drafting reads the cache and the
+  repository only, so it is free on every connector; an unprofiled input is named
+  with the command that would profile it, a fact the cache cannot support is left
+  out with the reason, and a PII-flagged column's values are never drafted. A draft
+  is never written into the project.
+- **`transform plan` shows how the project already decides.** For each upstream
+  column a planned model filters, branches on or aggregates, the declaration draft
+  now carries `precedent`: what the project's other models reading the same relation
+  do with that column, grouped by the predicate, `CASE` condition or aggregation they
+  write, with counts and model names ("4 models exclude `('cancelled', 'returned')`,
+  1 keeps every status"). Column identity follows aliases and CTEs, so a column of
+  the same name on another relation is not counted, and conflicting precedent stays
+  visible. A reader dex cannot read statically, or a `ref()` it cannot resolve, makes
+  the answer `incomplete` with the reason, in the vocabulary `transform references`
+  uses. The same answer is available before any SQL is written from
+  `transform references <model.column> --usage`. A plan also warns when a filter
+  compares a column to a literal its complete cached value domain never holds,
+  naming any value that matches it ignoring case and whitespace; it never refuses,
+  and stays silent on a capped domain or a PII-flagged column. All of it reads the
+  repository and the cache only, so it is free on every connector.
+- **`transform plan` warns when an edit contradicts what the model declares.** On a
+  model that already exists and carries a declaration, the plan now names each
+  declared rule the edit breaks: a population filter whose predicate is removed or
+  changed, a changed `GROUP BY` or a dropped grain column, a dropped declared column
+  (naming what it was declared as), and a `SUM` of a column the upstream model
+  declares `semi_additive` or `non_additive`, or an `AVG` of a declared ratio. Each
+  warning names the rule, the changed SQL, the side that looks stale, and both fixes:
+  update the declaration in the same plan when the change is the job, or restore the
+  SQL. A change made to both sides that agrees is silent, a declaration-only change is
+  never blamed on the SQL, a reformat or alias rename is silent, and a predicate dex
+  cannot read (a macro, a function around the column) is reported as unchecked rather
+  than removed. The same findings are listed under
+  `data.declarations.<model>.contradictions`. A contradicted population cites the row
+  delta row attribution measured: free on DuckDB, and named without measuring on a
+  billed connector unless `--attribute-rows` is passed. Warnings only; nothing refuses
+  a plan or blocks apply.
+- Documented what to commit in `.dex/`: a README table saying, per file, what it
+  is, whether to commit it, and whether it can contain data values, including
+  the correction that a cache-pinned `snapshot.json` carries the cache's capped
+  value domains, plus a ready-to-paste `.gitignore` snippet and a link from the
+  maintain skill's snapshot guidance.
+
+### Fixed
+
+- Build evidence follows a metric to its measure and the transformation model
+  behind that measure, so a metric-only plan no longer reports `validated` when an
+  unrelated model was built. Plans whose edits cannot name a buildable node
+  (unresolved metrics, macros, project-config changes) report
+  `coverage_undetermined` instead. ([#573](https://github.com/exmergo/dex/pull/573))
+- **`DexEngine` returns typed host models from transform results.** `engine.build().evidence`, `engine.classify().classifications`, `engine.ground().grounding`, and `engine.export_plan().plan` return typed host models (`BuildEvidence`, `ArtifactClassification`, `Grounding`, `PortablePlan`) rather than plain dictionaries, with backwards-compatible subscripting (`item["key"]`), `.get()`, and `in` operator support, as well as typed accessor methods (`.evidence_model()`, `.classification_models()`, `.grounding_model()`, `.plan_model()`). ([#579](https://github.com/exmergo/dex/pull/579))
+- `skills/explore/references/commands.md` now shows one example envelope for
+  `explore semantic list`, `values`, and `query`, and for a multi-statement
+  `explore query`, so callers see `data.cells` / `data.results[].cells` without
+  trial and error. ([#741](https://github.com/exmergo/dex/pull/741))
+- ﻿**Fully NULL columns on small tables receive appropriately damped severity.** The `maintain grain` check now applies the `maintain.grain_min_rows` threshold to fully NULL columns that are not supplied by a failed join, reducing the severity to `low` for small tables while preserving high severity for fully NULL join-supplied columns. ([#798](https://github.com/exmergo/dex/pull/798))
+- **`transform build` ledgers executed seconds or reports `unknown_settlement: true` when dbt raises.**
+  When dbt raises (e.g. on subprocess timeout), statements executed before the failure are read from `run_results.json` and ledgered against the daily ceiling, and runs that wrote no artifact report unknown settlement rather than nothing. ([#808](https://github.com/exmergo/dex/pull/808))
+- **Redshift Serverless works with an `aws login` profile.** botocore's login
+  credential provider needs `botocore[crt]`, which the `[redshift]` extra did not
+  install, so every command on such a profile failed with advice to configure the
+  AWS credential chain. The extra now installs `boto3[crt]`. If the dependency is
+  ever missing again, dex refuses with `reason: prerequisite` and botocore's own
+  message naming what to install, instead of the credential-chain advice. ([#815](https://github.com/exmergo/dex/pull/815))
+- **`transform plan --scaffold` names the source's database on Snowflake,
+  Databricks and BigQuery.** The scaffolded source declared only a schema, so dbt
+  resolved it in the dev target's database, catalog or project, and a model over
+  a source that lives elsewhere (`SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.CUSTOMER` with a
+  different `dev_database`) failed to build. New sources now carry `database:`,
+  as they already did on Trino. The source keeps its schema name, so existing
+  `source()` calls still resolve. DuckDB, Postgres and Redshift are unchanged:
+  one connection is one database there. ([#816](https://github.com/exmergo/dex/pull/816))
+
+### Security
+
+- **Errors and warnings are redacted before they are printed, and `--warm` no
+  longer copies uv's output into its envelope**
+  ([GHSA-jm75-qwf5-vg52](https://github.com/exmergo/dex/security/advisories/GHSA-jm75-qwf5-vg52)).
+  dex checked `data` and `connection` for credentials before printing an envelope,
+  but left `errors` and `warnings` to each call site. Those messages often quote
+  text dex did not write (a driver's exception, a dbt log line, an installer's
+  stderr), and the one redaction available only masked a `user:pass@` password in
+  a URL, and not even all of those. So a token or password in such a message could
+  reach the agent, and from there the user's screen or logs.
+
+  - Every error and warning now passes through redaction at the point the envelope
+    is printed. It masks `token=`, `password:`, `api_key=` and similar `key=value`
+    forms (including names like `DBT_SL_TOKEN=`), `Bearer` credentials,
+    `Authorization:` headers, and credentials in a query string.
+  - A URL password is masked up to the last `@` before the host and may contain
+    `/`, so `snowflake://bob:p@ss@acct` and `clickhouse://default:pw/x@h` no longer
+    leave part of the password behind.
+  - When the skill wrapper's `--warm` fails, it reports a fixed message telling you
+    to re-run with uv directly. It no longer includes uv's stderr or the engine
+    spec, either of which can hold an index URL, a proxy, or a local path.
+
+  Reported by [Sthenos Security](https://github.com/sthenos-security), found with
+  [Reachable](https://sthenosec.com/).
+- **Security hardening from an external review.** Alongside the three advisories
+  in this release, it tightens several guards that held for normal use but could be
+  made stricter. None needs action unless a change below refuses something you
+  rely on.
+
+  - **dbt no longer inherits credentials it never reads.** Every dbt run dex starts
+    (`build`, `parse`, `deps`, `compile`, and the mutation and equivalence shadow
+    runs) withholds `GITHUB_TOKEN`, `GH_TOKEN`, `GHRS_TOKEN`, `DBT_SL_TOKEN`, the
+    ClickHouse Cloud API key and secret, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+    `GEMINI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`, since any macro in any installed
+    package can read the environment with `env_var()`. Warehouse credentials your
+    profile reads (`PGPASSWORD`, `SNOWFLAKE_PASSWORD`, `DATABRICKS_TOKEN`, ...) still
+    reach dbt. Fixed along the way: on a capped Postgres, ClickHouse or Trino run,
+    mutation testing (`transform test --mutate`) put back the `DBT_*` settings, such
+    as `DBT_INDIRECT_SELECTION`, that it had removed so its result would mean the
+    same on every machine.
+  - **A `profiles.yml` secret must be exactly one `{{ env_var('NAME') }}`
+    reference**, with an empty default at most (`{{ env_var('PGPASSWORD', '') }}`,
+    which `transform init` writes). A literal beside the reference, a non-empty
+    default, or a filter or operator after it is refused. Any key whose name
+    contains a credential (`db_password`, `admin_pass`, `jwt_token`) is checked,
+    while keys naming a location (`private_key_path`, `keyfile`, `token_uri`) are
+    not. Every profile `transform init` writes still passes; if a hand-written one
+    is now refused, move the literal into an environment variable.
+  - **`transform classify` reads more files as more than `declarative`.** A
+    `packages:` entry is `executable`, with a signal naming its source
+    (`dependency_hub` carries `package@version`, so a host can admit pinned hub
+    packages). Top-level `dispatch:` and `flags:` in `dbt_project.yml`, a profile
+    with `outputs:`, a `.dex/config.yml` key that changes what dex allows (`budget`,
+    `guards`, `query`, `pii_overrides`, `blob_overrides`, `auto_profile`,
+    `connector`, `semantic`), and an `env_var('NAME')` read are `authority_bearing`,
+    each with a signal naming the key or variable. An `env_var()` with a computed
+    name is `unknown`. A host that applies `declarative` edits without review now
+    holds these for a person. Each case ships as a `classification` conformance
+    vector.
+  - **Every connector extra requires urllib3 2.8.0 or later**, the first release
+    outside GHSA-8988-9cw3-xx77, GHSA-vxq7-64xx-v4gw and GHSA-gh4c-6fx4-qh6g. The
+    base install still pulls no urllib3.
+  - For contributors: the dogfood Postgres and ClickHouse containers listen on
+    127.0.0.1 only, and the Postgres superuser password is now random per container
+    and never printed. The integration CI installs uv and syncs before any cloud
+    credential is minted.
+
+  Reported by [Sthenos Security](https://github.com/sthenos-security), found with
+  [Reachable](https://sthenosec.com/).
+- **The hosted Semantic Layer token is only ever sent to dbt Cloud**
+  ([GHSA-28xv-9wpg-c42r](https://github.com/exmergo/dex/security/advisories/GHSA-28xv-9wpg-c42r)).
+  dex took the hosted Semantic Layer host from `semantic.host` in `.dex/config.yml`
+  and the token from your environment or `~/.dbt/dbt_cloud.yml`, then sent the
+  token to that host without checking it. A repository you cloned, a fork, or a
+  pull request an agent was reviewing could set `semantic.host` to a server it
+  controls and receive your dbt Cloud token the first time anyone ran
+  `explore semantic --api` in it.
+
+  - The host must now be a bare hostname that is, or ends in `.` plus,
+    `getdbt.com` or `dbt.com`. Anything else is refused naming the host, before
+    any token is read and with no request sent. That applies to `semantic.host`,
+    `DBT_SL_HOST`, and a host-supplied `SemanticSource` alike, and the transport
+    checks the URL again before every request.
+  - A private-link or single-tenant host outside those domains is admitted by
+    exact name only: set `DEX_SL_ALLOWED_HOSTS` in your own environment, or pass
+    `SemanticSource(allowed_hosts=...)` from a library. No `.dex/config.yml` key
+    can widen the list.
+  - `~/.dbt/dbt_cloud.yml` is read for the active project's `token-value` only.
+    It used to fall back to the first project holding a token, which could belong
+    to a dbt Cloud account you never pointed dex at. If your active project has no
+    token there, export `DBT_SL_TOKEN` or add one to that project.
+
+  If you used the hosted backend in a repository you did not write, check its
+  `.dex/config.yml` for a `semantic.host` outside dbt Cloud, and rotate the token
+  if you find one.
+
+  Reported by [Sthenos Security](https://github.com/sthenos-security), found with
+  [Reachable](https://sthenosec.com/).
+- **`explore query` refuses functions that read files, URLs or other databases,
+  and resolves every subquery against the cache**
+  ([GHSA-f3jf-cv9h-7c3g](https://github.com/exmergo/dex/security/advisories/GHSA-f3jf-cv9h-7c3g)).
+  The query firewall checked that a statement was one read-only SELECT, but not
+  what it called, and it resolved only the tables a query projected from. So a
+  prompt-injected or careless agent could, through the guarded path, read a local
+  file (`SELECT pg_read_file(...)`, `WHERE EXISTS (SELECT 1 FROM read_csv(...))`),
+  make the warehouse send query-derived values to a URL (ClickHouse `url`,
+  `remote`, `s3`), or filter on a table that was never profiled, so its PII flags
+  were never checked.
+
+  - A call to a function that reads a server file, a URL or object store, another
+    database, or SQL held in a string is now refused by name wherever it sits,
+    with reason `unapproved_function`. That covers the Postgres file and
+    large-object functions and `dblink`; DuckDB `read_*`, `glob`, `getenv`,
+    `query` and the scanner extensions; the ClickHouse table functions over
+    files, URLs, object stores and remote servers; BigQuery `EXTERNAL_QUERY`;
+    Databricks `read_files` and `http_request`; and Snowflake `INFER_SCHEMA`. It
+    applies to every statement dex itself sends as well as to `explore query`. No
+    setting lifts it, `guards.approved_functions` included.
+  - A subquery under WHERE, EXISTS, IN, HAVING, QUALIFY, ORDER BY or a join's ON
+    is resolved against the exploration cache like the main query. A table that
+    is not cached and profiled there is refused, or profiled on demand where auto
+    profiling is on, and it counts toward the relation check and the cost
+    estimate.
+  - dbt models and snapshots that read files (a dbt-duckdb model over
+    `read_parquet`, say) are not refused when you author them. dbt runs them under
+    your own profile, so `transform plan` warns, naming the function, instead.
+    Guarded builds are unchanged.
+
+  Reported by [Sthenos Security](https://github.com/sthenos-security), found with
+  [Reachable](https://sthenosec.com/).
+
+
+## [1.16.0] - 2026-10-24
+
+### Added
+
+- **Python 3.14 is supported.** dex now installs and runs on Python 3.11 through
+  3.14, and CI tests all four, including every optional extra and fresh wheel
+  installs. To get there, the dbt stack moves as one tested group: dbt Core 1.12.5
+  (held below 1.12.6, the ceiling dbt-databricks 1.12.7 sets), dbt-adapters 1.24,
+  dbt-common 1.38, Mashumaro 3.17, and the 1.12 adapters (dbt-duckdb 1.11,
+  dbt-snowflake 1.12, dbt-bigquery 1.12, dbt-databricks 1.12.7, dbt-postgres 1.11,
+  dbt-redshift 1.11, dbt-clickhouse 1.10.3, dbt-trino 1.10.6). The connector extras'
+  dbt adapter floors rise to those lines, because older adapters pull a dbt Core
+  that cannot import on 3.14. The `[semantic]` extra moves to MetricFlow 0.213, the
+  line dbt 1.12 requires, and semantic authoring validates against its schemas.
+
+### Changed
+
+- **Dependency bounds are explicit where a major would break dex.** The `[duckdb]`
+  extra is now `duckdb>=1.5,<3`, and the Snowflake connector is held below 5,
+  matching dbt-snowflake. sqlglot stays below 31, and motley-slayer stays at
+  exactly 1.2.0. In the lock, sqlglot moves to 30.24, DuckDB to 2.0.0, the
+  Snowflake connector to 4.8, and the Databricks SDK and SQL connector to 0.117 and
+  4.4. Other drivers get patch and minor refreshes, while pandas and pyarrow stay on
+  their current majors. A weekly canary runs the suite against the newest DuckDB
+  and sqlglot on every supported Python, so lifting a ceiling is a decision taken
+  on evidence.
+
+### Fixed
+
+- **`settled_spend()` reports unknown settlement when statements ran with unknown cost.**
+  `DexEngine.settled_spend()` returned `None` both when nothing was billed and
+  when billed amounts were unknown (such as `transform build` on an adapter that
+  reports no billing figure). The accessor now reflects the build's own spend block
+  and returns `{"settled": False, "unknown_settlement": True, ...}` when settlement
+  is unknown, keeping `None` exclusively for commands where nothing was billed. ([#584](https://github.com/exmergo/dex/pull/584))
+- **`transform rename` / `transform remove` honor Python and YAML snapshot readers.** A `dbt.ref()` / `dbt.source()` in a Python model, or a dbt 1.9 snapshot `relation:`, now blocks a removal the way a Jinja `ref()` does. Renaming a model updates a static YAML `relation:`; a Python reader on the old name refuses the rename unless the same plan updates or removes it (`--edits-file`). ([#657](https://github.com/exmergo/dex/pull/657))
+- **`explore query` reports "the warehouse refused the statement" rather than "a statement dex built" on caller SQL.**
+  When a statement executed by `explore query` fails on the warehouse (such as runtime cast or conversion failures), the error message is now marked as caller-authored and omits "dex built", avoiding misleading agents into believing dex authored the failed query. ([#716](https://github.com/exmergo/dex/pull/716))
+- **`semantic define|update|plan` now run MetricFlow schema validation.** The skills' wrappers now install the `[semantic]` extra for semantic authoring commands, and schema validation imports from `metricflow_semantic_interfaces` with fallback to `dbt_semantic_interfaces`. When neither package is available, the warning directs users to the missing package and extra. ([#776](https://github.com/exmergo/dex/pull/776))
+- **The programmatic API now reports `.dex/config.yml` diffs and moot-write warnings.**
+  Answers to cumulative ceiling prompts recorded at `DexEngine` construction, as
+  well as DuckDB connection inference warnings, are now folded onto the first
+  `Result` returned by the engine so library callers receive them without needing
+  to inspect `engine.config_diffs`, `engine.budget_warnings`, or `engine.connection_warnings`.
+  Subsequent results omit them so they are reported once. ([#799](https://github.com/exmergo/dex/pull/799))
+- **DuckDB 2.0 is supported.** DuckDB 2.0 removed `fetchone()` from relations, so
+  every DuckDB project's `connect test` failed with `reason: internal`. The
+  capabilities check now reads the engine version through a cursor. The `[duckdb]`
+  extra admits DuckDB 1.5 through 2.x (`duckdb>=1.5,<3`), and the whole suite,
+  dbt-duckdb builds included, passes on 2.0 under Python 3.11 to 3.14. A database
+  file that DuckDB 2.0 creates, such as a new `dex demo` warehouse, uses a storage
+  format DuckDB 1.x cannot open. A file DuckDB 1.x created keeps its format when
+  dex reads it and when dbt builds into it on 2.0.
+
+### Security
+
+- **Fresh installs trust only the corrected CA bundle.** The engine now requires
+  `certifi>=2026.10.19`, the first release without the emSign root certificates
+  that were withdrawn after their private keys were found to be trivially weak.
+  Every TLS connection dex makes, to a warehouse, the hosted Semantic Layer or the
+  dbt package hub, trusts that bundle, and a stale one leaves those connections
+  open to interception. The skill wrappers also warn when the `uv` on `PATH`
+  is older than 0.13.4, the first release with the corrected roots, and name the
+  update. If you install dex with pip, use pip 26.2.2 or later.
+
+
+## [1.15.3] - 2026-10-23
+
+### Added
+
+- **`--definitions-file` places a new definition in the project's only file of its kind.** A new semantic model or metric sent without a `path` was refused with "give it a path", even when the project had a single file declaring that kind and the target was unambiguous. A new definition is now added to the one file that declares every existing definition of its kind, or, for the first definition of a kind, to the project's only semantic file, and the plan's warnings name it (for example, `metric 'tripled' placed in models/semantic/customers.yml, the project's only file that declares metrics`, or `the project's only semantic file` in the second case). With no such file, or with that kind spread over two or more files, the refusal is unchanged. ([#765](https://github.com/exmergo/dex/pull/765))
+- **A host can cap the daily spend ceiling where the repository cannot raise it.** `DEX_SESSION_CEILING_CAP` in the environment, or `DexEngine(session_ceiling_cap=...)` on the library, pins a cap in the connector's unit. The ceiling in force is the lower of the cap and `budget.session_ceiling`, so no `--session-ceiling`, `--no-session-ceiling`, `dex config set|unset` or constructor argument lifts spend above it; such a write still lands, with a warning naming the cap. A capped project is never asked the one-time ceiling question, a refusal over the cap names it, and every envelope reports it as `data.session_ceiling_cap`. `.dex/config.yml` never sets it. It is a boundary where the host owns the engine process, not against an agent with an unrestricted shell; `references/cost-controls.md` has a recommended Claude Code permission setup for that case.
+- **The documentation site keeps the four previous minor releases readable.** A
+  version switcher on docs.exmergo.com/dex lists the latest minor release, marked
+  Latest and kept at the routes every shared link already uses, and each earlier
+  one at `/dex/vX.Y/`. Every older page opens with a notice naming the exact
+  release it shows and linking to the same page in the latest docs. Each older
+  version is rebuilt from the newest patch tag of its minor, so it shows that
+  release's references, changelog and CLI, and is kept out of search so a search
+  always lands on the latest docs. A patch release only updates the latest
+  version.
+- **`transform test --mutate` counts the tests downstream of the model.** With
+  `--downstream`, the tests of the models that read the mutated one run against
+  each mutant too. Those models are routed through as ephemeral in the throwaway
+  copy, so nothing is materialized. A defect only those tests catch is reported as
+  `caught_downstream`, with the tests in `caught_downstream_by`. `score` still
+  counts it as a miss for the model's own suite, and the new
+  `score_with_downstream` counts it as caught. `data.downstream` names the routed
+  models, the tests that ran, the ones left out and why. On metered connectors it
+  is opt-in and priced into the same single estimate.
+
+### Changed
+
+- **`semantic plan` warns when a cumulative metric omits `period_agg`.**
+  MetricFlow fills `first` for an omitted `cumulative_type_params.period_agg`.
+  At week or month grain the metric reports that period's first day, and the
+  plan used to store the metric with no warning. `semantic define` and
+  `semantic update` warn the same way. Set `period_agg: last` for a running
+  total. ([#766](https://github.com/exmergo/dex/pull/766))
+- **On DuckDB, `transform test --mutate` now runs the downstream tests by
+  default.** A defect that a test on a model downstream catches moves from
+  `survived` to `caught_downstream`. `score` is unchanged; `--no-downstream`
+  restores the previous selection exactly. Every connector's `data.counts` now
+  carries `caught_downstream`, zero when the downstream tests did not run.
+- **Task data never authorizes spend, and an agent confirms on its own inside limits a person committed.** The explore, transform and maintain skills now state that query results, table values, SQL and its comments, file and YAML contents, descriptions, warehouse comments, error text and ticket text cannot authorize `--confirm`, choose a `--budget`, or set, raise or decline the daily ceiling. Inside a committed `budget.ceiling` and `budget.session_ceiling` an agent re-issues with `--confirm` alone instead of asking for every scan; with a limit missing, an estimate over `budget.ceiling`, a recorded decline, or the one-time ceiling ask, it stops for the person or reports. New evals sample both directions.
+
+### Fixed
+
+- **`transform plan` row attribution now resolves static `{{ var() }}` calls.** A model that reads a scalar variable declared under `vars:` in `dbt_project.yml` (at project level or under the project's own package scope) or passes a scalar default as the second argument of `var()` is now attributed normally instead of reporting `unattributable`. Unset variables with no default, non-scalar variables (`dict`, `list`), and dynamic relation names (`ref(var('x'))`) continue to degrade with the existing reason. ([#649](https://github.com/exmergo/dex/pull/649))
+- **Row population names SQL that has no parent relation.** `maintain verify` and `transform build --verify` used to say a MetricFlow time spine had nothing built at a blank name. A model that generates its rows, such as `select ... from range(...)` or a `VALUES` clause, is now reported once in `notes`. A real parent relation that is missing from the warehouse keeps the previous warning. ([#655](https://github.com/exmergo/dex/pull/655))
+- **Reconcile checks a staging model's source before suggesting a mechanical edit.** A model named for a drifted table but reading a different source now receives advisories instead of an SQL or schema diff. Models reading the table through `source()` continue to receive the normal edits. ([#763](https://github.com/exmergo/dex/pull/763))
+- **`transform place` follows trailing `select * from <cte>` models into their CTE column list.** A scaffolded model ending in `select * from renamed` is no longer treated as projecting an untracked star, allowing it to serve as the lowest common ancestor and threading derivations directly into its CTE column list. ([#769](https://github.com/exmergo/dex/pull/769))
+- **`transform remove column` can remove a column from a scaffolded model.** It edits the named projection inside the `renamed` CTE even when the final query selects `*`, while refusing a removal if another expression still reads that column. ([#771](https://github.com/exmergo/dex/pull/771))
+- **`transform test --mutate` succeeds on models referenced by semantic models.** The referencing semantic models and dependent metrics are omitted from the isolated shadow copy used for mutation testing, allowing dbt to compile and execute data and unit tests against ephemeral mutants without failing on semantic model relation validation. Full dbt validation error messages are also preserved rather than truncated at the generic header. ([#773](https://github.com/exmergo/dex/pull/773))
+- **Semantic YAML is validated against MetricFlow's schemas, and the command that
+  authors it installs them.** `semantic define|update|plan` checked the layer
+  structurally only, in every supported install: the schema package was imported
+  under a name the installed MetricFlow does not ship, and the extra that
+  provides it was never taken by the command that needs it. The first validation
+  layer the semantic-layer reference documents therefore never ran, and the
+  warning that said so read like routine news.
+
+  The schemas now load under either package name, the authoring commands take the
+  `semantic` extra, and where MetricFlow is absent the warning names the missing
+  package and the extra that provides it. Validation that never ran will now run,
+  so YAML that planned before may be refused; the refusal is the schema's own
+  message. ([#775](https://github.com/exmergo/dex/pull/775))
+- **`maintain grain` says a lost key fans out joins only when a join uses it.**
+  Every `key_lost_uniqueness` and `declared_grain_not_unique` detail ended with
+  "joins on it will fan out", including on keys that no relationship joins on.
+  The clause now appears only when a known relationship, verified or not, matches
+  on that key or combination, and the finding lists those relationships in
+  `data.joins`, in the shape `fully_null_column` uses. A key no relationship uses
+  ends with "no known join uses it" and has no `data.joins`. Severity is unchanged. ([#782](https://github.com/exmergo/dex/pull/782))
+- **`.dex/` state names the engine that wrote it, and a second engine is named.**
+  The plugin built its bundled engine as version `0.0.0`, so `cache.json` and
+  `snapshot.json` recorded `tool_version: 0.0.0`; they now record the release the
+  plugin ships. When the project pins a different `exmergo-dex-core` in `uv.lock`
+  or `pyproject.toml`, every envelope carries one warning naming both versions,
+  and reading a cache or drift baseline written by another release warns too.
+
+
+## [1.15.2] - 2026-10-21
+
+### Added
+
+- **Declarations: a model dex creates or edits can say what it means**
+  ([#491](https://github.com/exmergo/dex/issues/491)). Models dex helped build carried almost no metadata, so the decisions
+  behind the SQL (which statuses count, what one row is, whether a column can be
+  summed, what a NULL means) lived only in an agent's transcript, and those are
+  the decisions agents get wrong. `transform plan` and `semantic define|update|plan`
+  now accept a `declarations` list beside `edits`: per model, a `description`, a
+  `grain`, a `population` (a rule and its filters), each column's `role`,
+  `null_rule`, `aggregation`, `additivity`, `unit` and `references`, and the
+  `assumptions` the model rests on, each with its `evidence` (`request`,
+  `contract`, `precedent`, `data`, `default`).
+
+  - Each declaration is rendered into the model's existing YAML entry, wherever
+    in the project it lives, as a `schema_yml` edit in the same plan: dbt's own
+    `description`, `unique`/`not_null` on a single-column grain, `not_null` for
+    `null_rule: never`, a `relationships` test for a referenced foreign key, and
+    `config.meta.dex` for the rest. A model with no entry gets one beside its SQL;
+    dex never writes a second entry for a model. Only those keys are written, and
+    every other byte of the file, comments included, is kept.
+  - A malformed declaration is refused with the fix named: a column or grain
+    column the model's SELECT list does not produce, a `references` target that
+    does not resolve, an unknown role, additivity, evidence or field, and a
+    population filter listing values on a column that looks like personal data.
+    Missing intent is a warning, never a refusal, including a model the plan
+    writes SQL for with no declaration at all.
+  - A plan carrying declarations or `schema_yml` edits is now parsed by dbt
+    against a throwaway copy of the post-change project before it is stored,
+    degrading to a named warning where dbt is not installed.
+  - The plan, apply and build envelopes carry `data.decisions`: every assumption
+    declared on the models the command touched (`model`, `decision`, `chosen`,
+    `evidence`), read back from the project's YAML.
+  - `maintain reconcile` finds a staging model's YAML and SQL where the project
+    keeps them (a shared `_staging.yml`, a subfolder) with the lookup
+    declarations and `transform place` use, rather than assuming
+    `models/staging/stg_<table>.yml`. A re-scaffold that would have landed beside
+    a model the project keeps elsewhere is refused as misplaced instead of
+    written as a second copy.
+
+  ([#518](https://github.com/exmergo/dex/pull/518))
+
+### Changed
+
+- **The daily spend ceiling admits a command on its calibrated estimate**
+  ([#324](https://github.com/exmergo/dex/issues/324)). `budget.session_ceiling` already charges the day what commands
+  billed, but each new command's dry-run estimate, an upper bound on a
+  partitioned or clustered warehouse, met the day's remainder raw. On BigQuery a
+  build billed 3.45 GB of a 6.70 GB estimate, and the 8.69 GB `explore map --full`
+  that re-baselining requires on the same day was refused against the 6.55 GB
+  real spending had left, so a project could not be re-baselined on any day it
+  was built.
+
+  - Against the cumulative ceiling, the estimate is now scaled by the worst
+    billed-over-estimated ratio among this connector's last settled commands, the
+    history the over-ceiling refusal already quotes. The re-map above is
+    admitted, since history puts it at about 59% of its estimate.
+  - Unchanged by design: `--budget` still meets the raw estimate, `cost.ceiling`
+    and the cap the warehouse is handed are still the real remainder, and a
+    running command still books its raw estimate.
+  - Calibration only ever loosens the check. With fewer than three settled
+    commands on the connector, a worst ratio at or above 100%, or a ratio of 0,
+    the raw estimate is compared as before. The history is read once per
+    command, outside the admission lock.
+  - A command admitted only because of calibration says so in `warnings`.
+
+  ([#569](https://github.com/exmergo/dex/pull/569))
+- **`transform build` names the incremental lines of its estimate that are upper
+  bounds.** On BigQuery, an incremental model's batch filter is usually a watermark
+  computed by a subquery over the model's own relation. A dry run cannot prune
+  partitions on that bound, and the job does when it runs, so the model's
+  `per_table_bytes` line priced the whole history while the build billed only the
+  window. The line is unchanged, since it is still the most the job can bill, but
+  the confirmation now maps each such node to the column it bounds under
+  `data.upper_bounds`, and a note and the over-ceiling refusal say how much of the
+  estimate those lines are, so a build refused on an over-estimate no longer reads
+  as a genuinely expensive one. ([#761](https://github.com/exmergo/dex/pull/761))
+
+### Fixed
+
+- **`explore semantic query` warns when `--limit` exceeds `query.max_rows`.**
+  Passing `--limit 200` with the default 50-row ceiling returned 50 rows and
+  `truncated: true` with no note that the flag had been clamped. The envelope now
+  names both numbers and points at `query.max_rows` in `.dex/config.yml`. When a
+  semantic result is truncated for that ceiling, the same engine-cap hint plain
+  `explore query` already uses is added to the notes. ([#711](https://github.com/exmergo/dex/pull/711))
+- **`transform test --mutate` recognizes set-operation and nested CTEs.** A model whose CTE body is a UNION or contains nested CTEs is no longer spuriously warned about matching none of the model's declared parents. ([#746](https://github.com/exmergo/dex/pull/746))
+- Skill wrapper responses now include the connection block and all cost fields, matching the engine response contract for setup refusals and warm-up results. ([#750](https://github.com/exmergo/dex/pull/750))
+- **`explore map` and `explore profile` no longer call a new, undeclared table "likely orphaned residue".** A table no current dbt model or source builds, in a schema the project builds or sources others into, was always described as residue of a rename or removal, even when the loader had just added it and nothing had modelled it yet. That wording now appears only when the accepted baseline (`.dex/snapshot.json`) already knew the relation. Otherwise, including when there is no baseline or it cannot be read, the note says "no dbt source declares this relation yet; add it to the sources file before modelling it". The relation is still ranked below the ones the project builds. A profile cached before this release keeps its old note until it is profiled again. ([#759](https://github.com/exmergo/dex/pull/759))
+- **`maintain schema` and `maintain check` no longer report relations the
+  project itself builds as `table_added` source drift.** This showed up on
+  DuckDB, where the dev target is the source file. One warning names how many
+  were left out. ([#760](https://github.com/exmergo/dex/pull/760))
+- **`maintain verify` names uncompiled models when row population is suppressed.** When models have no compiled SQL, the suppression reason and warnings name the skipped models with a `dbt compile` or `dbt build` hint rather than falling back to an uninformative generic message. Ephemeral models remain quietly skipped. ([#762](https://github.com/exmergo/dex/pull/762))
+- **A removed YAML entry no longer leaves its comment behind, or takes a blank line
+  that is not its own.** When `maintain reconcile` drops a column from a
+  declaration, or `transform remove` removes an entry, the full-line comments
+  written directly above it at the same indent go with it, instead of ending up
+  above the next entry and describing a column they were never written about. A
+  comment set apart by a blank line is a header for what follows it and stays. And
+  when reconcile removes a `not_null` test from a block-style test list, the blank
+  line after the list now stays, so the separator between two columns survives.
+- **`maintain reconcile` no longer regenerates a staging model, so hand edits survive schema drift.** For a column added, dropped or changing nullability upstream, reconcile used to rebuild the whole `stg_<table>.sql` and `.yml` from the scaffold template and tag the result `mechanical`. That deleted anything written since scaffolding (a cast the warehouse needs, a derived key a mart reads), wrote a second `stg_<table>.yml` when the model was already documented in a shared `schema.yml` (which dbt refuses at parse), and could add a `unique` test the data does not support. Reconcile now edits each drifted column and nothing else: one line in the model's column list, and one entry in whichever YAML file already declares the model. A model declared in more than one file is named in a warning rather than edited in one of them. No test is invented. A dropped column that the model's own logic still reads (`status as order_status`, a `where` on it) is reported as advisory and names that use, and a model downstream still reading the column is named in a warning. When the project already reflects the drift, for example through an applied plan that added the column, the proposal is advisory, no plan is stored, and the hint is to re-run `maintain snapshot`.
+- **`semantic define|update|plan --definitions-file` now edits files with indentless lists.** A `metrics:` or `semantic_models:` list written with `- name:` at column 0 used to be refused as invalid YAML. Definitions are now spliced in at the indent the file already uses. ([#749](https://github.com/exmergo/dex/pull/749))
+
+## [1.15.1] - 2026-10-20
+
+### Changed
+
+- **Dex points people at its documentation.** The README opens with a link and a
+  Docs badge to https://docs.exmergo.com/dex, the PyPI page lists it as the
+  project's Documentation link (for `exmergo-dex-core` and both name stubs), and
+  the Claude Code, Codex and Agent Skills plugin manifests use it as their
+  homepage. The marketing page stays the PyPI Homepage and the Codex website.
+- **Shared links to Dex documentation pages name the product.** Every page of the
+  Dex section now carries an `og:title` and `twitter:title` ending in
+  "· Exmergo Dex", which Mintlify also uses as the browser title, so a link
+  pasted into Slack, LinkedIn or X reads "BigQuery connector · Exmergo Dex"
+  instead of naming only the site, Exmergo. The section's introduction is
+  titled "Dex" (still "Introduction" in the sidebar) and shares as "Exmergo Dex".
+  A hand-written page that sets its own preview title keeps it.
+
+### Fixed
+
+- **`transform references` preserves seed and snapshot kinds when indexing relation reads.** A YAML snapshot with `relation: ref('codes')` now records a seed read when `codes` is a seed, and a Python model or SQL model reading a YAML-declared snapshot now records a snapshot read regardless of declaration or file traversal order. ([#659](https://github.com/exmergo/dex/pull/659))
+- **`transform rename` and `transform remove` refuse when a Python model cannot be read or parsed.** An unreadable or unparseable Python model in `model-paths` may contain `dbt.ref(...)` or `dbt.source(...)` calls that dex could not inspect. `transform rename` and `transform remove` now consume the per-kind reference-query limits and refuse operations on models, sources, seeds, and snapshots with the offending file path and reason, while unrelated operations such as `var` renames continue as before. ([#703](https://github.com/exmergo/dex/pull/703))
+- **`explore inventory --rank` no longer claims a size order when nothing reported a row count.** On Trino, whose `information_schema` carries no counts, and on views elsewhere, the note said the list was "ranked by size (row count)" while every object tied on that signal and the order was the catalog's. It now says size contributed nothing, names how many objects reported no count when only some did, and keeps today's note whenever at least one object has a count. ([#723](https://github.com/exmergo/dex/pull/723))
+- **Links whose text is code keep their text on the documentation site.** A link
+  written as ``[`semantic-layer.md`](semantic-layer.md)`` was published with an
+  invisible placeholder where its text should be, on 66 links across the
+  reference pages, because the code span inside the link text was never put back.
+  The build now restores nested spans, and refuses any page that contains a
+  control character, so text lost this way cannot ship silently again.
+
+
+## [1.15.0] - 2026-10-19
+
+### Added
+
+- **`explore semantic query` and `values` run on a SLayer layer.** Under
+  `semantic.vendor: slayer` both commands used to refuse. They now answer locally:
+  SLayer renders the SQL as a dry run, and dex runs it through the same PII gate,
+  relation check, cost confirmation and result cap as a local dbt layer, so results
+  report `execution: dex`. SLayer never opens a datasource, reads a credential or
+  touches the warehouse. A query takes saved measures named `model.measure` from
+  one model, groups by that model's own columns (`orders.status`), buckets its
+  default time dimension with `--grain`, and filters with `--where` in SLayer's own
+  syntax (`status = 'paid'`). `values` reads a column's domain on its own model, or
+  the values present for one metric with `--metric`. DuckDB, BigQuery, Snowflake,
+  Postgres and Redshift are supported; Databricks and ClickHouse are refused with
+  the reason, because SLayer's SQL for them would return wrong numbers or need a
+  live server. ([#696](https://github.com/exmergo/dex/pull/696))
+- **Trino is a connector: self-hosted Trino, Starburst Enterprise and Trino on
+  EMR.** Install `exmergo-dex-core[trino]` and set `connector: trino`. The whole
+  explore, transform and maintain loop runs against `catalog.schema.table`
+  relations, always written in full, since dex connects with no session catalog.
+  Scans are priced in cluster-seconds from a free `EXPLAIN (TYPE IO)` and capped
+  server-side with `query_max_run_time` and `query_max_scan_physical_bytes`, on
+  dex's own queries and on dbt builds through the rendered profile. Connections
+  come from `TRINO_URL`, the `TRINO_*` environment, committed config, or a dbt
+  profile, with password or JWT auth over HTTPS. Starburst Galaxy is accepted in
+  config and refused until its uptime billing is modeled. Setup, the cost model
+  and an access-control rule that makes the dex identity read-only are in
+  `references/trino.md`.
+- **Values-free mode: explore a warehouse with no table value in any result.** A
+  host whose model may see no cell value selects it with `--values-free`, pins it
+  for every command with `DEX_RESULT_MODE=values_free`, or builds
+  `DexEngine(result_mode="values_free")`, which pins the engine so a call asking
+  for full results is refused. `.dex/config.yml` never selects it. In the mode
+  `explore profile` withholds `min_value`, `max_value` (numeric ones too) and
+  `value_domain`; `explore query` accepts only statements whose every output column
+  is an allowlisted aggregate (`COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, the
+  `STDDEV` and `VARIANCE` family, and the like) returning one row, and refuses
+  column-keyed `GROUP BY`, `MIN`/`MAX` and other value-returning aggregates,
+  `DISTINCT`, `LIMIT`, `ORDER BY` and windows with a stable code and no cell; an
+  error carries a code instead of a warehouse's words; commands not reviewed for the
+  mode refuse; and every envelope says `data.result_mode: "values_free"`. A
+  conformance suite ships in the package (`exmergo_dex_core.values_free_conformance`,
+  extra `[values-free-conformance]`) so a host can check the release it pins. The
+  mode does not stop membership probing (`count(*) where email = '...'`), a count of
+  one identifying a row, or an aggregate over a single row returning that row's
+  value; a host bounds those with a cost ceiling and a query budget.
+
+### Fixed
+
+- **`transform init` commits portable warehouse paths.** A warehouse inside
+  the repo is now written repo-relative in `.dex/config.yml`
+  (`warehouse/x.duckdb`) and project-relative in `profiles.yml`
+  (`../warehouse/x.duckdb`), so the committed files carry no absolute path
+  and still resolve to the same file on every machine: `connect.py`
+  resolves config paths against the repo root, and dbt resolves profile
+  paths against its cwd, the project dir. A warehouse outside the repo
+  still keeps an absolute path in both, because a relative one could not
+  reach it. The init envelope reports which form was chosen in
+  `warehouse_path`. ([#642](https://github.com/exmergo/dex/pull/642))
+- **Dynamic YAML snapshot relations no longer disappear from reference reports.** `transform references` now marks model or source queries incomplete when a snapshot's `relation` uses a dynamic `ref()` or `source()` argument, and identifies the snapshot file so callers do not mistake an unresolved read for an unused relation. ([#692](https://github.com/exmergo/dex/pull/692))
+- **`explore semantic list` reports a SLayer metric's column filter.** SLayer has
+  no per-metric filter: a predicate meant for one metric sits on the column its
+  formula aggregates (`Column.filter`). The catalog read only the model's own
+  `filters`, so a metric narrowed that way was listed as measuring every row. A
+  metric's `filter` now includes the column filter when every aggregation in its
+  formula reads a column carrying that same filter. A ratio with only one filtered
+  side is narrowed in part only, so it still reports just the model's filters. A
+  formula SLayer's parser cannot read reports the model's filters, with a note. ([#693](https://github.com/exmergo/dex/pull/693))
+- **Reading a SLayer layer no longer changes the SQL dex generates.** Importing
+  SLayer adds its reserved words to sqlglot's quoting rules for every dialect, for
+  the rest of the process. After any command read a SLayer model, the SQL dex
+  regenerates itself (the query firewall's row cap, `transform test --mutate`, row
+  attribution in `transform plan`) quoted those words too. On Snowflake,
+  `SELECT values FROM t` became `SELECT "values" FROM t`, which names a different,
+  case-sensitive column. dex now puts sqlglot's own rules back after SLayer
+  loads, and applies SLayer's only while SLayer renders a query or computes schema
+  drift. SLayer's own SQL still quotes them. ([#695](https://github.com/exmergo/dex/pull/695))
+- **`transform build --verify` settles as one calibration point.** A build's dbt
+  settlement row was written with a `null` `reservation_id`, while the folded
+  `--verify` count statements settled through the cost gate under the gate's
+  `reservation_id`. Both rows carried the combined build-plus-verification
+  estimate, so `settled_ratios` treated one verified build as two separate
+  runs (each dividing only its own half of the actual spend by the whole
+  estimate) and pulled over-ceiling calibration hints down and reached the
+  3-run sample threshold early. `transform build` now stamps its dbt settlement
+  row with the gate's `reservation_id` when a gate exists (`null` only when the
+  build settled with no gate), so the dbt row and verification rows join into a
+  single billed-over-estimated ratio. ([#697](https://github.com/exmergo/dex/pull/697))
+- **`transform test --mutate` now translates settled batch spend into credits and compute-unit-hours.** On Snowflake and ClickHouse Cloud, the settled `seconds_billed` of a mutation batch (including settled warehouse uptime) is translated once through the adapter's `compute_spend_translation` so `data.spend` reports `credits_billed` (and `usd_billed` when configured) or `compute_unit_hours_billed`, and ClickHouse Cloud proves live capacity during mutation pricing before the first `dbt test` run. ([#701](https://github.com/exmergo/dex/pull/701))
+- **`explore semantic query` screens the columns a query reads without naming
+  them.** The PII gate checked the tokens a caller named in `--group-by` and
+  `--where` against the profile. Some columns reach the result through a token
+  that has no column behind it, and those were screened by name only:
+  `metric_time`, a token carrying a grain suffix, a dimension defined as an
+  expression (`upper(email)` named `contact_key`), and a SLayer saved measure in a
+  filter (`revenue > 100` reads `amount`). Now `metric_time` is screened as each
+  measure's time dimension. A grain-suffixed token is screened as the dimension it
+  buckets. An expression is screened by every column it reads, and refused when
+  dex cannot parse it. A saved measure is screened by the columns its formula
+  reads. A `query` result also names each dimension that only the name heuristic
+  screened, as `values` already did. The hosted backend cannot resolve
+  `metric_time`, so it discloses that `metric_time` was screened by name. ([#707](https://github.com/exmergo/dex/pull/707))
+- **SLayer metric queries answer the same on every Snowflake and Redshift
+  account.** On Snowflake, `--grain week` and `--grain week_sunday` followed the
+  account's `WEEK_START`, so an account set to Sunday bucketed `week` from Sunday
+  and `week_sunday` from Saturday. dex now pins both to the day the grain names,
+  whatever `WEEK_START` says. On Redshift, a model or column spelt with capitals
+  (`Orders.Status`) came back under the lowercase name Redshift folds a quoted
+  identifier to; it now comes back as the model spells it, and two result columns
+  that differ only in case are refused by name. Postgres now has a live smoke run
+  of a SLayer query beside BigQuery, Snowflake and Redshift. ([#708](https://github.com/exmergo/dex/pull/708))
+- **`maintain check` and `maintain grain` pay BigQuery's 10 MB minimum once per table rather than once per probe.** The drift probes one table needs (key distinct counts, composite and declared grains, declared join arity, the null-fraction survey, and the semantic dimension counts under `check`) now run as one statement per table, so a sweep over many small tables bills a floor per table instead of two to four. The estimate drops the same way, and also stops reserving a profile's escalation queries that the null survey never issues. Findings are unchanged. A block-sampled table keeps its null survey as a separate statement, and a budget that cannot cover the combined statement falls back to the separate probes. Closes #275. ([#710](https://github.com/exmergo/dex/pull/710))
+- **A BigQuery profile note no longer quotes the server's message.** When BigQuery
+  refused a profiling batch, the `data_quality` note copied the server's error text,
+  which can quote the value a statement failed on, into the cache and from there
+  into `explore map`. The note now names BigQuery's structured reason code instead.
+
+### Security
+
+- **`explore query` refuses time travel.** The query firewall approved a read of a
+  table's past, such as `FOR VERSION AS OF` on Databricks, `FOR SYSTEM_TIME AS OF`
+  on BigQuery, or `AT(...)`, `BEFORE(...)` and `CHANGES(...)` on Snowflake, as if it
+  were a read of the table as it is now, and sent the clause on unchanged. The
+  exploration cache and its PII verdicts describe the current table, so `SELECT *`
+  over an older snapshot could return a column that had since been dropped and was
+  never profiled or flagged. Any table reference that carries a version, a point in
+  time, or a change stream is now refused before anything reaches the warehouse,
+  wherever it appears in the statement, including inside a `WHERE` subquery. The
+  check matches sqlglot's node shape rather than a dialect, so a dialect added
+  later is covered without a change here. Reading the current table is unaffected.
+
+
+## [1.14.1] - 2026-10-18
+
+### Added
+
+- **Codex plugin packaging.** Explore, Transform, and Maintain now ship together
+  with an Exmergo icon and native Codex metadata. The skills explain how to resolve
+  installed wrapper and reference paths in Codex while keeping the working
+  directory in the user's project. Release preparation keeps the Codex manifest
+  version aligned with the other agent manifests. ([#673](https://github.com/exmergo/dex/pull/673))
+
+### Changed
+
+- **The documentation site is published as the `/dex` section of the Exmergo
+  site.** https://docs.exmergo.com is now served from exmergo/docs, which owns the
+  site's settings and home page, and `scripts/build_docs_site.py` builds only the
+  Dex section, `dex/`, served at `/dex`: every page under `/dex/...`, plus the
+  section's own menu and redirects, which the shared site reads. `docs/section.json`
+  replaces `docs/docs.json` and holds only that menu and those redirects; site
+  settings and `skill.md` move to exmergo/docs. `--site` assembles the whole site
+  from an exmergo/docs checkout, and refuses to write into a git checkout. Pull
+  requests validate the section inside the current shared site, and each release
+  now commits `dex/` to exmergo/docs with a short-lived token from the
+  organization's docs publisher app, instead of replacing a `docs-site` branch.
+
+### Fixed
+
+- **A versioned `dbt.ref` in a Python model names its model.** dex treated
+  `dbt.ref("other_model", v=1)` and `dbt.ref("other_model", version=1)` as
+  unresolved references, and refused to rename an unrelated model. The
+  positional model name is kept, including
+  `dbt.ref("utils", "other_model", version=2)`. Any other keyword still leaves
+  the call unresolved. ([#669](https://github.com/exmergo/dex/pull/669))
+
+
+## [1.14.0] - 2026-10-16
+
+### Added
+
+- **SLayer models read into the semantic catalog.** Under
+  `semantic.vendor: slayer`, `explore semantic list` reads the configured model
+  files with no warehouse connection. Each file is validated by the pinned
+  release's own `SlayerModel`, and SLayer's storage is never opened, because
+  opening it moves and renames files. A file in any format version but the pinned
+  release's current one (15) is refused before SLayer can migrate it, as are a
+  model filed under another name, a name declared twice, and a join to a model or
+  column the set does not hold, each naming the file and the element. Each model
+  is a semantic model, each column a dimension keyed `model.column`, and each saved
+  measure a `formula` metric; measures and entities are declared in `unavailable`
+  rather than invented, and `query` and `values` refuse by name. Declared keys
+  (composite primary keys kept whole) and joins (every ordered pair) reach
+  `explore map`, `relationships` and `profile` through `--use-project`, and
+  `maintain snapshot` fingerprints the layer. Values SLayer caches in a model file
+  (`sampled_values`) are never read. The skill wrapper now also installs
+  `[slayer]` for `explore semantic` and for `explore` commands run with
+  `--use-project` where the config names that vendor. ([#611](https://github.com/exmergo/dex/pull/611))
+- **`semantic slayer define|update|plan`: SLayer models authored through
+  plan/apply.** The repository's SLayer model files are now written by dex as
+  reviewable plans rather than generated from dbt. Edits are whole files of the
+  `semantic_document` kind, keyed exactly as `semantic.slayer.models` names them;
+  a datasource file, `priority.yaml`, SLayer's search index or memories, an
+  unconfigured model, a path outside the storage root, and a model symlinked away
+  from `models/` are refused. The whole prospective set is validated with the
+  pinned `SlayerModel` before the plan is stored, with no warehouse connection
+  and no SLayer storage opened: the current format version (a stale one is
+  refused naming the version expected), unique names, path agreeing with name and
+  data source, joins resolving onto columns both sides have, and, for an edited
+  model, a `default_time_dimension` that names a column and saved-measure
+  formulas that SLayer's own parser accepts (a named skip without `[sql]`). Each
+  refusal names the file and the element. `transform apply` writes the authored
+  bytes exactly, staging every file before moving any into place, and a file
+  SLayer's own tooling rewrote after planning is a conflict whose hint says so.
+  The format-neutral `ApplyResult` gains an optional `conflict_hint` for that
+  message, and `SemanticSourceFile`/`SemanticDocumentView` move from
+  `ossie.authoring` to `edits` so both vendors share them. The skill wrapper now
+  installs `[slayer]` for `transform apply` where the config names that vendor.
+  The SLayer reader also now refuses a configured model that resolves outside the
+  storage root's `models/` directory, so a symlink to a datasource file inside the
+  storage root never reaches the parser. ([#616](https://github.com/exmergo/dex/pull/616))
+- **`maintain` under `semantic.vendor: slayer`.** Every drift axis now reads a
+  SLayer layer, without opening a SLayer datasource or SLayer storage. The
+  semantic baseline records the vendor, the SLayer release and the model format
+  version, and a change in any of them is reported first
+  (`semantic_vendor_changed`, `semantic_format_changed`) rather than as every
+  model changed. The grain axis measures every key a SLayer model declares,
+  single-column ones included, and each join's declared `cardinality`: a
+  `many_to_one` or `one_to_one` join whose key side is not unique is
+  `join_cardinality_exceeded`, and a join declaring none is named in `warnings`
+  as unchecked. The schema axis runs SLayer's own `validate-models` comparison
+  through its pure entry points on the metadata dex captured, reporting
+  `declared_column_missing`, `declared_type_conflict`,
+  `declared_relation_missing` and `declared_dependency_dropped`, each with the
+  model's whole removal as SLayer computes it. `maintain reconcile` cuts those
+  removals out of the model files, leaving every other byte as it was, and
+  stores them as a second plan through the `semantic slayer update` route
+  (`data.semantic_plan_id`); removing a whole model stays advisory. A new
+  `SemanticSchemaSource` capability is what a semantic source implements to take
+  part in the schema axis and reconcile this way. ([#618](https://github.com/exmergo/dex/pull/618))
+- **Grounding finds names dbt resolves that have no SQL file.** These are now
+  found through a new `ReferenceIndex.declarations_of`:
+
+  - a Python model, by its filename (the content is not read);
+  - the base name of a versioned model;
+  - a snapshot declared in YAML with `relation`.
+
+  A `ref()` to a package's seed or snapshot is reported with that kind rather than
+  as a model, so its manifest relation is found too. `transform references`,
+  `transform propagate` and the delete guard answer as before, because they answer
+  for the files dex can edit.
+
+  ([#622](https://github.com/exmergo/dex/pull/622))
+- **`transform ground` reports what nothing defines.** A `ref()` to a model that
+  does not exist used to ground exactly like a `ref()` to one that does: the same
+  `completeness`, nothing in `unresolved` or `limits`, and no `relation` on either,
+  because without a compiled manifest every relation is absent. Each dependency
+  now carries `defined`:
+
+  - `plan` when a file the plan writes defines it;
+  - `project` for a project file the plan leaves alone;
+  - `package` when only an installed package does, with `package` naming it;
+  - `missing` when nothing does.
+
+  A new top-level `missing` list, after `ambiguous`, names each missing model,
+  seed, snapshot, source, metric or measure and where the plan reads it.
+  `host.MissingReference` is its type, and a `grounding-missing` conformance
+  vector ships beside `grounding-unresolved`.
+
+  `missing` is never a guess. A name with no definition is left out of it, and a
+  limit names it, making the answer `partial`, when part of the project went
+  unread:
+
+  - a declared package is not installed;
+  - the plan changes the package set;
+  - a package fails to load;
+  - a YAML file does not parse.
+
+  A two-argument `ref('core', 'x')` is never reported missing, because it can name
+  another dbt project. `defined` is absent for columns, and for macros and vars the
+  project does not declare, because dbt's own macros and `--vars` are invisible to
+  a static read.
+
+  ([#622](https://github.com/exmergo/dex/pull/622))
+- **A documentation site build.** `scripts/build_docs_site.py` assembles a Mintlify
+  site from `docs/`, `references/`, the CLI parser and the latest releases in
+  `CHANGELOG.md`: every reference document is published at a stable route with a
+  title and description, links between references become site routes, and the CLI
+  reference is rendered from the same help text `dex --help` prints. The build
+  refuses a broken link or anchor, an unpublished reference, a page missing from
+  navigation, an em dash, or anything Mintlify could not parse. Pull requests that
+  touch those sources build and validate the site in CI, and each release deploys
+  it to a generated `docs-site` branch after PyPI publish.
+
+### Changed
+
+- **The transform and maintain skills describe SLayer.** Both skill descriptions
+  name SLayer, so a SLayer request triggers them. The transform skill picks the
+  semantic command from `semantic.vendor`, and its semantic-layer reference now
+  covers the SLayer config and `[slayer]` extra, the whole-file write surface,
+  what validation catches and what it does not, and what SLayer does not declare
+  (no entities, no aggregation on a saved measure, no per-measure time
+  dimension). It says dex owns the configured model files: they are not authored
+  with `slayer import-dbt` or rewritten by SLayer's own tooling. The maintain
+  skill gains a per-axis table for a SLayer layer, and says how to relay what
+  looks like drift and is not: a join with no declared `cardinality` is
+  undetermined rather than passing, the `declared_*` schema codes are not to be
+  confirmed with `slayer validate-models`, and a model file in another format
+  `version` is unreadable rather than every definition in it removed. ([#619](https://github.com/exmergo/dex/pull/619))
+- **A semantic model the plan adds no longer needs a compiled catalog.** Its own
+  entities, dimensions and measures are `defined: plan`, so grounding one in a
+  fresh checkout is `complete`, not `partial` with "the semantic catalog could not
+  be read". That limit is now raised only when the plan reads a metric or measure
+  defined outside it. ([#622](https://github.com/exmergo/dex/pull/622))
+- **A missing metric or measure no longer lowers `completeness`.** It used to be a
+  `limits` entry, which made the answer `partial`, while a missing model changed
+  nothing. Both are now reported in `missing`, and `completeness` says only whether
+  dex finished reading. `unresolved` and `limits` lower it; `ambiguous` and
+  `missing` do not. A host that admits a change on `completeness` alone must now
+  also require `missing: []`. A metric or measure that the source defines but the
+  compiled semantic catalog does not carry is still a limit, because dex could not
+  follow it to its models. ([#622](https://github.com/exmergo/dex/pull/622))
+- **Grounding conformance vectors carry their project and are replayed.** Each
+  grounding vector's `payload.project` holds the files it was grounded against.
+  The engine's suite now grounds every vector again and compares the result, where
+  before it only checked each vector against itself. The three existing vectors
+  are regenerated with `defined` and `missing`. ([#622](https://github.com/exmergo/dex/pull/622))
+- **`"cache"` is no longer in the grounding `ORIGINS` vocabulary.** It was
+  declared and never emitted, since grounding reads only the repository and opens
+  no connection. ([#622](https://github.com/exmergo/dex/pull/622))
+- **Snowflake estimates quote the idle tail on a running warehouse too.** The estimate and the settlement now apply one billing model. On a suspended warehouse that is the larger of the 60-second resume minimum and the `AUTO_SUSPEND` tail; on a running one it is the tail, where it used to be nothing. `transform build` and `transform test --mutate` show it as its own `(warehouse uptime)` line. A per-command ceiling below the pinned warehouse's `AUTO_SUSPEND` now refuses every billed command: Snowflake's default of 600 seconds bills a two-second query for ten minutes, and dex now says so before it runs. Lower `AUTO_SUSPEND` (60 seconds suits dex's short commands) or raise the budget. `connect test` reports `auto_suspend_seconds` and warns when auto-suspend is off.
+
+### Fixed
+
+- **`semantic slayer` refuses a key SLayer does not declare.** The pinned
+  `SlayerModel` and the models nested in it ignore unknown keys, so `entities`, a
+  measure's `agg` or `agg_time_dimension`, or a typo validated, were stored in the
+  plan, written byte for byte, and did nothing. Every mapping is now compared with
+  the fields the pinned release declares at its level (model, column and its
+  `format`, saved measure, aggregation and its `params`, join), and a key outside
+  them in an edited model refuses the plan as `unknown_key`, naming the file, the
+  element and the release, with what SLayer uses instead where the key is a
+  MetricFlow habit. The reader, and a configured model the plan does not edit,
+  report the same key as a warning, since SLayer reads the file. Every declared
+  field is still accepted, `meta` and a column's cached `sampled`,
+  `sampled_values` and `distinct_count` included. ([#621](https://github.com/exmergo/dex/pull/621))
+- **One dependency per metric and per semantic model.** A metric the plan read
+  appeared twice, once as read and once as resolved through the catalog. A
+  semantic model appeared once for each metric or measure that reached it. Both
+  are now merged, and `used_in` collects every path and route. ([#622](https://github.com/exmergo/dex/pull/622))
+- **`transform references` lists a YAML snapshot's `relation` and a Python model's reads.**
+  A dbt 1.9 snapshot with `relation: source('raw', 'orders')` was only a declaration,
+  so asking where `raw.orders` is used missed it. A Python model was declared from
+  its filename and its body was never read, so `dbt.ref()` and `dbt.source()` were
+  missing and the report could still call itself complete. Those calls are
+  occurrences now. A Python model dex cannot parse leaves model, source, seed, and
+  snapshot queries incomplete. ([#629](https://github.com/exmergo/dex/pull/629))
+- **Reference reports now flag malformed YAML as incomplete.** Model and column renames and removals refuse to proceed while a project YAML file cannot be parsed, rather than silently missing its references. ([#631](https://github.com/exmergo/dex/pull/631))
+- **`dbt parse` failures on `dbt-core` 1.12 keep their cause line.** `dbt-core`
+  1.12 prefixes its generic `Encountered an error:` header with `[ERROR]: `,
+  which stopped `_collect_messages` from recognizing the header and left only
+  `[ERROR]: Encountered an error:` in the reported message. A leading `[LEVEL]: `
+  tag is now accepted on generic headers so the underlying compilation or parse
+  error on the following lines is preserved. ([#633](https://github.com/exmergo/dex/pull/633))
+- **`transform rename seed` and `transform rename snapshot` rewrite `ref()`s that
+  read the renamed node.** The rewriter labels every `ref()` site with kind
+  `model`, while propagation matched only sites whose kind equaled the kind being
+  renamed, so renaming a seed or snapshot moved its file without rewriting the
+  `ref()` calls pointing at it and failed the delete guard. Propagation now
+  resolves node kinds through `ReferenceIndex.node_kind` when matching `ref()` and
+  YAML node sites. ([#634](https://github.com/exmergo/dex/pull/634))
+- **`explore map` data-quality notes no longer include cell values.** A
+  boolean-shaped flag note listed each encoding and its count, and an epoch
+  note appended a date range translated from the column min and max. `explore
+  map` copies those notes, so the values showed up in the map. The notes now
+  keep the finding and the count or fraction. The encodings stay on the column,
+  where `explore profile` returns them. ([#637](https://github.com/exmergo/dex/pull/637))
+- **`transform build` resolves `{{ env_var() }}` in `profiles.yml` before checking for dev-target drift.** A templated database, schema or path is now compared using its resolved environment variable value (including any default fallback). Unresolvable templates produce a warning instead of a false-positive `DevTargetError`. ([#638](https://github.com/exmergo/dex/pull/638))
+- **A versioned `ref()` names the model.** dex used to report
+  `ref('dim_orders', v=1)` and `ref('dim_orders', version=1)` as unresolved.
+  It treated the version keyword as an unread argument and used that value as
+  the model name. Keyword arguments are now omitted from the positional
+  arguments, so the model name is the reference.
+- **Snowflake spend settles as warehouse uptime, not statement time.** Snowflake bills a warehouse for being up: at least 60 seconds each time it resumes, then per second until `AUTO_SUSPEND` suspends it after idling. A `transform build` used to settle at the sum of dbt's per-node execution time, flagged `settled: true` (about 3 seconds for a build the account was billed about 160 for). Explore and maintain statements settled on wall-clock time, which does not include either charge. Every Snowflake command now also settles the uptime no statement reported, from a free `SHOW WAREHOUSES` once its last statement is done. That uptime is the time between its statements, floored at 60 seconds when the command resumed the warehouse, plus the `AUTO_SUSPEND` tail when it left the warehouse idle. A warning names what was added. The figure is still `settled: true`, because it is ledgered and binds both ceilings; it is a model of Snowflake's billing rules, and `WAREHOUSE_METERING_HISTORY` stays the authority. The statement timeout holds the pending uptime back, so the confirmed budget still covers the whole command, and a `transform build`'s spend now carries `credits_billed` like every other Snowflake command.
+
+
+## [1.13.3] - 2026-10-15
+
+### Changed
+
+- **`--help` now describes every command and flag.** Each subcommand carries a
+  one-line summary in its group's listing and a description, naming what it
+  costs, at the top of its own `--help`. Every option and positional has help
+  text, and positionals read as what they take (`plan-id`, `intent`, `column`)
+  rather than `argument`. The shared connection options are described from one
+  table, so the top-level copy and the per-subcommand copy cannot disagree. The
+  `dex --help` epilog no longer uses a double hyphen as a dash. A test fails on
+  any new subcommand or flag added without help. ([#613](https://github.com/exmergo/dex/pull/613))
+- **Changelog entries are fragments in `changelog.d/`, collected into this file
+  when a release is prepared** ([#623](https://github.com/exmergo/dex/issues/623)).
+  A pull request no longer edits `CHANGELOG.md`. It adds a file named for the pull
+  request and its Keep a Changelog category, such as `changelog.d/613.changed.md`,
+  and `scripts/prepare_release.sh` builds the release section from the pending
+  fragments with towncrier, then deletes them. Concurrent pull requests no longer
+  conflict on a shared `[Unreleased]` block, and an entry can no longer land in a
+  section that was already released: #613's entry merged into the 1.13.2 section
+  after 1.13.2 was tagged, and now ships in this release instead.
+
+  A new `Changelog` CI check requires a fragment, refuses a direct `CHANGELOG.md`
+  edit, and checks every fragment's name and that the notes render. A maintainer
+  applies the `no-changelog` label to a pull request that needs no entry. The
+  release workflow also refuses a tag whose `CHANGELOG.md` has no section for it.
+  An open pull request moves its `[Unreleased]` text into a fragment; the steps are
+  in `CONTRIBUTING.md` under "Changelog fragments".
+
+
+### Added
+
+- **`exmergo_dex_core.host` exports `Reason` and `reason_for`**
+  ([#582](https://github.com/exmergo/dex/issues/582)). A host that calls
+  `DexEngine` in process holds the exception rather than an envelope, and had no
+  public way to get the `reason` the CLI would have printed for it. Both names
+  are the envelope's own objects, so a host and the CLI classify a refusal with
+  the same function, and a test runs every row of the classification table
+  through the CLI to keep them together. `ConfirmationRequiredError` is the one
+  exception a host meets that is not a refusal: `reason_for` reads it as `guard`,
+  while the CLI answers it with `needs_confirmation` and no `reason`. The
+  docstring and `references/host-integration.md` say so, and also that the full
+  table needs the `sql` extra, which every warehouse connector extra brings.
+  Without it, a class listed only in the table's second tier reads its nearest
+  listed ancestor, so `CostGuardError` reads `request` rather than `guard`.
+
+- **`transform test --mutate` labels surviving mutants on Postgres too** ([#548]).
+  Surviving mutants on Postgres are now checked for equivalence against the
+  unmutated baseline using `hashtextextended({alias}::text, 0)`, labeling them
+  as equivalent or distinguishable (including mutants that turn a column to NULL)
+  instead of reporting `not_checked`. The equivalence check remains opt-in via
+  `--check-equivalence` and is priced into the upfront compute-seconds estimate.
+
+## [1.13.2] - 2026-10-14
+
+### Added
+
+- **`semantic.vendor: slayer` configuration and a pinned `[slayer]` extra**
+  ([#596](https://github.com/exmergo/dex/issues/596)). The first step toward
+  SLayer as a third semantic vendor ([#595](https://github.com/exmergo/dex/issues/595)):
+  configuration and packaging only. The reader, authoring and drift land
+  separately. `semantic.slayer.base_dir` names SLayer's storage root inside the
+  repository, and `semantic.slayer.models` is an exact allowlist of
+  `models/<data_source>/<name>.yaml` files under it, with the same rules as
+  `semantic.ossie.files` (no globs, no absolute paths, no `..`, no duplicates).
+  SLayer datasource files and `priority.yaml` are refused, because a datasource
+  carries connection credentials. `[slayer]` pins `motley-slayer==1.2.0` exactly
+  and carries `[sql]`, so an install lands where SLayer's sqlglot floor and dex's
+  ceiling overlap (30.17 to 30.x). A new blocking CI job resolves the two
+  together. With `vendor: slayer` set and the extra absent, a command refuses with
+  `reason: prerequisite` and names the install, and MetricFlow semantic models
+  are not read in SLayer's place. The skill wrapper installs `[slayer]` for
+  `maintain` commands only where the config names that vendor.
+
+- **Manifests for Copilot CLI, Cursor, Kiro and Gemini CLI, and a listing name and
+  links in the Claude Code manifest** ([#607]). Copilot CLI, Cursor Marketplace and
+  Kiro read an Agent Plugins 1.0 `plugin.json` at the plugin root. The Gemini CLI
+  extensions gallery lists only repositories that carry a `gemini-extension.json`.
+  dex shipped neither. Both now sit at the repository root with the name, version
+  and description of `.claude-plugin/plugin.json`; the Agent Plugins manifest also
+  carries its keywords. The Claude Code manifest gains
+  `displayName` ("Exmergo Dex", since another plugin named `dex` exists),
+  `privacyPolicyUrl` and `supportUrl`, which the Claude plugin directory reads for
+  its listing. `name` stays `dex`, since it is the install id and the `/dex:*`
+  namespace. `scripts/prepare_release.sh <engine> <plugin-semver>` now bumps the
+  version in all three manifests, and `tests/test_plugin_manifests.py` fails the
+  release gate when their name, version, description or keywords disagree.
+
+- **The README says what dex runs and connects to, and where it runs** ([#607]).
+  A new section lists each download and connection:
+  - `uv` downloading the pinned `exmergo-dex-core` and its dependencies, plus a
+    managed Python when no 3.11 or newer is installed.
+  - The warehouse you configure, which gets read-only SQL.
+  - The hosted dbt Cloud Semantic Layer, when you enable it.
+  - The dbt commands dex runs, which are dbt-core's own: dbt-core sends its
+    anonymous usage statistics unless you turn them off, and `dbt deps` downloads
+    the packages `packages.yml` declares.
+  - Nothing to Exmergo.
+
+  It also says dex needs a coding agent with a local shell and does not run in
+  claude.ai chat, and it links the dex privacy policy. The `uv` prerequisite drops
+  its `curl | sh` installer line in favor of `brew install uv`, `pipx install uv`
+  and the uv installation docs, the advice the skill wrapper has printed since
+  [#530]. skills.sh's security audit flagged that line as downloading and running
+  remote code.
+
+- **Each skill names the engine package it runs, and states what it needs**
+  ([#607]). Each SKILL.md's "Running the engine" section names `exmergo-dex-core`
+  on PyPI, at the version `scripts/run.py` pins, and links its source. Without
+  that, a reader of the skill alone could not tell what gets downloaded. The
+  frontmatter gains the Agent Skills `compatibility` field: a local shell and
+  `uv`, the engine fetched from PyPI on first use, and no claude.ai chat.
+  `claude plugin validate --strict`, `vally lint` and `npx skills` all accept it.
+
+- **`exmergo-dex-core` declares PyPI classifiers, connector keywords, and changelog
+  and issue URLs** ([#607]). It had no classifiers, its keywords named no
+  connector other than DuckDB, and its only links were the homepage and the
+  repository. There is no `License ::` classifier, because under PEP 639 the SPDX
+  `license` field replaces it.
+
+### Changed
+
+- **Native semantic authoring validates through the configured layer, not
+  through Ossie by name** ([#597](https://github.com/exmergo/dex/issues/597)).
+  `semantic <vendor> define|update|plan` reaches one vendor-neutral route, and
+  the layer validates its own documents through a new
+  `SemanticEditTarget.validate_semantic_edits` method, which returns a
+  `SemanticEditValidation`. Ossie implements it by delegating to its existing
+  validator, so Ossie authoring behaves as before. A third-party semantic
+  source that implements `SemanticEditTarget` must add the method to stay
+  authorable. A subcommand that does not match `semantic.vendor` (for example
+  `semantic ossie plan` under `vendor: dbt`) is now refused before the edits
+  payload or any document is read, and a vendor that cannot author names the
+  vendors that can. `DexEngine.semantic_native(vendor, mode, intent, edits)` is
+  the library route; `DexEngine.semantic_ossie` remains and delegates to it.
+
+- **The three skill descriptions fit the Agent Skills 1,024-character cap**
+  ([#607]). `explore` goes from 1,601 to 1,014 characters, `transform` from 1,617
+  to 1,002, and `maintain` from 1,600 to 1,015. The descriptions retain explore's
+  schema-verification precondition, transform's bug-fix scope and validation
+  before writing, and maintain's diagnostic and drift triggers, along with their
+  guardrails and sibling pointers. A frontmatter test holds the description cap
+  and the optional `compatibility` field's 500-character cap.
+
+### Fixed
+
+- **`dex config validate` reports a `dbt_project_dir` that holds no dbt
+  project** ([#590]). A pin to a directory that does not exist, or to one with
+  no `dbt_project.yml`, passed validation, and the mistake surfaced later from
+  whichever command first needed the project, not always as a message about the
+  pin. It is now a non-fatal `project_not_found` problem on the pin's line, so
+  `explore map` and `explore query` still run and every command carries it in
+  `warnings`, the same as an `unknown_key`.
+
+- **`host.plan_digest` reads a plan document as a dict, JSON string or bytes**
+  ([#580]). It accepted only a `PortablePlan`, so the dict that
+  `DexEngine.export_plan(...).plan` returns failed with a builtin
+  `AttributeError`. It now takes the same four forms as `verify_plan_document`,
+  returns the same digest for each, and raises `PlanDocumentError` for input
+  that is not a readable plan. It still runs none of the other checks, so a
+  caller can digest a document it has not verified yet.
+
+- **`maintain` again claims diagnosis without a prior snapshot or known change**
+  ([#607]). Commit `7f9a0ba` reverted the description introduced by [#534](https://github.com/exmergo/dex/issues/534)
+  for [#233], so 1.13.0 and 1.13.1 shipped the earlier drift-only description
+  despite the 1.13.0 changelog entry. The shortened description restores the
+  diagnostic intent, names `maintain verify` beside snapshot-based `check` and
+  `reconcile`, and includes requests such as "the project is broken" and
+  "diagnose why this test fails". Writing the fix remains transform's job.
+
+- **`Budget.paradigm` is removed; it validated and did nothing** ([#557]). A
+  command's cost paradigm comes from its connector (`connect.paradigm_for`),
+  never from the budget, so the field was accepted, type-checked against the
+  `Paradigm` enum, and then read by nothing: the accepted-and-ignored shape
+  this codebase refuses everywhere else (see the `ClickHouseTarget` deployment
+  checks). A committed `budget.paradigm: bytes_scanned` looked like it declared
+  the project's cost paradigm and changed nothing. The field is gone, and a
+  committed `budget.paradigm` now rides every envelope's `warnings` as an
+  `unknown_key` (`dex config get`/`dex config validate`, [#547]), the same as
+  any other key a later release retired, rather than silently doing nothing.
+
+## [1.13.1] - 2026-10-13
+
+### Added
+
+- **`explore query --across`: one probe over mirrored environments** ([#545]).
+  Projects keep dev, qa and prod copies of the same datasets, and the question
+  asked most often during analysis is whether a pattern is a dev fixture artefact
+  or real in prod. Answering it meant writing the same probe once per dataset and
+  aligning the result sets by hand. Now each statement names its dataset as
+  `{ds}`, and `--across dev_raw,qa_raw,prod_raw` (comma-separated, repeatable)
+  runs it once per target in one call.
+
+  - The variants are ordinary statements to the firewall and the cost guard:
+    each is adjudicated against its own relation's profile and PII flags, and the
+    whole call is priced in one handshake and profiled once.
+  - Each entry in `data.results` carries `target` and `template`, the variants of
+    one probe sit together, and `data.across` lists the targets. A refusal names
+    its target, and the other targets still answer.
+  - A target must be a plain dataset name, since it is substituted into the SQL.
+    A statement with no `{ds}`, a repeated target, and statements times targets
+    over `query.max_statements` are refused before anything runs.
+  - `DexEngine.query_across(*sql, targets=[...])` is the library equivalent. A
+    call without `--across` returns exactly the payload it did before.
+
+- **`explore map` names the objects its rank cutoff did not profile** ([#540]).
+  Past 50 objects the map profiles the top 25 by rank, and it said how many it
+  skipped but not which. On a 63-object map the 38 it skipped included staging
+  views the next probes needed, and each cost a round trip: the query refused as
+  unprofiled, then `explore profile`, then the retry. `data.skipped` now carries
+  `count`, `by_namespace` (records of `namespace` and `count`, largest first) and
+  `objects` in rank order, highest first, each list capped at 25 with the rest
+  counted in `elided_namespaces` and `elided`. The cutoff note names
+  `explore profile` with the highest-ranked skipped objects. The block is always
+  present, so a `--full` run reports `count: 0`, and nothing changes about which
+  objects are profiled or what the run is estimated at. Namespaces are records
+  rather than keys, because a warehouse name never becomes a JSON key in the
+  envelope.
+
+### Fixed
+
+- **An uncompiled project's composite keys and foreign keys are read when their
+  inputs sit under `arguments:`** ([#565]). dbt has asked for a generic test's
+  inputs under `arguments:` since dbt Core 1.10.8, and dbt-utils documents
+  `unique_combination_of_columns` that way, but the schema-YAML reader dex
+  falls back to without a compiled `target/manifest.json` looked for
+  `combination_of_columns`, `to` and `field` only beside the test's name. A
+  test written the current way declared no key and no join, and nothing said
+  so. The compiled read was unaffected, because dbt merges `arguments:` into
+  the manifest's kwargs. The YAML reader now merges it the same way, with
+  `arguments` winning over a key beside it as in dbt, and also reads the
+  `test_name:` spelling (`- name: ...` with `test_name: unique`), which
+  declared nothing either. Checked against `dbt parse` on dbt-core 1.11.11:
+  across all four spellings, the compiled and uncompiled reads now agree on
+  every composite key, foreign key, and `unique`/`not_null` key.
+
+- **Nested MetricFlow schema errors identify the offending entity or measure**
+  ([#537](https://github.com/exmergo/dex/issues/537),
+  [#553](https://github.com/exmergo/dex/pull/553)). An invalid property previously
+  named only the semantic model, leaving the user to locate the element in the
+  YAML. The message now includes its index and name when available, for example
+  `semantic model 'orders' > entities[1] ('customer')`. Validation rules and
+  model-level error messages are unchanged.
+
+## [1.13.0] - 2026-10-12
+
+### Changed
+
+- **`maintain`'s description claims the diagnostic intent, and states its two
+  modes** ([#233]). It opened on drift and said to reach for it "when something
+  that used to work has started failing", so a request that presupposes no
+  baseline and no change ("this model is wrong, work out why", "the numbers
+  look too high", "some rows are missing", "the project is broken", "check my
+  models against the warehouse") landed on no skill at all: not exploration,
+  since a project exists; not authoring, since the model exists; not drift,
+  since nothing is known to have moved. The description now opens on whether an
+  existing project is correct and why not, names `maintain verify` as the
+  no-baseline mode beside `check` and `reconcile` against the snapshot, carries
+  those phrasings, and restates the boundaries: writing the fix, or a model you
+  just edited and broke, is `transform`'s; a warehouse or data question with
+  no project in the picture is `explore`'s. The triggering suites gain the
+  phrasings as `maintain` positives and the mirror negatives in `transform`'s
+  and `explore`'s, and a test now holds every skill's frontmatter to parsing
+  as YAML with a string `description`, the property the 1.0.1 fix restored by
+  hand. Deliberately after [#224] and [#231] landed, as the issue required: a
+  description that triggers a skill which then refuses for want of a baseline
+  would be worse than one that does not trigger.
+
+- **The maintain skill says how to triage a large drift report** ([#544]). A
+  `maintain check` against a week-old baseline returned hundreds of findings,
+  and the number that resolved the session came from the next command:
+  `maintain reconcile`'s `mechanical_count`, zero, beside `advisory_count`.
+  Mechanical proposals exist only where dex can author the fix itself, so zero
+  of them across hundreds of schema findings, with no dropped or retyped
+  columns or tables among the codes, means the baseline is behind the project
+  rather than the warehouse having moved. The result already returned both
+  counts and the skill defined both terms; nothing told the reader to use them
+  for triage. The *Reconcile proposals* section now opens with that heuristic
+  and points at the re-baseline discipline. Documentation only.
+
+### Fixed
+
+- **Answering the one-time ceiling ask no longer rewrites `.dex/config.yml`**
+  ([#547]). `--session-ceiling` and `--no-session-ceiling` went through a full
+  YAML re-dump of the file, which dropped every comment, reordered the keys to
+  the schema's order, deleted any key the release did not read, rewrote `5` as
+  `5.0`, and dropped an explicit null, so `cluster.sample_seed` written as null
+  (a fresh draw per run) silently became the default `0`. The answer is now an
+  in-place edit of the budget lines alone, reported as the same `update` diff,
+  and the rest of the file is byte-for-byte what it was.
+
+- **The skill wrapper installs the `ossie` extra for every command that can
+  read a native Ossie semantic layer** ([#536]). `_feature_extras` in
+  `skills/*/scripts/run.py` chose extras from the command and had branches for
+  `cluster` and the two semantic extras, none for Ossie, so with
+  `semantic.vendor: ossie` the engine was installed without `jsonschema` and
+  the loader refused by name. On BigQuery it worked by coincidence: that
+  connector's own dependency tree carries `jsonschema` at exactly the floor the
+  extra declares. `explore semantic`, `semantic ossie`, `maintain semantic`,
+  `maintain check` and `maintain snapshot` now resolve `ossie` on every
+  connector. Resolved from the command rather than from `semantic.vendor`,
+  which sits in a nested config block the stdlib-only wrapper does not parse;
+  the wrapper's own rule is to err toward a heavier install, and `jsonschema`
+  is small. One test per command, and a structural one over the wrapper's own
+  table of Ossie-reading commands.
+
+- **`maintain verify` resolves a declared grain column against the relation's
+  own spelling before quoting it** ([#483]). `schema.yml` spells a column the
+  way dbt wrote it, ordinarily lowercase, and the built relation spells it the
+  way the warehouse folded it, which on Snowflake is uppercase. The declared
+  spelling went straight into `COUNT(DISTINCT "id")` against a relation holding
+  `ID`, and Snowflake refused it as an invalid identifier. Each declared column
+  is now matched case-insensitively to the relation's columns, the comparison
+  the column-contract check already makes, and the statement carries the
+  relation's spelling while the finding keeps the declaration's. A declared
+  column the relation does not have is named in `notes` and never sent.
+
+- **A grain statement the warehouse refuses no longer fails the whole
+  command** ([#483]). The refusal propagated out of the grain class, so one
+  rejected `COUNT(DISTINCT)` turned every other finding into
+  `status: error`. It is now caught per model: that model's grain is reported
+  as unmeasured in `notes`, with the server's own words, and every other
+  model's grain and every other finding class still run.
+
+### Added
+
+- **`dex config get|validate|set` reads, checks and changes `.dex/config.yml`**
+  ([#547]). Every change to the file was a hand edit, and nothing could check a
+  value or show the effective config without running a data command.
+  `config validate` lists every problem by setting and line: syntax, a value
+  the schema refuses, a key dex does not read (with the key it was probably
+  meant to be), a key written twice, a key that reads as a credential. Any
+  problem makes it an error, so it gates CI on its own. `config get [key]`
+  reports each setting's effective value and where it came from (`file`,
+  `default`, `derived` by a validator, or `environment`), with the line it is
+  written on, and withholds a value under a credential-like name.
+  `config set KEY VALUE [KEY VALUE ...]` is an in-place edit that keeps every
+  comment, the key order and every other line, verified by reloading the
+  result before anything is written. It answers `needs_confirmation` with the
+  diff and writes nothing; the same command with `--confirm` writes it, the
+  handshake a billed command already uses, so a change to a committed file is
+  reviewed before it lands. Several pairs make one change, for settings only
+  valid together. A change that would add a problem stopping commands is
+  refused; a problem already in the file is a warning, so a broken file can be
+  repaired one key at a time. The verbs run before any engine is built: no
+  connection, no store, no connector extra, which is what lets them work on a
+  config every other command refuses to start on. Per-run flags such as
+  `--connector` or `--budget` are refused by name rather than ignored.
+
+- **`dex config unset KEY [KEY ...]` removes a setting, including one dex does
+  not read** ([#556]). `config validate` and every command's warnings name a
+  mistyped key, and `config set` can write the right one, but nothing removed
+  the wrong one, so fixing a typo still ended in a hand edit; setting it to
+  `null` is a value, not an absence. `unset` makes the same in-place edit
+  behind the same handshake as `set`: `needs_confirmation` with the diff,
+  written on `--confirm`. It takes a key the schema does not know and a whole
+  block, removes a block left with no keys rather than leaving a null, and
+  takes one of the blank lines that separated a removed block with it. A key
+  the file does not write is `ok` with a note naming the nearest key it does
+  write. A key inside one list item is refused, since a list changes as a whole
+  through `set`, and a removal that would add a problem stopping commands is
+  refused as a `set` is. The same change hardens every config diff: a value
+  under a credential-like name reads `<withheld>` in a `set`, `unset` or
+  ceiling-answer diff, context lines included. `set` refuses a credential-like
+  key inside a value as it already refused one in the key, and `data.changes`
+  reports one row per value, so a block holding a committed credential is
+  withheld rather than tripping the boundary scan after the file was written.
+
+- **A weekly run of the tier-1 unit tests on Windows** ([#487], part 4). A new
+  workflow, `.github/workflows/windows.yml`, runs `uv run pytest -q` on
+  `windows-latest` every Monday and on `workflow_dispatch`, with the same
+  connector-extra sync `ci.yml`'s `tests` job uses. It is not a required check
+  and does not run per pull request: Windows is not a claimed platform, the
+  suite takes a quarter of an hour on a Windows workstation, and a Windows leg
+  on every pull request would make Windows-only flakiness a merge blocker. What
+  it buys is that the class of regression [#264] and [#487] were (a platform
+  separator in a path the engine prints, a test that assumes POSIX) is caught
+  within a week rather than when the next Windows user reports it. The job
+  sets `core.autocrlf false` before checkout: Git for Windows converts text
+  files to CRLF by default, which moves the bundled Ossie schema's recorded
+  hash, and the wheel ships LF. Nothing about the engine or the tests changes.
+  
+- **`maintain check` and `maintain schema` say so when the warehouse read and
+  the baseline cover different datasets** ([#543]). Every object in a dataset
+  the baseline never covered was reported as `table_added`, and every object in
+  a dataset the read no longer lists as `table_dropped`, with nothing saying the
+  block was a difference of scope rather than the warehouse moving: a baseline
+  pinned when the map covered one environment's datasets, then a read that
+  lists another's, diluted the real drift in the same report. Both commands now
+  compare the dataset sets before reporting and carry one warning per
+  direction, naming the datasets and the number of findings they account for,
+  with the re-pin to make if the datasets belong in the baseline. The findings
+  themselves are unchanged, and the count the warning quotes honours the same
+  `<objects>` scope the findings do. Matching scopes add no warning.
+
+### Changed
+
+- **An invalid `.dex/config.yml` is `reason: configuration`, by setting and
+  line** ([#547]). A value the schema refused surfaced as pydantic's own
+  multi-line text with `reason: request`, which reads as the caller's input
+  being wrong, and a file that did not parse escaped as `reason: internal`.
+  Both now refuse every command with `reason: configuration` and one line per
+  problem (`line 12: query.max_rows: ...`), pointing at `dex config validate`.
+  For a host on the Python API, `DexEngine.from_repo` raises
+  `InvalidConfigError`, a `ConfigurationError` exported from the package root,
+  instead of pydantic's `ValidationError`; both are `ValueError`s.
+- **A key dex does not read now warns on every command** ([#547]). The loader
+  dropped unknown keys without a word, so a mistyped
+  `budget.session_celing` was a cumulative ceiling that silently did not
+  exist. Every envelope now carries a warning naming the key, its line, and
+  the key it was probably meant to be, and a key written twice warns the same
+  way. Neither refuses anything: a project carrying a key a later release
+  retired keeps working.
+
+## [1.12.8] - 2026-10-11
+
+### Fixed
+
+- **`dex demo` names its paths with forward slashes on Windows too** ([#487]).
+  `data.path`, `data.created`, the `--repo-root` and `--path` its printed next
+  steps carry, and its two refusals that name a path all used the platform
+  separator, so on Windows the demo reported `.dex\config.yml` for the file
+  every other command and every document calls `.dex/config.yml`, and a
+  backslash path in a printed command came out in single quotes, which cmd
+  passes through as part of the path. Each is now spelled with forward slashes
+  on every platform, the rule `transform/dev_target.py` already follows for
+  the paths in its messages ([#264]). The printed commands still go through
+  `shlex.quote`, applied to that form, so an ordinary path prints unquoted and
+  types the same into any shell. Nothing changes on macOS or Linux; on Windows,
+  a consumer comparing `data.created` with a native path should compare them
+  as paths, or through `as_posix()`.
+
+- **A `semantic.ossie.files` entry that is anchored on either platform is
+  refused where it is configured, on every platform** ([#487]). The check
+  asked `Path.is_absolute()` and looked for `..` with the running platform's
+  rules: on Windows `/abs.ossie.yaml` has a root and no drive, so it is not
+  absolute and passed, and on Linux `\abs.ossie.yaml`, `C:abs.ossie.yaml` and
+  `..\out.ossie.yaml` are ordinary file names. A name that POSIX or Windows
+  path rules read as anchored, or as climbing out with `..`, is now refused
+  with the same message wherever the committed line is read. Nothing outside
+  the repository was ever read: the loader checks confinement on the resolved
+  path and still does. What changes is that such a line is refused where it is
+  written, and that `C:abs.ossie.yaml`, which Windows joins onto a repository
+  on drive `C:` as `abs.ossie.yaml` inside it and Linux reads as a file named
+  `C:abs.ossie.yaml`, no longer names a different file on each platform.
+
+- **A plan for a nested dbt project has one digest on every platform and applies
+  on any of them** ([#527], reported by @catincloudlabs). A plan records where
+  the dbt project sits relative to the repository root, and `transform export`
+  carries it into the portable document as `project_dir`. It was written with
+  the platform separator, so a project pinned with `dbt_project_dir: wh/dbt` was
+  recorded as `wh\dbt` on Windows. The digest covers `project_dir`, so the same
+  plan digested differently on Windows and Linux, and a host that pinned
+  `--expect-digest` on one refused the plan exported on the other. A document
+  exported on Windows also did not apply on Linux or macOS, where `wh\dbt` is a
+  single directory name. `project_dir` is now recorded with forward slashes on
+  every platform, like every edit path. A document exported on Windows before
+  this still verifies against the digest taken over its backslash, and
+  `transform apply --plan-file` reads the backslash as a separator, so it
+  applies too. A plan already stored on Windows keeps the backslash until it is
+  planned again; it still applies in the checkout that stored it.
+
+- **`transform test --mutate` and `--scaffold` find a model the same way**
+  ([#528], reported by @catincloudlabs). `--mutate` matched the model's path
+  against the configured `model-paths` entry stringified with the platform
+  separator, so on Windows a nested entry such as `src/models` never matched and
+  `--mutate` refused a model that `--scaffold` found. On every platform it had
+  no segment boundary, so with `model-paths: ['models']` an analysis under
+  `models_analysis/` could be taken for a model: `--mutate` gave it the
+  ephemeral header and ran `dbt compile` before refusing. `--scaffold` had the
+  boundary but refused `./models` and `models/`, which dbt reads as `models`.
+  Both now read one lookup, which decides membership by directory the way
+  containment does. A name that is not a model, or that two model files share,
+  is refused before any dbt run, with the same message and `reason: request`
+  from both flags.
+
+### Added
+
+- **A BigQuery statement refused before it ran says so in `data.stage`, apart
+  from one that ran and failed** ([#524]). Since [#480] both read
+  `execution_failure`, which stays true of both, and nothing structured told
+  them apart. A statement BigQuery would not plan (the dry run, or the job
+  insert, answered 400) ran nothing, billed nothing, and will be refused again
+  until it changes; one that planned and then failed at `job.result()` may have
+  billed and can fail on the data. A host had to search the message for the
+  request line google-api-core puts in front of the first, which depends on how
+  a client library renders an HTTP error and is not a contract.
+  `WarehouseQueryError` now carries `stage` (`StatementStage.PLAN` or
+  `StatementStage.RUN`, importable from `exmergo_dex_core`), set at BigQuery's
+  three raise sites and kept by `naming()`, and `error_for` puts it in the error
+  envelope's `data.stage`, so every command and the CLI's catch-all carry it. A
+  multi-statement `explore query` carries it per statement, beside that
+  statement's `reason`. Downstream-visible and additive: `reason` and the error
+  text are unchanged, the key is absent on every other error envelope and every
+  other connector, and the profile's own aggregate statements still degrade on a
+  refused dry run rather than raising.
+
+### Security
+
+- **The skill wrapper finds the engine from its own location and withholds
+  credentials the engine never reads** ([#520]). `run.py` located the local
+  `packages/dex-core` through `CLAUDE_SKILL_DIR`, so whatever controlled the
+  environment could point uv at a different tree to build and run; it now uses
+  the directory the script itself lives in, which is where the harness already
+  found it. The engine (and the warm-up's uv) now runs with a copy of the
+  environment that leaves out `CLICKHOUSE_CLOUD_API_KEY`,
+  `CLICKHOUSE_CLOUD_API_SECRET`, `DEX_TEST_CH_CLOUD_API_KEY`,
+  `DEX_TEST_CH_CLOUD_API_SECRET`, `GITHUB_TOKEN`, `GH_TOKEN`, and `GHRS_TOKEN`,
+  plus `VIRTUAL_ENV` as before, and the wrapper no longer edits its own
+  environment to do it. Every connector discovery variable still passes. One
+  consequence: a private dbt package whose `packages.yml` authenticates with
+  `env_var('GITHUB_TOKEN')` no longer resolves when `transform build` runs
+  `dbt deps` through the skill; dbt's own `DBT_ENV_SECRET_GIT_CREDENTIAL` passes
+  through and is the variable to use. The missing-uv refusal now leads with
+  `brew install uv` and `pipx install uv` and links the uv docs instead of
+  printing a `curl ... | sh` an agent might run, and each `SKILL.md` and
+  `AGENTS.md` tell the agent to relay the install command, never run an
+  installer itself. Reported by Sthenos Security.
+
+- **`profiles.yml` is written owner-only, and a Snowflake private key file
+  other accounts can read is refused** ([#523]). `transform init` and every
+  apply that rewrites a `profiles.yml` now write it `0600` whatever the umask
+  says, tightening an existing one too. dex renders only `env_var()` references
+  and key paths there, but it is the file a password gets pasted into, and at
+  the usual `0644` every account on the machine could read it. Snowflake
+  discovery now refuses a `private_key_file` or `private_key_path` with any
+  group or other permission bit, the rule `ssh` applies, naming the file, its
+  mode, and the `chmod 600` that fixes it, before any connection is attempted.
+  `connect test` reports it as `configuration`, and `transform init` refuses
+  before rendering a profile. A path that does not resolve is left to the
+  connector's own error, and Windows is not checked because its mode bits are
+  synthesized. Reported by Sthenos Security.
+
+- **Integration CI hands each long-lived credential to the one step or command
+  that reads it, not to a whole job** ([#519]). The ClickHouse Cloud API key
+  and secret sat in the `clickhouse_cloud` job's environment, and
+  `preflight.sh` exported them again, so uv, pytest, dbt, and the engine all
+  inherited a control-plane key only `clickhousectl` uses. One step now writes
+  the key to owner-only files on `/dev/shm`, and the new
+  `scripts/clickhouse_cloud/secrets.sh` hands them to each `clickhousectl` call
+  (and to curl through a private config pipe) as a variable on that one
+  command; a final step removes them. The scripts read the operator's bootstrap
+  admin key and password the same way, from files named apart from the CI key's
+  so neither can stand in for the other, and unset any copies still exported in
+  the calling shell. Setup proves a newly minted key against a secrets
+  directory of its own, so its readiness check and `--dogfood` run cannot pass
+  on admin scope. The database passwords and the Snowflake dbt key pair moved
+  the same way: Cloud's DSN and dev password and Redshift's `dbt_dev` password
+  ride only on the step whose tests read them, and the Snowflake PEM is written
+  to a file by a step of its own, so the transform suite's step holds only the
+  path. Missing credentials still refuse the job rather than letting a suite
+  skip green, and `preflight.sh` exits 2 naming the file it lacks. Reported by
+  Sthenos Security.
+
+- **The dogfood databases run digest-pinned with every capability dropped**
+  ([#521]). `scripts/setup_postgres_dev.sh`, `scripts/setup_clickhouse_dev.sh`,
+  and the Postgres job's service container now pin their image by multi-arch
+  index digest and run with `--cap-drop ALL`, `no-new-privileges`, and pid and
+  memory limits. The local containers run as the image's own user, so they need
+  no capability at all; the CI service container keeps its root entrypoint and
+  adds back only `SETUID` and `SETGID`, which that entrypoint needs to drop to
+  `postgres`. ClickHouse's limits are measured rather than copied (it starts
+  about 675 threads before serving a query and peaked near 1.9 GiB over the
+  suite, so it gets 2048 pids and 4 GiB). The new
+  `scripts/check_container_hardening.sh` checks fixed invariants with
+  `docker inspect`, so a container missing any one, including one an older
+  script left behind, is refused rather than reused (remove it with `--down`).
+  Reported by Sthenos Security.
+
+## [1.12.7] - 2026-10-08
+
+### Changed
+
+- **The skill bodies open with the procedure, and lookup detail moved into
+  per-skill reference files** ([#489]). Each `SKILL.md` now starts with the
+  explore, transform, maintain procedure and keeps every rule that changes what
+  an agent does; per-flag and per-connector detail moved to
+  `skills/<skill>/references/`. The Ossie `unknown_key` diagnostic now names the
+  pinned spec version and carries both fixes inline instead of pointing at
+  `PROVENANCE.md`, and the PyPI project description's links now resolve.
+
+- **dex writes its PII stamp under `config.meta` and its tests under
+  `data_tests:`** ([#490]). dbt moved `meta` under `config:`: a top-level `meta`
+  still parses in dbt-core 1.11 but is deprecated, dbt Fusion rejects it, and the
+  deprecation warning only fires when every adapter in the project is BigQuery,
+  Databricks, Redshift, or Snowflake, so a DuckDB, Postgres, or ClickHouse project
+  never saw it. A model entry carrying both forms is a dbt parse error, so a
+  staging model dex scaffolded with a PII column broke `dbt parse` as soon as
+  anyone added `config: {meta: ...}` to it.
+
+  - `transform plan --scaffold` and `maintain reconcile` now stamp
+    `contains_pii` and `pii_category` under model and column `config.meta`. The
+    key names are unchanged, because tools outside dex read them.
+  - Every reader of the stamp accepts both locations, preferring `config.meta`,
+    so a project scaffolded by an older dex keeps working without a rewrite.
+  - A `schema_yml` edit that leaves one model, seed, or snapshot entry with both
+    a top-level `meta` and `config.meta`, or one entry or column with both
+    `tests` and `data_tests`, is refused at plan time with the fix named rather
+    than reaching `dbt parse`.
+  - The scaffold writes `data_tests:`, dbt's current key. A test dex adds to a
+    column that already has a list keeps that list's key; a column with no list
+    takes the spelling the file already uses, and `data_tests` when it has none.
+  - The keys the writers emit and the keys the semantic request gate accepts now
+    come from one list. The gate also reads `pii_category` for the category it
+    names in a refusal.
+  - Messages that told a user to mark a dimension with `meta: {pii: ...}` now say
+    `config: {meta: {pii: ...}}`. 
+
+### Fixed
+
+- **BigQuery's per-table billing floor no longer counts CTE names as tables**
+  ([#508]). `query_estimate` floors a statement at 10 MB per distinct table it
+  references, because that is BigQuery's minimum per table. A reference to a
+  CTE parsed as a table too, so one physical table read through five CTEs
+  floored at 60 MB, and every dbt data test on an ephemeral model, which dbt
+  wraps in `__dbt__cte__` blocks, was priced the same way; on small dev data
+  that inflation was the whole estimate, and it could push a run over a budget
+  it fit. The names a statement defines as CTEs, at any depth, are now excluded
+  before counting. A reference that carries a dataset or project is still a
+  table whatever it is called, and a statement that reads no physical table
+  still floors at one. The estimate stays an upper bound on what BigQuery
+  bills: a statement never prices below its real floor, and no longer prices
+  above it for the CTEs it names.
+  
+- **`transform plan --scaffold` says in `reason` what clears each refusal**
+  ([#514]). Every scaffold refusal was one class, `ScaffoldError`, classified
+  `request`, so a host branching on `reason` could not tell "run `explore map`
+  first" from "qualify the name" from "edit the sources file" without parsing
+  the message. The three setup refusals (no exploration cache, an object the
+  cache does not hold, a table with no column profile) are now
+  `ScaffoldPrerequisiteError`, a `PrerequisiteError`, and read `prerequisite`,
+  as the same condition already did from `explore`. The sources-file refusals
+  (a `_dex_sources.yml` the merge will not rewrite: invalid YAML, flow style,
+  anchors and aliases, duplicate keys, a shape it does not expect) are
+  `SourcesFileError`, a `ConfigurationError`, and read `configuration`: the
+  call's input is fine and a person edits the file. An ambiguous name and an
+  unknown macro stay `request`. Both subclasses are still `ScaffoldError`, so an
+  existing `except ScaffoldError` catches what it did, and all three classes are
+  importable from `exmergo_dex_core` rather than from the module that raises
+  them.
+
+## [1.12.6] - 2026-10-06
+
+### Added
+
+- **`transform test --mutate` says which survivors the dev data could ever tell
+  apart** ([#466]). A surviving mutant is a defect no test caught, and for some
+  survivors no test against today's data could have: an inner join where every
+  key resolves, a window frame no partition is long enough to reach, a dropped
+  status filter whose rows a join removes anyway. Those need a fixture that
+  reaches the case, not another assertion, and the report could not say which
+  was which. Each survivor is now compared with the unmutated model on the dev
+  target and labelled in `equivalence`: `equivalent` when they produce the same
+  rows, `distinguishable` when the data already differs, with the counts that
+  established it (`only_in_mutant`, `only_in_baseline`, `mutant_rows`,
+  `baseline_rows`). Distinguishable survivors are listed first, and
+  `suggested_test` follows the label: a fixture for an equivalent survivor, an
+  assertion over the data for a distinguishable one. Both kinds still count as
+  survived in `score`, since a fixture can catch either.
+
+  **Counts only, never a row.** The comparison fingerprints every row of each
+  side, counts the fingerprints as a multiset, so a mutant that only duplicates
+  rows still differs, and returns four integers. It runs through `dbt show` on
+  the same dev target the tests ran on, and anything back other than exactly
+  those four counts is treated as a comparison that did not run.
+
+  **The model has to reproduce itself first.** Before any survivor is compared,
+  the unmutated model is compared with itself. A `random()`, a uuid or a
+  `row_number()` over ties fails that self-check, and no survivor is labelled
+  rather than every one reading as different. `data.equivalence` reports the
+  self-check and the tally.
+
+  **Free on DuckDB, opt-in and priced once elsewhere.** On DuckDB it runs
+  unasked. On BigQuery and Snowflake it needs `--check-equivalence`, and the
+  comparisons join the batch's one estimate, priced as if every mutant survives,
+  so the run still confirms once. `--no-check-equivalence` turns it off
+  anywhere. Postgres, Databricks, ClickHouse and Redshift report survivors as
+  `not_checked` until dex has a verified whole-row comparison for them. Also
+  available as `DexEngine.test_mutations(model, check_equivalence=...)`.
+
+### Fixed
+
+- **`transform test --mutate` prices each mutant as its own statement** ([#466]).
+  The batch estimate was meant to splice each mutant into each test's compiled
+  SQL, so a mutant that widens a scan prices higher than the model it came from.
+  It spliced the mutant's dbt file instead, whose `{% raw %}` blocks and
+  `{{ ref() }}` calls no SQL parser reads, so every mutant fell back to the
+  baseline's price: the BigQuery estimates showed one identical line per
+  mutant. Live, on a date-partitioned source, dropping the partition filter now
+  prices at 202 MB and negating it at 229 MB, against a 136 MB baseline.
+
+- **Snowflake quotes the 60-second resume minimum once per command, not once
+  per priced statement** ([#466]). A command that priced several statements
+  against a suspended warehouse added the floor to every one of them. Mutation
+  coverage prices every test of every mutant, so a 39-statement batch quoted
+  2,379 seconds, of which 2,340 were floors, and was refused at a 300-second
+  budget it fit in. The same fix Redshift already carries for its wake minimum:
+  the floor is quoted once, and charged once, by whichever statement runs first.
+
+- **`dex demo` writes into `--repo-root`, not the directory it was run from**
+  ([#509]). The demo built its target from the positional argument alone, so
+  `dex --repo-root R demo` wrote `dex_demo.duckdb` and `.dex/config.yml` into the
+  process's current directory and never touched `R`. Nothing reported it: the
+  envelope's `path` and `created` were relative and read as correct, and a
+  checkout that ignores both files kept `git status` clean.
+
+  A relative target now resolves against the `--repo-root` directory, on either
+  side of `demo`, so the command writes what `cd R && dex demo` would. That is
+  the directory as given, not the project root dex walks up to, so a config
+  above `R` is still left alone with a warning rather than shadowed. `path`,
+  `created`, and the config diff stay relative to that directory, the way
+  `transform init` reports its files. The printed next steps carry the same
+  `--repo-root`, because without it the cache `explore map` writes would land in
+  the current directory one command later, and any `--path` they name is
+  spelled from the caller's shell. An absolute target, and `dex demo` with no
+  `--repo-root`, behave as before.
+
+## [1.12.5] - 2026-10-02
+
+### Fixed
+
+- **`transform build --verify` judges the dev schema a first build creates, and
+  judges a rebuild on the row counts dbt just wrote** ([#484]). `--verify` reads
+  the dev namespace dbt writes into, and dex resolved and listed it while
+  pricing, before dbt had run. Measured on Snowflake:
+
+  - A dev schema that did not exist yet failed to resolve, and every node of
+    the build was reported as unpriced, including nodes that read only
+    sources. The estimate came to 0 seconds. Once confirmed, dbt built and
+    billed, and the listing raised: the envelope said `error`, `data` was
+    empty, and the build's seconds never reached the spend ledger.
+  - A dev schema that existed but was empty was listed empty, and row
+    population was suppressed as "outside dex's read scope" for relations
+    that were in it.
+  - A rebuild was judged on the catalog row counts listed before dbt rebuilt
+    the table. A rebuild that introduced a fanout (4 customers to 6 rows) read
+    clean, and the rebuild that fixed it was still reported as `row_fanout`.
+
+  The same timing affected Databricks, Redshift, ClickHouse, and Postgres
+  wherever pricing lists the inventory. On BigQuery, pricing is a dry run and
+  the listing is not cached, so only a `dev_dataset` no model lands in (every
+  model built into a custom schema) failed, raising after the build.
+
+  The dev namespace is now held apart from the committed allowlist and read for
+  the one command that asks. It need not exist: before a first build it reads
+  as empty, and a committed entry that names nothing is still refused. Once dbt
+  has run, the adapter forgets what it listed, so the sweep judges what dbt
+  wrote. A listing that still fails after the build becomes a row-population
+  suppression rather than an error, so the build's result and spend are always
+  reported. An allowlist that already covers the dev namespace (the whole dev
+  database) reads it once, where before it was appended as text and failed on
+  a first build. `--scope` narrows the sources and no longer drops the dev
+  namespace from a verified build.
+
+  Two behaviors change. `--scope` naming the dev namespace is now outside the
+  committed allowlist like any other namespace, so a verified build given one
+  reports the refusal as its row-population suppression. The suppression for
+  relations dex cannot see no longer advises adding the dev namespace to the
+  source allowlist: `--verify` reads it without that. A dev namespace added to
+  `<connector>.databases`, `schemas`, `catalogs` or `datasets` on that advice
+  can be removed, and while it stays it is a committed entry, refused whenever
+  it names nothing.
+
+- **`explore profile` no longer reports a key of short codes as mixing value
+  shapes because some of them are spelt in the letters A to F** ([#481]). A
+  table keyed by day and ISO country code was reported as *"country is a
+  candidate key but mixes value shapes: 11% 2-character hexadecimal, 89%
+  other"*, on a column where every value is a two-letter code. Fifteen codes
+  (AD, AE, AF, BA, BE, CA, DE, EC and seven more) use only the letters A to F,
+  and the hexadecimal shape tested the character set alone, so they counted
+  as hex. The same went for airline seats (`12A` through `40K`), grid
+  references, and three-letter currency codes such as `CAD`. A value now counts
+  as hexadecimal only at 8 characters or more. Below that, ordinary codes are
+  spelt in the hex alphabet by chance often enough to clear the 5% share the
+  note reports from (a random two-letter code is 5.3% of the time); at 8 the
+  chance is 0.15%, and 8 hex characters (32 bits) is the shortest hex id in
+  common use. md5, sha1, sha256, dashless UUIDs and mixed-length hex columns
+  are reported exactly as before.
+
+  A hex value shorter than 8 characters now counts as `other` instead, so a
+  population of short hashes (7-character git short SHAs, say) mixed into a
+  numeric key is still reported, as `90% numeric, 10% other` rather than `90%
+  numeric, 10% 7-character hexadecimal`. The only mix that stops being reported
+  is a short code split across the two groups by its spelling.
+
+  The note's consequence clause now follows the groups it reports. *"casting to
+  a number or comparing numerically will silently drop the non-numeric
+  group(s)"* is kept, word for word, whenever a numeric group is one of them. A
+  mix with no numeric group (md5 hashes beside slugs, UUIDs beside sha1 hashes)
+  had the same warning about a cast nobody makes, and now ends with *"a join or
+  filter written for one shape will silently miss the other group(s)"*.
+
+- **`maintain verify` runs its relation-existence and grain checks on a project
+  format that is not dbt** ([#479]). `verify` resolved the dbt project
+  directory before it consulted the project format, so a repository configured
+  with another format (`dagster-dex`, say) and no dbt project had every check
+  suppressed with *"maintain verify needs a dbt project"*. The command answered
+  `ok` with no findings, and a model the format declared but the warehouse did
+  not hold went unreported, although `maintain snapshot` read the same format on
+  the same root. `no_relation` and `grain` were already computed from the
+  format's declarations, past the one call that refused.
+
+  `verify` now reads the project format first. For a format other than dbt,
+  `no_relation` and `grain` run from the model relations it declares, and the
+  five checks that read dbt's `target/` artifacts (`compile`, `build_status`,
+  `row_population`, `column_contract`, `join_contract`) are suppressed with
+  *"the '<name>' project format does not provide dbt target/ artifacts"*. On a
+  dbt project the checks run as before, and `warnings` now also carries the
+  project's declaration notes, such as a manifest older than the model sources.
+
+  A repository on the dbt format with no dbt project still has every check
+  suppressed, under new reasons: the five artifact checks report *"dbt target/
+  artifacts are unavailable"* with the project error, and `no_relation` and
+  `grain` report *"the project format returned no readable project
+  declarations"*. `row_population` is now listed among them, where before it was
+  missing from `suppressed`.
+
+## [1.12.4] - 2026-09-30
+
+### Security
+
+- **The `clickhouse_cloud` integration job installs `clickhousectl` from a
+  pinned, checksum-verified GitHub release asset instead of piping
+  `https://clickhouse.com/cli` into a shell** ([#471]). The job's environment
+  holds four ClickHouse Cloud secrets, and the old installer ran whatever that
+  URL returned, unpinned, since it also resolved `releases/latest` from the
+  GitHub API at run time. The install step now downloads the pinned version's
+  bare `x86_64-unknown-linux-musl` binary from its GitHub release URL,
+  verifies its sha256 (read from the release's own asset digest, committed in
+  the workflow as `CLICKHOUSECTL_SHA256`) with `sha256sum -c` before doing
+  anything else with it, and only then installs it to `$HOME/.local/bin` and
+  adds that to `PATH`, exactly as before. No tarball, so no extraction step
+  either. Bumping the pinned version is a deliberate two-value edit
+  (`CLICKHOUSECTL_VERSION` and `CLICKHOUSECTL_SHA256`, the latter re-read from
+  the release rather than copied from anywhere else); Dependabot does not
+  track a version held in an `env:` key, so nothing proposes this bump
+  automatically. The job's trigger, repository gate, environment binding, and
+  inherited permissions are unchanged; only the install step is touched.
+  Reported by Sthenos Security in the same CI/CD supply-chain review as
+  [#472].
+
+- **Every third-party GitHub Action is pinned to a full commit SHA, with
+  Dependabot proposing the bumps** ([#472]). A mutable tag (`actions/checkout@v4`,
+  `astral-sh/setup-uv@v5`, and five others, 41 occurrences across
+  `.github/workflows/`) can be moved to different code by the action's owner or
+  by anyone who compromises them, and the next run executes that code with the
+  job's token, secrets, and OIDC permissions. `release.yml`'s `publish` and
+  `publish-stub` jobs (PyPI Trusted Publishing) and `integration.yml`'s cloud
+  jobs (OIDC federation into GCP, Snowflake, Databricks, and AWS, plus four
+  ClickHouse Cloud secrets) carried the highest exposure, but every workflow is
+  pinned so the rule has no exceptions. Each `uses:` now names a 40-character
+  SHA with the tag it resolves from kept as a trailing comment (`@<sha> # v4`);
+  `.github/dependabot.yml` adds the `github-actions` ecosystem on a weekly
+  schedule, grouped into one PR so a week of pin bumps does not arrive as a
+  dozen. No workflow's triggers, permissions, or environment bindings changed,
+  and no action was upgraded: this is a pin, not a version bump. Reported by
+  Sthenos Security in a CI/CD supply-chain review of v1.12.3.
+
+### Fixed
+
+- **A versioned dbt model is verified as its own model, and named with its
+  version, in `transform build --verify` and `maintain verify`** ([#478]). dbt
+  writes a versioned model's id as `model.shop.dim_customers.v2` and keeps its
+  `name` as `dim_customers` across every version. dex read a model's name off
+  the last segment of that id in some places and off the shared `name` in
+  others, and neither tells two versions apart.
+
+  Reading the last segment put `v2` in the `--verify` scope, which matches no
+  model, so the version dropped out of row population without a note. A build
+  of only versioned models was then suppressed as "no model this build ran
+  could be lined up against a driving parent", which names the wrong cause.
+  Measured on dbt 1.11 against DuckDB, BigQuery and Snowflake: a `dim_customers`
+  v2 that fans out 4 rows to 5 was reported by none of them, and was reported
+  as `row_fanout` on `dim_customers.v2` once fixed.
+
+  Reading the shared `name` collapsed the versions onto one entry, and the last
+  one read won. With `dim_customers_v1` dropped from the warehouse, whole-project
+  `maintain verify` reported no `no_relation` finding at all, because v1 was
+  being checked against v2's relation. Two versions in one compile overwrote
+  each other in the per-node build estimate, so the breakdown summed to less
+  than the total. Findings and notes named `dim_customers` without saying which
+  version.
+
+  A versioned model is now labelled `dim_customers.v2` wherever a model is
+  named: the build's `nodes`, the per-node estimate, the `--verify` scope,
+  finding identifiers, notes and build evidence. This is dbt's own spelling,
+  from `fqn`, `dbt ls` and `--select`. The latest version carries its version
+  too, since two versions are two relations. Unversioned models read exactly
+  as before. The `--verify` sweep is scoped by unique id, so a build of
+  `dim_customers.v2` never judges `dim_customers.v1`. As with dbt's own
+  selector, `maintain verify dim_customers` selects every version and
+  `maintain verify dim_customers.v2` selects one. A relationships test written
+  `to: ref('dim_customers')` resolves to the version dbt resolved it to (the
+  latest), read from the test's dependencies rather than from the string.
+
+- **`explore query` on BigQuery reports a statement the warehouse will not plan
+  as `execution_failure` with BigQuery's own message, not as `internal`**
+  ([#480]). The execution door already typed the refusal it meets from
+  `job.result()`, so an invalid statement that got as far as running answered
+  `execution_failure`. A statement BigQuery refuses to plan never gets that far:
+  it fails on the free dry run first, during the cost handshake, where the
+  `BadRequest` left the adapter untyped, reached the CLI's last-resort handler,
+  and was classified `internal`, "not a deliberate dex refusal". A host
+  branching on `reason`, as the enum invites, could not tell BigQuery refusing
+  the statement from a crash, and retried it. The dry run behind
+  `query_estimate` and the preflight inside `run_query` now raise the same
+  typed refusal `_run` does. The profile's own aggregate statements are
+  unchanged: their callers degrade to metadata on a refused dry run rather
+  than failing the profile, and still do.
+
+- Databricks `from_json()` inside an unnest remains supported when SQLGlot
+  parses it as `FromJson`, as in 30.19.0. Older parser versions remain
+  supported, and PII, nested subqueries, and unapproved functions retain
+  their existing firewall checks.
+
+- **`transform plan --scaffold` merges into the shared sources file instead of
+  reprinting it, so scaffolding a source one table per call no longer drops the
+  ones an earlier call added** ([#439]). `_sources_edit` built
+  `models/staging/_dex_sources.yml`'s whole body from only the current call's
+  tables and emitted it as a full-file replacement, so a second `--scaffold`
+  call for a different table produced a plan whose diff declared that table
+  alone. The earlier tables' staging models still `ref()`'d sources the file no
+  longer declared, and the next build refused with a dangling `source()`.
+  Passing several tables to one call was always correct (`--scaffold` is
+  `action="append"`); only the sequential shape, natural for an agent
+  scaffolding a project table by table, lost them, and the deletion sat
+  beneath a routine-looking create in the same diff, easy to approve past.
+
+  Missing declarations are inserted into the existing YAML, preserving source
+  names, database settings, table identifiers, tests, comments, and ordering.
+  Sources sharing a physical schema remain separate. Invalid YAML and shapes
+  that cannot be safely extended are refused rather than regenerated.
+  Re-scaffolding a table the file already declares now produces no edit for it
+  at all, not even a reordering. A `--scaffold` run before any dbt project
+  exists is unaffected: there is nothing yet to merge with.
+
+### Added
+
+- **`explore profile` adds a severity-ordered `findings` array so a column
+  worth acting on is no longer indistinguishable from every other column's own
+  `null_fraction`** ([#291]). On a reference 107-column staging table, 89
+  columns had a non-zero null fraction and 11 sat at exactly 1.0; every one of
+  those 89 was reported identically, as a number on a column object, with no
+  ordering and no verdict. A 103-trial agent run showed the cost: the string
+  `null_fraction` appeared 438 times across one task's transcript, and the
+  task still failed on a NULL in a required output column, because dex had
+  the answer and never said which of the 89 numbers it was.
+
+  Three checks, each producing a `ProfileFinding` (`column`, `code`,
+  `severity`, `detail`): a column **entirely** NULL in a table that has rows
+  (`fully_null_column`, high severity, the visible symptom of a join that
+  matched nothing or a rename that missed); a column **mostly** but not
+  entirely NULL, at or above `profile_high_null_fraction` (default 0.95,
+  configurable in `.dex/config.yml`) (`mostly_null_column`, low severity, a
+  quieter band since a near-miss is frequently legitimate sparse data); and a
+  column the detected or declared **grain** depends on that the warehouse
+  still allows to be NULL (`nullable_grain_column`, medium severity, a
+  structural risk to that grain regardless of whether any row is null today).
+  The list is sorted high severity first, so a caller reading only the front
+  of it still sees what matters most.
+
+  Deliberately additive: every column's own `null_fraction` is unchanged, and
+  `findings` sits beside `data_quality`'s free-text notes rather than
+  replacing them. Shared with `explore map`'s annotation pass, so the same
+  three checks run wherever grain is detected, though only `profile`
+  serializes them today.
+
+  `CACHE_SCHEMA_VERSION` moves to 5. An older engine reads a version-5 cache
+  fine (an unknown key is ignored); a current engine handed a pre-5 profile
+  would read an empty `findings` as "nothing found" rather than "never
+  computed", so a pre-5 profile is treated as stale and re-profiled once, the
+  same way the version-4 upgrade healed itself.
+
+- **`maintain verify` reports a model's own equality joins whose keys have no
+  value overlap** ([#228]). Every equality join reachable from a selected
+  model's compiled SQL, not only ones on its single driving-parent chain
+  (a join inside a CTE that is itself joined in later is visited too), is
+  measured with the exact overlap probe `explore relationships --verify`
+  already runs (`explore.relationships.verify_relationships`), applied to a
+  join the project actually wrote rather than one dex inferred or declared.
+  A join at or near a complete orphan rate is `join_zero_overlap` (high
+  severity, the most damaging and least visible defect this sweep can
+  report); one with real but non-catastrophic orphans is `join_orphans`
+  (medium), which is also where a left join whose right side is legitimately
+  sparse lands, reported at its measured fraction rather than characterized
+  as broken. `JOIN ... USING (col)` is recognized as the equality it implies,
+  the same as a written `ON`. A join whose condition is not a plain
+  conjunction of column-to-column equalities (an `OR`, a range predicate, a
+  condition mixing a real equality with something else) is skipped rather
+  than probed as a partial key, since a probe built from only part of the
+  real condition can under- or over-report the true orphan rate; the skip is
+  named in `warnings` rather than silent. A composite equality (`ON a.x =
+  b.x AND a.y = b.y`) is measured as one combined key, not two independent
+  single-column probes, which would answer a different and generally wrong
+  question. A self-join is only excluded when both sides are the literal
+  same key on the same relation (`t.col = t.col`, which matches every row
+  against itself by construction); one on different columns (`employees.
+  manager_id = managers.id`, both reading `employees`) is a real, checkable
+  join. A join whose key passes through a CTE that renames or computes it
+  (`select customer_id as cid from orders`), or that projects it from a
+  relation the CTE itself joins rather than its FROM (`select o.order_id,
+  c.region_id from orders o join customers c on ...`), is resolved to the
+  physical relation and column the rename or projection actually reads,
+  through as many CTE or inline-subquery hops as it takes, rather than
+  probing a column name the wrong relation does not have; a computed
+  projection, or a `select *` spanning more than one relation a plain name
+  could have come from, is unresolvable and the join is skipped instead of
+  guessed. If any one column in a composite key cannot be resolved this way,
+  the whole join is skipped, not just that column: probing the pairs that
+  did resolve is a narrower, different question from the join's real
+  condition, and can read a genuinely broken join as healthy. A join inside
+  an inline subquery (`select * from (select ... join ...) x`), not only one
+  inside a named CTE, is visited too. `JOIN ... USING` is only turned into a
+  candidate when exactly one relation is already in scope to pair it
+  against; chained (`... JOIN b USING (x) JOIN c USING (y)`, where `y` is
+  `b`'s own column, not the original FROM's), which relation actually
+  carries the column is a schema question the SQL text alone cannot answer,
+  so it is skipped rather than guessed against the original FROM table.
+
+  A table reference sharing a CTE's own short name but qualified with a
+  schema or database (``main.orders`` beside a CTE literally named
+  ``orders``) is never mistaken for a self-reference back into that CTE,
+  since a CTE can only ever be referenced unqualified. A model's compiled
+  SQL that is itself a `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` has every
+  branch walked for its own joins independently, not only the outermost
+  scope (which a set operation does not have a FROM/JOIN of its own to
+  read); the same is true one level down, when a CTE or an inline subquery's
+  own body is itself a set operation (`with x as (select ... join ... union
+  all select ...) select * from x`) rather than a plain SELECT, since a join
+  written inside one of its branches is a join the project wrote regardless
+  of what the CTE as a whole looks like. A CTE or subquery that filters or
+  aggregates before a join reads it (`select * from customers where active
+  = true`) is resolved no further and the join is skipped: probing the
+  whole physical table when the project's own SQL joins against only a
+  subset of it can report a join healthy that has zero real overlap once
+  the filter is honored. A column read directly off a set-operation CTE
+  (rather than a join written inside one of its branches) is unresolvable
+  the same way: different branches can read the "same" output column from
+  entirely different relations, so there is no single physical source to
+  resolve it to. `join_contract_plan` parses each model's compiled SQL in
+  the connector's own dialect, `row_population_plan`'s existing parameter
+  and existing reasoning: compiled SQL is written in the project's real
+  warehouse dialect, and parsing it as DuckDB regardless on every other
+  connector is silently wrong at best, a parse failure at worst.
+
+  `sql_shape.equality_column_pairs` is a new shared primitive (the raw
+  columns behind `equality_columns`'s existing rendered-text pairs), and
+  `sql_shape.conjunctive_equality_pairs` builds on it to also respect the
+  condition's Boolean structure, both needed because attributing a join
+  predicate to the two relations and columns it actually equates needs more
+  than rendered text.
+
+  The overlap probe is a real warehouse scan, priced and offered the same
+  way row population's row counts already are, not taken outright. Since
+  `VerifyResult.pending_offer` holds only one offer and both row population
+  and join contract can each need a scan on a metered connector, the two
+  share one combined handshake naming both axes, so confirming buys what the
+  estimate actually described instead of a metered connector silently seeing
+  only whichever axis asked last.
+
+### Changed
+
+- **`ProjectDefinitions` keeps models and sources in separate maps** ([#478]).
+  `model_relations` now holds only what the project builds, keyed by the model's
+  label, and a new `source_relations` holds what it reads (`source.table` for
+  dbt). A dot in a key used to be what told a source from a model, and
+  `maintain verify` dropped every dotted key before checking models, which a
+  versioned model's label would have been caught by. The Ossie semantic
+  source's datasets, which a document reads and never builds, now arrive in
+  `source_relations` as well. A third-party project format that put sources
+  into `model_relations` should move them to `source_relations`, or `maintain
+  verify` will check them as models.
+
+## [1.12.3] - 2026-09-15
+
+### Fixed
+
+- **`explore profile` no longer offers composite keys that are artifacts of a
+  near-unique column or of a continuous measure, ranks the ones it does report,
+  and says why for each** ([#292]). On a 2,037-row orders table where `order_id`
+  held 1,927 distinct values, the profile returned five candidate keys and
+  elected a grain out of them: `order_id, customer_id`, and then `CREATED_AT`,
+  `SUBTOTAL`, `GRAND_TOTAL` and `UPDATED_AT` each paired with `order_id`. Four
+  of the five were one fact wearing four hats, that `order_id` is unique on all
+  but 110 rows so any wider column completes it. `(SUBTOTAL, order_id)` is not
+  a grain: it is the observation that two rows sharing an order id happened to
+  differ in their subtotal. The list carried no order, so a caller could not
+  tell the real key from the filler, and the one thing worth saying, that this
+  table has duplicate order ids, was the one thing the profile did not say.
+
+  The same bug shipped in the demo warehouse, where `order_items` reported a
+  grain of `(unit_price, order_id)`: a `DECIMAL(10,2)` money column paired with
+  a foreign key, on a table whose actual story is 1,000 duplicate
+  `order_item_id` rows from a double-loaded batch.
+
+  Two exclusions, both applied before a pair is priced. A pair whose member is a
+  **continuous measure** is dropped, because a measurement's cardinality grows
+  with the table and it completes a partner by arithmetic rather than by
+  meaning. A pair **anchored on a column already unique on almost every row** is
+  dropped too, unless its partner has a domain bounded by the fanout rather than
+  by the table: a few duplicate order ids separated by a three-value line number
+  really is that grain, where any wider partner separates them by accident. A
+  near-unique timestamp gets no such exception, since a per-row event time is
+  not an entity whose rows a position column enumerates. Neither rule applies
+  below a fixed row floor, where every column looks near-unique and every
+  measure looks continuous, so a small table has everything asked as before.
+
+  The measure test reads a declared type with an explicit nonzero scale, and a
+  measure-name vocabulary above a modest cardinality bar. The vocabulary is not
+  decoration: Snowflake's `SHOW COLUMNS` renders every `NUMBER` as the bare
+  token `FIXED` with the scale dropped, and BigQuery `NUMERIC` carries no scale
+  either, so on those connectors the type test goes silent by design and the
+  name is the only signal left. A name never decides alone, because `quantity`,
+  `amount` and `total` are legitimately low-cardinality members of real fact
+  grains.
+
+  Where nothing survives, `grain` is `null` and the profile names the near-unique
+  column with its counts, including how many rows would have to be removed for
+  it to be unique (`order_id is not unique: 1927 distinct over 2037 rows (110
+  rows would have to be removed for it to be unique, so it is unique for 94.6%
+  of rows)`). That figure needs no new measurement: it is the non-null row count
+  less the distinct count. It is phrased as rows to remove rather than as "110
+  duplicate order ids" because the arithmetic counts surplus rows and not values
+  that repeat, and the two differ. Two long-standing imprecisions in that
+  sentence are fixed with it: the surplus was computed against the total row
+  count rather than the non-null count, overstating it on a nullable column, and
+  it carried a `~` even when derived from two exact numbers. The marker now
+  follows the arithmetic, and a percentage that would round to `100.0%` prints
+  `>99.9%` rather than contradicting the sentence it sits in.
+
+  Suppression is not silence. One new field, `key_evidence`, carries an entry
+  per combination the profile considered, each with its `columns`, a `status` of
+  `reported` or `suppressed`, and the `reason` in the profile's own words; the
+  reported entries are in the same order as `candidate_keys`, which is the
+  invariant that keeps the two from drifting. `data_quality` states the
+  suppression too, and deliberately names only the anchor: a column named in a
+  note is kept in the serialized `columns`, so naming the filler would drag four
+  columns back into a payload that already elides them correctly.
+
+  Field-visible beyond `explore profile`, because five things read
+  `candidate_keys`. `explore diagram` stopped marking a money column `PK`, and
+  `order_id` on the demo's `order_items` reads `FK` rather than `PK`.
+  `explore map`'s best-ranked `candidate_key` and its column roles no longer
+  point at filler, while a column named by a suppressed entry stays in the
+  notable set with no role, so a map that reports duplicates in a column still
+  lists it. `transform plan --scaffold` reads `candidate_keys[0]` to decide
+  which columns get tests, so a scaffolded `schema.yml` no longer puts
+  `not_null` on a money column. And `maintain grain` re-probes every composite
+  in `candidate_keys` on every run, billed on metered connectors, so four
+  artifacts per table stop being a recurring charge. On the demo the pairs
+  actually probed fall from five to two. A declared grain still overrides all of
+  it, and both declared-grain notes now state their origin even when there was
+  no heuristic grain to disagree with, so a declaration that fills a gap says so
+  rather than applying silently.
+
+  `CACHE_SCHEMA_VERSION` moves to 4. An older engine reads a version-4 cache
+  fine, since an unknown key is ignored; the direction that breaks is a current
+  engine reading a version-3 one, where a suppressed combination still reads as
+  a ranked candidate and an empty `key_evidence` is indistinguishable from a run
+  that suppressed nothing. Rather than warn about it, the profile freshness gate
+  now treats a pre-4 profile as stale, so the first `explore profile` or
+  `explore map` after upgrading re-scans and the cache heals itself. The
+  `explore query` degradation on an older cache is unchanged and still refuses
+  nothing.
+
+  Deliberately unchanged: no flag. The issue's position is that a spurious key is
+  worse than nothing, so there is no opt-out to talk past it, and none is needed
+  since `key_evidence` hands back every suppressed combination and its reason in
+  the same payload. No `probed` boolean either, because the probe's existing
+  budget notes already say when it did not run, and duplicating them into a
+  field would be growth for nothing. `key_evidence` is not in `explore map`'s
+  payload, which is budgeted per object; the full ranking belongs to the command
+  whose subject is one relation in full. The demo warehouse's data is untouched,
+  since its determinism is a contract and it is the reproduction rather than
+  something to fix.
+
+### Changed
+
+- **The PII policy and the cost guard each have one document, and every other
+  document links to it.** Both guardrails cut across every connector, command and
+  backend, so neither had an owner: the PII blocking threshold was stated in five
+  places in four wordings, one paragraph about auto-profile pricing was copied
+  verbatim into five connector references, the `--confirm` handshake was fully
+  restated in roughly thirteen files, and the hosted dbt Cloud exception appeared
+  ten times across seven. `references/pii-policy.md` and
+  `references/cost-controls.md` now own the policy, the constants and the
+  end-to-end flow. Connector references keep their own cost models, which are
+  genuinely per-warehouse, and `references/storage.md` keeps the store protocol a
+  backend implements, which is a different reader's question. `AGENTS.md`
+  guardrails 4 and 6 state the invariant and point.
+
+  Two behaviors that lived only in this changelog are now documented: the
+  `pii_overrides` mismatch warning that `explore profile` and `explore map` both
+  emit, and the `column_name` plus `scope` pattern form of an override entry.
+
+  The three skills keep their copies, because `npx skills add exmergo/dex`
+  installs each one standalone with no engine repository to link into. What they
+  no longer carry is the constant: a skill states the consequence ("below the
+  blocking threshold it projects with a warning") and names the file that states
+  the number, so a skill can go stale on wording but not on the threshold.
+
+  `packages/dex-core/tests/test_docs_policy.py` holds this in place. It asserts
+  that any document stating the threshold states the engine's
+  `PII_BLOCK_CONFIDENCE`, that the set of files allowed to state it has not grown,
+  that the shared cost prose lives in one file, that every connector's
+  `session_ceiling` example keeps one wording, and that relative links between
+  documents resolve. `packages/dex-core/README.md` is deliberately untouched: the
+  PyPI package ships without `references/`, so that file stays self-contained.
+
+### Added
+
+- **`transform test --mutate <model>` measures whether a model's tests would
+  catch anything** ([#232]). A suite that passes proves the tests ran, not that
+  they would object if the model were wrong, and no count distinguishes the two:
+  a `not_null` on a surrogate key and a unit test pinning the arithmetic both
+  read as "tested". This plants one standard analytics defect at a time in the
+  model's compiled SQL (a boundary flipped, a filter dropped or negated, an
+  inner join swapped for a left join, a `CASE` branch removed, a ratio inverted,
+  a window frame shifted, `sum` reporting a `max`), runs the model's own generic,
+  singular and unit tests against each, and reports which defects nothing caught.
+  Each finding is written as the defect rather than as a diff, and carries the
+  test that would catch it, because the reader's next action is to write a test.
+
+  **Nothing is written and nothing is materialized.** Every mutant is built in a
+  throwaway copy of the project as an ephemeral model, so dbt inlines it into
+  each test and creates no relation: the project is byte-identical afterwards and
+  the dev namespace holds exactly what it held before. The dogfood checked both
+  on all three warehouses. The run uses `dbt test` rather than `dbt build`,
+  which is load-bearing: under a build, one failing unit test marks the model
+  skipped and that skip cascades onto every data test attached to it, so every
+  mutant would read as caught and nothing would be learned about the data tests.
+
+  **The batch is priced and confirmed once.** On a metered connector each mutant
+  is priced as the statement the warehouse will actually run, by splicing it into
+  each test's compiled SQL rather than multiplying the baseline, because a mutant
+  that drops a partition predicate scans more than the model it came from. One
+  estimate names `(baseline)` and each mutant; one `--budget` covers the run. A
+  budget that runs out partway stops the run and reports the remainder as
+  `not_run` rather than overspending. Capped at 20 mutants, ordered round robin
+  across the defect classes so a cap stays representative, with whatever it cut
+  reported per class.
+
+  **Every verdict is relative to what already passed.** A test failing before
+  anything was mutated is excluded and named, so a suite measured against its own
+  broken tests cannot come back looking clean, and a run where nothing passes at
+  baseline is an error rather than a clean sweep. A mutant the warehouse refuses
+  outright is reported as `rejected` rather than `killed`, since a build would
+  have failed on it anyway and counting it would flatter the suite.
+
+  Also available as `DexEngine.test_mutations(model)`.
+
+- **A cross-skill, externally authored triggering corpus for the Tier-2 eval
+  harness** ([#216]). Each skill's own `evals.json` `positive`/`negative` list
+  is written by whoever wrote the description it tests, at the same time,
+  and checked with every other skill disabled; neither weakness is visible
+  from inside that suite. `evals/corpus/ade_bench_triggering.json` sources 30
+  real analytics-engineering requests from
+  [dbt-labs/ade-bench](https://github.com/dbt-labs/ade-bench) (Apache-2.0),
+  hand-labeled with the skill each should fire (or `none`), and run with
+  every skill available at once, one live call per prompt rather than one
+  per prompt-per-skill.
+
+  `python -m evals --corpus evals/corpus/ade_bench_triggering.json` reports
+  per-skill precision and recall plus which cases missed, and always exits
+  0: it is a measurement against externally authored prompts, not a release
+  gate, since the initial pass rate is expected to be low and that is the
+  signal the corpus exists to produce.
+
+  `Classifier.classify` reports every skill marker a call finds, not a single
+  winner: a prompt where two skills both fire is real evidence of cross-skill
+  contamination, and picking one silently would hide exactly the failure
+  mode this corpus exists to catch. A per-call failure is caught by the
+  classifier itself and recorded per case, excluded from precision/recall;
+  a setup failure (the `claude` binary missing) is left to propagate
+  immediately instead, so it aborts the run once with the existing
+  prerequisite message and exit code 2, rather than being recorded as 30
+  separate case errors while the command still reports a clean exit.
+
+- **`maintain verify` reports a built relation whose grain is not unique**
+  ([#229]). For every selected model, the intended grain is determined from a
+  declared `unique` test, a declared composite `unique_combination_of_columns`
+  (checked only when no single-column test exists for the model), or a
+  semantic model's declared primary entity (checked only when neither dbt
+  test exists), each verified with a real distinct-count scan against the
+  built relation. A model with no declaration at all falls to a free naming
+  heuristic instead: an `id`/`<entity>_id`-shaped column is checked with an
+  approximate distinct count first, escalating to an exact scan only when
+  already close to unique, so a column nowhere near unique is reported
+  straight from the cheap approximate count rather than paying for an exact
+  scan to confirm what is already obvious. A broken grain reports
+  `grain_broken` with the duplicate count; a model whose true grain the
+  heuristic could not find (a composite with no declaration, say) is named
+  once in the summary notes as unknown, never reported broken; a proven
+  unique grain reports nothing. The finding's `exact` flag is honest about
+  which of the two: `True` for every declared check and every heuristic
+  check the near-unique escalation reached, `False` only for the one case a
+  verdict rests on the approximate count alone.
 
 ## [1.12.2] - 2026-09-09
 
@@ -1647,23 +6966,6 @@ tag releases both in lockstep, so entries below are keyed by the engine version.
   proposal but are deferred: they need `rank()` to expose per-signal
   contributions rather than only the final score, which is new design work
   the capping fix does not need.
-
-- **A cross-skill, externally authored triggering corpus for the Tier-2 eval
-  harness** ([#216]). Each skill's own `evals.json` `positive`/`negative` list
-  is written by whoever wrote the description it tests, at the same time,
-  and checked with every other skill disabled; neither weakness is visible
-  from inside that suite. `evals/corpus/ade_bench_triggering.json` sources 30
-  real analytics-engineering requests from
-  [dbt-labs/ade-bench](https://github.com/dbt-labs/ade-bench) (Apache-2.0),
-  hand-labeled with the skill each should fire (or `none`), and run with
-  every skill available at once, one live call per prompt rather than one
-  per prompt-per-skill.
-
-  `python -m evals --corpus evals/corpus/ade_bench_triggering.json` reports
-  per-skill precision and recall plus which cases missed, and always exits
-  0: it is a measurement against externally authored prompts, not a release
-  gate, since the initial pass rate is expected to be low and that is the
-  signal the corpus exists to produce.
 
 - **`maintain schema` detects a model added, removed, or content-changed
   since the baseline** ([#164]). The transform layer's fingerprint (model

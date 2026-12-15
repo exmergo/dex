@@ -52,11 +52,13 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
+from collections.abc import Sequence
 from typing import Any
 
 from ..config import ClickHouseTarget
 from ..envelope import EstimateQuality, Paradigm
-from ..errors import ConnectorError
+from ..errors import ConnectorError, StatementStage
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
 from .base import (
@@ -67,6 +69,7 @@ from .base import (
     ValueDomainSample,
     affordable_combinations,
     blame,
+    dev_target_entries,
     distinct_combination_sql,
     is_blob_type,
     is_integer_type,
@@ -75,14 +78,16 @@ from .base import (
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_continuity_sql,
     temporal_units_for,
     type_contradiction_aggregate_kwargs,
     type_contradiction_expressions,
+    warehouse_refusal,
+    with_dev_target,
 )
 
 PARADIGM = "db_load"
@@ -293,6 +298,10 @@ class ClickHouseAdapter:
     # model of the scan and still a model, on both deployments.
     estimate_quality = EstimateQuality.APPROXIMATE
     dialect = DIALECT
+    # Seconds between capacity re-reads while a waking service's replicas join;
+    # about 15s in all before the probe refuses.
+    _CAPACITY_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+    _sleep = staticmethod(time.sleep)
 
     def __init__(
         self,
@@ -332,15 +341,8 @@ class ClickHouseAdapter:
         from clickhouse_connect.driver import exceptions as ch_exceptions
 
         self._ch_exceptions = ch_exceptions
-        # Catalog results are cached per command: the estimate pass and the
-        # confirmed run share table facts, and each lookup is free but a
-        # round-trip.
-        self._objects: dict[str, dict] = {}
-        self._columns: dict[str, list[ColumnMeta]] = {}
-        self._exact_rows: dict[str, int] = {}
-        self._inventory_loaded = False
-        self._resolved_databases: list[str] | None = None
-        self._visible_databases: set[str] | None = None
+        self._dev_target: tuple[str, ...] | None = None
+        self.forget_metadata()
         self._server_version: str | None = None
         self._notes: dict[str, list[str]] = {}
         self._session_asserted = False
@@ -426,6 +428,24 @@ class ClickHouseAdapter:
         if self._capacity is not None:
             return self._capacity
         self._assert_deployment()
+        # A service waking from idle answers on one replica before the others
+        # have joined, so clusterAllReplicas fails or answers in part for a few
+        # seconds. That is not a capacity anyone can bill against, so the probe
+        # is re-read on a short, bounded schedule and still refuses at the end;
+        # a denied grant is not going to change and refuses at once.
+        for delay in self._CAPACITY_RETRY_DELAYS:
+            try:
+                self._capacity = self._measure_capacity()
+                return self._capacity
+            except ClickHouseConnectionError as exc:
+                server_error = getattr(exc.__cause__, "__cause__", None)
+                if getattr(server_error, "code", None) == _ACCESS_DENIED_CODE:
+                    raise
+            self._sleep(delay)
+        self._capacity = self._measure_capacity()
+        return self._capacity
+
+    def _measure_capacity(self) -> dict[str, object]:
         try:
             rows = self._catalog(
                 "SELECT hostName() AS replica, toFloat64(value) AS memory_bytes, "
@@ -435,7 +455,11 @@ class ClickHouseAdapter:
                 "ORDER BY replica"
             )
         except Exception as exc:
-            raise ClickHouseConnectionError(_CAPACITY_REFUSAL) from exc
+            # The server's reason, already trimmed by the translation, so a
+            # refusal that is not about grants does not read as one.
+            raise ClickHouseConnectionError(
+                f"{_CAPACITY_REFUSAL}; the probe failed: {exc}"
+            ) from exc
         if not rows:
             raise ClickHouseConnectionError(
                 f"{_CAPACITY_REFUSAL}; the probe returned no rows"
@@ -476,14 +500,13 @@ class ClickHouseAdapter:
             raise ClickHouseConnectionError(
                 f"{_CAPACITY_REFUSAL}; the derived compute rate was invalid"
             )
-        self._capacity = {
+        return {
             "replica_count": len(replicas),
             "total_memory_gib": round(total_memory_gib, 6),
             "compute_units_per_hour": round(compute_units_per_hour, 6),
             "source": _CAPACITY_SOURCE,
             "approximate": True,
         }
-        return self._capacity
 
     def _require_cloud_capacity(self) -> None:
         if self.target.deployment == "cloud":
@@ -635,14 +658,64 @@ class ClickHouseAdapter:
             self._resolved_databases = self._resolve_databases()
         return self._resolved_databases
 
+    def forget_metadata(self) -> None:
+        """Drop everything this command has listed, because the warehouse changed.
+
+        Catalog results are cached per command: the estimate pass and the
+        confirmed run share table facts, and each lookup is free but a
+        round-trip. That holds while the warehouse holds still, and a build is
+        the one command where it does not: dbt writes between the pricing pass
+        and the verification that judges its output, so a database that did not
+        exist, or a table's row count, is stale by then. The database list goes
+        too, since dbt-clickhouse creates its dev database.
+
+        What survives is what this command has paid for or prepared: the
+        session and deployment checks, the proven capacity, and its notes.
+        """
+
+        self._objects: dict[str, dict] = {}
+        self._columns: dict[str, list[ColumnMeta]] = {}
+        self._exact_rows: dict[str, int] = {}
+        self._inventory_loaded = False
+        self._resolved_databases: list[str] | None = None
+        self._visible_databases: set[str] | None = None
+
+    def read_dev_target(self, scope: str | Sequence[str] | None) -> None:
+        """Also read ``dev_database``, the database this command's build writes into,
+        or stop reading it with ``None``.
+
+        Kept apart from the committed allowlist because it is not a source the
+        user committed: it is dex reading its own output for one command, and it
+        may not exist yet (see :func:`~exmergo_dex_core.adapters.base.with_dev_target`).
+        A change forgets what was listed, since the scope that produced it has
+        changed.
+        """
+
+        scope = dev_target_entries(scope, str)
+        if scope != self._dev_target:
+            self._dev_target = scope
+            self.forget_metadata()
+
+    def in_scope(self, namespace: str) -> bool:
+        """Whether a namespace lies inside this ClickHouse scope (#984)."""
+        token = namespace.strip().lower()
+        if "." in token:
+            token = token.split(".")[0]
+        if not self.target.databases:
+            return True
+        return token in {d.lower() for d in self._resolve_databases()}
+
     def _resolve_databases(self) -> list[str]:
         visible = self._databases()
         if not self.target.databases:
+            # Every visible database, which includes the dev target once it
+            # exists.
             return sorted(visible)
         with blame(self._scope_origin, ClickHouseConnectionError):
-            return sorted(
+            scopes = sorted(
                 {self._resolve_database(e, visible) for e in self.target.databases}
             )
+        return with_dev_target(scopes, self._dev_target, visible.__contains__)
 
     def _resolve_database(self, entry: str, visible: set[str]) -> str:
         """One scope entry, proven to exist. A ClickHouse scope is always a bare
@@ -803,6 +876,16 @@ class ClickHouseAdapter:
             batches = max((len(scan_columns) + _COLUMN_BATCH - 1) // _COLUMN_BATCH, 1)
             per_table[identifier] = batches * self._scan_seconds(meta.byte_size)
         return sum(per_table.values()), per_table
+
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): their summed bytes over the
+        scan rate. What a generated test costs per production run, priced from
+        the production tables' catalog sizes; nothing this command bills (a
+        startup, wake or uptime charge) is added, since the run it prices is not
+        dex's."""
+
+        return self._scan_seconds(sum(int(b) for b in byte_sizes))
 
     def query_estimate(self, sql: str) -> float:
         """The estimate for one firewall-approved query, from the free
@@ -1159,13 +1242,7 @@ class ClickHouseAdapter:
                         if wants_min_max and not sampled
                         else None
                     ),
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -1289,6 +1366,26 @@ class ClickHouseAdapter:
 
     # --- execution (the single billed door) --------------------------------------
 
+    def describe_query(self, sql: str) -> list[ColumnMeta]:
+        """Output columns of one SELECT, from ``DESCRIBE`` of it, which reads no
+        data. A statement Cloud would have to wake for is held to the same
+        capacity check as any other."""
+
+        checked = assert_select_only(sql, dialect=self.dialect)
+        self._require_cloud_capacity()
+        result = self._client.query(
+            f"DESCRIBE ({checked})", settings=dict(_SESSION_SETTINGS)
+        )
+        return [
+            ColumnMeta(
+                name=str(row[0]),
+                data_type=str(row[1]),
+                nullable=str(row[1]).startswith("Nullable("),
+                ordinal=ordinal,
+            )
+            for ordinal, row in enumerate(result.result_rows)
+        ]
+
     def run_query(
         self,
         sql: str,
@@ -1325,6 +1422,18 @@ class ClickHouseAdapter:
     def _run(self, sql: str) -> tuple[list, list[str]]:
         rows, labels, _types = self._run_rows(sql)
         return rows, labels
+
+    def pin_utc_session(self) -> None:
+        """Run this adapter's later billed statements in a UTC session.
+
+        For SQL rendered by a layer that assumes one: Cube names UTC wherever it
+        converts a column, but the date series of a rolling window is parsed
+        from strings with no zone, which ClickHouse reads in the session time
+        zone (the server's, unless set). Only UTC, so nothing caller-supplied
+        is interpolated.
+        """
+
+        self._utc_session = True
 
     def _run_rows(
         self,
@@ -1370,6 +1479,8 @@ class ClickHouseAdapter:
 
         remaining = self.cost_gate.statement_cap(unit="database-second")
         settings: dict[str, Any] = dict(_SESSION_SETTINGS)
+        if getattr(self, "_utc_session", False):
+            settings["session_timezone"] = "UTC"
         seconds: int | None = None
         budget_bound = False
         if remaining is not None:
@@ -1456,6 +1567,12 @@ class ClickHouseAdapter:
             return ConnectorError(
                 "the ClickHouse server could not be reached; the endpoint may "
                 "be down or unreachable from here"
+            )
+        if isinstance(exc, self._ch_exceptions.DatabaseError):
+            return warehouse_refusal(
+                str(exc),
+                code=str(code) if code is not None else None,
+                stage=StatementStage.RUN,
             )
         return exc
 

@@ -893,12 +893,48 @@ def test_relationships_verify_beyond_budget_checkpoints(
     assert envelope.status.value == "needs_confirmation"
     assert envelope.data["phase"] == "verify"
     assert envelope.data["command"] == "explore relationships"
+    assert "beyond what remains of the confirmed budget" in envelope.data["hint"]
+    assert "a re-run re-profiles first" in envelope.data["hint"]
+    assert "and needs confirming" not in envelope.data["hint"]
     assert not _probe_executed(fk_bq_client)
     assert not any(
         "verified" in note and "overlap" in note for note in envelope.data["notes"]
     )
     cache = FilesystemStore(tmp_path).load_cache()
     assert cache.relationships and not cache.relationships[0].verified
+
+
+def test_unconfirmed_verify_over_a_fresh_cache_checkpoints_at_the_phase(
+    fk_bq_client, route_adapter, tmp_path
+):
+    """Found dogfooding #892: once every profile is fresh in the cache, nothing
+    is left for the profile handshake to price, so an unconfirmed `--verify`
+    reached its probes unasked. The first probe then asked through the
+    per-statement gate: empty `data`, no hint, and one statement's bytes before
+    the 10 MB floor (110,800 bytes for a phase that billed 178 MB)."""
+
+    route_adapter(fk_bq_client)
+    first = _dispatch(
+        tmp_path,
+        subcommand="relationships",
+        verify=True,
+        confirm=True,
+        budget=float(100 * MB),
+    )
+    assert first.status.value == "ok"
+    fk_bq_client.query_calls.clear()
+
+    envelope = _dispatch(tmp_path, subcommand="relationships", verify=True)
+
+    assert envelope.status.value == "needs_confirmation"
+    assert envelope.data["phase"] == "verify"
+    assert envelope.data["per_table_bytes"] == {"(join overlap probes)": 20 * MB}
+    assert "--budget" in envelope.data["hint"]
+    assert "and needs confirming" in envelope.data["hint"]
+    assert "beyond what remains of the confirmed budget" not in envelope.data["hint"]
+    assert "a re-run re-profiles first" not in envelope.data["hint"]
+    assert envelope.cost.estimate == 20 * MB
+    assert not _probe_executed(fk_bq_client)
 
 
 def test_verify_with_no_candidates_skips_the_checkpoint(
@@ -927,7 +963,9 @@ def test_mid_verify_budget_exhaustion_degrades_to_a_warning(
     # warning instead of the generic error it used to die with.
     from exmergo_dex_core.guards.cost_guard import OverCeilingError
 
-    def exhaust(adapter, relationships, *, timeout_seconds=None, progress=None):
+    def exhaust(
+        adapter, relationships, *, timeout_seconds=None, progress=None, withhold=False
+    ):
         relationships[0].verified = True
         raise OverCeilingError("drifted past the ceiling")
 
@@ -1025,6 +1063,41 @@ def test_cumulative_handshake_uses_the_adapters_estimate_description():
     assert pending.data["object_count"] == 2
     assert "notes" in pending.data
     assert pending.cost.estimate == 13.0
+    assert "beyond what remains of the confirmed budget" in pending.data["hint"]
+    assert "a re-run re-profiles first" in pending.data["hint"]
+    assert "and needs confirming" not in pending.data["hint"]
+
+
+def test_unconfirmed_cumulative_handshake_says_needs_confirming():
+    gate = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=10.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=False,
+        connector="snowflake",
+        command="explore profile",
+    )
+
+    class StubAdapter:
+        cost_gate = gate
+
+        def describe_estimate(self, estimate, per_table):
+            return {
+                "estimated_seconds": estimate,
+                "per_table_seconds": per_table,
+            }
+
+    from exmergo_dex_core import command_args
+
+    pending = command_args.cumulative_handshake(
+        "explore profile", StubAdapter(), 5.0, candidate_count=2, object_count=2
+    )
+    assert pending is not None
+    assert pending.data["phase"] == "check-cumulative"
+    assert "and needs confirming" in pending.data["hint"]
+    assert "beyond what remains of the confirmed budget" not in pending.data["hint"]
+    assert "a re-run re-profiles first" not in pending.data["hint"]
 
 
 def test_cumulative_handshake_stays_none_on_a_free_connector_or_no_candidates():
@@ -1061,6 +1134,60 @@ def test_cumulative_handshake_stays_none_on_a_free_connector_or_no_candidates():
         )
         is None
     )
+
+
+def test_confirmed_sample_handshake_retains_beyond_what_remains():
+    gate = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=10.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=True,
+        connector="snowflake",
+        command="explore cluster",
+    )
+    gate.charge(8.0)
+
+    class StubAdapter:
+        cost_gate = gate
+
+        def describe_estimate(self, estimate, per_table):
+            return {"estimated_seconds": estimate}
+
+    from exmergo_dex_core import command_args
+
+    pending = command_args.sample_handshake("explore cluster", StubAdapter(), 5.0)
+    assert pending is not None
+    assert pending.data["phase"] == "sample"
+    assert "beyond what remains of the confirmed budget" in pending.data["hint"]
+    assert "and needs confirming" not in pending.data["hint"]
+
+
+def test_unconfirmed_sample_handshake_says_needs_confirming():
+    gate = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=10.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=False,
+        connector="snowflake",
+        command="explore cluster",
+    )
+
+    class StubAdapter:
+        cost_gate = gate
+
+        def describe_estimate(self, estimate, per_table):
+            return {"estimated_seconds": estimate}
+
+    from exmergo_dex_core import command_args
+
+    pending = command_args.sample_handshake("explore cluster", StubAdapter(), 5.0)
+    assert pending is not None
+    assert pending.data["phase"] == "sample"
+    assert "and needs confirming" in pending.data["hint"]
+    assert "beyond what remains of the confirmed budget" not in pending.data["hint"]
+    assert "a re-run re-profiles first" not in pending.data["hint"]
 
 
 def test_duckdb_map_verify_stays_confirmation_free(duckdb_file: Path, capsys):
@@ -1175,12 +1302,45 @@ def test_overlap_beyond_budget_checkpoints_before_any_probe(
     assert envelope.data["cap"] == 50
     assert envelope.data["elided"] == 0
     assert "--budget" in envelope.data["hint"]
+    assert "beyond what remains of the confirmed budget" in envelope.data["hint"]
+    assert "a re-run re-profiles first" in envelope.data["hint"]
+    assert "and needs confirming" not in envelope.data["hint"]
     assert not _probe_executed(overlap_bq_client)
     # The map itself completed and persisted, unswept: no relationship yet,
     # since nothing was found before the sweep's own checkpoint.
     assert envelope.data["relationship_count"] == 0
     assert Path(envelope.data["cache_path"]).exists()
     assert any("unswept" in note for note in envelope.data["notes"])
+
+
+def test_unconfirmed_overlap_over_a_fresh_cache_checkpoints_at_the_phase(
+    overlap_bq_client, route_adapter, tmp_path
+):
+    route_adapter(overlap_bq_client)
+    first = _dispatch(
+        tmp_path,
+        subcommand="map",
+        confirm=True,
+        budget=float(100 * MB),
+    )
+    assert first.status.value == "ok"
+    overlap_bq_client.query_calls.clear()
+
+    envelope = _dispatch(
+        tmp_path,
+        subcommand="map",
+        infer_by_overlap=True,
+    )
+    assert envelope.status.value == "needs_confirmation"
+    assert envelope.data["phase"] == "overlap"
+    assert envelope.data["candidate_count"] == 1
+    assert envelope.data["object_count"] == 2
+    assert envelope.data["per_table_bytes"] == {"(overlap sweep probes)": 20 * MB}
+    assert "--budget" in envelope.data["hint"]
+    assert "and needs confirming" in envelope.data["hint"]
+    assert "beyond what remains of the confirmed budget" not in envelope.data["hint"]
+    assert "a re-run re-profiles first" not in envelope.data["hint"]
+    assert not _probe_executed(overlap_bq_client)
 
 
 def test_relationships_overlap_beyond_budget_checkpoints(
@@ -1306,6 +1466,47 @@ def test_overlap_handshake_uses_the_adapters_estimate_description():
     assert pending.data["elided"] == 0
     assert "notes" in pending.data
     assert pending.cost.estimate == 13.0
+    assert "beyond what remains of the confirmed budget" in pending.data["hint"]
+    assert "a re-run re-profiles first" in pending.data["hint"]
+    assert "and needs confirming" not in pending.data["hint"]
+
+
+def test_unconfirmed_overlap_handshake_says_needs_confirming():
+    gate = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=10.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=False,
+        connector="snowflake",
+        command="explore map",
+    )
+
+    class StubAdapter:
+        cost_gate = gate
+
+        def describe_estimate(self, estimate, per_table):
+            return {
+                "estimated_seconds": estimate,
+                "per_table_seconds": per_table,
+            }
+
+    from exmergo_dex_core import command_args
+
+    pending = command_args.overlap_handshake(
+        "explore map",
+        StubAdapter(),
+        5.0,
+        candidate_count=3,
+        object_count=2,
+        cap=50,
+        elided=0,
+    )
+    assert pending is not None
+    assert pending.data["phase"] == "overlap"
+    assert "and needs confirming" in pending.data["hint"]
+    assert "beyond what remains of the confirmed budget" not in pending.data["hint"]
+    assert "a re-run re-profiles first" not in pending.data["hint"]
 
 
 def test_duckdb_map_overlap_stays_confirmation_free(duckdb_file: Path, capsys):
@@ -1425,6 +1626,49 @@ def test_budget_exhaustion_carries_both_the_ceiling_and_the_spend(
     assert envelope.cost.estimate == 4 * MB
     assert envelope.cost.ceiling == 10 * MB
     assert envelope.data["spend"]["bytes_billed"] == 5_000
+
+
+def test_budget_exhaustion_reports_the_settled_spend_a_finished_command_would(
+    fake_sf_connection, tmp_path
+):
+    """What the attempt cost includes what the warehouse bills for it as a
+    whole, and in the unit it bills in, exactly as a finished command's spend
+    does: reading the gate's running total instead left a Snowflake resume and
+    idle tail out of the number a caller sizes the re-run by."""
+
+    from fakes.snowflake import FakeResult
+
+    from exmergo_dex_core.adapters.snowflake import SnowflakeAdapter
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.explore import commands as cmds
+    from exmergo_dex_core.guards.cost_guard import CostGate
+
+    fake_sf_connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=1.0
+    )
+    adapter = SnowflakeAdapter(
+        connection=fake_sf_connection,
+        cost_gate=CostGate(
+            paradigm=Paradigm.COMPUTE_TIME,
+            ceiling=600.0,
+            session_ceiling=None,
+            session_spent=0.0,
+            confirmed=True,
+            connector="snowflake",
+            command="explore profile",
+        ),
+        target=SnowflakeTarget(warehouse="DEX_WH"),
+        clock=fake_sf_connection.clock,
+    )
+    adapter.run_query(
+        'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"',
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    error = cmds._budget_exhausted(FilesystemStore(tmp_path), adapter, [], 3)
+    assert error.spend["seconds_billed"] == pytest.approx(61.0)
+    assert error.spend["credits_billed"] > 0
+    assert error.spend["reserved"] is None
 
 
 # --- the cumulative cap that was never set ---------------------------------------
@@ -1772,10 +2016,194 @@ def test_a_refused_statement_reports_its_reason_its_object_and_its_spend(
     error = payload["errors"][0]
     assert "Bad int64 value" in error  # the server's own diagnosis, verbatim
     assert "test-proj.shop.events" in error  # and which object it was about
+    # It ran and failed, and naming the object rebuilt the exception on the way
+    # out: the door it met survives that rebuild (issue #524).
+    assert payload["data"]["stage"] == "run"
     # Metered and failed is not the same as free: the first object's scan was
     # billed and the envelope says so.
     assert payload["data"]["spend"]["bytes_billed"] > 0
     assert payload["cost"]["paradigm"] == Paradigm.BYTES_SCANNED.value
+
+
+def test_a_statement_bigquery_will_not_plan_is_refused_not_classified_internal(
+    fake_bq_client, monkeypatch, tmp_path, capsys
+):
+    """The refusal one step before the one above. A statement BigQuery will not
+    plan never reaches `job.result()`: it fails on the free dry run the cost
+    handshake makes first, and the real client raises `BadRequest` from
+    `query()` itself. Untyped, that left the adapter as a bare API exception and
+    read `internal`, so a host branching on `reason` retried a statement the
+    warehouse had already refused (issue #480)."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.cli import main
+    from exmergo_dex_core.engine import DexEngine
+
+    _seed_query_cache(tmp_path)
+
+    def opener(self, command=None, *, budget=None, confirmed=None):
+        if self._adapter_instance is None:
+            self._adapter_instance = _adapter(
+                fake_bq_client, confirmed=True, budget=float(100 * MB)
+            )
+        return self._adapter_instance
+
+    monkeypatch.setattr(DexEngine, "_adapter", opener)
+
+    # The one behaviour the fake does not model: a dry run BigQuery will not
+    # plan raises on the `jobs.insert` POST, not at `result()`.
+    refusal = (
+        "Column n contains an aggregation function, which is not allowed in "
+        "GROUP BY at [1:8]"
+    )
+    plan = fake_bq_client.query
+
+    def refuse_to_plan(sql, job_config=None, location=None):
+        if job_config is not None and job_config.dry_run:
+            raise api_exceptions.BadRequest(refusal)
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", refuse_to_plan)
+
+    rc = main(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--connector",
+            "bigquery",
+            "explore",
+            "query",
+            "SELECT id, COUNT(*) AS n FROM `test-proj`.`shop`.`customers` "
+            "GROUP BY id, n",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 1
+    assert payload["status"] == "error"
+    # The warehouse said no before anything was spent: a refusal, not a crash.
+    assert payload["reason"] == Reason.EXECUTION_FAILURE.value
+    assert refusal in payload["errors"][0]  # BigQuery's own words reach the host
+    # Nothing got past the dry run, so no statement was asked to execute.
+    assert all(call.dry_run for call in fake_bq_client.query_calls)
+
+
+def _query_argv(tmp_path: Path, *statements: str) -> list[str]:
+    return [
+        "--repo-root",
+        str(tmp_path),
+        "--connector",
+        "bigquery",
+        "explore",
+        "query",
+        *statements,
+        "--confirm",
+        "--budget",
+        str(float(100 * MB)),
+    ]
+
+
+def _route_to_one_adapter(fake_bq_client, monkeypatch) -> None:
+    from exmergo_dex_core.engine import DexEngine
+
+    def opener(self, command=None, *, budget=None, confirmed=None):
+        if self._adapter_instance is None:
+            self._adapter_instance = _adapter(
+                fake_bq_client, confirmed=True, budget=float(100 * MB)
+            )
+        return self._adapter_instance
+
+    monkeypatch.setattr(DexEngine, "_adapter", opener)
+
+
+def test_the_envelope_names_the_door_a_refused_statement_met(
+    fake_bq_client, monkeypatch, tmp_path, capsys
+):
+    """One command and one statement, refused at each door (issue #524).
+
+    The two tests above pin that both doors read `execution_failure`. That stays
+    true, and it is not enough for a host that has to act on the difference: a
+    statement BigQuery would not plan has to be rewritten, while one that ran
+    and failed may have billed and may fail on the data rather than the SQL.
+    `data.stage` is the difference, readable without parsing the server's prose.
+    """
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.cli import main
+
+    _seed_query_cache(tmp_path)
+    _route_to_one_adapter(fake_bq_client, monkeypatch)
+    argv = _query_argv(
+        tmp_path, "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`"
+    )
+
+    plan = fake_bq_client.query
+
+    def refuse_to_plan(sql, job_config=None, location=None):
+        if job_config is not None and job_config.dry_run:
+            raise api_exceptions.BadRequest("Unrecognized name: n at [1:12]")
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", refuse_to_plan)
+    assert main(argv) == 1
+    planned = json.loads(capsys.readouterr().out)
+    assert all(call.dry_run for call in fake_bq_client.query_calls)
+
+    monkeypatch.setattr(fake_bq_client, "query", plan)
+    fake_bq_client.result_error = api_exceptions.BadRequest(
+        "Query error: division by zero: 1 / 0 at [1:8]"
+    )
+    assert main(argv) == 1
+    ran = json.loads(capsys.readouterr().out)
+    assert not all(call.dry_run for call in fake_bq_client.query_calls)
+
+    assert planned["reason"] == ran["reason"] == Reason.EXECUTION_FAILURE.value
+    assert planned["data"]["stage"] == "plan"
+    assert ran["data"]["stage"] == "run"
+
+
+def test_a_batch_names_the_door_on_the_statement_that_met_it(
+    fake_bq_client, monkeypatch, tmp_path, capsys
+):
+    """A batch reports a failed statement against that statement rather than
+    through the envelope's own error, so the door has to ride there too: beside
+    the `reason` it already carries, and empty on a statement that answered."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.cli import main
+
+    _seed_query_cache(tmp_path)
+    _route_to_one_adapter(fake_bq_client, monkeypatch)
+    executes = fake_bq_client._execution_error
+
+    def divide_by_zero(sql_text, job_config, total_bytes):
+        if "1 / id" in sql_text:
+            return api_exceptions.BadRequest(
+                "Query error: division by zero: 1 / 0 at [1:8]"
+            )
+        return executes(sql_text, job_config, total_bytes)
+
+    fake_bq_client._execution_error = divide_by_zero
+
+    rc = main(
+        _query_argv(
+            tmp_path,
+            "SELECT COUNT(*) AS n FROM `test-proj`.`shop`.`customers`",
+            "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`",
+        )
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 1
+    answered, failed = payload["data"]["results"]
+    assert answered["status"] == "ok"
+    assert answered["stage"] is None
+    assert failed["status"] == "failed"
+    assert failed["reason"] == Reason.EXECUTION_FAILURE.value
+    assert failed["stage"] == "run"
 
 
 def test_a_refusal_that_never_reached_the_warehouse_reports_no_spend(
@@ -1814,3 +2242,103 @@ def test_a_refusal_that_never_reached_the_warehouse_reports_no_spend(
     assert rc == 1
     assert payload["reason"] == Reason.GUARD.value
     assert "spend" not in payload["data"]
+
+
+# --- the warehouse's uptime reaches the estimate the caller sees (#936) ----------
+#
+# Snowflake's resume minimum and idle tail belong to the command, so the
+# handshake that shows an estimate adds them, once. They used to ride in the
+# first estimate priced, and `explore relationships --verify` with every profile
+# cached priced (and discarded) an empty profile phase first: the verify phase
+# then quoted about a second and the run billed the tail, or returned `ok` with
+# nothing verified when the budget could not cover it.
+
+
+def _sf_verify_adapter(fake_sf_connection, *, ceiling: float, confirmed: bool = True):
+    from exmergo_dex_core.adapters.snowflake import SnowflakeAdapter
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.guards.cost_guard import CostGate
+
+    fake_sf_connection.warehouses[0].auto_suspend = 600
+    return SnowflakeAdapter(
+        connection=fake_sf_connection,
+        cost_gate=CostGate(
+            paradigm=Paradigm.COMPUTE_TIME,
+            ceiling=ceiling,
+            session_ceiling=None,
+            session_spent=0.0,
+            confirmed=confirmed,
+            connector="snowflake",
+            command="explore relationships",
+        ),
+        target=SnowflakeTarget(warehouse="DEX_WH"),
+        clock=fake_sf_connection.clock,
+        wall_clock=fake_sf_connection.clock.wall,
+    )
+
+
+_PROBE = 'SELECT COUNT(*) FROM "SHOP"."PUBLIC"."CUSTOMERS"'
+
+
+def test_a_verify_phase_after_a_discarded_profile_phase_quotes_the_uptime(
+    fake_sf_connection,
+):
+    from exmergo_dex_core import command_args
+    from exmergo_dex_core.explore import commands as cmds
+
+    adapter = _sf_verify_adapter(fake_sf_connection, ceiling=2000.0, confirmed=False)
+    # Every profile cached: the profile phase prices nothing and shows nothing.
+    assert cmds._profile_estimate(adapter, []) == (0.0, {})
+    adapter.profile_estimate(["SHOP.PUBLIC.CUSTOMERS"])  # and a priced one, dropped
+    probes = adapter.query_estimate(_PROBE)
+    pending = command_args.verify_handshake(
+        "explore relationships", adapter, probes, candidate_count=1, object_count=1
+    )
+    assert pending is not None
+    # Resume minimum plus the 600-second tail, on a line of its own.
+    assert pending.cost.estimate == pytest.approx(probes + 600.0)
+    assert pending.data["per_table_seconds"]["(warehouse uptime)"] == pytest.approx(
+        600.0
+    )
+    assert pending.data["per_table_seconds"]["(join overlap probes)"] == pytest.approx(
+        probes
+    )
+
+
+def test_a_verify_budget_that_cannot_cover_the_uptime_asks_rather_than_runs(
+    fake_sf_connection,
+):
+    from exmergo_dex_core import command_args
+
+    adapter = _sf_verify_adapter(fake_sf_connection, ceiling=224.0)
+    probes = adapter.query_estimate(_PROBE)
+    pending = command_args.verify_handshake(
+        "explore relationships", adapter, probes, candidate_count=21, object_count=4
+    )
+    # Was: quoted about a second, admitted, and `ok` with 0 of 21 verified.
+    assert pending is not None
+    assert pending.cost.estimate == pytest.approx(probes + 600.0)
+    assert fake_sf_connection.data_statements == []
+
+
+def test_a_command_priced_in_several_phases_carries_the_uptime_once(
+    fake_sf_connection,
+):
+    from exmergo_dex_core import command_args
+
+    adapter = _sf_verify_adapter(fake_sf_connection, ceiling=5000.0)
+    total, per_table = adapter.profile_estimate(["SHOP.PUBLIC.CUSTOMERS"])
+    command_args.billed_handshake(
+        "explore relationships", adapter, total, per_table=per_table
+    )
+    assert adapter.cost_gate.cost().estimate == pytest.approx(total + 600.0)
+    probes = adapter.query_estimate(_PROBE)
+    assert (
+        command_args.verify_handshake(
+            "explore relationships", adapter, probes, candidate_count=1, object_count=1
+        )
+        is None
+    )
+    # Admitted with the first phase, so no later phase quotes it again.
+    assert adapter.warehouse_uptime.quote() == 0.0
+    assert command_args.with_uptime(adapter, probes, None)[0] == pytest.approx(probes)

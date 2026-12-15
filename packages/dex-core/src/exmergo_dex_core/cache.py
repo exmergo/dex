@@ -15,11 +15,29 @@ from __future__ import annotations
 
 import re
 from enum import Enum
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer, model_validator
+
+from .project_definitions import DeclaredHistory
 
 # Bump when the stored cache shape changes in a way old readers cannot handle.
-CACHE_SCHEMA_VERSION = 3
+#
+# 4 added `Dataset.key_evidence` and, with it, changed what `candidate_keys`
+# means: it was every combination measured unique, and it is now every one that
+# survived artifact suppression. An older reader handed a version-4 cache is
+# fine, since an unknown key is ignored. The direction that breaks is a current
+# reader handed a version-3 one, where a suppressed combination still reads as a
+# ranked candidate and an empty `key_evidence` is indistinguishable from "this
+# run suppressed nothing". So a pre-4 profile is treated as stale rather than
+# reused (see `_split_fresh_stale`), and the cache heals on the next profile.
+#
+# 5 added `Dataset.findings` (#291): the null-fraction and nullable-grain
+# verdicts `explore profile` now reports instead of leaving a caller to notice
+# them among every column's own `null_fraction`. A pre-5 profile predates the
+# check and would read as "nothing found" rather than "never computed", so it
+# is treated as stale the same way a pre-4 one is.
+CACHE_SCHEMA_VERSION = 5
 
 
 class PIICategory(str, Enum):
@@ -38,16 +56,49 @@ class PIICategory(str, Enum):
     OTHER = "other"
 
 
+class ShapeRefinement(str, Enum):
+    """What the value-shape evidence said about a generic ``*_name`` flag (#647).
+
+    Each names the rule that decided the flag's confidence, so a flag that held
+    says why it held: ``no_evidence`` (no shape statistic came back),
+    ``person_shape`` (raised: half the values look like "Given Surname"),
+    ``partial_person_shape`` (some values look like people, so it stands),
+    ``reference_vocabulary``, ``label_text``, ``enumeration`` and
+    ``organization`` (each de-rated: a closed all-caps vocabulary, long labels, a
+    small set of repeated values, values ending in an organization suffix), and
+    ``unsettled`` (no rule decided, so it stands).
+    """
+
+    NO_EVIDENCE = "no_evidence"
+    PERSON_SHAPE = "person_shape"
+    PARTIAL_PERSON_SHAPE = "partial_person_shape"
+    REFERENCE_VOCABULARY = "reference_vocabulary"
+    LABEL_TEXT = "label_text"
+    ENUMERATION = "enumeration"
+    ORGANIZATION = "organization"
+    UNSETTLED = "unsettled"
+
+
 class PIIFlag(BaseModel):
     """PII recorded as (column, category, confidence). Never an example value.
 
     There is intentionally no field for a sample value, so PII can be flagged but
     never surfaced. The flag is what propagates into emitted dbt (model and column
-    `meta`).
+    `meta`). ``refinement`` is set only on a generic ``*_name`` flag the
+    profiling scan refined against value shape, and is left out of the serialized
+    flag otherwise, so every other flag keeps its two fields.
     """
 
     category: PIICategory
     confidence: float = Field(ge=0.0, le=1.0)
+    refinement: ShapeRefinement | None = None
+
+    @model_serializer(mode="wrap")
+    def _drop_unset_refinement(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("refinement") is None:
+            data.pop("refinement", None)
+        return data
 
 
 class ValueCount(BaseModel):
@@ -68,6 +119,47 @@ class ValueDomain(BaseModel):
 
     values: list[ValueCount]
     elided: int = 0
+
+
+class KeyEvidence(BaseModel):
+    """Why one column combination is, or is not, reported as a key.
+
+    ``candidate_keys`` is ranked but says nothing about why, and a caller who
+    cannot tell a real key from filler is worse served by several candidates
+    than by one named defect and none. This is where the reasoning lives.
+
+    ``status`` is the only discriminator a consumer needs. ``reason`` is prose
+    rather than a code, because the set of causes is open and a new one should
+    not need a contract change and an exhaustive match in every consumer; the
+    sentences are engine-authored templates over column names and counts, never
+    a customer string and never a column value.
+
+    The reported entries appear in the same order as ``candidate_keys``, which
+    is what keeps the two fields from drifting; the suppressed ones follow.
+    """
+
+    columns: list[str]
+    status: Literal["reported", "suppressed"]
+    reason: str
+
+
+class ProfileFinding(BaseModel):
+    """One column worth a caller's attention, ordered by severity.
+
+    Every column already carries its own `null_fraction`; on a wide table with
+    many legitimately-nullable columns that field alone does not say which one
+    matters (#291). This is the answer to "which one", not a new measurement:
+    `code` is a short, matchable discriminator (`fully_null_column`,
+    `mostly_null_column`, `nullable_grain_column`) and `detail` is the prose a
+    caller reads. `severity` is `high`, `medium`, or `low`; the list a dataset
+    carries is sorted by severity, high first, so a caller reading only the
+    front of it still sees what matters most.
+    """
+
+    column: str
+    code: str
+    severity: Literal["high", "medium", "low"]
+    detail: str
 
 
 class ColumnProfile(BaseModel):
@@ -103,6 +195,82 @@ class ColumnProfile(BaseModel):
     temporal_largest_gap: int | None = None
 
 
+class DeclaredColumn(BaseModel):
+    """One column's meaning as its model's declaration states it (#498)."""
+
+    name: str
+    role: str | None = None
+    unit: str | None = None
+    additivity: str | None = None
+    references: str | None = None
+
+
+class DeclaredFilter(BaseModel):
+    """One filter of a declared population. ``includes``/``excludes`` are None
+    where the declaration states none or where they were withheld."""
+
+    column: str
+    includes: list[str | int | float | bool] | None = None
+    excludes: list[str | int | float | bool] | None = None
+
+
+class DeclaredParent(BaseModel):
+    """The entity a model's rows are drawn from (#857). Names only, never a
+    value, so nothing here is withheld. The key is two ordered lists rather than
+    a mapping, so a payload path never carries a column name."""
+
+    model: str
+    columns: list[str]
+    parent_columns: list[str]
+
+
+class DeclaredRows(BaseModel):
+    """Which rows a model keeps, as its declaration states it."""
+
+    rule: str | None = None
+    filters: list[DeclaredFilter] = Field(default_factory=list)
+    parent: DeclaredParent | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_parent(self, handler):
+        # A population with no declared parent reads as it always has.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("parent") is None:
+            data.pop("parent", None)
+        return data
+
+
+class DatasetDeclaration(BaseModel):
+    """The project's declaration of the model built on this relation (#498).
+
+    Folded in by ``explore --use-project`` at output time and never cached: a
+    declaration is the repository's current word, so it is read again on every
+    run rather than served from a profile that may predate an edit to it.
+
+    ``grain_status`` compares the declared grain with what measurement found:
+    ``proven`` (a measured key is exactly the declared grain), ``contradicted``
+    (a single declared column profiled with duplicates), ``unmeasured``
+    (nothing measured either way, the usual case for a composite grain),
+    ``missing_columns`` (the relation lacks a declared column, so the grain was
+    not applied), or ``unprofiled``. None where no grain is declared.
+    ``withheld_fields`` names declaration fields left out because they carry
+    values (values-free mode, or a filter on a PII-flagged column).
+    """
+
+    model: str
+    source: str
+    grain: list[str] | None = None
+    grain_status: (
+        Literal["proven", "contradicted", "unmeasured", "missing_columns", "unprofiled"]
+        | None
+    ) = None
+    population: DeclaredRows | None = None
+    columns: list[DeclaredColumn] = Field(default_factory=list)
+    elided_column_count: int = 0
+    withheld_fields: list[str] = Field(default_factory=list)
+    history: DeclaredHistory | None = None
+
+
 class Dataset(BaseModel):
     """A physical object in the warehouse (table or view), fully namespaced.
 
@@ -124,8 +292,18 @@ class Dataset(BaseModel):
     #: annotation pass recomputes from column stats) so the proof survives
     #: re-annotation and its provenance stays distinct from derived signals.
     composite_keys: list[list[str]] = Field(default_factory=list)
+    #: Why each combination is or is not a key, reported entries first and in
+    #: ``candidate_keys`` order. Empty on a profile written before this existed;
+    #: the cache schema version is what tells those apart from a run that
+    #: suppressed nothing.
+    key_evidence: list[KeyEvidence] = Field(default_factory=list)
     rank_score: float | None = None
     data_quality: list[str] = Field(default_factory=list)
+    #: Structured, severity-ordered column findings (#291): a fully- or
+    #: mostly-NULL column, or a nullable column in the reported grain. Additive
+    #: to `data_quality`'s free-text notes and to each column's own
+    #: `null_fraction`, never a replacement for either.
+    findings: list[ProfileFinding] = Field(default_factory=list)
     profiled_at: str | None = None
     #: The semantic models that sit on this relation, from the project's own
     #: semantic layer. This is the physical catalog's half of a link the semantic
@@ -137,6 +315,36 @@ class Dataset(BaseModel):
     #: it is folded in only under `--use-project` and stated in the payload rather
     #: than inferred from its absence.
     semantic_models: list[str] = Field(default_factory=list)
+    #: Written by a profile in values-free mode (#591), which keeps no column
+    #: value: ``min_value``, ``max_value`` and ``value_domain`` are absent on every
+    #: column. A profile outside that mode treats such an entry as stale and scans
+    #: again, so it is never served as though it were complete. Defaults to
+    #: False, so a cache written before it reads as complete, which it is.
+    values_withheld: bool = False
+    #: The project's declaration of this relation's model (#498), set only on the
+    #: copies ``explore --use-project`` returns and excluded from every dump, so
+    #: the cache document never carries it.
+    declaration: DatasetDeclaration | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _withhold_elementary_values(self) -> Dataset:
+        """Drop any value a column of Elementary's schema holds (#1310).
+
+        On every dataset built or loaded, so a profile cached before the
+        profiler withheld them, or carried untouched through a merge, never
+        serves a minimum, maximum or value domain for them. The cache's version
+        does not decide it, since a merge restamps the profiles it carries.
+        """
+
+        from .guards.elementary_values import withheld_columns
+
+        held = withheld_columns(self.identifier, (c.name for c in self.columns))
+        for col in self.columns:
+            if col.name in held:
+                col.min_value = None
+                col.max_value = None
+                col.value_domain = None
+        return self
 
     def notable_columns(
         self,
@@ -152,9 +360,19 @@ class Dataset(BaseModel):
         reporting it is the enumeration dex exists not to do.
 
         Returns each kept column paired with its role (``"grain"``, ``"key"``,
-        ``"join"``, or ``None`` for a column kept only because it is flagged) and
-        the number dropped, so a caller can always say how much it did not show.
-        ``everything`` keeps every column and still assigns the roles.
+        ``"join"``, or ``None`` for a column kept only because it is flagged or
+        because it almost keys the table) and the number dropped, so a caller
+        can always say how much it did not show. ``everything`` keeps every
+        column and still assigns the roles.
+
+        A column named by a **suppressed** ``key_evidence`` entry is kept, with
+        no role, because it is the subject of the grain verdict on exactly the
+        tables that have no grain: a map reporting "order_item_id is not unique"
+        while omitting ``order_item_id`` from the columns would be answering
+        past the question. It gets no role because it is not a key; claiming one
+        is the thing the suppression exists to stop. Only suppressed entries are
+        read, and each names a single anchor column rather than the partners it
+        was paired with, so this cannot pull filler columns in.
 
         ``join_columns`` is supplied rather than derived, because which joins are
         in view is the caller's question: a diagram marks FK against the edges it
@@ -168,6 +386,12 @@ class Dataset(BaseModel):
         keyed |= {c.lower() for group in self.composite_keys for c in group}
         grain = {c.lower() for c in (self.grain or [])}
         joins = {c.lower() for c in (join_columns or ())}
+        near_keys = {
+            c.lower()
+            for entry in self.key_evidence
+            if entry.status == "suppressed"
+            for c in entry.columns
+        }
 
         kept: list[tuple[ColumnProfile, str | None]] = []
         dropped = 0
@@ -181,7 +405,12 @@ class Dataset(BaseModel):
                 role = "key"
             else:
                 role = None
-            if role is None and column.pii is None and not everything:
+            if (
+                role is None
+                and column.pii is None
+                and lowered not in near_keys
+                and not everything
+            ):
                 dropped += 1
                 continue
             kept.append((column, role))
@@ -214,6 +443,14 @@ class Dataset(BaseModel):
         predicate exists so a real finding is never the reason it gets
         truncated away, not to be a precise finding-to-column index.
         ``everything`` keeps every column.
+
+        Needs no ``key_evidence`` check of its own: a suppressed entry's
+        anchor is a column with duplicates, so it is already named in one of
+        this dataset's ``data_quality`` sentences and kept by the last rule
+        below. That is also why the suppression prose names only the anchor and
+        never the partners it was paired with; naming those would pull four
+        columns back in through the same rule, which is exactly the payload
+        bloat the finding summary removed.
         """
 
         keyed = {c.lower() for group in self.candidate_keys for c in group}
@@ -358,26 +595,24 @@ def relation_verdict(name: str, live: list[str]) -> str | None:
 
 
 def tool_version() -> str | None:
-    """The installed engine version, for stamping into cache provenance.
+    """The running engine's version, for stamping into cache provenance.
 
-    Falls back to the in-tree ``__version__`` when package metadata is not
-    available, e.g. an editable or source checkout that was never installed.
+    None when it is unknown, never the `0.0.0` a source build without `.git` once
+    reported: a stamp is read back to compare engines (#731), and a placeholder
+    would compare as a release. See `engine_version.running_version`.
     """
 
-    try:
-        from importlib.metadata import version
+    from .engine_version import running_version
 
-        return version("exmergo-dex-core")
-    except Exception:
-        from . import __version__
-
-        return __version__
+    return running_version()
 
 
 class CacheProvenance(BaseModel):
     connector: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
+    #: The engine that last wrote this cache, re-stamped on every save (see
+    #: `ExploreStore.save_cache`), so it is never the engine that first made it.
     tool_version: str | None = Field(default_factory=tool_version)
     #: Namespaces whose complete object inventory contributed to this cache.
     #: A named relation absent from one of these namespaces is known missing;
@@ -397,7 +632,11 @@ class DexCache(BaseModel):
     provenance: CacheProvenance = Field(default_factory=CacheProvenance)
 
     def ranked_datasets(
-        self, *, profiled_only: bool = True, connected_only: bool = False
+        self,
+        *,
+        profiled_only: bool = True,
+        connected_only: bool = False,
+        relationships: list[Relationship] | None = None,
     ) -> list[Dataset]:
         """The datasets worth reporting, best first.
 
@@ -411,14 +650,18 @@ class DexCache(BaseModel):
         nothing about the model. A findings payload does not: an isolated object
         that carries four PII flags and an empty-table warning is exactly a
         finding, and dropping it would leave the envelope's own
-        ``pii_column_count`` contradicting the objects beside it.
+        ``pii_column_count`` contradicting the objects beside it. ``relationships``
+        names the edges connectivity is read over, for a caller that draws only
+        some of the cache's (a diagram leaving endpoints out, #1494); the cache's
+        own by default.
 
         Order is rank first and identifier second, never cache order, so the same
         cache reports byte-identically however its datasets happen to be stored.
         """
 
-        connected = {r.from_dataset.lower() for r in self.relationships}
-        connected |= {r.to_dataset.lower() for r in self.relationships}
+        edges = self.relationships if relationships is None else relationships
+        connected = {r.from_dataset.lower() for r in edges}
+        connected |= {r.to_dataset.lower() for r in edges}
         candidates = [
             d
             for d in self.datasets
@@ -426,6 +669,25 @@ class DexCache(BaseModel):
             and (not connected_only or d.identifier.lower() in connected)
         ]
         return sorted(candidates, key=lambda d: (-(d.rank_score or 0.0), d.identifier))
+
+
+def mask_overridden(cache: DexCache, override_paths: set[str]) -> DexCache:
+    """Apply config overrides to a loaded cache in memory, so an override takes
+    effect at query time immediately instead of demanding a re-profile (a billed
+    scan on metered connectors). The persisted cache is untouched; the next
+    profile writes the override through durably."""
+
+    if not override_paths:
+        return cache
+    for dataset in cache.datasets:
+        for column in dataset.columns:
+            if (
+                column.pii is not None
+                and f"{dataset.identifier}.{column.name}".lower() in override_paths
+            ):
+                column.pii_overridden = column.pii.category
+                column.pii = None
+    return cache
 
 
 def join_columns_by_dataset(

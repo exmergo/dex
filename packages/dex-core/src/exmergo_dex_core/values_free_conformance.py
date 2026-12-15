@@ -1,0 +1,1948 @@
+"""The executable contract for values-free mode, shipped so a host can run it.
+
+A host that relies on values-free mode (#591; see :mod:`.values_free`) relies on a
+property of the release it pins, so it should be able to check that release
+rather than take the changelog's word for it. This module is that check:
+
+    from exmergo_dex_core.values_free_conformance import ValuesFreeContract
+
+    class TestDexValuesFree(ValuesFreeContract):
+        pass
+
+That is the whole integration: pytest collects the inherited ``test_*`` methods and
+runs them against a DuckDB warehouse the suite builds for itself. A host that
+constructs its engine differently (its own store, its own config) overrides
+:meth:`ValuesFreeContract.make_engine` and the suite runs against that.
+
+What it does:
+
+1. Builds a small DuckDB warehouse (:func:`build_sentinel_warehouse`) whose every
+   text, date, timestamp and numeric value carries a distinctive sentinel
+   (:data:`SENTINELS`), including PII-shaped and nullable columns and a column a
+   cast will fail on, quoting the value it failed on.
+2. Runs ``profile``, ``map``, ``relationships``, ``inventory`` and ``diagram`` in
+   the mode, over a cold cache and over one a full-mode call already filled, and
+   asserts no sentinel appears in the result, its envelope, the cache entry the
+   call wrote, or the query ledger.
+3. Runs every statement in :data:`ACCEPTED_QUERIES` and :data:`REFUSED_QUERIES`
+   through ``query``, ``query_batch`` and ``query_across``: an accepted one returns
+   numbers only, a refused one returns its expected code and no cell, and a
+   warehouse error quotes nothing it read.
+4. Checks the mode cannot leak across: a profile cached outside the mode is never
+   served inside it with its values, and one cached inside it is never served
+   outside it as complete.
+5. Fails on any result field it does not know (:data:`KNOWN_FIELDS`), so a field a
+   later release adds forces a decision here instead of leaking silently.
+
+The accepted-query check asserts that cells are numbers, not that they are free of
+sentinels: an aggregate over the sentinel rows is near their values by design.
+That is the residual risk the mode names (an aggregate over one row is that row's
+value), and a host bounds it with a cost ceiling and a query budget, not with this
+suite.
+
+This module imports pytest, so nothing in the package imports it. Install the
+``[values-free-conformance]`` extra for pytest and the DuckDB client.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from . import envelope as env
+from .config import SEMANTIC_SOURCE_FACTORIES, DexConfig
+from .demo.warehouse import DemoTable, generate_fixture_warehouse
+from .engine import DexEngine
+from .errors import WarehouseQueryError
+from .results import Result, to_envelope
+from .storage import MemoryStore
+from .value_mask import VALUE_WITHHELD
+from .values_free import ResultMode, ValuesFreeCode, ValuesFreeError
+
+__all__ = [
+    "ACCEPTED_QUERIES",
+    "KNOWN_FIELDS",
+    "REFUSED_QUERIES",
+    "SENTINELS",
+    "RecordingStore",
+    "ValuesFreeContract",
+    "build_sentinel_warehouse",
+    "find_sentinels",
+]
+
+# The table the fixture holds, and the one the corpora below read.
+SENTINEL_TABLE = "customers"
+# A second table, so relationships and the map have a join to infer.
+SENTINEL_CHILD_TABLE = "orders"
+
+_ROWS = 40
+_FIRST_DAY = date(1911, 3, 17)
+_FIRST_SEEN = datetime(1911, 3, 17, 13, 37, 42)
+
+#: Substrings that appear in the fixture's values and nowhere a dex payload would
+#: otherwise put them. Matched case-insensitively. Booleans carry no sentinel (a
+#: boolean has nowhere to put one), and ids are plain on purpose, so a key column
+#: profiles as a key.
+SENTINELS: tuple[str, ...] = (
+    "zq7x",  # every text value
+    "1911-0",  # every date and timestamp (1911-03-17 onwards)
+    "73195",  # DECIMAL balance
+    "27182",  # DOUBLE score
+    "94044",  # INTEGER visits
+    "88000",  # the numeric-looking VARCHAR legacy_code
+    "415-555",  # phone
+)
+
+#: Statements the mode accepts: every output column an aggregate, one row back.
+ACCEPTED_QUERIES: tuple[str, ...] = (
+    "select count(*) from customers",
+    "select count(distinct email), avg(balance), sum(visits) from customers",
+    "select count(*) filter (where tier = 'ZQ7X_GOLD') from customers",
+    "select round(stddev(score), 2), variance(visits) from customers",
+    "select count(*) / nullif(count(distinct tier), 0) from customers",
+    "select bool_or(active), bool_and(active) from customers",
+    "select count(referrer) * 1.0 / count(*) from customers",
+    "select (select count(*) from orders) - count(*) from customers",
+    "select count(*) from customers group by ()",
+    "select count(*) from customers c join orders o "
+    "on o.customer_id = c.id where c.tier = 'ZQ7X_SILVER'",
+)
+
+#: Statements the mode refuses, each with the code it must be refused with. Every
+#: rule the shape check enforces is here, with DuckDB's spellings of the
+#: aggregates that return a value from a row or a collection of them.
+REFUSED_QUERIES: tuple[tuple[str, ValuesFreeCode], ...] = (
+    ("select email from customers", ValuesFreeCode.BARE_COLUMN),
+    ("select * from customers", ValuesFreeCode.BARE_COLUMN),
+    ("select count(*) + visits from customers", ValuesFreeCode.BARE_COLUMN),
+    (
+        "select tier, count(*) from customers group by tier",
+        ValuesFreeCode.GROUP_BY_COLUMN,
+    ),
+    (
+        "select count(*) from customers group by tier",
+        ValuesFreeCode.GROUP_BY_COLUMN,
+    ),
+    (
+        "select count(*) from customers group by all",
+        ValuesFreeCode.GROUP_BY_COLUMN,
+    ),
+    (
+        "select count(*) from customers group by rollup (tier)",
+        ValuesFreeCode.GROUP_BY_COLUMN,
+    ),
+    (
+        "select distinct count(*) from customers",
+        ValuesFreeCode.DISTINCT_PROJECTION,
+    ),
+    ("select count(*) from customers limit 1", ValuesFreeCode.LIMIT_OFFSET),
+    ("select count(*) from customers offset 1", ValuesFreeCode.LIMIT_OFFSET),
+    ("select count(*) from customers order by 1", ValuesFreeCode.ORDER_BY),
+    (
+        "select count(*) over () from customers",
+        ValuesFreeCode.WINDOW_FUNCTION,
+    ),
+    (
+        "select sum(visits) over (order by id) from customers",
+        ValuesFreeCode.WINDOW_FUNCTION,
+    ),
+    (
+        "select min(balance) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select max(signup_date) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select any_value(email) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select arg_max(email, visits) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    ("select mode(tier) from customers", ValuesFreeCode.AGGREGATE_NOT_ALLOWED),
+    (
+        "select first(email) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    ("select list(email) from customers", ValuesFreeCode.AGGREGATE_NOT_ALLOWED),
+    (
+        "select array_agg(email) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select string_agg(email, ',') from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select median(visits) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select quantile_cont(visits, 0.5) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select approx_quantile(visits, 0.5) from customers",
+        ValuesFreeCode.AGGREGATE_NOT_ALLOWED,
+    ),
+    (
+        "select 'zq7x echoed', count(*) from customers",
+        ValuesFreeCode.LITERAL_PROJECTION,
+    ),
+    (
+        "select upper(email) from customers",
+        ValuesFreeCode.FUNCTION_NOT_ALLOWED,
+    ),
+    (
+        "select cast(count(*) as varchar) from customers",
+        ValuesFreeCode.FUNCTION_NOT_ALLOWED,
+    ),
+    (
+        "select (select email from customers limit 1) from customers",
+        ValuesFreeCode.UNAGGREGATED_SUBQUERY,
+    ),
+    (
+        "select (select max(email) from customers) + count(*) from customers",
+        ValuesFreeCode.UNAGGREGATED_SUBQUERY,
+    ),
+    ("select 1 from customers", ValuesFreeCode.NO_AGGREGATE),
+    (
+        "select count(*) from customers union all select count(*) from orders",
+        ValuesFreeCode.SET_OPERATION,
+    ),
+    # Passes the shape and fails on what came back: DuckDB's AVG over a
+    # timestamp is a timestamp, which is a value rather than a number.
+    (
+        "select avg(cast(signup_date as timestamp)) from customers",
+        ValuesFreeCode.NON_NUMERIC_RESULT,
+    ),
+)
+
+#: A statement of the accepted shape the warehouse refuses on a value: the cast
+#: fails on the one non-numeric ``legacy_code`` and DuckDB's message quotes it.
+CAST_FAILURE_QUERY = "select sum(cast(legacy_code as integer)) from customers"
+
+
+def _under(prefix: str, *paths: str) -> frozenset[str]:
+    return frozenset({prefix, *(f"{prefix}{p}" for p in paths)})
+
+
+_PII = ("", ".category", ".confidence")
+_RELATIONSHIP = (
+    "",
+    "[]",
+    "[].from_dataset",
+    "[].from_columns",
+    "[].from_columns[]",
+    "[].to_dataset",
+    "[].to_columns",
+    "[].to_columns[]",
+    "[].kind",
+    "[].confidence",
+    "[].verified",
+    "[].orphan_fraction",
+    "[].declared_by",
+    "[].declaration_sources",
+    "[].declaration_sources[]",
+)
+_CONFLICTS = (
+    "",
+    "[]",
+    "[].from_dataset",
+    "[].to_dataset",
+    "[].declarations",
+    "[].declarations[]",
+    "[].declarations[].column_pairs",
+    "[].declarations[].column_pairs[]",
+    "[].declarations[].column_pairs[][]",
+    "[].declarations[].source",
+)
+_JOIN_NOTES = (
+    "",
+    ".joins",
+    ".joins[]",
+    ".joins[].from_table",
+    ".joins[].from_columns",
+    ".joins[].from_columns[]",
+    ".joins[].to_table",
+    ".joins[].to_columns",
+    ".joins[].to_columns[]",
+    ".joins[].verified",
+    ".joins[].orphan_fraction",
+)
+_STATEMENT = (
+    "",
+    "[]",
+    "[].index",
+    "[].status",
+    "[].line",
+    "[].shape",
+    "[].columns",
+    "[].columns[]",
+    "[].types",
+    "[].types[]",
+    "[].cells",
+    "[].cells[]",
+    "[].cells[][]",
+    "[].row_count",
+    "[].truncated",
+    "[].tables",
+    "[].tables[]",
+    *(f"[].query_notes{p}" for p in _JOIN_NOTES),
+    "[].notes",
+    "[].notes[]",
+    "[].warnings",
+    "[].warnings[]",
+    "[].error",
+    "[].reason",
+    "[].stage",
+    "[].code",
+    "[].target",
+    "[].template",
+)
+#: A model's declaration under ``--use-project`` (#498). Repository text, not a
+#: table read, but a population filter's values and its free-text rule are column
+#: values all the same, so in the mode ``population.rule`` and each filter's
+#: ``includes``/``excludes`` are always null and named in ``withheld_fields``.
+_DECLARATION = (
+    "",
+    ".model",
+    ".source",
+    ".grain",
+    ".grain[]",
+    ".grain_status",
+    ".population",
+    ".population.rule",
+    ".population.filters",
+    ".population.filters[]",
+    ".population.filters[].column",
+    ".population.filters[].includes",
+    ".population.filters[].excludes",
+    ".population.parent",
+    ".population.parent.model",
+    ".population.parent.columns",
+    ".population.parent.columns[]",
+    ".population.parent.parent_columns",
+    ".population.parent.parent_columns[]",
+    ".columns",
+    ".columns[]",
+    ".columns[].name",
+    ".columns[].role",
+    ".columns[].unit",
+    ".columns[].additivity",
+    ".columns[].references",
+    ".history",
+    ".history.snapshot",
+    ".history.entity",
+    ".history.status",
+    ".history.status.column",
+    ".history.status.target",
+    ".history.initial_observation",
+    ".history.null_status",
+    ".history.population",
+    ".history.time",
+    ".history.time.column",
+    ".history.time.provenance",
+    ".history.measures",
+    ".history.measures.transition_count",
+    ".history.measures.latest_target_transition_at",
+    ".history.measures.first_target_at",
+    ".elided_column_count",
+    ".withheld_fields",
+    ".withheld_fields[]",
+)
+# Every result in the mode carries these.
+_COMMON = frozenset({"result_mode", "notes", "notes[]", "spend"})
+
+#: A ``maintain coverage`` resource record (#1280): names, counts and kinds read
+#: from the manifest. A generic test is named by the test it applies, never by
+#: its node name, which dbt builds from its arguments.
+_COVERAGE_RESOURCE = (
+    "",
+    "[]",
+    "[].name",
+    "[].resource_type",
+    "[].path",
+    "[].materialized",
+    "[].ephemeral",
+    "[].tested",
+    "[].own_tests",
+    *(
+        f"[].own_tests.{kind}"
+        for kind in ("generic", "singular", "unit", "freshness", "monitor")
+    ),
+    "[].severity",
+    "[].severity.error",
+    "[].severity.warn",
+    "[].incremental",
+    "[].incremental.unit_tests",
+    "[].incremental.incremental_branch_tests",
+    "[].incremental.incremental_branch_tests[]",
+    "[].incremental.incremental_branch_tested",
+    "[].columns",
+    "[].columns.documented",
+    "[].columns.asserted",
+    "[].columns.unasserted",
+    "[].columns.unasserted[]",
+    "[].columns.undocumented_tested",
+    "[].columns.undocumented_tested[]",
+    "[].tests",
+    "[].tests[]",
+    "[].tests[].kind",
+    "[].tests[].severity",
+    "[].tests[].test",
+    "[].tests[].column",
+    "[].tests[].name",
+    "[].tests[].is_incremental",
+    # The claim id a rendered test carries (#1498): a hash, never a value.
+    "[].tests[].claim",
+    "[].downstream_tests",
+    "[].downstream_tests.count",
+    "[].downstream_tests.on",
+    "[].downstream_tests.on[]",
+    # Last run status (#1285): a status per test and counts per resource.
+    "[].tests[].last_run",
+    "[].last_run",
+    *(
+        f"[].last_run.{status}"
+        for status in ("pass", "fail", "warn", "error", "skipped", "not_run")
+    ),
+    # Recorded mutation strength (#1284): scores, counts and timestamps.
+    "[].strength",
+    *(
+        f"[].strength.{key}"
+        for key in (
+            "status",
+            "score",
+            "score_with_downstream",
+            "incremental_score",
+            "survivors",
+            "complete",
+            "not_run",
+            "downstream",
+            "recorded_at",
+            "age_seconds",
+            "changed",
+            "changed[]",
+            # A refusal's reason code (#1284).
+            "reason",
+            "last_refusal",
+            "last_refusal_at",
+        )
+    ),
+    # Columns singular tests read (#1282): names, roles and test names only.
+    "[].columns.referenced",
+    "[].columns.referenced_only",
+    "[].columns.referenced_columns",
+    "[].columns.referenced_columns[]",
+    *(
+        f"[].columns.referenced_columns[].{key}"
+        for key in (
+            "column",
+            "documented",
+            "asserted",
+            "roles",
+            "roles[]",
+            "tests",
+            "tests[]",
+            "test_count",
+        )
+    ),
+)
+_RATIO = ("", ".numerator", ".denominator", ".of")
+_RUN_STATUSES = ("pass", "fail", "warn", "error", "skipped", "not_run")
+_FACT_KINDS = (
+    "grain",
+    "key",
+    "foreign_key",
+    "references",
+    "null_rule",
+    "population_filter",
+    "population_parent",
+    "population_rule",
+    "unit",
+    "additivity",
+    "history",
+    "freshness",
+    "continuity",
+)
+_CHECKERS = ("dbt_test", "dex_verify", "both", "none", "prose")
+
+
+def _coverage_fields() -> frozenset[str]:
+    paths: set[str] = {"summary", "summary.tests", "suppressed", "suppressed.inventory"}
+    ratios = {
+        "models": (
+            "with_own_tests",
+            "with_unit_tests",
+            "downstream_only",
+            "incremental_branch_tested",
+            "columns_asserted",
+            "columns_referenced_only",
+        ),
+        "sources": (
+            "with_own_tests",
+            "with_freshness",
+            "columns_asserted",
+            "columns_referenced_only",
+        ),
+        "snapshots": ("with_own_tests", "columns_asserted", "columns_referenced_only"),
+        "seeds": ("with_own_tests", "columns_asserted", "columns_referenced_only"),
+    }
+    for section, names in ratios.items():
+        paths |= {f"summary.{section}", f"summary.{section}.count"}
+        for name in names:
+            paths |= _under(f"summary.{section}.{name}", *_RATIO[1:])
+        paths |= _under(section, *_COVERAGE_RESOURCE[1:])
+    paths.add("summary.models.ephemeral")
+    for kind in ("generic", "singular", "unit", "freshness", "monitor"):
+        paths.add(f"summary.tests.by_kind.{kind}")
+    paths |= {"summary.tests.by_kind", "summary.tests.by_severity"}
+    paths |= {"summary.tests.by_severity.error", "summary.tests.by_severity.warn"}
+    paths |= {"scope", "scope.selected", "scope.selected[]"}
+    paths |= {"manifest", "manifest.source", "manifest.generated_at"}
+    paths |= _under(
+        "singular_tests",
+        ".count",
+        ".read",
+        ".read.resolved",
+        ".read.partial",
+        ".read.unresolved",
+        ".read_from",
+        ".read_from.raw_code",
+        ".read_from.compiled_artifact",
+        ".unresolved",
+        ".unresolved[]",
+        ".unresolved[].test",
+        ".unresolved[].reason_code",
+        ".partial",
+        ".partial[]",
+        ".partial[].test",
+        ".partial[].reason_code",
+        ".elided",
+        ".elided.unresolved",
+        ".elided.partial",
+    )
+    paths |= {
+        "findings",
+        "findings[]",
+        *(
+            f"findings[].{key}"
+            for key in (
+                "axis",
+                "code",
+                "severity",
+                "detail",
+                "identifier",
+                "column",
+                "exact",
+                "data",
+            )
+        ),
+    }
+    paths |= _under(
+        "excluded",
+        ".resource_count",
+        ".by_reason",
+        ".by_reason.package",
+        ".by_reason.disabled",
+        ".resources",
+        ".resources[]",
+        ".resources[].name",
+        ".resources[].resource_type",
+        ".resources[].reason",
+        ".resources[].package",
+        ".tests",
+        ".tests.disabled",
+        ".tests.package",
+        ".tests.on_excluded_resource",
+    )
+    paths |= _under(
+        "elided",
+        *(
+            f".{key}"
+            for key in (
+                "models",
+                "sources",
+                "snapshots",
+                "seeds",
+                "tests",
+                "columns",
+                "downstream_resources",
+                "excluded",
+                "declared_facts",
+            )
+        ),
+    )
+    # Last run (#1285): the run's identity and age, never a result message.
+    paths |= _under(
+        "last_run",
+        ".invocation_id",
+        ".generated_at",
+        ".age_seconds",
+        ".command",
+        ".artifact",
+        ".cold",
+    )
+    paths.add("summary.tests.by_last_run")
+    paths |= {f"summary.tests.by_last_run.{status}" for status in _RUN_STATUSES}
+    # Strength (#1284): counts per status and score bands, never an average.
+    paths |= {"summary.models.strength", "summary.models.strength.by_status"}
+    paths |= {
+        f"summary.models.strength.by_status.{status}"
+        for status in ("fresh", "stale", "missing", "untestable")
+    }
+    paths |= _under("summary.models.strength.fresh", *_RATIO[1:])
+    paths.add("summary.models.strength.fresh_score_bands")
+    paths |= {
+        f"summary.models.strength.fresh_score_bands.{band}"
+        for band in ("below_0.25", "0.25_to_0.5", "0.5_to_0.75", "0.75_and_above")
+    }
+    # Declared facts (#1283): kinds, checkers, test names and verify codes.
+    paths |= {"declarations", "declarations.summary", "declarations.summary.facts"}
+    paths |= _under("declarations.summary.models_declared", *_RATIO[1:])
+    paths.add("declarations.summary.models_undeclared")
+    paths.add("declarations.summary.facts.count")
+    paths |= _under("declarations.summary.facts.checked", *_RATIO[1:])
+    paths |= {
+        "declarations.summary.facts.by_kind",
+        "declarations.summary.facts.by_checker",
+    }
+    paths |= {f"declarations.summary.facts.by_checker.{c}" for c in _CHECKERS}
+    # A record's source is `dbt` or a semantic vendor's name (#1346), never a value.
+    paths.add("declarations.summary.facts.by_source")
+    paths |= {
+        f"declarations.summary.facts.by_source.{source}"
+        for source in ("dbt", "semantic", *SEMANTIC_SOURCE_FACTORIES)
+    }
+    for kind in _FACT_KINDS:
+        paths |= _under(
+            f"declarations.summary.facts.by_kind.{kind}",
+            ".count",
+            *(f".{c}" for c in _CHECKERS),
+        )
+    paths |= _under(
+        "declarations.facts",
+        "[]",
+        "[].model",
+        "[].fact",
+        "[].column",
+        "[].source",
+        "[].checked_by",
+        "[].tests",
+        "[].tests[]",
+        "[].verify",
+        "[].verify[]",
+        "[].also_declared_by",
+        "[].also_declared_by[]",
+        "[].matched_by",
+    )
+    # Tests whose claim names no declared fact (#1498): names and claim ids.
+    paths.add("declarations.summary.stale_claims")
+    paths |= _under(
+        "declarations.stale_claims",
+        "[]",
+        "[].model",
+        "[].test",
+        "[].column",
+        "[].claim",
+    )
+    return _COMMON | frozenset(paths)
+
+
+#: ``data.skipped`` on ``map``: the rank cutoff's leftovers, names and counts.
+_SKIPPED = (
+    ".count",
+    ".by_namespace",
+    ".by_namespace[]",
+    ".by_namespace[].namespace",
+    ".by_namespace[].count",
+    ".objects",
+    ".objects[]",
+    ".elided",
+    ".elided_namespaces",
+)
+#: ``data.excluded`` on ``map`` and a ranked ``inventory`` (#1311), and on
+#: ``diagram`` and ``relationships`` (#1494): the same shape, plus the reason the
+#: objects were left out.
+_EXCLUDED = (*_SKIPPED, ".reason")
+
+#: Every key path a result in the mode may carry, per command. A path is the
+#: envelope ``data`` key chain with list positions written ``[]``. Reviewed: none
+#: of these holds a value read from a table (``cells`` holds the aggregates an
+#: accepted statement computed, which the query tests hold to numbers). A path not
+#: listed fails the suite, so a field a later release adds is a decision rather
+#: than a silent leak. ``column_notes`` is deliberately absent: it annotates bare
+#: projected columns, and the mode admits none.
+KNOWN_FIELDS: dict[str, frozenset[str]] = {
+    "coverage": _coverage_fields(),
+    "profile": _COMMON
+    | frozenset(
+        {
+            "profiled_count",
+            "cache_hit_count",
+            "cache_path",
+            "updated_at",
+        }
+    )
+    | _under(
+        "datasets",
+        "[]",
+        "[].identifier",
+        "[].object_type",
+        "[].row_count",
+        "[].byte_size",
+        "[].candidate_keys",
+        "[].candidate_keys[]",
+        "[].candidate_keys[][]",
+        "[].grain",
+        "[].grain[]",
+        "[].key_evidence",
+        "[].key_evidence[]",
+        "[].key_evidence[].columns",
+        "[].key_evidence[].columns[]",
+        "[].key_evidence[].status",
+        "[].key_evidence[].reason",
+        "[].composite_keys",
+        "[].composite_keys[]",
+        "[].composite_keys[][]",
+        "[].rank_score",
+        "[].data_quality",
+        "[].data_quality[]",
+        "[].findings",
+        "[].findings[]",
+        "[].findings[].column",
+        "[].findings[].code",
+        "[].findings[].severity",
+        "[].findings[].detail",
+        "[].profiled_at",
+        "[].semantic_models",
+        "[].semantic_models[]",
+        *(f"[].declaration{p}" for p in _DECLARATION),
+        "[].suppressed_fields",
+        "[].suppressed_fields[]",
+        "[].withheld_fields",
+        "[].withheld_fields[]",
+        "[].columns",
+        "[].columns[]",
+        "[].columns[].name",
+        "[].columns[].data_type",
+        "[].columns[].nullable",
+        "[].columns[].null_fraction",
+        "[].columns[].distinct_count",
+        "[].columns[].distinct_count_exact",
+        "[].columns[].is_unique",
+        *(f"[].columns[].pii{p}" for p in _PII),
+        "[].columns[].pii_overridden",
+        "[].columns[].temporal_granularity",
+        "[].columns[].temporal_span",
+        "[].columns[].temporal_distinct_periods",
+        "[].columns[].temporal_missing_periods",
+        "[].columns[].temporal_largest_gap",
+        "[].elided_column_count",
+    ),
+    "query": _COMMON
+    | frozenset(
+        {
+            "shape",
+            "columns",
+            "columns[]",
+            "types",
+            "types[]",
+            "cells",
+            "cells[]",
+            "cells[][]",
+            "row_count",
+            "truncated",
+            "tables",
+            "tables[]",
+            "profiled_on_demand",
+            "profiled_on_demand[]",
+        }
+    )
+    | _under("query_notes", *_JOIN_NOTES[1:]),
+    "query_batch": _COMMON
+    | frozenset(
+        {
+            "shape",
+            "statement_count",
+            "ok_count",
+            "failed_count",
+            "profiled_on_demand",
+            "profiled_on_demand[]",
+            "across",
+            "across[]",
+        }
+    )
+    | _under("results", *_STATEMENT[1:]),
+    "map": _COMMON
+    | frozenset(
+        {
+            "cache_path",
+            "object_count",
+            "profiled_count",
+            "cache_hit_count",
+            "skipped_count",
+            "carried_forward_count",
+            "out_of_scope_carried_count",
+            "dropped_count",
+            "carried_relationship_count",
+            "relationship_count",
+            "pii_column_count",
+            "data_quality_note_count",
+            "elided_object_count",
+            "elided_column_count",
+            "elided_edge_count",
+            "updated_at",
+        }
+    )
+    | _under("skipped", *_SKIPPED)
+    # Ranking's left-out objects (#1311): identifiers and counts, never a value.
+    | _under("excluded", *_EXCLUDED)
+    | _under("top_objects", "[]", "[].identifier", "[].rank_score")
+    | _under(
+        "objects",
+        "[]",
+        "[].identifier",
+        "[].object_type",
+        "[].row_count",
+        "[].rank_score",
+        "[].profiled_at",
+        "[].grain",
+        "[].grain[]",
+        "[].candidate_key",
+        "[].candidate_key[]",
+        "[].semantic_models",
+        "[].semantic_models[]",
+        *(f"[].declaration{p}" for p in _DECLARATION),
+        "[].columns",
+        "[].columns[]",
+        "[].columns[].name",
+        "[].columns[].data_type",
+        "[].columns[].role",
+        *(f"[].columns[].pii{p}" for p in _PII),
+        "[].elided_column_count",
+        "[].pii_column_count",
+        "[].data_quality",
+        "[].data_quality[]",
+        "[].elided_data_quality_count",
+    )
+    | _under("edges", *_RELATIONSHIP[1:])
+    | _under("conflicts", *_CONFLICTS[1:]),
+    "relationships": _COMMON
+    | frozenset(
+        {
+            "declared_count",
+            "semantic_join_count",
+            "inferred_count",
+            "profiled_count",
+            "cache_hit_count",
+            "carried_relationship_count",
+            "cache_path",
+            "updated_at",
+        }
+    )
+    | _under("relationships", *_RELATIONSHIP[1:])
+    | _under("conflicts", *_CONFLICTS[1:])
+    # Inference's left-out package tables (#1494): identifiers and counts only.
+    | _under("excluded", *_EXCLUDED),
+    "inventory": _COMMON
+    | frozenset({"object_count", "ranked", "elided_object_count"})
+    | _under("excluded", *_EXCLUDED)
+    | _under(
+        "objects",
+        "[]",
+        "[].identifier",
+        "[].object_type",
+        "[].row_estimate",
+        "[].column_count",
+        "[].rank_score",
+    ),
+    "diagram": _COMMON
+    | frozenset(
+        {
+            "mermaid",
+            "entity_count",
+            "edge_count",
+            "elided_entity_count",
+            "elided_column_count",
+            "elided_edge_count",
+            "full",
+            "updated_at",
+        }
+    )
+    | _under("entities", "[]", "[].entity", "[].identifier")
+    # The diagram's left-out package tables (#1494): identifiers and counts only.
+    | _under("excluded", *_EXCLUDED),
+    # The manifest's graph and a plan's reach (#1765): ids, codes and counts.
+    # A population is its shape (form, filter columns, parent), never its rule
+    # or a filter's values; a test is its name and column, never its arguments.
+    "lineage": _COMMON
+    | frozenset(
+        {
+            "schema",
+            "schema_version",
+            "node_count",
+            "edge_count",
+            "elided_node_count",
+            "elided_edge_count",
+            "elided_test_count",
+            "elided_pii_count",
+            "full",
+        }
+    )
+    | _under(
+        "manifest",
+        ".project",
+        ".dbt_version",
+        ".generated_at",
+        ".stale",
+        ".newer_files",
+    )
+    | _under(
+        "selection",
+        ".selectors",
+        ".selectors[]",
+        ".upstream",
+        ".downstream",
+        ".unmatched",
+        ".unmatched[]",
+        ".selected_count",
+    )
+    | _under("schedule", ".read", ".reason_code")
+    | _under(
+        "nodes",
+        "[]",
+        "[].id",
+        "[].label",
+        "[].kind",
+        "[].package",
+        "[].path",
+        "[].materialization",
+        "[].selected",
+        "[].grain",
+        "[].grain[]",
+        "[].population",
+        "[].population.declared",
+        "[].population.form",
+        "[].population.filter_columns",
+        "[].population.filter_columns[]",
+        "[].population.parent",
+        "[].pii",
+        "[].pii[]",
+        "[].pii[].column",
+        "[].pii[].category",
+        "[].pii[].confidence",
+        "[].pii[].sources",
+        "[].pii[].sources[]",
+        "[].tests",
+        "[].tests.count",
+        "[].tests.items",
+        "[].tests.items[]",
+        "[].tests.items[].kind",
+        "[].tests.items[].test",
+        "[].tests.items[].column",
+        "[].plan",
+        "[].plan.role",
+        "[].plan.evidence",
+        "[].plan.evidence[]",
+        "[].plan.evidence[].check",
+        "[].plan.evidence[].state",
+        "[].plan.evidence[].verdict",
+        "[].plan.evidence[].compared_at",
+        "[].plan.evidence[].reason_code",
+        "[].plan.evidence[].result",
+        "[].plan.evidence[].invocation_id",
+        "[].plan.evidence[].generated_at",
+        "[].plan.evidence[].completed_at",
+        "[].plan.evidence[].verified_for_plan",
+    )
+    | _under("edges", "[]", "[].from", "[].to", "[].kind")
+    | _under(
+        "plan",
+        ".plan_id",
+        ".source",
+        ".applied",
+        ".reach",
+        ".reach.bounded",
+        ".reach.reason_codes",
+        ".reach.reason_codes[]",
+        ".unplaced",
+        ".unplaced[]",
+        ".not_drawn",
+        ".not_drawn[]",
+        ".counts",
+        ".counts.roles",
+        ".counts.roles.edited",
+        ".counts.roles.reached",
+        ".counts.roles.outside",
+        ".counts.evidence",
+        ".counts.evidence.compared",
+        ".counts.evidence.refused",
+        ".counts.evidence.built",
+        ".counts.evidence.unchecked",
+    ),
+}
+
+
+class RecordingStore(MemoryStore):
+    """A :class:`~.storage.MemoryStore` that also keeps every query-ledger row and
+    every cache document written, so the suite can search them.
+
+    ``ledger_rows`` leaves out each row's ``sql``: that is the statement the agent
+    wrote, so any literal in it came from the agent rather than from a table, and
+    the corpus deliberately writes sentinels into literals to prove a refusal does
+    not echo them back.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ledger_rows: list[dict] = []
+        self.saved_caches: list[str] = []
+
+    def append_query_log(self, entry: dict) -> None:
+        super().append_query_log(entry)
+        self.ledger_rows.append({k: v for k, v in entry.items() if k != "sql"})
+
+    def save_cache(self, cache, *, now=None) -> str:
+        self.saved_caches.append(cache.model_dump_json())
+        return super().save_cache(cache, now=now)
+
+
+def sentinel_tables() -> tuple[DemoTable, ...]:
+    """The fixture's tables, as data, for a caller that writes them elsewhere."""
+
+    people = [
+        (
+            i + 1,
+            f"zq7x.person{i}@sentinel.test",
+            f"+1-415-555-{7000 + i}",
+            f"Zq7x Person{i}",
+            ("ZQ7X_GOLD", "ZQ7X_SILVER", "ZQ7X_BRONZE")[i % 3],
+            f"zq7x note {i}",
+            _FIRST_DAY + timedelta(days=i),
+            _FIRST_SEEN + timedelta(hours=i),
+            Decimal("731950.0001") + i,
+            27182.5 + i * 0.25,
+            9_404_401 + i,
+            i % 2 == 0,
+            None if i % 2 else f"zq7x-ref-{i % 3}",
+            "ZQ7X-NOT-A-NUMBER" if i == _ROWS - 1 else str(880_000 + i),
+        )
+        for i in range(_ROWS)
+    ]
+    visits = [(n + 1, (n % _ROWS) + 1, 9_404_401 + n) for n in range(_ROWS * 2)]
+    return (
+        DemoTable(
+            name=SENTINEL_TABLE,
+            columns=(
+                ("id", "INTEGER"),
+                ("email", "VARCHAR"),
+                ("phone", "VARCHAR"),
+                ("full_name", "VARCHAR"),
+                ("tier", "VARCHAR"),
+                ("note", "VARCHAR"),
+                ("signup_date", "DATE"),
+                ("last_seen", "TIMESTAMP"),
+                ("balance", "DECIMAL(12, 4)"),
+                ("score", "DOUBLE"),
+                ("visits", "INTEGER"),
+                ("active", "BOOLEAN"),
+                ("referrer", "VARCHAR"),
+                ("legacy_code", "VARCHAR"),
+            ),
+            rows=tuple(people),
+            note="every value carries a values-free sentinel",
+        ),
+        DemoTable(
+            name=SENTINEL_CHILD_TABLE,
+            columns=(
+                ("order_id", "INTEGER"),
+                ("customer_id", "INTEGER"),
+                ("visits", "INTEGER"),
+            ),
+            rows=tuple(visits),
+            note="joins to the customers table on customer_id",
+        ),
+    )
+
+
+def build_sentinel_warehouse(path: str | Path) -> Path:
+    """Create the sentinel DuckDB warehouse at ``path`` (which must not exist)."""
+
+    return generate_fixture_warehouse(path, sentinel_tables())
+
+
+#: The fractional seconds of a time of day (``13:37:42.731950``). A payload carries
+#: the cache's own timestamps, whose microseconds can spell any five-digit numeric
+#: sentinel (#1225); the fixture's timestamps have none, so masking them hides no
+#: value the fixture seeded, and the date sentinel stays where it was.
+_FRACTIONAL_SECONDS = re.compile(r"(?<=\d\d:\d\d:\d\d)\.\d+")
+
+
+def find_sentinels(text: str) -> list[str]:
+    """The sentinels ``text`` contains, case-insensitively.
+
+    Fractional seconds are masked first, so a timestamp the run itself wrote is
+    never read as a seeded value."""
+
+    lowered = _FRACTIONAL_SECONDS.sub(".", text.lower())
+    return [s for s in SENTINELS if s in lowered]
+
+
+def _dump(value: Any) -> str:
+    if isinstance(value, Result):
+        return json.dumps(
+            {
+                "result": value.model_dump(mode="json"),
+                "envelope": to_envelope(value).model_dump(mode="json"),
+            },
+            default=str,
+        )
+    if isinstance(value, BaseException):
+        return json.dumps(
+            {
+                "message": str(value),
+                "envelope": env.error_for(value).model_dump(mode="json"),
+            },
+            default=str,
+        )
+    return json.dumps(value, default=str)
+
+
+def _paths(value: Any, prefix: str = "") -> set[str]:
+    """Every key and subkey path present in ``value``."""
+
+    found: set[str] = set()
+    if isinstance(value, dict):
+        if prefix.endswith(".history.entity"):
+            return found
+        for key, sub in value.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            found.add(path)
+            found |= _paths(sub, path)
+    elif isinstance(value, list):
+        path = f"{prefix}[]"
+        for sub in value:
+            found.add(path)
+            found |= _paths(sub, path)
+    return found
+
+
+def _unknown_paths(command: str, data: dict) -> list[str]:
+    return sorted(_paths(data) - KNOWN_FIELDS[command])
+
+
+class ValuesFreeContract:
+    """The values-free guarantees, as tests a host's suite inherits.
+
+    Override :meth:`make_engine` to build the engine the way the host does. It
+    must use the ``store`` it is handed, and the warehouse at ``warehouse``.
+    """
+
+    def make_engine(
+        self, warehouse: Path, store: MemoryStore, result_mode: str
+    ) -> DexEngine:
+        return DexEngine(
+            connector="duckdb",
+            path=str(warehouse),
+            config=DexConfig(connector="duckdb"),
+            store=store,
+            result_mode=result_mode,
+        )
+
+    # --- fixtures -------------------------------------------------------------
+
+    @pytest.fixture
+    def warehouse(self, tmp_path: Path) -> Path:
+        return build_sentinel_warehouse(tmp_path / "sentinel.duckdb")
+
+    @pytest.fixture
+    def store(self) -> RecordingStore:
+        return RecordingStore()
+
+    @pytest.fixture
+    def engine(self, warehouse: Path, store: RecordingStore) -> DexEngine:
+        return self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+
+    @pytest.fixture
+    def full_engine(self, warehouse: Path, store: RecordingStore) -> DexEngine:
+        return self.make_engine(warehouse, store, ResultMode.FULL.value)
+
+    def assert_no_sentinel(self, *things: Any) -> None:
+        for thing in things:
+            text = thing if isinstance(thing, str) else _dump(thing)
+            leaked = find_sentinels(text)
+            assert not leaked, f"values-free output carried {leaked}: {text[:2000]}"
+
+    # --- the fixture itself ---------------------------------------------------
+
+    def test_the_fixture_does_carry_the_sentinels(self, full_engine) -> None:
+        """Without this, a fixture that lost its sentinels would pass every check
+        below by searching for something that was never there."""
+
+        result = full_engine.profile(SENTINEL_TABLE)
+        leaked = find_sentinels(_dump(result))
+        assert {"zq7x", "1911-0", "73195", "94044"} <= set(leaked)
+
+    # --- profile and the commands that read profiles --------------------------
+
+    def test_a_profile_over_a_cold_cache_carries_no_value(self, engine, store) -> None:
+        result = engine.profile(SENTINEL_TABLE, SENTINEL_CHILD_TABLE)
+
+        assert result.result_mode is ResultMode.VALUES_FREE
+        assert result.profiled_count == 2
+        self.assert_no_sentinel(result, *store.saved_caches, store.ledger_rows)
+        for dataset in result.datasets:
+            assert dataset.values_withheld
+        payload = to_envelope(result).data
+        assert payload["result_mode"] == "values_free"
+        for dataset in payload["datasets"]:
+            assert dataset["withheld_fields"] == [
+                "min_value",
+                "max_value",
+                "value_domain",
+            ]
+            for column in dataset["columns"]:
+                assert not {"min_value", "max_value", "value_domain"} & set(column)
+
+    def test_a_profile_over_a_full_cache_carries_no_value(
+        self, engine, full_engine, store
+    ) -> None:
+        full_engine.profile(SENTINEL_TABLE, SENTINEL_CHILD_TABLE)
+        assert find_sentinels("".join(store.saved_caches)), "the full run wrote values"
+
+        result = engine.profile(SENTINEL_TABLE, SENTINEL_CHILD_TABLE)
+
+        assert result.cache_hit_count == 2
+        self.assert_no_sentinel(result, store.ledger_rows)
+        # Served projected, and the full entries normal callers read are left
+        # exactly as the full run wrote them: the mode replaces nothing.
+        cache = store.load_cache()
+        assert cache is not None
+        assert not any(d.values_withheld for d in cache.datasets)
+
+    def test_the_columns_shown_do_not_depend_on_the_cache(
+        self, warehouse, tmp_path
+    ) -> None:
+        cold = self.make_engine(warehouse, RecordingStore(), "values_free")
+        warm_store = RecordingStore()
+        self.make_engine(warehouse, warm_store, "full").profile(SENTINEL_TABLE)
+        warm = self.make_engine(warehouse, warm_store, "values_free")
+
+        def shown(engine: DexEngine) -> list:
+            data = to_envelope(engine.profile(SENTINEL_TABLE)).data
+            return [c["name"] for c in data["datasets"][0]["columns"]]
+
+        assert shown(cold) == shown(warm)
+
+    def test_a_values_free_profile_is_never_served_as_full(
+        self, engine, full_engine
+    ) -> None:
+        engine.profile(SENTINEL_TABLE)
+
+        result = full_engine.profile(SENTINEL_TABLE)
+
+        assert result.profiled_count == 1, "a withheld entry was served as complete"
+        assert not result.datasets[0].values_withheld
+
+    def test_map_relationships_inventory_and_diagram_carry_no_value(
+        self, engine, store
+    ) -> None:
+        mapped = engine.map(full=True, verify=True)
+        related = engine.relationships(verify=True)
+        listed = engine.inventory(rank=True)
+        drawn = engine.diagram(full=True)
+
+        for result in (mapped, related, listed, drawn):
+            assert result.result_mode is ResultMode.VALUES_FREE
+        assert mapped.cache is not None
+        assert all(d.values_withheld for d in mapped.cache.datasets if d.columns)
+        self.assert_no_sentinel(
+            mapped, related, listed, drawn, *store.saved_caches, store.ledger_rows
+        )
+
+    # --- query ----------------------------------------------------------------
+
+    @pytest.mark.parametrize("sql", ACCEPTED_QUERIES)
+    def test_an_accepted_query_returns_numbers_only(self, engine, sql) -> None:
+        engine.profile(SENTINEL_TABLE, SENTINEL_CHILD_TABLE)
+
+        result = engine.query(sql)
+
+        assert result.result_mode is ResultMode.VALUES_FREE
+        assert result.row_count == 1
+        assert not result.truncated
+        for value in result.cells[0]:
+            assert value is None or isinstance(value, (int, float, Decimal)), value
+
+    @pytest.mark.parametrize(("sql", "code"), REFUSED_QUERIES)
+    def test_a_refused_query_returns_its_code_and_no_cell(
+        self, engine, store, sql, code
+    ) -> None:
+        engine.profile(SENTINEL_TABLE, SENTINEL_CHILD_TABLE)
+
+        with pytest.raises(ValuesFreeError) as refused:
+            engine.query(sql)
+
+        assert refused.value.code is code
+        self.assert_no_sentinel(refused.value, store.ledger_rows)
+
+    def test_a_batch_refuses_per_statement_and_carries_no_refused_cell(
+        self, engine, store
+    ) -> None:
+        engine.profile(SENTINEL_TABLE, SENTINEL_CHILD_TABLE)
+        refused = [sql for sql, _code in REFUSED_QUERIES]
+
+        result = engine.query_batch(*ACCEPTED_QUERIES, *refused, CAST_FAILURE_QUERY)
+
+        assert result.result_mode is ResultMode.VALUES_FREE
+        statuses = [r.status for r in result.results]
+        assert statuses[: len(ACCEPTED_QUERIES)] == ["ok"] * len(ACCEPTED_QUERIES)
+        for statement, (_sql, code) in zip(
+            result.results[len(ACCEPTED_QUERIES) :], REFUSED_QUERIES, strict=False
+        ):
+            assert statement.status == "refused"
+            assert statement.code == code.value
+            assert statement.cells == []
+        last = result.results[-1]
+        assert last.status == "failed"
+        assert last.code == ValuesFreeCode.WAREHOUSE_REFUSED.value
+        assert last.cells == []
+        # Accepted cells are aggregates over the sentinel rows and so near their
+        # values by design; everything else in the batch must carry none.
+        self.assert_no_sentinel(
+            *[r.model_dump_json() for r in result.results if r.status != "ok"],
+            result.warnings,
+            result.notes,
+            store.ledger_rows,
+        )
+
+    def test_a_query_across_targets_holds_to_the_mode(self, engine) -> None:
+        engine.profile(SENTINEL_TABLE)
+
+        result = engine.query_across(
+            "select count(*) from {ds}.customers",
+            "select email from {ds}.customers",
+            targets=["main"],
+        )
+
+        assert [r.status for r in result.results] == ["ok", "refused"]
+        assert result.results[1].code == ValuesFreeCode.BARE_COLUMN.value
+
+    def test_a_warehouse_error_quotes_no_value(self, engine, store) -> None:
+        engine.profile(SENTINEL_TABLE)
+
+        with pytest.raises(WarehouseQueryError) as failed:
+            engine.query(CAST_FAILURE_QUERY)
+
+        self.assert_no_sentinel(failed.value, store.ledger_rows)
+        assert failed.value.__cause__ is None
+        envelope = env.error_for(failed.value)
+        assert envelope.reason is env.Reason.EXECUTION_FAILURE
+        assert envelope.data["code"] == ValuesFreeCode.WAREHOUSE_REFUSED.value
+
+    def test_the_same_cast_error_fails_outside_the_mode_with_its_words(
+        self, full_engine
+    ) -> None:
+        """The control: without it, a release in which the cast stopped failing
+        would pass the test above while proving nothing. Outside the mode the
+        failure keeps the warehouse's words (a conversion failure, with the type
+        it expected) and the value they quote is masked (#1070)."""
+
+        full_engine.profile(SENTINEL_TABLE)
+
+        with pytest.raises(WarehouseQueryError) as failed:
+            full_engine.query(CAST_FAILURE_QUERY)
+
+        message = str(failed.value)
+        assert "convert" in message.lower()
+        assert VALUE_WITHHELD in message
+        assert not find_sentinels(message)
+
+    # --- the mode itself ------------------------------------------------------
+
+    def test_a_pinned_engine_refuses_a_call_asking_for_full_results(
+        self, engine
+    ) -> None:
+        with pytest.raises(ValuesFreeError) as refused:
+            engine.profile(SENTINEL_TABLE, result_mode="full")
+
+        assert refused.value.code is ValuesFreeCode.RESULT_MODE_PINNED
+
+    def test_a_full_engine_lets_one_call_opt_in(self, full_engine) -> None:
+        result = full_engine.profile(SENTINEL_TABLE, result_mode="values_free")
+
+        assert result.result_mode is ResultMode.VALUES_FREE
+        self.assert_no_sentinel(result)
+
+    def test_a_command_not_reviewed_for_the_mode_refuses(self, engine) -> None:
+        engine.profile(SENTINEL_TABLE)
+        for call in (
+            lambda: engine.cluster(SENTINEL_TABLE),
+            lambda: engine.semantic_values("tier"),
+            lambda: engine.check(),
+            lambda: engine.verify(),
+            lambda: engine.plans(),
+        ):
+            with pytest.raises(ValuesFreeError) as refused:
+                call()
+            assert refused.value.code is ValuesFreeCode.COMMAND_NOT_VALUES_FREE
+
+    def test_the_repository_config_cannot_select_the_mode(
+        self, warehouse, tmp_path
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / ".dex").mkdir(parents=True)
+        (root / ".dex" / "config.yml").write_text(
+            f"connector: duckdb\nduckdb:\n  path: {warehouse}\nresult_mode: full\n",
+            encoding="utf-8",
+        )
+
+        pinned = DexEngine.from_repo(root, result_mode="values_free")
+        unpinned = DexEngine.from_repo(root)
+
+        assert pinned.result_mode is ResultMode.VALUES_FREE
+        assert unpinned.result_mode is ResultMode.FULL
+        assert any("result_mode" in w for w in unpinned.config.load_warnings)
+
+    # --- the tripwire ---------------------------------------------------------
+
+    def test_lineage_names_nodes_and_never_a_value(self) -> None:
+        """``explore lineage`` over a manifest carrying the sentinels (#1765).
+
+        Composed from a manifest rather than the engine, since the command reads
+        a dbt project's manifest and this suite carries none. The sentinels sit
+        wherever a manifest holds a value: a population's rule and filter
+        values, a test's name and arguments, descriptions, ``meta`` and SQL. A
+        plan document marks the model edited, so the evidence half is read too.
+        """
+
+        from types import SimpleNamespace
+
+        from .explore.lineage import PlanInput, compose
+
+        value = SENTINELS[0]
+        model = "model.shop.orders"
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {
+                model: {
+                    "unique_id": model,
+                    "resource_type": "model",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "original_file_path": "models/orders.sql",
+                    "description": f"orders {value}",
+                    "raw_code": f"select '{value}' as status",
+                    "config": {
+                        "materialized": "table",
+                        "meta": {
+                            "x": value,
+                            "dex": {
+                                "grain": ["status"],
+                                "population": {
+                                    "rule": f"only {value}",
+                                    "filters": [
+                                        {"column": "status", "includes": [value]}
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                    "columns": {
+                        "status": {
+                            "name": "status",
+                            "description": value,
+                            "config": {"meta": {"contains_pii": True}},
+                        }
+                    },
+                    "depends_on": {"nodes": ["source.shop.raw.orders"]},
+                },
+                "test.shop.accepted": {
+                    "resource_type": "test",
+                    "name": f"accepted_values_orders_status__{value}",
+                    "attached_node": model,
+                    "column_name": "status",
+                    "test_metadata": {
+                        "name": "accepted_values",
+                        "kwargs": {"values": [value]},
+                    },
+                    "config": {"enabled": True},
+                    "depends_on": {"nodes": [model]},
+                },
+            },
+            "sources": {
+                "source.shop.raw.orders": {
+                    "unique_id": "source.shop.raw.orders",
+                    "resource_type": "source",
+                    "name": "orders",
+                    "source_name": "raw",
+                    "package_name": "shop",
+                    "description": value,
+                    "depends_on": {"nodes": []},
+                }
+            },
+            "semantic_models": {
+                "semantic_model.shop.orders": {
+                    "unique_id": "semantic_model.shop.orders",
+                    "resource_type": "semantic_model",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "description": value,
+                    "depends_on": {"nodes": [model]},
+                }
+            },
+            "metrics": {
+                "metric.shop.paid": {
+                    "unique_id": "metric.shop.paid",
+                    "resource_type": "metric",
+                    "name": "paid",
+                    "package_name": "shop",
+                    "filter": {"where_sql_template": f"status = '{value}'"},
+                    "depends_on": {"nodes": ["semantic_model.shop.orders"]},
+                }
+            },
+        }
+        edit = SimpleNamespace(
+            path="models/orders.sql",
+            kind="model_sql",
+            op="upsert",
+            old_content_hash="h",
+        )
+        result = compose(
+            manifest,
+            plan=PlanInput("p1", [edit]),
+            full=True,
+            result_mode=ResultMode.VALUES_FREE,
+        )
+        envelope = to_envelope(result)
+        self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        assert _unknown_paths("lineage", envelope.data) == []
+        roles = {node["id"]: node["plan"]["role"] for node in envelope.data["nodes"]}
+        assert roles[model] == "edited"
+        assert roles["metric.shop.paid"] == "reached"
+
+    def test_diagnose_codes_names_codes_and_never_a_value(
+        self, warehouse: Path, tmp_path: Path
+    ) -> None:
+        """``DexEngine.diagnose_codes`` over a failing test on the sentinel table
+        (#1730), the one way to diagnose on an engine pinned to the mode.
+
+        A ``unique`` test on ``customers.tier`` fails, since every tier repeats;
+        the incident comes from the caller's own source, as the Dagster sensor
+        hands it, so no Elementary table is needed. The diagnosis reads the
+        source relation itself, and its result, serialized as Dagster gets it,
+        carries no sentinel. ``maintain diagnose`` itself stays refused.
+        """
+
+        from datetime import UTC
+
+        from .maintain.incident_sources import ExtraSource
+        from .maintain.incidents import SourceHistory
+        from .maintain.observations import Observation, RunRef, Subject
+
+        root = tmp_path / "repo"
+        (root / "target").mkdir(parents=True)
+        (root / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        model = "model.shop.stg_customers"
+        test = "test.shop.unique_stg_customers_tier.0a1b2c"
+        source = "source.shop.raw.customers"
+        manifest = {
+            "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
+            "nodes": {
+                model: {
+                    "unique_id": model,
+                    "resource_type": "model",
+                    "package_name": "shop",
+                    "name": "stg_customers",
+                    "database": "sentinel",
+                    "schema": "main",
+                    "config": {"enabled": True},
+                    "depends_on": {"nodes": [source]},
+                },
+                test: {
+                    "unique_id": test,
+                    "resource_type": "test",
+                    "package_name": "shop",
+                    "name": "unique_stg_customers_tier",
+                    "column_name": "tier",
+                    "config": {"enabled": True, "severity": "ERROR"},
+                    "test_metadata": {
+                        "name": "unique",
+                        "kwargs": {"column_name": "tier"},
+                    },
+                    "depends_on": {"nodes": [model]},
+                    "attached_node": model,
+                },
+            },
+            "sources": {
+                source: {
+                    "unique_id": source,
+                    "resource_type": "source",
+                    "package_name": "shop",
+                    "source_name": "raw",
+                    "name": SENTINEL_TABLE,
+                    "identifier": SENTINEL_TABLE,
+                    "database": "sentinel",
+                    "schema": "main",
+                }
+            },
+            "macros": {},
+            "disabled": {},
+        }
+        (root / "target" / "manifest.json").write_text(json.dumps(manifest))
+        now = datetime.now(UTC).replace(microsecond=0)
+        runs = (
+            RunRef(run="run-1", sequence=1, at=now - timedelta(hours=2)),
+            RunRef(run="run-2", sequence=2, at=now - timedelta(hours=1)),
+        )
+        observations = tuple(
+            Observation(
+                subject=Subject.of(test),
+                test=test,
+                outcome=outcome,  # type: ignore[arg-type]
+                source="dagster",
+                run=run.run,
+                sequence=run.sequence,
+                at=run.at,
+            )
+            for run, outcome in zip(runs, ("good", "bad"), strict=True)
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        # The host's engine, over a project this test writes: the dbt project
+        # is found from the repository root.
+        engine.repo_root = str(root)
+
+        result = engine.diagnose_codes(
+            extra=[
+                ExtraSource(
+                    "dagster", observations, SourceHistory(name="dagster", runs=runs)
+                )
+            ],
+            exclusive=True,
+        )
+
+        [diagnosis] = result.diagnoses
+        assert [c.kind for c in diagnosis.causes] == ["duplicate_load"]
+        self.assert_no_sentinel(result.model_dump(mode="json", by_alias=True))
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+        with pytest.raises(ValuesFreeError) as refused:
+            engine.diagnose()
+        assert refused.value.code is ValuesFreeCode.COMMAND_NOT_VALUES_FREE
+
+    def test_observe_codes_reads_counts_and_digests_and_never_a_value(
+        self, warehouse: Path
+    ) -> None:
+        """``DexEngine.observe_codes`` over the sentinel table's timestamp
+        (#1729), the probe the Dagster source observation sensor runs on an
+        engine pinned to the mode: each rung's reading, serialized, carries no
+        sentinel, and neither does any ledger row or cache it wrote."""
+
+        from dataclasses import asdict
+
+        from .orchestration_observe import ObservedSource
+
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        sources = [
+            ObservedSource(
+                unique_id="source.shop.main.customers",
+                database=None,
+                schema="main",
+                name=SENTINEL_TABLE,
+                rung=rung,  # type: ignore[arg-type]
+                column=column,
+                previous_bound=bound,
+            )
+            for rung, column, bound in (
+                # Kept from 1906, so the compared window holds every row and
+                # its seconds sum is computed from every sentinel timestamp.
+                ("scan", "last_seen", -2_000_000_000),
+                ("pruned", "last_seen", None),
+                ("metadata", "last_seen", None),
+                ("scan", "signup_date", None),
+                # A column holding sentinels as text: refused as not temporal,
+                # and the refusal names no value.
+                ("scan", "email", None),
+            )
+        ]
+        readings = engine.observe_codes(
+            sources, now=datetime(2030, 1, 2, 12, tzinfo=UTC)
+        )
+
+        assert [r.status for r in readings[:4]] == ["read"] * 4
+        assert readings[0].previous is not None and readings[0].previous.rows > 0
+        assert readings[4].status == "unchecked"
+        self.assert_no_sentinel([asdict(r) for r in readings])
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+
+    def test_verify_codes_reads_codes_and_counts_and_never_a_value(
+        self, warehouse: Path, tmp_path: Path
+    ) -> None:
+        """``DexEngine.verify_codes`` over a model built on the sentinel table
+        (#1728), the Dex verify checks the Dagster component runs on an engine
+        pinned to the mode: a unit whose out-of-range extremes are sentinels, a
+        filter listing one, a documented column the table lacks, and a
+        deadline over sentinel timestamps. Each entry, serialized, carries no
+        sentinel, and neither does any ledger row or cache it wrote; the unit
+        claim fails, so the values were read and withheld, not missed."""
+
+        from .verify_claims import Cadence, verify_claims
+
+        project = tmp_path / "project"
+        (project / "target").mkdir(parents=True)
+        (project / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        relation = f'"sentinel"."main"."{SENTINEL_TABLE}"'
+        parent = f'"sentinel"."main"."{SENTINEL_CHILD_TABLE}"'
+
+        def column(name: str, **dex: Any) -> dict[str, Any]:
+            return {"name": name, "config": {"meta": {"dex": dex}}}
+
+        model = {
+            "name": SENTINEL_TABLE,
+            "resource_type": "model",
+            "package_name": "shop",
+            "relation_name": relation,
+            "compiled_code": f"select * from {parent}",  # noqa: S608
+            "depends_on": {"nodes": ["source.shop.main.orders"]},
+            "config": {
+                "materialized": "table",
+                "meta": {
+                    "dex": {
+                        "grain": ["id"],
+                        "population": {
+                            "filters": [{"column": "tier", "includes": ["ZQ7X_GOLD"]}]
+                        },
+                    }
+                },
+            },
+            "columns": {
+                c["name"]: c
+                for c in (
+                    column("id"),
+                    column("email"),
+                    column("ghost"),
+                    column("tier"),
+                    column("score", unit="fraction"),
+                    column(
+                        "last_seen",
+                        role="time",
+                        freshness={
+                            "deadline": "00:00",
+                            "timezone": "UTC",
+                            "basis": "capture",
+                        },
+                    ),
+                )
+            },
+        }
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {f"model.shop.{SENTINEL_TABLE}": model},
+            "sources": {
+                "source.shop.main.orders": {
+                    "name": SENTINEL_CHILD_TABLE,
+                    "resource_type": "source",
+                    "relation_name": parent,
+                }
+            },
+        }
+        (project / "target" / "manifest.json").write_text(json.dumps(manifest))
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        # The component's engine reads the repository's dbt project.
+        engine.repo_root = str(project)
+        claims = verify_claims(manifest)
+        entries = [
+            entry
+            for cadence in Cadence
+            for entry in engine.verify_codes(claims, cadence=cadence)
+        ]
+
+        codes = {f.code for e in entries for f in e.findings}
+        assert {"unit_out_of_range", "column_missing"} <= codes, codes
+        self.assert_no_sentinel([e.metadata() for e in entries])
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+
+    def test_coverage_names_tests_and_never_their_arguments(self) -> None:
+        """``maintain coverage`` over a manifest carrying the sentinels (#1280).
+
+        Read from a manifest rather than the engine, since the command parses a
+        dbt project and this suite runs without dbt. The sentinels sit wherever
+        a manifest holds a value: an ``accepted_values`` test's node name and
+        arguments, descriptions, ``meta``, and the SQL of a singular test.
+        """
+
+        from .maintain.coverage import inventory
+        from .maintain.results import CoverageResult
+
+        value = SENTINELS[0]
+        model = "model.shop.orders"
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {
+                model: {
+                    "unique_id": model,
+                    "resource_type": "model",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "description": f"orders {value}",
+                    "config": {"materialized": "table", "meta": {"x": value}},
+                    "columns": {
+                        "status": {"name": "status", "description": value},
+                    },
+                    "depends_on": {"nodes": []},
+                    "raw_code": f"select '{value}' as status",
+                },
+                "test.shop.accepted": {
+                    "resource_type": "test",
+                    "name": f"accepted_values_orders_status__{value}",
+                    "package_name": "shop",
+                    "attached_node": model,
+                    "column_name": "status",
+                    "test_metadata": {
+                        "name": "accepted_values",
+                        "kwargs": {"values": [value]},
+                    },
+                    "config": {"severity": "ERROR", "enabled": True},
+                    "depends_on": {"nodes": [model]},
+                },
+                "test.shop.assert_status": {
+                    "resource_type": "test",
+                    "name": "assert_status",
+                    "package_name": "shop",
+                    # A fixture string, never executed.
+                    "raw_code": f"where status = '{value}'",
+                    "config": {"severity": "warn", "enabled": True},
+                    "depends_on": {"nodes": [model]},
+                },
+            },
+            "sources": {},
+            "unit_tests": {
+                "unit_test.shop.orders.ut": {
+                    "name": "ut_orders",
+                    "model": "orders",
+                    "package_name": "shop",
+                    "given": [{"rows": [{"status": value}]}],
+                    "expect": {"rows": [{"status": value}]},
+                    "depends_on": {"nodes": [model]},
+                }
+            },
+            "disabled": {},
+        }
+        # A declaration whose population filter, rule and description carry
+        # the sentinel: the declarations section names facts, never values.
+        manifest["nodes"][model]["config"]["meta"]["dex"] = {
+            "grain": ["status"],
+            "population": {
+                "rule": f"only {value}",
+                "filters": [{"column": "status", "includes": [value]}],
+            },
+        }
+        manifest["nodes"][model]["columns"]["status"]["meta"] = {
+            "dex": {"role": "dimension", "null_rule": "never"}
+        }
+        from . import dbt_tests
+        from .maintain.coverage_declarations import declarations
+
+        record = {
+            "model_id": model,
+            "score": 0.5,
+            "sql_digest": dbt_tests.model_sql_digest(manifest["nodes"][model]),
+            "tests_digest": "stale",
+            "downstream_tests": {},
+            "recorded_at": "2026-11-15T10:00:00+00:00",
+            "complete": False,
+            "not_run": 1,
+        }
+        from .maintain.coverage_singular import singular_reads
+
+        # A singular test that filters on the sentinel: its column is named,
+        # its literal never is (#1282).
+        manifest["nodes"]["test.shop.assert_status_read"] = {
+            "resource_type": "test",
+            "name": "assert_status_read",
+            "package_name": "shop",
+            # A fixture string, never executed.
+            "raw_code": (
+                f"select * from {{{{ ref('orders') }}}} where status = '{value}'"  # noqa: S608
+            ),
+            "config": {"severity": "warn", "enabled": True},
+            "depends_on": {"nodes": [model]},
+        }
+        reads, singular_block = singular_reads(manifest, dialect="duckdb", full=True)
+        assert reads[model]["status"]["roles"] == {"predicate"}
+        found = inventory(
+            manifest,
+            full=True,
+            statuses={"test.shop.accepted": "fail"},
+            records={model: record},
+            referenced=reads,
+        )
+        declared = declarations(manifest, selected={model}, values_free=True)
+        result = CoverageResult(
+            summary=found.summary,
+            scope=found.scope,
+            sections=found.sections,
+            declarations={
+                "summary": declared["summary"],
+                "facts": declared["facts"],
+            },
+            last_run={
+                "invocation_id": "00000000-0000-0000-0000-000000000000",
+                "generated_at": "2026-11-15T10:00:00Z",
+                "age_seconds": 60,
+                "command": "build",
+                "artifact": "dex",
+                "cold": False,
+            },
+            excluded=found.excluded,
+            elided={**found.elided, "declared_facts": declared["elided"]},
+            manifest={"source": "parsed"},
+            singular_tests=singular_block,
+            notes=[*found.notes, *declared["notes"]],
+            warnings=found.warnings,
+            result_mode=ResultMode.VALUES_FREE,
+        )
+        envelope = to_envelope(result)
+        self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        assert _unknown_paths("coverage", envelope.data) == []
+
+    def test_every_field_is_known(self, engine) -> None:
+        outputs = {
+            "profile": engine.profile(SENTINEL_TABLE, SENTINEL_CHILD_TABLE),
+            "map": engine.map(full=True, verify=True),
+            "relationships": engine.relationships(verify=True),
+            "inventory": engine.inventory(rank=True),
+            "diagram": engine.diagram(full=True),
+            "query": engine.query(
+                "select count(*), count(c.email) from customers c "
+                "join orders o on o.customer_id = c.id"
+            ),
+            "query_batch": engine.query_batch(
+                "select count(*) from customers",
+                "select email from customers",
+                CAST_FAILURE_QUERY,
+            ),
+        }
+
+        unknown = {
+            command: _unknown_paths(command, to_envelope(result).data)
+            for command, result in outputs.items()
+        }
+
+        assert unknown == {command: [] for command in outputs}, (
+            "a result field values-free mode was never reviewed for; decide whether "
+            "it can carry a value and add it to KNOWN_FIELDS"
+        )

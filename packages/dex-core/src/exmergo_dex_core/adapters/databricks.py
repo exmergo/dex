@@ -29,7 +29,7 @@ dex never spends on a warehouse the config does not name.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ..config import DatabricksTarget
@@ -45,7 +45,8 @@ from .base import (
     ValueDomainSample,
     affordable_combinations,
     blame,
-    distinct_combination_sql,
+    dev_target_entries,
+    distinct_combination_parts,
     is_blob_type,
     is_integer_type,
     is_string_type,
@@ -53,8 +54,8 @@ from .base import (
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_continuity_sql,
@@ -62,6 +63,7 @@ from .base import (
     type_contradiction_aggregate_kwargs,
     type_contradiction_expressions,
     warehouse_refusal,
+    with_dev_target,
 )
 
 PARADIGM = "compute_time"
@@ -236,20 +238,14 @@ class DatabricksAdapter:
         self._scope_origin = scope_origin or "databricks.catalogs in .dex/config.yml"
         self._clock = clock
         self._conn: Any = None
-        self._objects: dict[str, dict] = {}
-        self._columns: dict[str, list[ColumnMeta]] = {}
-        self._inventory_loaded = False
-        self._resolved_scopes: list[tuple[str, str | None]] | None = None
         self._visible_catalogs: set[str] | None = None
-        self._schemas_by_catalog: dict[str, set[str]] = {}
+        self._dev_target: tuple[str, ...] | None = None
+        self.forget_metadata()
         self._warehouse_info: dict | None = None
         self._notes: dict[str, list[str]] = {}
         # The startup floor is charged once per command, by whichever billed
         # statement runs first.
         self._startup_floor_pending: bool | None = None
-        # Identifiers DESCRIBE DETAIL has been attempted for (successfully or
-        # not), so a refused or unaffordable probe is not retried per batch.
-        self._detail_attempted: set[str] = set()
         self._cap_was_wall = False
 
     # --- capabilities (free) ---------------------------------------------------
@@ -307,6 +303,38 @@ class DatabricksAdapter:
         objects.sort(key=lambda o: o.identifier)
         return objects
 
+    def list_metric_views(self) -> list[str]:
+        """Every Metric View the source allowlist's scopes hold, as
+        ``catalog.schema.name``. Free: the same Unity Catalog REST listing as
+        :meth:`list_objects`, which leaves Metric Views out because none of them
+        is a relation to profile (#1259). No warehouse is involved, so a governed
+        query that cannot find its view is refused before one is woken."""
+
+        self._load_inventory()
+        return sorted(self._metric_views)
+
+    def read_metric_view_yaml(self, identifier: str) -> str:
+        """One deployed Metric View's definition, as Unity Catalog's
+        ``tables.get`` returns it in ``view_definition`` (#1363).
+
+        Free REST metadata, like the listing that found it: no SQL warehouse is
+        woken, so a governed query refused for a stale deployment is refused
+        before anything is priced or run. An identity that can browse the view
+        and is not shown its definition gets no text back, which is raised
+        rather than read as an empty view, so the caller names it as coverage.
+        """
+
+        table = self._workspace.tables.get(identifier, include_browse=True)
+        text = getattr(table, "view_definition", None)
+        if text is None or not str(text).strip():
+            raise DatabricksConnectionError(
+                f"Unity Catalog returned no view_definition for {identifier}: this "
+                "identity can list the metric view and is not shown its "
+                "definition (browsing a view does not show it), so dex cannot "
+                "read it back"
+            )
+        return str(text)
+
     def table_metadata(self, identifier: str) -> tuple[ObjectMeta, list[ColumnMeta]]:
         entry = self._entry(identifier)
         return self._object_meta(entry), self._column_metas(entry["identifier"])
@@ -327,6 +355,49 @@ class DatabricksAdapter:
                 "check databricks.catalogs in .dex/config.yml"
             )
         return entry
+
+    def forget_metadata(self) -> None:
+        """Drop everything this command has listed, because the warehouse changed.
+
+        Listings are cached per command, which holds while the warehouse holds
+        still. A build is the one command where it does not: dbt writes between
+        the pricing pass and the verification that judges its output, so a
+        schema that did not exist, or a table's size, is stale by then.
+
+        What survives is what this command has paid for or what dbt cannot
+        change: the SQL session (opening one can wake the warehouse), the
+        warehouse facts, the startup charge, and the visible catalogs (dbt
+        creates schemas, never a catalog).
+        """
+
+        self._objects: dict[str, dict] = {}
+        self._columns: dict[str, list[ColumnMeta]] = {}
+        # Metric Views the scoped listing holds, kept apart from `_objects`: a
+        # governed Metric View query finds the deployed view here (#1362).
+        self._metric_views: set[str] = set()
+        self._inventory_loaded = False
+        self._resolved_scopes: list[tuple[str, str | None]] | None = None
+        self._schemas_by_catalog: dict[str, set[str]] = {}
+        # Identifiers DESCRIBE DETAIL has been attempted for (successfully or
+        # not), so a refused or unaffordable probe is not retried per batch. The
+        # facts it learned lived on the objects dropped above.
+        self._detail_attempted: set[str] = set()
+
+    def read_dev_target(self, scope: str | Sequence[str] | None) -> None:
+        """Also read ``catalog.schema``, the namespace this command's build
+        writes into, or stop reading it with ``None``.
+
+        Kept apart from ``target.catalogs`` because it is not a source the user
+        committed: it is dex reading its own output for one command, and it may
+        not exist yet (see :func:`~exmergo_dex_core.adapters.base.with_dev_target`).
+        A change forgets what was listed, since the scope that produced it has
+        changed.
+        """
+
+        scope = dev_target_entries(scope, str.lower)
+        if scope != self._dev_target:
+            self._dev_target = scope
+            self.forget_metadata()
 
     def _load_inventory(self) -> None:
         if self._inventory_loaded:
@@ -352,7 +423,19 @@ class DatabricksAdapter:
 
     def _register(self, table: Any) -> None:
         identifier = str(table.full_name)
-        table_type = str(getattr(table, "table_type", "") or "")
+        raw_type = getattr(table, "table_type", "") or ""
+        # The SDK hands an enum (`TableType.METRIC_VIEW`); a fake or an older
+        # SDK, the text. Its value is the text either way.
+        table_type = str(getattr(raw_type, "value", raw_type))
+        if table_type.upper() == "METRIC_VIEW":
+            # A deployed Metric View is a semantic definition, not a relation:
+            # Databricks refuses a plain SELECT of its measure columns
+            # (METRIC_VIEW_MISSING_MEASURE_FUNCTION), so a profile or a grain
+            # probe over it would fail the whole command (#1259). Its YAML is
+            # read from the repository under `semantic.vendor: databricks`, and a
+            # governed query finds it through `list_metric_views` (#1362).
+            self._metric_views.add(identifier)
+            return
         columns = self._column_metas_from(getattr(table, "columns", None))
         if columns is not None:
             self._columns[identifier] = columns
@@ -436,20 +519,50 @@ class DatabricksAdapter:
             self._resolved_scopes = self._resolve_scopes()
         return self._resolved_scopes
 
+    def in_scope(self, namespace: str) -> bool:
+        """Whether a dotted namespace lies inside this Databricks scope (#984)."""
+        token = namespace.strip().lower()
+        catalog, _, schema = token.partition(".")
+        for c, s in self._scopes():
+            if c.lower() != catalog:
+                continue
+            if s is None or s.lower() == schema:
+                return True
+        return False
+
     def _resolve_scopes(self) -> list[tuple[str, str | None]]:
         if not self.target.catalogs:
             # Nothing committed: every catalog the principal can see is the
-            # allowlist by definition, so there is nothing to prove.
+            # allowlist by definition, so there is nothing to prove, and the dev
+            # target is already inside it.
             return [
                 (catalog, None)
                 for catalog in sorted(self._catalogs())
                 if catalog != "system"
             ]
         with blame(self._scope_origin, DatabricksConnectionError):
-            return [
+            scopes = [
                 self._resolve_scope(entry)
                 for entry in sorted({e.lower() for e in self.target.catalogs})
             ]
+
+        # The dev target joins by the same rule as on every connector, over the
+        # dotted spelling of these pairs; `--scope` was already folded into the
+        # target, so it can neither reach nor drop it.
+        def exists(scope: str) -> bool:
+            catalog, _, schema = scope.partition(".")
+            if catalog not in {name.lower() for name in self._catalogs()}:
+                return False
+            return schema in {name.lower() for name in self._schemas(catalog)}
+
+        dotted = [f"{c}.{s}" if s else c for c, s in scopes]
+        return [
+            (catalog, schema or None)
+            for catalog, _, schema in (
+                entry.partition(".")
+                for entry in with_dev_target(dotted, self._dev_target, exists)
+            )
+        ]
 
     def _resolve_scope(self, entry: str) -> tuple[str, str | None]:
         """One scope entry, proven to exist. Unity Catalog names are always
@@ -762,6 +875,16 @@ class DatabricksAdapter:
         total = sum(per_table.values()) + self._startup_floor()
         return total, per_table
 
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): their summed bytes over the
+        pinned warehouse's scan rate. What a generated test costs per production
+        run, priced from the production tables' catalog sizes; nothing this
+        command bills (a startup, wake or uptime charge) is added, since the run
+        it prices is not dex's."""
+
+        return self._statement_seconds(sum(int(b) for b in byte_sizes))
+
     def query_estimate(self, sql: str) -> float:
         """The floor estimate for one firewall-approved query: the summed
         known sizes of every referenced table over the scan rate (the floor
@@ -770,6 +893,30 @@ class DatabricksAdapter:
 
         checked = assert_select_only(sql, dialect=self.dialect)
         return self._statement_estimate(checked) + self._startup_floor()
+
+    def relations_estimate(self, identifiers: Sequence[str]) -> float:
+        """The floor estimate for a statement over these base tables: their
+        summed known sizes over the scan rate (the per-statement floor where none
+        is known yet), plus the startup floor when the warehouse is not running.
+
+        For a statement over a Metric View, which Databricks keeps no size for
+        and ``DESCRIBE DETAIL`` does not describe: the layer names the view's
+        source and the join sources the request reaches (#1362). A size an
+        in-budget ``DESCRIBE DETAIL`` learned earlier in the command sharpens it,
+        as it sharpens :meth:`query_estimate`."""
+
+        self._load_inventory()
+        total_bytes = 0
+        known = 0
+        for identifier in dict.fromkeys(i.lower() for i in identifiers):
+            entry = self._objects.get(identifier)
+            if entry and entry["byte_size"] is not None:
+                total_bytes += entry["byte_size"]
+                known += 1
+        seconds = (
+            self._statement_seconds(total_bytes) if known else _MIN_STATEMENT_SECONDS
+        )
+        return seconds + self._startup_floor()
 
     def _statement_estimate(self, sql: str) -> float:
         total_bytes = 0
@@ -1066,13 +1213,7 @@ class DatabricksAdapter:
                     max_value=(
                         json_safe(values.get(f"mx_{i}")) if wants_min_max else None
                     ),
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -1101,7 +1242,9 @@ class DatabricksAdapter:
                 "not cover the extra scan; uniqueness verdicts stay approximate",
             )
             return {}
-        select_parts = [
+        # count(*) rides along so the same scan also upgrades the metadata row
+        # figure to an exact count (grain verdicts compare against it).
+        select_parts = ["COUNT(*) AS n_total"] + [
             f"COUNT(DISTINCT {_quote_ident(name)}) AS d_{i}"
             for i, name in enumerate(columns)
         ]
@@ -1111,6 +1254,8 @@ class DatabricksAdapter:
         )
         rows, labels = self._run(sql)
         values = dict(zip(labels, rows[0], strict=True))
+        if "n_total" in values and values["n_total"] is not None:
+            self._entry(identifier)["row_count"] = int(values["n_total"])
         return {name: int(values[f"d_{i}"]) for i, name in enumerate(columns)}
 
     def distinct_combination_counts(
@@ -1138,12 +1283,23 @@ class DatabricksAdapter:
             self._note(identifier, note)
         if not probed:
             return {}
+        # the row count rides along as one more scalar subquery in the same
+        # statement, mirroring exact_distinct_counts: the grain
+        # check reads the row count only after the scan ran, so a composite
+        # grain or join fanout check is measured against the exact total, never
+        # against a missing or stale catalog row count (#946).
+        parts = [
+            f"(SELECT COUNT(*) FROM {self._quote(identifier)}) AS n_total",  # noqa: S608
+            *distinct_combination_parts(self._quote(identifier), probed, _quote_ident),
+        ]
         sql = assert_select_only(
-            distinct_combination_sql(self._quote(identifier), probed, _quote_ident),
+            f"SELECT {', '.join(parts)}",
             dialect=self.dialect,
         )
         rows, labels = self._run(sql)
         values = dict(zip(labels, rows[0], strict=True))
+        if "n_total" in values and values["n_total"] is not None:
+            self._entry(identifier)["row_count"] = int(values["n_total"])
         return {tuple(combo): int(values[f"d_{i}"]) for i, combo in enumerate(probed)}
 
     def value_domain_counts(
@@ -1206,6 +1362,32 @@ class DatabricksAdapter:
         return result
 
     # --- execution (the single billed door) --------------------------------------
+
+    #: ``DESCRIBE QUERY`` runs on the SQL warehouse and can start a stopped one,
+    #: so a comparison prices before it reads a schema here.
+    describe_query_free = False
+
+    def describe_query(self, sql: str) -> list[ColumnMeta]:
+        """Output columns of one SELECT, from ``DESCRIBE QUERY``, which reads no
+        rows but needs the warehouse."""
+
+        checked = assert_select_only(sql, dialect=self.dialect)
+        cursor = self._billed_cursor()
+        started = self._clock()
+        statement = f"DESCRIBE QUERY {checked}"
+        try:
+            cursor.execute(statement)
+            rows = cursor.fetchall()
+        except Exception as exc:
+            self._record_elapsed(started, cursor, statement)
+            raise self._translate(exc, None) from exc
+        self._record_elapsed(started, cursor, statement)
+        return [
+            ColumnMeta(
+                name=str(row[0]), data_type=str(row[1]), nullable=True, ordinal=ordinal
+            )
+            for ordinal, row in enumerate(rows)
+        ]
 
     def run_query(
         self,

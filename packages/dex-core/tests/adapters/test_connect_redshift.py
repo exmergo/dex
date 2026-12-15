@@ -6,6 +6,7 @@ client (charge) and the simulated server (statement_timeout)."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,7 @@ from exmergo_dex_core.connect import (
     resolve_redshift_connection,
 )
 from exmergo_dex_core.envelope import Paradigm
+from exmergo_dex_core.explore.profile import profile
 from exmergo_dex_core.guards.cost_guard import (
     ConfirmationRequiredError,
     CostGate,
@@ -773,6 +775,7 @@ def test_shape_stats_ride_the_aggregate_batch(fake_redshift_connection):
                 "su_1": 0.8,
                 "sp_1": 0.1,
                 "st_1": 2.5,
+                "so_1": 0.25,
             }
         ],
         seconds=0.5,
@@ -784,13 +787,14 @@ def test_shape_stats_ride_the_aggregate_batch(fake_redshift_connection):
     )
     sql = fake_redshift_connection.data_statements[0].sql
     assert '"email" ~ \'' in sql
-    for alias in ("su_1", "sp_1", "st_1"):
+    for alias in ("su_1", "sp_1", "st_1", "so_1"):
         assert f" AS {alias}" in sql
     assert assert_select_only(sql, dialect="redshift") == sql
     by_name = {a.name: a for a in aggregates}
     assert by_name["email"].upper_vocab_fraction == pytest.approx(0.8)
     assert by_name["email"].person_shape_fraction == pytest.approx(0.1)
     assert by_name["email"].avg_token_count == pytest.approx(2.5)
+    assert by_name["email"].org_suffix_fraction == pytest.approx(0.25)
     # id was not requested: its shape fields stay None.
     assert by_name["id"].upper_vocab_fraction is None
     assert by_name["id"].person_shape_fraction is None
@@ -860,6 +864,26 @@ def test_escalation_skipped_when_budget_cannot_cover(fake_redshift_connection):
     assert fake_redshift_connection.data_statements == []
     notes = adapter.table_notes("dexdb.shop.customers")
     assert any("escalation skipped" in note for note in notes)
+
+
+def test_profile_never_counts_a_skipped_column_exactly(fake_redshift_connection):
+    """A skipped type reports no distinct count, which the engine must not take
+    for a column the catalog knows nothing about (#1050)."""
+
+    def null_free_rows(sql: str) -> FakeResult:
+        aliases = re.findall(r" AS (\w+)", sql)
+        return FakeResult(
+            rows=[{a: None if a[:3] in ("mn_", "mx_") else 100 for a in aliases}],
+            seconds=0.5,
+        )
+
+    fake_redshift_connection.row_resolver = null_free_rows
+    adapter = make_adapter(fake_redshift_connection)
+    columns = {c.name: c for c in profile(adapter, ["dexdb.shop.customers"])[0].columns}
+    assert columns["payload"].null_fraction == 0.0
+    assert columns["payload"].distinct_count is None
+    statements = [s.sql for s in fake_redshift_connection.data_statements]
+    assert 'COUNT(DISTINCT "payload")' not in " ".join(statements)
 
 
 def test_distinct_combination_counts_batch_into_one_guarded_statement(
@@ -1168,6 +1192,36 @@ def test_discovery_workgroup_failure_names_every_fix(monkeypatch, tmp_path: Path
     message = str(excinfo.value)
     for fix in ("aws configure", "AWS_*", "GetWorkgroup", "GetCredentials"):
         assert fix in message
+
+
+def test_discovery_missing_botocore_dependency_is_a_prerequisite(
+    monkeypatch, tmp_path: Path
+):
+    # An `aws login` profile without botocore[crt] (#803): the fix is an
+    # install, so the credential-chain advice above must not replace it.
+    from botocore.exceptions import MissingDependencyException
+
+    from exmergo_dex_core.envelope import Reason, reason_for
+    from exmergo_dex_core.errors import PrerequisiteError
+
+    class _NoCrt:
+        def get_workgroup(self, workgroupName):  # noqa: N803 (boto3's spelling)
+            raise MissingDependencyException(
+                msg="Using the login credential provider requires an additional "
+                'dependency. You will need to pip install "botocore[crt]" '
+                "before proceeding."
+            )
+
+    _stub_boto3(monkeypatch, _NoCrt())
+    with pytest.raises(PrerequisiteError) as excinfo:
+        resolve_redshift_connection(
+            RedshiftTarget(workgroup="dex-wg", aws_profile="dex"), {}, tmp_path
+        )
+    message = str(excinfo.value)
+    assert "botocore[crt]" in message
+    assert "exmergo-dex-core[redshift]" in message
+    assert "aws configure" not in message
+    assert reason_for(excinfo.value) is Reason.PREREQUISITE
 
 
 def test_discovery_cluster_requires_dbname_and_user(tmp_path: Path):
@@ -1586,3 +1640,93 @@ def test_list_namespace_objects_lists_only_the_asked_schema(fake_redshift_connec
     assert adapter.list_namespace_objects("shop") == ["customers", "events", "signups"]
     assert adapter.list_namespace_objects("not_there") == []
     assert fake_redshift_connection.data_statements == []
+
+
+# --- a warehouse that changes mid-command, and the dev target ----------------------
+
+
+def _identifiers(adapter) -> list[str]:
+    return [o.identifier for o in adapter.list_objects()]
+
+
+def _dev_table(schema: str = "dbt_dev"):
+    from fakes.redshift import FakeRedshiftTable
+
+    return FakeRedshiftTable(
+        schema=schema,
+        name="dim_customers",
+        columns=[("id", "bigint", False)],
+        size_mb=1,
+        tbl_rows=4.0,
+    )
+
+
+def test_forgetting_metadata_lists_what_was_written_since(fake_redshift_connection):
+    adapter = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
+    )
+    before = _identifiers(adapter)
+    fake_redshift_connection.tables.append(_dev_table(schema="shop"))
+    assert _identifiers(adapter) == before, "cached"
+
+    adapter.forget_metadata()
+    assert "dexdb.shop.dim_customers" in _identifiers(adapter)
+
+
+def test_a_dev_target_that_does_not_exist_yet_reads_as_empty(
+    fake_redshift_connection,
+):
+    adapter = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
+    )
+    adapter.read_dev_target("dbt_dev")
+    before = _identifiers(adapter)
+    assert all(identifier.startswith("dexdb.shop.") for identifier in before)
+
+    fake_redshift_connection.tables.append(_dev_table())
+    adapter.forget_metadata()
+    assert _identifiers(adapter) == ["dexdb.dbt_dev.dim_customers", *before]
+
+
+def test_a_committed_entry_that_names_nothing_is_still_refused(
+    fake_redshift_connection,
+):
+    adapter = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["gone"])
+    )
+    adapter.read_dev_target("dbt_dev")
+    with pytest.raises(RedshiftConnectionError, match=r"redshift\.schemas"):
+        adapter.list_objects()
+
+
+def test_a_utc_session_is_pinned_only_when_asked(fake_redshift_connection):
+    fake_redshift_connection.row_resolver = lambda sql: FakeResult(rows=[{"n": 1}])
+    adapter = make_adapter(fake_redshift_connection)
+    adapter.run_query("SELECT 1 AS n", max_rows=10, timeout_seconds=30.0)
+    assert "timezone" not in fake_redshift_connection.session_parameters
+
+    adapter.pin_utc_session()
+    adapter.run_query("SELECT 1 AS n", max_rows=10, timeout_seconds=30.0)
+    assert fake_redshift_connection.session_parameters["timezone"] == "UTC"
+
+
+def test_a_boolean_column_gets_no_min_or_max(fake_redshift_connection):
+    """Redshift's MIN and MAX take no boolean either (#1470)."""
+
+    from exmergo_dex_core.adapters.base import ColumnMeta
+
+    fake_redshift_connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n_total": 2, "nn_0": 2, "nd_0": 2, "nn_1": 2, "nd_1": 2}],
+        seconds=0.1,
+    )
+    adapter = make_adapter(fake_redshift_connection)
+    columns = [
+        ColumnMeta("full_refresh", "boolean", True, 0),
+        ColumnMeta("threads", "integer", True, 1),
+    ]
+    adapter.column_aggregates(
+        "dexdb.shop.customers", columns, safe_min_max={"full_refresh", "threads"}
+    )
+    sql = fake_redshift_connection.data_statements[0].sql
+    assert 'MIN("full_refresh")' not in sql
+    assert 'MIN("threads")' in sql

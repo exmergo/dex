@@ -108,6 +108,65 @@ class Document(str, Enum):
     DRIFT = "drift"
     QUERY_LOG = "queries"
     SPEND_LOG = "spend"
+    MUTATIONS = "mutations"
+
+
+class LockScope(str, Enum):
+    """How far a store's spend lock reaches: the one thing it certifies.
+
+    Every store declares one as a ``lock_scope`` class attribute, and the
+    conformance suite fails a store that declares none. It describes the
+    :class:`SpendLock` alone: the cumulative ceiling (``budget.session_ceiling``)
+    binds among the commands that share the store's ledger *and* its lock, so it
+    binds within this reach and no further. Two commands outside it can each be
+    admitted against the same headroom.
+
+    - ``none``: the store has no spend lock. The ceiling is advisory, and every
+      billed command already warns so.
+    - ``process``: threads of one process (:class:`~.memory.MemoryStore`).
+    - ``host``: every process on one machine that opens the same files
+      (:class:`~.filesystem.FilesystemStore`, :class:`~.sqlite.SqliteStore`). A
+      network filesystem gives no stronger promise, since its file locking is
+      not one dex can rely on.
+    - ``shared``: every process on every host that reaches the store's backend
+      (a lock held by a database server, for example). No shipped store
+      declares it.
+
+    The cumulative ceiling is an agent-session guard: it stops a loop of
+    commands from spending past a day's limit. ``host`` covers the shapes an
+    agent session has, the CLI and an orchestrator run in development on the
+    same machine, because they all share one `.dex/`.
+    """
+
+    NONE = "none"
+    PROCESS = "process"
+    HOST = "host"
+    SHARED = "shared"
+
+
+def lock_scope_of(store: object) -> LockScope | None:
+    """The reach ``store`` declares for its spend lock, or ``None`` when unknown.
+
+    Unknown covers three cases, and all of them read as "nothing is promised":
+    no ``lock_scope`` attribute (a backend written before the declaration
+    existed), a value that is not a :class:`LockScope`, and a reach beyond
+    ``none`` claimed by a store with no callable ``spend_lock``, which is a
+    claim nothing backs.
+
+    A declared attribute rather than a protocol member, deliberately: the tiers
+    are ``runtime_checkable``, so adding a member would make every store written
+    before it fail ``isinstance`` and stop being selectable. The conformance
+    suite is what requires it.
+    """
+
+    declared = getattr(store, "lock_scope", None)
+    try:
+        scope = LockScope(declared)
+    except ValueError:
+        return None
+    if scope is not LockScope.NONE and not callable(getattr(store, "spend_lock", None)):
+        return None
+    return scope
 
 
 @runtime_checkable
@@ -147,6 +206,12 @@ class ExploreStore(Protocol):
     **A stored ``schema_version`` is not the store's to police.** Documents carry
     one and the engine reads it (the query firewall degrades on an old cache);
     a backend loads what it was given and lets the engine decide.
+
+    **Declare how far your spend lock reaches** as a ``lock_scope`` class
+    attribute holding a :class:`LockScope` (``none`` when there is no lock). It
+    is not a member of this protocol, so a store without it still satisfies the
+    tier, but the conformance suite fails it and :func:`lock_scope_of` reports
+    its reach as unknown.
     """
 
     # --- documents ------------------------------------------------------------
@@ -229,11 +294,12 @@ class ExploreStore(Protocol):
         where one does not apply, because the ledger is an artifact other tooling
         reads and an absent key there is a claim of its own: a reservation and a
         release carry ``estimate``, ``job_id`` and ``statement_sha256`` as nulls,
-        and a ``transform build`` settlement carries a null ``reservation_id``
-        rather than omitting it, which is how it says it settled outside any
-        gate. A backend that drops keys it does not recognize, or projects the
-        entry onto columns of its own, breaks a reader joining settlements to
-        reservations and diverges the first time a key is added.
+        and a ``transform build`` settlement that settled with no gate carries a
+        null ``reservation_id`` rather than omitting it, which is how it says it
+        settled outside any gate. A backend that drops keys it does not
+        recognize, or projects the entry onto columns of its own, breaks a
+        reader joining settlements to reservations and diverges the first time a
+        key is added.
 
         ``estimate`` is the whole-command preflight figure the command was
         admitted on, so the ledger holds both halves of every "estimated this,
@@ -264,7 +330,9 @@ class ExploreStore(Protocol):
         it and it errs permissive, so a host federating state per user should key
         stores exactly as it keys principals, and a host that splits stores for
         another reason (one per repo root, say) should know it has split the
-        budget too.
+        budget too. Within one store, the ceiling binds as far as its spend lock
+        reaches and no further: that reach is the store's ``lock_scope``
+        (:class:`LockScope`).
 
         A malformed ledger entry is skipped rather than raised on. This is the
         opposite policy from :meth:`load_cache`, deliberately: an unreadable
@@ -401,10 +469,42 @@ class SpendLock(Protocol):
     Raise the builtin :class:`TimeoutError` when ``timeout`` elapses. The gate
     turns that into a named refusal carrying the cost; the builtin is what the
     protocol asks for so a backend needs no import from dex to satisfy it.
+
+    **Say how far it reaches.** A lock that excludes two threads says nothing
+    about two processes, and one that excludes two processes on a machine says
+    nothing about two machines. Declare the reach as ``lock_scope``
+    (:class:`LockScope`): the store's own claim, which the conformance suite
+    holds to having a lock behind it.
     """
 
     def spend_lock(self, *, timeout: float = 30.0) -> AbstractContextManager[None]:
         """Hold the spend-admission lock for this store's ledger."""
+        ...
+
+
+@runtime_checkable
+class CacheLock(Protocol):
+    """Optional: serialize a cache read-merge-write so no writer reverts another.
+
+    A command that writes the cache re-reads it under this lock, folds its own
+    profiles into what it finds, and saves before releasing. Without it, a
+    command that loaded the cache at its start and saved at its end would
+    overwrite every profile another command wrote in between, a raised PII flag
+    included. A store without it still works: the re-read narrows the window to
+    the merge itself, and nothing closes it.
+
+    **The scope to lock is this store's cache document**, keyed the way the
+    cache is, and nothing wider: it must not contend with :class:`SpendLock`,
+    since a holder can take one inside the other. It is held across a load, an
+    in-memory merge and a save, never across a warehouse query.
+
+    It must be **reentrant for one holder**, and raise the builtin
+    :class:`TimeoutError` when ``timeout`` elapses, for the reasons
+    :class:`SpendLock` gives.
+    """
+
+    def cache_lock(self, *, timeout: float = 30.0) -> AbstractContextManager[None]:
+        """Hold the cache-write lock for this store's cache document."""
         ...
 
 
@@ -467,6 +567,53 @@ class SpendHistory(Protocol):
         midnight UTC.
         """
         ...
+
+
+@runtime_checkable
+class MutationRecords(Protocol):
+    """Optional: keep the latest ``transform test --mutate`` result per model (#1281).
+
+    Two methods, on top of any tier. ``transform test --mutate`` measures one
+    model's tests and returns the score in its envelope; this is what lets
+    ``maintain coverage`` read that measurement back later, with no mutant
+    re-run, and call it fresh or stale against the project as it stands.
+
+    **One current record per model.** ``save_mutation_record`` replaces any
+    earlier record for the same ``record["model_id"]`` (the model's manifest
+    ``unique_id``) and leaves every other model's record alone, so two models
+    measured one after the other both survive. **A backend stores records; it
+    does not interpret them**: hand each back as it was saved, every key
+    included, from ``load_mutation_records`` keyed by ``model_id``.
+
+    A record carries counts, scores, digests and timestamps only: no SQL, no
+    row and no warehouse value ever reaches it, so a backend needs no special
+    handling for it.
+
+    Absence is handled gently, as :class:`SpendHistory`'s is: a store without
+    these methods records nothing, ``--mutate`` says so, and coverage reports
+    every model's strength as ``missing`` with a note naming why.
+    """
+
+    def save_mutation_record(self, record: dict) -> str:
+        """Replace ``record["model_id"]``'s record; return where it was written."""
+        ...
+
+    def load_mutation_records(self) -> dict[str, dict]:
+        """Every current record, keyed by ``model_id``; empty when none."""
+        ...
+
+
+def mutation_record_key(model_id: str) -> str:
+    """A filesystem- and key-safe name for one model's mutation record.
+
+    A manifest ``unique_id`` carries dots and, on a versioned model, a version
+    suffix; hashing it gives every backend the same short, collision-free key
+    without escaping rules of its own.
+    """
+
+    import hashlib
+
+    return hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:24]
 
 
 @dataclass(frozen=True)

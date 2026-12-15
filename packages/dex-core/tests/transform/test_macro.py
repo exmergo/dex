@@ -30,6 +30,7 @@ ADAPTER_PREFIXES = (
     "postgres",
     "redshift",
     "clickhouse",
+    "trino",
     "duckdb",
 )
 
@@ -479,3 +480,33 @@ def test_unpivot_json_object_builds_and_pins_the_nested_key_failure_mode(
         assert orphans == 0
     finally:
         con.close()
+
+
+def test_dex_relations_exist_ships_and_reads_metadata_only():
+    """The macro a partitioned Dagster run reads its relations through (#1740):
+    one definition, read through `adapter.get_relation`, logging its one answer
+    line, and running no statement of its own."""
+
+    asset = (
+        resources.files("exmergo_dex_core.transform")
+        / "assets"
+        / "macros"
+        / "dex_relations_exist.sql"
+    )
+    content = asset.read_text(encoding="utf-8")
+    assert content.count("{% macro ") == content.count("{% endmacro %}") == 1
+    assert "adapter.get_relation" in content
+    assert "DEX_RELATIONS_EXIST " in content
+    for statement in ("run_query", "statement(", "adapter.execute", "select "):
+        assert statement not in content.split("-#}", 1)[1]
+
+
+def test_dex_relations_exist_scaffolds_and_parses_into_an_existing_project(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    rc, envelope = _run(
+        ["--repo-root", str(tmp_path), "transform", "macro", "dex_relations_exist"],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert envelope["data"]["paths"] == ["macros/dex_relations_exist.sql"]

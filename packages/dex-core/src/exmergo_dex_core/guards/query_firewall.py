@@ -55,8 +55,9 @@ from ..cache import (
 )
 from ..config import QueryLimits
 from ..errors import DexError
-from . import PII_BLOCK_CONFIDENCE
+from . import PII_BLOCK_CONFIDENCE, elementary_values
 from .sql_guard import NotSelectOnlyError, assert_select_only
+from .sql_guard import function_name as _func_name
 
 
 class QueryRefusedError(DexError):
@@ -114,6 +115,13 @@ _MEASURING = frozenset(
         "covar_samp",
         "bool_and",
         "bool_or",
+        # sqlglot parses bool_and/bool_or into LogicalAnd/LogicalOr on every
+        # dialect, and those canonical names are what reach this set, so the
+        # spellings above alone never matched. every is Trino's bool_and.
+        "logical_and",
+        "logical_or",
+        "every",
+        "geometric_mean",
         "entropy",
         "kurtosis",
         "skewness",
@@ -180,7 +188,20 @@ _UNNEST_FUNCS: dict[str, tuple[tuple[type, ...], frozenset[str]]] = {
         frozenset(),
     ),
     "databricks": (
-        (exp.Explode, exp.JSONKeys, exp.JSONExtractScalar, exp.ParseJSON),
+        # Newer sqlglot releases parse from_json as FromJson rather than
+        # Anonymous. Keep both forms without requiring the new class on
+        # older supported releases.
+        tuple(
+            cls
+            for cls in (
+                exp.Explode,
+                exp.JSONKeys,
+                exp.JSONExtractScalar,
+                exp.ParseJSON,
+                getattr(exp, "FromJson", None),
+            )
+            if isinstance(cls, type)
+        ),
         frozenset({"from_json", "variant_explode", "try_parse_json"}),
     ),
     "postgres": (
@@ -221,6 +242,26 @@ _UNNEST_FUNCS: dict[str, tuple[tuple[type, ...], frozenset[str]]] = {
     "duckdb": (
         (exp.JSONKeys, exp.JSONExtract, exp.JSONExtractScalar, exp.ParseJSON),
         frozenset({"json_each"}),
+    ),
+    # Trino unnests arrays and maps, so a JSON document is reached by parsing it
+    # and casting it to one: the canonical idiom is
+    # UNNEST(CAST(json_parse(c) AS ARRAY(JSON))), which is why a top-level Cast
+    # is admitted here (a nested one already is, everywhere). map_keys,
+    # map_values and map_entries reach into a map column. sequence and split
+    # are deliberately absent: they synthesize rows from a scalar.
+    "trino": (
+        tuple(
+            cls
+            for cls in (
+                exp.Cast,
+                exp.JSONExtract,
+                exp.JSONExtractScalar,
+                exp.ParseJSON,
+                getattr(exp, "MapKeys", None),
+            )
+            if isinstance(cls, type)
+        ),
+        frozenset({"map_keys", "map_values", "map_entries"}),
     ),
 }
 
@@ -268,9 +309,36 @@ class _Taint(NamedTuple):
     identifier: str
     column: str
     category: PIICategory
+    #: Why the column is held whatever the cache says (#1310): set on the
+    #: columns of Elementary's schema that hold source rows, which no
+    #: `pii_overrides` entry clears. ``None`` for a cache flag.
+    protected: str | None = None
+    #: The value-shape verdict of a generic name flag (#647), else None.
+    refinement: str | None = None
 
 
 _Outputs = dict[str, set[_Taint]]
+
+# Why a generic name flag still blocks, by its refinement verdict (#647).
+_HELD_BECAUSE = {
+    "no_evidence": "no value-shape statistic came back",
+    "person_shape": "most values look like a given name and a surname",
+    "partial_person_shape": "some values look like a given name and a surname",
+    "unsettled": "no shape rule settled whether its values name people",
+}
+
+
+class _Projected(dict[str, set[_Taint]]):
+    """A select's outputs by name, with how many columns it projects.
+
+    Two projections may share a name, and then the dict holds fewer entries
+    than the select has columns; a set operation, which pairs columns by
+    position, cannot pair them by these names (see :func:`_query_outputs`).
+    """
+
+    width: int = 0
+
+
 _Source = Dataset | dict
 
 # Warehouse-layer prefixes stripped before entity matching, so stg_products and
@@ -377,6 +445,46 @@ def _override_suggestion(taint: _Taint, cache: DexCache) -> str:
     return clause
 
 
+# The table arguments that turn a read of a table into a read of its past.
+# sqlglot keeps FOR VERSION/TIMESTAMP/SYSTEM_TIME AS OF (Trino, Databricks,
+# BigQuery) in `version`, AT/BEFORE (Snowflake) and AT (VERSION => ...) (DuckDB)
+# in `when`, and Snowflake's CHANGES stream in `changes`. Matching the node shape
+# rather than the dialect is what lets a newly added dialect inherit the refusal.
+_HISTORICAL_READ_ARGS = ("version", "when", "changes")
+
+
+def _require_query_shape(node: exp.Expression) -> None:
+    """Check a query body before reading SELECT/set-operation attributes."""
+
+    while isinstance(node, exp.Subquery):
+        node = node.this
+    if not isinstance(node, _QUERY_ROOTS):
+        raise QueryRefusedError(
+            f"unsupported query shape: {type(node).__name__}; use SELECT queries "
+            "over profiled tables, and `explore inventory` / `explore profile` "
+            "for introspection"
+        )
+
+
+def _validate_nested_query_shapes(root: exp.Expression) -> None:
+    """Validate bodies even where taint analysis discards their values.
+
+    In particular a metadata statement in an unused CTE or a measuring
+    aggregate's argument must not bypass shape validation. Metadata nodes can
+    also sit under Paren rather than Subquery, so inspect them independently
+    of the query-body positions.
+    """
+
+    for node in root.walk():
+        if isinstance(node, (exp.Describe, exp.Pragma, exp.Show)):
+            _require_query_shape(node)
+        if isinstance(node, (exp.CTE, exp.Subquery)):
+            _require_query_shape(node.this)
+        elif isinstance(node, _QUERY_ROOTS) and not isinstance(node, exp.Select):
+            _require_query_shape(node.left)
+            _require_query_shape(node.right)
+
+
 def assert_query_shape(sql: str, *, dialect: str = "duckdb") -> exp.Expression:
     """Prove a statement is one read-only SELECT and return its parsed root.
 
@@ -387,7 +495,9 @@ def assert_query_shape(sql: str, *, dialect: str = "duckdb") -> exp.Expression:
     warehouse on its behalf.
 
     Cache-independent by construction, which is what makes it safe to run early;
-    everything that needs the cache stays in :func:`inspect_query`.
+    everything that needs the cache stays in :func:`inspect_query`. Time travel
+    is refused here too: it needs no cache to recognize, and no relation should be
+    profiled on behalf of a statement that was always going to be refused.
     """
 
     try:
@@ -403,6 +513,22 @@ def assert_query_shape(sql: str, *, dialect: str = "duckdb") -> exp.Expression:
             f"only SELECT queries may run here, got {type(root).__name__}; use "
             "`explore inventory` / `explore profile` for introspection"
         )
+    _validate_nested_query_shapes(root)
+    # Refused wherever it appears, a WHERE subquery included, because the cache
+    # and every PII verdict in it describe each table as it is now. A past
+    # snapshot keeps the schema it had then, so a column dropped since (and so
+    # never profiled) comes back from SELECT *, and a change stream returns rows
+    # the current table no longer holds.
+    for table in root.find_all(exp.Table):
+        if any(table.args.get(key) for key in _HISTORICAL_READ_ARGS):
+            name = ".".join(p for p in (table.catalog, table.db, table.name) if p)
+            raise QueryRefusedError(
+                f"time travel is not permitted: {name} is read as of an earlier "
+                "version or point in time, or as a change stream. The exploration "
+                "cache and its PII verdicts describe the table as it is now, and a "
+                "past snapshot can carry columns or values that were never "
+                "profiled. Query the current table"
+            )
     return root
 
 
@@ -418,6 +544,7 @@ def inspect_query(
     root = assert_query_shape(sql, dialect=dialect)
 
     known = {d.identifier: d for d in cache.datasets}
+    _refuse_protected_relations(root, known)
     tables: set[str] = set()
     outputs = _query_outputs(root, {}, known, tables, dialect)
 
@@ -426,6 +553,9 @@ def inspect_query(
         (t for t in flagged if t.confidence >= PII_BLOCK_CONFIDENCE),
         key=lambda t: t.label,
     )
+    held = [t for t in blocking if t.protected]
+    if held:
+        raise QueryRefusedError(_held_message(held, blocking))
     offending = [t.label for t in blocking]
     if offending:
         message = (
@@ -448,6 +578,16 @@ def inspect_query(
             + "; ".join(_override_suggestion(t, cache) for t in blocking)
             + "."
         )
+        held = [t for t in blocking if t.refinement is not None]
+        if held:
+            message += (
+                " The value-shape evidence did not clear "
+                + "; ".join(
+                    f"{t.label} ({_HELD_BECAUSE.get(t.refinement, t.refinement)})"
+                    for t in held
+                )
+                + "."
+            )
         if cache.schema_version < CACHE_SCHEMA_VERSION and any(
             "(name)" in label for label in offending
         ):
@@ -475,6 +615,206 @@ def inspect_query(
     )
 
 
+def _refuse_protected_relations(
+    root: exp.Expression, known: dict[str, Dataset]
+) -> None:
+    """Refuse a query naming a relation held whole, wherever it names it.
+
+    Checked over every table the statement names rather than along the value
+    paths, which skip what a measuring aggregate reads (``SUM((SELECT COUNT(*)
+    FROM t))``): a held relation is refused for being read at all (#1310).
+    """
+
+    for table in root.find_all(exp.Table):
+        name = ".".join(
+            part.name for part in table.parts if isinstance(part, exp.Identifier)
+        )
+        if not name:
+            continue
+        # The name as written too: a held relation the cache has never seen
+        # is refused here rather than told to profile itself first.
+        for identifier in [name, *match_identifier(name, list(known))]:
+            if elementary_values.protected_relation(identifier):
+                _refuse_protected(identifier)
+
+
+def _refuse_protected(identifier: str) -> None:
+    raise QueryRefusedError(
+        f"'{identifier}' is in the Elementary package's schema and is "
+        "none of the package's models, so it can hold a test's whole result "
+        "(Elementary writes one there with tests_use_temp_tables): no query "
+        "reads it, not even a count. Query the package's own models instead, "
+        "such as elementary_test_results, by their aggregate columns"
+    )
+
+
+def _held_message(held: list[_Taint], blocking: list[_Taint]) -> str:
+    """The refusal for a projection of Elementary's row values (#1310)."""
+
+    reasons = sorted({t.protected for t in held if t.protected})
+    message = (
+        "the projection would carry source values the Elementary package wrote "
+        "into its schema: "
+        + "; ".join(t.label for t in held)
+        + ". "
+        + " ".join(reasons)
+        + " Use a measuring aggregate over them (COUNT, COUNTIF, "
+        "APPROX_COUNT_DISTINCT, AVG(LENGTH(...))), or drop them from the output. "
+        "A pii_overrides entry does not clear these columns: they are held for "
+        "where their values come from, not for their names."
+    )
+    others = [t.label for t in blocking if not t.protected]
+    if others:
+        message += (
+            " The projection also carries PII-flagged column(s): "
+            + "; ".join(others)
+            + "."
+        )
+    return message
+
+
+_ROW_VALUES = (
+    "Elementary stores failing rows of a test there, serialized, which can hold "
+    "any value of the tested model."
+)
+_DIMENSION_UNBOUNDED = (
+    "dimension_value holds the raw values of whichever column each row's "
+    "dimension names, so it carries their flags only where the SELECT that "
+    "reads the table bounds its rows to named dimensions: add WHERE "
+    "dimension = '<column>' (or IN (...)) there, naming columns dex has "
+    "profiled."
+)
+
+
+def _held_dimension(identifier: str, table: str) -> _Taint:
+    return _Taint(
+        f"{table}.dimension_value (a monitored dimension's raw values)",
+        PII_BLOCK_CONFIDENCE,
+        identifier,
+        elementary_values.DIMENSION_VALUE_COLUMN,
+        PIICategory.OTHER,
+        _DIMENSION_UNBOUNDED,
+    )
+
+
+def _named_dimensions(
+    select: exp.Select, alias: str, only_source: bool
+) -> set[str] | None:
+    """The dimension columns the select's WHERE bounds ``alias``'s rows to.
+
+    Read from the top-level conjuncts ``dimension = '<lit>'`` and ``dimension
+    IN ('<lit>', ...)``, the column bare where the table is the select's only
+    source, or qualified by ``alias``. A row's ``dimension`` joins several
+    columns with ``"; "`` (``dimension_monitoring_query``), so each literal is split
+    there. ``None`` where nothing bounds them: any other shape, including a
+    function over the column, leaves the rows unbounded.
+    """
+
+    where = select.args.get("where")
+    if where is None:
+        return None
+    clause = where.this
+    conjuncts = list(clause.flatten()) if isinstance(clause, exp.And) else [clause]
+
+    def is_dimension(node: exp.Expression) -> bool:
+        if not isinstance(node, exp.Column) or node.name.lower() != "dimension":
+            return False
+        qualifier = node.table.lower() if node.table else ""
+        return qualifier == alias if qualifier else only_source
+
+    def literal(node: exp.Expression) -> str | None:
+        if isinstance(node, exp.Literal) and node.is_string:
+            return node.this
+        return None
+
+    bound: set[str] | None = None
+    for conjunct in conjuncts:
+        values: list[str | None] | None = None
+        if isinstance(conjunct, exp.EQ):
+            if is_dimension(conjunct.this):
+                values = [literal(conjunct.expression)]
+            elif is_dimension(conjunct.expression):
+                values = [literal(conjunct.this)]
+        elif (
+            isinstance(conjunct, exp.In)
+            and is_dimension(conjunct.this)
+            and not conjunct.args.get("query")
+        ):
+            values = [literal(e) for e in conjunct.expressions]
+        if values is None:
+            continue
+        if not values or any(v is None for v in values):
+            return None
+        names = {
+            part.strip().lower()
+            for v in values
+            if v is not None
+            for part in v.split(";")
+            if part.strip()
+        }
+        bound = names if bound is None else bound & names
+    return bound
+
+
+def _dimension_taint(
+    known: dict[str, Dataset], names: set[str], identifier: str, table: str
+) -> set[_Taint]:
+    """The flags a ``dimension_value`` bounded to ``names`` carries.
+
+    A row's ``dimension`` names a column, not the relation it came from, and
+    rows a test since removed wrote stay in the table, so each name takes the
+    flags of every profiled column of that name outside the package's own
+    tables. A name no profiled column carries leaves the value held.
+    """
+
+    taint: set[_Taint] = set()
+    for name in names:
+        found = False
+        for dataset in known.values():
+            if elementary_values.documented(
+                dataset.identifier
+            ) or elementary_values.in_elementary_schema(dataset.identifier):
+                continue
+            for col in dataset.columns:
+                if col.name.lower() == name:
+                    found = True
+                    taint |= _column_taint(dataset, col.name)
+        if not found:
+            return {_held_dimension(identifier, table)}
+    return taint
+
+
+def _bound_dimension_values(
+    select: exp.Select, sources: dict[str, _Source], known: dict[str, Dataset]
+) -> dict[str, _Source]:
+    """Each of Elementary's tables read here, its ``dimension_value`` carrying
+    the flags of the dimensions this select bounds its rows to (#1310)."""
+
+    bound = dict(sources)
+    for alias, source in sources.items():
+        if not isinstance(source, Dataset) or not any(
+            elementary_values.dimension_value_column(source.identifier, c.name)
+            for c in source.columns
+        ):
+            continue
+        table = _table(source)
+        names = _named_dimensions(select, alias, len(sources) == 1)
+        dimension = (
+            _dimension_taint(known, names, source.identifier, table)
+            if names
+            else {_held_dimension(source.identifier, table)}
+        )
+        bound[alias] = {
+            c.name.lower(): (
+                set(dimension)
+                if elementary_values.dimension_value_column(source.identifier, c.name)
+                else _column_taint(source, c.name)
+            )
+            for c in source.columns
+        }
+    return bound
+
+
 # --- taint analysis ------------------------------------------------------------
 
 
@@ -484,9 +824,16 @@ def _query_outputs(
     known: dict[str, Dataset],
     tables: set[str],
     dialect: str,
+    correlated: dict[str, _Source] | None = None,
 ) -> _Outputs:
-    """Output taints of a whole query node (SELECT or a set operation)."""
+    """Output taints of a whole query node (SELECT or a set operation).
 
+    ``correlated`` is the enclosing query's sources, for a subquery that may
+    name them (``WHERE x IN (SELECT t.id FROM u)``). They resolve a column the
+    subquery's own sources do not have, and never shadow one they do.
+    """
+
+    _require_query_shape(node)
     # sqlglot attaches a WITH clause to the query root. For a plain query that
     # root is a Select, but for UNION/INTERSECT/EXCEPT it is the set operation.
     # Register CTEs here so both sides of any query shape resolve the same local
@@ -499,23 +846,84 @@ def _query_outputs(
         )
 
     if isinstance(node, exp.Select):
-        return _select_outputs(node, local_env, known, tables, dialect)
+        return _select_outputs(node, local_env, known, tables, dialect, correlated)
     if isinstance(node, _QUERY_ROOTS):  # set operation: UNION/INTERSECT/EXCEPT
-        left = _query_outputs(node.left, local_env, known, tables, dialect)
-        right = _query_outputs(node.right, local_env, known, tables, dialect)
+        left = _query_outputs(node.left, local_env, known, tables, dialect, correlated)
+        right = _query_outputs(
+            node.right, local_env, known, tables, dialect, correlated
+        )
         # Column names come from the left side; taints merge positionally, and a
         # length mismatch (invalid SQL anyway) merges everything conservatively.
         left_items = list(left.items())
         right_taints = list(right.values())
-        if len(left_items) != len(right_taints):
+        if (
+            len(left_items) != len(right_taints)
+            or getattr(left, "width", len(left)) != len(left)
+            or getattr(right, "width", len(right)) != len(right)
+        ):
             everything = set().union(*left.values(), *right.values())
             return {name: set(everything) for name, _ in left_items}
         return {
             name: taint | right_taints[i] for i, (name, taint) in enumerate(left_items)
         }
     if isinstance(node, exp.Subquery):
-        return _query_outputs(node.this, local_env, known, tables, dialect)
-    raise QueryRefusedError(f"unsupported query shape: {type(node).__name__}")
+        return _query_outputs(node.this, local_env, known, tables, dialect, correlated)
+
+
+#: Select arguments that hold the query's own sources or projections, which the
+#: projection path already resolves. Every other argument (WHERE, HAVING,
+#: QUALIFY, PREWHERE, GROUP BY, ORDER BY, LIMIT, ...) is searched for subqueries.
+_SOURCE_AND_PROJECTION_ARGS = frozenset(
+    {"expressions", "from", "from_", "joins", "laterals", "with"}
+)
+
+
+def _clause_queries(node: exp.Expression):
+    """The outermost queries under ``node``: each one resolves its own nested
+    subqueries, so descending further would resolve them twice."""
+
+    if isinstance(node, (exp.Subquery, *_QUERY_ROOTS)):
+        yield node
+        return
+    for child in node.iter_expressions():
+        yield from _clause_queries(child)
+
+
+def _resolve_clause_subqueries(
+    select: exp.Select,
+    sources: dict[str, _Source],
+    env: dict[str, _Source],
+    known: dict[str, Dataset],
+    tables: set[str],
+    dialect: str,
+    correlated: dict[str, _Source] | None,
+) -> None:
+    """Resolve every subquery outside the projection against the cache.
+
+    A subquery under WHERE, EXISTS, IN or a join's ON projects nothing out of
+    the statement, but it still reads: a table nobody profiled, used as a
+    filter, is an oracle over values whose PII flags were never checked, and a
+    table function there reaches whatever it reaches. So each one goes through
+    the same source resolution as the projection path, with the same refusals,
+    and its tables join the ones the relation check and the cost estimate see.
+    Its taint is discarded, because none of its values leave the statement.
+    """
+
+    clauses: list[exp.Expression] = []
+    for key, value in select.args.items():
+        if key in _SOURCE_AND_PROJECTION_ARGS or value is None:
+            continue
+        values = value if isinstance(value, list) else [value]
+        clauses.extend(v for v in values if isinstance(v, exp.Expression))
+    for join in select.args.get("joins") or []:
+        on = join.args.get("on")
+        if on is not None:
+            clauses.append(on)
+
+    scope = {**(correlated or {}), **sources}
+    for clause in clauses:
+        for query in _clause_queries(clause):
+            _query_outputs(query, env | sources, known, tables, dialect, scope)
 
 
 def _select_outputs(
@@ -524,25 +932,43 @@ def _select_outputs(
     known: dict[str, Dataset],
     tables: set[str],
     dialect: str,
+    correlated: dict[str, _Source] | None = None,
 ) -> _Outputs:
     env = dict(outer_env)
 
-    sources = _resolve_sources(select, env, known, tables, dialect)
+    sources = _bound_dimension_values(
+        select, _resolve_sources(select, env, known, tables, dialect), known
+    )
+    _resolve_clause_subqueries(select, sources, env, known, tables, dialect, correlated)
+    if correlated:
+        # A correlated subquery's projection may name the enclosing query's
+        # columns. SQL resolves a name in the innermost scope first, so the
+        # enclosing sources are a fallback, never a peer.
+        sources = _ScopedSources(sources, outer=correlated)
 
-    outputs: _Outputs = {}
+    outputs = _Projected()
+
+    def add(name: str, taint: set[_Taint]) -> None:
+        # Two outputs may share a name (`SELECT a AS x, b AS x`, or one column
+        # in two sources under `*`): the name carries both, never the last.
+        outputs[name] = outputs.get(name, set()) | taint
+        outputs.width += 1
+
     for projection in select.expressions:
         if isinstance(projection, exp.Star):
             for alias, source in sources.items():
-                outputs.update(_expand_star(source, alias))
+                for name, taint in _expand_star(source, alias).items():
+                    add(name, taint)
             continue
         if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
             alias = projection.table.lower()
             if alias not in sources:
                 raise QueryRefusedError(f"unknown table or alias '{projection.table}'")
-            outputs.update(_expand_star(sources[alias], alias))
+            for name, taint in _expand_star(sources[alias], alias).items():
+                add(name, taint)
             continue
         name = (projection.alias_or_name or projection.sql()).lower()
-        outputs[name] = _expr_taint(projection, sources, known, tables, dialect)
+        add(name, _expr_taint(projection, sources, known, tables, dialect))
     return outputs
 
 
@@ -605,6 +1031,8 @@ def _resolve_sources(
                     f"duplicate source alias '{key}'; give each unnest its own alias"
                 )
             sources[key] = outputs
+        elif isinstance(node, exp.Values):
+            sources[alias] = _values_source(node)
         else:
             raise QueryRefusedError(
                 f"unsupported FROM source: {type(node).__name__}; query cached "
@@ -619,6 +1047,46 @@ def _resolve_sources(
             )
         sources[key] = outputs
     return sources
+
+
+def _values_source(node: exp.Values) -> _Outputs:
+    """Admit an inline ``VALUES`` list as a FROM source, or refuse it.
+
+    A list of literal rows (``cross join (values (7), (28)) as w (window_days)``)
+    is self-contained: it reads no relation and carries no profile, so it needs
+    nothing from the cache and its columns carry no taint. What it must not be
+    is a side door. A row that reads a column or a subquery would reach data by
+    a path the resolution above never saw, so the rows must be plain literals (not
+    even a constant expression), and the columns must be named so every reference
+    to them resolves by name rather than by a dialect's positional default
+    (``col0`` here, ``column1`` there).
+    """
+
+    table_alias = node.args.get("alias")
+    columns = [c.name.lower() for c in table_alias.columns] if table_alias else []
+    if not columns:
+        raise QueryRefusedError(
+            "alias the VALUES list and name its columns, e.g. "
+            "(VALUES (7), (28)) AS windows (window_days)"
+        )
+    for row in node.expressions:
+        for cell in row.expressions if isinstance(row, exp.Tuple) else [row]:
+            # Parentheses and a minus on a number still wrap a literal, and
+            # ClickHouse parses each cell as a one-element tuple.
+            negated = False
+            while isinstance(cell, (exp.Neg, exp.Paren)) or (
+                isinstance(cell, exp.Tuple) and len(cell.expressions) == 1
+            ):
+                negated = negated or isinstance(cell, exp.Neg)
+                cell = cell.expressions[0] if isinstance(cell, exp.Tuple) else cell.this
+            if not isinstance(cell, (exp.Literal, exp.Null, exp.Boolean)) or (
+                negated and not cell.is_number
+            ):
+                raise QueryRefusedError(
+                    "VALUES rows must be plain literals; an expression, column, "
+                    "subquery or relation inside one is not allowed"
+                )
+    return {name: set() for name in columns}
 
 
 def _array_join_source(
@@ -692,6 +1160,8 @@ def _resolve_dataset(
             f"'{dotted}' is ambiguous in the cache: {', '.join(matches)}; qualify it"
         )
     dataset = known[matches[0]]
+    if elementary_values.protected_relation(dataset.identifier):
+        _refuse_protected(dataset.identifier)
     if not dataset.columns:
         raise QueryRefusedError(
             f"'{dataset.identifier}' is inventoried but not profiled; run "
@@ -710,9 +1180,29 @@ def _expand_star(source: _Source, alias: str) -> _Outputs:
     return {name: set(taint) for name, taint in source.items()}
 
 
+def _table(dataset: Dataset) -> str:
+    return dataset.identifier.rsplit(".", 1)[-1]
+
+
 def _column_taint(dataset: Dataset, column_name: str) -> set[_Taint]:
     for col in dataset.columns:
         if col.name.lower() == column_name.lower():
+            if elementary_values.row_value_column(dataset.identifier, col.name):
+                table = dataset.identifier.rsplit(".", 1)[-1]
+                return {
+                    _Taint(
+                        f"{table}.{col.name} (failing rows of a test)",
+                        PII_BLOCK_CONFIDENCE,
+                        dataset.identifier,
+                        col.name,
+                        PIICategory.FREE_TEXT,
+                        _ROW_VALUES,
+                    )
+                }
+            if elementary_values.dimension_value_column(dataset.identifier, col.name):
+                # Reached only where no select bounds the rows (see
+                # `_bound_dimension_values`), so the value is held.
+                return {_held_dimension(dataset.identifier, _table(dataset))}
             if col.pii is None:
                 return set()
             table = dataset.identifier.rsplit(".", 1)[-1]
@@ -724,6 +1214,7 @@ def _column_taint(dataset: Dataset, column_name: str) -> set[_Taint]:
                     dataset.identifier,
                     col.name,
                     col.pii.category,
+                    refinement=col.pii.refinement.value if col.pii.refinement else None,
                 )
             }
     raise QueryRefusedError(
@@ -762,7 +1253,16 @@ def _expr_taint(
         # PARTITION BY / ORDER BY route rows; only the function's output crosses.
         return _expr_taint(node.this, sources, known, tables, dialect)
     if isinstance(node, exp.Func) and _measures(node):
-        return set()
+        # The aggregate cuts the path from the rows it reads, not from a
+        # subquery inside it: `SUM((SELECT x FROM t LIMIT 1))` is one value of
+        # `x`. Each subquery is resolved, which checks every relation it reads,
+        # and keeps its taint.
+        taint = set()
+        for query in _clause_queries(node):
+            inner = query.this if isinstance(query, exp.Subquery) else query
+            outputs = _query_outputs(inner, dict(sources), known, tables, dialect)
+            taint |= set().union(*outputs.values()) if outputs else set()
+        return taint
     # Everything else (carrying/unknown functions, operators, CASE, casts)
     # passes taint through from all children: fail closed.
     taint = set()
@@ -801,6 +1301,7 @@ def _unnest_source(
         table_alias = node.args.get("alias")
         offset = None
     elif isinstance(node, exp.Table):
+        _refuse_table_function(node, dialect)
         inner = [node.this]
         table_alias = node.args.get("alias")
         offset = node.args.get("ordinality")
@@ -867,6 +1368,33 @@ def _unnest_source(
     return key, {name.lower(): set(taint) for name in columns if name}
 
 
+def _refuse_table_function(node: exp.Table, dialect: str) -> None:
+    """Refuse ``TABLE(fn(...))`` by name.
+
+    sqlglot parses the standard table-function call as a table whose body is an
+    anonymous ``TABLE`` call. It was already refused as an unnest of nothing
+    permitted, which is the right decision for the wrong reason: the refusal has
+    to say what was actually asked. On Trino the table functions include
+    ``system.query``, which sends its argument to a federated database as opaque
+    SQL, and the polymorphic ones that reshape a whole relation, so none of them
+    is a source the cache profiled. A Postgres set-returning function in FROM is
+    a different shape (the function itself is the table body) and is not
+    touched here.
+    """
+
+    body = node.this
+    if not (isinstance(body, exp.Anonymous) and str(body.this).upper() == "TABLE"):
+        return
+    called = body.expressions[0].sql(dialect=dialect) if body.expressions else ""
+    name = called.split("(", 1)[0] or "TABLE(...)"
+    raise QueryRefusedError(
+        f"table function {name} is not permitted: TABLE(...) returns rows the "
+        "exploration cache never profiled, and some table functions pass their "
+        "argument to another database unread. Query cached tables and views, or "
+        "unnest a column of one with UNNEST(...)"
+    )
+
+
 def _unnest_taint(
     inner: list[exp.Expression],
     sources: dict[str, _Source],
@@ -925,11 +1453,22 @@ def _unnest_taint(
     return taint
 
 
+class _ScopedSources(dict):
+    """A subquery's own sources, with the enclosing query's behind them."""
+
+    def __init__(self, own: dict[str, _Source], *, outer: dict[str, _Source]):
+        super().__init__(own)
+        self.outer = outer
+
+
 def _resolve_column(node: exp.Column, sources: dict[str, _Source]) -> set[_Taint]:
     name = node.name
     qualifier = node.table.lower() if node.table else ""
+    outer = getattr(sources, "outer", None)
 
     if qualifier:
+        if qualifier not in sources and outer is not None:
+            return _resolve_column(node, outer)
         if qualifier not in sources:
             raise QueryRefusedError(
                 f"unknown table or alias '{node.table}' for column "
@@ -938,6 +1477,8 @@ def _resolve_column(node: exp.Column, sources: dict[str, _Source]) -> set[_Taint
         return _source_column_taint(sources[qualifier], name)
 
     hits = [source for source in sources.values() if _source_has_column(source, name)]
+    if not hits and outer is not None:
+        return _resolve_column(node, outer)
     if not hits:
         raise QueryRefusedError(
             f"column '{name}' is not in any queried table's profile; check the "
@@ -963,15 +1504,11 @@ def _source_column_taint(source: _Source, name: str) -> set[_Taint]:
     return set(taint)
 
 
-def _func_name(node: exp.Func) -> str:
-    # AnonymousAggFunc and CombinedAggFunc are how sqlglot parses every
-    # ClickHouse aggregate it has no canonical class for; like Anonymous they
-    # carry the written name in `this`, and their own sql_name() is the class
-    # name ("anonymous_agg_func"), which would match nothing and silently make
-    # every such aggregate carry.
-    if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc, exp.CombinedAggFunc)):
-        return str(node.this).lower()
-    return node.sql_name().lower()
+def measures(node: exp.Func) -> bool:
+    """Whether ``node`` is a measuring aggregate, the function that cuts the
+    value path from its arguments to its result (public for #1100's lineage)."""
+
+    return _measures(node)
 
 
 def _measures(node: exp.Func) -> bool:

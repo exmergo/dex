@@ -39,6 +39,13 @@ engine as an instance**, mix :class:`StoreFactoryContract` in as well. It routes
 against a store built the way dex would build it, and "the suite is green" keeps
 meaning the backend is both correct and constructable rather than only the first.
 
+**Every backend declares how far its spend lock reaches**, as a ``lock_scope``
+class attribute holding a :class:`~.base.LockScope` (``none`` when it has no lock),
+and every tier's contract fails a backend that declares nothing or claims a reach
+with no lock behind it. A backend that passed before the declaration existed
+fails until it adds one line; set ``expected_lock_scope`` on your subclass to hold
+it to the value you mean as well.
+
 **If your backend serves concurrent requests**, mix :class:`SpendLockContract` in
 too. Skipping it costs correctness rather than convenience: without a lock two
 overlapping billed commands are admitted against the same headroom and the
@@ -51,6 +58,11 @@ broken, but a hosted backend wants the lock.
 skipping it costs a sentence on an over-ceiling refusal (how far this
 connector's past estimates ran from what they actually billed) and nothing else,
 so a backend that omits it is complete rather than narrow.
+
+**If your backend can keep the latest mutation score per model**, mix
+:class:`MutationRecordsContract` in. Also optional: without it ``transform test
+--mutate`` records nothing and ``maintain coverage`` reports every model's
+strength as ``missing``, saying why.
 
 This module imports pytest, so it is deliberately not imported by
 ``exmergo_dex_core.storage``: a bare ``import exmergo_dex_core`` must not require
@@ -66,7 +78,7 @@ import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import count
-from typing import Any
+from typing import Any, ClassVar
 from uuid import uuid4
 
 import pytest
@@ -74,7 +86,7 @@ import pytest
 from ..cache import CacheProvenance, Dataset, DexCache
 from ..maintain.drift import AxisResult, DriftFinding, DriftReport
 from ..maintain.snapshot import Snapshot, WarehouseBaseline
-from .base import Document, ExploreStore, SpendLock, StoreContext
+from .base import Document, ExploreStore, LockScope, SpendLock, StoreContext
 
 __all__ = [
     "ExploreStoreContract",
@@ -242,11 +254,60 @@ class ExploreStoreContract(_KeyedContract):
             "a conformance subclass must implement make_store(key) -> Store"
         )
 
+    #: The reach your backend means to declare, when you want the suite to hold
+    #: it to that value as well as to a consistent one. ``None`` checks only
+    #: consistency: a :class:`~.base.LockScope`, and ``none`` exactly when there
+    #: is no ``spend_lock``.
+    expected_lock_scope: ClassVar[LockScope | None] = None
+
     @pytest.fixture
     def store(self, _namespaced_keys: None) -> Any:
         # Depends on the keyspace rather than trusting autouse ordering: this is the
         # fixture whose key must be namespaced, so the dependency is stated.
         return self.store_for("primary")
+
+    # --- lock scope -----------------------------------------------------------
+
+    def test_the_store_declares_its_lock_scope(self, store):
+        """How far the spend lock reaches is the store's claim, and it is owed.
+
+        The cumulative ceiling binds within that reach and no further, so a store
+        that says nothing leaves every caller assuming more than it has, and one
+        that claims a reach with no lock behind it is the guard that looks
+        enforced and is not.
+        """
+
+        declared = getattr(store, "lock_scope", None)
+        assert declared is not None, (
+            f"{type(store).__name__} declares no lock_scope. Add a class attribute "
+            "holding an exmergo_dex_core.storage.LockScope: how far your spend "
+            "lock reaches (none, process, host or shared), since the cumulative "
+            "ceiling binds within that reach and no further"
+        )
+        try:
+            scope = LockScope(declared)
+        except ValueError:
+            pytest.fail(
+                f"{type(store).__name__}.lock_scope is {declared!r}, which is not a "
+                f"LockScope; use one of {', '.join(s.value for s in LockScope)}"
+            )
+        has_lock = callable(getattr(store, "spend_lock", None))
+        if has_lock:
+            assert scope is not LockScope.NONE, (
+                f"{type(store).__name__} has a spend_lock and declares lock_scope "
+                "none; declare how far the lock reaches (process, host or shared)"
+            )
+        else:
+            assert scope is LockScope.NONE, (
+                f"{type(store).__name__} declares lock_scope {scope.value} and has "
+                "no spend_lock, so nothing backs the claim. Declare none, or "
+                "implement SpendLock"
+            )
+        if self.expected_lock_scope is not None:
+            assert scope is LockScope(self.expected_lock_scope), (
+                f"{type(store).__name__} declares lock_scope {scope.value}, and "
+                f"this suite expects {LockScope(self.expected_lock_scope).value}"
+            )
 
     # --- documents ------------------------------------------------------------
 
@@ -569,6 +630,32 @@ class MaintainStoreContract(ExploreStoreContract):
             "Check that make_store(key) actually keys storage"
         )
 
+    def test_an_interrupted_save_leaves_the_previous_snapshot_readable(
+        self, store, monkeypatch
+    ):
+        initial = a_snapshot()
+        store.save_snapshot(initial)
+        assert store.load_snapshot() is not None
+
+        if hasattr(store, "_write_document"):
+            from pathlib import Path
+
+            def failing_replace(self_path, target):
+                raise OSError("simulated interruption during atomic replace")
+
+            monkeypatch.setattr(Path, "replace", failing_replace)
+            with pytest.raises(OSError, match="simulated interruption"):
+                store.save_snapshot(
+                    initial.model_copy(update={"warehouse_from": "interrupted"})
+                )
+
+        loaded = store.load_snapshot()
+        assert loaded is not None, (
+            "an interrupted save must leave the previous snapshot readable"
+        )
+        assert loaded.created_at == initial.created_at
+        assert loaded.warehouse_from == initial.warehouse_from
+
 
 class StoreContract(MaintainStoreContract):
     """The full contract: everything above, plus the transform plan store."""
@@ -660,6 +747,31 @@ class StoreContract(MaintainStoreContract):
             "so losing it re-applies work already written to the dbt project"
         )
 
+    def test_a_recorded_comparison_round_trips(self, store):
+        # How `transform compare` records its verdict (#1049): same id, the
+        # plan's bookkeeping updated, the edits untouched.
+        plan = a_plan("pabc", "2026-07-03T10:00:00+00:00")
+        plan.refactor_models = {"stg_orders": "unattributed"}
+        store.save_plan(plan)
+        plan.comparisons = {
+            "stg_orders": {
+                "status": "equivalent",
+                "reason_code": "equivalent_on_compared_inputs",
+                "compared_at": "2026-07-03T10:15:00+00:00",
+                "input_scope": ["dev.main.orders"],
+            }
+        }
+        store.save_plan(plan)
+        loaded = store.load_plan("pabc")
+        assert loaded.refactor_models == {"stg_orders": "unattributed"}, (
+            "a plan's rewritten models must round-trip: apply and a --for-plan "
+            f"build read them; got {loaded.refactor_models!r}"
+        )
+        assert loaded.comparisons["stg_orders"]["status"] == "equivalent", (
+            "a recorded comparison must round-trip, or apply reports a compared "
+            f"rewrite as not compared; got {loaded.comparisons!r}"
+        )
+
     def test_plan_locators_are_per_plan(self, store):
         first = store.save_plan(a_plan("pone", "2026-07-03T10:00:00+00:00"))
         second = store.save_plan(a_plan("ptwo", "2026-07-03T11:00:00+00:00"))
@@ -709,7 +821,10 @@ class SpendLockContract(_KeyedContract):
     whatever its own substrate offers (an advisory file lock, a transaction, a
     conditional write) and this contract cannot see the difference. That gap is
     real, and it is why the two shipped backends carry cross-process assertions
-    of their own in dex's suite rather than relying on this class.
+    of their own in dex's suite rather than relying on this class. What this
+    contract does hold is the declaration: a store with a lock says how far it
+    reaches (``lock_scope``), and :class:`ExploreStoreContract` holds that claim
+    to having a lock behind it.
     """
 
     #: How long an assertion waits for something it expects to *happen* before
@@ -971,6 +1086,90 @@ class SpendHistoryContract(_KeyedContract):
         assert two.spend_entries() == [], (
             "two keys share the spend ledger, so one tenant's settled history "
             f"would calibrate another tenant's refusal. Got {two.spend_entries()!r}"
+        )
+
+
+class MutationRecordsContract(_KeyedContract):
+    """The optional capability that keeps one mutation score per model (#1281).
+
+    Mix it in alongside the contract for your tier::
+
+        class TestMyStore(MutationRecordsContract, ExploreStoreContract):
+            def make_store(self, key):
+                return MyStore(tenant=key)
+
+    ``transform test --mutate`` saves one record per model after a run that
+    executed mutants, and ``maintain coverage`` reads them all back to say
+    which scores still describe the project. Three properties: a record comes
+    back **as saved**, every key included; a second save for the same
+    ``model_id`` **replaces** the first and leaves other models alone; and two
+    keys do not share records.
+    """
+
+    @staticmethod
+    def _record(model_id: str, score: float) -> dict:
+        return {
+            "model_id": model_id,
+            "model": model_id.rsplit(".", 1)[-1],
+            "score": score,
+            "counts": {"killed": 3, "survived": 1, "not_run": 0},
+            "sql_digest": "a" * 16,
+            "tests_digest": "b" * 16,
+            "recorded_at": "2026-11-15T10:00:00+00:00",
+            "nested": {"incremental": {"score": None}},
+        }
+
+    def test_mutation_record_round_trips_every_key(self):
+        store = self.store_for("mutations")
+        record = self._record("model.shop.fct_orders", 0.75)
+        locator = store.save_mutation_record(dict(record))
+        assert isinstance(locator, str) and locator, (
+            "save_mutation_record must return where the record was written, as "
+            f"a non-empty string. Got {locator!r}"
+        )
+        got = store.load_mutation_records()
+        assert got == {"model.shop.fct_orders": record}, (
+            "load_mutation_records must hand each record back as saved, keyed "
+            f"by its model_id. Got {got!r}"
+        )
+
+    def test_mutation_record_replaces_the_same_model_only(self):
+        store = self.store_for("mutations")
+        store.save_mutation_record(self._record("model.shop.fct_orders", 0.5))
+        store.save_mutation_record(self._record("model.shop.dim_customers", 1.0))
+        store.save_mutation_record(self._record("model.shop.fct_orders", 0.9))
+        got = store.load_mutation_records()
+        assert sorted(got) == ["model.shop.dim_customers", "model.shop.fct_orders"]
+        assert got["model.shop.fct_orders"]["score"] == 0.9, (
+            "a second save for one model must replace its record: coverage "
+            f"reads the current one. Got {got!r}"
+        )
+        assert got["model.shop.dim_customers"]["score"] == 1.0, (
+            "saving one model's record must leave every other model's alone. "
+            f"Got {got!r}"
+        )
+
+    def test_mutation_record_keys_a_versioned_model_apart(self):
+        store = self.store_for("mutations")
+        store.save_mutation_record(self._record("model.shop.dim_teams.v1", 0.1))
+        store.save_mutation_record(self._record("model.shop.dim_teams.v2", 0.2))
+        assert len(store.load_mutation_records()) == 2, (
+            "two versions of one model are two models: each keeps its own record"
+        )
+
+    def test_mutation_records_are_empty_before_any_save(self):
+        store = self.store_for("mutations")
+        assert store.load_mutation_records() == {}, (
+            "load_mutation_records must return an empty dict when nothing was "
+            "saved, not None and not an error"
+        )
+
+    def test_two_keys_do_not_share_mutation_records(self):
+        one, two = self.store_for("tenant-one"), self.store_for("tenant-two")
+        one.save_mutation_record(self._record("model.shop.fct_orders", 0.5))
+        assert two.load_mutation_records() == {}, (
+            "two keys share mutation records, so one project's scores would "
+            "read as another's"
         )
 
 

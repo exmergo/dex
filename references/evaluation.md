@@ -54,6 +54,16 @@ quality (the hard constraints as executable assertions), and uplift versus
 baseline. Three skills share a description budget, so negative cases are
 first-class.
 
+Every one of those triggering cases is written by whoever wrote the
+description it tests, at the same time, and checked with the other skills
+disabled: a structural blind spot a same-author suite cannot see past.
+`evals/corpus/` supplements it with externally authored prompts (ADE-bench
+task text, hand-labeled with the skill each should fire or `none`), run with
+every skill available at once and scored as per-skill precision/recall
+(`python -m evals --corpus evals/corpus/ade_bench_triggering.json`). It never
+gates: a low pass rate is the measurement this corpus exists to produce, not
+a regression to chase away.
+
 ## Tier 3: external benchmarks (published)
 
 Scheduled and cost-capped, not per-commit. Two are published, each with its raw
@@ -72,14 +82,20 @@ Tier 1 always gates (fast, free). Tier 2 gates on release (a safety regression
 blocks regardless of pass-rate). Tier 3 runs on a schedule and pre-release under a
 cost ceiling; a pass-rate or cost/turn regression blocks a release.
 
-Two jobs are deliberately **advisory** rather than blocking, because both track a
+Four jobs are deliberately **advisory** rather than blocking, because each tracks a
 moving upstream and a failure means the world changed rather than that this
-change broke something. `sqlglot-canary` runs the guards and the safety spine
-against the newest sqlglot, above the declared ceiling, so raising that ceiling is
-a decision taken on evidence. `mermaid-syntax` renders `explore diagram` output
-and parses it with the real Mermaid package from npm.
+change broke something. `sqlglot-canary` runs the suite, guards and safety spine
+included, against the newest sqlglot, above the declared ceiling, so raising that
+ceiling is a decision taken on evidence. `duckdb-canary` does the same for DuckDB,
+whose 2.0 changed the Python client's relation API underneath an engine that had
+declared no ceiling (#797), and `duckdb-1x` keeps the 1.5 floor tested now that
+the lock is on 2.x. They run weekly on every supported Python rather than
+per pull request (`.github/workflows/upstream-deps-canaries.yml`): the question they
+answer is about an upstream release, and a week is soon enough to learn it.
+The Mermaid steps of `docs-checks` render `explore diagram` output and parse it
+with the real Mermaid package from npm.
 
-The second one is worth explaining, because it is the one place CI reaches outside
+The last one is worth explaining, because it is the one place CI reaches outside
 Python. dex emits Mermaid text and never renders it, so no declared dependency
 pins the syntax dialect the renderer has to stay compatible with: that contract is
 with a parser living in whatever tool a reader opens the diagram in. Holding it

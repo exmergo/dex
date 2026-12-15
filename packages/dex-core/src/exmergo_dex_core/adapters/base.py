@@ -18,16 +18,17 @@ caps and truncates them before the envelope.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from math import ceil
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from ..envelope import Paradigm
-from ..errors import WarehouseQueryError
+from ..errors import StatementStage, WarehouseQueryError
+from ..value_mask import mask_values
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class ObjectMeta:
     row_count: int | None
     byte_size: int | None
     column_count: int
+    database: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,11 @@ class ColumnMeta:
     data_type: str
     nullable: bool
     ordinal: int
+    # A connector can mark an extension type as not safely groupable.  It remains
+    # part of the reported schema, but refactor comparison stops before running.
+    groupable: bool = True
+    # A connector may require a stable representation for exact comparison.
+    comparison_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +86,11 @@ class ColumnAggregate:
     min_value: object | None
     max_value: object | None
     distinct_count_exact: bool = False
+    #: The adapter can count this column and has no count for it, as on a Postgres
+    #: view or a table nobody has analyzed, where counts come from the catalog, so
+    #: the engine may measure it with an exact scan. No count without this flag
+    #: means the adapter skips the column's type or read no rows: nothing is sent.
+    distinct_count_missing: bool = False
     #: Value-shape statistics, computed only for columns the engine requested via
     #: ``shape_stats`` (name-flagged generic-name columns). Numeric fractions and
     #: averages derived in-engine from regex predicates inside aggregates; never
@@ -87,11 +99,15 @@ class ColumnAggregate:
     upper_vocab_fraction: float | None = None
     person_shape_fraction: float | None = None
     avg_token_count: float | None = None
+    #: Fraction of non-null values ending in an organization suffix ("Acme Inc",
+    #: "Stability AI", "Bell Labs"), the evidence that a ``*_name`` column holds
+    #: organizations rather than people (#647).
+    org_suffix_fraction: float | None = None
     #: Declared-type-vs-content statistics, computed only for columns the
     #: engine requested via ``type_stats`` (non-PII string/integer columns).
-    #: Fractions and (for epoch) an exact min/max used only to translate into
-    #: a calendar date; never a raw value. ``None`` means not computed (not
-    #: requested, ineligible type, or the dialect could not).
+    #: Fractions, and for epoch the min and max of the values inside the
+    #: epoch window. ``None`` means not computed (not requested, ineligible
+    #: type, or the dialect could not).
     numeric_string_fraction: float | None = None
     integer_string_fraction: float | None = None
     iso_date_fraction: float | None = None
@@ -113,9 +129,10 @@ class ColumnAggregate:
     #: engine requested via ``key_shape_stats`` (non-PII string columns).
     #: The numeric bucket reuses ``numeric_string_fraction`` above unchanged;
     #: ``hex_string_fraction`` explicitly excludes anything numeric already
-    #: claimed, so the two never double-count the same value. ``None`` means
-    #: not computed (not requested, ineligible type, or the dialect could
-    #: not).
+    #: claimed, so the two never double-count the same value, and counts only
+    #: values at or above the hex length floor (see ``HEX_PATTERN``). ``None``
+    #: means not computed (not requested, ineligible type, or the dialect
+    #: could not).
     uuid_string_fraction: float | None = None
     hex_string_fraction: float | None = None
     hex_string_min_length: int | None = None
@@ -173,6 +190,23 @@ VALUE_DOMAIN_MIN_ROWS = ceil(1 / VALUE_DOMAIN_MAX_FRACTION)
 
 
 @dataclass(frozen=True)
+class TableProbe:
+    """What one consolidated drift statement measured on one table (#275).
+
+    The same numbers :meth:`Adapter.exact_distinct_counts`,
+    :meth:`Adapter.distinct_combination_counts` and
+    :meth:`Adapter.column_aggregates` return, read from a single statement so a
+    connector that bills a per-statement minimum pays it once per table rather
+    than once per probe. ``aggregates`` is ``None`` when the statement carried
+    no null survey, so the caller runs that survey on its own as before.
+    """
+
+    distinct: dict[str, int]
+    combinations: dict[tuple[str, ...], int]
+    aggregates: list[ColumnAggregate] | None
+
+
+@dataclass(frozen=True)
 class QueryResult:
     """The result of one firewall-approved agent query, columnar.
 
@@ -208,6 +242,67 @@ def scope_within(scope: str, committed: list[str]) -> bool:
         entry == c.strip().lower() or entry.startswith(c.strip().lower() + ".")
         for c in committed
     )
+
+
+def dev_target_entries(
+    scope: str | Sequence[str] | None, normalize: Callable[[str], str] = str
+) -> tuple[str, ...] | None:
+    """The dev namespaces one command reads, each spelled by ``normalize``.
+
+    The dev namespace itself, plus any namespace dbt derives from it for this
+    target (``<dev schema>_<custom>``, where a package or a folder sets
+    ``+schema``), which a verified build judges as its own output too (#1155).
+    ``None`` for no entry at all, so a command that reads nothing compares equal
+    however it was cleared.
+    """
+
+    if not scope:
+        return None
+    items = [scope] if isinstance(scope, str) else list(scope)
+    entries = tuple(
+        dict.fromkeys(
+            normalize(item.strip()) for item in items if item and item.strip()
+        )
+    )
+    return entries or None
+
+
+def with_dev_target(
+    scopes: list[str],
+    dev_target: str | Sequence[str] | None,
+    exists: Callable[[str], bool],
+) -> list[str]:
+    """The resolved source scope, plus the dev namespace when this command reads it.
+
+    The dev namespace is where dbt writes, and every command refuses it as a
+    source except a build judging its own output (see ``read_dev_target`` on
+    the adapters). It is held apart from the committed allowlist because it
+    obeys different rules, and this is where they are applied:
+
+    - **Absent reads as empty.** dbt creates the namespace on a first build, so
+      before that build there is nothing to read and nothing wrong. A committed
+      entry that names nothing is still refused, by the resolution that
+      produced ``scopes``; only this one entry is lenient.
+    - **Folded after ``--scope``.** ``scopes`` has already been narrowed, so the
+      flag can neither reach the dev namespace nor drop it from the build that
+      is judging it.
+    - **Never twice.** An allowlist that already covers it (a whole database,
+      or an empty allowlist resolved to everything) reads it once.
+
+    ``exists`` is the connector's free existence check, asked only when the
+    namespace is not already covered, with the entry spelled as the adapter
+    normalized it.
+    """
+
+    entries = [dev_target] if isinstance(dev_target, str) else list(dev_target or ())
+    added = [
+        entry
+        for entry in entries
+        if entry and not scope_within(entry, scopes) and exists(entry)
+    ]
+    if not added:
+        return scopes
+    return sorted({*scopes, *added})
 
 
 SUGGESTION_CAP = 12
@@ -250,25 +345,44 @@ def blame(origin: str, error: type[Exception]):
 _SERVER_DETAIL_CAP = 400
 
 
-def warehouse_refusal(message: str, *, code: str | None = None) -> WarehouseQueryError:
+def warehouse_refusal(
+    message: str,
+    *,
+    code: str | None = None,
+    stage: StatementStage | None = None,
+) -> WarehouseQueryError:
     """The typed error for one server-side statement failure.
 
     Every adapter funnels through here so the envelope reads the same whichever
     warehouse said no, and so the server's words get the same trim: first line
     only (drivers append the statement, a caret diagram, or their whole error
-    payload after it) and capped. ``code`` is the connector's own error code
-    where it has one, which is what a caller looking the failure up needs.
+    payload after it), the data value a conversion failure quotes masked (see
+    :mod:`~exmergo_dex_core.value_mask`), and capped. ``code`` is the
+    connector's own error code where it has one, which is what a caller looking
+    the failure up needs.
+
+    ``stage`` is which door the refusal came through, for an adapter that can
+    tell (see :class:`~exmergo_dex_core.errors.StatementStage`). It is kept as a
+    field rather than appended to the text the way ``code`` is, because a host
+    branches on it, and a value a host has to parse back out of prose is not one
+    it can rely on.
     """
 
-    first = next((ln.strip() for ln in message.splitlines() if ln.strip()), "")
+    # Masked whole, before the first line is taken and before the cap: a value
+    # can span a line break (#1412), and a cap that cut through it would leave
+    # it without the closing quote the mask reads its end from (#1070).
+    masked = mask_values(message)
+    first = next((ln.strip() for ln in masked.splitlines() if ln.strip()), "")
     detail = first or "the server gave no message"
     if len(detail) > _SERVER_DETAIL_CAP:
         detail = detail[:_SERVER_DETAIL_CAP].rstrip() + "..."
-    return WarehouseQueryError(f"{detail} [{code}]" if code else detail)
+    return WarehouseQueryError(f"{detail} [{code}]" if code else detail, stage=stage)
 
 
 def json_safe(value: object | None) -> object | None:
-    """Coerce a connector scalar to a JSON-serializable primitive for the envelope."""
+    """Coerce a connector scalar or collection to a JSON-serializable primitive
+    for the envelope.
+    """
 
     if value is None or isinstance(value, (int, float, bool, str)):
         return value
@@ -276,7 +390,41 @@ def json_safe(value: object | None) -> object | None:
         return float(value)
     if isinstance(value, (date, datetime, time)):
         return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if hasattr(value, "tolist") and callable(value.tolist):
+        return json_safe(value.tolist())
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
     return str(value)
+
+
+def clip_cell_value(value: Any, max_chars: int) -> tuple[Any, bool]:
+    """Truncate strings in scalar or nested collection cells to max_chars."""
+
+    if isinstance(value, str):
+        if len(value) > max_chars:
+            return value[:max_chars] + "...", True
+        return value, False
+    if isinstance(value, list):
+        clipped = False
+        new_list = []
+        for item in value:
+            new_item, item_clipped = clip_cell_value(item, max_chars)
+            new_list.append(new_item)
+            if item_clipped:
+                clipped = True
+        return new_list, clipped
+    if isinstance(value, dict):
+        clipped = False
+        new_dict = {}
+        for k, v in value.items():
+            new_v, item_clipped = clip_cell_value(v, max_chars)
+            new_dict[k] = new_v
+            if item_clipped:
+                clipped = True
+        return new_dict, clipped
+    return value, False
 
 
 # Substring hints for arbitrary binary-blob column types across dialects
@@ -313,13 +461,27 @@ def distinct_combination_sql(
     calling adapter, which also guards the result as a read-only SELECT.
     """
 
-    parts = [
+    parts = distinct_combination_parts(table_sql, combinations, quote_ident)
+    return f"SELECT {', '.join(parts)}"
+
+
+def distinct_combination_parts(
+    table_sql: str,
+    combinations: list[list[str]],
+    quote_ident: Callable[[str], str],
+    *,
+    alias: str = "d",
+) -> list[str]:
+    """The scalar subqueries :func:`distinct_combination_sql` selects, one per
+    combination and read back by ``{alias}_{i}``, for a caller folding them into
+    a statement of its own."""
+
+    return [
         "(SELECT COUNT(*) FROM (SELECT DISTINCT "  # noqa: S608
         + ", ".join(quote_ident(name) for name in combo)
-        + f" FROM {table_sql}) AS q_{i}) AS d_{i}"
+        + f" FROM {table_sql}) AS q_{i}) AS {alias}_{i}"
         for i, combo in enumerate(combinations)
     ]
-    return f"SELECT {', '.join(parts)}"
 
 
 COMPOSITE_PROBE_SKIPPED_NOTE = (
@@ -393,15 +555,38 @@ def affordable_combinations(
 # misread multi-word labels ("Australian Grand Prix") as person-shaped.
 UPPER_VOCAB_PATTERN = "^[A-Z]+([ -][A-Z]+)*$"
 PERSON_SHAPE_PATTERN = "^[A-Z][a-z]+ [A-Z][a-z]+$"
+# ORG_SUFFIX: a value whose last token is a legal-entity or organization suffix
+# ("Acme Inc.", "Acme, LLC", "Stability AI", "Bell Labs"), the signature of an
+# organization name rather than a person's (#647). The suffix must stand as its
+# own token (after the start, a space or a comma), so "Kain" or "Collabs" do not
+# match, and the list is case-exact, since "Ai" or "Lab" as a person's surname
+# would read as a person-shaped value first. Anchored at both ends, with `[.]`
+# rather than an escaped dot, so it reads the same under full-match engines and
+# string literals that consume backslashes.
+ORG_SUFFIX_PATTERN = (
+    "^(.*[ ,])?(Inc|INC|LLC|L[.]L[.]C|Ltd|LTD|Limited|Corp|CORP|Corporation|"
+    "GmbH|PLC|plc|LLP|AI|Lab|Labs|Group|Holdings|Technologies|Foundation|"
+    "Institute|University)[.]?$"
+)
+
+
+#: The one and zero every fraction builder averages over. A dialect that types
+#: ``1.0`` as an exact decimal and keeps its scale through ``AVG`` (Trino reads
+#: it as ``decimal(2,1)``, so a fraction of 1/3 comes back as 0.3) passes double
+#: literals instead through each builder's ``fraction_literals`` keyword.
+DEFAULT_FRACTION_LITERALS = ("1.0", "0.0")
 
 
 def shape_stat_expressions(
     qcol: str,
     i: int,
     regexp_predicate: Callable[[str, str], str],
+    *,
+    fraction_literals: tuple[str, str] = DEFAULT_FRACTION_LITERALS,
 ) -> list[str]:
-    """The three value-shape aggregate expressions for one column, read back by
-    aliases ``su_{i}`` / ``sp_{i}`` / ``st_{i}``.
+    """The four value-shape aggregate expressions for one column, read back by
+    aliases ``su_{i}`` / ``sp_{i}`` / ``st_{i}`` / ``so_{i}`` (see
+    :func:`shape_aggregate_kwargs`).
 
     Results are numeric fractions and an average token count, never values. The
     CASE has no ELSE so a NULL input yields NULL, which AVG skips: nulls never
@@ -410,19 +595,40 @@ def shape_stat_expressions(
     dialect's full-match predicate (anchors ride in the pattern).
     """
 
-    def fraction(pattern: str, alias: str) -> str:
-        predicate = regexp_predicate(qcol, pattern)
+    one, zero = fraction_literals
+
+    def fraction(predicate: str, alias: str) -> str:
         return (
-            f"AVG(CASE WHEN {predicate} THEN 1.0 "
-            f"WHEN {qcol} IS NOT NULL THEN 0.0 END) AS {alias}"
+            f"AVG(CASE WHEN {predicate} THEN {one} "
+            f"WHEN {qcol} IS NOT NULL THEN {zero} END) AS {alias}"
         )
 
+    org = regexp_predicate(qcol, ORG_SUFFIX_PATTERN)
+    # "Bell Labs" and "Globex Corp" are two capitalized words too: a value that
+    # ends in an organization suffix is not counted as person-shaped (#647).
+    person = f"({regexp_predicate(qcol, PERSON_SHAPE_PATTERN)}) AND NOT ({org})"
     token_count = f"LENGTH({qcol}) - LENGTH(REPLACE({qcol}, ' ', '')) + 1"
     return [
-        fraction(UPPER_VOCAB_PATTERN, f"su_{i}"),
-        fraction(PERSON_SHAPE_PATTERN, f"sp_{i}"),
+        fraction(regexp_predicate(qcol, UPPER_VOCAB_PATTERN), f"su_{i}"),
+        fraction(person, f"sp_{i}"),
         f"AVG({token_count}) AS st_{i}",
+        fraction(org, f"so_{i}"),
     ]
+
+
+def shape_aggregate_kwargs(
+    values: dict[str, object], i: int, wanted: bool
+) -> dict[str, float | None]:
+    """The value-shape fields of a :class:`ColumnAggregate`, read back from the
+    aliases :func:`shape_stat_expressions` wrote, so every adapter reads the same
+    statistics under the same names."""
+
+    return {
+        "upper_vocab_fraction": shape_stat_value(values, f"su_{i}", wanted),
+        "person_shape_fraction": shape_stat_value(values, f"sp_{i}", wanted),
+        "avg_token_count": shape_stat_value(values, f"st_{i}", wanted),
+        "org_suffix_fraction": shape_stat_value(values, f"so_{i}", wanted),
+    }
 
 
 def shape_stat_value(
@@ -533,15 +739,19 @@ UUID_PATTERN = (
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-# Charset-only: length is measured separately (MIN/MAX in
-# key_shape_expressions), not baked into the pattern, since a real hash
-# column is fixed-length but this predicate must still catch a *mixed*-length
-# hex column so there is something to report on.
-HEX_PATTERN = r"^[0-9a-fA-F]+$"
-
-# Friendly names for the hash lengths this shape recurs as in practice;
-# anything else is reported by its bare length instead of guessing further.
-_HEX_LENGTH_NAMES = {32: "md5", 40: "sha1", 64: "sha256"}
+# A length floor and no ceiling. The floor keeps ordinary short codes out of
+# the bucket: below 8 characters a code is spelt in the hex alphabet by chance
+# often enough to clear the minority share in
+# `explore.profile._HETEROGENEOUS_KEY_MIN_SHARE` on its own. A random
+# two-letter code is 5.3% of the time, and AD, BE, CA and twelve more put the
+# ISO country codes at 11%. At 8 characters the chance for letters and digits
+# drawn evenly is 0.15%, and 8 characters (32 bits) is the shortest hex
+# identifier in common use. Lower the floor or the share and recheck the
+# other. No ceiling, because a real hash column is fixed-length but this
+# predicate must still catch a *mixed*-length hex column so there is
+# something to report on; the length itself is measured separately (MIN/MAX
+# in key_shape_expressions).
+HEX_PATTERN = r"^[0-9a-fA-F]{8,}$"
 
 # What a shape-gated CAST reads on every row the shape predicate rejects, so
 # the cast's argument is digit-only for the whole column and the cast is total
@@ -573,6 +783,7 @@ def type_contradiction_expressions(
     regexp_predicate: Callable[[str, str], str],
     bigint_type: str,
     substring_expr: Callable[[str, int, int], str] = default_substring_expr,
+    fraction_literals: tuple[str, str] = DEFAULT_FRACTION_LITERALS,
 ) -> list[str]:
     """Declared-type-vs-content aggregate expressions for one column.
 
@@ -602,17 +813,19 @@ def type_contradiction_expressions(
     the CASE-returns-NULL trick belongs: it carries a string, so it can raise
     nothing.
 
-    Only fractions and translated-to-date integers (read back and converted to
-    a calendar date by the caller) ever leave the engine through this path.
+    Only fractions and epoch bound integers ever leave the adapter through
+    this path.
     ``qcol`` must already be quoted/escaped by the calling adapter. Returns
     ``[]`` for a column that is neither string- nor integer-typed (nothing to
     check).
     """
 
+    one, zero = fraction_literals
+
     def fraction(value_expr: str, condition: str, alias: str) -> str:
         return (
-            f"AVG(CASE WHEN {condition} THEN 1.0 "
-            f"WHEN {value_expr} IS NOT NULL THEN 0.0 END) AS {alias}"
+            f"AVG(CASE WHEN {condition} THEN {one} "
+            f"WHEN {value_expr} IS NOT NULL THEN {zero} END) AS {alias}"
         )
 
     def plain_fraction(pattern: str, alias: str) -> str:
@@ -719,7 +932,11 @@ def type_contradiction_aggregate_kwargs(
 
 
 def key_shape_expressions(
-    qcol: str, i: int, regexp_predicate: Callable[[str, str], str]
+    qcol: str,
+    i: int,
+    regexp_predicate: Callable[[str, str], str],
+    *,
+    fraction_literals: tuple[str, str] = DEFAULT_FRACTION_LITERALS,
 ) -> list[str]:
     """Heterogeneous-key-shape aggregate expressions for one column.
 
@@ -728,22 +945,30 @@ def key_shape_expressions(
     numeric pattern already claimed (a pure-digit string like ``"123456"``
     is valid input to a hex-charset pattern too), which is what keeps
     ``numeric_string_fraction`` directly reusable here unchanged and keeps
-    the two buckets from double-counting the same value. Plain boolean
-    predicates ANDed together cast nothing, so the total-CAST discipline
-    ``type_contradiction_expressions`` has to keep does not apply here and
-    nothing in these expressions can raise on any dialect, whatever it
-    chooses to evaluate. ``qcol`` must already be quoted/escaped by the
+    the two buckets from double-counting the same value.
+
+    A hex-alphabet value shorter than the floor in ``HEX_PATTERN`` lands in
+    other rather than hex, so the floor can relabel a short hex population but
+    never takes it out of the note: mixed with numeric ids, it is still
+    reported, as numeric plus other. What the floor removes is a short code
+    split across hex and other by its spelling alone.
+
+    Plain boolean predicates ANDed together cast nothing, so the total-CAST
+    discipline ``type_contradiction_expressions`` has to keep does not apply
+    here and nothing in these expressions can raise on any dialect, whatever
+    it chooses to evaluate. ``qcol`` must already be quoted/escaped by the
     calling adapter.
     """
 
+    one, zero = fraction_literals
     numeric_pred = regexp_predicate(qcol, NUMERIC_PATTERN)
     hex_pred = regexp_predicate(qcol, HEX_PATTERN)
     hex_not_numeric = f"({hex_pred} AND NOT {numeric_pred})"
     return [
-        f"AVG(CASE WHEN {regexp_predicate(qcol, UUID_PATTERN)} THEN 1.0 "
-        f"WHEN {qcol} IS NOT NULL THEN 0.0 END) AS ks_uuid_{i}",
-        f"AVG(CASE WHEN {hex_not_numeric} THEN 1.0 "
-        f"WHEN {qcol} IS NOT NULL THEN 0.0 END) AS ks_hex_{i}",
+        f"AVG(CASE WHEN {regexp_predicate(qcol, UUID_PATTERN)} THEN {one} "
+        f"WHEN {qcol} IS NOT NULL THEN {zero} END) AS ks_uuid_{i}",
+        f"AVG(CASE WHEN {hex_not_numeric} THEN {one} "
+        f"WHEN {qcol} IS NOT NULL THEN {zero} END) AS ks_hex_{i}",
         f"MIN(CASE WHEN {hex_not_numeric} THEN LENGTH({qcol}) END) AS ks_hexmn_{i}",
         f"MAX(CASE WHEN {hex_not_numeric} THEN LENGTH({qcol}) END) AS ks_hexmx_{i}",
     ]
@@ -776,7 +1001,11 @@ _TEMPORAL_UNIT_ALIAS = {"day": "d", "month": "m", "hour": "h"}
 
 
 def temporal_alignment_expressions(
-    qcol: str, i: int, date_trunc: Callable[[str, str], str]
+    qcol: str,
+    i: int,
+    date_trunc: Callable[[str, str], str],
+    *,
+    fraction_literals: tuple[str, str] = DEFAULT_FRACTION_LITERALS,
 ) -> list[str]:
     """Fraction of non-null values that are already truncated to day/month --
     the evidence `explore.profile._temporal_granularity` decides the
@@ -784,10 +1013,12 @@ def temporal_alignment_expressions(
     midnight is day-aligned; one whose values are all the 1st of the month
     is also month-aligned."""
 
+    one, zero = fraction_literals
+
     def fraction(condition: str, alias: str) -> str:
         return (
-            f"AVG(CASE WHEN {condition} THEN 1.0 "
-            f"WHEN {qcol} IS NOT NULL THEN 0.0 END) AS {alias}"
+            f"AVG(CASE WHEN {condition} THEN {one} "
+            f"WHEN {qcol} IS NOT NULL THEN {zero} END) AS {alias}"
         )
 
     return [
@@ -898,6 +1129,81 @@ class Adapter(Protocol):
     Connection state lives inside the adapter instance (class DI): it holds the
     open handle and the raw-data access, so nothing leaks past the engine. The
     agent only ever sees the sanitized envelope.
+
+    Optional methods, found with ``getattr`` rather than declared here so a
+    host-supplied adapter that has not grown them still satisfies the protocol:
+
+    - ``forget_metadata()``: an adapter that caches what it listed (scope
+      resolution, the object inventory, catalog row counts) for the length of a
+      command must implement it. A build calls it once dbt has written, because
+      that is the one point mid-command where the warehouse changes under the
+      adapter, and a verdict on what dbt wrote must not rest on what was listed
+      before it ran.
+    - ``read_dev_target(scope)``: also read the namespace this command's own
+      build writes into (``None`` stops), applied through
+      :func:`with_dev_target`. The engine's adapter funnel sets it per command.
+    - ``table_probe_sql(identifier, *, distinct, combinations, null_columns)``
+      and ``table_probe(...)`` with the same arguments: the drift probes one
+      table needs (exact distinct counts, distinct combinations, a null survey)
+      as one statement, priced and run, returning :class:`TableProbe`. Worth
+      implementing where the warehouse bills a per-statement minimum, which
+      separate probes over one table each pay (#275). Both return ``None``
+      where the table cannot be probed in one statement; the caller then issues
+      the separate probes exactly as it would without the pair.
+    - ``describe_query(sql)``: output columns of one SELECT, in order, without
+      reading any row. Returns a list of :class:`ColumnMeta`. Reading a query's
+      output schema is metadata, and ``DESCRIBE`` is not a SELECT
+      ``run_query`` can re-assert, so it stays on the adapter. An adapter
+      without it reports a refactor comparison as
+      ``comparison_unsupported_on_connector``.
+    - ``describe_query_free``: ``False`` where ``describe_query`` runs on paid
+      compute (it can start a stopped warehouse), so a comparison prices first.
+      Absent reads as free.
+    - ``table_columns(identifier)``: one object's columns, as
+      ``table_metadata`` returns them, without the exact row count. An adapter
+      whose ``table_metadata`` runs a ``COUNT(*)`` (DuckDB) offers it, so a
+      caller that needs only names and types does not scan the relation.
+      Absent, ``table_metadata`` answers from metadata alone.
+    - ``column_schema(identifier)``: one relation's column tree as the
+      connector's dbt adapter builds its columns from it (a list of
+      ``{name, type, mode, fields}`` dicts), from free metadata. Planning hands
+      it to dbt's column class when a compile-time macro calls
+      ``adapter.get_columns_in_relation`` (#1154), so a nested type renders as
+      dbt renders it. Absent, the macro gets ``table_metadata``'s names and
+      types, which is exact for every connector whose dbt columns are flat.
+    - ``in_scope(namespace)``: whether a dotted namespace lies inside the
+      scope this command examined (issue #984). Tells carry-forward whether
+      an object missing from this run's inventory was looked for and is gone
+      from the warehouse (dropped), versus lived outside a narrowed ``--scope``
+      or allowlist and must be carried forward untouched (#111, #149).
+    - ``size_estimate(byte_sizes)``: one statement scanning tables of these
+      byte sizes, in the paradigm's unit, with none of this command's own
+      overhead (#1462). How a plan prices a generated test per production run
+      from catalog sizes alone. Absent, the test's estimate is unknown
+      (``no_size_estimator``); DuckDB's is ``0.0``, since nothing bills.
+    - ``catalog_meta(identifier)``: one relation's :class:`ObjectMeta` from the
+      catalog, reading no row, raising ``LookupError`` where there is none.
+      Offered where ``table_metadata`` counts rows (DuckDB); absent,
+      ``table_metadata`` answers it.
+    - ``catalog_read_billed()``: ``True`` where reading a relation's catalog
+      metadata bills (Redshift Serverless wakes its workgroup, with a 60-second
+      minimum), so a plan reports a production size as unknown rather than
+      spend unasked. Absent reads as free.
+    - ``metadata_probe_estimate(*, serverless)``: a static method, read off
+      the class with no connection: what one ``metadata`` probe of an observed
+      source (one relation's catalog entry, no row) costs per tick, in the
+      paradigm's unit (#1724). ``0.0`` only where the connector's catalog read
+      is free; ``serverless`` says whether the deployment is a serverless one,
+      where a catalog query is billed activity. Absent, a plan reports the
+      rung's cost as unknown (``rung_cost_unknown``), never as zero.
+    - ``last_modified(identifier)``: when the relation's data last changed,
+      read from catalog metadata a ``metadata`` probe reads (#1729), a
+      timezone-aware ``datetime``, or ``None`` where the catalog keeps none for
+      it; ``LookupError`` where there is no such relation. Offered only where
+      the read bills nothing and reads no row (BigQuery's ``tables.get``).
+      Absent, a source observation sensor reads a ``metadata`` probe through
+      the ``scan`` statement on a connector that bills nothing, and records it
+      ``unchecked`` (``metadata_unavailable``) on one that bills.
     """
 
     #: Stable connector name, e.g. "duckdb", "snowflake".
@@ -952,9 +1258,10 @@ class Adapter(Protocol):
         self, identifier: str, columns: list[str]
     ) -> dict[str, int]:
         """Exact ``COUNT(DISTINCT)`` for the named columns, batched into as few
-        statements as possible. The engine calls this only for columns whose
-        approximate distinct landed within noise of the non-null count, so the
-        spend is bounded and deliberate; a metered adapter never self-escalates."""
+        statements as possible. ``explore profile`` calls this only for columns
+        whose approximate distinct landed within noise of the non-null count or
+        that set ``distinct_count_missing``, so the spend is bounded and
+        deliberate; a metered adapter never self-escalates."""
         ...
 
     def distinct_combination_counts(

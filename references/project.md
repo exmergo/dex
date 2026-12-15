@@ -370,6 +370,13 @@ leaving it out, because each entry then claims a column is unique on its own, wh
 is a stronger claim than the one you made and the one that gets acted on. The
 conformance suite checks both shapes.
 
+`model_declarations` is optional in the same spirit. It maps a model to what its
+own declaration says (grain, population, and each column's role, unit,
+additivity and `references`), and `explore --use-project` reports it on the
+relation the model builds and turns each `references` into a declared join. A
+format with no declarations leaves it empty, and exploration then reports
+nothing rather than a guessed declaration.
+
 ## What reconcile writes into a declaration
 
 Your file is one a person wrote and nothing regenerates, so dex splices it: the bytes
@@ -379,11 +386,17 @@ reads is the size of the change rather than the size of the file.
 
 | finding | what lands |
 |---|---|
-| `column_added` | a column entry at the end of the model's `columns:`, carrying `meta.contains_pii` and the category when the name scores as PII |
+| `column_added` | a column entry at the end of the model's `columns:`, carrying `config.meta.contains_pii` and the category when the name scores as PII |
 | `column_dropped` | the column's entry, removed with the lines that only described it |
 | `nullability_changed` | `not_null` added or removed on that column, in whichever direction the source moved |
 | `column_retyped` | nothing, and a proposal saying why |
 | `key_lost_uniqueness` | `unique` added to that column, subject to the declared-grain check below |
+
+A test added to a column that already has a list joins that list under the key it
+already uses, so an entry never gains both `tests` and `data_tests`, which dbt
+refuses to parse. A column with no list gets one under the spelling most of the
+file already uses, and under `data_tests`, dbt's current key, when the file has no
+precedent.
 
 **A retype is the one dex declines, and the reason is worth stating.** Nothing dex
 authors declares a type, and the type it holds is the connector's own spelling rather
@@ -407,11 +420,15 @@ takes its indent from the entries already there rather than from a convention, a
 model declaring no columns is declined instead of being given a `columns:` block it
 never had. A `tests` list stays flow if it was flow and block if it was block, the
 file's own choice between `tests` and `data_tests` is kept, and removing the last
-test removes the key rather than leaving an empty list. A test written as a mapping
+test removes the key rather than leaving an empty list. A dropped column takes the
+comment lines written directly above it at its own indent, since those describe
+it; a comment set apart by a blank line is a header for what follows and stays.
+A blank line between two entries stays wherever the edit happens beside it. A test written as a mapping
 is counted and never rewritten, so a configured `accepted_values` survives an edit to
 the plain names beside it. A file dex cannot span safely, one indented with tabs, one
 holding several YAML documents, or one using anchors and aliases, is declined by name
-rather than spliced at an offset nobody chose. Every result is re-parsed and compared
+rather than spliced at an offset nobody chose. Anchors and aliases are read from the
+YAML parse, so `*emphasis*` in a comment or a description is not one. Every result is re-parsed and compared
 against what the edit intended before it can reach the plan store.
 
 **A table that drifted on two axes arrives as one edit.** Schema drift and a lost
@@ -420,6 +437,60 @@ same content hash, so the second would overwrite the first and the change a revi
 approved would not be the change that got written. Everything folds into one edit per
 path, and an edit that would have reproduced the file you already have is dropped
 rather than offered.
+
+**Where a dbt model is declared is read, not assumed.** For the shipped dbt format,
+`edit_path` answers with the file that already declares `stg_<table>` (a shared
+`_staging.yml` included) and the folder that already holds its SQL, using the same
+lookup `transform place` and model declarations use. The
+`models/staging/stg_<table>.<suffix>` convention answers only for a model the project
+does not have yet. A drift finding for a table already named `stg_orders` resolves
+`stg_orders.yml`, not `stg_stg_orders.yml`; reconcile can therefore see an existing
+`unique` test instead of advising the user to add it again. A lost key on a relation the
+project builds as a model (a mart, or any model outside `models/staging/`) resolves that
+model, since dbt names a model's relation after its file, and the `unique` test edit lands
+in the YAML that declares it. A relation the project also declares as a source table (its
+`identifier`, else its `name`) keeps the staging convention, because a bare name cannot say
+which of the two the finding is about. When the key already has a `unique` test, the
+proposal names it as the test that fails on the duplicates where the finding is on the model's
+own relation and the test is a plain `unique` (unless the duplicates are NULL keys, which dbt's
+`unique` ignores), and otherwise says the test is already declared, since a source's drift or
+a `where` filter can leave it passing. Reconcile and declarations
+agree on where a model lives, and a re-scaffold that would land beside a model the
+project keeps elsewhere is refused as misplaced rather than written as a second copy.
+
+## Declaring what a model means
+
+Separate from the format declarations above, which say where a format's files live,
+a **model declaration** says what one model means: what one row is (`grain`), which
+rows are in (`population`), what each column is (`role`, `null_rule`, `aggregation`,
+`additivity`, `unit`, `references`), and the decisions it rests on (`assumptions`,
+each with its `evidence`). It is authored beside the edits in the plan payload:
+
+```json
+{"edits": [...],
+ "declarations": [{"model": "fct_orders", "grain": ["order_id"], "columns": {...},
+                   "assumptions": [{"decision": "...", "chosen": "...",
+                                    "evidence": "precedent"}]}]}
+```
+
+`transform plan` and `semantic define|update|plan` accept it; a command that does
+not (`transform rename`, `transform remove`) refuses a payload carrying it rather
+than dropping it. dex renders each declaration into the model's existing YAML entry
+with the splice primitives above, writing dbt's own constructs where they exist
+(`description`, `unique`/`not_null`/`relationships` tests, each naming the claim it
+checks at `config.meta.dex.claim`) and `config.meta.dex` for the rest, and creates an
+entry beside the model's SQL only when there is none.
+The same splice writes the PII stamps of a model the plan creates
+(`config.meta.contains_pii` and `pii_category`, with or without a declaration),
+reported under `data.pii_metadata`; the rule is in
+[`pii-policy.md`](pii-policy.md#pii-metadata-on-authored-models). A
+malformed declaration is refused with the fix named; missing intent is a warning,
+never a refusal. A plan carrying declarations or `schema_yml` edits is parsed by
+dbt before it is stored, and the plan, apply and build envelopes report the declared
+assumptions under `data.decisions`.
+
+Every field, its allowed values, and what it renders into:
+[`skills/transform/references/declarations.md`](../skills/transform/references/declarations.md).
 
 ## The one rule that is not visible in the signatures
 
@@ -467,6 +538,122 @@ class MyProject:
 deliberate: it is already what `definitions()` returns and already what every
 consumer reads, so a second format reuses the vocabulary rather than introducing a
 parallel one that has to be mapped at every call site.
+
+Physical relations go in two maps. `model_relations` holds what the project
+builds, keyed by the name a finding should carry, one entry per relation; `maintain
+verify` checks every key there as a built model, so a relation the project only
+reads belongs in `source_relations` instead. The dbt format keys a versioned model
+as `<name>.v<N>`, one entry per version, and a source as `source_name.table`.
+
+### Naming a node
+
+Those keys are the node id, and every format supplies the same one (#1710):
+
+- **Inside a project, a node is its model label.** `<name>` for an unversioned
+  model and `<name>.v<N>` for a version of a versioned one, as dbt spells it in its
+  `fqn`, in `dbt ls` and in `--select`. A format with no unique id of its own can
+  still supply a label, so the label is the one id every format shares.
+- **A versioned model's bare name is never a node.** `dim_customers` with versions 1
+  and 2 is the two nodes `dim_customers.v1` and `dim_customers.v2`. The bare name is
+  a name that resolves: to the latest version for an edge, as an unversioned `ref()`
+  does, and to every version for a selection, as dbt's `--select` does.
+- **Between projects, the join is the warehouse relation**, quote-stripped and
+  compared case-insensitively, as the exploration cache compares identifiers. It
+  needs no key aligned with an orchestrator's assets.
+
+`exmergo_dex_core.node_ids` holds every translation, so no reader spells a version,
+a stem or a unique id by hand. A `NodeIds` is built from a dbt manifest
+(`from_manifest`), from the project's files with no compile (`from_files`), or from
+your format's `ProjectDefinitions` (`from_definitions`), and sources combine with
+`merge`:
+
+| From | To the node id | Back |
+|---|---|---|
+| Manifest unique id (`model.shop.dim_customers.v2`) | `from_unique_id` | `to_unique_id` |
+| File stem (`dim_customers_v2`, or a `defined_in` stem) | `from_stem` | `to_stem` |
+| Warehouse relation (`dev.main.dim_customers_v2`) | `from_relation` | `to_relation` |
+| Bare base name, for an edge | `for_edge` (the latest version) | |
+| Bare base name, for a selection | `for_selection` (every version) | |
+| Any of the above | `resolve` | |
+
+`from_definitions` reads `model_relations` and `version_defaults`, so a format that
+fills those two maps gets every translation but the unique id and the stem, which
+only a format that has them can give. Each lookup returns a `Resolved`: the node ids
+it names, or none and a `reason`. Nothing is guessed:
+
+| `reason` | Meaning |
+|---|---|
+| `unknown_version` | The base is versioned and has no such version. |
+| `unknown_model` | Nothing in the project has that name. |
+| `bare_name` | A versioned model's bare name, asked for as one node. |
+| `ambiguous_relation` | Two models build relations that compare equal. |
+| `not_a_model` | A unique id of a node that is not a model. |
+
+A versioned model that states no `latest_version` still has a default: the greatest
+version, compared as numbers when every version is one, as dbt resolves it.
+
+### Which graph answers what
+
+Dex reads a project's graph in two places, and each answers a different question
+(#1714):
+
+- **The static index answers for a plan not yet applied.** `ReferenceIndex` reads the
+  project's files as they stand, or as a plan would leave them, with no compile. It is
+  always current, free, and needs no dbt, so everything that reasons about a proposed
+  edit asks it.
+- **The manifest answers for what runs.** dbt builds from the `depends_on` its parse
+  writes into `manifest.json`, and an orchestrator schedules from the graph it built
+  out of that manifest.
+- **A plan that depends on both runs the check.** Where something is derived on the
+  index and then run on the manifest's graph, or an orchestrator's, the two are
+  compared first, and each disagreement is reported rather than assumed away.
+
+`exmergo_dex_core.graph_check` is that check, and `dex transform graph-check` runs it
+from the command line. It names every endpoint with the node id above and reports
+each edge found on one side only. It reads identifiers, codes and counts, opens no
+connection and runs no dbt. `compare_project(view, manifest=..., graph=...)` runs it
+on a project held in memory, such as a plan's throwaway copy.
+
+The other side is the manifest on disk, or a **graph file**: how a process that holds
+a graph (an orchestrator's code location) hands it to Dex. The side that has the graph
+reduces it once and writes it down, and the side that checks reads text, as
+dagster-dex's `artifact.py` does. `graph_check.dump` writes one atomically and sorted,
+and `graph_check.loads` refuses any file it cannot vouch for, including one whose
+`schema_version` differs from its own:
+
+```json
+{"schema": "dex.project_graph", "schema_version": 1, "project": "shop",
+ "writer": "my-orchestrator 1.2", "generated_at": "2026-12-06T07:00:00Z",
+ "nodes": [
+   {"id": "raw.orders", "kind": "source", "depends_on": []},
+   {"id": "stg_orders", "kind": "model", "depends_on": ["raw.orders"]},
+   {"id": "dim_customers.v2", "kind": "model", "depends_on": []},
+   {"id": "fct_orders", "kind": "model", "depends_on": ["stg_orders", "dim_customers.v2"]}]}
+```
+
+`kind` is `model`, `seed`, `snapshot` or `source`. A model may be written as its
+label, its manifest unique id, its file stem or its warehouse relation; each is
+translated through `NodeIds`, with the relation read from the manifest on disk. A
+source is `source_name.table` or its unique id, never an asset key (`raw/orders` is
+`source_id_form`). A version's asset key is not a safe id: dagster-dbt names a
+version `<name>_v<N>` even when `defined_in` builds it from another file, so write
+the label or the unique id.
+
+What the check reports:
+
+| Field | Meaning |
+|---|---|
+| `status` | `agree` only when nothing below is listed. |
+| `disagreements[]` | Each edge on one side only: `code` `only_in_index` or `only_in_graph`, its `parent`, `child` and `kind` (`ref` or `source`), and a `reason` where one is known: `child_disabled`, or `child_unresolved_in_index` or `child_unresolved_in_graph` where that side could not read the child's reads. |
+| `nodes.only_in_index`, `nodes.only_in_graph` | Each model, seed or snapshot one side builds and the other does not list; `reason: disabled` where the manifest disables it. |
+| `nodes.kind_differs` | Each id both sides build under different kinds (a seed on one side, a model on the other), with both kinds. |
+| `unresolved[]` | Each edge an endpoint of which names no node, with its `side` and `reason_code`: `bare_name`, `unknown_version`, `not_a_node`, `unread_version_pin`, `indeterminate_ref` or `source_id_form`. |
+| `contracted` | Ephemeral models taken out of the index's graph because the graph file does not list them. dbt inlines an ephemeral model, so an orchestrator draws the edge straight through it. Where a project file is newer than the manifest, the manifest only translates relations, and ephemeral models are read from their own `config()`. |
+| `counts` | Edges on each side and shared, each list's length, and `out_of_scope`: a package's own edges, which are not the project's to compare. |
+
+A versioned model's bare name is never translated quietly to its latest version
+here: an edge to it is `bare_name`, since the side that wrote it did not say which
+version it meant.
 
 Where your format's shape and this model's shape disagree, say so in `notes` rather
 than inventing a value. A fabricated field is indistinguishable from a measured one

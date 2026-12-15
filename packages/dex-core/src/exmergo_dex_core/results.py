@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from . import envelope as env
 from .envelope import Cost
 from .errors import DexError
+from .values_free import ResultMode
 
 
 class ConfirmationRequest(BaseModel):
@@ -115,6 +116,12 @@ class Result(BaseModel):
     diffs: list[dict[str, Any]] = Field(default_factory=list)
     pending_confirmation: ConfirmationRequest | None = None
     pending_offer: ConfirmationRequest | None = None
+    # Which mode produced this result (#591). A host that requires values-free
+    # results asserts it here, and the envelope states it as `data.result_mode`.
+    result_mode: ResultMode = ResultMode.FULL
+    # The host's cap on the daily ceiling (#787), as `{value, unit, source}`,
+    # stamped by the engine on every result while one is set; None otherwise.
+    session_ceiling_cap: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
         """The command-specific payload, keyed as the command contract documents."""
@@ -131,9 +138,14 @@ class ConnectResult(Result):
     """
 
     capabilities: dict[str, Any] = Field(default_factory=dict)
+    #: How far the store's spend lock reaches (``none``, ``process``, ``host``,
+    #: ``shared``), or ``None`` when the store declares nothing it can back. The
+    #: cumulative ceiling binds within that reach and no further, so the report
+    #: that says what the budget looks like says how far it holds.
+    lock_scope: str | None = None
 
     def data(self) -> dict[str, Any]:
-        return dict(self.capabilities)
+        return {**self.capabilities, "lock_scope": self.lock_scope}
 
 
 def to_envelope(result: Result, *, hints: dict[str, Any] | None = None) -> env.Envelope:
@@ -151,6 +163,11 @@ def to_envelope(result: Result, *, hints: dict[str, Any] | None = None) -> env.E
         data["notes"] = result.notes
     if result.spend is not None:
         data["spend"] = result.spend
+    # Stated only in the mode, so a full-mode payload is exactly what it was.
+    if result.result_mode is ResultMode.VALUES_FREE:
+        data["result_mode"] = result.result_mode.value
+    if result.session_ceiling_cap is not None:
+        data["session_ceiling_cap"] = result.session_ceiling_cap
 
     if result.pending_confirmation is not None and result.pending_offer is not None:
         raise ValueError(

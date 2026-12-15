@@ -25,6 +25,13 @@ credentials all work; only the coarse method (for example
 `named_connection:key_pair`) is ever surfaced. Identities, passwords, and key
 material never cross the envelope. Every discovery failure names the fix.
 
+A key-pair connection's private key file must be readable by its owner alone,
+the rule `ssh` applies to its keys: a file with any group or other permission
+bit is refused, with its path and the `chmod 600` that fixes it, before any
+connection is attempted. Windows is not checked, because its mode bits are
+synthesized and its ACLs, which govern access there, are not visible to this
+check.
+
 One caveat: workload identity covers the engine (explore, maintain, query)
 but not dbt builds, because stable dbt-snowflake does not support it yet.
 `transform init` refuses a workload-identity connection and names the
@@ -45,6 +52,7 @@ snowflake:
   dev_schema: DBT_DEV            # default DBT_DEV
   max_full_profile_bytes: null   # opt-in SAMPLE threshold for huge tables
   credit_price_usd: null         # your contract price; set it to see dollars
+  suspend_after_command: false   # suspend the warehouse after a command that woke it (needs OPERATE)
 budget:
   ceiling: 300                   # per-command warehouse-seconds; --budget overrides
   session_ceiling: 3600          # cumulative seconds per UTC day
@@ -55,7 +63,15 @@ budget:
 and a missing or unpinned warehouse refuses with the fix named. Pin the
 smallest warehouse that works (X-Small with 60s auto-suspend is the intended
 shape; `scripts/setup_snowflake_ci.sh` provisions exactly that plus a resource
-monitor as the hard monthly backstop).
+monitor as the hard monthly backstop). Auto-suspend matters as much as size:
+every billed command that leaves the warehouse idle is charged the idle time
+until it suspends (see **Warehouse uptime** below), and Snowflake's default
+for a new warehouse is 600 seconds, which bills a two-second query for ten
+minutes. Where the warehouse is shared and its `AUTO_SUSPEND` cannot be
+lowered, `suspend_after_command: true` gets the same effect per command (see
+**Suspending after a command** below). `connect test` recommends one or the
+other whenever `AUTO_SUSPEND` is longer than 60 seconds and neither is in
+place; dex never changes `AUTO_SUSPEND` itself.
 
 ## Scoping a command
 
@@ -118,7 +134,7 @@ no warehouse), while any data scan costs warehouse runtime. So dex guards
 - **Billed:** profiling aggregates, `explore query`, relationship verification
   probes, and `transform build`.
 
-`explore query` and `explore cluster` profile an object they name that this connection has but the `.dex/` cache cannot adjudicate. That scan is billed, and it is priced into the same handshake as the statements rather than added afterward, so the estimate you confirm is the whole cost. A call carrying several statements is quoted once for all of them, itemized per statement, and an object two of them share is scanned once rather than twice. Resolving which objects need it stays free: it is object listing and column metadata, the same reads the inventory uses. Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
+`explore query` and `explore cluster` bill an auto-profile of an object this connection has that the `.dex/` cache cannot adjudicate, priced into the same handshake as the statements: see [`cost-controls.md`](cost-controls.md). Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
 
 Budgets (`budget.ceiling`, `--budget`, `budget.session_ceiling`) are
 warehouse-seconds: the number you budget is the number the server enforces.
@@ -131,42 +147,181 @@ price: no API exposes your contract rate.
 **Estimates are a heuristic, honestly labeled.** Snowflake has no dry-run, so
 the estimate is derived from table bytes over a conservative scan rate, and
 every handshake payload carries `estimate_quality: "heuristic"`. The estimate
-also floors in the **60-second resume minimum** when the pinned warehouse is
-suspended (Snowflake bills at least 60 seconds per resume), so a two-second
-probe against a cold warehouse is quoted at what the account will actually
-see. The same estimator prices `transform build`: each compiled model,
-snapshot, and test is estimated and summed into the build's upfront cost.
+also quotes, once per command, the **warehouse uptime** no statement will
+report: the 60-second resume minimum when the pinned warehouse is suspended,
+and the idle tail until auto-suspend either way, with a note saying which. So
+a two-second probe against a cold warehouse is quoted at what the account will
+actually see. The same estimator prices `transform build`: each compiled
+model, snapshot, and test is estimated and summed into the build's upfront
+cost, with the uptime as a line of its own, `(warehouse uptime)`.
 
-`transform build --verify` prices its row counts into the same estimate as the
-build itself, as a `(row counts)` entry in the per-table breakdown, so one
-`--budget` covers both phases. Only a relation the warehouse keeps no row count
-for costs anything, which is any view (dbt's default materialization); a table's
-count is free metadata, and a verdict resting on it is reported `exact: false`
-to say so. On a cold dev target the counts cannot be priced before the build has
-written the relations, so a note says so and they are priced again afterwards as
-a phase drawn against the reservation the build is already holding. A phase that
-does not fit returns `ok` with the counts in `data.offer`, never
-`needs_confirmation` for a build that has already run and billed.
+`transform build --verify` costs only where the warehouse keeps no row
+count, so a table's count is free metadata; how the counts are priced into
+the build's own estimate is in
+[`cost-controls.md`](cost-controls.md).
 
-`--verify` also folds `snowflake.dev_database` / `snowflake.dev_schema` into its read scope for the length of that one
-command, because dbt writes the relations it is judging there and that namespace
-is refused as a source everywhere else. The widening shows in the envelope's
-`connection.target`; nothing is written back to `.dex/config.yml`.
+`transform test --mutate` prices the batch in warehouse-seconds, from the same
+heuristic the rest of this connector uses rather than from a dry run, so the
+estimate carries `estimate_quality: heuristic` and the resume minimum floors it
+like any other billed command here. One estimate and one confirmation cover
+every mutant; a budget that runs out partway stops the run and reports the rest
+as `not_run`. Each run settles at the per-node execution seconds it reports,
+ledgered under `command: "transform test"`, and the batch's warehouse uptime
+settles once at the end as one more row under the same command. The stop rule
+counts that uptime before admitting the next run, and it includes the time
+between runs, while dbt starts and parses with the warehouse up, which no
+estimate prices: a batch confirmed at exactly its estimate can stop a run
+early. Nothing is materialized,
+because a mutant builds as an ephemeral model, so `snowflake.dev_database` holds
+exactly the objects it held before the run.
+
+Comparing each survivor with the unmutated model on the dev data is opt-in here,
+with `--check-equivalence`, and is priced in seconds into the same estimate from
+the same heuristic: one line for the self-check, and one for the comparisons,
+priced as if every mutant survives. Only survivors run one, so the settled
+seconds are at most that line, ledgered under the same command. Without the
+flag, survivors report `equivalence.status: not_checked`.
+
+With `--downstream`, the tests of the models that read the mutated one run
+against each mutant too, routed through those models as ephemeral, so nothing
+is materialized there either. It is opt-in here because each downstream test
+recomputes the chain beneath it, and it is priced into the same single estimate:
+each mutant's line grows by the downstream tests it will run.
+The heuristic prices a statement by the bytes it scans, and a downstream test
+recomputes the whole chain beneath it (joins and aggregates included), so on a
+large source it can settle above its line; the stop rule counts settled
+seconds, so the confirmed budget still binds.
+
+
+`--verify` also reads the dev schema (`snowflake.dev_database` /
+`snowflake.dev_schema`) for the length of that one command, because dbt writes
+the relations it is judging there and that schema is refused as a source
+everywhere else. The schema need not exist yet: dbt creates it on a first
+build, and dex lists it after dbt has run. How that read is bounded is under
+**Read scope** in [`command-contract.md`](command-contract.md).
 
 
 **The budget is hard-enforced regardless of estimate quality.** Before every
 billed statement the session's `STATEMENT_TIMEOUT_IN_SECONDS` is set to the
-remaining budget, so a wrong heuristic cannot overrun the ceiling: Snowflake
-kills the statement and dex reports the over-ceiling refusal. Actual spend is
-wall-clock seconds per statement (including any resume the statement caused),
-recorded to `.dex/spend.jsonl` as `billed_seconds` and summed into the daily
-session ceiling. Every session is tagged `QUERY_TAG = 'dex'` for attribution.
+remaining budget, less the uptime the command will still owe once its
+statements are done, so a wrong heuristic cannot overrun the ceiling: Snowflake
+kills the statement and dex reports the over-ceiling refusal. Every session is
+tagged `QUERY_TAG = 'dex'` for attribution.
 
-The handshake is the same strict two-step as every billed connector: a
-scanning command without `--confirm` returns `needs_confirmation` carrying the
-seconds estimate (per table where relevant) and its credit translation;
-re-issue with `--confirm --budget <seconds>`. Nothing executes unconfirmed or
-without a ceiling, and an estimate over the ceiling is refused outright.
+## Warehouse uptime
+
+Snowflake bills a warehouse for being up, not for running statements: at least
+60 seconds each time a suspended warehouse resumes, then per second until it has
+idled for its `AUTO_SUSPEND`. Statement time alone under-reports exactly the
+small commands an agent runs most (a three-second build on a warehouse with a
+60-second auto-suspend bills over a minute), so a command's actual spend has two
+parts, both recorded as `billed_seconds` in the ledger:
+
+- **Statement time.** Wall-clock seconds per statement dex runs, and dbt's
+  per-node execution seconds for a build.
+- **Uptime no statement reported**, settled once the command's last statement
+  is done, from a free `SHOW WAREHOUSES`: the time between the command's own
+  statements, floored at 60 seconds when it found the warehouse suspended, plus
+  the `AUTO_SUSPEND` tail when it left the warehouse idle. A build folds this
+  into its own settlement row; other commands record it as one more row in
+  their `reservation_id` group, with no statement hash. A warning names what
+  was added and why.
+
+The rules that decide the figure:
+
+- **The last user pays the tail.** A command that finishes while other queries
+  are still running or queued on the warehouse is charged no tail; one that
+  leaves it idle is charged all of it.
+- **A tail is paid once per resume cycle.** Each command records what it
+  claimed of the warehouse's current resume cycle (the warehouse, its
+  `resumed_on`, when its last statement ended, its `AUTO_SUSPEND`) as a
+  zero-amount settlement row carrying `warehouse_claim` in the spend ledger. A
+  command that then finds the warehouse still running in the same cycle is
+  charged only what it adds to that claim: the gap since the previous
+  command's last statement plus its own span, rather than a second tail. Ten
+  commands half a minute apart settle about one tail between them, as the
+  warehouse bills, instead of ten. The rule only lowers a charge, never past
+  the command's own statement time, and never raises one past statement time
+  plus one tail, so a warehouse other users keep running cannot make dex claim
+  their uptime. The estimate quotes by the same rule. A store without readable
+  ledger history charges the full tail, the safe direction.
+- **A command that never woke the warehouse owes no uptime.** Snowflake answers
+  a result-cache hit or a count served from metadata without resuming it.
+- **`AUTO_SUSPEND` off means unbounded.** The warehouse bills until someone
+  suspends it, so no tail is charged, the warning says the figure is a lower
+  bound, and `connect test` warns.
+- **It is a model of Snowflake's billing rules, not a meter.** Snowflake's
+  suspend check runs about every 30 seconds, so a tail can run up to that much
+  longer than `AUTO_SUSPEND`, most likely when the setting is not a multiple of
+  30; multi-cluster scale-out and resizes are not modeled.
+  `SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY` is the authority, and the
+  resource monitor the backstop. dex cannot settle from that view instead: it
+  reports hourly buckets that mix in other users, lags up to three hours, and is
+  readable only with ACCOUNTADMIN or MONITOR USAGE.
+
+The overhead belongs to the command, not to any statement, so it is quoted once
+per command as its own `(warehouse uptime)` line, by whichever handshake shows
+the caller an estimate first, and a phase whose budget cannot cover it asks
+rather than running. Where the idle tail is most of the estimate, a note states
+the command's own work, what `AUTO_SUSPEND` makes it bill, and what a 60-second
+`AUTO_SUSPEND` or a suspend would bring it to. An over-ceiling refusal carries
+the same note and, while the setting is off, names the `OPERATE` grant with it,
+as `connect test` does; until a suspend has worked, it also says the setting
+lowers the estimate only after a run whose budget covers the tail has suspended
+the warehouse once. The estimate carries its credit
+translation; the handshake itself is in [`cost-controls.md`](cost-controls.md).
+
+### Suspending after a command
+
+`snowflake.suspend_after_command: true` (off by default) has dex suspend the
+pinned warehouse at the end of a command, so the command bills its statement
+time floored at Snowflake's 60-second resume minimum instead of the whole
+`AUTO_SUSPEND` tail. On a warehouse at the 600-second default that is roughly a
+tenth of the per-command bill. It is opt-in because, unlike the session
+parameters dex sets, it acts on a warehouse other workloads may share, and dex
+only suspends one it can show was its own to suspend:
+
+- **The command woke it.** It found the warehouse suspended, and the
+  warehouse's `resumed_on` moved during the command's first statement, so the
+  resume was this command's and not another session's.
+- **Nothing else is using it.** `SHOW WAREHOUSES` shows nothing running or
+  queued once the command's last statement is done. A warehouse that was
+  already running when the command started is never suspended, whoever was
+  using it.
+- **It wakes on its own.** `AUTO_RESUME` is on, so the next query anyone sends
+  resumes it. A warehouse with `AUTO_RESUME = FALSE` is never suspended, since
+  every query after the suspend would fail until someone resumed it by hand.
+- **It is the pinned warehouse.** The statement is rendered by one typed
+  adapter method that can only produce `ALTER WAREHOUSE "<pinned warehouse>"
+  SUSPEND`, refusing when `SHOW WAREHOUSES` spells the warehouse differently
+  from the pin. No agent-authored SQL reaches it, and the query firewall goes
+  on refusing every `ALTER`. Suspending stops compute and touches no data,
+  schema or file, and Snowflake lets running statements finish first.
+
+It needs `OPERATE` on the warehouse:
+
+```sql
+GRANT OPERATE ON WAREHOUSE DEX_WH TO ROLE DEX_ROLE;
+```
+
+Without the grant the suspend is refused, the command completes and warns with
+the grant to add, and it settles the tail as before. The warnings about the
+tail print their commands ready to copy, with the warehouse and the session's
+own role filled in (the role comes from the login response, so reading it runs
+no statement). While the setting is off, `connect test` prints the `dex config
+set` that turns it on and the grant, so adopting it is two copied commands. An
+estimate's note names only what is missing: the `dex config set` while the
+setting is off, and the grant once a suspend has been refused for lacking it.
+dex cannot test the grant without suspending something, so the quote counts on
+a suspend only once one has worked: the first command after the setting is
+turned on is quoted the tail, with a note saying why, and is settled at what
+the suspend did; later ones are quoted the resume minimum, until a refusal is
+recorded. `connect test` reports
+`budget.warehouse.suspend_after_command` (`enabled`, `last_outcome`) and lists
+`OPERATE` under `required_grants` while the setting is on. If the grant is
+revoked after a suspend has worked, one command is quoted the resume minimum
+and settled at the tail before the refusal it records puts the tail back in
+the quote.
 
 ## Read-only, enforced in depth
 
@@ -174,7 +329,9 @@ without a ceiling, and an estimate over the ceiling is refused outright.
   dialect through one execution door (DML, DDL, `COPY INTO`, `CALL`,
   `ALTER`, and multi-statement forms all refuse).
 - The adapter issues no mutating statements: SHOW commands, SELECTs, and
-  session parameters only.
+  session parameters only, plus `ALTER WAREHOUSE "<pinned warehouse>"
+  SUSPEND` where `snowflake.suspend_after_command` opts in, which stops compute
+  and changes no data. The safety spine pins that set.
 - The documented grant shape is a least-privilege role: USAGE on the pinned
   warehouse, read (or `IMPORTED PRIVILEGES`) on source databases, and write
   only on the dedicated dev database (`scripts/setup_snowflake_ci.sh` creates
@@ -200,11 +357,31 @@ scale and length are not recorded anywhere dex can compare. Two things follow:
 change, and `is_integer_type` treats `FIXED` as a known, accepted false negative
 rather than guessing at the scale behind it.
 
+## Semantic Views
+
+`semantic.vendor: snowflake` reads Snowflake Semantic View YAML files from the
+repository with no connection (see
+[Snowflake Semantic View compatibility](snowflake-semantic-views-compatibility.md)).
+On the warehouse side, a deployed semantic view is never inventoried: `SHOW
+VIEWS` does not list one, `SHOW COLUMNS` lists its members with a `kind` other
+than `COLUMN` and the inventory skips them, and a plain `SELECT` on one fails.
+The dev-namespace existence check lists them with `SHOW SEMANTIC VIEWS`, so a
+schema holding one is not read as empty.
+
+Dogfooding against deployed views is a maintainer's setup, outside Dex:
+`scripts/setup_snowflake_semantic_views.sh` creates a capped warehouse and
+resource monitor, a transient scratch database, a deployer role, and read roles
+granted to the CI role (SELECT and REFERENCES, and a SELECT-only variant), and
+`scripts/snowflake_semantic_views.py` runs `verify_only` over the fixture
+corpus, deploys it, captures each view's read-back YAML, and tears it down. Dex
+itself never calls `SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML`.
+
 ## Testing
 
 Offline: a stateful fake connection (`tests/fakes/snowflake.py`) that records
-statement ordering, simulates timing on an injected clock, and enforces the
-statement timeout with the connector's real error types. Live: an env-gated
+statement ordering, simulates timing on an injected clock, resumes a suspended
+warehouse the way the service does, and enforces the statement timeout with the
+connector's real error types. Live: an env-gated
 integration suite (`DEX_TEST_SNOWFLAKE_*`) reading `SNOWFLAKE_SAMPLE_DATA`
 and writing only to the transient scratch database, run in CI on a schedule
 via workload identity federation (no stored keys), never as a merge or

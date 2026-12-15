@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,20 @@ pytestmark = pytest.mark.packaging
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 QUICKSTART = PACKAGE_ROOT / "examples" / "quickstart.py"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_installs_use_this_interpreter():
+    """Every fresh install here resolves for the Python running the suite.
+
+    Without this, uv picks whichever interpreter it discovers first, so a CI
+    matrix leg on 3.14 could build and import the wheel under another Python
+    and report a fresh-install check it never ran on its own version (#795).
+    """
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("UV_PYTHON", sys.executable)
+        yield
 
 
 def _uv() -> str:
@@ -153,7 +168,8 @@ def test_importing_the_package_pulls_in_no_connector_client(wheel: str):
         "before={m.split('.')[0] for m in sys.modules};"
         "import exmergo_dex_core;"
         "clients={'google','snowflake','databricks','psycopg','redshift_connector',"
-        "'clickhouse_connect','duckdb','sqlglot','sklearn','httpx','metricflow'};"
+        "'clickhouse_connect','trino','duckdb','sqlglot','sklearn','httpx',"
+        "'metricflow'};"
         "print(sorted(({m.split('.')[0] for m in sys.modules} - before) & clients))",
     )
     assert done.returncode == 0, done.stderr
@@ -313,10 +329,11 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
     dbt adapters and MetricFlow in one environment, it is also the only place a
     version conflict between them can surface at all.
 
-    `dev` and the three `*-conformance` extras are excluded deliberately:
+    `dev` and the four `*-conformance` extras are excluded deliberately:
     contributor tooling, not capabilities. They carry a test runner for people
-    implementing a storage backend, a project format, or a semantic backend, and
-    nobody installing "everything dex can do" wants pytest.
+    implementing a storage backend, a project format, or a semantic backend, or
+    checking values-free mode, and nobody installing "everything dex can do"
+    wants pytest.
     """
 
     extras = _project_metadata()["optional-dependencies"]
@@ -330,6 +347,7 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
         "storage-conformance",
         "project-conformance",
         "semantic-conformance",
+        "values-free-conformance",
     }
     assert referenced == set(extras) - tooling, (
         f"[all] does not cover {sorted(set(extras) - tooling - referenced)}"
@@ -341,13 +359,29 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
         wheel,
         "import duckdb, google.cloud.bigquery, snowflake.connector, psycopg;"
         "import redshift_connector, databricks.sql, sklearn, httpx, metricflow;"
-        "import clickhouse_connect;"
-        "import sqlglot;"
+        "import clickhouse_connect, trino;"
+        "import sqlglot, slayer.core.models;"
         "import dbt.adapters.duckdb, dbt.adapters.bigquery, dbt.adapters.snowflake;"
         "import dbt.adapters.postgres, dbt.adapters.redshift, dbt.adapters.databricks;"
-        "import dbt.adapters.clickhouse;"
+        "import dbt.adapters.clickhouse, dbt.adapters.trino;"
         "from exmergo_dex_core.explore.semantic.hosted import HostedDbtCloudBackend;"
         "from exmergo_dex_core.explore.semantic.local import LocalMetricFlowBackend;"
+        # The MetricFlow modules dex actually calls, and the schema validators:
+        # `import metricflow` alone succeeds where the engine cannot load, and
+        # validators that fail to import degrade semantic authoring to a
+        # structural check rather than raising.
+        "from metricflow.engine.metricflow_engine import MetricFlowEngine;"
+        "from metricflow_semantics.model.semantic_manifest_lookup import"
+        " SemanticManifestLookup;"
+        "from exmergo_dex_core.transform.semantic import _metricflow_validators;"
+        "assert _metricflow_validators() is not None,"
+        " 'MetricFlow schemas did not import';"
+        # The Dagster runtime, the package that may import it, and the beta API
+        # the floors are pinned for (#1718).
+        "import dagster, dagster_dbt, dagster_dg_cli, dagster_graphql;"
+        "import dagster_webserver;"
+        "import exmergo_dex_core.dagster;"
+        "assert callable(dagster.AutomationCondition.any_downstream_conditions);"
         "print('every capability imported')",
         extras=["all"],
     )
@@ -440,21 +474,112 @@ def test_the_first_run_on_ramp_works_on_a_clean_install(wheel: str, tmp_path: Pa
 
     created, mapped = (json.loads(line) for line in done.stdout.splitlines())
     assert created["status"] == "ok"
-    assert created["data"]["created"] == ["dex_demo.duckdb", ".dex/config.yml"]
-    assert created["data"]["row_count"] == 29512
+    # The warehouse, its config, and the small dbt project whose seeded builds
+    # hold the incident (#1477), with the semantic layer that reads its column
+    # (#1478), under demo_project/ so `analytics/` stays free for the user's
+    # own `dex transform init analytics`.
+    assert created["data"]["created"] == [
+        "dex_demo.duckdb",
+        ".dex/config.yml",
+        "demo_project/dbt/dbt_project.yml",
+        "demo_project/dbt/packages.yml",
+        "demo_project/dbt/profiles.yml",
+        "demo_project/dbt/models/staging/_sources.yml",
+        "demo_project/dbt/models/staging/_staging.yml",
+        "demo_project/dbt/models/staging/stg_shipments.yml",
+        "demo_project/dbt/macros/dex_freshness.sql",
+        "demo_project/dbt/models/staging/stg_orders.sql",
+        "demo_project/dbt/models/staging/stg_order_items.sql",
+        "demo_project/dbt/models/staging/stg_shipments.sql",
+        "demo_project/dbt/models/semantic/metricflow_time_spine.sql",
+        "demo_project/dbt/models/semantic/_semantic.yml",
+        "demo_project/dbt/models/marts/fct_landed_shipments.sql",
+        "demo_project/dbt/models/marts/fct_landed_shipments.yml",
+        "demo_project/dbt/dbt_packages/elementary/dbt_project.yml",
+        "demo_project/dbt/target/manifest.json",
+        "demo_project/dbt/target/run_results.json",
+        "demo_project/dbt/target/semantic_manifest.json",
+        # The orchestration project (#1741), written on `[duckdb]` alone.
+        "demo_project/orchestration/pyproject.toml",
+        "demo_project/orchestration/src/dex_demo/__init__.py",
+        "demo_project/orchestration/src/dex_demo/definitions.py",
+        "demo_project/orchestration/src/dex_demo/defs/__init__.py",
+        "demo_project/orchestration/src/dex_demo/defs/analytics/defs.yaml",
+        "demo_project/orchestration/profiles.yml",
+        "demo_project/orchestration/dex_schedule.yml",
+        "demo_project/dagster_home/dagster.yaml",
+    ]
+    # This install has no `[dagster]` extra, so the tour names its install
+    # before `dg dev`: the demo read the installed metadata, not Dagster.
+    commands = [step["command"] for step in created["data"]["next_steps"]]
+    install = commands.index('pip install "exmergo-dex-core[dagster]"')
+    assert commands[install + 1].startswith("DAGSTER_HOME=")
+    # The shop's 29,512 rows, the loader's 168 shipments, and the 48 the seeded
+    # history puts in Elementary's 4 tables.
+    assert created["data"]["row_count"] == 29512 + 168 + 48
     # The second command found the config the first one wrote, with no flags.
+    # It counts Elementary's 4 tables and ranks none of them, so the shop's
+    # 7 and the shipments are the tour and their personal data is all it flags.
     assert mapped["status"] == "ok"
-    assert mapped["data"]["object_count"] == 7
+    assert mapped["data"]["object_count"] == 12
+    assert mapped["data"]["excluded"]["count"] == 4
     assert mapped["data"]["pii_column_count"] == 6
+
+
+def test_control_flow_compilation_runs_from_the_installed_wheel(
+    wheel: str, tmp_path: Path
+):
+    """The compiler child and its dbt/agate dependencies must ship in [duckdb]."""
+
+    done = _run_isolated(
+        wheel,
+        r'''
+import contextlib
+import io
+import json
+from pathlib import Path
+from exmergo_dex_core.cli import main
+
+def run(*args):
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        rc = main(list(args))
+    envelope = json.loads(output.getvalue())
+    assert rc == 0, envelope
+    return envelope["data"]
+
+run("demo")
+run("explore", "map")
+run("transform", "init", "analytics")
+sql = """{% if execute %}
+{% set counts = run_query('select count(*) as n from orders') %}
+{% else %}{% set counts = none %}{% endif %}
+{% for i in [1, 2] %}
+select {{ i }} as id, {% if execute %}{{ counts.rows[0][0] }}{% else %}0{% endif %} as n
+{% if not loop.last %} union all {% endif %}
+{% endfor %}
+"""
+Path("edits.json").write_text(json.dumps({"edits": [{
+    "path": "models/control_flow.sql", "kind": "model_sql", "content": sql,
+}]}))
+planned = run("transform", "plan", "installed compiler", "--edits-file", "edits.json")
+run("transform", "apply", planned["plan_id"])
+assert Path("analytics/models/control_flow.sql").read_text() == sql
+built = run("transform", "build", "--target", "dev")
+assert built["outcome"] == "validated", built
+''',
+        extras=["duckdb"],
+        cwd=tmp_path,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_the_installed_console_script_speaks_the_command_contract(wheel: str):
     """`dex` is a console script the wheel declares, and every agent wrapper
     invokes it expecting exactly one JSON envelope on stdout and nothing else.
 
-    `viz preview` is the command to prove that with: it is scaffolded against
-    the contract but not yet implemented, so it returns a real envelope without
-    needing a warehouse, a config, or a credential.
+    `procedure` returns the packaged agent instructions without needing a
+    warehouse, a config, or a credential.
     """
 
     import json
@@ -468,8 +593,7 @@ def test_the_installed_console_script_speaks_the_command_contract(wheel: str):
             "--with",
             wheel,
             "dex",
-            "viz",
-            "preview",
+            "procedure",
         ],
         capture_output=True,
         text=True,
@@ -477,8 +601,9 @@ def test_the_installed_console_script_speaks_the_command_contract(wheel: str):
     assert done.returncode == 0, done.stderr
     assert done.stdout.count("\n") == 1, "exactly one line on stdout"
     envelope = json.loads(done.stdout)
-    assert envelope["status"] == "not_implemented"
-    assert envelope["data"]["command"] == "viz preview"
+    assert envelope["status"] == "ok"
+    assert envelope["data"]["text"].startswith("## Procedure")
+    assert envelope["data"]["digest"]
 
 
 def test_the_wheel_ships_the_typed_marker(wheel: str):
@@ -519,6 +644,18 @@ def test_the_wheel_ships_the_host_conformance_vectors(wheel: str):
         "the package has the reader and none of the fixtures"
     )
     assert any(n.endswith("plan-valid.json") for n in vectors), sorted(vectors)[:10]
+
+
+def test_the_wheel_ships_the_agent_procedure(wheel: str):
+    """`dex procedure` reads its text from package data (#502). A wheel without
+    it would answer every agent with a FileNotFoundError, and the PyPI install
+    is exactly the surface that has no SKILL.md to fall back on."""
+
+    import zipfile
+
+    with zipfile.ZipFile(wheel) as archive:
+        names = archive.namelist()
+    assert "exmergo_dex_core/procedure/procedure.md" in names
 
 
 def test_the_host_boundary_is_reachable_on_a_bare_install(wheel: str):
@@ -581,6 +718,10 @@ class TinyStore:
     else, keyed by tenant and durable: state lives in a process-wide registry, so
     two instances built from one key see the same documents. That is what a hosted
     backend does between requests, and nothing here resets it."""
+
+    # A plain string: a backend needs no import from dex to declare its reach.
+    # The spend lock below is a threading lock, so it reaches this process.
+    lock_scope = "process"
 
     _state: dict = {}
 
@@ -719,6 +860,9 @@ from exmergo_dex_core.storage.conformance import ExploreStoreContract
 
 class TinyExploreStore:
     """The narrow tier, written from `ExploreStore` alone, and durable per key."""
+
+    # No spend lock, so the cumulative ceiling is advisory here, and it says so.
+    lock_scope = "none"
 
     _state: dict = {}
 
@@ -1406,23 +1550,22 @@ def test_selecting_ossie_without_its_extra_refuses_by_name(wheel: str):
 # import probe cannot see it.
 
 OSSIE_DOCUMENT = """version: "0.2.0.dev0"
-semantic_model:
-  - name: shop
-    datasets:
-      - name: orders
-        source: demo.main.orders
-        primary_key: [order_id]
-        fields:
-          - name: order_id
-            expression:
-              dialects:
-                - dialect: ANSI_SQL
-                  expression: order_id
-          - name: net_total
-            expression:
-              dialects:
-                - dialect: ANSI_SQL
-                  expression: order_total - discount
+name: shop
+datasets:
+  - name: orders
+    source: demo.main.orders
+    primary_key: [order_id]
+    fields:
+      - name: order_id
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: order_id
+      - name: net_total
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: order_total - discount
 """
 
 OSSIE_CONFIG = """connector: duckdb
@@ -1456,10 +1599,13 @@ def test_a_base_install_imports_no_reader_and_no_optional_dependency(wheel: str)
     done = _run_isolated(
         wheel,
         "import exmergo_dex_core, sys\n"
-        "watched = ('jsonschema', 'sqlglot', 'dbt', 'metricflow')\n"
+        "watched = ('jsonschema', 'sqlglot', 'dbt', 'metricflow', 'slayer')\n"
         "print(sorted({m.split('.')[0] for m in sys.modules "
         "if m.startswith(watched)}))\n"
-        "assert 'exmergo_dex_core.ossie' not in sys.modules\n",
+        "assert 'exmergo_dex_core.ossie' not in sys.modules\n"
+        "assert 'exmergo_dex_core.cube' not in sys.modules\n"
+        "assert 'exmergo_dex_core.metric_views' not in sys.modules\n"
+        "assert 'exmergo_dex_core.semantic_views' not in sys.modules\n",
     )
 
     assert done.returncode == 0, done.stderr
@@ -1636,3 +1782,650 @@ def test_the_semantic_source_contract_needs_only_a_test_runner(wheel: str):
 
     assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout.strip() == "[]"
+
+
+def test_the_values_free_contract_runs_from_its_own_extra(wheel: str):
+    """A host checks values-free mode against the release it pins, so the
+    contract has to import and run from the wheel with nothing but its own extra:
+    pytest and the DuckDB client its fixture warehouse needs."""
+
+    done = _run_isolated(
+        wheel,
+        "import tempfile, pathlib\n"
+        "from exmergo_dex_core import values_free_conformance as c\n"
+        "assert c.ValuesFreeContract\n"
+        "path = pathlib.Path(tempfile.mkdtemp()) / 'sentinel.duckdb'\n"
+        "c.build_sentinel_warehouse(path)\n"
+        "print(path.exists())\n",
+        extras=["values-free-conformance"],
+    )
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == "True"
+
+
+# --- the SLayer install boundary, from an actual wheel -------------------------
+#
+# `[slayer]` is heavy (FastAPI, uvicorn, mcp, duckdb, jafgen, tantivy), so the
+# promise is two-sided: a base install never imports it and refuses by name when
+# the configuration asks for it, and the extra installs exactly the pinned
+# release beside a sqlglot dex's guards accept.
+
+SLAYER_CONFIG = """connector: duckdb
+semantic:
+  vendor: slayer
+  slayer:
+    base_dir: semantics/slayer
+    models:
+      - models/warehouse/orders.yaml
+"""
+
+
+def _slayer_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "slayer_repo"
+    (root / ".dex").mkdir(parents=True)
+    (root / ".dex" / "config.yml").write_text(SLAYER_CONFIG, encoding="utf-8")
+    return root
+
+
+def test_a_base_install_refuses_slayer_by_name_and_imports_none_of_it(
+    wheel: str, tmp_path: Path
+):
+    """`vendor: slayer` with no extra is a prerequisite naming the install, not
+    an ImportError, and getting there imports nothing of SLayer's."""
+
+    root = _slayer_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core import DexEngine, SlayerDependencyError\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        f"engine = DexEngine.from_repo({str(root)!r})\n"
+        "assert engine.config.semantic.slayer.models\n"
+        "try:\n"
+        "    engine.semantic_catalog_source()\n"
+        "except SlayerDependencyError as exc:\n"
+        "    assert 'exmergo-dex-core[slayer]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print('refused')\n"
+        "assert not [m for m in sys.modules if m.split('.')[0] == 'slayer']\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
+def test_config_validate_reads_a_slayer_block_on_a_base_install(
+    wheel: str, tmp_path: Path
+):
+    root = _slayer_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'config', 'validate'], "
+        "capture_output=True, text=True).stdout\n"
+        "print(json.loads(out)['status'])\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
+
+
+def test_the_slayer_extra_installs_the_pinned_release_inside_the_dialect_bounds(
+    wheel: str, tmp_path: Path
+):
+    root = _slayer_repo(tmp_path)
+    floor = _declared_sqlglot_floor()
+    done = _run_isolated(
+        wheel,
+        "import sqlglot, slayer.core.models\n"
+        "from importlib.metadata import version\n"
+        "from exmergo_dex_core import DexEngine\n"
+        "from exmergo_dex_core.slayer import SLAYER_VERSION, ensure_available\n"
+        "ensure_available()\n"
+        "assert version('motley-slayer') == SLAYER_VERSION\n"
+        "v = tuple(int(p) for p in sqlglot.__version__.split('.')[:2])\n"
+        f"assert {tuple(int(p) for p in floor.split('.')[:2])!r} <= v < (31, 0), v\n"
+        f"source = DexEngine.from_repo({str(root)!r}).semantic_catalog_source()\n"
+        "print(type(source).__name__)\n",
+        extras=["slayer"],
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "SlayerSemanticLayer"
+
+
+# --- the Dagster install boundary, from an actual wheel ------------------------
+#
+# `[dagster]` is the heaviest runtime an extra brings (#1718), and the one package
+# that may import it is `exmergo_dex_core.dagster`. Three things hold that true:
+# every other module imports on an install that has every extra but this one; the
+# package itself refuses by name there, as a prerequisite and not an ImportError;
+# and no other module in the wheel names Dagster in an import at all, which a
+# `sys.modules` probe could not see when the import sits inside a function.
+
+DAGSTER_PACKAGE = "exmergo_dex_core/dagster/"
+
+
+def _is_dagster_module(name: str) -> bool:
+    top = name.split(".", 1)[0]
+    return top == "dagster" or top.startswith("dagster_")
+
+
+def _literal_import_call(node) -> str | None:
+    """The literal module name a call imports, where the call is `__import__` or
+    `import_module`, however it is reached: `importlib.import_module`, an alias of
+    `importlib`, or the bare name `from importlib import import_module` binds,
+    which is how dex's own package root spells it. The name is the first
+    positional argument or the `name=` keyword."""
+
+    import ast
+
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        called = func.attr
+    elif isinstance(func, ast.Name):
+        called = func.id
+    else:
+        return None
+    if called not in {"__import__", "import_module"}:
+        return None
+    if node.args:
+        argument = node.args[0]
+    else:
+        argument = next((k.value for k in node.keywords if k.arg == "name"), None)
+    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+        return argument.value
+    return None
+
+
+def _dagster_imports(source: str) -> list[tuple[int, str]]:
+    """Every import of a Dagster distribution's module in `source`: the import
+    statements, wherever they sit, and `__import__` or `import_module` called with
+    a literal name (see `_literal_import_call`). Relative imports name dex's own
+    modules."""
+
+    import ast
+
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = [node.module]
+        elif (called := _literal_import_call(node)) is not None:
+            names = [called]
+        else:
+            continue
+        found.extend((node.lineno, n) for n in names if _is_dagster_module(n))
+    return found
+
+
+def test_no_module_outside_the_dagster_package_imports_dagster(wheel: str):
+    """Read from the wheel itself, so a module the source tree holds and the
+    wheel does not, or the other way round, cannot slip past. A source scan,
+    because an import inside a function is invisible until the function runs."""
+
+    import zipfile
+
+    offenders = []
+    with zipfile.ZipFile(wheel) as archive:
+        modules = [
+            n
+            for n in archive.namelist()
+            if n.startswith("exmergo_dex_core/") and n.endswith(".py")
+        ]
+        assert any(n.startswith(DAGSTER_PACKAGE) for n in modules), modules
+        for name in modules:
+            if name.startswith(DAGSTER_PACKAGE):
+                continue
+            source = archive.read(name).decode("utf-8")
+            offenders.extend(
+                f"{name}:{line}: {module}" for line, module in _dagster_imports(source)
+            )
+    assert offenders == [], offenders
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import dagster\n", ["dagster"]),
+        ("import os, dagster_dbt.cli as cli\n", ["dagster_dbt.cli"]),
+        ("from dagster_graphql import DagsterGraphQLClient\n", ["dagster_graphql"]),
+        ("def f():\n    from dagster_dg_cli.cli import cli\n", ["dagster_dg_cli.cli"]),
+        ("import importlib\nimportlib.import_module('dagster')\n", ["dagster"]),
+        (
+            "from importlib import import_module\nimport_module('dagster_dbt')\n",
+            ["dagster_dbt"],
+        ),
+        ("import importlib\nimportlib.import_module(name='dagster')\n", ["dagster"]),
+        ("__import__('dagster_dg_core')\n", ["dagster_dg_core"]),
+        # dex's own modules, a relative import and an unrelated name are not Dagster.
+        ("from . import dagster\nfrom .dagster_dependency import x\n", []),
+        ("import exmergo_dex_core.dagster\nimport dagsterish\n", []),
+    ],
+)
+def test_the_scan_sees_every_way_to_import_dagster(source: str, expected: list[str]):
+    """The scan above is only as good as what it recognises, so it is held to the
+    forms an import of Dagster can take."""
+
+    assert [name for _, name in _dagster_imports(source)] == expected
+
+
+def _every_extra_but_dagster() -> list[str]:
+    """Every extra the wheel declares except `[dagster]` and the `[all]` and
+    `[dev]` aggregates, so the only thing such an install lacks is Dagster."""
+
+    extras = _project_metadata()["optional-dependencies"]
+    return sorted(set(extras) - {"all", "dev", "dagster"})
+
+
+DAGSTER_DISTRIBUTIONS = (
+    "dagster",
+    "dagster-dbt",
+    "dagster-dg-cli",
+    "dagster-graphql",
+    "dagster-webserver",
+)
+
+
+def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: str):
+    """Every other module of the installed package imports where everything but
+    Dagster is installed, and the Dagster package refuses by name there.
+
+    Every other extra goes in, so a module behind some other extra is not
+    mistaken for one that needs Dagster: the only thing this environment lacks is
+    the `[dagster]` extra, and the first assertion checks that.
+    """
+
+    done = _run_isolated(
+        wheel,
+        "import importlib, sys\n"
+        "from importlib import metadata\n"
+        "from pathlib import Path\n"
+        "import exmergo_dex_core\n"
+        f"for name in {DAGSTER_DISTRIBUTIONS!r}:\n"
+        "    try:\n"
+        "        metadata.version(name)\n"
+        "    except metadata.PackageNotFoundError:\n"
+        "        continue\n"
+        "    raise SystemExit(f'{name} is installed')\n"
+        "base = Path(exmergo_dex_core.__file__).parent\n"
+        "modules = []\n"
+        "for path in sorted(base.rglob('*.py')):\n"
+        "    parts = list(path.relative_to(base.parent).with_suffix('').parts)\n"
+        "    if parts[-1] == '__init__':\n"
+        "        parts = parts[:-1]\n"
+        "    modules.append('.'.join(parts))\n"
+        "failed = {}\n"
+        "for name in modules:\n"
+        "    if name == 'exmergo_dex_core.dagster' or name.startswith("
+        "'exmergo_dex_core.dagster.'):\n"
+        "        continue\n"
+        "    try:\n"
+        "        importlib.import_module(name)\n"
+        "    except BaseException as exc:\n"
+        "        failed[name] = f'{type(exc).__name__}: {exc}'\n"
+        "assert not failed, failed\n"
+        "assert not [m for m in sys.modules if m.split('.')[0] == 'dagster'"
+        " or m.split('.')[0].startswith('dagster_')]\n"
+        "from exmergo_dex_core import DagsterDependencyError\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        "try:\n"
+        "    import exmergo_dex_core.dagster\n"
+        "except DagsterDependencyError as exc:\n"
+        "    assert not isinstance(exc, ImportError), type(exc).__mro__\n"
+        "    assert 'exmergo-dex-core[dagster]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print(len(modules), 'refused')\n",
+        extras=_every_extra_but_dagster(),
+    )
+
+    assert done.returncode == 0, done.stderr
+    count, verdict = done.stdout.split()
+    assert verdict == "refused"
+    assert int(count) > 100, count
+
+
+def test_a_bare_install_refuses_the_dagster_package_by_name(wheel: str):
+    """The cheapest install there is: no extra at all. Importing the Dagster
+    package is still a prerequisite naming the extra, and asking whether Dagster
+    is here imports nothing of it."""
+
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core.dagster_dependency import (\n"
+        "    DAGSTER_DISTRIBUTIONS, DagsterDependencyError, missing_distributions,\n"
+        ")\n"
+        "assert missing_distributions() == list(DAGSTER_DISTRIBUTIONS)\n"
+        "try:\n"
+        "    import exmergo_dex_core.dagster\n"
+        "except ImportError as exc:\n"
+        "    raise SystemExit(f'an ImportError, not the prerequisite: {exc!r}')\n"
+        "except DagsterDependencyError as exc:\n"
+        "    assert 'pip install \"exmergo-dex-core[dagster]\"' in str(exc), exc\n"
+        "    print('refused')\n"
+        "assert 'exmergo_dex_core.dagster' not in sys.modules\n"
+        "assert not [m for m in sys.modules if m.split('.')[0] == 'dagster']\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
+# --- the Cube install boundary, from an actual wheel ---------------------------
+#
+# `[cube]` is the dialect engine and nothing Cube ships: the reader is dex's own.
+# A base install refuses `vendor: cube` by name without importing sqlglot, and
+# still validates the configuration; the extra catalogs a layer with no server.
+
+CUBE_CONFIG = """connector: duckdb
+semantic:
+  vendor: cube
+  cube:
+    files:
+      - model/orders.yml
+"""
+
+CUBE_MODEL = """cubes:
+  - name: orders
+    sql_table: demo.main.orders
+    dimensions:
+      - name: order_id
+        sql: "{CUBE}.order_id"
+        type: number
+        primary_key: true
+    measures:
+      - name: order_count
+        type: count
+"""
+
+
+def _cube_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "cube_repo"
+    (root / ".dex").mkdir(parents=True)
+    (root / "model").mkdir()
+    (root / ".dex" / "config.yml").write_text(CUBE_CONFIG, encoding="utf-8")
+    (root / "model" / "orders.yml").write_text(CUBE_MODEL, encoding="utf-8")
+    return root
+
+
+def test_a_base_install_refuses_cube_by_name_and_imports_no_dialect_engine(
+    wheel: str, tmp_path: Path
+):
+    root = _cube_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core import CubeDependencyError, DexEngine\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        f"engine = DexEngine.from_repo({str(root)!r})\n"
+        "assert engine.config.semantic.cube.files\n"
+        "try:\n"
+        "    engine.semantic_catalog_source()\n"
+        "except CubeDependencyError as exc:\n"
+        "    assert 'exmergo-dex-core[cube]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print('refused')\n"
+        "assert 'sqlglot' not in sys.modules\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
+def test_config_validate_reads_a_cube_block_on_a_base_install(
+    wheel: str, tmp_path: Path
+):
+    root = _cube_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'config', 'validate'], "
+        "capture_output=True, text=True).stdout\n"
+        "print(json.loads(out)['status'])\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
+
+
+def test_the_cube_extra_catalogs_a_layer_with_no_server(wheel: str, tmp_path: Path):
+    root = _cube_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'explore', 'semantic', 'list'], "
+        "capture_output=True, text=True).stdout\n"
+        "data = json.loads(out)['data']\n"
+        "print(data['vendor'], [m['name'] for m in data['metrics']])\n",
+        extras=["cube"],
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "cube ['orders.order_count']"
+
+
+METRIC_VIEW_CONFIG = """connector: duckdb
+semantic:
+  vendor: databricks
+  databricks:
+    files:
+      - views/orders.yaml
+"""
+
+METRIC_VIEW = """version: 1.1
+source: demo.main.orders
+fields:
+  - name: status
+    expr: status
+measures:
+  - name: order_count
+    expr: COUNT(1)
+"""
+
+
+def _metric_view_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "metric_view_repo"
+    (root / ".dex").mkdir(parents=True)
+    (root / "views").mkdir()
+    (root / ".dex" / "config.yml").write_text(METRIC_VIEW_CONFIG, encoding="utf-8")
+    (root / "views" / "orders.yaml").write_text(METRIC_VIEW, encoding="utf-8")
+    return root
+
+
+def test_a_base_install_refuses_metric_views_by_name_and_imports_no_dialect_engine(
+    wheel: str, tmp_path: Path
+):
+    root = _metric_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core import DexEngine, MetricViewDependencyError\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        f"engine = DexEngine.from_repo({str(root)!r})\n"
+        "assert engine.config.semantic.databricks.files\n"
+        "try:\n"
+        "    engine.semantic_catalog_source()\n"
+        "except MetricViewDependencyError as exc:\n"
+        "    assert 'exmergo-dex-core[metric-views]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print('refused')\n"
+        "assert 'sqlglot' not in sys.modules\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
+def test_config_validate_reads_a_metric_view_block_on_a_base_install(
+    wheel: str, tmp_path: Path
+):
+    root = _metric_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'config', 'validate'], "
+        "capture_output=True, text=True).stdout\n"
+        "print(json.loads(out)['status'])\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
+
+
+def test_the_metric_views_extra_catalogs_a_layer_with_no_workspace(
+    wheel: str, tmp_path: Path
+):
+    root = _metric_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'explore', 'semantic', 'list'], "
+        "capture_output=True, text=True).stdout\n"
+        "data = json.loads(out)['data']\n"
+        "print(data['vendor'], [m['name'] for m in data['metrics']])\n",
+        extras=["metric-views"],
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "databricks ['orders.order_count']"
+
+
+SEMANTIC_VIEW_CONFIG = """connector: duckdb
+semantic:
+  vendor: snowflake
+  snowflake:
+    files:
+      - views/sales.yaml
+"""
+
+SEMANTIC_VIEW = """name: sales
+tables:
+  - name: orders
+    base_table: {database: demo, schema: main, table: orders}
+    primary_key: {columns: [order_id]}
+    dimensions:
+      - name: status
+        expr: status
+    metrics:
+      - name: order_count
+        expr: COUNT(order_id)
+"""
+
+
+def _semantic_view_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "semantic_view_repo"
+    (root / ".dex").mkdir(parents=True)
+    (root / "views").mkdir()
+    (root / ".dex" / "config.yml").write_text(SEMANTIC_VIEW_CONFIG, encoding="utf-8")
+    (root / "views" / "sales.yaml").write_text(SEMANTIC_VIEW, encoding="utf-8")
+    return root
+
+
+def test_a_base_install_refuses_semantic_views_by_name_and_imports_no_dialect_engine(
+    wheel: str, tmp_path: Path
+):
+    root = _semantic_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core import DexEngine, SemanticViewDependencyError\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        f"engine = DexEngine.from_repo({str(root)!r})\n"
+        "assert engine.config.semantic.snowflake.files\n"
+        "try:\n"
+        "    engine.semantic_catalog_source()\n"
+        "except SemanticViewDependencyError as exc:\n"
+        "    assert 'exmergo-dex-core[semantic-views]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print('refused')\n"
+        "assert 'sqlglot' not in sys.modules\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
+def test_config_validate_reads_a_semantic_view_block_on_a_base_install(
+    wheel: str, tmp_path: Path
+):
+    root = _semantic_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'config', 'validate'], "
+        "capture_output=True, text=True).stdout\n"
+        "print(json.loads(out)['status'])\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
+
+
+def test_the_semantic_views_extra_catalogs_a_layer_with_no_account(
+    wheel: str, tmp_path: Path
+):
+    root = _semantic_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'explore', 'semantic', 'list'], "
+        "capture_output=True, text=True).stdout\n"
+        "data = json.loads(out)['data']\n"
+        "print(data['vendor'], [m['name'] for m in data['metrics']])\n",
+        extras=["semantic-views"],
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "snowflake ['sales.orders.order_count']"
+
+
+def test_the_bundled_source_builds_at_the_pinned_release(tmp_path: Path):
+    """The installed plugin's engine reports the release it ships, not `0.0.0`.
+
+    A plugin cache is the repository without its `.git`, and the skill launcher
+    builds `packages/dex-core` from there, so hatch-vcs cannot read the tag and
+    reports `fallback_version`. Before #731 that was `0.0.0`, and every cache
+    and baseline the plugin wrote said so. This builds in exactly that layout:
+    the package two levels under a root that has no `.git`.
+    """
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_dex_skill_wrapper",
+        PACKAGE_ROOT.parents[1] / "skills" / "explore" / "scripts" / "run.py",
+    )
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    bundled = tmp_path / "plugin" / "packages" / "dex-core"
+    shutil.copytree(
+        PACKAGE_ROOT,
+        bundled,
+        ignore=shutil.ignore_patterns(
+            ".venv", "__pycache__", ".pytest_cache", "dist", "tests", "*.egg-info"
+        ),
+    )
+    out = tmp_path / "dist"
+    subprocess.run(  # noqa: S603  (a fixed argv, no shell)
+        [_uv(), "build", "--wheel", "--out-dir", str(out), str(bundled)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    built = [p.name for p in out.glob("*.whl")]
+    assert built and built[0].startswith(
+        f"exmergo_dex_core-{launcher.DEX_CORE_VERSION}-"
+    ), built

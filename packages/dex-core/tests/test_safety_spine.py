@@ -9,8 +9,11 @@ logic arrives.
 
 from __future__ import annotations
 
+import importlib
 import json
+import re
 import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -191,11 +194,6 @@ def test_a_shape_gated_cast_never_reaches_a_non_numeric_value(tmp_path: Path):
 
 
 def test_type_contradiction_note_carries_no_raw_value(tmp_path: Path):
-    """#204: the concrete epoch integer, and the concrete date-shaped string,
-    must never reach the generated data-quality note text -- only the
-    fraction, the format/unit name, and (for epoch) the *translated* calendar
-    date, which is derived from an aggregate MIN/MAX, not a row value."""
-
     import duckdb
 
     from exmergo_dex_core.explore.profile import profile
@@ -216,19 +214,22 @@ def test_type_contradiction_note_carries_no_raw_value(tmp_path: Path):
         adapter.close()
 
     notes = " ".join(dataset.data_quality)
-    assert "epoch" in notes.lower()
+    assert "unix-epoch-seconds" in notes
+    assert "100%" in notes
+    assert "implied date range" not in notes
     for i in range(50):
         assert str(1_700_000_000 + i) not in notes, (
             "no concrete epoch value may appear in note text"
         )
-    # The translated calendar date is what appears, not the integer.
-    assert "2023-11-14" in notes
+    assert "2023-11-14" not in notes
 
 
 def test_heterogeneous_key_note_carries_no_raw_value(tmp_path: Path):
     """#205: neither a concrete numeric id nor a concrete hash string may
     reach the generated data-quality note text -- only fractions and a
-    length-derived shape label."""
+    length-derived shape label. Both consequence clauses are covered: `id`
+    mixes numeric ids with hashes (the cast warning), `ref` mixes hashes with
+    slugs and no numeric group (the join warning, #481)."""
 
     import hashlib
 
@@ -238,15 +239,21 @@ def test_heterogeneous_key_note_carries_no_raw_value(tmp_path: Path):
 
     path = tmp_path / "heterogeneous_key.duckdb"
     conn = duckdb.connect(str(path))
-    conn.execute("CREATE TABLE t (id VARCHAR PRIMARY KEY)")
-    rows = [(str(1000 + i),) for i in range(90)]
+    conn.execute("CREATE TABLE t (id VARCHAR PRIMARY KEY, ref VARCHAR UNIQUE)")
     # md5-shaped test fixture data only, not a security use.
     hashes = [
         hashlib.md5(str(i).encode(), usedforsecurity=False).hexdigest()
         for i in range(10)
     ]
-    rows += [(h,) for h in hashes]
-    conn.executemany("INSERT INTO t VALUES (?)", rows)
+    ref_hashes = [
+        hashlib.md5(f"ref-{i}".encode(), usedforsecurity=False).hexdigest()
+        for i in range(50)
+    ]
+    slugs = [f"legacy-{i:03d}" for i in range(50)]
+    ids = [str(1000 + i) for i in range(90)] + hashes
+    conn.executemany(
+        "INSERT INTO t VALUES (?, ?)", list(zip(ids, ref_hashes + slugs, strict=True))
+    )
     conn.close()
 
     adapter = DuckDBAdapter(path)
@@ -259,20 +266,26 @@ def test_heterogeneous_key_note_carries_no_raw_value(tmp_path: Path):
     assert "mixes value shapes" in notes
     for i in range(90):
         assert str(1000 + i) not in notes, "no concrete numeric id in note text"
-    for h in hashes:
+    for h in hashes + ref_hashes:
         assert h not in notes, "no concrete hash value in note text"
+    for slug in slugs:
+        assert slug not in notes, "no concrete slug in note text"
     # Only the fraction and the length-derived shape label appear.
     assert "90% numeric" in notes and "md5-shaped" in notes
+    assert "50% other" in notes
+    assert "a join or filter written for one shape" in notes
 
 
-# `dex demo` is the one verb that creates a data file, so the read-only rule has
-# to hold around it in a way a reader can check rather than take on trust. Two
-# tests do that: the generator is structurally sealed off from the connector, and
-# the file it produces is opened read-only like any other the moment it exists.
+# `dex demo` and `dex mirror` are the two verbs that create a data file, so the
+# read-only rule has to hold around them in a way a reader can check rather than
+# take on trust. The writers are structurally sealed off from the connector, and
+# the files they produce are opened read-only like any other the moment they
+# exist.
 
 
-def test_the_demo_generator_is_the_only_writable_duckdb_open():
-    """No writable DuckDB connection exists in the engine outside the generator.
+def test_the_demo_and_mirror_writers_are_the_only_writable_duckdb_opens():
+    """No writable DuckDB connection exists in the engine outside the two
+    writers: the demo generator and the mirror writer (#1793).
 
     Asserted over the source rather than at runtime because the claim is about
     what the code can do, not about what one path happened to do: a future
@@ -284,35 +297,41 @@ def test_the_demo_generator_is_the_only_writable_duckdb_open():
     import exmergo_dex_core
 
     package_root = Path(exmergo_dex_core.__file__).parent
-    generator = package_root / "demo" / "warehouse.py"
+    writers = {
+        package_root / "demo" / "warehouse.py",
+        package_root / "mirror" / "writer.py",
+    }
     openers = [
         path
         for path in package_root.rglob("*.py")
         if "duckdb.connect(" in path.read_text(encoding="utf-8")
     ]
-    assert generator in openers, "the generator is the one that writes"
+    for writer in writers:
+        assert writer in openers, f"{writer.name} is one of the two that write"
     for path in openers:
-        if path == generator:
+        if path in writers:
             continue
         source = path.read_text(encoding="utf-8")
         assert "read_only=True" in source, f"{path} opens DuckDB without read_only"
         assert "read_only=False" not in source, f"{path} opens DuckDB writable"
 
-    # And the generator imports neither the adapter nor the guards, so the
-    # read-only open and the SELECT-only guard have no branch it could take.
-    # Read off the import statements rather than the file text, so the prose
-    # explaining the separation cannot be mistaken for a violation of it.
+    # And neither writer imports the adapters or the guards, so the read-only
+    # open and the SELECT-only guard have no branch they could take. Read off
+    # the import statements rather than the file text, so the prose explaining
+    # the separation cannot be mistaken for a violation of it.
     import ast
 
-    imported: set[str] = set()
-    for node in ast.walk(ast.parse(generator.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            imported.add(node.module or "")
-    assert not any("adapters" in name or "guards" in name for name in imported), (
-        f"the generator must stay off the connector path: {sorted(imported)}"
-    )
+    for writer in writers:
+        imported: set[str] = set()
+        for node in ast.walk(ast.parse(writer.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(node.module or "")
+        assert not any(
+            "adapters" in name or "guards" in name or "connect" in name
+            for name in imported
+        ), f"{writer} must stay off the connector path: {sorted(imported)}"
 
 
 def test_a_generated_demo_warehouse_is_opened_read_only(tmp_path: Path):
@@ -354,6 +373,7 @@ def test_combination_probe_sql_is_select_only_in_every_dialect():
         "postgres",
         "redshift",
         "clickhouse",
+        "trino",
     )
     for dialect in dialects:
         assert assert_select_only(sql, dialect=dialect) == sql
@@ -562,7 +582,15 @@ def test_cost_guard_blocks_over_ceiling():
 
 @pytest.mark.parametrize(
     "connector",
-    ["bigquery", "snowflake", "databricks", "redshift", "postgres", "clickhouse"],
+    [
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "redshift",
+        "postgres",
+        "clickhouse",
+        "trino",
+    ],
 )
 def test_row_attribution_never_spends_unasked_on_a_metered_connector(
     connector, dbt_project_dir: Path, monkeypatch
@@ -608,7 +636,15 @@ def test_row_attribution_never_spends_unasked_on_a_metered_connector(
 
 @pytest.mark.parametrize(
     "connector",
-    ["bigquery", "snowflake", "databricks", "redshift", "postgres", "clickhouse"],
+    [
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "redshift",
+        "postgres",
+        "clickhouse",
+        "trino",
+    ],
 )
 def test_build_verification_never_spends_unasked_on_a_metered_connector(
     connector, dbt_project_dir: Path, monkeypatch
@@ -674,6 +710,438 @@ def test_build_verification_never_spends_unasked_on_a_metered_connector(
     assert verification.findings == [] and verification.offer is None
 
 
+class _EstimatingAdapter:
+    """The smallest adapter that can be asked what a statement will cost.
+
+    Deliberately not a connector's real adapter: the assertion is about the
+    order dex does things in, and a fake that prices every statement at a fixed
+    magnitude makes the handshake fire without any warehouse in the picture.
+    """
+
+    def __init__(self, connector: str):
+        from exmergo_dex_core.connect import paradigm_for
+        from exmergo_dex_core.guards.cost_guard import CostGate
+
+        self.connector = connector
+        self.dialect = "duckdb"
+        self.paradigm = paradigm_for(connector, DexConfig(connector=connector))
+        self.cost_gate = CostGate(
+            paradigm=self.paradigm,
+            ceiling=None,
+            session_ceiling=None,
+            session_spent=0.0,
+            confirmed=False,
+            connector=connector,
+            command="transform test",
+        )
+
+    def query_estimate(self, sql: str) -> float:
+        return 1_000.0
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "redshift",
+        "postgres",
+        "clickhouse",
+        "trino",
+    ],
+)
+def test_mutation_coverage_prices_its_whole_batch_before_running_any_of_it(
+    connector, dbt_project_dir: Path, monkeypatch
+):
+    """N dbt runs behind one handshake, and none of them before it.
+
+    This is the largest thing dex can be asked to run: one dbt invocation per
+    mutant, each of them a real query against the dev target. The cost rule is
+    the same as everywhere else, but the stakes are multiplied, so the ordering
+    matters more: the batch is priced and confirmed as one number, and an
+    unconfirmed call must execute nothing at all. A per-mutant ask would be
+    worse than useless, since the caller would answer twenty times for one
+    question and could not see the total before the first run.
+    """
+
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError
+    from exmergo_dex_core.transform import commands as transform_commands
+
+    (dbt_project_dir / "models" / "staging" / "fct.sql").write_text(
+        "select o.id, o.amount from {{ ref('stg_customers') }} o where o.amount > 1\n",
+        encoding="utf-8",
+    )
+    build_module = importlib.import_module("exmergo_dex_core.transform.build")
+    invoked: list[str] = []
+
+    def fake_runner(timeout, cwd, env=None):
+        def run(argv):
+            invoked.append(argv[1])
+            target_path = Path(argv[argv.index("--target-path") + 1])
+            target_path.mkdir(parents=True, exist_ok=True)
+            (target_path / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"project_name": "dex_test"},
+                        "nodes": {
+                            "model.dex_test.fct": {
+                                "name": "fct",
+                                "unique_id": "model.dex_test.fct",
+                                "package_name": "dex_test",
+                                "language": "sql",
+                                "config": {"materialized": "ephemeral"},
+                                "depends_on": {"nodes": []},
+                                "compiled_code": (
+                                    "select id, amount from raw where amount > 1"
+                                ),
+                            },
+                            "test.dex_test.not_null_fct_id.abc": {
+                                "name": "not_null_fct_id",
+                                "unique_id": "test.dex_test.not_null_fct_id.abc",
+                                "resource_type": "test",
+                                "attached_node": "model.dex_test.fct",
+                                "depends_on": {"nodes": ["model.dex_test.fct"]},
+                                "compiled_code": (
+                                    "with __dbt__cte__fct as (select id from raw) "
+                                    "select id from __dbt__cte__fct"
+                                ),
+                            },
+                        },
+                        "unit_tests": {},
+                    }
+                )
+            )
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout="", stderr=""
+            )
+
+        return run
+
+    monkeypatch.setattr(build_module, "_default_runner", fake_runner)
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.dev_target"),
+        "check",
+        lambda *a, **k: [],
+    )
+    engine = DexEngine(
+        connector=connector,
+        repo_root=str(dbt_project_dir.parent),
+        store=FilesystemStore(dbt_project_dir.parent),
+        config=DexConfig(
+            connector=connector, dbt_target="dev", dbt_project_dir=dbt_project_dir.name
+        ),
+    )
+    monkeypatch.setattr(
+        DexEngine, "_adapter", lambda self, command=None: _EstimatingAdapter(connector)
+    )
+
+    with pytest.raises(ConfirmationRequiredError):
+        transform_commands.test_mutations(engine, "fct")
+    # Compiling to find the defects is free and never executes the model; what
+    # must not have happened is a test run, which is what spends.
+    assert "test" not in invoked
+
+
+def _mutation_dbt(
+    invoked: list[str], *, show_stdout: str = "", on_run=None, downstream=False
+):
+    """A dbt stand-in for mutation coverage: one model, one test, one comparison.
+
+    Every invocation writes the same manifest (the comparison node carries
+    compiled SQL that reads the model's CTE, so it can be priced), a test run
+    passes, and a show prints ``show_stdout``. ``downstream`` adds a mart that
+    reads the model, with one test whose compiled SQL inlines the chain.
+    """
+
+    below: dict = {}
+    child_map: dict = {}
+    if downstream:
+        below = {
+            "model.dex_test.mart": {
+                "name": "mart",
+                "unique_id": "model.dex_test.mart",
+                "resource_type": "model",
+                "package_name": "dex_test",
+                "language": "sql",
+                "original_file_path": "models/staging/mart.sql",
+                "config": {"materialized": "ephemeral"},
+                "depends_on": {"nodes": ["model.dex_test.fct"]},
+            },
+            "test.dex_test.mart_counts": {
+                "name": "mart_counts",
+                "unique_id": "test.dex_test.mart_counts",
+                "resource_type": "test",
+                "depends_on": {"nodes": ["model.dex_test.mart"]},
+                "compiled_code": (
+                    "with __dbt__cte__fct as (select id from raw), "
+                    "__dbt__cte__mart as (select count(*) as n from __dbt__cte__fct) "
+                    "select n from __dbt__cte__mart where n <> 2"
+                ),
+            },
+        }
+        child_map = {
+            "model.dex_test.fct": [
+                "model.dex_test.mart",
+                "test.dex_test.not_null_fct_id.abc",
+            ],
+            "model.dex_test.mart": ["test.dex_test.mart_counts"],
+        }
+
+    def factory(timeout, cwd, env=None):
+        def run(argv):
+            invoked.append(argv[1])
+            if on_run is not None:
+                on_run(argv)
+            target_path = Path(argv[argv.index("--target-path") + 1])
+            target_path.mkdir(parents=True, exist_ok=True)
+            shadow = Path(argv[argv.index("--project-dir") + 1])
+            # As in dbt, the comparison is a node once its file is in the copy.
+            comparison = {
+                "model.dex_test.dex_mutation_equivalence": {
+                    "name": "dex_mutation_equivalence",
+                    "unique_id": "model.dex_test.dex_mutation_equivalence",
+                    "resource_type": "model",
+                    "compiled_code": (
+                        "with __dbt__cte__fct as (select id from raw) "
+                        "select count(*) from __dbt__cte__fct"
+                    ),
+                }
+            }
+            if not list(shadow.rglob("dex_mutation_equivalence.sql")):
+                comparison = {}
+            (target_path / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"project_name": "dex_test"},
+                        "child_map": child_map,
+                        "nodes": {
+                            **comparison,
+                            **below,
+                            "model.dex_test.fct": {
+                                "name": "fct",
+                                "unique_id": "model.dex_test.fct",
+                                "package_name": "dex_test",
+                                "language": "sql",
+                                "config": {"materialized": "ephemeral"},
+                                "depends_on": {"nodes": []},
+                                "compiled_code": (
+                                    "select id, amount from raw where amount > 1"
+                                ),
+                            },
+                            "test.dex_test.not_null_fct_id.abc": {
+                                "name": "not_null_fct_id",
+                                "unique_id": "test.dex_test.not_null_fct_id.abc",
+                                "resource_type": "test",
+                                "attached_node": "model.dex_test.fct",
+                                "depends_on": {"nodes": ["model.dex_test.fct"]},
+                                "compiled_code": (
+                                    "with __dbt__cte__fct as (select id from raw) "
+                                    "select id from __dbt__cte__fct"
+                                ),
+                            },
+                        },
+                        "unit_tests": {},
+                    }
+                )
+            )
+            if argv[1] in {"test", "show"}:
+                (target_path / "run_results.json").write_text(
+                    json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "unique_id": "test.dex_test.not_null_fct_id.abc",
+                                    "status": "pass",
+                                    "execution_time": 0.0,
+                                }
+                            ]
+                        }
+                    )
+                )
+            stdout = show_stdout if argv[1] == "show" else ""
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=stdout, stderr=""
+            )
+
+        return run
+
+    return factory
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "redshift",
+        "postgres",
+        "clickhouse",
+        "trino",
+    ],
+)
+def test_downstream_tests_are_opt_in_and_priced_into_the_one_batch_estimate(
+    connector, dbt_project_dir: Path, monkeypatch
+):
+    """A downstream test recomputes the mutant beneath the model it reads, so
+    on a metered connector it is spend: left out unless asked for, and asked
+    for, priced into the one batch the caller confirms before anything runs."""
+
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError
+    from exmergo_dex_core.transform import commands as transform_commands
+
+    staging = dbt_project_dir / "models" / "staging"
+    (staging / "fct.sql").write_text(
+        "select o.id, o.amount from {{ ref('stg_customers') }} o where o.amount > 1\n",
+        encoding="utf-8",
+    )
+    (staging / "mart.sql").write_text(
+        "select count(*) as n from {{ ref('fct') }}\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.dev_target"),
+        "check",
+        lambda *a, **k: [],
+    )
+    engine = DexEngine(
+        connector=connector,
+        repo_root=str(dbt_project_dir.parent),
+        store=FilesystemStore(dbt_project_dir.parent),
+        config=DexConfig(
+            connector=connector, dbt_target="dev", dbt_project_dir=dbt_project_dir.name
+        ),
+    )
+    monkeypatch.setattr(
+        DexEngine, "_adapter", lambda self, command=None: _EstimatingAdapter(connector)
+    )
+
+    def handshake(**kwargs):
+        invoked: list[str] = []
+        monkeypatch.setattr(
+            importlib.import_module("exmergo_dex_core.transform.build"),
+            "_default_runner",
+            _mutation_dbt(invoked, downstream=True),
+        )
+        with pytest.raises(ConfirmationRequiredError) as raised:
+            transform_commands.test_mutations(
+                engine, "fct", check_equivalence=False, **kwargs
+            )
+        assert "test" not in invoked and "show" not in invoked
+        return raised.value.request.data
+
+    unasked = handshake()
+    asked = handshake(downstream=True)
+    assert (
+        asked["per_table_bytes"]["(baseline)"]
+        > (unasked["per_table_bytes"]["(baseline)"])
+    )
+    assert asked["estimated_bytes"] == sum(asked["per_table_bytes"].values())
+    assert asked["estimated_bytes"] > unasked["estimated_bytes"]
+    assert (staging / "mart.sql").read_text().endswith("}}\n")
+    assert "ephemeral" not in (staging / "mart.sql").read_text()
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "redshift",
+        "postgres",
+        "clickhouse",
+        "trino",
+    ],
+)
+def test_the_equivalence_check_is_priced_into_the_one_batch_estimate(
+    connector, dbt_project_dir: Path, monkeypatch
+):
+    """Comparing each survivor with the model is spend on every connector but
+    DuckDB, so asked for it is priced into the batch the caller already
+    confirms: one number, as if every mutant survived, and nothing runs first.
+    Where dex has no verified comparison it is left out of the number entirely
+    rather than priced and then skipped."""
+
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError
+    from exmergo_dex_core.transform import commands as transform_commands
+
+    (dbt_project_dir / "models" / "staging" / "fct.sql").write_text(
+        "select o.id, o.amount from {{ ref('stg_customers') }} o where o.amount > 1\n",
+        encoding="utf-8",
+    )
+    invoked: list[str] = []
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.build"),
+        "_default_runner",
+        _mutation_dbt(invoked),
+    )
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.dev_target"),
+        "check",
+        lambda *a, **k: [],
+    )
+    engine = DexEngine(
+        connector=connector,
+        repo_root=str(dbt_project_dir.parent),
+        store=FilesystemStore(dbt_project_dir.parent),
+        config=DexConfig(
+            connector=connector, dbt_target="dev", dbt_project_dir=dbt_project_dir.name
+        ),
+    )
+    monkeypatch.setattr(
+        DexEngine, "_adapter", lambda self, command=None: _EstimatingAdapter(connector)
+    )
+
+    with pytest.raises(ConfirmationRequiredError) as raised:
+        transform_commands.test_mutations(engine, "fct", check_equivalence=True)
+
+    lines = raised.value.request.data["per_table_bytes"]
+    verified = connector in {"bigquery", "snowflake", "postgres"}
+    assert ("(equivalence self-check)" in lines) is verified
+    assert ("(equivalence checks, if every mutant survives)" in lines) is verified
+    assert raised.value.request.data["estimated_bytes"] == sum(lines.values())
+    assert "test" not in invoked and "show" not in invoked
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "redshift",
+        "postgres",
+        "clickhouse",
+        "trino",
+    ],
+)
+def test_mutation_coverage_refuses_a_cap_above_the_engine_ceiling(
+    connector, dbt_project_dir: Path, monkeypatch
+):
+    """The ceiling is a cost boundary, so a flag may narrow it and never widen
+    it, which is the same rule `--scope` follows against a committed allowlist.
+    Refused before anything opens a connection."""
+
+    from exmergo_dex_core.transform import commands as transform_commands
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a refused cap opened a connection")
+
+    monkeypatch.setattr(DexEngine, "_adapter", refuse)
+    engine = DexEngine(
+        connector=connector,
+        repo_root=str(dbt_project_dir.parent),
+        store=FilesystemStore(dbt_project_dir.parent),
+        config=DexConfig(connector=connector),
+    )
+    with pytest.raises(ValueError, match="above the engine ceiling"):
+        transform_commands.test_mutations(engine, "fct", max_mutants=10_000)
+
+
 def test_build_verification_findings_never_become_errors(
     dbt_project_dir: Path, monkeypatch
 ):
@@ -735,6 +1203,75 @@ def test_build_verification_findings_never_become_errors(
     assert payload["ran"] is True and payload["finding_count"] == 1
     # The whole payload is data. Nothing here is an error string.
     assert "errors" not in payload
+
+
+@pytest.mark.parametrize(
+    "error",
+    [DexError("scope 'DEV.DBT_DEV' does not exist"), RuntimeError("went away")],
+    ids=["dex-error", "unexpected"],
+)
+def test_a_build_that_ran_is_reported_whatever_its_sweep_meets(
+    error, dbt_project_dir: Path
+):
+    """Cost surfaced: the sweep runs after dbt has built and billed, and the
+    build's spend is settled and ledgered only once the sweep returns. A sweep
+    that raised on a listing it could not take reported `error` for a build
+    that had run, and its seconds never reached the ledger. Only a cost-guard
+    refusal may escape, because that one is the caller's own budget."""
+
+    from exmergo_dex_core.transform.commands import _verify_build
+
+    target = dbt_project_dir / "target"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.dex_test.fct_orders": {
+                        "name": "fct_orders",
+                        "resource_type": "model",
+                        "relation_name": "warehouse.dbt_dev.fct_orders",
+                        "config": {"materialized": "table"},
+                        "compiled_code": "select * from warehouse.raw.orders",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (target / "run_results.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"unique_id": "model.dex_test.fct_orders", "status": "success"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _ListingFails:
+        dialect = "duckdb"
+        cost_gate = None
+
+        def list_objects(self, *, include_views: bool = True):
+            raise error
+
+    engine = DexEngine(
+        connector="duckdb",
+        repo_root=str(dbt_project_dir.parent),
+        store=FilesystemStore(dbt_project_dir.parent),
+        config=DexConfig(connector="duckdb"),
+    )
+    summary = {
+        "success": True,
+        "nodes": [{"unique_id": "model.dex_test.fct_orders", "status": "success"}],
+    }
+    verification = _verify_build(
+        engine, dbt_project_dir, summary, True, adapter=_ListingFails()
+    )
+    assert verification.ran is True
+    assert "could not be listed" in verification.suppressed["row_population"]
 
 
 @pytest.mark.parametrize(
@@ -987,6 +1524,12 @@ def test_a_scope_flag_cannot_widen_the_committed_allowlist():
             "databases",
             config_mod.ClickHouseTarget(databases=["app"]),
         ),
+        ("trino", "catalogs", config_mod.TrinoTarget(catalogs=["lake"])),
+        (
+            "motherduck",
+            "schemas",
+            config_mod.MotherDuckTarget(database="shopdb", schemas=["main"]),
+        ),
     ):
         narrowed = narrow_target(target, connector, [getattr(target, field)[0]])
         assert getattr(narrowed, field) == getattr(target, field)
@@ -1085,8 +1628,15 @@ def test_the_grain_estimate_prices_every_scan_the_grain_run_executes():
 def test_pii_flag_cannot_carry_an_example_value():
     # Structural guarantee: the flag type has no field for a sample value, so PII
     # can be recorded as (column, category, confidence) but never surfaced.
-    assert set(PIIFlag.model_fields) == {"category", "confidence"}
+    assert set(PIIFlag.model_fields) == {"category", "confidence", "refinement"}
     assert "value" not in ColumnProfile.model_fields
+    # The one field added since (#647) is a closed vocabulary naming the shape
+    # rule that decided, so it cannot hold free text either.
+    from exmergo_dex_core.cache import ShapeRefinement
+
+    assert PIIFlag.model_fields["refinement"].annotation == ShapeRefinement | None
+    with pytest.raises(ValueError):
+        PIIFlag(category="name", confidence=0.6, refinement="Ada Lovelace")
 
 
 def test_pii_flag_lives_on_the_column_profile():
@@ -1159,6 +1709,12 @@ def test_query_firewall_unnest_reshapes_but_never_smuggles():
         # is a Join node rather than a FROM source, so the taint rule reaches
         # it by a different path than every other dialect here.
         "clickhouse": "FROM events ARRAY JOIN JSONExtractKeysAndValuesRaw({col}) AS k",
+        # Trino unnests maps and arrays, not JSON, so the document is parsed and
+        # cast to one first; the cast is what the per-dialect allowlist admits.
+        "trino": (
+            "FROM events CROSS JOIN "
+            "UNNEST(CAST(json_parse({col}) AS ARRAY(JSON))) AS u(k)"
+        ),
     }
     for dialect, idiom in idioms.items():
         allowed = "SELECT k " + idiom.format(col="doc")
@@ -1169,6 +1725,55 @@ def test_query_firewall_unnest_reshapes_but_never_smuggles():
         flagged = "SELECT k " + idiom.format(col="payload")
         with pytest.raises(QueryRefusedError):
             inspect_query(flagged, cache, QueryLimits(), dialect=dialect)
+
+
+def test_query_firewall_never_reads_a_past_version_of_a_table():
+    # The cache and its PII verdicts describe each table as it is now. A past
+    # snapshot keeps the schema it had then, so SELECT * over one returns a
+    # column dropped since and never profiled, and a change stream returns rows
+    # the table no longer holds. Every dialect's time-travel spelling is refused,
+    # inside a subquery too, while the plain read beside it is admitted.
+    from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache
+    from exmergo_dex_core.config import QueryLimits
+    from exmergo_dex_core.guards.query_firewall import (
+        QueryRefusedError,
+        inspect_query,
+    )
+
+    cache = DexCache(
+        datasets=[
+            Dataset(
+                identifier="db.main.events",
+                columns=[ColumnProfile(name="id", data_type="INTEGER")],
+            )
+        ]
+    )
+    spellings = {
+        "trino": (
+            "FOR VERSION AS OF 3",
+            "FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:00 UTC'",
+        ),
+        "databricks": ("VERSION AS OF 3", "TIMESTAMP AS OF '2026-01-01'"),
+        "bigquery": ("FOR SYSTEM_TIME AS OF TIMESTAMP '2026-01-01'",),
+        "snowflake": (
+            "AT(OFFSET => -60)",
+            "BEFORE(STATEMENT => '8e5d0ca9-005e-44e6-b858-a8f5b37c5726')",
+            "CHANGES(INFORMATION => DEFAULT) AT(OFFSET => -60)",
+        ),
+        "duckdb": ("AT (VERSION => 3)",),
+    }
+    for dialect, clauses in spellings.items():
+        inspect_query(
+            "SELECT id FROM db.main.events", cache, QueryLimits(), dialect=dialect
+        )
+        for clause in clauses:
+            for sql in (
+                f"SELECT * FROM db.main.events {clause}",  # noqa: S608
+                "SELECT id FROM db.main.events WHERE id IN "  # noqa: S608
+                f"(SELECT id FROM db.main.events {clause})",
+            ):
+                with pytest.raises(QueryRefusedError, match="time travel"):
+                    inspect_query(sql, cache, QueryLimits(), dialect=dialect)
 
 
 def test_firewall_block_threshold_is_a_hard_coded_engine_constant():
@@ -1426,6 +2031,15 @@ def test_propagation_never_proposes_an_edit_inside_an_installed_package(
 
     from exmergo_dex_core.cli import main
 
+    # Declared as well as installed, which is what `dbt deps` leaves behind:
+    # dbt 1.12 refuses to parse a project whose `dbt_packages/` holds a package
+    # its `packages.yml` does not name, so an undeclared one is not a state a
+    # real project can be in. Parsing checks the count and never resolves the
+    # entry, so a hub-shaped declaration needs no network.
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - package: exmergo/utils\n    version: 1.0.0\n",
+        encoding="utf-8",
+    )
     package = dbt_project_dir / "dbt_packages" / "utils"
     (package / "models").mkdir(parents=True)
     (package / "dbt_project.yml").write_text(
@@ -1801,6 +2415,7 @@ def test_the_er_diagram_marks_pii_and_carries_no_column_value():
     from exmergo_dex_core.cache import (
         Dataset,
         DexCache,
+        KeyEvidence,
         PIICategory,
         Relationship,
     )
@@ -1831,6 +2446,18 @@ def test_the_er_diagram_marks_pii_and_carries_no_column_value():
         ],
         candidate_keys=[["customer_id"]],
         grain=["customer_id"],
+        # A key reason is prose, so it is the one new place a value could get
+        # spliced in by a later change. The diagram must not read this field at
+        # all, and asserting it here is what confines it to `explore profile`
+        # by test rather than by accident: `notable_columns` is shared with the
+        # renderer and is one line away from consulting it.
+        key_evidence=[
+            KeyEvidence(
+                columns=["customer_id"],
+                status="reported",
+                reason="customer_id is unique and non-null, aaron@example.com",
+            )
+        ],
     )
     orders = Dataset(
         identifier="shop.main.orders",
@@ -1861,6 +2488,78 @@ def test_the_er_diagram_marks_pii_and_carries_no_column_value():
         assert "pii:government_id 0.90" in mermaid
 
 
+def test_profile_key_evidence_and_notes_carry_counts_not_values():
+    """Where the line between a measurement and a value falls, stated in a test
+    rather than left to a reviewer's judgement.
+
+    A value is a datum read out of a row and rendered as itself: a min, a max,
+    a value domain entry, an address, an id. A count, a distinct count, a ratio
+    and the number of rows that would have to go for a column to be unique are
+    measurements *over* rows, and they are the currency this whole guardrail is
+    denominated in. So the test forbids the first and **requires** the second:
+    a version that reported no numbers would pass a forbid-only assertion while
+    being useless.
+
+    Scoped to `data_quality` and `key_evidence` deliberately, not to the whole
+    payload. A profile legitimately carries min/max and a value domain for safe
+    columns, so a blanket "no sentinel anywhere" assertion would be wrong here
+    in a way it is not wrong for the diagram and the map.
+    """
+
+    from exmergo_dex_core.cache import (
+        Dataset,
+        KeyEvidence,
+        ValueCount,
+        ValueDomain,
+    )
+    from exmergo_dex_core.explore.relationships import data_quality_notes, key_evidence
+    from exmergo_dex_core.explore.results import _profile_dataset_payload
+
+    # Nothing here could hold a value, and the pinned field set is what makes
+    # that a fact rather than a claim about today's code.
+    assert set(KeyEvidence.model_fields) == {"columns", "status", "reason"}
+
+    orders = Dataset(
+        identifier="shop.main.orders",
+        row_count=2037,
+        columns=[
+            ColumnProfile(
+                name="order_id",
+                data_type="BIGINT",
+                distinct_count=1927,
+                distinct_count_exact=True,
+                is_unique=False,
+                null_fraction=0.0,
+                min_value=1,
+                max_value=987654,
+            ),
+            ColumnProfile(
+                name="tier",
+                data_type="VARCHAR",
+                distinct_count=2,
+                value_domain=ValueDomain(
+                    values=[ValueCount(value="platinum", count=3)]
+                ),
+            ),
+        ],
+    )
+    orders.key_evidence = key_evidence(orders)
+    orders.data_quality = data_quality_notes(orders)
+
+    payload = _profile_dataset_payload(orders, show_all_columns=True)
+    notes = " ".join(payload["data_quality"])
+    reasons = " ".join(e["reason"] for e in payload["key_evidence"])
+
+    for value in ("987654", "platinum"):
+        assert value not in notes, "a column value reached a data-quality note"
+        assert value not in reasons, "a column value reached a key reason"
+
+    # The positive half: the measurements a caller acts on are all present.
+    assert "1927 distinct over 2037 rows" in notes
+    assert "110 rows would have to be removed" in notes
+    assert "94.6% of rows" in notes
+
+
 def test_the_map_payload_marks_pii_and_carries_no_column_value():
     """`explore map` returns findings rather than a receipt (issue #202), which
     puts profile content into the envelope for the first time. The rule the
@@ -1876,6 +2575,7 @@ def test_the_map_payload_marks_pii_and_carries_no_column_value():
     from exmergo_dex_core.cache import (
         Dataset,
         DexCache,
+        KeyEvidence,
         PIICategory,
         Relationship,
         ValueCount,
@@ -1910,6 +2610,16 @@ def test_the_map_payload_marks_pii_and_carries_no_column_value():
         ],
         candidate_keys=[["customer_id"]],
         grain=["customer_id"],
+        # As in the diagram test: a key reason is prose, and this payload must
+        # not reach for it. `columns_with_findings` and `notable_columns` are
+        # both shared with this command and both one line from consulting it.
+        key_evidence=[
+            KeyEvidence(
+                columns=["customer_id"],
+                status="reported",
+                reason="customer_id is unique and non-null, aaron@example.com",
+            )
+        ],
     )
     orders = Dataset(
         identifier="shop.main.orders",
@@ -1968,6 +2678,121 @@ def test_changes_are_diffs_not_silent_writes(dbt_project_dir: Path):
     # Planning returns reviewable diffs and touches nothing in the project.
     assert diffs and diffs[0]["unified"]
     assert not new_model.exists()
+
+
+def test_a_mutant_is_never_written_into_the_project(dbt_project_dir: Path, monkeypatch):
+    """Mutation coverage deliberately produces broken SQL, so where that SQL is
+    allowed to exist is the whole safety question.
+
+    Every mutant lives in a throwaway copy and dies with it. The project keeps
+    the bytes it had, and no file anywhere under it carries a mutated statement,
+    including after a run that was interrupted partway.
+    """
+
+    from exmergo_dex_core.transform import commands as transform_commands
+
+    model = dbt_project_dir / "models" / "staging" / "fct.sql"
+    model.write_text(
+        "select id, amount from {{ ref('stg_customers') }} where amount > 1\n",
+        encoding="utf-8",
+    )
+    before = {
+        path: path.read_bytes()
+        for path in dbt_project_dir.rglob("*")
+        if path.is_file() and "target" not in path.parts
+    }
+
+    build_module = importlib.import_module("exmergo_dex_core.transform.build")
+    seen_mutants: list[str] = []
+    seen_comparison: list[str] = []
+
+    def fake_runner(timeout, cwd, env=None):
+        def run(argv):
+            shadow = Path(argv[argv.index("--project-dir") + 1])
+            mutant = shadow / "models" / "staging" / "fct.sql"
+            if mutant.is_file():
+                seen_mutants.append(mutant.read_text())
+            seen_comparison.extend(
+                path.name for path in shadow.rglob("dex_mutation_*.sql")
+            )
+            target_path = Path(argv[argv.index("--target-path") + 1])
+            target_path.mkdir(parents=True, exist_ok=True)
+            (target_path / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"project_name": "dex_test"},
+                        "nodes": {
+                            "model.dex_test.fct": {
+                                "name": "fct",
+                                "unique_id": "model.dex_test.fct",
+                                "package_name": "dex_test",
+                                "language": "sql",
+                                "config": {"materialized": "ephemeral"},
+                                "depends_on": {"nodes": []},
+                                "compiled_code": (
+                                    "select id, amount from raw where amount > 1"
+                                ),
+                            },
+                            "test.dex_test.not_null_fct_id.abc": {
+                                "name": "not_null_fct_id",
+                                "unique_id": "test.dex_test.not_null_fct_id.abc",
+                                "resource_type": "test",
+                                "attached_node": "model.dex_test.fct",
+                                "depends_on": {"nodes": ["model.dex_test.fct"]},
+                            },
+                        },
+                        "unit_tests": {},
+                    }
+                )
+            )
+            if argv[1] == "test":
+                (target_path / "run_results.json").write_text(
+                    json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "unique_id": "test.dex_test.not_null_fct_id.abc",
+                                    "status": "pass",
+                                    "execution_time": 0.0,
+                                }
+                            ]
+                        }
+                    )
+                )
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout="", stderr=""
+            )
+
+        return run
+
+    monkeypatch.setattr(build_module, "_default_runner", fake_runner)
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.dev_target"),
+        "check",
+        lambda *a, **k: [],
+    )
+    engine = DexEngine(
+        connector="duckdb",
+        repo_root=str(dbt_project_dir.parent),
+        store=FilesystemStore(dbt_project_dir.parent),
+        config=DexConfig(
+            connector="duckdb", dbt_target="dev", dbt_project_dir=dbt_project_dir.name
+        ),
+    )
+    transform_commands.test_mutations(engine, "fct")
+
+    # The mutants were real and they were written somewhere other than here.
+    assert any(">=" in text for text in seen_mutants)
+    for path, content in before.items():
+        assert path.read_bytes() == content, f"{path} changed"
+    assert model.read_text() == (
+        "select id, amount from {{ ref('stg_customers') }} where amount > 1\n"
+    )
+    # So were the unmutated twin and the comparison the equivalence check adds:
+    # present in the copy, absent from the project.
+    assert "dex_mutation_baseline.sql" in seen_comparison
+    assert "dex_mutation_equivalence.sql" in seen_comparison
+    assert not list(dbt_project_dir.rglob("dex_mutation_*"))
 
 
 def test_a_house_convention_warns_and_never_imposes(dbt_project_dir: Path):
@@ -2819,7 +3644,7 @@ def test_demo_refuses_to_overwrite_an_existing_warehouse(tmp_path: Path, capsys)
 def test_demo_creates_only_what_it_names_and_never_a_second_config(
     tmp_path: Path, monkeypatch, capsys
 ):
-    """Two artifacts, both reported, and never one that shadows a real project.
+    """Every artifact reported, and never one that shadows a real project.
 
     A `.dex/config.yml` written into a subdirectory of someone's repo would
     silently capture every command run there, which is the same class of harm as
@@ -2834,8 +3659,9 @@ def test_demo_creates_only_what_it_names_and_never_a_second_config(
     monkeypatch.chdir(tmp_path)
     assert main(["demo"]) == 0
     payload = json.loads(capsys.readouterr().out)
+    # Listed with forward slashes, the spelling `created` uses on every platform.
     on_disk = sorted(
-        str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()
+        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()
     )
     assert on_disk == sorted(payload["data"]["created"])
 
@@ -2850,8 +3676,39 @@ def test_demo_creates_only_what_it_names_and_never_a_second_config(
     payload = json.loads(capsys.readouterr().out)
     assert payload["data"]["created"] == ["scratch/second.duckdb"]
     assert not (tmp_path / "scratch" / ".dex").exists()
+    # Nor the dbt project, which no command under that config would find.
+    assert not (tmp_path / "scratch" / "demo_project").exists()
     assert committed.read_text(encoding="utf-8") == before
     assert any("left untouched" in w for w in payload["warnings"])
+
+    # And driven from elsewhere with --repo-root, every artifact lands in the
+    # named root and nothing lands in the cwd, however well a .gitignore there
+    # would hide them. The root is its own git checkout, so the project config
+    # above does not own it and the demo writes its config too.
+    elsewhere, repo = tmp_path / "elsewhere", tmp_path / "repo"
+    elsewhere.mkdir()
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.chdir(elsewhere)
+    assert main(["--repo-root", str(repo), "demo"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["data"]["created"][:2] == ["dex_demo.duckdb", ".dex/config.yml"]
+    # The dbt project, then the orchestration project and its DAGSTER_HOME
+    # (#1741), all under the demo's own directory.
+    assert all(
+        path.startswith(
+            (
+                "demo_project/dbt/",
+                "demo_project/orchestration/",
+                "demo_project/dagster_home/",
+            )
+        )
+        for path in payload["data"]["created"][2:]
+    )
+    written = sorted(
+        p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()
+    )
+    assert written == sorted(payload["data"]["created"])
+    assert list(elsewhere.iterdir()) == []
 
 
 def test_init_never_falls_through_to_a_default_connector(tmp_path: Path, capsys):
@@ -3104,10 +3961,19 @@ def test_the_skill_wrapper_never_installs_into_the_repo_it_is_pointed_at(
     spec.loader.exec_module(wrapper)
 
     monkeypatch.setattr(wrapper.shutil, "which", lambda _name: "/usr/local/bin/uv")
-    monkeypatch.setattr(wrapper.os, "name", "posix")
     issued: list[list[str]] = []
+    # The wrapper execs on POSIX and spawns elsewhere. Both are intercepted, so
+    # the command is asserted on whichever branch this platform takes, rather
+    # than forcing one by setting `os.name`, which `wrapper.os` shares with the
+    # whole process and pathlib reads to choose its path class.
     monkeypatch.setattr(
-        wrapper.os, "execvp", lambda _file, cmd: issued.append(cmd) or None
+        wrapper.os, "execvp", lambda *_a: pytest.fail("exec bypassed the child env")
+    )
+    monkeypatch.setattr(
+        wrapper.os, "execvpe", lambda _file, cmd, _env: issued.append(cmd) or None
+    )
+    monkeypatch.setattr(
+        wrapper.subprocess, "call", lambda cmd, **_kw: issued.append(cmd) or 0
     )
     monkeypatch.setattr(
         wrapper.subprocess,
@@ -3123,8 +3989,14 @@ def test_the_skill_wrapper_never_installs_into_the_repo_it_is_pointed_at(
     monkeypatch.setattr(wrapper.sys, "argv", ["run.py", "--warm"])
     wrapper.main()
 
-    assert len(issued) == 2, "both paths must reach uv"
-    for cmd in issued:
+    # Each path also asks uv its version, to warn on a release that trusts the
+    # withdrawn emSign CA roots. That query installs nothing and reads no
+    # project, and it is held to exactly that shape so it cannot grow into one.
+    probes = [cmd for cmd in issued if cmd == ["uv", "--version"]]
+    runs = [cmd for cmd in issued if cmd != ["uv", "--version"]]
+    assert len(probes) == 2, issued
+    assert len(runs) == 2, "both paths must reach uv"
+    for cmd in runs:
         assert cmd[:3] == ["uv", "run", "--no-project"], cmd
 
 
@@ -3200,7 +4072,7 @@ def test_a_plan_document_changed_in_transit_writes_nothing(dbt_project_dir: Path
         )
         document = engine.export_plan(stored.plan_id).plan
 
-    tampered = _json.loads(_json.dumps(document))
+    tampered = _json.loads(_json.dumps(document.data()))
     tampered["edits"][0]["new_content"] = "select 999 as id\n"
 
     elsewhere = dbt_project_dir.parent.parent / "elsewhere"
@@ -3403,6 +4275,60 @@ def test_no_payload_is_keyed_by_a_warehouse_object_name(capsys):
     )
     env.emit(envelope)  # raises SanitizationError if any object name became a key
     assert capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "preview",
+    [
+        [{"only_in_mutant": "someone@example.com", "only_in_baseline": 0,
+          "mutant_rows": 1, "baseline_rows": 1}],
+        [{"only_in_mutant": 0, "only_in_baseline": 0, "mutant_rows": 1,
+          "baseline_rows": 1, "email": "someone@example.com"}],
+        [{"id": 1, "email": "someone@example.com"}],
+    ],
+)  # fmt: skip
+def test_the_equivalence_check_lets_only_counts_out_of_the_warehouse(
+    preview, dbt_project_dir: Path, monkeypatch, capsys
+):
+    """The comparison reads one row back from the warehouse, so that row is a
+    boundary. dex writes a statement that projects four counts and nothing
+    else; if anything other than exactly those came back, the reader treats it
+    as a comparison that did not run, and none of it reaches stdout."""
+
+    from exmergo_dex_core.transform import commands as transform_commands
+
+    (dbt_project_dir / "models" / "staging" / "fct.sql").write_text(
+        "select id, amount from {{ ref('stg_customers') }} where amount > 1\n",
+        encoding="utf-8",
+    )
+    stdout = json.dumps(
+        {"info": {"name": "ShowNode"}, "data": {"preview": json.dumps(preview)}}
+    )
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.build"),
+        "_default_runner",
+        _mutation_dbt([], show_stdout=stdout),
+    )
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.dev_target"),
+        "check",
+        lambda *a, **k: [],
+    )
+    engine = DexEngine(
+        connector="duckdb",
+        repo_root=str(dbt_project_dir.parent),
+        store=FilesystemStore(dbt_project_dir.parent),
+        config=DexConfig(
+            connector="duckdb", dbt_target="dev", dbt_project_dir=dbt_project_dir.name
+        ),
+    )
+
+    result = transform_commands.test_mutations(engine, "fct")
+    env.emit(to_envelope(result))
+
+    out = capsys.readouterr().out
+    assert "someone@example.com" not in out
+    assert result.equivalence["self_check"] == "failed"
 
 
 _FILE_CANARIES = [
@@ -3666,11 +4592,14 @@ def test_bigquery_a_reserve_for_an_unknown_row_count_bounds_what_profiling_bills
     # reserved. Now the aggregate's own COUNT(*) is captured, so all three can
     # run, and the reserve has to cover them. This is where a reserve narrower
     # than the probes it must pay for would show up as a bill above the quote.
+    # Ahead of the fake, which imports google.api_core at module scope.
+    bigquery = pytest.importorskip(
+        "google.cloud.bigquery", reason="needs the [bigquery] extra"
+    )
+
     from fakes.bigquery import FakeBigQueryClient, FakeTable
 
     from exmergo_dex_core.explore import profile as profile_mod
-
-    bigquery = pytest.importorskip("google.cloud.bigquery")
 
     def rows(sql: str):
         # The three escalation statements are distinguishable by shape, and each
@@ -3862,6 +4791,8 @@ def _sf_adapter(
     confirmed=True,
     databases=None,
     scope_override=None,
+    suspend_after_command=False,
+    ledger=None,
 ):
     from exmergo_dex_core.adapters.snowflake import SnowflakeAdapter
     from exmergo_dex_core.config import SnowflakeTarget
@@ -3874,15 +4805,22 @@ def _sf_adapter(
         session_spent=0.0,
         confirmed=confirmed,
         connector="snowflake",
+        record=ledger.append if ledger is not None else None,
+        history=(lambda: list(ledger)) if ledger is not None else None,
     )
     return SnowflakeAdapter(
         connection=fake_sf_connection,
         cost_gate=gate,
-        target=SnowflakeTarget(warehouse="DEX_WH", databases=databases or []),
+        target=SnowflakeTarget(
+            warehouse="DEX_WH",
+            databases=databases or [],
+            suspend_after_command=suspend_after_command,
+        ),
         account="TESTORG-TESTACCT",
         auth_method="named_connection:key_pair",
         scope_override=scope_override,
         clock=fake_sf_connection.clock,
+        wall_clock=fake_sf_connection.clock.wall,
     )
 
 
@@ -4000,6 +4938,601 @@ def test_an_unresolvable_scope_never_falls_back_on_any_connector(
     assert fake_redshift_connection.data_statements == []
 
 
+def test_the_dev_target_is_the_one_scope_that_may_be_absent(
+    fake_bq_client,
+    fake_databricks,
+    fake_pg_connection,
+    fake_redshift_connection,
+    fake_clickhouse_connection,
+    fake_sf_connection,
+    fake_trino_connection,
+):
+    # Family 2, and its one deliberate exception. A verified build reads the
+    # namespace dbt writes into, which dbt creates on a first build, so before
+    # that build it reads as empty rather than refusing. The exception is that
+    # entry alone: beside it, a committed entry that names nothing still
+    # refuses, and an absent dev target never widens the read to anything the
+    # allowlist did not name. Free throughout, on every metered connector.
+    from exmergo_dex_core.adapters.bigquery import (
+        BigQueryAdapter,
+        BigQueryConnectionError,
+    )
+    from exmergo_dex_core.adapters.clickhouse import (
+        ClickHouseAdapter,
+        ClickHouseConnectionError,
+    )
+    from exmergo_dex_core.adapters.databricks import (
+        DatabricksAdapter,
+        DatabricksConnectionError,
+    )
+    from exmergo_dex_core.adapters.postgres import (
+        PostgresAdapter,
+        PostgresConnectionError,
+    )
+    from exmergo_dex_core.adapters.redshift import (
+        RedshiftAdapter,
+        RedshiftConnectionError,
+    )
+    from exmergo_dex_core.adapters.snowflake import (
+        SnowflakeAdapter,
+        SnowflakeConnectionError,
+    )
+    from exmergo_dex_core.adapters.trino import TrinoAdapter, TrinoConnectionError
+    from exmergo_dex_core.config import (
+        BigQueryTarget,
+        ClickHouseTarget,
+        DatabricksTarget,
+        PostgresTarget,
+        RedshiftTarget,
+        SnowflakeTarget,
+        TrinoTarget,
+    )
+    from exmergo_dex_core.guards.cost_guard import CostGate
+
+    def gate(paradigm, connector):
+        return CostGate(
+            paradigm=paradigm,
+            ceiling=None,
+            session_ceiling=None,
+            session_spent=0.0,
+            confirmed=True,
+            connector=connector,
+        )
+
+    connectors = {
+        "bigquery": (
+            lambda scope: BigQueryAdapter(
+                project="test-proj",
+                cost_gate=gate(env.Paradigm.BYTES_SCANNED, "bigquery"),
+                target=BigQueryTarget(datasets=[scope]),
+                client=fake_bq_client,
+            ),
+            ("shop", "__not_a_dataset__", "dbt_dev"),
+            BigQueryConnectionError,
+        ),
+        "snowflake": (
+            lambda scope: SnowflakeAdapter(
+                connection=fake_sf_connection,
+                cost_gate=gate(env.Paradigm.COMPUTE_TIME, "snowflake"),
+                target=SnowflakeTarget(warehouse="DEX_WH", databases=[scope]),
+                clock=fake_sf_connection.clock,
+            ),
+            ("SHOP.PUBLIC", "SHOP.__NOT_A_SCHEMA__", "SHOP.DBT_DEV"),
+            SnowflakeConnectionError,
+        ),
+        "databricks": (
+            lambda scope: DatabricksAdapter(
+                workspace=fake_databricks.workspace,
+                sql_connect=fake_databricks.sql_connect,
+                cost_gate=gate(env.Paradigm.COMPUTE_TIME, "databricks"),
+                target=DatabricksTarget(warehouse="fake-wh", catalogs=[scope]),
+                clock=fake_databricks.clock,
+            ),
+            ("shop.core", "shop.__not_a_schema__", "shop.dbt_dev"),
+            DatabricksConnectionError,
+        ),
+        "postgres": (
+            lambda scope: PostgresAdapter(
+                connection=fake_pg_connection,
+                cost_gate=gate(env.Paradigm.DB_LOAD, "postgres"),
+                target=PostgresTarget(schemas=[scope]),
+                clock=fake_pg_connection.clock,
+            ),
+            ("shop", "__not_a_schema__", "dbt_dev"),
+            PostgresConnectionError,
+        ),
+        "redshift": (
+            lambda scope: RedshiftAdapter(
+                connection=fake_redshift_connection,
+                cost_gate=gate(env.Paradigm.COMPUTE_TIME, "redshift"),
+                target=RedshiftTarget(schemas=[scope]),
+                clock=fake_redshift_connection.clock,
+            ),
+            ("shop", "__not_a_schema__", "dbt_dev"),
+            RedshiftConnectionError,
+        ),
+        "clickhouse": (
+            lambda scope: ClickHouseAdapter(
+                connection=fake_clickhouse_connection,
+                cost_gate=gate(env.Paradigm.DB_LOAD, "clickhouse"),
+                target=ClickHouseTarget(databases=[scope]),
+            ),
+            ("shop", "__not_a_database__", "dbt_dev"),
+            ClickHouseConnectionError,
+        ),
+        "trino": (
+            lambda scope: TrinoAdapter(
+                connection=fake_trino_connection,
+                cost_gate=gate(env.Paradigm.DB_LOAD, "trino"),
+                target=TrinoTarget(catalogs=[scope]),
+                clock=fake_trino_connection.clock,
+            ),
+            ("memory.shop", "memory.__not_a_schema__", "memory.dbt_dev"),
+            TrinoConnectionError,
+        ),
+    }
+
+    for name, (make, (committed, missing, dev), error) in connectors.items():
+        unread = [o.identifier for o in make(committed).list_objects()]
+        reading = make(committed)
+        reading.read_dev_target(dev)
+        assert [o.identifier for o in reading.list_objects()] == unread, name
+
+        strict = make(missing)
+        strict.read_dev_target(dev)
+        with pytest.raises(error):
+            strict.list_objects()
+
+    assert fake_bq_client.query_calls == []
+    assert fake_sf_connection.data_statements == []
+    assert fake_databricks.connection.data_statements == []
+    assert fake_databricks.connect_count == 0
+    assert fake_pg_connection.data_statements == []
+    assert fake_redshift_connection.data_statements == []
+    assert fake_clickhouse_connection.data_queries == []
+    assert fake_trino_connection.data_queries == []
+
+
+def test_a_scope_flag_cannot_reach_the_dev_target(fake_sf_connection):
+    # Family 2: `--scope` narrows the committed allowlist and nothing else. The
+    # dev target a verified build reads is not in that allowlist, so the flag
+    # can no more name it than any other namespace outside it. Snowflake narrows
+    # inside the adapter; every other connector narrows in `narrow_target`.
+    from exmergo_dex_core.adapters.snowflake import SnowflakeConnectionError
+    from exmergo_dex_core.config import PostgresTarget
+    from exmergo_dex_core.connect import ScopeError, narrow_target
+
+    fake_sf_connection.empty_schemas.add("SHOP.DBT_DEV")
+    adapter = _sf_adapter(
+        fake_sf_connection, databases=["SHOP.PUBLIC"], scope_override=["SHOP.DBT_DEV"]
+    )
+    adapter.read_dev_target("SHOP.DBT_DEV")
+    with pytest.raises(SnowflakeConnectionError, match="never widens"):
+        adapter.list_objects()
+    assert fake_sf_connection.data_statements == []
+
+    with pytest.raises(ScopeError, match="never widens"):
+        narrow_target(PostgresTarget(schemas=["shop"]), "postgres", ["dbt_dev"])
+
+
+def test_the_dev_target_is_read_only_by_the_command_that_asked(
+    monkeypatch, fake_sf_connection
+):
+    # Family 2: reading the dev target is dex judging its own output for one
+    # command. On an engine held across commands, the next one reads exactly
+    # the committed scope again, on the same connection.
+    from fakes.snowflake import FakeSnowflakeTable
+
+    import exmergo_dex_core.connect as connect_mod
+    from exmergo_dex_core.config import DexConfig, SnowflakeTarget
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.storage import MemoryStore
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DBT_DEV",
+            name="DIM_CUSTOMERS",
+            columns=[("ID", "FIXED", False)],
+        )
+    )
+    adapter = _sf_adapter(fake_sf_connection, databases=["SHOP.PUBLIC"])
+    monkeypatch.setattr(connect_mod, "open_adapter", lambda **_kwargs: adapter)
+    engine = DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=["SHOP.PUBLIC"],
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+    )
+
+    built = engine._adapter("transform build", reads_dev_target=True)
+    assert "SHOP.DBT_DEV.DIM_CUSTOMERS" in [o.identifier for o in built.list_objects()]
+    explored = engine._adapter("explore inventory")
+    assert explored is built
+    assert all(o.identifier.startswith("SHOP.PUBLIC.") for o in explored.list_objects())
+
+
+def _dev_built_engine(monkeypatch, fake_sf_connection, **engine_kwargs):
+    """A Snowflake engine whose allowlist reads SHOP.PUBLIC while dbt builds
+    into SHOP.DBT_DEV, holding the one model only a dev build wrote (#893)."""
+
+    from fakes.snowflake import FakeSnowflakeTable
+
+    import exmergo_dex_core.connect as connect_mod
+    from exmergo_dex_core.config import DexConfig, SnowflakeTarget
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.storage import MemoryStore
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DBT_DEV",
+            name="STG_ORDERS",
+            columns=[("ID", "FIXED", False)],
+            rows=10,
+        )
+    )
+    adapter = _sf_adapter(fake_sf_connection, databases=["SHOP.PUBLIC"])
+    monkeypatch.setattr(connect_mod, "open_adapter", lambda **_kwargs: adapter)
+    return DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=["SHOP.PUBLIC"],
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+        **engine_kwargs,
+    )
+
+
+def test_profile_reaches_a_dev_only_build_for_one_command(
+    monkeypatch, fake_sf_connection
+):
+    # Family 2 (#893): a model whose only build is the dev one is outside the
+    # allowlist, so a plain profile cannot name it. `--target dev` reads the dev
+    # namespace for that command, and the cost guard still prices the scan
+    # before anything runs; the next command reads the committed scope again.
+    from exmergo_dex_core.errors import RequestError
+    from exmergo_dex_core.explore.commands import profile
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError
+
+    engine = _dev_built_engine(monkeypatch, fake_sf_connection)
+    with pytest.raises(RequestError, match="no object named"):
+        profile(engine, ["DBT_DEV.STG_ORDERS"])
+    with pytest.raises(ConfirmationRequiredError):
+        profile(engine, ["DBT_DEV.STG_ORDERS"], target="dev")
+    assert fake_sf_connection.data_statements == []
+    assert engine.config.snowflake.databases == ["SHOP.PUBLIC"]
+    with pytest.raises(RequestError, match="no object named"):
+        profile(engine, ["DBT_DEV.STG_ORDERS"])
+
+
+def test_a_dev_profile_never_clears_an_ordinary_query(monkeypatch, fake_sf_connection):
+    # Family 2 (#893): `explore profile --target dev` caches what it profiled so
+    # drafting can read it, but `explore query` reads the committed allowlist,
+    # and a cached dev profile must not clear a relation that allowlist does not
+    # reach. Nothing runs against the dev namespace.
+    from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache
+    from exmergo_dex_core.errors import DexError
+    from exmergo_dex_core.explore.commands import query
+
+    engine = _dev_built_engine(monkeypatch, fake_sf_connection)
+    engine.store.save_cache(
+        DexCache(
+            datasets=[
+                Dataset(
+                    identifier="SHOP.DBT_DEV.STG_ORDERS",
+                    columns=[ColumnProfile(name="ID", data_type="NUMBER")],
+                )
+            ]
+        )
+    )
+    with pytest.raises(DexError):
+        query(engine, "SELECT ID FROM SHOP.DBT_DEV.STG_ORDERS")
+    assert fake_sf_connection.data_statements == []
+    cached = engine.store.load_cache()
+    assert cached is not None
+    assert [d.identifier for d in cached.datasets] == ["SHOP.DBT_DEV.STG_ORDERS"]
+
+
+@pytest.mark.parametrize(
+    ("connector", "target", "scopes", "held_back"),
+    [
+        # A `--scope` that narrows past the dev namespace holds its profiles
+        # back, though the committed allowlist reaches it.
+        (
+            "snowflake",
+            {"databases": ["SHOP"], "dev_database": "SHOP", "dev_schema": "DBT_DEV"},
+            ["SHOP.PUBLIC"],
+            ["SHOP.DBT_DEV.STG_ORDERS"],
+        ),
+        (
+            "snowflake",
+            {"databases": ["SHOP"], "dev_database": "SHOP", "dev_schema": "DBT_DEV"},
+            None,
+            [],
+        ),
+        # A bare BigQuery dev dataset is the configured project's; the same
+        # dataset name in another allowlisted project is a source.
+        (
+            "bigquery",
+            {
+                "project": "shop",
+                "datasets": ["other.dbt_dev"],
+                "dev_dataset": "dbt_dev",
+            },
+            None,
+            ["shop.dbt_dev.stg_orders"],
+        ),
+    ],
+)
+def test_dev_profiles_are_held_back_from_the_scope_a_query_reads(
+    connector, target, scopes, held_back
+):
+    # Family 2 (#893): the cache a query adjudicates on reads what this
+    # command's scope reads, and `--scope` only ever narrows it.
+    from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.explore.commands import _without_dev_profiles
+    from exmergo_dex_core.storage import MemoryStore
+
+    dev = (
+        "SHOP.DBT_DEV.STG_ORDERS"
+        if connector == "snowflake"
+        else ("shop.dbt_dev.stg_orders")
+    )
+    source = (
+        "SHOP.PUBLIC.ORDERS" if connector == "snowflake" else ("other.dbt_dev.orders")
+    )
+    cache = DexCache(
+        datasets=[
+            Dataset(
+                identifier=name, columns=[ColumnProfile(name="id", data_type="INT")]
+            )
+            for name in (dev, source)
+        ]
+    )
+    engine = DexEngine(
+        config=DexConfig.model_validate({"connector": connector, connector: target}),
+        store=MemoryStore(),
+        scopes=scopes,
+    )
+    kept = [d.identifier for d in _without_dev_profiles(engine, cache).datasets]
+    assert sorted({dev, source} - set(kept)) == held_back
+    assert source in kept
+
+
+def _cache_dev_profile(
+    engine, *, pii: bool = False, identifier: str = "SHOP.DBT_DEV.STG_ORDERS"
+) -> None:
+    """What `explore profile --target dev` leaves behind: a profile of the
+    dev-built model, its columns as the warehouse reports them."""
+
+    from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache, PIIFlag
+
+    adapter = engine._adapter("explore profile", reads_dev_target=True)
+    adapter.read_dev_target([identifier.rsplit(".", 1)[0]])
+    _meta, metadata = adapter.table_metadata(identifier)
+    columns = [
+        ColumnProfile(
+            name=c.name,
+            data_type=c.data_type,
+            nullable=c.nullable,
+            pii=(
+                PIIFlag(category="email", confidence=0.95)
+                if pii and c.name == "EMAIL"
+                else None
+            ),
+        )
+        for c in metadata
+    ]
+    engine.store.save_cache(
+        DexCache(
+            datasets=[
+                Dataset(identifier=identifier, columns=columns),
+            ]
+        )
+    )
+
+
+def test_query_without_target_names_the_dev_namespace_and_the_flag(
+    monkeypatch, fake_sf_connection
+):
+    """A dev relation without the flag is refused naming the namespace and flag."""
+
+    # #1133: the plain query used to say "not in the exploration cache; run
+    # `explore profile`", which a caller who just ran `explore profile --target
+    # dev` had already done. It names the namespace and the flag instead, from
+    # the names alone, and nothing runs.
+    from exmergo_dex_core.explore.commands import query
+    from exmergo_dex_core.guards.query_firewall import QueryRefusedError
+
+    engine = _dev_built_engine(monkeypatch, fake_sf_connection)
+    _cache_dev_profile(engine)
+    for name in ("SHOP.DBT_DEV.STG_ORDERS", "DBT_DEV.STG_ORDERS"):
+        with pytest.raises(QueryRefusedError) as refused:
+            query(engine, f"SELECT COUNT(*) FROM {name}")  # noqa: S608
+        message = str(refused.value)
+        assert "SHOP.DBT_DEV" in message
+        assert "--target dev" in message
+        assert "exploration cache" not in message
+    assert fake_sf_connection.data_statements == []
+    # A neighbour in the same batch that reads a source still answers.
+    from exmergo_dex_core.explore.commands import query_batch
+
+    fake_sf_connection.row_resolver = lambda sql: [{"n": 1}]
+    batch = query_batch(
+        engine,
+        [
+            "SELECT COUNT(*) FROM SHOP.DBT_DEV.STG_ORDERS",
+            "SELECT COUNT(*) FROM SHOP.DBT_DEV_INBOX.THREADS",
+        ],
+    )
+    assert [r.status for r in batch.results] == ["refused", "refused"]
+    assert "--target dev" in (batch.results[1].error or "")
+    assert "derives from it (SHOP.DBT_DEV_INBOX)" in (batch.results[1].error or "")
+
+
+def test_query_reads_a_dev_only_build_for_one_command(monkeypatch, fake_sf_connection):
+    """`--target dev` reads the dev namespace for one call only."""
+
+    # #1133: `--target dev` reads the dev namespace for this call, under the
+    # same cost handshake, and the next call reads the committed scope again.
+    # Nothing is written back to config.
+    from exmergo_dex_core.explore.commands import query
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError
+    from exmergo_dex_core.guards.query_firewall import QueryRefusedError
+
+    engine = _dev_built_engine(monkeypatch, fake_sf_connection)
+    _cache_dev_profile(engine)
+    sql = "SELECT COUNT(*) - COUNT(DISTINCT ID) AS DUPES FROM SHOP.DBT_DEV.STG_ORDERS"
+    with pytest.raises(ConfirmationRequiredError):
+        query(engine, sql, target="dev")
+    assert fake_sf_connection.data_statements == []
+
+    engine.confirmed = True
+    engine.budget = 600.0
+    fake_sf_connection.row_resolver = lambda sql: [{"DUPES": 0}]
+    result = query(engine, sql, target="dev")
+    assert result.cells == [[0]]
+    assert any("DBT_DEV" in s.sql.upper() for s in fake_sf_connection.data_statements)
+    assert engine.config.snowflake.databases == ["SHOP.PUBLIC"]
+
+    ran = len(fake_sf_connection.data_statements)
+    with pytest.raises(QueryRefusedError, match="--target dev"):
+        query(engine, sql)
+    assert len(fake_sf_connection.data_statements) == ran
+
+
+def test_query_refuses_a_prod_target_before_anything_opens(
+    monkeypatch, fake_sf_connection
+):
+    """A prod-looking target is refused before any statement."""
+
+    from exmergo_dex_core.explore.commands import query, query_batch
+    from exmergo_dex_core.transform.build import ProdTargetRefusedError
+
+    engine = _dev_built_engine(monkeypatch, fake_sf_connection)
+    for target in ("prod", "production", "staging"):
+        with pytest.raises(ProdTargetRefusedError):
+            query(engine, "SELECT 1", target=target)
+        with pytest.raises(ProdTargetRefusedError):
+            query_batch(engine, ["SELECT 1"], target=target)
+    assert fake_sf_connection.statements == []
+
+
+def test_query_on_the_dev_target_keeps_the_pii_gate_and_values_free_mode(
+    monkeypatch, fake_sf_connection
+):
+    """The PII gate and values-free mode hold under `--target dev`."""
+
+    # #1133: the dev namespace is read like any other relation; the firewall,
+    # the PII gate and values-free mode are unchanged.
+    from exmergo_dex_core.explore.commands import query
+    from exmergo_dex_core.guards.query_firewall import QueryRefusedError
+    from exmergo_dex_core.values_free import ResultMode, ValuesFreeError
+
+    engine = _dev_built_engine(
+        monkeypatch, fake_sf_connection, confirmed=True, budget=600.0
+    )
+    fake_sf_connection.tables[-1].columns.append(("EMAIL", "TEXT", True))
+    _cache_dev_profile(engine, pii=True)
+    with pytest.raises(QueryRefusedError, match="PII"):
+        query(engine, "SELECT EMAIL FROM SHOP.DBT_DEV.STG_ORDERS", target="dev")
+    with pytest.raises(ValuesFreeError):
+        query(
+            engine,
+            "SELECT ID FROM SHOP.DBT_DEV.STG_ORDERS",
+            target="dev",
+            result_mode=ResultMode.VALUES_FREE,
+        )
+    assert fake_sf_connection.data_statements == []
+    fake_sf_connection.row_resolver = lambda sql: [{"N": 10}]
+    result = query(
+        engine,
+        "SELECT COUNT(*) AS N FROM SHOP.DBT_DEV.STG_ORDERS",
+        target="dev",
+        result_mode=ResultMode.VALUES_FREE,
+    )
+    assert result.cells == [[10]]
+
+
+def test_query_on_the_dev_target_reads_a_namespace_dbt_derived(
+    monkeypatch, fake_sf_connection, tmp_path
+):
+    """A namespace dbt derived from the dev one is read and named."""
+
+    # #1133 with #1155: a package's `+schema` builds into DBT_DEV_<name>. Its
+    # model is the build's own output, so `--target dev` reads that namespace
+    # too, for the project's manifest relations, and says so.
+    import json
+
+    from fakes.snowflake import FakeSnowflakeTable
+
+    from exmergo_dex_core.explore.commands import query
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DBT_DEV_INBOX",
+            name="THREADS",
+            columns=[("ID", "FIXED", False)],
+            rows=6,
+        )
+    )
+    project = tmp_path / "shop"
+    (project / "target").mkdir(parents=True)
+    (project / "dbt_project.yml").write_text("name: shop\nprofile: shop\n")
+    (project / "target" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.inbox.threads": {
+                        "resource_type": "model",
+                        "relation_name": '"SHOP"."DBT_DEV_INBOX"."THREADS"',
+                    }
+                }
+            }
+        )
+    )
+    engine = _dev_built_engine(
+        monkeypatch,
+        fake_sf_connection,
+        confirmed=True,
+        budget=600.0,
+        repo_root=str(tmp_path),
+    )
+    engine.config.dbt_project_dir = "shop"
+    _cache_dev_profile(engine, identifier="SHOP.DBT_DEV_INBOX.THREADS")
+    fake_sf_connection.row_resolver = lambda sql: [{"N": 6}]
+    result = query(
+        engine, "SELECT COUNT(*) AS N FROM SHOP.DBT_DEV_INBOX.THREADS", target="dev"
+    )
+    assert result.cells == [[6]]
+    assert any("SHOP.DBT_DEV_INBOX" in note for note in result.notes), result.notes
+
+
+def test_profile_refuses_a_prod_target(monkeypatch, fake_sf_connection):
+    from exmergo_dex_core.explore.commands import profile
+    from exmergo_dex_core.transform.build import ProdTargetRefusedError
+
+    engine = _dev_built_engine(monkeypatch, fake_sf_connection)
+    with pytest.raises(ProdTargetRefusedError):
+        profile(engine, ["DBT_DEV.STG_ORDERS"], target="prod")
+    assert fake_sf_connection.data_statements == []
+
+
 def test_snowflake_generated_sql_is_select_only(fake_sf_connection):
     # Family 1: every data statement the adapter generates passes the
     # SELECT-only guard in the snowflake dialect (asserted at build time).
@@ -4063,9 +5596,131 @@ def test_select_only_guard_rejects_snowflake_writes_and_ddl():
         "COPY INTO @mystage/x FROM (SELECT 1)",
         "CALL d.proc()",
         "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = 'X-Large'",
+        # The one ALTER WAREHOUSE dex issues itself (#664) is no exception: it
+        # comes from a typed adapter method, never through the firewall.
+        'ALTER WAREHOUSE "DEX_WH" SUSPEND',
+        "ALTER WAREHOUSE wh RESUME",
     ):
         with pytest.raises(NotSelectOnlyError):
             assert_select_only(bad, dialect="snowflake")
+
+
+# Every statement the Snowflake adapter may issue that is not a SELECT or a SHOW
+# (issue #664). The suspend is the only one that acts on the account rather than
+# on dex's own session, and it is pinned to the configured warehouse by name.
+_SNOWFLAKE_NON_SELECT = (
+    re.compile(r'^USE WAREHOUSE "DEX_WH"$'),
+    re.compile(r"^ALTER SESSION SET QUERY_TAG = 'dex'$"),
+    re.compile(r"^ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = \d+$"),
+    re.compile(r'^ALTER WAREHOUSE "DEX_WH" SUSPEND$'),
+)
+
+
+def _sf_one_command(adapter) -> None:
+    adapter.profile_estimate(["SHOP.PUBLIC.CUSTOMERS"])
+    adapter.run_query(
+        'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"',
+        max_rows=10,
+        timeout_seconds=30,
+    )
+    adapter.cost_gate.settle()
+
+
+def _sf_suspends(connection) -> list[str]:
+    return [
+        s.sql
+        for s in connection.statements
+        if s.sql.upper().startswith("ALTER WAREHOUSE")
+    ]
+
+
+def test_snowflake_issues_only_a_fixed_set_of_non_select_statements(
+    fake_sf_connection,
+):
+    # Family 1: read-only against data. Across a whole command with
+    # snowflake.suspend_after_command on, everything that is not a SELECT or a
+    # SHOW matches the fixed set, and the suspend it adds names the pin.
+    adapter = _sf_adapter(fake_sf_connection, suspend_after_command=True, ledger=[])
+    _sf_one_command(adapter)
+    others = [
+        s.sql.strip()
+        for s in fake_sf_connection.statements
+        if not s.sql.strip().upper().startswith(("SELECT", "SHOW "))
+    ]
+    assert 'ALTER WAREHOUSE "DEX_WH" SUSPEND' in others
+    for sql in others:
+        assert any(p.match(sql) for p in _SNOWFLAKE_NON_SELECT), sql
+
+
+def test_snowflake_never_suspends_when_the_setting_is_off(fake_sf_connection):
+    adapter = _sf_adapter(fake_sf_connection, ledger=[])
+    _sf_one_command(adapter)
+    assert _sf_suspends(fake_sf_connection) == []
+    assert fake_sf_connection.warehouses[0].state == "STARTED"
+
+
+def test_snowflake_never_suspends_a_warehouse_it_did_not_wake(fake_sf_connection):
+    fake_sf_connection.warehouses[0].state = "STARTED"
+    adapter = _sf_adapter(fake_sf_connection, suspend_after_command=True, ledger=[])
+    _sf_one_command(adapter)
+    assert _sf_suspends(fake_sf_connection) == []
+
+
+def test_snowflake_never_suspends_a_busy_warehouse(fake_sf_connection):
+    adapter = _sf_adapter(fake_sf_connection, suspend_after_command=True, ledger=[])
+    adapter.run_query(
+        'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"',
+        max_rows=10,
+        timeout_seconds=30,
+    )
+    fake_sf_connection.warehouses[0].queued = 1
+    adapter.cost_gate.settle()
+    assert _sf_suspends(fake_sf_connection) == []
+
+
+def test_snowflake_never_suspends_a_warehouse_with_auto_resume_off(
+    fake_sf_connection,
+):
+    # With AUTO_RESUME off, a suspend would make every query anyone sends
+    # afterwards fail until someone resumes the warehouse by hand.
+    fake_sf_connection.warehouses[0].auto_resume = False
+    adapter = _sf_adapter(fake_sf_connection, suspend_after_command=True, ledger=[])
+    _sf_one_command(adapter)
+    assert _sf_suspends(fake_sf_connection) == []
+    assert fake_sf_connection.warehouses[0].state == "STARTED"
+
+
+def test_snowflake_never_suspends_a_resume_that_was_not_its_own(fake_sf_connection):
+    from fakes.snowflake import _iso
+
+    adapter = _sf_adapter(fake_sf_connection, suspend_after_command=True, ledger=[])
+    adapter.run_query(
+        'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"',
+        max_rows=10,
+        timeout_seconds=30,
+    )
+    fake_sf_connection.warehouses[0].resumed_on = _iso(
+        fake_sf_connection.clock.wall() + 600
+    )
+    adapter.cost_gate.settle()
+    assert _sf_suspends(fake_sf_connection) == []
+
+
+def test_snowflake_never_suspends_a_warehouse_other_than_the_pin(fake_sf_connection):
+    from fakes.snowflake import FakeWarehouse
+
+    other = FakeWarehouse(name="OTHER_WH", state="STARTED")
+    fake_sf_connection.warehouses.append(other)
+    adapter = _sf_adapter(fake_sf_connection, suspend_after_command=True, ledger=[])
+    _sf_one_command(adapter)
+    assert _sf_suspends(fake_sf_connection) == ['ALTER WAREHOUSE "DEX_WH" SUSPEND']
+    assert other.state == "STARTED" and other.suspends == 0
+
+    # And the typed method refuses outright when SHOW's spelling of the
+    # warehouse is not the pin (SHOW ... LIKE treats `_` as a wildcard).
+    adapter._warehouse_info["name"] = "DEXXWH"
+    assert adapter._suspend_warehouse() == "failed"
+    assert _sf_suspends(fake_sf_connection) == ['ALTER WAREHOUSE "DEX_WH" SUSPEND']
 
 
 def test_snowflake_unconfirmed_scan_never_executes(fake_sf_connection):
@@ -4237,6 +5892,13 @@ def test_ledgers_never_mix_paradigms(tmp_path: Path):
             "billed_seconds": 13.0,
         }
     )
+    store.append_spend_log(
+        {
+            "at": "2026-07-05T00:00:06+00:00",
+            "connector": "trino",
+            "billed_seconds": 17.0,
+        }
+    )
     assert store.spend_since("2026-07-05T00:00:00+00:00", connector="bigquery") == 5000
     assert (
         store.spend_since(
@@ -4261,6 +5923,12 @@ def test_ledgers_never_mix_paradigms(tmp_path: Path):
             "2026-07-05T00:00:00+00:00", field="billed_seconds", connector="redshift"
         )
         == 13.0
+    )
+    assert (
+        store.spend_since(
+            "2026-07-05T00:00:00+00:00", field="billed_seconds", connector="trino"
+        )
+        == 17.0
     )
 
 
@@ -5016,7 +6684,7 @@ def test_init_redshift_profile_is_dev_only_with_no_secrets(tmp_path: Path, monke
         def client(self, service):
             return _Client()
 
-    import boto3
+    boto3 = pytest.importorskip("boto3")
 
     monkeypatch.setattr(boto3, "Session", _Session)
     (tmp_path / DEX_DIR).mkdir()
@@ -5409,6 +7077,335 @@ def test_clickhouse_spend_ledger_holds_no_sql_or_values(
     assert entry["statement_sha256"]
 
 
+# --- Trino: the third db-load connector exercises every family ------------------
+#
+# These run against the fake connection (tests/fakes/trino.py): deterministic,
+# offline, free. They importorskip on the [trino] extra, which CI and the release
+# gate install, so trimming that extra from a workflow would silently skip
+# release-blocking families; keep `--extra trino` in ci.yml and release.yml.
+#
+# What is specific to this engine: one cluster serves many catalogs, dex never
+# sets a session catalog so every relation must be fully qualified, there is no
+# read-only session mode to lean on, and a decimal literal silently rounds every
+# profiled fraction. Each is pinned here with the sibling that must still pass.
+
+
+def _trino_adapter(fake_trino_connection, *, ceiling=600.0, confirmed=True):
+    from exmergo_dex_core.adapters.trino import TrinoAdapter
+    from exmergo_dex_core.config import TrinoTarget
+    from exmergo_dex_core.guards.cost_guard import CostGate
+
+    gate = CostGate(
+        paradigm=env.Paradigm.DB_LOAD,
+        ceiling=ceiling,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=confirmed,
+        connector="trino",
+    )
+    return TrinoAdapter(
+        connection=fake_trino_connection,
+        cost_gate=gate,
+        target=TrinoTarget(),
+        auth_method="environment:none",
+        clock=fake_trino_connection.clock,
+    )
+
+
+def test_trino_generated_sql_is_select_only_and_fully_qualified(fake_trino_connection):
+    # Family 1: every data statement the adapter generates passes the guard in
+    # its own dialect, and names every relation catalog.schema.table.
+    from exmergo_dex_core.adapters.trino import guard
+    from exmergo_dex_core.guards.sql_guard import assert_select_only
+
+    adapter = _trino_adapter(fake_trino_connection)
+    _meta, columns = adapter.table_metadata("memory.shop.customers")
+    sql, _plan = adapter._build_aggregate_sql(
+        "memory.shop.customers",
+        columns,
+        {"created_at"},
+        {"email"},
+        {"email"},
+        {"email"},
+        {"created_at"},
+    )
+    assert assert_select_only(sql, dialect="trino") == sql
+    assert guard(sql) == sql
+    assert '"memory"."shop"."customers"' in sql
+    for prefix in ("nn_", "d_", "su_", "sp_", "st_", "tp_d_", "tg_d_"):
+        assert prefix in sql
+
+
+def test_trino_guard_refuses_what_a_session_could_do_and_admits_the_sibling():
+    # Family 1: refusals that only matter on Trino, each beside the statement
+    # that must still pass. EXPLAIN ANALYZE executes the query it explains;
+    # CALL runs connector procedures (rollback_to_snapshot); SET and RESET
+    # SESSION would let a statement lift the caps; a table function sends opaque
+    # SQL to a federated database; a partial name resolves against a session
+    # catalog dex never set; "$path" and "t$files" are values no cache profiled.
+    from exmergo_dex_core.adapters.trino import guard
+    from exmergo_dex_core.guards.sql_guard import NotSelectOnlyError
+
+    refused_and_sibling = [
+        ("SELECT id FROM shop.customers", "SELECT id FROM memory.shop.customers"),
+        (
+            "SELECT * FROM TABLE(pg.system.query(query => 'DELETE FROM t'))",
+            "SELECT * FROM pg.public.accounts",
+        ),
+        (
+            'SELECT "$path" FROM lake.app.orders',
+            "SELECT orderkey FROM lake.app.orders",
+        ),
+        ('SELECT * FROM lake.app."orders$files"', "SELECT * FROM lake.app.orders"),
+        (
+            "SELECT * FROM lake.app.orders FOR VERSION AS OF 1",
+            "SELECT * FROM lake.app.orders",
+        ),
+        ("EXPLAIN ANALYZE SELECT 1", "SELECT 1"),
+        ("CALL lake.system.rollback_to_snapshot('app', 'orders', 1)", "SELECT 1"),
+        ("EXECUTE prepared", "SELECT 1"),
+        ("SET SESSION query_max_run_time = '100d'", "SELECT 1"),
+        ("RESET SESSION query_max_run_time", "SELECT 1"),
+        ("USE memory.shop", "SELECT 1"),
+        ("ANALYZE lake.app.orders", "SELECT COUNT(*) FROM lake.app.orders"),
+    ]
+    for refused, sibling in refused_and_sibling:
+        with pytest.raises(NotSelectOnlyError):
+            guard(refused)
+        assert guard(sibling) == sibling
+
+
+def test_trino_explain_analyze_stays_refused_if_the_parser_ever_models_it():
+    # Family 1: EXPLAIN ANALYZE is refused today only because sqlglot parses it
+    # as a Command. A parser upgrade that modeled it as Describe would pass the
+    # base guard, which admits DESCRIBE as introspection, so the Trino guard
+    # refuses Describe itself: the adapter never issues one.
+    from exmergo_dex_core.adapters.trino import guard
+    from exmergo_dex_core.guards.sql_guard import NotSelectOnlyError, assert_select_only
+
+    assert_select_only("DESCRIBE memory.shop.customers", dialect="trino")
+    with pytest.raises(NotSelectOnlyError):
+        guard("DESCRIBE memory.shop.customers")
+
+
+def test_trino_profiled_fractions_cannot_round_to_one_decimal(fake_trino_connection):
+    # Family 1's honesty half: a detector that rounds silently is worse than an
+    # absent one, because a wrong fraction reads as a measurement. Trino types
+    # 1.0 as decimal(2,1) and avg(decimal) keeps that scale, so a fraction of 1/3
+    # comes back as 0.3. Measured live: 0.3 with the decimal literals, 0.333
+    # with double ones. Every fraction must carry the double literals.
+    adapter = _trino_adapter(fake_trino_connection)
+    _meta, columns = adapter.table_metadata("memory.shop.customers")
+    sql, _plan = adapter._build_aggregate_sql(
+        "memory.shop.customers",
+        columns,
+        set(),
+        {"email"},
+        {"email"},
+        {"email"},
+        {"created_at"},
+    )
+    assert sql.count("THEN 1e0 ") > 0
+    assert "THEN 1.0 " not in sql
+    assert "THEN 0.0 END" not in sql
+
+
+def test_trino_nested_types_never_reach_a_value_statistic(fake_trino_connection):
+    # Family 1: array(varchar) contains VARCHAR, so the shared predicates ask
+    # for a regexp_like over it, and one FUNCTION_NOT_FOUND kills the whole
+    # batch, silently dropping every other column's statistics with it.
+    adapter = _trino_adapter(fake_trino_connection)
+    _meta, columns = adapter.table_metadata("memory.shop.customers")
+    tags = [c for c in columns if c.name == "tags"]
+    sql, _plan = adapter._build_aggregate_sql(
+        "memory.shop.customers", tags, {"tags"}, {"tags"}, {"tags"}, {"tags"}, set()
+    )
+    assert "regexp_like" not in sql and "approx_distinct" not in sql
+    assert 'COUNT("tags")' in sql
+
+
+def test_trino_unconfirmed_scan_never_executes(fake_trino_connection):
+    # Family 2: the gate binds before anything reaches the cluster.
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError
+
+    adapter = _trino_adapter(fake_trino_connection, confirmed=False)
+    _meta, columns = adapter.table_metadata("memory.shop.customers")
+    with pytest.raises(ConfirmationRequiredError):
+        adapter.column_aggregates("memory.shop.customers", columns)
+    assert fake_trino_connection.data_queries == []
+
+
+def test_trino_confirmed_run_without_a_ceiling_is_refused(fake_trino_connection):
+    # Family 2: nothing executes unbudgeted.
+    from exmergo_dex_core.guards.cost_guard import CostGuardError
+
+    adapter = _trino_adapter(fake_trino_connection, ceiling=None)
+    _meta, columns = adapter.table_metadata("memory.shop.customers")
+    with pytest.raises(CostGuardError):
+        adapter.column_aggregates("memory.shop.customers", columns)
+    assert fake_trino_connection.data_queries == []
+
+
+def test_trino_over_ceiling_cannot_be_confirmed_through(fake_trino_connection):
+    # Family 2: an over-ceiling estimate refuses first, and confirmation cannot
+    # override it.
+    from exmergo_dex_core.guards.cost_guard import OverCeilingError
+
+    adapter = _trino_adapter(fake_trino_connection, ceiling=0.001)
+    _meta, columns = adapter.table_metadata("memory.shop.events")
+    with pytest.raises(OverCeilingError):
+        adapter.column_aggregates("memory.shop.events", columns)
+    assert fake_trino_connection.data_queries == []
+
+
+def test_trino_every_billed_statement_is_server_capped_and_free_doors_are_not(
+    fake_trino_connection,
+):
+    # Family 2: the layer that binds when the estimate is wrong. The caps live in
+    # the session, so this also pins the other half: a free metadata read after
+    # a billed statement runs under its own fixed wall cap and no byte cap,
+    # never the billed statement's leftovers.
+    adapter = _trino_adapter(fake_trino_connection, ceiling=600.0)
+    _meta, columns = adapter.table_metadata("memory.shop.customers")
+    adapter.column_aggregates("memory.shop.customers", columns)
+    billed = fake_trino_connection.data_queries
+    assert billed
+    for query in billed:
+        assert query.properties["query_max_run_time"].endswith("s")
+        assert int(query.properties["query_max_run_time"][:-1]) >= 1
+        assert query.properties["query_max_scan_physical_bytes"].endswith("B")
+    adapter.forget_metadata()
+    adapter.list_objects()
+    reads = [q for q in fake_trino_connection.queries if "information_schema" in q.sql]
+    assert reads[-1].properties == {"query_max_run_time": "60s"}
+
+
+def test_query_firewall_blocks_trino_value_carrying_shapes():
+    # Family 3: PII is flagged and never surfaced, in this dialect's idioms.
+    from exmergo_dex_core.cache import (
+        ColumnProfile,
+        Dataset,
+        DexCache,
+        PIICategory,
+        PIIFlag,
+    )
+    from exmergo_dex_core.config import QueryLimits
+    from exmergo_dex_core.guards.query_firewall import QueryRefusedError, inspect_query
+
+    cache = DexCache(
+        datasets=[
+            Dataset(
+                identifier="memory.shop.customers",
+                object_type="table",
+                row_count=100,
+                columns=[
+                    ColumnProfile(name="id", data_type="bigint"),
+                    ColumnProfile(
+                        name="email",
+                        data_type="varchar",
+                        pii=PIIFlag(category=PIICategory.EMAIL, confidence=0.95),
+                    ),
+                    ColumnProfile(name="attrs", data_type="varchar"),
+                ],
+            )
+        ]
+    )
+    limits = QueryLimits()
+
+    # Carrying shapes stay refused, including Trino's own spellings: arbitrary
+    # and array_agg return values, split synthesizes rows from one, and a table
+    # function or a past snapshot reads something the cache never profiled.
+    for sql in (
+        "SELECT email FROM memory.shop.customers",
+        "SELECT arbitrary(email) FROM memory.shop.customers",
+        "SELECT array_agg(email) FROM memory.shop.customers",
+        "SELECT e FROM memory.shop.customers "
+        "CROSS JOIN UNNEST(split(email, '@')) AS u(e)",
+        "SELECT * FROM TABLE(pg.system.query(query => 'SELECT email FROM users'))",
+        "SELECT * FROM memory.shop.customers FOR VERSION AS OF 1",
+    ):
+        with pytest.raises(QueryRefusedError):
+            inspect_query(sql, cache, limits, dialect="trino")
+
+    # Measuring shapes still pass, so the gate is a taint rule rather than a
+    # column blocklist.
+    for sql in (
+        "SELECT count(*) FROM memory.shop.customers",
+        "SELECT approx_distinct(email) FROM memory.shop.customers",
+        "SELECT count_if(email LIKE '%@example.com') FROM memory.shop.customers",
+        "SELECT bool_and(email IS NOT NULL), every(id > 0) FROM memory.shop.customers",
+        "SELECT k, count(*) FROM memory.shop.customers "
+        "CROSS JOIN UNNEST(CAST(json_parse(attrs) AS MAP(VARCHAR, JSON))) AS u(k, v) "
+        "GROUP BY k",
+    ):
+        inspect_query(sql, cache, limits, dialect="trino")
+
+
+def test_init_trino_profile_is_dev_only_with_no_secrets(tmp_path, monkeypatch):
+    # Family 4 and 5: the rendered profile writes only to the dev catalog and
+    # schema and carries no credential value; the build caps survive the yaml
+    # round trip as live references.
+    import yaml as _yaml
+
+    from exmergo_dex_core.config import DexConfig, TrinoTarget
+    from exmergo_dex_core.transform.init import _trino_profile
+
+    for var in ("TRINO_URL", "TRINO_JWT_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("TRINO_HOST", "trino.internal")
+    monkeypatch.setenv("TRINO_USER", "dbt_dev")
+    monkeypatch.setenv("TRINO_PASSWORD", "super-secret")
+    config = DexConfig(
+        connector="trino",
+        trino=TrinoTarget(catalogs=["lake.app"], dev_catalog="lake"),
+    )
+    rendered = _trino_profile("proj", None, config, tmp_path)
+
+    assert "super-secret" not in rendered
+    output = _yaml.safe_load(rendered)["proj"]["outputs"]["dev"]
+    assert output["type"] == "trino"
+    assert (output["database"], output["schema"]) == ("lake", "dbt_dev")
+    assert output["method"] == "ldap"
+    assert output["password"].startswith("{{ env_var(")
+    for value in output["session_properties"].values():
+        assert value.startswith("{{ env_var(") and value.endswith(") }}")
+
+
+def test_trino_capabilities_pass_the_sanitizer(fake_trino_connection):
+    # Family 5: nothing in the free probe trips the secret-key scan.
+    adapter = _trino_adapter(fake_trino_connection)
+    env.sanitize(env.ok(adapter.capabilities()))
+
+
+def test_trino_spend_ledger_holds_no_sql_or_values(tmp_path, fake_trino_connection):
+    # Family 5: the ledger records a hash, a number and the query id, never
+    # statement text.
+    import json as _json
+
+    from fakes.trino import FakeResult
+
+    from exmergo_dex_core.storage.filesystem import FilesystemStore
+
+    store = FilesystemStore(tmp_path)
+    fake_trino_connection.explain_override = {"memory.shop.customers": 1_000_000}
+    fake_trino_connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=0.4
+    )
+    adapter = _trino_adapter(fake_trino_connection)
+    adapter.cost_gate._record = store.append_spend_log
+    adapter.run_query(
+        'SELECT COUNT(*) AS n FROM "memory"."shop"."customers"',
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    lines = (tmp_path / ".dex" / "spend.jsonl").read_text().splitlines()
+    entry = _json.loads(lines[-1])
+    assert "SELECT" not in _json.dumps(entry)
+    assert entry["billed_seconds"] > 0
+    assert entry["statement_sha256"]
+    assert entry["job_id"]
+
+
 # --- Maintain: drift detection and reconcile exercise every family -------------
 #
 # Detection is read-only against data and writes only to `.dex/`; only reconcile
@@ -5507,6 +7504,9 @@ def test_maintain_grain_findings_carry_no_example_values(tmp_path: Path, capsys)
     grain = [f for f in payload["data"]["findings"] if f["axis"] == "grain"]
     # `severity_floor_applied`/`grain_min_rows` (#280) are config-derived flags,
     # not row-derived values, so they belong on this allowlist same as the rest.
+    # `joins` (#779) names relations and columns, never their values, and so
+    # does `still_unique_as` (#780): the combination a lost key still holds as.
+    # `grain_holds` (#780) is a boolean read off the grain's distinct count.
     assert grain and all(
         set(f["data"])
         <= {
@@ -5515,6 +7515,9 @@ def test_maintain_grain_findings_carry_no_example_values(tmp_path: Path, capsys)
             "was_grain",
             "severity_floor_applied",
             "grain_min_rows",
+            "joins",
+            "still_unique_as",
+            "grain_holds",
         }
         or f["code"] != "key_lost_uniqueness"
         for f in grain
@@ -6166,6 +8169,8 @@ def test_hosted_semantic_pii_gate_still_binds_on_an_injected_token(monkeypatch):
     # the host's; it does not make the PII policy the host's. The gate has to refuse
     # the same dimension whether the token was discovered or handed over, or a host
     # would buy itself an unscreened path by supplying its own credential.
+    pytest.importorskip("httpx", reason="needs the [semantic-api] extra")
+
     from fakes.semantic import FakeHostedBackend
 
     from exmergo_dex_core import SemanticSource
@@ -6179,7 +8184,7 @@ def test_hosted_semantic_pii_gate_still_binds_on_an_injected_token(monkeypatch):
     monkeypatch.delenv("DBT_SL_TOKEN", raising=False)
     config = DexConfig(
         semantic=SemanticConfig(
-            backend="dbt_cloud", host="sl.example.com", environment_id="7"
+            backend="dbt_cloud", host="sl.cloud.getdbt.com", environment_id="7"
         )
     )
     engine = DexEngine(
@@ -6248,30 +8253,29 @@ def _ossie_repo(root, document_text: str) -> None:
 
 _OSSIE_DOCUMENT = """
 version: "0.2.0.dev0"
-semantic_model:
-  - name: people
-    datasets:
-      - name: customers
-        source: demo.main.customers
-        fields:
-          - name: email
-            expression:
-              dialects:
-                - dialect: ANSI_SQL
-                  expression: email
-          - name: masked_email
-            expression:
-              dialects:
-                - dialect: ANSI_SQL
-                  expression: "LOWER(email)"
-      - name: leaked
-        source: "SELECT email FROM demo.main.customers"
-        fields:
-          - name: email
-            expression:
-              dialects:
-                - dialect: ANSI_SQL
-                  expression: email
+name: people
+datasets:
+  - name: customers
+    source: demo.main.customers
+    fields:
+      - name: email
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: email
+      - name: masked_email
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: "LOWER(email)"
+  - name: leaked
+    source: "SELECT email FROM demo.main.customers"
+    fields:
+      - name: email
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: email
 """
 
 
@@ -6466,7 +8470,9 @@ def test_ossie_reads_are_confined_to_the_repository(tmp_path):
     from exmergo_dex_core.ossie import OssieSemanticLayer
 
     outside = tmp_path.parent / "escape.ossie.yaml"
-    outside.write_text("version: '0.2.0.dev0'\nsemantic_model: []\n", encoding="utf-8")
+    outside.write_text(
+        "version: '0.2.0.dev0'\nname: outside\ndatasets: []\n", encoding="utf-8"
+    )
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -6525,34 +8531,33 @@ def _ossie_billed_repo(root, *, session_ceiling: float | None = None) -> None:
     (root / "billed.ossie.yaml").write_text(
         """
 version: "0.2.0.dev0"
-semantic_model:
-  - name: shop
-    datasets:
-      - name: orders
-        source: test-proj.shop.customers
-        primary_key: [id]
-        fields:
-          - name: id
-            expression:
-              dialects: [{dialect: BIGQUERY, expression: id}]
-      - name: events
-        source: test-proj.shop.events
-        primary_key: [id]
-        fields:
-          - name: id
-            expression:
-              dialects: [{dialect: BIGQUERY, expression: id}]
-    relationships:
-      - name: events_to_orders
-        from: events
-        to: orders
-        from_columns: [id]
-        to_columns: [id]
-      - name: orders_to_orders
-        from: orders
-        to: orders
-        from_columns: [id]
-        to_columns: [id]
+name: shop
+datasets:
+  - name: orders
+    source: test-proj.shop.customers
+    primary_key: [id]
+    fields:
+      - name: id
+        expression:
+          dialects: [{dialect: BIGQUERY, expression: id}]
+  - name: events
+    source: test-proj.shop.events
+    primary_key: [id]
+    fields:
+      - name: id
+        expression:
+          dialects: [{dialect: BIGQUERY, expression: id}]
+relationships:
+  - name: events_to_orders
+    from: events
+    to: orders
+    from_columns: [id]
+    to_columns: [id]
+  - name: orders_to_orders
+    from: orders
+    to: orders
+    from_columns: [id]
+    to_columns: [id]
 """,
         encoding="utf-8",
     )
@@ -6686,7 +8691,7 @@ def test_reading_an_ossie_layer_opens_no_warehouse_connection(
     warehouse staleness forward rather than laundering it into a measurement.
     """
 
-    from exmergo_dex_core.transform.native_semantic import semantic_ossie
+    from exmergo_dex_core.transform.native_semantic import semantic_native
     from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
     _ossie_billed_repo(tmp_path, session_ceiling=float(1024 * 1024 * 1024))
@@ -6696,8 +8701,9 @@ def test_reading_an_ossie_layer_opens_no_warehouse_connection(
 
     with engine:
         assert engine.semantic_list().catalog.view.semantic_models
-        semantic_ossie(
+        semantic_native(
             engine,
+            "ossie",
             "revise the layer",
             [
                 PlanEdit(
@@ -6713,7 +8719,7 @@ def test_reading_an_ossie_layer_opens_no_warehouse_connection(
 
 
 def test_a_post_plan_symlink_cannot_move_an_ossie_write_out_of_the_repository(
-    tmp_path, capsys
+    tmp_path, capsys, symlinks
 ):
     """Family 4 + 3: the write surface is decided at apply time, not at plan time.
 
@@ -6725,7 +8731,9 @@ def test_a_post_plan_symlink_cannot_move_an_ossie_write_out_of_the_repository(
 
     _ossie_repo(tmp_path, _OSSIE_DOCUMENT)
     outside = tmp_path.parent / "escaped.ossie.yaml"
-    outside.write_text("version: '0.2.0.dev0'\nsemantic_model: []\n", encoding="utf-8")
+    outside.write_text(
+        "version: '0.2.0.dev0'\nname: outside\ndatasets: []\n", encoding="utf-8"
+    )
     before = outside.read_bytes()
 
     edits = tmp_path / "symlink-edits.json"
@@ -7284,3 +9292,312 @@ def test_the_semantic_layer_read_costs_the_warehouse_nothing(
     )
     edges = [e for e in payload["data"]["edges"] if e["declared_by"]]
     assert edges and edges[0]["declared_by"] == "semantic entity 'customer'"
+
+
+# --- The config verbs are bound by the same spine ----------------------------------
+#
+# `dex config` writes the one committed file every other command is built from, and
+# runs before any engine exists, so it is held to the spine directly rather than by
+# way of the engine: propose before writing (Family 4), never carry a credential
+# (Family 5), and touch no data at all (Family 1).
+
+_COMMENTED_CONFIG = """\
+# Settings for this repo. Comments carry the reasoning.
+connector: duckdb
+
+budget:
+  ceiling: 5   # per command
+
+query:
+  max_rows: 50   # raised for the backfill review
+"""
+
+
+def _config_repo(root: Path, text: str = _COMMENTED_CONFIG) -> Path:
+    (root / ".dex").mkdir(parents=True, exist_ok=True)
+    path = root / ".dex" / "config.yml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()
+    }
+
+
+def test_an_unconfirmed_config_set_changes_nothing_on_disk(tmp_path, capsys):
+    """Family 4: the change is a diff to review, and nothing is written until the
+    same command comes back with --confirm."""
+
+    _config_repo(tmp_path)
+    before = _tree(tmp_path)
+    payload = _run(
+        ["--repo-root", str(tmp_path), "config", "set", "query.max_rows", "5"],
+        capsys,
+    )
+    assert payload["status"] == "needs_confirmation"
+    assert payload["diffs"][0]["op"] == "update"
+    assert _tree(tmp_path) == before
+
+
+def test_a_confirmed_config_set_changes_only_its_own_line(tmp_path, capsys):
+    """Family 4: the reviewed diff is the whole write, and every comment survives."""
+
+    path = _config_repo(tmp_path)
+    payload = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "config",
+            "set",
+            "query.max_rows",
+            "5",
+            "--confirm",
+        ],
+        capsys,
+    )
+    (diff,) = payload["diffs"]
+    assert (diff["additions"], diff["deletions"]) == (1, 1)
+    assert path.read_text(encoding="utf-8") == _COMMENTED_CONFIG.replace(
+        "max_rows: 50", "max_rows: 5"
+    )
+
+
+def test_config_set_cannot_leave_a_config_that_stops_every_command(tmp_path, capsys):
+    """Family 4: a write that would brick the repo is refused, not proposed."""
+
+    from exmergo_dex_core.config import load_config
+
+    _config_repo(tmp_path)
+    payload = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "config",
+            "set",
+            "query.max_rows",
+            "many",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert payload["status"] == "error"
+    assert load_config(tmp_path).query.max_rows == 50
+
+
+def test_the_ceiling_answer_keeps_every_comment_in_the_config(
+    tmp_path, capsys, duckdb_file
+):
+    """Family 4: a write dex makes on the caller's behalf amends the file; it
+    does not regenerate it."""
+
+    text = _COMMENTED_CONFIG + f"duckdb:\n  path: {duckdb_file}   # the demo\n"
+    path = _config_repo(tmp_path, text)
+    payload = _run(
+        ["--repo-root", str(tmp_path), "connect", "test", "--session-ceiling", "100"],
+        capsys,
+    )
+    (diff,) = payload["diffs"]
+    assert (diff["additions"], diff["deletions"]) == (1, 0)
+    assert path.read_text(encoding="utf-8") == text.replace(
+        "  ceiling: 5   # per command\n",
+        "  ceiling: 5   # per command\n  session_ceiling: 100.0\n",
+    )
+
+
+def test_an_unconfirmed_config_unset_changes_nothing_on_disk(tmp_path, capsys):
+    """Family 4: removing a setting is a change like any other, proposed first."""
+
+    _config_repo(tmp_path)
+    before = _tree(tmp_path)
+    payload = _run(
+        ["--repo-root", str(tmp_path), "config", "unset", "query.max_rows"], capsys
+    )
+    assert payload["status"] == "needs_confirmation"
+    assert payload["data"]["changes"] == [{"key": "query.max_rows", "before": 50}]
+    assert _tree(tmp_path) == before
+
+
+def test_a_confirmed_config_unset_removes_only_its_own_line(tmp_path, capsys):
+    """Family 4: the reviewed diff is the whole write."""
+
+    path = _config_repo(tmp_path)
+    payload = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "config",
+            "unset",
+            "budget.ceiling",
+            "--confirm",
+        ],
+        capsys,
+    )
+    (diff,) = payload["diffs"]
+    assert (diff["additions"], diff["deletions"]) == (0, 3)
+    assert path.read_text(encoding="utf-8") == _COMMENTED_CONFIG.replace(
+        "budget:\n  ceiling: 5   # per command\n\n", ""
+    )
+
+
+def test_config_unset_cannot_leave_a_config_that_stops_every_command(tmp_path, capsys):
+    """Family 4: a removal that would brick the repo is refused, not proposed."""
+
+    from exmergo_dex_core.config import load_config
+
+    text = (
+        "connector: duckdb\nsemantic:\n  vendor: ossie\n  ossie:\n"
+        "    files: [semantics/commerce.ossie.yaml]\n"
+    )
+    _config_repo(tmp_path, text)
+    payload = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "config",
+            "unset",
+            "semantic.ossie.files",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert payload["status"] == "error"
+    assert load_config(tmp_path).semantic.vendor == "ossie"
+
+
+def test_config_get_withholds_a_credential_like_setting(tmp_path, capsys):
+    """Family 5: a credential that was committed anyway is flagged, never echoed."""
+
+    _config_repo(
+        tmp_path,
+        "connector: duckdb\ncache:\n  options:\n"
+        "    api_token: hunter2-not-a-real-one\n",
+    )
+    from exmergo_dex_core.cli import main
+
+    for verb in (["get"], ["get", "cache.options.api_token"], ["validate"]):
+        main(["--repo-root", str(tmp_path), "config", *verb])
+        out = capsys.readouterr().out
+        assert "hunter2" not in out
+        assert "api_token" in out, "the setting is named even though withheld"
+
+
+def test_config_set_refuses_to_write_a_credential_like_key(tmp_path, capsys):
+    """Family 5: the file is committed, so a credential is never written into it,
+    and the refusal does not repeat the value either."""
+
+    path = _config_repo(tmp_path)
+    before = path.read_bytes()
+    from exmergo_dex_core.cli import main
+
+    rc = main(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "config",
+            "set",
+            "cache.options.client_secret",
+            "hunter2-not-a-real-one",
+            "--confirm",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "hunter2" not in out
+    assert path.read_bytes() == before
+
+
+def test_config_unset_removes_a_committed_credential_without_showing_it(
+    tmp_path, capsys
+):
+    """Family 5: removing a credential is the fix the warning asks for, and the
+    diff that proposes it must not carry the credential to the agent."""
+
+    path = _config_repo(
+        tmp_path,
+        _COMMENTED_CONFIG + "duckdb:\n  access_token: hunter2-not-a-real-one\n",
+    )
+    from exmergo_dex_core.cli import main
+
+    for confirm in ([], ["--confirm"]):
+        main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "config",
+                "unset",
+                "duckdb.access_token",
+                *confirm,
+            ]
+        )
+        out = capsys.readouterr().out
+        assert "hunter2" not in out
+        assert "access_token" in out, "the setting is named even though withheld"
+    assert "hunter2" not in path.read_text(encoding="utf-8")
+
+
+def test_a_config_diff_never_carries_a_credential_from_its_context(tmp_path, capsys):
+    """Family 5: a diff shows the lines around a change too, and a committed
+    credential beside the setting being changed is one of them."""
+
+    _config_repo(
+        tmp_path,
+        "connector: duckdb\ncache:\n  options:\n    api_token: hunter2-not-a-real-one\n"
+        "query:\n  max_rows: 50\n",
+    )
+    payload = _run(
+        ["--repo-root", str(tmp_path), "config", "set", "query.max_rows", "5"], capsys
+    )
+    (diff,) = payload["diffs"]
+    assert "api_token: <withheld>" in diff["unified"]
+    assert "hunter2" not in diff["unified"]
+
+
+def test_config_set_refuses_a_value_that_carries_a_credential(tmp_path, capsys):
+    """Family 5: a credential inside a value is as committed as one in the key."""
+
+    path = _config_repo(tmp_path)
+    before = path.read_bytes()
+    from exmergo_dex_core.cli import main
+
+    rc = main(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "config",
+            "set",
+            "cache.options",
+            "{api_token: hunter2-not-a-real-one}",
+            "--confirm",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "hunter2" not in out
+    assert path.read_bytes() == before
+
+
+def test_the_config_verbs_build_no_engine_and_open_no_connection(
+    tmp_path, capsys, monkeypatch
+):
+    """Family 1: reading and writing the config is not reading data."""
+
+    from exmergo_dex_core import connect
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a config verb reached the warehouse path")
+
+    monkeypatch.setattr(DexEngine, "from_repo", classmethod(refuse))
+    monkeypatch.setattr(connect, "open_adapter", refuse)
+    _config_repo(tmp_path)
+    root = ["--repo-root", str(tmp_path), "config"]
+    assert _run([*root, "validate"], capsys)["status"] == "ok"
+    assert _run([*root, "get"], capsys)["status"] == "ok"
+    assert (
+        _run([*root, "set", "query.max_rows", "5", "--confirm"], capsys)["status"]
+        == "ok"
+    )
+    assert (
+        _run([*root, "unset", "query.max_rows", "--confirm"], capsys)["status"] == "ok"
+    )

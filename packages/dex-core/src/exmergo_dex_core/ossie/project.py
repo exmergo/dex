@@ -6,8 +6,10 @@ snapshots, or writeback, and this class implements none of the project tiers.
 What it implements is the two source capabilities in :mod:`..semantic_source`,
 :class:`~..semantic_source.SemanticCatalogSource` for the read catalog and
 :class:`~..semantic_source.SemanticSnapshotSource` for the drift fingerprint
-``maintain snapshot`` and ``maintain check`` compare against, plus
-:class:`~..edits.SemanticEditTarget` for authoring.
+``maintain snapshot`` and ``maintain check`` compare against,
+:class:`~..edits.SemanticEditTarget` for authoring, and
+:class:`~..semantic_source.SemanticDerivationSource` for carrying model
+declarations into the layer.
 
 Ossie is configured through ``semantic.vendor: ossie`` and
 ``semantic.ossie.files``, whether or not the repository also has a dbt project.
@@ -23,9 +25,10 @@ transformation project or claiming dbt model writeback.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
+from ..edits import SemanticEditValidation
 from ..errors import ConfigurationError, ProjectError, RepoRootRequiredError
 from . import catalog as catalog_mod
 from .loader import DOCUMENT_SUFFIXES, LoadResult, OssieDependencyError, load_documents
@@ -212,6 +215,43 @@ class OssieSemanticLayer:
 
         return write_edits(self, edits, confirmed=confirmed)
 
+    def validate_semantic_edits(
+        self, edits: Any, mode: str, *, cache: Any = None
+    ) -> SemanticEditValidation:
+        """Validate the prospective configured documents as Ossie."""
+
+        from .authoring import validate_plan
+
+        classification, notes, warnings = validate_plan(self, edits, mode, cache=cache)
+        return SemanticEditValidation(
+            defined=classification["defined"],
+            updated=classification["updated"],
+            notes=notes,
+            warnings=warnings,
+        )
+
+    # --- the derivation channel (#927, #500) ---------------------------------
+
+    def declaration_models(self, documents: dict[str, str]) -> dict[str, set[str]]:
+        """Datasets in ``documents`` and the columns/fields each exposes (#1030)."""
+
+        from .derivation import declaration_models as _models
+
+        return _models(documents, self.connector)
+
+    def derive_semantic(self, request: Any) -> Any:
+        """Declared marts as Ossie datasets; see :mod:`.derivation`.
+
+        Reads only the request and the configured documents, and validates with
+        the checks authoring runs, so no warehouse connection is opened.
+        """
+
+        from .derivation import derive
+        from .loader import ensure_available
+
+        ensure_available()
+        return derive(self, request)
+
     def _load(self) -> LoadResult:
         if self._loaded is None:
             self._loaded = load_documents(
@@ -266,7 +306,7 @@ def _files(value: Any) -> list[str]:
                 f"{listed}. The suffix is what tells dex a repository file is "
                 "one of the documents this source owns"
             )
-        if Path(name).is_absolute() or ".." in Path(name).parts:
+        if _leaves_the_repository(name):
             raise ConfigurationError(
                 f"'{name}' has to name a file inside the repository, written "
                 "relative to its root. dex reads native Ossie documents only "
@@ -280,3 +320,20 @@ def _files(value: Any) -> list[str]:
             "than a larger layer"
         )
     return files
+
+
+def _leaves_the_repository(name: str) -> bool:
+    """Whether a configured name is anchored, or climbs out, on either platform.
+
+    Asked of both path flavours rather than the running one, because the line
+    is committed and read wherever the repository is checked out. `/x` has a root
+    and no drive, so Windows calls it relative; `\\x`, `C:x` and `C:\\x` are
+    ordinary file names to a POSIX reader. Each is anchored on one of them, so a
+    line accepted on one platform could still name a file outside the repository
+    on the other.
+    """
+
+    return any(
+        bool(flavour(name).anchor) or ".." in flavour(name).parts
+        for flavour in (PurePosixPath, PureWindowsPath)
+    )

@@ -45,9 +45,14 @@ class FakeDatabricksTable:
     # (column_name, type_text, nullable), type_text as Unity Catalog reports
     # it, e.g. "bigint", "string", "array<string>", "struct<a:int>".
     columns: list[tuple[str, str, bool]]
-    rows: int = 0
+    rows: int | None = 0
     bytes: int = 0
     kind: str = "table"
+    # What `tables.get` hands back as `view_definition` (a Metric View's YAML
+    # body), and, where set, the error it raises instead: an identity refused
+    # the read (#1363). None for a definition the identity is not shown.
+    view_definition: str | None = None
+    get_error: str | None = None
 
     @property
     def identifier(self) -> str:
@@ -96,6 +101,7 @@ class FakeWorkspaceClient:
         warehouse: FakeWarehouse | None = None,
         omit_list_columns: bool = False,
         empty_catalogs: list[str] | None = None,
+        empty_schemas: list[str] | None = None,
         principal: str = "dex@example.com",
         owners: dict[str, str] | None = None,
         grants: dict[str, set[str]] | None = None,
@@ -105,6 +111,10 @@ class FakeWorkspaceClient:
         # is in before a first build, which a table-derived registry cannot
         # otherwise express.
         self._empty_catalogs = list(empty_catalogs or [])
+        # `catalog.schema` entries that exist and hold nothing, the state of a dev
+        # schema created ahead of a first build. A set, so a test can create one
+        # mid-command the way dbt would.
+        self.empty_schemas = {entry.lower() for entry in empty_schemas or []}
         # Who this client authenticates as, who owns each securable (by full name),
         # and what the principal is granted on each. Ownership and grants are
         # separate on purpose: Unity Catalog does not report ownership through the
@@ -160,7 +170,14 @@ class FakeWorkspaceClient:
 
     def _list_schemas(self, catalog_name: str):
         self.metadata_calls.append(f"schemas.list:{catalog_name}")
-        names = sorted({t.schema for t in self._tables if t.catalog == catalog_name})
+        empty = {
+            schema
+            for catalog, _, schema in (e.partition(".") for e in self.empty_schemas)
+            if catalog == catalog_name
+        }
+        names = sorted(
+            {t.schema for t in self._tables if t.catalog == catalog_name} | empty
+        )
         return [SimpleNamespace(name=name) for name in names]
 
     def _list_tables(
@@ -177,6 +194,8 @@ class FakeWorkspaceClient:
         self.metadata_calls.append(f"tables.get:{full_name}")
         for t in self._tables:
             if t.identifier == full_name:
+                if t.get_error is not None:
+                    raise PermissionError(t.get_error)
                 return self._table_info(t, with_columns=True)
         raise KeyError(f"table not found: {full_name}")
 
@@ -203,8 +222,11 @@ class FakeWorkspaceClient:
             name=t.name,
             catalog_name=t.catalog,
             schema_name=t.schema,
-            table_type="VIEW" if t.kind == "view" else "MANAGED",
+            table_type={"view": "VIEW", "metric_view": "METRIC_VIEW"}.get(
+                t.kind, "MANAGED"
+            ),
             columns=columns,
+            view_definition=t.view_definition,
         )
 
 

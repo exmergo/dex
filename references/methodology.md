@@ -1,5 +1,8 @@
 # Methodology: making sense of a warehouse without enumerating it
 
+Start with [Explore a warehouse](https://docs.exmergo.com/dex/guides/explore) for the workflow.
+This reference explains how Dex selects tables and measures their structure.
+
 dex explores the way an analytics engineer does: it ranks what matters, drills in
 selectively, builds understanding from aggregates rather than rows, infers how
 tables relate, and persists a draft map. The guiding constraint is sense-making,
@@ -73,12 +76,63 @@ that reuses a column from a better-ranked pair at a similar product is the same
 hypothesis with different filler, so it ranks behind every pair that is not, but
 it is never removed from the running: the cap is the spend guard, and while it
 has room a discarded candidate costs a grain and saves nothing. A pair whose
-combination count equals the row count is a proven composite key: it enters the
-candidate keys and, absent any single-column key, becomes the reported grain,
-smallest product first so the tightest proven key is the one reported. On metered
-connectors the probe spends only inside the already-confirmed budget, narrowing to
-the best-ranked pairs the budget covers, and skipping with an explanatory note
-only when it cannot cover one.
+combination count equals the row count is unique, which is necessary for a key and
+not sufficient to be one. On metered connectors the probe spends only inside the
+already-confirmed budget, narrowing to the best-ranked pairs the budget covers, and
+skipping with an explanatory note only when it cannot cover one.
+
+Two shapes of pair are unique for reasons that have nothing to do with the table's
+identity, and both are excluded from the pool before anything is priced. A pair
+whose member is a **continuous measure** is one: a measurement's cardinality grows
+with the table, so it completes a partner by arithmetic rather than by meaning, and
+a key made of money is almost never the grain anybody intended. The other is a pair
+**anchored on a column that is already unique on almost every row**. At that ratio
+the handful of rows the column fails to separate get separated by accident by any
+partner carrying more than a value or two, so the pair restates the column's
+near-uniqueness instead of discovering a grain. The exception, and the reason this
+is a test on the pair rather than on the column, is a partner whose domain is
+bounded by the fanout rather than by the table: when a few duplicate order ids are
+separated by a three-value line number, the data really does have that grain. A
+near-unique *timestamp* gets no such exception, because a per-row event time is not
+an entity whose rows a position column enumerates.
+
+Excluding before probing is deliberate on three counts: the exact answer could not
+move a decision either way, the pair would have to be reported and immediately
+disclaimed, and dropping it frees a capped slot for a pair that might be the real
+grain. None of it applies to a table too small for cardinality-versus-rows
+reasoning to mean anything, where every column looks near-unique and every measure
+looks continuous: below a fixed row floor everything is asked and the exact count
+decides.
+
+What survives enters the candidate keys, smallest proven cardinality first, so the
+tightest proven key is the first entry and, absent any single-column key, the
+reported grain. Where nothing survives, the grain is reported unknown and the
+near-unique column is named with its counts, because the finding there is
+duplicates in the source rather than an absent key.
+
+Suppression is never silent. Every combination the probe considered comes back in
+`key_evidence`, one entry per combination, carrying its columns, whether it was
+reported or suppressed, and the reason in the profile's own words. The reported
+entries appear in the same order as the candidate keys, so the ranking is readable
+rather than implied, and the suppressed ones follow. That is also what makes a
+probe that ran and found only artifacts distinguishable from one that never ran,
+which the probe's own budget notes say instead.
+
+A candidate key held as a string is also checked for **mixed value shapes**, the
+trace a partial migration or a merged upstream leaves in an id column. The
+profiling scan sorts every non-null value into one of four groups, numeric, dashed
+UUID, hexadecimal, or other, and returns only the fraction in each. When two or
+more groups each hold at least 5% of the values, the profile names them in a
+data-quality note. A value counts as hexadecimal only at 8 characters or more:
+below that, ordinary codes such as two-letter country codes or airline seats like
+`12A` are spelt in the letters A to F by chance often enough to clear 5% on their
+own. A shorter hex value counts as other instead, so a population of short hashes
+mixed into a numeric key is still reported, under that name. The note ends with
+the consequence that fits the groups it names: with a numeric group, a cast or
+numeric comparison silently drops the rest; without one, a join or filter written
+for one shape silently misses the others. Only the fractions and a label derived
+from the hex lengths (`32-character hexadecimal (md5-shaped)`) leave the engine,
+never a value.
 
 Two safety rules are enforced at the source, in the SQL that is generated:
 
@@ -100,28 +154,40 @@ weakens it). The result is recorded strictly as (column, category, confidence)
 with no example value, and that flag is what propagates downstream into emitted
 dbt.
 
+The generic `name` pattern skips a column whose qualifier names something that
+is not a person: a table, file, product, brand, company or service, a nation,
+country, region or continent, and an organization such as a team, org, lab,
+store, league, agency, institution, university, school, bank or carrier, so
+`team_name` and `lab_name` are not flagged at all. A qualifier that names an
+individual as often as an organization (`developer`, `owner`, `author`,
+`vendor`, `provider`, `supplier`, `merchant`, `publisher`) stays flagged and
+clears only on value evidence or a reviewed override.
+
 For the weakest signal, a generic `*_name` string column, the profiling scan also
-computes three **value-shape statistics** as in-engine SQL aggregates: the
+computes four **value-shape statistics** as in-engine SQL aggregates: the
 fraction of values that are all-caps tokens, the fraction shaped like a given
-name plus surname, and the average token count. These are regex predicates
-inside measuring aggregates, so only numeric fractions leave the engine, never a
-value. The evidence moves confidence in both directions: a person-shaped
-distribution corroborates the flag up to the exact-token level, while a tiny
-closed all-caps vocabulary (a region or nation dimension) or long multi-token
-labels (part and product descriptions) de-rate it to reference-data confidence.
-When the evidence is missing or ambiguous, the name-derived confidence stands:
-absence of evidence never weakens a flag.
+name plus surname, the average token count, and the fraction ending in an
+organization suffix (`Inc`, `LLC`, `Ltd`, `Corp`, `GmbH`, `PLC`, `AI`, `Labs`,
+`Group`, `Holdings`, `Foundation`, `University` and a few more, as a token of
+their own). A value ending in such a suffix is not counted as person-shaped, so
+"Bell Labs" does not read as a given name and a surname. These are regex
+predicates inside measuring aggregates, so only numeric fractions leave the
+engine, never a value. The evidence moves confidence in both directions: a
+person-shaped distribution corroborates the flag up to the exact-token level,
+while, with person shape absent, a tiny closed all-caps vocabulary (a region or
+nation dimension), long multi-token labels (part and product descriptions), a
+closed enumeration (at most 32 distinct values making up at most 1% of the
+rows, such as weekday or month names), or a majority of values ending in an
+organization suffix de-rate it to reference-data confidence. When the evidence
+is missing or ambiguous, the name-derived confidence stands: absence of
+evidence never weakens a flag. The profile reports which rule decided as the
+flag's `refinement` ([`pii-policy.md`](pii-policy.md#the-refinement-verdict)).
 
 The flag itself is never removed by evidence. What a weak flag means is the
-consumer's decision: the query firewall blocks projection at confidence 0.5 and
-above (a hard-coded engine constant) and allows lower-confidence columns with an
-envelope warning, while min/max suppression and dbt `meta` stamping remain
-presence-based at any confidence. The only way to clear a flag entirely is a
-human decision recorded as a `pii_overrides` entry in `.dex/config.yml` (fully
-qualified column plus an optional reason). An override is re-applied on every
-profile, so it survives re-profiling, takes effect at query time immediately,
-and leaves an audit trail in the cache recording which category the detector had
-matched.
+consumer's decision, and the consumers differ: some gate on a flag's presence at
+any confidence, others compare it against a blocking threshold. That split, the
+threshold, and the only way a human clears a flag are in
+[`pii-policy.md`](pii-policy.md).
 
 ## Relationships: joins from metadata, not scans
 
@@ -137,9 +203,14 @@ A join is proposed when a foreign-key-shaped column name matches a parent object
 corresponding column is a candidate key and the types are compatible; confidence
 reflects how strong the name and key signals are. Candidate keys and the most
 likely grain come from the uniqueness signals: single columns proven unique, plus
-the composite keys proven at profile time; a single-column key is always
-preferred as the grain, and a member of a composite key is never treated as
-unique on its own. Declared joins come
+the composite keys proven at profile time that survived the artifact exclusions
+above; a single-column key is always preferred as the grain, and a member of a
+composite key is never treated as unique on its own. Where the strongest signal is
+a column unique on almost every row but not all of them, that is what the profile
+says, naming the ratio, the counts, and how many rows would have to be removed for
+the column to be unique. It reports no key at all rather than a combination built
+on the shortfall, because a caller who cannot tell a real key from filler is worse
+served by several candidates than by one named defect and none. Declared joins come
 from whichever channels declare one: the dbt project when one is present, and the
 semantic layer when one is configured, which need not be dbt's. Absent both,
 declared joins are simply empty, which is expected because explore is designed to
@@ -181,6 +252,13 @@ which knows a model's parents but not which of them drives it, and it is followe
 through the chain of CTEs a dbt model compiles to, since the FROM of a compiled
 model's final select names an internal CTE almost every time.
 
+A parent can drive a model without being its population. A comparison mart that
+takes Monday anchors from the time spine and range-joins a daily fact holds one
+row per anchor, window and day, and the spine's row count is not a number it is
+expected to preserve. So a model driven off the project's time spine, or off a
+model generated in SQL, is not compared, and a note says so (#988). A model that
+only joins a spine still is, because then the spine is not what sets its count.
+
 **What the SQL says about itself decides whether the numbers mean anything.** A
 model carrying a filter, an aggregate, a de-duplication, or a set operation was
 written to hold fewer rows than its parent, and no amount of arithmetic
@@ -203,6 +281,66 @@ would have covered are named as uncompared. That last part matters more than it
 looks: a warehouse keeps no row count for a view, and a view is dbt's default
 materialization, so on a metered connector the models this can judge for free and
 the ones it cannot are split down exactly that line.
+
+## Test strength: measuring the tests rather than the data
+
+Everything above measures data. A dbt project also carries assertions about that
+data, and those assertions are themselves unmeasured: a suite of twenty tests
+that all pass proves the tests ran, not that any of them would object if the
+model were wrong. The two are routinely confused, because the only number the
+ecosystem reports is a count, and a count cannot distinguish a `not_null` on a
+surrogate key from a unit test pinning the arithmetic.
+
+The measurement that does distinguish them is to break the model deliberately and
+see whether anything complains. `transform test --mutate` plants one defect at a
+time, drawn from the same taxonomy the rest of this document is organised around:
+a boundary comparison that now includes or excludes its edge, a filter dropped or
+inverted, an inner join where a left join was meant, a missing `CASE` branch, an
+inverted ratio, a window frame off by one (a calendar window both one day
+wider and one day narrower), a `sum` reporting a `max`. Each is
+built and the model's own tests are run against it. A defect nothing catches is
+reported as a gap in the suite, described as the defect rather than as a diff,
+because the reader's next step is to write a test and not to reread SQL they
+already know.
+
+Three properties keep the result honest. Every verdict is relative to the tests
+that passed against the *unmutated* model, so a suite measured against its own
+already-failing tests cannot come back looking clean. A mutant the warehouse
+refuses outright is reported separately from one the tests caught, since a build
+would have failed on it anyway and counting it would flatter the suite. And a
+mutant that survives is a statement about detection, not about correctness: some
+survivors are defects the current data cannot distinguish at all, such as an
+inner join where every key happens to match, which is exactly why the finding
+names the test that would catch it rather than claiming the model is wrong.
+
+A defect has to get past every test in the project to ship, not only the tests on
+the model it was planted in. A mart test that pins every published count is often
+the strongest test an intermediate model has, and a measurement that ignored it
+would push the same coverage one hop upstream for no gain. So the tests on the
+models downstream run too, with the mutant routed through them, and a defect only
+they caught is reported apart from one the model's own tests caught: the first
+says the project would have stopped it, the second says this model's suite would
+have. The per-model score keeps the second meaning, because it is the one a
+reader acts on when deciding where a test belongs.
+
+dex measures which survivors those are. Each one is compared with the unmutated
+model on the dev target, and the two kinds need different tests: a survivor the
+data cannot tell apart needs a fixture that reaches the case, since no assertion
+over today's rows can see it, and one the data already tells apart needs an
+assertion over those rows. The comparison fingerprints every row of each side,
+counts the fingerprints, and reports how many rows each side has that the other
+does not. It counts a multiset rather than a set, so a mutant that only
+duplicates rows still differs, and it returns four integers and never a row.
+
+Two limits are worth knowing. The fingerprint is a 64-bit hash, so two
+different rows could in principle collide and read as the same; across the row
+counts a dev target holds that is vanishingly rare, but it is not impossible.
+And a model has to reproduce its own output for the comparison to mean
+anything, so the unmutated model is compared with itself first. A `random()`,
+a uuid or a `row_number()` over ties fails that self-check and no survivor is
+labelled. A floating-point aggregate can differ in its last digits between
+evaluations, and the self-check only catches that when it happens to show, so
+a `distinguishable` label on a model that sums floats deserves a second look.
 
 ## The draft map: composing and persisting
 

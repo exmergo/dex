@@ -15,12 +15,15 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Collection
 from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .errors import DexError
+from .errors import DexError, StatementStage, WarehouseQueryError
+from .value_mask import mask_values
+from .values_free import ValuesFreeError, error_code
 
 
 class Status(str, Enum):
@@ -66,11 +69,45 @@ class EstimateQuality(str, Enum):
     price the work and could not (no reachable connection, a compile that failed),
     so the ceiling and the server-side per-statement cap are the only things
     still binding. Where no estimate was attempted at all the field is ``None``.
+
+    The verdict answers for the whole command, not for each statement in it
+    (#1099). A BigQuery dry run is exact for the statement it prices, but a
+    build that could not price some of its nodes holds a partial total, so
+    :func:`estimate_quality_given` lowers ``EXACT`` to ``APPROXIMATE`` wherever
+    the cost names unpriced work, and to ``UNKNOWN`` where the partial total is
+    zero, since a floor of zero bounds nothing.
     """
 
     EXACT = "exact"
     APPROXIMATE = "approximate"
     UNKNOWN = "unknown"
+
+
+def estimate_quality_given(
+    quality: EstimateQuality | None,
+    estimate: float | None,
+    unpriced: Collection[str] | None,
+) -> EstimateQuality | None:
+    """What an estimate is worth once the work it leaves out is counted (#1099).
+
+    ``quality`` is what the pricing method achieves for the statements it
+    priced, and ``unpriced`` names the work the command runs that ``estimate``
+    leaves out. With nothing left out the quality stands. Otherwise the
+    estimate is a floor: ``EXACT`` becomes ``APPROXIMATE``, the value a partial
+    estimate already carries on ``transform plan``, and a floor of zero (or of
+    less) becomes ``UNKNOWN``, because it says nothing about the cost and leaves
+    only the ceiling and the per-statement cap binding. ``None`` stays ``None``:
+    a cost that priced nothing claims nothing, and an unpriced code does not
+    change that.
+    """
+
+    if quality is None or not unpriced:
+        return quality
+    if estimate is not None and estimate <= 0:
+        return EstimateQuality.UNKNOWN
+    if quality is EstimateQuality.EXACT:
+        return EstimateQuality.APPROXIMATE
+    return quality
 
 
 #: The unit each paradigm's magnitudes are counted in. Here rather than in the
@@ -112,6 +149,18 @@ class Cost(BaseModel):
     :attr:`EstimateQuality.UNKNOWN` means pricing was attempted and produced no
     number. A host that collapses the two admits an unpriced build believing it
     was priced.
+
+    ``unpriced`` names, by code, work the command will run that ``estimate``
+    leaves out, so any entry makes the estimate a floor rather than the whole
+    cost: the Elementary package's hooks, monitoring tests and per-test extras,
+    which a build priced from its compiled nodes cannot see (#1309); compiled
+    nodes the connector could not price, as on a cold dev target, and
+    ``--verify`` statements that could not be priced upfront (#1099). ``None``
+    claims nothing either way, which is every command but a build.
+
+    ``estimate_quality`` follows ``unpriced`` the way ``unit`` follows
+    ``paradigm`` (see :func:`estimate_quality_given`), so a cost that names
+    unpriced work never reports its partial total as ``exact``.
     """
 
     # `validate_assignment` so the derivation below also runs when a field is
@@ -125,6 +174,7 @@ class Cost(BaseModel):
     ceiling: float | None = None
     estimate_quality: EstimateQuality | None = None
     unit: str | None = None
+    unpriced: list[str] | None = None
 
     @model_validator(mode="after")
     def _unit_follows_paradigm(self) -> Cost:
@@ -133,6 +183,13 @@ class Cost(BaseModel):
         # plain assignment because with `validate_assignment` on, assigning here
         # would re-enter this validator.
         object.__setattr__(self, "unit", paradigm_unit(self.paradigm))
+        # The same for the quality (#1099): whatever order a caller sets the
+        # three fields in, a cost naming unpriced work cannot keep `exact`.
+        object.__setattr__(
+            self,
+            "estimate_quality",
+            estimate_quality_given(self.estimate_quality, self.estimate, self.unpriced),
+        )
         return self
 
 
@@ -217,11 +274,23 @@ class SanitizationError(DexError):
     """
 
 
+def secret_like(key: str) -> bool:
+    """Whether ``key`` reads as the name of a credential.
+
+    The one rule for it: the boundary scan below refuses such a key in ``data``,
+    and the config editor refuses to write one and withholds its value, so a name
+    that trips one trips the other.
+    """
+
+    lowered = str(key).lower()
+    return any(pat in lowered for pat in _SECRET_KEY_PATTERNS)
+
+
 def _scan(value: Any, path: str = "data") -> None:
     if isinstance(value, dict):
         for key, sub in value.items():
             key_l = str(key).lower()
-            if any(pat in key_l for pat in _SECRET_KEY_PATTERNS):
+            if secret_like(key):
                 raise SanitizationError(
                     f"secret-like key '{key}' at {path}: credentials never cross "
                     "the stdout boundary"
@@ -250,9 +319,9 @@ def _looks_like_rows(value: Any) -> bool:
 def sanitize(envelope: Envelope) -> Envelope:
     """Assert the envelope is safe to print. Returns it unchanged on success.
 
-    Raises :class:`SanitizationError` if ``data`` carries a secret-like key or a
-    raw-row payload. Only ``data`` is scanned: ``errors``/``warnings`` are message
-    strings that the caller is responsible for keeping clean.
+    Raises :class:`SanitizationError` if ``data`` or ``connection`` carries a
+    secret-like key or a raw-row payload. ``errors``/``warnings`` are free text
+    with no keys to scan, so :func:`emit` redacts them instead.
     """
 
     _scan(envelope.data)
@@ -268,9 +337,22 @@ def sanitize(envelope: Envelope) -> Envelope:
 
 
 def emit(envelope: Envelope) -> None:
-    """Sanitize, then print exactly one JSON envelope to stdout."""
+    """Sanitize, redact the messages, then print exactly one JSON envelope.
+
+    Every ``errors`` and ``warnings`` entry passes through :func:`redact` here,
+    at the one place stdout is written, rather than at each call site: a message
+    often carries text dex did not write (a driver's exception, dbt's log line,
+    an installer's stderr), and a call site that forgets would print whatever
+    credential that text held.
+    """
 
     sanitize(envelope)
+    envelope = envelope.model_copy(
+        update={
+            "errors": [redact(message) for message in envelope.errors],
+            "warnings": [redact(message) for message in envelope.warnings],
+        }
+    )
     sys.stdout.write(json.dumps(envelope.model_dump(mode="json")) + "\n")
 
 
@@ -317,7 +399,10 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
 
     # Always safe: no imports of their own (`errors.py`) or explicitly
     # designed to import without the dialect engine (`guards/dialect.py` is
-    # the module that checks whether sqlglot is even installed).
+    # the module that checks whether sqlglot is even installed, and
+    # `slayer/dependency.py` and `dagster_dependency.py` read distribution
+    # metadata rather than importing SLayer or Dagster).
+    from .dagster_dependency import DagsterDependencyError
     from .demo.warehouse import (
         DemoDependencyError,
         DemoPathError,
@@ -332,12 +417,25 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         WarehouseQueryError,
     )
     from .guards.dialect import DialectDependencyError
+    from .mirror.writer import (
+        MirrorDependencyError,
+        MirrorGuardError,
+        MirrorInterruptedError,
+        MirrorRequestError,
+    )
+    from .slayer.dependency import SlayerDependencyError
 
     overrides: list[tuple[type[BaseException], Reason]] = [
         (DemoTargetExistsError, Reason.GUARD),
         (DemoDependencyError, Reason.PREREQUISITE),
         (DemoPathError, Reason.REQUEST),
+        (MirrorGuardError, Reason.GUARD),
+        (MirrorDependencyError, Reason.PREREQUISITE),
+        (MirrorInterruptedError, Reason.GUARD),
+        (MirrorRequestError, Reason.REQUEST),
         (DialectDependencyError, Reason.PREREQUISITE),
+        (SlayerDependencyError, Reason.PREREQUISITE),
+        (DagsterDependencyError, Reason.PREREQUISITE),
         (PrerequisiteError, Reason.PREREQUISITE),  # CacheRequiredError, NoBaselineError
         (ConnectorError, Reason.CONNECTION),  # every *ConnectionError subclass
         (ConfigurationError, Reason.CONFIGURATION),
@@ -364,6 +462,7 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         from .guards.query_firewall import QueryRefusedError
         from .guards.sql_guard import NotSelectOnlyError
         from .results import BudgetExhaustedError
+        from .transform.artifact_runtime import ArtifactCollisionError
         from .transform.build import DbtRunError, ProdTargetRefusedError
         from .transform.commands import BuildFailedError, DbtParseError
         from .transform.plans import PlanError
@@ -383,15 +482,23 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         (DemoTargetExistsError, Reason.GUARD),
         (DemoDependencyError, Reason.PREREQUISITE),
         (DemoPathError, Reason.REQUEST),
+        (MirrorGuardError, Reason.GUARD),
+        (MirrorDependencyError, Reason.PREREQUISITE),
+        (MirrorInterruptedError, Reason.GUARD),
+        (MirrorRequestError, Reason.REQUEST),
         (SemanticQueryRefusedError, Reason.GUARD),  # policy, not backend failure
         (ClusterDependencyError, Reason.PREREQUISITE),  # install the extra, retry
         (DialectDependencyError, Reason.PREREQUISITE),
+        (SlayerDependencyError, Reason.PREREQUISITE),
+        (DagsterDependencyError, Reason.PREREQUISITE),
         (PrerequisiteError, Reason.PREREQUISITE),
         (CostGuardError, Reason.GUARD),  # OverCeilingError, CeilingRequiredError
         (BudgetExhaustedError, Reason.GUARD),
         (QueryRefusedError, Reason.GUARD),
         (NotSelectOnlyError, Reason.GUARD),
         (ProdTargetRefusedError, Reason.GUARD),
+        # Another dbt runtime's artifacts: a safety refusal that deletes nothing.
+        (ArtifactCollisionError, Reason.GUARD),
         (ConnectorError, Reason.CONNECTION),
         (CredentialDiscoveryError, Reason.CONFIGURATION),  # will not appear on a retry
         (ConfigurationError, Reason.CONFIGURATION),
@@ -405,6 +512,10 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         (RequestError, Reason.REQUEST),
         (DbtParseError, Reason.REQUEST),
         (PlanError, Reason.REQUEST),  # PlanNotFoundError
+        # A scaffold refusal raised bare is the caller's input. Its two
+        # subclasses each carry a second parent listed above, and read that
+        # parent's bucket: ScaffoldPrerequisiteError through PrerequisiteError,
+        # SourcesFileError through ConfigurationError (#514).
         (ScaffoldError, Reason.REQUEST),
         (EditValidationError, Reason.REQUEST),
         (ClusterError, Reason.REQUEST),  # after ClusterDependencyError
@@ -421,12 +532,46 @@ def reason_for(exc: BaseException) -> Reason:
     bare ``ValueError`` still reads as ``REQUEST`` (a deliberate refusal, bad
     input assumed) rather than ``INTERNAL``, which is reserved for exceptions
     that are not a deliberate dex refusal at all.
+
+    This is the ``reason`` every CLI error envelope carries, because
+    :func:`error_for` calls it, and :mod:`exmergo_dex_core.host` exports it for a
+    host that calls the engine in process and so holds the exception rather than
+    an envelope. Two things such a host needs to know:
+
+    - ``ConfirmationRequiredError`` reads ``GUARD`` here, but it is not a
+      refusal. The CLI answers it with a ``needs_confirmation`` envelope that
+      carries no ``reason`` at all, so check for it before classifying.
+    - The answer can depend on the install. The table's second tier imports
+      modules that need the ``sql`` extra, and loads only when every one of
+      those imports succeeds. On an install without the extra, a class listed
+      only in that tier reads its nearest listed ancestor instead:
+      ``CostGuardError`` reads ``REQUEST`` rather than ``GUARD``. Every
+      warehouse connector extra brings ``sql``.
     """
 
+    if isinstance(exc, ValuesFreeError):
+        # The one family that carries its bucket rather than deriving it: a
+        # withheld error keeps the reason the error it replaced would have read.
+        return Reason(exc.reason)
     for exc_type, reason in _reason_overrides():
         if isinstance(exc, exc_type):
             return reason
     return Reason.INTERNAL
+
+
+def stage_for(exc: BaseException) -> StatementStage | None:
+    """Which door a warehouse refusal came through, where the adapter said.
+
+    ``None`` for anything that is not a :class:`WarehouseQueryError`, and for one
+    raised by an adapter that cannot tell its doors apart. The two places an
+    exception becomes a ``reason`` a host reads (:func:`error_for`, and a batch
+    statement's own verdict in ``explore query``) both read the stage here, so
+    neither can carry one the other drops.
+    """
+
+    if isinstance(exc, (WarehouseQueryError, ValuesFreeError)):
+        return exc.stage
+    return None
 
 
 def error_for(
@@ -435,8 +580,21 @@ def error_for(
     """Build an error envelope from a caught exception: ``errors`` defaults to
     ``str(exc)`` (override via ``message`` for call sites that add context or
     redact), and ``reason`` is derived automatically via :func:`reason_for`.
+
+    ``data.stage`` is derived the same way, via :func:`stage_for`, and merged
+    into whatever ``data`` the call site passes. Doing it here rather than at
+    the call sites is what puts it on every error envelope a warehouse refusal
+    can reach, the CLI's catch-all included, and absent from every other one.
     """
 
+    stage = stage_for(exc)
+    if stage is not None:
+        kwargs["data"] = {**(kwargs.get("data") or {}), "stage": stage.value}
+    # The stable code an error carries in values-free mode (#591), which is the
+    # part of it guaranteed to quote no value; absent outside the mode.
+    code = error_code(exc)
+    if code is not None:
+        kwargs["data"] = {**(kwargs.get("data") or {}), "code": code}
     return Envelope(
         status=Status.ERROR,
         errors=[message if message is not None else str(exc)],
@@ -462,10 +620,74 @@ def needs_confirmation(
     )
 
 
-# Re-exported for callers that build messages and want to avoid leaking secrets
-# into error/warning strings (e.g. a DSN that embeds a password).
-def redact(text: str) -> str:
-    """Best-effort redaction of secret-looking tokens in a free-text message."""
+# The password in a URL's userinfo runs to the *last* `@` before the host, and
+# may itself hold `@` or `/` (`snowflake://bob:p@ss@acct`). Stopping at the first
+# `@`, or refusing `/`, leaves the tail of the password in the message.
+_URL_USERINFO = re.compile(r"(\b[a-z][a-z0-9+.\-]*://[^\s/@:\[\]]*:)(\S*)(@)", re.I)
+# `Authorization: <anything>` to the end of the line, then a bare bearer
+# credential wherever it sits.
+_AUTHORIZATION = re.compile(r"(\bauthorization\s*:\s*)[^\r\n]+", re.I)
+_BEARER = re.compile(r"(\bbearer\s+)[A-Za-z0-9._~+/=\-]+", re.I)
+# A secret-named key with a value: `token=abc`, `password: abc`, `DBT_SL_TOKEN=abc`.
+# The name may carry a prefix or a `_suffix` but not a plural (`tokens: 3` is a
+# count), and a value that opens with a backtick is a name dex is pointing at
+# (``token: `DBT_SL_TOKEN` ``), not the secret, so it is left as written.
+_KEY_VALUE = re.compile(
+    r"(?<![a-z0-9])((?:[a-z0-9]+_)*(?:api[_\-]?key|access[_\-]?key|secret|token|"
+    r"password|passwd|pwd)(?:_[a-z0-9]+)*)(?![a-z0-9])(\s*[:=]\s*)"
+    r"(?!\*\*\*|`)(\"[^\"]*\"|'[^']*'|[^\s,;&'\"`)]+)",
+    re.I,
+)
+# A credential in a query string: `?token=abc&...`, `&sig=...`.
+_QUERY_SECRET = re.compile(
+    r"([?&](?:token|access_token|key|api_key|sig|signature|password)=)[^&\s#]+",
+    re.I,
+)
 
-    text = re.sub(r"(://[^:/\s]+:)([^@/\s]+)(@)", r"\1***\3", text)  # user:pass@host
+
+# A JSON Web Token anywhere in a message (MotherDuck's tokens are JWTs, #822):
+# three base64url parts, the first of which always opens with `eyJ` (`{"`).
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")
+
+
+# Re-exported for callers that build messages and want to avoid leaking secrets
+# into error/warning strings (e.g. a DSN that embeds a password). `emit` also
+# runs it over every error and warning, so a missed call site prints nothing.
+def redact(text: str) -> str:
+    """Best-effort redaction of secret-looking tokens in a free-text message.
+
+    Idempotent: a value already reading ``***`` is left alone, so a message
+    redacted at its call site and again in :func:`emit` reads the same.
+    """
+
+    text = _URL_USERINFO.sub(r"\1***\3", text)
+    text = _AUTHORIZATION.sub(r"\1***", text)
+    text = _BEARER.sub(r"\1***", text)
+    text = _QUERY_SECRET.sub(r"\1***", text)
+    text = _KEY_VALUE.sub(r"\1\2***", text)
+    text = _JWT.sub("***", text)
     return text
+
+
+def failure_text(exc: BaseException, *, detail_only: bool = False) -> str:
+    """How a caught failure reads when it is folded into a note, a warning, a
+    ``suppressed`` reason or a record's ``reason`` or ``detail``.
+
+    ``Type: message``, with secrets redacted and any data value a conversion
+    failure quotes masked (:func:`~.value_mask.mask_values`, #1070). An adapter's
+    :class:`~.errors.WarehouseQueryError` is already masked where it is built;
+    this covers every other exception a statement can raise (a driver error
+    that escaped translation, a dry run's own exception), so a call site that
+    reports a failure through here cannot put a row's value into the envelope.
+
+    ``detail_only`` returns a :class:`~.errors.WarehouseQueryError`'s server
+    words alone, for a site that already says the warehouse refused.
+
+    Use it for any statement that read rows. A site that must carry nothing
+    row-level at all (a count, a conversion probe) withholds the message and
+    reports only the exception type, as #861 does.
+    """
+
+    if detail_only and isinstance(exc, WarehouseQueryError):
+        return redact(mask_values(exc.detail))
+    return redact(mask_values(f"{type(exc).__name__}: {exc}"))

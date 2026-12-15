@@ -56,13 +56,29 @@ with DexEngine.from_repo(repo) as engine:
     result = engine.plan("define a revenue metric", edits=edits)
     exported = engine.export_plan(result.plan_id)
 
-document = exported.plan     # send this wherever
-digest = exported.digest     # send this through a channel you trust
+document = exported.plan  # send this wherever
+digest = exported.digest  # send this through a channel you trust
 ```
 
 The document carries every edit's operation, kind, preimage hash, content hash,
 content, project-relative path, and classification, plus a digest over the whole
 plan. `transform export` is the same thing on the command line.
+
+Where the authoring side must not run repository-controlled code (Jinja, macros,
+project hooks), store the plan with `no_parse=True` (`transform plan --no-parse`,
+#1517). No dbt process starts: the parse gate, the parse of a declared mart's
+derivation and compilation are skipped, while every structural check still runs
+(admission, placement, deletions, the PII and secret guards, hash pinning, the
+diffs). A model with Jinja control flow is refused, since only a compile can
+check it, so plan that one where dbt may run. Parsing the post-change project
+is then the sandbox's job, for example with
+`transform build --target dev --for-plan-file plan.json` after the apply.
+
+```python
+with DexEngine.from_repo(repo) as engine:
+    result = engine.plan("stage orders", edits=edits, no_parse=True)
+    exported = engine.export_plan(result.plan_id)
+```
 
 Applying it needs a repo root and nothing else: no plan store, no connector, no
 cache, no dbt, no network.
@@ -136,7 +152,10 @@ top and sometimes cut from the bottom, and the honesty must not be what is lost:
  "unresolved": [{"path": "models/marts/dyn.sql", "line": 2, "form": "ref_call",
                  "kind": "model", "reason": "dex could not resolve this
                  reference statically"}],
- "ambiguous": [], "freshness": {...}, "binding": {...},
+ "ambiguous": [],
+ "missing": [{"kind": "model", "name": "stg_order", "used_in":
+              ["models/marts/orders.sql"]}],
+ "freshness": {...}, "binding": {...},
  "relations": ["dev.main.stg_orders"], "dependencies": [...]}
 ```
 
@@ -146,6 +165,32 @@ plan reads nothing. An empty one with `completeness: unresolved` means dex could
 not see. A host that reads the first when it should have read the second admits a
 change nobody checked, which is why `completeness` is computed from the limits
 rather than asserted.
+
+**Three findings, and only one of them is about dex.** `unresolved` is a
+reference dex read and could not name, such as `ref(var('x'))`. `ambiguous` is a
+name more than one thing defines. `missing` is a name nothing defines once the
+plan lands: `ref('stg_order')` for a model called `stg_orders`, a source table
+nobody declared, a metric reading a measure that does not exist. `unresolved` and
+`limits` lower `completeness`, because they mean dex did not finish. `ambiguous`
+and `missing` do not, because dex finished and found a problem with the plan. So
+a host admitting a change requires `completeness: complete` *and* `missing: []`.
+
+`missing` is never a guess. Where part of the project went unread (a declared
+package that is not installed, a package set the plan itself changes, a YAML file
+that does not parse), a name with no definition is left out of `missing` and a
+limit names it and says why, which makes the answer `partial`. A two-argument
+`ref('core', 'x')` is never reported missing either, because it can name another
+dbt project that dex does not read.
+
+Each dependency says where its definition lives once the plan lands, in
+`defined`: `plan` when a file the plan writes defines it (a rewrite counts),
+`project` for a file the plan leaves alone, `package` when only an installed
+package does (`package` then names it), or `missing`. That is independent of
+`relation`, which is where dex could see the name built. Without a compiled
+manifest every `relation` is absent, and `defined` still answers. It is absent
+where dex makes no claim: columns, macros and vars the project does not declare
+(dbt's own macros and `--vars` are invisible to a static read), and names only the
+compiled semantic catalog knows.
 
 **Staleness sits beside completeness, not inside it.** A fully resolved graph
 read out of a manifest older than the model sources is complete and stale at
@@ -159,7 +204,9 @@ its own; together they are what makes a later mismatch visible instead of silent
 
 A metric resolves through its measures to its semantic model and on to the
 relation that model sits on, which is how "which table is behind this change"
-gets answered without a second resolver.
+gets answered without a second resolver. A semantic model the plan adds needs no
+compiled catalog: its own entities, dimensions and measures are `defined: plan`,
+and what they sit on is a dependency of the plan like any other.
 
 ## 3. What the edits contain
 
@@ -194,6 +241,25 @@ document carrying both a hook and a grant classifies as executable with the gran
 still listed, because a host applying its own policy needs the evidence rather
 than the verdict alone.
 
+Some files decide which code a later build runs, or as whom, without a hook in
+sight, and they are classified by what they hold rather than by their name:
+
+| content | class | signal |
+|---|---|---|
+| a `packages:` entry (`packages.yml`, `dependencies.yml`) | `executable` | `dependency_hub` (detail `package@version`), `dependency_git`, `dependency_local`, `dependency_tarball`, `dependency_private` |
+| top-level `dispatch:` or `flags:` (`dbt_project.yml`) | `authority_bearing` | `dispatch`, `flags` |
+| a profile with `outputs:` (`profiles.yml`) | `authority_bearing` | `profile`, naming the profile |
+| a guard, budget, limit, clearance, connector or semantic key (`.dex/config.yml`) | `authority_bearing` | `dex_config`, naming the key |
+| `env_var('NAME')` anywhere in jinja | `authority_bearing` | `env_var`, naming the variable |
+| `env_var(...)` with a computed name | `unknown` | `env_var_computed` |
+
+`dbt deps` fetches whatever a dependency names and the next build runs its
+macros, so a hub package pinned to an exact version is still `executable`; the
+signal's detail is there so a host can choose to admit one. An `env_var()` read
+puts a value from the dbt child's environment, which is the agent's, into
+whatever the file renders into: `target/manifest.json`, docs, and with
+`persist_docs` the warehouse's own comments.
+
 The case worth having: two YAML files in one plan, both authored as
 `kind: schema_yml`, one of them carrying a `post-hook`. Identical kind, different
 verdicts, and the signal names the exact YAML path.
@@ -219,9 +285,10 @@ change never touched. `evidence.outcome` is what tells them apart.
 | `validated` | everything required ran and passed, against current artifacts |
 | `empty_selection` | the selection matched nothing |
 | `unrelated` | nodes ran, and none of them was required by this change |
-| `partial` | some required nodes ran and some did not |
+| `partial` | some required nodes built and some did not (absent from run results, or present without succeeding) |
 | `failed` | a node errored, or a test returned rows |
 | `skipped` | every node was skipped, usually behind a failed parent |
+| `indeterminate` | nothing failed, and a node reported a status dex does not recognize |
 | `stale` | it passed, and the tree it validated is not the one the plan describes |
 | `not_run` | dbt never reached node execution |
 
@@ -231,9 +298,54 @@ semantic YAML requires the dbt model its semantic model sits on. It is absent
 rather than empty when no plan was named, because an empty coverage block reads
 as "nothing required was built", which is the opposite of "nobody asked".
 
+Node statuses are read against an allow-list. `success` (a model, seed or
+snapshot) and `pass` or `warn` (a test) succeeded; `error`, `runtime error`,
+`fail` and `failed` failed; `skipped` was not attempted. Any other status
+(`partial success` from a microbatch model with a failed batch, `no-op`, or the
+`unknown` a node without a status defaults to) is unrecognized: it never counts
+as built, never lets a run read `validated`, and is not reported as a failure.
+The outcome is `indeterminate`, and `data.completion.deliverables.unrecognized`
+names such a deliverable. A document that claims `validated` over one is refused
+by `verify_build_evidence`.
+
+`generated` lists the relations of the models, seeds and snapshots that
+succeeded in this run. A skipped or failed node's relation is never listed,
+whatever an earlier run left of it in the target.
+
+`coverage.covered` records presence in run results, including failed and skipped
+nodes. Use `coverage.built` and `coverage.not_built` for successful execution:
+they partition `required`, and missing nodes belong to `not_built`. A requirement
+matching multiple versions is built only if every matched version succeeded.
+Legacy documents omit this partition and deserialize it as `null`; outcome
+recomputation and the artifact digests are unchanged.
+
+With verification enabled, `verification.scope` lists successful models only;
+`scope_not_built` names the other reported models. A model may be in scope even
+when a test failed. Scope describes execution; `suppressed` still names checks
+that could not run.
+
+`result.prerequisites[].previous_run` adds the previous status and invocation
+context, or `available: false` with a reason code. Completion blockers include
+`previous_status` when known. Dex preserves this context before pricing compiles,
+including across confirmation retries, without running a baseline build. It is
+the last available build artifact for that target/runtime, with separate cold
+history, and may describe a different selection or source tree. It never changes
+`plan_relation` or establishes that the plan caused a failure.
+
 `selection.complete` is `null` for a selector using dbt's graph operators or
 method selectors. dex does not evaluate dbt's selector language, and a second
 implementation of it would disagree with dbt's.
+
+`result.completion` is the same answer in a bounded, typed form
+(`host.BuildCompletion`, at most `host.COMPLETION_BUDGET_BYTES` serialized): the
+required deliverables built, failed, skipped, missing and stale, what blocked
+each one, which of them anything checked, what verification ran and suppressed,
+and the declared obligations by status. It leads the CLI payload as
+`data.completion`, ahead of the node lists, for a reader that may only see the
+first few kilobytes. A host holding evidence from another process can rebuild it
+with `host.summarize_completion(evidence, verification_payload)`; pass the
+manifest's dependency edges as `graph` to name a skip's cause and a test's model.
+It reports and never decides: `outcome` above is still the verdict.
 
 `stale` deserves a note. The obvious reading is "the compiled artifacts predate
 the sources", and that is reported as `stale_artifacts`, but it is close to
@@ -269,7 +381,21 @@ A declaration dex cannot check by name (a git URL names a repository, and dbt
 installs under the package's own name) is reported separately rather than named
 on a guess. `REFUSE` checks every declaration even when `dbt_packages/` is
 non-empty, and stops on missing or unverifiable packages. This checks presence;
-it does not verify lockfile versions or installed package contents.
+it does not verify lockfile versions or installed package contents. To verify
+contents, `transform build --cold-deps` reinstalls into an isolated copy, builds from
+it, and reports `data.cold_verification.installed_edits`; it may reach the network,
+so a host selects it explicitly, and it is refused together with `--no-install-deps`.
+
+`transform plan` never installs either. Where the plan needs dbt's parse or a
+control-flow compile, it runs the same presence check against the tree as the
+plan leaves it, and refuses with `MissingPackagesError` (lead: "a plan installs
+nothing"). A package the plan's own `packages_yml` edit declares is refused as
+its subclass `PlanDeclaresMissingPackagesError`, whose `declared_by_plan` names
+them and whose message gives the route: the `packages_yml` edit as a plan of its
+own (it needs no parse), applied, `transform deps`, then the rest (#1166). Both
+are `PrerequisiteError`s, but only the parent clears with `transform deps` and a
+retry: the subclass needs the `packages_yml` plan applied first, which is why it
+is a type of its own.
 
 ```bash
 dex transform preflight
@@ -326,19 +452,79 @@ macros. dbt compilation and the subsequent build still execute repository code
 and must run in the host's intended sandbox. The check does not freeze the
 repository or guarantee that nondeterministic templates render identically twice.
 
+### Which door a warehouse refusal came through
+
+A statement the warehouse itself refused reads `reason: execution_failure` on
+every connector. BigQuery can refuse one at two doors, and they mean different
+things for whatever the host does next, so the error envelope names the door in
+`data.stage`:
+
+| `data.stage` | what happened | what it means for a retry |
+|---|---|---|
+| `plan` | BigQuery would not plan it: the dry run, or the job insert, answered 400 | nothing ran and nothing was billed; the same statement is refused again until it changes |
+| `run` | the job was created, ran, and failed at `job.result()` | it may have billed, and the failure can depend on the data or on resources rather than on the SQL |
+| absent | the refusal was not the warehouse's, or came from a connector that cannot tell its doors apart | `reason` is the whole answer |
+
+Branch on the field, not on the text. Before it existed the only difference
+between the two was the request line google-api-core puts in front of a
+job-insert error (`400 POST https://bigquery.googleapis.com/...`), which depends
+on how a client library renders an HTTP error and on dex's trim of the server's
+words, and neither is a contract. In process, the same value is
+`WarehouseQueryError.stage`, a `StatementStage` importable from
+`exmergo_dex_core`. A multi-statement `explore query` carries it per statement,
+beside each entry's `reason`.
+
+### Classifying a refusal caught in process
+
+A host that calls `DexEngine` holds the exception rather than an envelope, and
+needs the `reason` the CLI would have printed for it. `reason_for` is the
+function every CLI error envelope is built through, so the two cannot disagree:
+
+```python
+from exmergo_dex_core import ConfirmationRequiredError, DexError
+from exmergo_dex_core.host import Reason, reason_for
+
+try:
+    result = engine.build()
+except ConfirmationRequiredError:
+    ...  # not a refusal: the CLI answers `needs_confirmation`, with no `reason`
+except DexError as exc:
+    if reason_for(exc) is Reason.PREREQUISITE:
+        ...  # run the named setup command, then retry
+```
+
+Catch `ConfirmationRequiredError` first. It is a `CostGuardError`, so
+`reason_for` reads it as `guard`, but it asks for a confirmation rather than
+refusing, and the CLI's envelope for it carries no `reason`.
+
+`Reason` is the envelope's bucket. `RefusalReason`, above, is the narrower answer
+`NotSelectOnlyError` carries about one statement, and a warehouse refusal's door
+is `WarehouseQueryError.stage`. The full table loads wherever the `sql` extra is
+installed, which every warehouse connector extra brings. Without it, a class
+listed only in the table's second tier reads its nearest listed ancestor, so
+`CostGuardError` reads `request` rather than `guard`.
+
 ## 6. Cost, on both outcomes
 
 `cost` carries `estimate_quality` and `unit` alongside the magnitude:
 
 | value | meaning |
 |---|---|
-| `exact` | BigQuery: a dry run is what the job will bill |
-| `approximate` | a model of the run (Snowflake, Databricks, Redshift, Postgres, ClickHouse) |
-| `unknown` | pricing was attempted and produced no number |
+| `exact` | BigQuery: a dry run is what the job will bill, and the command priced all of its work |
+| `approximate` | a model of the run (Snowflake, Databricks, Redshift, Postgres, ClickHouse, Trino), or a floor: a total that leaves out work `cost.unpriced` names |
+| `unknown` | pricing was attempted and produced no number, or only a floor of zero |
 | absent | nothing was priced |
 
 The last two are different states and a host that collapses them admits an
 unpriced build believing it was priced.
+
+The verdict answers for the whole command, not for each statement in it. A
+cold dev target leaves some nodes without a dry run, and a `--verify` phase can
+fail to price before the build writes what it reads. `cost.unpriced` then names
+`build_nodes` or `verification` beside any Elementary code, and the quality
+follows it on the ask, the refusal and the finished build alike, so `exact`
+implies an empty `cost.unpriced`. Branch on the codes, never on the warning text
+that also names them.
 
 `spend` carries `settled` and `unknown_settlement` on success and on failure. dbt
 runs a build's statements, and some adapters report no billing figure at all, so
@@ -352,34 +538,79 @@ then, because there is no figure to append.
 from exmergo_dex_core.host import conformance_vectors
 
 for vector in conformance_vectors():
-    vector["contract"]     # portable-plan | classification | grounding | build-evidence
-    vector["payload"]      # what a host will be handed
-    vector["expect"]       # the verdict it should reach
+    vector["contract"]  # portable-plan | classification | grounding | build-evidence
+    vector["payload"]  # what a host will be handed
+    vector["expect"]  # the verdict it should reach
 ```
 
-Twenty-one fixtures ship in the wheel beside the reader: a valid plan and the
-same plan exported from a second checkout, tampered content, a repinned digest, a
-future schema version, a delete; a declarative, executable, authority-bearing, and
-unknown classification; a complete, unresolved, and ambiguous grounding; and one
-per build outcome.
+The fixtures ship in the wheel beside the reader: a valid plan and the same plan
+exported from a second checkout, tampered content, a repinned digest, a future
+schema version, a delete; a declarative, executable, authority-bearing, unknown,
+and filtered-metric classification; a complete, unresolved, ambiguous, and missing
+grounding; one per build outcome; and a forged build document claiming
+`validated` over a node whose status dex does not recognize. A vector a reader
+must refuse says `"verifies": false` under `expect`, with the outcome its fields
+actually support and the error a refusal carries. A grounding vector carries the
+project it was grounded against in `payload.project`, as relative paths and their
+content.
 
 They are data rather than assertions, deliberately. The shape a host has to agree
 with is the payload, and a shipped test would only tell it whether dex agrees with
 dex. Run your own reader over them and check the verdict. The engine's own suite
-replays every one, so a vector that stops describing what the engine does fails
-before it reaches anybody.
+replays every plan, classification and grounding vector, so one that stops
+describing what the engine does fails before it reaches anybody. A build vector
+records a dbt run that cannot be repeated offline, so the suite checks that it
+says what it claims rather than recomputing it.
 
 This complements, rather than replaces, the executable contract classes shipped
 for the storage, project, and semantic seams. Those are for someone implementing a
 protocol; these are for someone consuming a payload.
 
+## Requiring values-free results
+
+A host whose model may see no value read from a table runs every call in
+values-free mode, and the place to require it is where the host builds the
+engine, never the repository: `DexEngine(result_mode="values_free")` pins the
+engine, so a call asking for `"full"` is refused and every method not reviewed for
+the mode refuses before it opens anything. A host that drives the CLI instead sets
+`DEX_RESULT_MODE=values_free` in the environment of every process it launches; no
+flag turns it off. Assert on the result rather than trusting the setting:
+`result.result_mode` on the library, `data.result_mode` on every envelope. In the
+mode an error carries `data.code` (`.code` on a `ValuesFreeError`,
+`.values_free_code` on any other refusal) in place of a warehouse's words, so a
+host branches on the code.
+
+The guarantee ships as an executable contract,
+`exmergo_dex_core.values_free_conformance.ValuesFreeContract`, installed with the
+`[values-free-conformance]` extra. Subclass it in your suite, override
+`make_engine` if you build engines differently, and run it against the release you
+pin. What the mode keeps, withholds and refuses, and the residual risks it does
+not close, are in [`values-free-mode.md`](values-free-mode.md).
+
+## Pinning the daily spend ceiling
+
+A host that confirms spend on an agent's behalf, or lets an agent confirm inside
+committed limits, pins the daily ceiling where it builds the engine:
+`DexEngine(session_ceiling_cap=<magnitude>)`, or `DEX_SESSION_CEILING_CAP` in the
+environment of every CLI process it launches. The ceiling in force is the lower
+of the cap and the repository's `budget.session_ceiling`, so nothing the agent
+writes to `.dex/config.yml`, no answer flag, and no constructor argument raises
+spend above it. Assert on the result rather than trusting the setting:
+`result.session_ceiling_cap` on the library, `data.session_ceiling_cap` on every
+envelope, each carrying the value, the unit and the source. It holds where the
+agent cannot reach the constructor or the environment; against a coding agent
+with an unrestricted shell it needs the agent host's permissions as well, as
+[`cost-controls.md`](cost-controls.md#what-it-protects-and-what-it-does-not)
+sets out.
+
 ## What stays where it is
 
 Every existing public method keeps its signature and its result shape, and
 nothing here changes what an interactive user or an agent driving the command
-contract sees. Every new behavior is opt-in: no `for_plan`, no coverage; the
-default dependency policy still installs; the function allowlist is off until a
-project writes one.
+contract sees, except that a warehouse refusal's error envelope gains
+`data.stage`, which is additive. Every other new behavior is opt-in: no
+`for_plan`, no coverage; the default dependency policy still installs; the
+function allowlist is off until a project writes one.
 
 The engine does not implement admission policy. It reports what a plan contains,
 what it depends on, what the provider will enforce, and what a build established.

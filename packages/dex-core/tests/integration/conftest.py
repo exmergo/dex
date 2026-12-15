@@ -66,11 +66,33 @@ is the same one CI runs, so the local target and the CI target cannot drift:
         DEX_TEST_CH_DEV_PASSWORD=dbt_dev \
         uv run pytest tests/integration -q -m clickhouse
 
+Trino (bills nothing: a local container pair, Trino plus the Postgres database
+its keyless Iceberg catalog keeps table pointers in; db-load gating is exercised
+for real). The URL is the read-only dex_ro identity from scripts/trino/rules.json;
+dbt builds as dbt_dev, which the rendered profile reads from TRINO_USER. One
+script stands the pair up and is the same one CI runs:
+
+    scripts/setup_trino_dev.sh
+    DEX_TEST_TRINO_URL=http://dex_ro@127.0.0.1:8085 \
+        uv run pytest tests/integration -q -m trino
+
+Trino with the Glue and S3 Iceberg catalog (bills a few megabytes of S3 and Glue
+requests). scripts/setup_trino_iceberg_ci.sh provisions the bucket, the Glue
+databases, the OIDC role and the protected environment; locally the same pair
+attaches the catalog with `--aws` from the current AWS CLI session:
+
+    scripts/setup_trino_dev.sh --aws
+    DEX_TEST_TRINO_URL=http://dex_ro@127.0.0.1:8085 \
+        DEX_TEST_TRINO_GLUE_SCHEMA=dex_ci \
+        uv run pytest tests/integration -q -m trino_iceberg
+
 ClickHouse Cloud (bills the dedicated Scale service in AWS us-east-1; the
 repository workflow performs the hard daily-usage preflight before any SQL).
 scripts/setup_clickhouse_cloud_ci.sh provisions the two isolated databases,
 least-privilege users, server-side limits, scoped usage reader, and protected
-GitHub environment used by this suite:
+GitHub environment used by this suite. The scoped API key is read from two
+files in DEX_SECRETS_DIR, never from the environment (see
+scripts/clickhouse_cloud/README.md):
 
     scripts/clickhouse_cloud/run_integration.sh
 """
@@ -78,6 +100,7 @@ GitHub environment used by this suite:
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -91,7 +114,33 @@ DBX_MAX_SECONDS = float(os.environ.get("DEX_TEST_DATABRICKS_MAX_SECONDS", "60"))
 
 RS_MAX_SECONDS = float(os.environ.get("DEX_TEST_REDSHIFT_MAX_SECONDS", "60"))
 
+# The warehouses a live Cube test runs on beside DuckDB: the variable that
+# reaches each, and the driver it needs.
+_CUBE_WAREHOUSES = {
+    "postgres": ("DEX_TEST_PG_DSN", "psycopg"),
+    "clickhouse": ("DEX_TEST_CH_DSN", "clickhouse_connect"),
+    "trino": ("DEX_TEST_TRINO_URL", "trino"),
+}
+
 CH_MAX_SECONDS = float(os.environ.get("DEX_TEST_CH_MAX_SECONDS", "60"))
+
+TRINO_MAX_SECONDS = float(os.environ.get("DEX_TEST_TRINO_MAX_SECONDS", "60"))
+
+
+def cloud_api_key_files() -> tuple[Path, Path]:
+    """The scoped ClickHouse Cloud API key's two files, where
+    scripts/clickhouse_cloud/secrets.sh puts and reads them.
+
+    The key never rides in the test environment: CI writes it to these files in
+    a step of its own, and the one test that needs it hands it to the one
+    clickhousectl call that uses it. The directory default mirrors secrets.sh,
+    including treating an empty variable as unset.
+    """
+
+    # Only read: the files are written by CI or by the operator, never here.
+    base = os.environ.get("RUNNER_TEMP") or os.environ.get("TMPDIR") or "/tmp"  # noqa: S108
+    directory = Path(os.environ.get("DEX_SECRETS_DIR") or Path(base) / "dex-secrets")
+    return directory / "clickhouse_api_key", directory / "clickhouse_api_secret"
 
 
 def integration_budget(ceiling: float | None = None) -> dict[str, float | bool]:
@@ -121,11 +170,18 @@ def assert_ok(rc: int, envelope: dict) -> dict:
     first, alone, makes the surviving line the one worth reading.
     """
 
-    assert rc == 0, (
+    assert rc == 0, why(envelope)
+    return envelope
+
+
+def why(envelope: dict) -> str:
+    """An envelope's errors first, alone, for an assertion message (see
+    :func:`assert_ok` for why the whole envelope is the wrong message)."""
+
+    return (
         f"errors={envelope.get('errors')} reason={envelope.get('reason')} "
         f"warnings={envelope.get('warnings')}"
     )
-    return envelope
 
 
 def _snowflake_enabled() -> bool:
@@ -142,6 +198,53 @@ def _snowflake_enabled() -> bool:
 
 @pytest.fixture(autouse=True)
 def _require_cloud_env(request):
+    if request.node.get_closest_marker("cube_cloud"):
+        # A Cube Cloud deployment serving scripts/cube/model over the rows of
+        # scripts/cube/shop.sql (scripts/setup_cube_cloud_ci.sh), and dex's own
+        # DuckDB file for `--local`.
+        missing = [
+            name
+            for name in ("DEX_TEST_CUBE_CLOUD_URL", "CUBE_API_TOKEN")
+            if not os.environ.get(name)
+        ]
+        if missing:
+            pytest.skip(
+                f"Cube Cloud integration disabled: set {', '.join(missing)} (see "
+                "scripts/setup_cube_cloud_ci.sh)"
+            )
+        pytest.importorskip("httpx")
+        pytest.importorskip("duckdb")
+        return
+    if request.node.get_closest_marker("cube"):
+        # Ahead of every warehouse branch: a Cube test needs its renderer as
+        # well as its warehouse, and one that names none runs on DuckDB.
+        warehouse = next(
+            (
+                name
+                for name in _CUBE_WAREHOUSES
+                if request.node.get_closest_marker(name)
+            ),
+            "duckdb",
+        )
+        dsn, driver = _CUBE_WAREHOUSES.get(warehouse, (None, "duckdb"))
+        required = ["CUBEJS_API_SECRET", f"DEX_TEST_CUBE_URL_{warehouse.upper()}"]
+        if request.node.get_closest_marker("cube_execute"):
+            required.append(f"DEX_TEST_CUBE_EXEC_URL_{warehouse.upper()}")
+        if dsn:
+            required.append(dsn)
+        missing = [name for name in required if not os.environ.get(name)]
+        if missing:
+            execute = (
+                "--execute " if request.node.get_closest_marker("cube_execute") else ""
+            )
+            pytest.skip(
+                f"Cube integration disabled: set {', '.join(missing)} (run "
+                f"scripts/setup_cube_dev.sh {execute}--db {warehouse}, then source "
+                "~/.cache/dex-dogfood/cube.env)"
+            )
+        pytest.importorskip("httpx")
+        pytest.importorskip(driver)
+        return
     if request.node.get_closest_marker("snowflake"):
         if not _snowflake_enabled():
             pytest.skip(
@@ -191,16 +294,42 @@ def _require_cloud_env(request):
             "DEX_TEST_CH_CLOUD_MAX_SECONDS",
             "DEX_TEST_CH_CLOUD_DSN",
             "DEX_TEST_CH_CLOUD_DEV_PASSWORD",
-            "DEX_TEST_CH_CLOUD_API_KEY",
-            "DEX_TEST_CH_CLOUD_API_SECRET",
         )
         missing = [name for name in required if not os.environ.get(name)]
+        missing += [
+            str(path)
+            for path in cloud_api_key_files()
+            if not (path.is_file() and path.stat().st_size)
+        ]
         if missing:
             pytest.skip(
                 "ClickHouse Cloud integration disabled: required values are "
                 f"missing: {', '.join(missing)}"
             )
         pytest.importorskip("clickhouse_connect")
+        return
+    # Both Trino branches sit above the BigQuery fall-through below, which
+    # treats any test without a matched marker as a BigQuery test.
+    if request.node.get_closest_marker("trino_iceberg"):
+        missing = [
+            name
+            for name in ("DEX_TEST_TRINO_URL", "DEX_TEST_TRINO_GLUE_SCHEMA")
+            if not os.environ.get(name)
+        ]
+        if missing:
+            pytest.skip(
+                "Trino Glue Iceberg integration disabled: set "
+                f"{', '.join(missing)} (run scripts/setup_trino_dev.sh --aws)"
+            )
+        pytest.importorskip("trino")
+        return
+    if request.node.get_closest_marker("trino"):
+        if not os.environ.get("DEX_TEST_TRINO_URL"):
+            pytest.skip(
+                "Trino integration disabled: set DEX_TEST_TRINO_URL (run "
+                "scripts/setup_trino_dev.sh for the seeded local pair)"
+            )
+        pytest.importorskip("trino")
         return
     if request.node.get_closest_marker("clickhouse"):
         if not os.environ.get("DEX_TEST_CH_DSN"):
@@ -209,6 +338,14 @@ def _require_cloud_env(request):
                 "scripts/setup_clickhouse_dev.sh for a seeded local container)"
             )
         pytest.importorskip("clickhouse_connect")
+        return
+    if request.node.get_closest_marker("motherduck"):
+        if not os.environ.get("DEX_TEST_MOTHERDUCK_TOKEN"):
+            pytest.skip(
+                "MotherDuck integration disabled: set DEX_TEST_MOTHERDUCK_TOKEN "
+                "(a read-scaling token) and DEX_TEST_MOTHERDUCK_DATABASE"
+            )
+        pytest.importorskip("duckdb")
         return
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
     if missing:
@@ -354,6 +491,190 @@ def assert_unpivot_build(built: dict) -> None:
     assert all(s in {"success", "pass"} for s in statuses.values()), statuses
 
 
+def assert_generated_test_parity(
+    run_cli,
+    capsys,
+    root: Path,
+    *,
+    connector: str,
+    budget: float | None,
+    null_int: str = "cast(null as integer)",
+):
+    """The parity harness (#1450, #1451) on one live warehouse: every row's
+    generated test and ``maintain verify`` agree on its violating and clean
+    fixtures, or the test declares the connector unsupported and renders
+    nothing there. ``root`` holds a ``.dex/config.yml`` and the project
+    ``transform init`` wrote; ``null_int`` is the connector's typed integer NULL.
+    ``budget`` covers one build of every row's fixture models and tests: a
+    connector priced by a per-node heuristic (Snowflake, Databricks, Redshift)
+    estimates more with every row, so a new row can need a larger one (#1454:
+    the parent rows took Snowflake's estimate past 600 seconds).
+    Returns the report, so a caller can drop the fixture models it built."""
+
+    from transform.generated_parity import ROWS, run_parity
+
+    _parity_threads(root, connector)
+    report = run_parity(
+        lambda argv: run_cli(argv, capsys),
+        root,
+        connector=connector,
+        budget=budget,
+        null_int=null_int,
+    )
+    # What the run spent, per command, for a job log (#1451): `-s` shows it.
+    print(f"generated-test parity on {connector}: {report.spend}")
+    assert report.disagreements == [], report.disagreements
+    assert sorted(report.agreed + report.unsupported + report.withheld) == sorted(
+        r.label for r in ROWS
+    )
+    return report
+
+
+#: The dbt threads the parity build runs with on a metered warehouse. `transform
+#: init` renders one thread there (BigQuery four), which is right for a user's
+#: project and leaves the harness's ~170 tiny, independent fixture models to
+#: build one at a time: most of each warehouse job's run, and on Redshift most of
+#: the RPU-hours its daily usage limit allows. The models are independent and
+#: each statement keeps its own timeout, so only the wall time changes.
+PARITY_THREADS = 8
+_THREADED_CONNECTORS = frozenset({"bigquery", "snowflake", "databricks", "redshift"})
+
+
+def beside_parity(names):
+    """``names`` without the parity harness's relations (``dex_parity_*``).
+
+    CI runs the parity test in a group of its own, beside the rest of the
+    transform suite and in the same scratch scope (tests/integration_groups.py),
+    so a listing that proves a command materialized nothing has to leave out
+    the relations that group creates and drops meanwhile. Works on bare names
+    and on ``(schema, name)`` pairs, in either case."""
+
+    def parity(item) -> bool:
+        name = item[-1] if isinstance(item, tuple) else item
+        return str(name).lower().startswith("dex_parity_")
+
+    return {item for item in names if not parity(item)}
+
+
+def _parity_threads(root: Path, connector: str) -> None:
+    """Raise the dev output's threads in the project ``transform init`` wrote."""
+
+    if connector not in _THREADED_CONNECTORS:
+        return
+    import yaml
+
+    [profiles] = root.glob("*/profiles.yml")
+    rendered = yaml.safe_load(profiles.read_text(encoding="utf-8"))
+    for profile in rendered.values():
+        dev = profile["outputs"]["dev"]
+        dev["threads"] = max(int(dev.get("threads") or 1), PARITY_THREADS)
+    profiles.write_text(yaml.safe_dump(rendered, sort_keys=False), encoding="utf-8")
+
+
+#: The downstream probe (#648): an intermediate model with one row its filter
+#: drops, a mart that counts it, and a singular test on the mart only. The
+#: model's own `not_null`/`unique` cannot see the filter go; the mart's count can.
+DOWNSTREAM_PROBE = "dex_mutation_int"
+DOWNSTREAM_MART = "dex_mutation_mart"
+DOWNSTREAM_TEST = "assert_dex_mutation_mart_count"
+
+
+def downstream_probe_edits(rows_sql: str) -> dict:
+    """The probe as an edits payload. ``rows_sql`` is the connector's spelling
+    of a SELECT over the literal rows (1, 10), (2, 200) and (3, 1) as columns
+    ``id`` and ``amount``; the probe keeps the two with ``amount > 5``."""
+
+    return {
+        "edits": [
+            {
+                "path": f"models/staging/{DOWNSTREAM_PROBE}.sql",
+                "kind": "model_sql",
+                "content": (
+                    f"select id, amount from ({rows_sql}) as t where amount > 5\n"  # noqa: S608
+                ),
+            },
+            {
+                "path": f"models/marts/{DOWNSTREAM_MART}.sql",
+                "kind": "model_sql",
+                "content": (
+                    f"select count(*) as n from {{{{ ref('{DOWNSTREAM_PROBE}') }}}}\n"  # noqa: S608
+                ),
+            },
+            {
+                "path": f"tests/{DOWNSTREAM_TEST}.sql",
+                "kind": "test_sql",
+                "content": (
+                    f"select n from {{{{ ref('{DOWNSTREAM_MART}') }}}} where n <> 2\n"  # noqa: S608
+                ),
+            },
+            {
+                "path": "models/staging/schema.yml",
+                "kind": "schema_yml",
+                "content": (
+                    "version: 2\n"
+                    "models:\n"
+                    f"  - name: {DOWNSTREAM_PROBE}\n"
+                    "    columns:\n"
+                    "      - name: id\n"
+                    "        data_tests: [not_null, unique]\n"
+                ),
+            },
+        ]
+    }
+
+
+def assert_downstream_run(run_cli, capsys, root: str, budget: float) -> dict:
+    """The live acceptance for #648, shared by every metered connector.
+
+    Unasked, the downstream tests are off and say why; asked, they are priced
+    into the one estimate (the baseline line grows by the mart's test), and
+    the confirmed run reports the dropped filter as `caught_downstream`, with
+    the model's own score still counting it as a miss. Returns the routed
+    run's data for any connector-specific checks."""
+
+    mutate = ["--repo-root", root, "transform", "test", "--mutate", DOWNSTREAM_PROBE]
+    rc, unasked = run_cli(mutate, capsys)
+    assert unasked["status"] == "needs_confirmation", why(unasked)
+    rc, asked = run_cli([*mutate, "--downstream"], capsys)
+    assert asked["status"] == "needs_confirmation", why(asked)
+    lines_key = next(k for k in asked["data"] if k.startswith("per_table_"))
+    assert (
+        asked["data"][lines_key]["(baseline)"]
+        > unasked["data"][lines_key]["(baseline)"]
+    ), (unasked["data"], asked["data"])
+    assert asked["cost"]["estimate"] > unasked["cost"]["estimate"]
+
+    rc, alone = run_cli(
+        [*mutate, "--max-mutants", "1", "--confirm", "--budget", str(budget)], capsys
+    )
+    assert rc == 0, why(alone)
+    off = alone["data"]["downstream"]
+    assert off["enabled"] is False and "--downstream" in off["reason"], off
+    assert alone["data"]["score_with_downstream"] is None
+
+    rc, routed = run_cli(
+        [*mutate, "--downstream", "--confirm", "--budget", str(budget)], capsys
+    )
+    assert rc == 0, why(routed)
+    data = routed["data"]
+    assert data["downstream"]["enabled"] is True, data["downstream"]
+    assert data["downstream"]["models"] == [DOWNSTREAM_MART], data["downstream"]
+    assert data["downstream"]["tests"] == [DOWNSTREAM_TEST], data["downstream"]
+    by_operator = {m["operator"]: m for m in data["mutants"]}
+    drop = by_operator["predicate_drop"]
+    assert drop["status"] == "caught_downstream", drop
+    assert drop["caught_downstream_by"] == [DOWNSTREAM_TEST]
+    # No amount sits on the boundary at 5, so nothing anywhere sees the flip.
+    assert by_operator["comparison"]["status"] == "survived"
+    counts = data["counts"]
+    decided = counts["killed"] + counts["caught_downstream"] + counts["survived"]
+    assert data["score"] == counts["killed"] / decided
+    assert data["score_with_downstream"] == (
+        (counts["killed"] + counts["caught_downstream"]) / decided
+    )
+    return data
+
+
 @pytest.fixture
 def ch_dsn() -> str:
     return os.environ["DEX_TEST_CH_DSN"]
@@ -362,3 +683,31 @@ def ch_dsn() -> str:
 @pytest.fixture
 def ch_dev_password() -> str:
     return os.environ.get("DEX_TEST_CH_DEV_PASSWORD", "dbt_dev")
+
+
+@pytest.fixture
+def trino_url() -> str:
+    return os.environ["DEX_TEST_TRINO_URL"]
+
+
+@pytest.fixture
+def trino_dev_user() -> str:
+    return os.environ.get("DEX_TEST_TRINO_DEV_USER", "dbt_dev")
+
+
+def trino_client(url: str, *, user: str | None = None):
+    """A raw client on the same coordinator, as ``user`` (the URL's own user by
+    default). Used to prove what the server itself allows, which is the half of
+    read-only a dex guard cannot vouch for."""
+
+    from urllib.parse import urlsplit
+
+    import trino
+
+    parts = urlsplit(url)
+    return trino.dbapi.connect(
+        host=parts.hostname,
+        port=parts.port or 8080,
+        user=user or parts.username,
+        http_scheme="https" if parts.scheme == "https" else "http",
+    )

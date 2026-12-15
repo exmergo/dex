@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
 
+from ..explore.summary import ExcludedObjects
 from ..results import Result
 from .drift import AxisResult, DriftFinding
 from .reconcile import Proposal
@@ -36,18 +37,25 @@ class LayerFingerprint(BaseModel):
     source_count: int | None = None
     semantic_model_count: int | None = None
     metric_count: int | None = None
+    #: Models whose declaration was fingerprinted (#497), or on a native
+    #: semantic layer the definitions whose declaration was (#995). ``None``
+    #: when the format does not read declarations, so the next run reports the
+    #: declaration axis as unchecked; ``0`` when it does and none are declared.
+    declared_model_count: int | None = None
 
     def transform_data(self) -> dict[str, Any]:
         return {
             "file_count": self.file_count,
             "model_count": self.model_count,
             "source_count": self.source_count,
+            "declared_model_count": self.declared_model_count,
         }
 
     def semantic_data(self) -> dict[str, Any]:
         return {
             "semantic_model_count": self.semantic_model_count,
             "metric_count": self.metric_count,
+            "declared_model_count": self.declared_model_count,
         }
 
 
@@ -70,8 +78,29 @@ class SnapshotResult(Result):
     #: ``True`` only when `--project-only` retained the previously measured
     #: warehouse side instead of opening a warehouse connection.
     warehouse_carried_forward: bool = False
+    #: What a cache-pinned snapshot checked about the profiles it pinned, and
+    #: which no longer described their relation (#1518): see
+    #: :class:`~.stale_profiles.ProfileCheck`. ``None`` where the baseline was
+    #: not pinned from the cache (metadata, or carried forward).
+    profile_check: dict[str, Any] | None = None
     transform_layer: LayerFingerprint | None = None
     semantic_layer: LayerFingerprint | None = None
+
+    def _orchestration_data(self) -> dict[str, Any] | None:
+        """The orchestration layer pinned (#1736), as counts: ``None`` where
+        orchestration is off."""
+
+        layer = self.snapshot.orchestration_layer if self.snapshot else None
+        if layer is None:
+            return None
+        return {
+            "schedule": layer.schedule,
+            "entry_count": len(layer.entries),
+            "definition_count": len(layer.definitions),
+            "definitions_unread": list(layer.definitions_unread),
+            "definitions_complete": layer.definitions_complete,
+            "unread": layer.unread,
+        }
 
     def data(self) -> dict[str, Any]:
         return {
@@ -84,6 +113,7 @@ class SnapshotResult(Result):
                 "column_detail_count": self.column_detail_count,
                 "cache_updated_at": self.cache_updated_at,
                 "carried_forward": self.warehouse_carried_forward,
+                "profile_check": self.profile_check,
             },
             "transform_layer": (
                 self.transform_layer.transform_data()
@@ -95,6 +125,7 @@ class SnapshotResult(Result):
                 if self.semantic_layer is not None
                 else None
             ),
+            "orchestration_layer": self._orchestration_data(),
         }
 
 
@@ -113,9 +144,19 @@ class DriftResult(Result):
     snapshot_created_at: str | None = None
     warehouse_from: str = ""
     drift_path: str = ""
+    #: Whether the semantic axis's declaration focus compared the two sides
+    #: (#497), and why not when it did not. ``None`` on a command that does not
+    #: run that focus, which leaves the key out of the payload rather than
+    #: reporting a check that was never attempted.
+    declaration_drift: dict[str, Any] | None = None
+    #: The Elementary package's relations the warehouse axes left out (#1613),
+    #: in the block ``explore`` returns. ``None`` on a command that reads no
+    #: warehouse axis (``maintain semantic``), which leaves the key out; every
+    #: other drift command carries it, ``count: 0`` when nothing was left out.
+    excluded: ExcludedObjects | None = None
 
     def data(self) -> dict[str, Any]:
-        return {
+        payload = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "finding_count": len(self.findings),
             "axes_run": sorted(self.by_axis),
@@ -132,6 +173,11 @@ class DriftResult(Result):
             },
             "drift_path": self.drift_path,
         }
+        if self.declaration_drift is not None:
+            payload["declaration_drift"] = self.declaration_drift
+        if self.excluded is not None:
+            payload["excluded"] = self.excluded.model_dump(mode="json")
+        return payload
 
 
 class VerifyResult(Result):
@@ -152,13 +198,207 @@ class VerifyResult(Result):
 
     findings: list[DriftFinding] = Field(default_factory=list)
     suppressed: dict[str, str] = Field(default_factory=dict)
+    target: str | None = None
+    judged_namespace: str | None = None
+    manifest_target: str | None = None
+    #: One record per join the project writes (#857): declared, measured,
+    #: contradicted or unchecked. ``None`` when the axis did not run at all.
+    join_coverage: list[dict] | None = None
+    #: One record per declared ``population.parent`` (#857).
+    parent_population: list[dict] | None = None
+    #: One record per declared ``history`` temporal contract (#1027).
+    temporal_contracts: list[dict] | None = None
+    #: One record per declared ``freshness`` on a time column (#1460).
+    freshness: list[dict] | None = None
+    #: One record per declared grain key (#1223): ``proven``, ``broken``,
+    #: ``not_applicable``, ``unchecked`` or ``not_planned``, each with a
+    #: ``reason`` code where it was not judged. ``None`` when the grain class
+    #: did not run at all, which ``suppressed["grain"]`` then says.
+    grain_coverage: list[dict] | None = None
+    #: One record per declared foreign key a project format with no dbt
+    #: artifacts supplies (#1197): satisfied, contradicted, not applicable or
+    #: unchecked. ``None`` when the axis did not run (always, on dbt).
+    foreign_key_coverage: list[dict] | None = None
+    #: The dbt runs build status was read from (#1524): each with its
+    #: ``invocation_id``, ``generated_at``, ``command``, ``artifact``,
+    #: ``cold``, ``invoked_by``, ``latest`` and the count of ``nodes`` judged
+    #: by it, plus the runs ``ignored`` and why. ``None`` when no run was read.
+    build_status_runs: dict | None = None
 
     def data(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "finding_count": len(self.findings),
             "suppressed": self.suppressed,
         }
+        if self.build_status_runs is not None:
+            payload["build_status_runs"] = self.build_status_runs
+        if self.grain_coverage is not None:
+            payload["grain_coverage"] = self.grain_coverage
+        if self.join_coverage is not None:
+            payload["join_coverage"] = self.join_coverage
+        if self.foreign_key_coverage is not None:
+            payload["foreign_key_coverage"] = self.foreign_key_coverage
+        if self.parent_population:
+            payload["parent_population"] = self.parent_population
+        if self.temporal_contracts:
+            payload["temporal_contracts"] = self.temporal_contracts
+        if self.freshness:
+            payload["freshness"] = self.freshness
+        if self.target is not None:
+            payload["target"] = self.target
+        if self.judged_namespace is not None:
+            payload["judged_namespace"] = self.judged_namespace
+        if self.manifest_target is not None:
+            payload["manifest_target"] = self.manifest_target
+        return payload
+
+
+class CoverageResult(Result):
+    """Which project resources the dbt tests reach (#1280).
+
+    Read from a parsed manifest alone. ``summary`` leads the payload, so a read
+    cut off after a few kilobytes still gets every total, and each of its
+    ratios carries its own numerator, denominator and what the denominator is:
+    presence, unit tests, downstream-only protection, incremental branches and
+    asserted columns are separate questions and never blended into one number.
+    ``suppressed`` names the inventory when it could not run (a project that
+    does not compile, no manifest to read), so an empty inventory is never read
+    as a project with no tests.
+    """
+
+    always_reports_notes: ClassVar[bool] = True
+
+    summary: dict[str, Any] | None = None
+    scope: dict[str, Any] | None = None
+    sections: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    excluded: dict[str, Any] | None = None
+    elided: dict[str, int] | None = None
+    findings: list[DriftFinding] = Field(default_factory=list)
+    suppressed: dict[str, str] = Field(default_factory=dict)
+    #: Where the manifest came from: ``parsed`` (a fresh ``dbt parse`` of the
+    #: tree as it stands) or ``artifact`` (the newest one on disk, which a
+    #: warning dates), with ``generated_at`` where dbt recorded it.
+    manifest: dict[str, Any] | None = None
+    #: The latest run results each test status was read from (#1285): its
+    #: invocation, when dbt wrote it and how old it is. ``None`` where no run
+    #: was found, which a note says; every test then reads ``not_run``.
+    last_run: dict[str, Any] | None = None
+    #: What checks each declared fact (#1283): a summary and one record per
+    #: fact, ``checked_by`` a dbt test, ``maintain verify``, both or nothing,
+    #: and the tests whose claim names no declared fact (#1498).
+    declarations: dict[str, Any] | None = None
+    #: Which models the schedule reaches (#1755): per model its trigger and
+    #: evidence and the ``on_cron`` entries that build it, orphans first; or,
+    #: where ``dex_schedule.yml`` was not read, ``status: not_read`` and why.
+    schedule: dict[str, Any] | None = None
+    #: What ``--mutate`` refreshed (#1284): the models attempted, refreshed,
+    #: refused, skipped, not run and left for the next run. ``None`` without
+    #: ``--mutate``, so the key is absent rather than empty.
+    refresh: dict[str, Any] | None = None
+    #: What singular tests read (#1282): how many were read, from where, and
+    #: each one that could not be, with a reason code.
+    singular_tests: dict[str, Any] | None = None
+
+    def data(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if self.summary is not None:
+            payload["summary"] = self.summary
+        if self.refresh is not None:
+            payload["refresh"] = self.refresh
+        payload["suppressed"] = self.suppressed
+        if self.findings:
+            payload["findings"] = [f.model_dump(mode="json") for f in self.findings]
+        if self.scope is not None:
+            payload["scope"] = self.scope
+        if self.manifest is not None:
+            payload["manifest"] = self.manifest
+        if self.summary is not None:
+            payload["last_run"] = self.last_run
+        payload.update(self.sections)
+        if self.declarations is not None:
+            payload["declarations"] = self.declarations
+        if self.singular_tests is not None:
+            payload["singular_tests"] = self.singular_tests
+        if self.schedule is not None:
+            payload["schedule"] = self.schedule
+        if self.excluded is not None:
+            payload["excluded"] = self.excluded
+        if self.elided is not None:
+            payload["elided"] = self.elided
+        return payload
+
+
+class IncidentsResult(Result):
+    """The incidents the sources hold for the selected tests (#1472).
+
+    ``sources`` names every source, ``read``, ``missing`` or ``refused`` with a
+    reason code for the last two, so an empty ``incidents`` list is never read
+    as a clean history: it means no failure only where a source reads
+    ``read``.
+    ``window`` is the invocations the read covered, ``price`` what the read was
+    priced at and settled at, and each incident carries its coverage and
+    retention bound (#1465).
+    """
+
+    sources: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    window: dict[str, Any] = Field(default_factory=dict)
+    price: dict[str, Any] | None = None
+    incidents: list[dict[str, Any]] = Field(default_factory=list)
+    schedules: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    #: The selection, where one was given: the names and how many tests they
+    #: select. ``None`` with no names, which selects every test.
+    scope: dict[str, Any] | None = None
+    next_steps: list[dict[str, str]] = Field(default_factory=list)
+
+    def data(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "sources": self.sources,
+            "window": self.window,
+            "price": self.price,
+            "incidents": self.incidents,
+            "schedules": self.schedules,
+        }
+        if self.scope is not None:
+            payload["scope"] = self.scope
+        payload["next_steps"] = self.next_steps
+        return payload
+
+
+class DiagnoseResult(Result):
+    """Each open incident diagnosed to a cause, or to none (#1475).
+
+    ``diagnoses`` holds one :class:`~.diagnosis.Diagnosis` per open incident:
+    its range, the snapshots that bound it, the window no recorded state
+    covers, and every candidate with the check that answered it.
+    ``not_diagnosed`` names the incidents that are not open. ``series`` is the
+    committed snapshot series as read. ``sources``, ``window`` and ``scope``
+    are the incident read's, as ``maintain incidents`` reports them; ``price``
+    keeps that read's price apart from the checks'.
+    """
+
+    diagnoses: list[dict[str, Any]] = Field(default_factory=list)
+    not_diagnosed: list[dict[str, Any]] = Field(default_factory=list)
+    series: dict[str, Any] = Field(default_factory=dict)
+    sources: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    window: dict[str, Any] = Field(default_factory=dict)
+    price: dict[str, Any] | None = None
+    scope: dict[str, Any] | None = None
+    next_steps: list[dict[str, Any]] = Field(default_factory=list)
+
+    def data(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "diagnoses": self.diagnoses,
+            "not_diagnosed": self.not_diagnosed,
+            "series": self.series,
+            "sources": self.sources,
+            "window": self.window,
+            "price": self.price,
+        }
+        if self.scope is not None:
+            payload["scope"] = self.scope
+        payload["next_steps"] = self.next_steps
+        return payload
 
 
 class ReconcileResult(Result):
@@ -171,6 +411,15 @@ class ReconcileResult(Result):
 
     proposals: list[Proposal] = Field(default_factory=list)
     plan_id: str | None = None
+    #: The plan holding a native semantic layer's own edits, stored through
+    #: that vendor's authoring route. Separate from ``plan_id`` because the two
+    #: plans land in different trees and are validated by different rules.
+    semantic_plan_id: str | None = None
+    #: The plan re-deriving the schedule's stale entries (#1736), apart from
+    #: the project's: it writes into the orchestration project.
+    orchestration_plan_id: str | None = None
+    #: The plan giving at-risk deadlines their own lead (#1734).
+    deadline_plan_id: str | None = None
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -189,4 +438,10 @@ class ReconcileResult(Result):
             )
         if self.plan_id is not None:
             payload["plan_id"] = self.plan_id
+        if self.semantic_plan_id is not None:
+            payload["semantic_plan_id"] = self.semantic_plan_id
+        if self.orchestration_plan_id is not None:
+            payload["orchestration_plan_id"] = self.orchestration_plan_id
+        if self.deadline_plan_id is not None:
+            payload["deadline_plan_id"] = self.deadline_plan_id
         return payload

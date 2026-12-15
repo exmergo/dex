@@ -9,6 +9,8 @@ deterministic, offline, free.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 pytest.importorskip("clickhouse_connect")
@@ -34,7 +36,9 @@ from exmergo_dex_core.adapters.clickhouse import (
 )
 from exmergo_dex_core.config import ClickHouseTarget, DexConfig
 from exmergo_dex_core.connect import new_cost_gate, paradigm_for
-from exmergo_dex_core.envelope import Paradigm
+from exmergo_dex_core.envelope import Paradigm, error_for
+from exmergo_dex_core.errors import StatementStage, WarehouseQueryError
+from exmergo_dex_core.explore.profile import profile
 from exmergo_dex_core.guards.cost_guard import (
     ConfirmationRequiredError,
     CostGate,
@@ -42,6 +46,7 @@ from exmergo_dex_core.guards.cost_guard import (
     utc_day_start,
 )
 from exmergo_dex_core.storage import MemoryStore
+from exmergo_dex_core.values_free import withhold_error
 
 
 def _gate(**kwargs) -> CostGate:
@@ -358,6 +363,21 @@ def test_read_only_settings_ride_every_statement_free_or_billed(
         assert query.settings["join_use_nulls"] == 1
 
 
+def test_a_utc_session_is_pinned_only_when_asked(fake_clickhouse_connection):
+    """Cube parses a rolling window's date series from strings with no zone,
+    which ClickHouse reads in the session time zone, so the governed Cube path
+    asks for UTC."""
+
+    adapter = make_adapter(fake_clickhouse_connection)
+    sql = "SELECT count(*) FROM shop.customers"
+    adapter.run_query(sql, max_rows=10, timeout_seconds=30.0)
+    assert "session_timezone" not in fake_clickhouse_connection.queries[-1].settings
+
+    adapter.pin_utc_session()
+    adapter.run_query(sql, max_rows=10, timeout_seconds=30.0)
+    assert fake_clickhouse_connection.queries[-1].settings["session_timezone"] == "UTC"
+
+
 def test_a_sub_second_remainder_is_refused_rather_than_sent_as_zero(
     fake_clickhouse_connection,
 ):
@@ -606,6 +626,26 @@ def test_exact_distinct_counts_use_uniq_exact(fake_clickhouse_connection):
     assert "uniq(" not in issued.replace("uniqExact(", "")
 
 
+def test_profile_never_counts_a_skipped_column_exactly(fake_clickhouse_connection):
+    """A skipped type reports no distinct count, which the engine must not take
+    for a column the catalog knows nothing about (#1050)."""
+
+    def null_free_rows(sql: str) -> FakeResult:
+        aliases = re.findall(r" AS (\w+)", sql)
+        return FakeResult(
+            rows=[{a: None if a[:3] in ("mn_", "mx_") else 100 for a in aliases}],
+            seconds=0.2,
+        )
+
+    fake_clickhouse_connection.row_resolver = null_free_rows
+    adapter = make_adapter(fake_clickhouse_connection)
+    columns = {c.name: c for c in profile(adapter, ["shop.customers"])[0].columns}
+    assert columns["tags"].null_fraction == 0.0
+    assert columns["tags"].distinct_count is None
+    statements = [q.sql for q in fake_clickhouse_connection.data_queries]
+    assert 'uniqExact("tags")' not in " ".join(statements)
+
+
 # --- run_query -----------------------------------------------------------------
 
 
@@ -642,6 +682,104 @@ def test_run_query_rejects_writes(fake_clickhouse_connection):
 
 
 # --- error translation ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("door", ["query", "catalog"])
+def test_a_server_refusal_is_typed_and_trimmed(
+    fake_clickhouse_connection, monkeypatch, door
+):
+    adapter = make_adapter(fake_clickhouse_connection)
+    original = server_error(63, "Unknown aggregate function\nSELECT private_value")
+
+    def refuse(*args, **kwargs):
+        raise original
+
+    if door == "catalog":
+        monkeypatch.setattr(fake_clickhouse_connection, "query", refuse)
+    else:
+        fake_clickhouse_connection.row_resolver = refuse
+
+    with pytest.raises(WarehouseQueryError) as refused:
+        if door == "catalog":
+            adapter.list_objects()
+        else:
+            adapter.run_query(
+                "SELECT 1 FROM shop.customers", max_rows=1, timeout_seconds=30
+            )
+
+    assert refused.value.__cause__ is original
+    assert refused.value.stage is StatementStage.RUN
+    assert str(refused.value).endswith("[63]")
+    assert "private_value" not in str(refused.value)
+
+    envelope = error_for(withhold_error(refused.value))
+    assert envelope.data == {"stage": "run", "code": "warehouse_refused"}
+    assert "Unknown aggregate function" not in str(envelope.errors)
+
+
+def test_a_driver_refusal_without_a_code_is_still_typed(fake_clickhouse_connection):
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    adapter = make_adapter(fake_clickhouse_connection)
+    original = DatabaseError("Server rejected statement")
+
+    def refuse(sql):
+        raise original
+
+    fake_clickhouse_connection.row_resolver = refuse
+    with pytest.raises(
+        WarehouseQueryError, match="Server rejected statement"
+    ) as refused:
+        adapter.run_query(
+            "SELECT 1 FROM shop.customers", max_rows=1, timeout_seconds=30
+        )
+    assert refused.value.__cause__ is original
+
+
+def test_a_client_programming_error_is_not_a_warehouse_refusal(
+    fake_clickhouse_connection,
+):
+    adapter = make_adapter(fake_clickhouse_connection)
+    original = TypeError("client bug")
+
+    def fail(sql):
+        raise original
+
+    fake_clickhouse_connection.row_resolver = fail
+    with pytest.raises(TypeError) as failed:
+        adapter.run_query(
+            "SELECT 1 FROM shop.customers", max_rows=1, timeout_seconds=30
+        )
+    assert failed.value is original
+
+
+def test_a_clickhouse_grain_refusal_does_not_stop_other_models(
+    fake_clickhouse_connection,
+):
+    from exmergo_dex_core.maintain.verify import GrainCandidate, grain_findings
+
+    adapter = make_adapter(fake_clickhouse_connection)
+
+    def resolve(sql):
+        if "customers" in sql:
+            raise server_error(63, "Unknown aggregate function")
+        return FakeResult(rows=[{"n_total": 1000, "d_0": 998}], seconds=0.1)
+
+    fake_clickhouse_connection.row_resolver = resolve
+    findings, notes = grain_findings(
+        adapter,
+        {
+            name: [GrainCandidate(columns=["id"], source="unique_test")]
+            for name in ("customers", "events")
+        },
+        {"customers": "shop.customers", "events": "shop.events"},
+        ["shop.customers", "shop.events"],
+        {"customers", "events"},
+    )
+    assert [finding.identifier for finding in findings] == ["events"]
+    assert len(notes) == 1
+    assert "could not be measured for customers" in notes[0]
+    assert "Unknown aggregate function" in notes[0]
 
 
 def test_server_errors_translate_to_named_refusals(fake_clickhouse_connection):
@@ -847,6 +985,47 @@ def test_cloud_capacity_denial_fails_closed(fake_clickhouse_connection):
     )
     with pytest.raises(ClickHouseConnectionError, match="capacity could not be proved"):
         adapter.profile_estimate(["shop.events"])
+    # A grant does not appear by waiting, so the denial is not re-read.
+    assert fake_clickhouse_connection.slept == []
+
+
+def test_cloud_capacity_waits_out_a_waking_service(fake_clickhouse_connection):
+    """A service resuming from idle answers on one replica before the others
+    have joined: clusterAllReplicas fails, then answers in part, then whole.
+    The probe re-reads through that and measures the whole service."""
+
+    fake_clickhouse_connection.cloud_mode = "1"
+    fake_clickhouse_connection.capacity_rows = [
+        {"replica": "r1", "memory_bytes": 8 * 1024**3, "expected_replicas": 2},
+        {"replica": "r2", "memory_bytes": 8 * 1024**3, "expected_replicas": 2},
+    ]
+    fake_clickhouse_connection.capacity_warmup = [
+        server_error(279, "All connection tries failed"),
+        fake_clickhouse_connection.capacity_rows[:1],
+    ]
+    adapter = make_adapter(
+        fake_clickhouse_connection, target=ClickHouseTarget(deployment="cloud")
+    )
+    assert adapter.capabilities()["compute"]["replica_count"] == 2
+    assert fake_clickhouse_connection.slept == [1.0, 2.0]
+
+
+def test_cloud_capacity_refusal_names_the_servers_reason(fake_clickhouse_connection):
+    """A probe that never settles still refuses, and says why rather than
+    pointing only at grants the identity already holds."""
+
+    fake_clickhouse_connection.cloud_mode = "1"
+    fake_clickhouse_connection.capacity_warmup = [
+        server_error(279, "All connection tries failed") for _ in range(5)
+    ]
+    adapter = make_adapter(
+        fake_clickhouse_connection, target=ClickHouseTarget(deployment="cloud")
+    )
+    with pytest.raises(
+        ClickHouseConnectionError, match=r"the probe failed: .*All connection tries"
+    ):
+        adapter.capabilities()
+    assert fake_clickhouse_connection.slept == [1.0, 2.0, 4.0, 8.0]
 
 
 def test_cloud_estimate_and_spend_translate_compute_and_usd(
@@ -1091,3 +1270,58 @@ def test_timeout_codes_that_are_not_budget_bound_read_as_a_timeout(
     with pytest.raises(TimeoutError, match="narrow it"):
         adapter._run_rows("SELECT 1", timeout_seconds=5)
     assert TIMEOUT_EXCEEDED and TOO_MANY_BYTES  # codes are the fake's, not invented
+
+
+# --- a warehouse that changes mid-command, and the dev target ----------------------
+
+
+def _identifiers(adapter) -> list[str]:
+    return [o.identifier for o in adapter.list_objects()]
+
+
+def _dev_table(database: str = "dbt_dev", rows: int = 4) -> FakeClickHouseTable:
+    return FakeClickHouseTable(
+        database=database,
+        name="dim_customers",
+        columns=[("id", "UInt64", True)],
+        total_rows=rows,
+        total_bytes=1_000,
+    )
+
+
+def test_forgetting_metadata_lists_what_was_written_since(fake_clickhouse_connection):
+    """dbt-clickhouse creates its dev database, so the database list goes with
+    the inventory rather than being kept."""
+
+    adapter = make_adapter(
+        fake_clickhouse_connection, target=ClickHouseTarget(databases=["shop"])
+    )
+    adapter.read_dev_target("dbt_dev")
+    before = _identifiers(adapter)
+    fake_clickhouse_connection.tables.append(_dev_table())
+    assert _identifiers(adapter) == before, "cached"
+
+    adapter.forget_metadata()
+    listed = {o.identifier: o.row_count for o in adapter.list_objects()}
+    assert listed["dbt_dev.dim_customers"] == 4
+
+
+def test_a_dev_target_that_does_not_exist_yet_reads_as_empty(
+    fake_clickhouse_connection,
+):
+    adapter = make_adapter(
+        fake_clickhouse_connection, target=ClickHouseTarget(databases=["shop"])
+    )
+    adapter.read_dev_target("dbt_dev")
+    assert all(i.startswith("shop.") for i in _identifiers(adapter))
+
+
+def test_a_committed_entry_that_names_nothing_is_still_refused(
+    fake_clickhouse_connection,
+):
+    adapter = make_adapter(
+        fake_clickhouse_connection, target=ClickHouseTarget(databases=["gone"])
+    )
+    adapter.read_dev_target("dbt_dev")
+    with pytest.raises(ClickHouseConnectionError, match="names no database"):
+        adapter.list_objects()

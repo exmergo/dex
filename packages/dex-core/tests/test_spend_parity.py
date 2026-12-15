@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import importlib
 import json
+import shutil
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from tests.dbt_artifacts import dex_target
 
 pytest.importorskip("google.cloud.bigquery")
 
@@ -94,6 +96,9 @@ def _scan_resolver(sql: str):
         values[f"mn_{i}"] = 1
         values[f"mx_{i}"] = 100
         values[f"d_{i}"] = 100 if i == 0 else 40
+        # The same counts under the aliases a batched drift probe reads (#275).
+        values[f"kd_{i}"] = values[f"d_{i}"]
+        values[f"cd_{i}"] = values[f"d_{i}"]
     values["nonnull_fk"] = 100
     values["orphans"] = 0
     return [values]
@@ -217,7 +222,7 @@ def _route_build(monkeypatch, root: Path, project: Path) -> None:
     monkeypatch.setattr(
         build_module,
         "compile_estimate",
-        lambda proj, adapter, *, target, select=None, **kw: (
+        lambda proj, adapter, *, target, select=None, **kw: build_module.BuildEstimate(
             float(5 * MB),
             {"stg_customers": float(5 * MB)},
             [],
@@ -240,11 +245,156 @@ def _route_build(monkeypatch, root: Path, project: Path) -> None:
 
     def fake(timeout: float, cwd, env=None):
         def run(argv: list[str]):
-            artifact = project / "target" / "run_results.json"
+            artifact = dex_target(project) / "run_results.json"
             artifact.parent.mkdir(parents=True, exist_ok=True)
             artifact.write_text(run_results, encoding="utf-8")
             return subprocess.CompletedProcess(
                 args=argv, returncode=0, stdout="", stderr=""
+            )
+
+        return run
+
+    monkeypatch.setattr(build_module, "_default_runner", fake)
+
+
+def _route_mutation(monkeypatch, root: Path, project: Path) -> None:
+    """Make a billed `transform test --mutate` run without a warehouse or dbt.
+
+    Same shape as :func:`_route_build` and for the same reason, with one
+    addition: this command prices its batch through the adapter's own
+    ``query_estimate``, so the stub has to answer that, and it settles once per
+    dbt invocation rather than once per command, which is the property the
+    ledger assertions below are here to pin. The run asks for the equivalence
+    check, so each survivor's `dbt show` is one of those invocations.
+    """
+
+    from exmergo_dex_core.transform import dev_target
+
+    build_module = importlib.import_module("exmergo_dex_core.transform.build")
+    store = FilesystemStore(root)
+
+    class StubAdapter:
+        paradigm = Paradigm.BYTES_SCANNED
+        name = "bigquery"
+        dialect = "bigquery"
+
+        def __init__(self):
+            self.cost_gate = _billed_gate(store, "transform test")
+
+        def query_estimate(self, sql: str) -> float:
+            return float(MB)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        DexEngine, "_adapter", lambda self, cmd=None, **kw: StubAdapter()
+    )
+    monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
+
+    nodes = {
+        "model.dex_test.stg_customers": {
+            "name": "stg_customers",
+            "unique_id": "model.dex_test.stg_customers",
+            "package_name": "dex_test",
+            "language": "sql",
+            "config": {"materialized": "ephemeral"},
+            "depends_on": {"nodes": []},
+            "compiled_code": "select id from raw where id > 1",
+        },
+        "test.dex_test.not_null_stg_customers_id.abc": {
+            "name": "not_null_stg_customers_id",
+            "unique_id": "test.dex_test.not_null_stg_customers_id.abc",
+            "resource_type": "test",
+            "attached_node": "model.dex_test.stg_customers",
+            "depends_on": {"nodes": ["model.dex_test.stg_customers"]},
+            "compiled_code": (
+                "with __dbt__cte__stg_customers as (select id from raw) "
+                "select id from __dbt__cte__stg_customers"
+            ),
+        },
+    }
+    # The comparison the equivalence check adds is a node once its file is in the
+    # copy, exactly as in dbt, and pricing reads its compiled SQL from there.
+    comparison = {
+        "model.dex_test.dex_mutation_equivalence": {
+            "name": "dex_mutation_equivalence",
+            "unique_id": "model.dex_test.dex_mutation_equivalence",
+            "resource_type": "model",
+            "compiled_code": (
+                "with __dbt__cte__stg_customers as (select id from raw) "
+                "select count(*) from __dbt__cte__stg_customers"
+            ),
+        }
+    }
+    show_results = json.dumps(
+        {
+            "results": [
+                {
+                    "unique_id": "model.dex_test.dex_mutation_equivalence",
+                    "status": "success",
+                    "execution_time": 1.0,
+                    "adapter_response": {"bytes_billed": 2000},
+                }
+            ]
+        }
+    )
+    show_stdout = json.dumps(
+        {
+            "info": {"name": "ShowNode"},
+            "data": {
+                "preview": json.dumps(
+                    [
+                        {
+                            "mutant_rows": 3,
+                            "baseline_rows": 3,
+                            "only_in_mutant": 0,
+                            "only_in_baseline": 0,
+                        }
+                    ]
+                )
+            },
+        }
+    )
+    run_results = json.dumps(
+        {
+            "results": [
+                {
+                    "unique_id": "test.dex_test.not_null_stg_customers_id.abc",
+                    "status": "pass",
+                    "execution_time": 1.0,
+                    "adapter_response": {"bytes_billed": 3000},
+                }
+            ]
+        }
+    )
+
+    def fake(timeout: float, cwd, env=None):
+        def run(argv: list[str]):
+            target_path = Path(argv[argv.index("--target-path") + 1])
+            target_path.mkdir(parents=True, exist_ok=True)
+            shadow = Path(argv[argv.index("--project-dir") + 1])
+            present = bool(list(shadow.rglob("dex_mutation_equivalence.sql")))
+            manifest = {
+                "metadata": {"project_name": "dex_test"},
+                "nodes": {**nodes, **(comparison if present else {})},
+                "unit_tests": {},
+            }
+            (target_path / "manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            stdout = ""
+            if argv[1] == "test":
+                (target_path / "run_results.json").write_text(
+                    run_results, encoding="utf-8"
+                )
+            if argv[1] == "show":
+                (target_path / "run_results.json").write_text(
+                    show_results, encoding="utf-8"
+                )
+                stdout = show_stdout
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=stdout, stderr=""
             )
 
         return run
@@ -379,6 +529,39 @@ def billed_runs(
             ],
             capsys,
         )["data"]
+
+    # `transform test --mutate` needs a dbt project under its root too, so it
+    # gets a copy rather than sharing the build's: one ledger per command is what
+    # lets a row be attributed to the command that wrote it, and this is the one
+    # billed command that invokes dbt more than once and so settles more than one
+    # row per run.
+    mutation_root = root("transform test")
+    shutil.copytree(bigquery_project, mutation_root / bigquery_project.name)
+    roots["transform test"] = mutation_root
+    with monkeypatch.context() as patch:
+        _route_mutation(patch, mutation_root, mutation_root / bigquery_project.name)
+        payloads["transform test"] = _run(
+            [
+                "--repo-root",
+                str(mutation_root),
+                "--connector",
+                "bigquery",
+                "transform",
+                "test",
+                "--mutate",
+                "stg_customers",
+                "--max-mutants",
+                "1",
+                "--check-equivalence",
+                "--confirm",
+                "--budget",
+                BUDGET,
+            ],
+            capsys,
+        )["data"]
+    # The equivalence checks ran, so their shows settle rows of their own under
+    # the same command and the parity assertions below cover them too.
+    assert payloads["transform test"]["equivalence"]["self_check"] == "reproducible"
 
     fake_bq_client.row_resolver = _scan_resolver
 

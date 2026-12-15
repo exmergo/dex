@@ -29,7 +29,7 @@ import os
 import re
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,8 @@ import yaml
 from .adapters import get_adapter
 from .adapters.base import scope_within
 from .config import (
+    GALAXY_HOST_SUFFIX,
+    SEMANTIC_ENVIRONMENT,
     BigQueryTarget,
     ClickHouseTarget,
     DatabricksTarget,
@@ -46,6 +48,7 @@ from .config import (
     PostgresTarget,
     RedshiftTarget,
     SnowflakeTarget,
+    TrinoTarget,
     load_config,
 )
 from .envelope import Paradigm
@@ -53,9 +56,15 @@ from .errors import (
     ConfigurationError,
     DexError,
     NoConnectorSelectedError,
+    PrerequisiteError,
     StoreRequiredError,
 )
 from .guards.cost_guard import CostGate, ledger_field, utc_day_start
+from .semantic_hosts import (
+    SemanticHostRefusedError,
+    check_semantic_layer_host,
+    env_allowed_hosts,
+)
 from .storage import ExploreStore
 
 # What each connector bills in. Absent means free and local (DuckDB), which is
@@ -67,23 +76,70 @@ _PARADIGMS = {
     "redshift": Paradigm.COMPUTE_TIME,
     "postgres": Paradigm.DB_LOAD,
     "clickhouse": Paradigm.DB_LOAD,
+    "trino": Paradigm.DB_LOAD,
+    # Never left to the free default below: MotherDuck bills compute, and a
+    # missing entry would read it as a free local file (#822).
+    "motherduck": Paradigm.COMPUTE_TIME,
+}
+
+# Deployments that bill differently from their connector's default. A managed
+# service bills the uptime of capacity it runs for you, which is compute time,
+# where the self-hosted server it is built from bills nothing but load.
+_DEPLOYMENT_PARADIGMS = {
+    ("clickhouse", "cloud"): Paradigm.COMPUTE_TIME,
+    ("trino", "galaxy"): Paradigm.COMPUTE_TIME,
 }
 
 
 def paradigm_for(connector: str | None, config: DexConfig | None = None) -> Paradigm:
     """The cost paradigm a connector bills in, free/local when it bills nothing.
 
-    ClickHouse is the one connector whose paradigm is deployment-dependent.
-    Config-free callers deliberately retain the historical self-hosted answer;
-    callers that resolved a project config must pass it so Cloud refusals and
-    error envelopes are denominated in compute-seconds before an adapter opens.
+    A connector with a ``deployment`` axis (ClickHouse, Trino) bills in the
+    paradigm its declared deployment does. Config-free callers deliberately get
+    the self-hosted answer; callers that resolved a project config must pass it,
+    so that refusals and error envelopes for a managed deployment are
+    denominated in compute-seconds before any adapter opens.
     """
 
-    if connector == "clickhouse" and config is not None:
-        target = config.clickhouse or ClickHouseTarget()
-        if target.deployment == "cloud":
-            return Paradigm.COMPUTE_TIME
+    if connector and config is not None:
+        deployment = getattr(getattr(config, connector, None), "deployment", None)
+        paradigm = _DEPLOYMENT_PARADIGMS.get((connector, deployment))
+        if paradigm is not None:
+            return paradigm
     return _PARADIGMS.get(connector or "", Paradigm.FREE_LOCAL)
+
+
+# Deployments a connector's configuration accepts, so the committed shape is
+# already final, and that dex refuses by name until it can guard them. Refusing
+# beats connecting: a guard denominated in the wrong unit is silent about the
+# spend it cannot see.
+_UNSUPPORTED_DEPLOYMENTS = {
+    ("trino", "galaxy"): (
+        "Starburst Galaxy bills credits for every second a cluster runs, "
+        "including the resume and the idle time before it suspends, and dex does "
+        "not yet model that uptime, so it cannot bound what a command would "
+        "cost. Point dex at a self-hosted Trino or Starburst Enterprise cluster "
+        "(deployment: self_hosted)"
+    ),
+}
+
+
+def assert_deployment_supported(connector: str | None, config: DexConfig) -> None:
+    """Refuse a declared deployment dex cannot guard yet, before anything opens.
+
+    Called on every path that can spend against it: opening an adapter, the
+    dev-target preflight before a build, and ``transform init``. The build path
+    matters most, because a build whose pricing connection fails degrades to a
+    note and runs dbt anyway, so a refusal at connect time alone would let dbt
+    spend uncapped on a deployment the guard was never able to see.
+    """
+
+    deployment = getattr(getattr(config, connector or "", None), "deployment", None)
+    reason = _UNSUPPORTED_DEPLOYMENTS.get((connector, deployment))
+    if reason is not None:
+        raise ConfigurationError(
+            f"{connector}.deployment '{deployment}' is not supported yet: {reason}"
+        )
 
 
 @dataclass(frozen=True)
@@ -160,6 +216,11 @@ class SemanticSource:
     #: Zero-argument, returning the dbt Cloud Semantic Layer service token. Held
     #: only for the Authorization header, never logged, never put in an envelope.
     token: Callable[[], str]
+    #: Exact hosts outside dbt Cloud's own domains this token may be sent to, for
+    #: a private-link or single-tenant deployment. It lives here, beside the
+    #: token, because the config naming the host may be one the repository wrote,
+    #: and a repository must not be able to choose where the token goes.
+    allowed_hosts: tuple[str, ...] = ()
 
 
 # Connectors whose adapters take an already-built connection or credential, and so
@@ -167,7 +228,15 @@ class SemanticSource:
 # is a local file dex opens read-only itself, and accepting an outside handle would
 # mean trusting that it is read-only.
 _INJECTABLE = frozenset(
-    {"bigquery", "snowflake", "databricks", "postgres", "redshift", "clickhouse"}
+    {
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "postgres",
+        "redshift",
+        "clickhouse",
+        "trino",
+    }
 )
 
 
@@ -271,7 +340,9 @@ def new_cost_gate(
     return CostGate(
         paradigm=paradigm,
         ceiling=budget if budget is not None else config.budget.ceiling,
-        session_ceiling=config.budget.session_ceiling,
+        # The ceiling in force, not the file's: a host's cap (#787) is folded in
+        # here, the one place a gate is built, so every billed command sees it.
+        session_ceiling=config.session_ceiling_in_force,
         session_spent=lambda: store.spend_since(
             utc_day_start(), field=field, connector=connector
         ),
@@ -281,8 +352,9 @@ def new_cost_gate(
         record=store.append_spend_log,
         lock=lock if callable(lock) else None,
         history=(lambda: history(connector=connector)) if callable(history) else None,
-        session_ceiling_declined=config.budget.session_ceiling_declined,
+        session_ceiling_declined=config.session_ceiling_declined_in_force,
         config_path=config.source_path,
+        session_ceiling_cap=config.session_ceiling_cap,
     )
 
 
@@ -357,6 +429,8 @@ _SCOPE_FIELDS = {
     "postgres": "schemas",
     "redshift": "schemas",
     "clickhouse": "databases",
+    "trino": "catalogs",
+    "motherduck": "schemas",
 }
 _SCOPE_GRAMMAR = {
     "bigquery": "--scope <dataset> (or <project>.<dataset>)",
@@ -365,7 +439,24 @@ _SCOPE_GRAMMAR = {
     "postgres": "--scope <schema>",
     "redshift": "--scope <schema>",
     "clickhouse": "--scope <database>",
+    "trino": "--scope <catalog> (or <catalog>.<schema>)",
+    "motherduck": "--scope <schema> (or <database>.<schema>)",
 }
+
+#: Path prefixes that name MotherDuck rather than a local file. Under the duckdb
+#: connector they would open MotherDuck through the free adapter, with no cost
+#: guard, so they are refused and pointed at the motherduck connector (#822).
+_MOTHERDUCK_PREFIXES = ("md:", "motherduck:")
+
+
+def _refuse_motherduck_path(value: str | None, where: str) -> None:
+    if value and value.strip().lower().startswith(_MOTHERDUCK_PREFIXES):
+        raise ConfigurationError(
+            f"{where} names MotherDuck, which bills compute: the duckdb connector "
+            "reads local files only and has no cost guard. Use connector: "
+            "motherduck with motherduck.database: <name> (the token comes from "
+            "MOTHERDUCK_TOKEN), or `dex mirror` for a free local copy"
+        )
 
 
 def open_adapter(
@@ -426,8 +517,19 @@ def open_adapter(
         connector, project=project, datasets=datasets, scopes=scopes
     )
     assert_connection_source(connector, connection)
+    assert_deployment_supported(connector, config)
 
+    if connector == "motherduck" and path:
+        raise ConfigurationError(
+            "--path does not apply to the motherduck connector: the target is "
+            "motherduck.database in .dex/config.yml, and the token comes from "
+            "MOTHERDUCK_TOKEN"
+        )
     if connector == "duckdb":
+        _refuse_motherduck_path(path, "--path")
+        _refuse_motherduck_path(
+            config.duckdb.path if config.duckdb else None, "duckdb.path"
+        )
         if path:
             # A live --path is typed in the user's shell, so it stays relative to
             # the process cwd.
@@ -522,7 +624,202 @@ def open_adapter(
             connection=connection,
         )
 
+    if connector == "trino":
+        return _open_trino(
+            config,
+            repo_root,
+            store=_require_store(store, connector),
+            budget=budget,
+            confirmed=confirmed,
+            command=command,
+            scope_override=scopes,
+            connection=connection,
+        )
+
+    if connector == "motherduck":
+        return _open_motherduck(
+            config,
+            repo_root,
+            store=_require_store(store, connector),
+            budget=budget,
+            confirmed=confirmed,
+            command=command,
+            scope_override=scopes,
+        )
+
     return get_adapter(connector)
+
+
+class MotherDuckTokenMissingError(PrerequisiteError):
+    """No MotherDuck token in the environment. Raised before anything opens,
+    because the extension would otherwise start an interactive browser login."""
+
+
+def require_motherduck_token(environ=None) -> None:
+    """Refuse before opening ``md:`` when no token is in the environment."""
+
+    from .motherduck_pricing import TOKEN_VARIABLES, token_present
+
+    if not token_present(os.environ if environ is None else environ):
+        raise MotherDuckTokenMissingError(
+            "no MotherDuck token in the environment: set "
+            f"{' or '.join(TOKEN_VARIABLES)} (a read-scaling token is "
+            "recommended). Dex never opens MotherDuck without one, because the "
+            "extension would start an interactive browser login instead; it "
+            "never reads the MotherDuck CLI's saved login"
+        )
+
+
+def motherduck_scopes(target, scopes: list[str] | None) -> list[str] | None:
+    """``--scope`` entries as schema names: ``<schema>`` or
+    ``<database>.<schema>``, where the database must be the configured one."""
+
+    if not scopes:
+        return scopes
+    narrowed: list[str] = []
+    for entry in scopes:
+        parts = [part.strip() for part in entry.split(".")]
+        if len(parts) == 2 and parts[0].lower() == target.database.lower():
+            narrowed.append(parts[1])
+        elif len(parts) == 1 and parts[0]:
+            narrowed.append(parts[0])
+        else:
+            raise ScopeError(
+                f"scope '{entry}' is outside motherduck.database "
+                f"({target.database}); a command reads one database, scoped with "
+                f"{_SCOPE_GRAMMAR['motherduck']}"
+            )
+    return narrowed
+
+
+def mirror_path(config: DexConfig, repo_root: str | Path) -> Path | None:
+    """Where ``dex mirror`` keeps its copy of the configured MotherDuck
+    database, resolved against the repository root, or None with no target."""
+
+    if config.motherduck is None:
+        return None
+    return Path(repo_root) / config.motherduck.mirror_relative
+
+
+#: The transform subcommands that run dbt against the dev target or read it.
+#: Without a mirror file there is nothing for them to run on, and letting dbt
+#: create an empty one would leave a file `dex mirror` refuses to replace.
+_MIRROR_REQUIRED = frozenset({"plan", "build", "compare", "test", "repair"})
+
+
+def served_from_mirror(
+    config: DexConfig,
+    group: str | None,
+    subcommand: str | None,
+    *,
+    target_dev: bool = False,
+) -> bool:
+    """Whether a command under ``connector: motherduck`` runs on the local
+    mirror instead of MotherDuck (#822).
+
+    dbt never builds on MotherDuck, so everything that authors, builds or reads
+    the dev target does: every ``transform`` subcommand but ``init`` (which
+    writes the profile that points there), the ``semantic`` authoring group,
+    and any command given ``--target dev``. ``explore`` and ``maintain`` read
+    MotherDuck live unless ``motherduck.read_from`` is ``mirror``. ``connect
+    test`` and ``mirror`` always speak to MotherDuck itself.
+    """
+
+    if config.connector != "motherduck" or config.motherduck is None:
+        return False
+    if group == "transform":
+        return subcommand != "init"
+    if group == "semantic":
+        return True
+    if group in {"explore", "maintain"}:
+        return target_dev or config.motherduck.read_from == "mirror"
+    return False
+
+
+def mirror_required(group: str | None, subcommand: str | None) -> bool:
+    """Whether a mirror-served command cannot run before `dex mirror` has
+    written the file: everything that reads rows or runs dbt on it. A
+    repository-only command (a plan export, a reference lookup, semantic
+    authoring) needs no file."""
+
+    if group == "transform":
+        return subcommand in _MIRROR_REQUIRED
+    return group in {"explore", "maintain"}
+
+
+def mirror_view(config: DexConfig) -> DexConfig:
+    """The config as a mirror-served command sees it: the DuckDB connector on
+    the mirror file. The ``motherduck`` block stays, since `dex mirror` and the
+    dev-target preflight read it. Nothing is written to ``.dex/config.yml``."""
+
+    from .config import DuckDBTarget
+
+    if config.motherduck is None:
+        raise ConfigurationError(
+            "there is no motherduck block in .dex/config.yml to mirror"
+        )
+    return config.model_copy(
+        update={
+            "connector": "duckdb",
+            "duckdb": DuckDBTarget(path=config.motherduck.mirror_relative),
+        }
+    )
+
+
+def mirror_refreshed_at(config: DexConfig, repo_root: str | Path) -> str | None:
+    """When the installed mirror was last refreshed, from its sidecar, or None.
+    The sidecar is rewritten only after a refresh is installed, so it describes
+    the file in place; with no file in place there is nothing to report."""
+
+    path = mirror_path(config, repo_root)
+    if path is None or not path.is_file():
+        return None
+    sidecar = path.with_name(path.name.removesuffix(".duckdb") + ".mirror.json")
+    try:
+        import json
+
+        value = json.loads(sidecar.read_text(encoding="utf-8")).get("refreshed_at")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return str(value) if value else None
+
+
+def _open_motherduck(
+    config: DexConfig,
+    repo_root: str | Path,
+    *,
+    store: ExploreStore,
+    budget: float | None,
+    confirmed: bool,
+    command: str | None,
+    scope_override: list[str] | None,
+):
+    target = config.motherduck
+    if target is None:
+        raise ConfigurationError(
+            "connector: motherduck needs a motherduck block in .dex/config.yml "
+            "naming the database: motherduck: {database: <name>, schemas: [main]}"
+        )
+    require_motherduck_token()
+    target = narrow_target(
+        target, "motherduck", motherduck_scopes(target, scope_override)
+    )
+    gate = new_cost_gate(
+        "motherduck",
+        config,
+        store,
+        budget=budget,
+        confirmed=confirmed,
+        command=command,
+    )
+    return get_adapter(
+        "motherduck",
+        target=target,
+        cost_gate=gate,
+        mirror_path=mirror_path(config, repo_root),
+        mirror_refreshed_at=mirror_refreshed_at(config, repo_root),
+        scope_origin=scope_origin("motherduck", "--scope" if scope_override else None),
+    )
 
 
 def _require_store(store: ExploreStore | None, connector: str) -> ExploreStore:
@@ -628,6 +925,198 @@ def scope_origin(connector: str, flag: str | None) -> str:
     """
 
     return flag or f"{connector}.{_SCOPE_FIELDS[connector]} in .dex/config.yml"
+
+
+def dev_namespace_outside_allowlist(
+    connector: str, target, scopes: list[str] | None = None
+) -> str | None:
+    """The dev namespace when the source scope does not reach it, else None.
+
+    Where it does not, a model whose only build is the dev one is invisible to
+    every read but the commands that take ``--target dev`` (#893), so a hint
+    naming a plain read of it would name a command that cannot find it. An
+    empty allowlist reads everything visible, the dev namespace included, and
+    DuckDB has no namespace to be outside of. ``scopes`` is a ``--scope`` that
+    narrowed the committed allowlist for this command, and replaces it when
+    given, since a narrowed read can miss a namespace the allowlist reaches.
+    """
+
+    dev = dev_target_scope(connector, target)
+    if dev is None or connector not in _SCOPE_FIELDS:
+        return None
+    committed = source_scope(connector, target, scopes)
+    if not committed or scope_within(dev, committed):
+        return None
+    return dev
+
+
+def source_scope(connector: str, target, scopes: list[str] | None = None) -> list[str]:
+    """The source allowlist one command reads: ``--scope`` where it narrowed the
+    committed entries, else the committed entries. Empty reads everything."""
+
+    if scopes:
+        return [str(entry) for entry in scopes]
+    if target is None or connector not in _SCOPE_FIELDS:
+        return []
+    return [str(entry) for entry in getattr(target, _SCOPE_FIELDS[connector])]
+
+
+def dev_target_scope(connector: str, target) -> str | None:
+    """The namespace dbt dev builds write into, spelled as a scope entry of
+    ``connector``, or ``None`` when the config names none.
+
+    Spelled in the allowlist's own vocabulary because that is what the adapter
+    folds it into: Snowflake and Databricks scope by the container above the
+    schema, so both parts are required there, and a bare dev schema names
+    nothing they could read. DuckDB has no namespace: its dev target is a file,
+    and the dev-target preflight already refuses a build whose profile and
+    config disagree about which file that is.
+    """
+
+    if target is None:
+        return None
+    # MotherDuck's dev schema lives in the local mirror, never on MotherDuck
+    # (#1793). It is still named here, so a live read of a dev relation is
+    # refused naming `--target dev`, which is served from the mirror (#822);
+    # under that view the connector is duckdb, whose dev target is the file.
+    if connector != "duckdb" and getattr(target, "dev", None):
+        return target.dev
+    if connector == "bigquery":
+        return target.dev_dataset or None
+    if connector == "snowflake":
+        if target.dev_database and target.dev_schema:
+            return f"{target.dev_database}.{target.dev_schema}"
+        return None
+    if connector == "databricks":
+        if target.dev_catalog and target.dev_schema:
+            return f"{target.dev_catalog}.{target.dev_schema}"
+        return None
+    if connector in {"postgres", "redshift"}:
+        return target.dev_schema or None
+    if connector == "clickhouse":
+        return target.dev_database or None
+    if connector == "trino":
+        if target.dev_catalog and target.dev_schema:
+            return f"{target.dev_catalog}.{target.dev_schema}"
+        return None
+    return None
+
+
+def prod_target_scope(connector: str, target) -> str | None:
+    """Where the project's models build in production (``<connector>.prod``,
+    #1462), spelled as a scope entry of ``connector``, or ``None`` when the
+    config names none.
+
+    The production counterpart of :func:`dev_target_scope`, and unlike it never
+    a source scope or a place dex writes: dex reads only the catalog metadata of
+    relations in it (names, row counts, bytes), for the plan's estimate of what
+    its generated tests cost per production run. It never narrows or widens the
+    source allowlist, and ``--scope`` neither reaches nor drops it. DuckDB's is
+    a schema of the file dex already reads.
+    """
+
+    if target is None:
+        return None
+    return getattr(target, "prod", None) or None
+
+
+def derived_dev_scopes(
+    dev_scope: str | None,
+    relations: Iterable[str],
+    *,
+    container: str | None = None,
+    target_name: str | None = None,
+) -> list[str]:
+    """the namespaces dbt derives from the dev namespace for ``relations``.
+
+    dbt's default ``generate_schema_name`` builds a model with ``+schema: inbox``
+    into ``<target schema>_inbox``, which is how most packages (fivetran's among
+    them) keep their staging models apart. the override ``transform init
+    --layered-schemas`` scaffolds writes each layer into
+    ``<layer>_<target name>`` instead (#1201). those relations are this
+    target's own output, so a command that reads the dev namespace to judge a
+    build reads them too (#1155). only a namespace extending the dev
+    namespace's name with ``_`` (either as ``<target schema>_<custom>`` or as
+    ``<custom>_<target name>``), in the same container, counts: a relation in
+    any other namespace is not something the dev target derived, and stays out
+    of reach.
+
+    ``relations`` are the manifest's relation names, compiled for the dev target.
+    each is spelled as the dev scope is (a bare dataset or schema, or
+    ``container.schema``), so an adapter qualifies it the way it qualifies the
+    dev scope itself. ``container`` is what a bare dev scope is qualified with
+    (bigquery's project): a relation in another one is left out, since its bare
+    name would be read in the adapter's own container instead. ``target_name`` is
+    the target name dbt compiles against (defaulting to ``"dev"``).
+    """
+
+    if not dev_scope:
+        return []
+    from .dbt_project import strip_relation_quoting
+
+    wanted = [part.lower() for part in dev_scope.split(".")]
+    targets = tuple(
+        dict.fromkeys(
+            t
+            for t in (
+                target_name.lower() if target_name else "dev",
+                wanted[-1],
+            )
+            if t
+        )
+    )
+    found: dict[str, None] = {}
+    for relation in relations:
+        parts = strip_relation_quoting(relation).split(".")[:-1]
+        if len(parts) < len(wanted):
+            continue
+        candidate = parts[len(parts) - len(wanted) :]
+        lowered = [part.lower() for part in candidate]
+        if lowered[:-1] != wanted[:-1]:
+            continue
+        is_suffix = lowered[-1].startswith(wanted[-1] + "_")
+        is_prefix = (
+            any(
+                lowered[-1].endswith(f"_{t}") and len(lowered[-1]) > len(t) + 1
+                for t in targets
+            )
+            and lowered[-1] != wanted[-1]
+            and not any(lowered[-1] == t for t in targets)
+        )
+        if not (is_suffix or is_prefix):
+            continue
+        if container is not None and len(wanted) == 1:
+            above = parts[len(parts) - len(wanted) - 1 : len(parts) - len(wanted)]
+            if above and above[0].lower() != container.lower():
+                continue
+        found.setdefault(".".join(candidate), None)
+    return sorted(found)
+
+
+def widen_dev_reads(
+    adapter: Any, config: DexConfig, relations: Iterable[str]
+) -> list[str]:
+    """have ``adapter`` read the dev namespace and the namespaces dbt derived from
+    it for ``relations`` (:func:`derived_dev_scopes`), for this command only.
+
+    returns the derived namespaces it added. a connector with no namespace to
+    read (duckdb reads its whole file) is left alone.
+    """
+
+    read_dev_target = getattr(adapter, "read_dev_target", None)
+    if read_dev_target is None:
+        return []
+    dev_scope = dev_target_scope(adapter.name, getattr(config, adapter.name, None))
+    project = getattr(adapter, "project", None)
+    bigquery = adapter.name == "bigquery" and isinstance(project, str)
+    container = project if bigquery else None
+    target_name = (config.dbt_target or "dev").lower()
+    derived = derived_dev_scopes(
+        dev_scope, relations, container=container, target_name=target_name
+    )
+    if derived:
+        read_dev_target([dev_scope, *derived])
+    return derived
 
 
 def _open_bigquery(
@@ -835,6 +1324,16 @@ def resolve_snowflake_connection(
 
 
 def _normalize_connection(params: dict, target: SnowflakeTarget) -> dict:
+    """Apply the config's account pin and refuse a connection dex should not use.
+
+    Every discovery path ends here, so this is where a private key file that
+    other accounts can read is refused, the way ``ssh`` refuses one: using it
+    silently would lend dex's authority to a key that is already exposed. Only an
+    existing file is checked; a path that does not resolve is left for the
+    connector to report in its own words. ``private_key`` is skipped because it
+    holds key material, not a path.
+    """
+
     normalized = dict(params)
     if target.account:
         normalized["account"] = target.account
@@ -843,6 +1342,22 @@ def _normalize_connection(params: dict, target: SnowflakeTarget) -> dict:
             "the discovered Snowflake connection has no account identifier; "
             "set snowflake.account in .dex/config.yml or fix the connection"
         )
+    key_path = normalized.get("private_key_file") or normalized.get("private_key_path")
+    # Windows reports mode bits synthesized from the read-only flag, so every key
+    # would look world-readable there; its ACLs, which this cannot see, are what
+    # actually govern access.
+    if key_path and os.name == "posix":
+        path = Path(str(key_path)).expanduser()
+        try:
+            mode = path.stat().st_mode
+        except OSError:
+            mode = 0
+        if mode & 0o077:
+            raise CredentialDiscoveryError(
+                f"the Snowflake private key file {path} is readable by other "
+                f"accounts (mode {mode & 0o777:04o}); restrict it with "
+                f"`chmod 600 {path}` and re-run"
+            )
     return normalized
 
 
@@ -1552,6 +2067,336 @@ def _clickhouse_from_dbt_profiles(
     return None
 
 
+def _open_trino(
+    config: DexConfig,
+    repo_root: str | Path,
+    *,
+    store: ExploreStore,
+    budget: float | None,
+    confirmed: bool,
+    command: str | None,
+    scope_override: list[str] | None = None,
+    connection: ConnectionSource | None = None,
+):
+    target = config.trino or TrinoTarget()
+    target = narrow_target(target, "trino", scope_override)
+    warnings: list[str] = []
+
+    if connection is not None:
+        # The host built the connection; the caps still ride every statement,
+        # because the adapter sets them as session properties through its own
+        # door rather than trusting how the connection was configured.
+        conn = connection.connect()
+        method = connection.auth_method
+        host = target.host
+    else:
+        params, method, warnings = resolve_trino_connection(
+            target, os.environ, repo_root
+        )
+        host = params["host"]
+        _refuse_undeclared_galaxy(host, target)
+        try:
+            import trino
+        except ImportError as exc:
+            raise CredentialDiscoveryError(
+                "the Trino client is not installed; install the connector extra: "
+                "exmergo-dex-core[trino]"
+            ) from exc
+
+        auth = None
+        if params.get("password") is not None:
+            auth = trino.auth.BasicAuthentication(params["user"], params["password"])
+        elif params.get("jwt_token") is not None:
+            auth = trino.auth.JWTAuthentication(params["jwt_token"])
+        conn = trino.dbapi.connect(
+            host=host,
+            port=params["port"],
+            user=params["user"],
+            http_scheme=params["http_scheme"],
+            auth=auth,
+            # No session catalog or schema, ever: every relation is written
+            # catalog.schema.table, so the one the firewall approved is the one
+            # Trino reads.
+            catalog=None,
+            schema=None,
+            # Attribution: an operator can see dex's queries and route them to a
+            # constrained resource group, the server-side backstop dex cannot
+            # raise from inside a session.
+            source="dex",
+            client_tags=["dex"],
+        )
+
+    gate = new_cost_gate(
+        "trino",
+        config,
+        store,
+        budget=budget,
+        confirmed=confirmed,
+        command=command,
+    )
+    return get_adapter(
+        "trino",
+        connection=conn,
+        owns_connection=connection is None,
+        cost_gate=gate,
+        target=target,
+        host=host,
+        auth_method=method,
+        scope_origin=scope_origin("trino", "--scope" if scope_override else None),
+        connection_warnings=warnings,
+    )
+
+
+def _refuse_undeclared_galaxy(host: str, target: TrinoTarget) -> None:
+    """Refuse a Galaxy host reached under a ``self_hosted`` declaration.
+
+    The committed config is validated for this already; a host that arrives
+    from the environment or a dbt profile is checked here, because the guard
+    would otherwise count load on a cluster that bills uptime.
+    """
+
+    if target.deployment == "self_hosted" and host.strip().lower().rstrip(".").endswith(
+        GALAXY_HOST_SUFFIX
+    ):
+        raise ConfigurationError(
+            f"the discovered Trino host {host} is a Starburst Galaxy cluster, but "
+            "trino.deployment is 'self_hosted'. Galaxy bills cluster uptime, which "
+            "a self-hosted declaration would never count; set trino.deployment: "
+            "galaxy in .dex/config.yml"
+        )
+
+
+# Authentication methods a dbt-trino profile may name that dex refuses, with
+# why. Agent sessions are non-interactive, and dex hands the same profile to a
+# dbt subprocess that cannot answer a browser or a ticket prompt either.
+_TRINO_REFUSED_METHODS = {
+    "oauth": "OAuth2 opens a browser to sign in",
+    "oauth_console": "OAuth2 waits for a sign-in at the console",
+    "kerberos": "Kerberos needs a ticket cache dex does not manage",
+    "certificate": "certificate auth needs client key files dex does not manage",
+}
+
+
+def resolve_trino_connection(
+    target: TrinoTarget,
+    env: dict | os._Environ,
+    repo_root: str | Path = ".",
+) -> tuple[dict, str, list[str]]:
+    """Discover Trino connection parameters, never prompting.
+
+    Returns ``(params, auth_method, warnings)``. ``params`` carries ``host``,
+    ``port``, ``user``, ``http_scheme`` and at most one of ``password`` and
+    ``jwt_token``; ``auth_method`` is a coarse class safe to surface; parameter
+    values, including any credential, never leave the engine process.
+    ``warnings`` ride ``connect test``.
+
+    Order: ``TRINO_URL``, the ``TRINO_*`` environment, the committed non-secret
+    target plus ``TRINO_PASSWORD`` or ``TRINO_JWT_TOKEN``, then a dbt profile's
+    trino output with ``env_var`` expanded.
+
+    ``TRINO_URL`` takes only its own credential. ``TRINO_PASSWORD`` and
+    ``TRINO_JWT_TOKEN`` are what a dex-rendered dbt profile reads, so a dbt
+    identity that writes and a dex identity that reads stay separable: the URL
+    for dex, the variables for dbt.
+
+    Password and JWT ride HTTP basic and bearer headers, so a credential over
+    plain HTTP is refused here with the fix rather than left to the client's
+    own refusal; dex never sets the client's ``allow_insecure_auth``.
+    """
+
+    warnings: list[str] = []
+    url = env.get("TRINO_URL")
+    if url:
+        params, warnings = _trino_from_url(url)
+        return _checked_trino_params(params, "TRINO_URL"), "environment:dsn", warnings
+
+    host = env.get("TRINO_HOST")
+    if host:
+        params = {
+            "host": host,
+            "port": env.get("TRINO_PORT"),
+            "user": env.get("TRINO_USER"),
+            "http_scheme": env.get("TRINO_HTTP_SCHEME"),
+            "password": env.get("TRINO_PASSWORD") or None,
+            "jwt_token": env.get("TRINO_JWT_TOKEN") or None,
+        }
+        params = _checked_trino_params(params, "TRINO_HOST")
+        return params, f"environment:{_trino_credential_kind(params)}", warnings
+
+    if target.host:
+        params = {
+            "host": target.host,
+            "port": target.port,
+            # Only the committed user: TRINO_USER is what a dex-rendered dbt
+            # profile reads for the identity that writes, which is usually not
+            # the one dex reads as.
+            "user": target.user,
+            "http_scheme": target.http_scheme,
+            "password": env.get("TRINO_PASSWORD") or None,
+            "jwt_token": env.get("TRINO_JWT_TOKEN") or None,
+        }
+        params = _checked_trino_params(params, "trino.host in .dex/config.yml")
+        return params, f"config_target:{_trino_credential_kind(params)}", warnings
+
+    params, refused = _trino_from_dbt_profiles(repo_root, env)
+    if params is not None:
+        params = _checked_trino_params(params, "the dbt profile's trino output")
+        return params, f"dbt_profile:{_trino_credential_kind(params)}", warnings
+
+    refusal = ""
+    if refused:
+        refusal = (
+            " The dbt profile's trino output was skipped because dex does not use "
+            + "; ".join(sorted(refused))
+            + "; use method: none, ldap (password), or jwt."
+        )
+    raise CredentialDiscoveryError(
+        "no Trino connection could be discovered. Set TRINO_URL (for example "
+        "http://dex_ro@localhost:8080), or TRINO_HOST with TRINO_USER, or commit "
+        "trino.host and trino.user in .dex/config.yml, or add a trino output to "
+        "your dbt profiles.yml." + refusal
+    )
+
+
+def _trino_from_url(url: str) -> tuple[dict, list[str]]:
+    """``trino://`` or ``http(s)://`` with an optional ``user[:password]@``.
+
+    A path (``/catalog/schema``, the client's own URL form) is ignored and
+    warned on rather than honored: dex never sets a session catalog or schema.
+    """
+
+    from urllib.parse import unquote, urlsplit
+
+    parts = urlsplit(url.strip())
+    if parts.scheme not in ("trino", "http", "https") or not parts.hostname:
+        raise CredentialDiscoveryError(
+            "TRINO_URL must look like trino://user@host:port, http://user@host:port "
+            "or https://user[:password]@host:port"
+        )
+    warnings: list[str] = []
+    if parts.path.strip("/") or parts.query:
+        warnings.append(
+            "TRINO_URL names a catalog, schema, or session options; dex ignores "
+            "them, because it never sets a session catalog or schema: every "
+            "relation is read as catalog.schema.table"
+        )
+    params = {
+        "host": parts.hostname,
+        "port": parts.port,
+        "user": unquote(parts.username) if parts.username else None,
+        "http_scheme": parts.scheme if parts.scheme != "trino" else None,
+        "password": unquote(parts.password) if parts.password else None,
+        "jwt_token": None,
+    }
+    return params, warnings
+
+
+def _checked_trino_params(params: dict, source: str) -> dict:
+    """Fill the scheme and port defaults and refuse what cannot work.
+
+    The scheme defaults to https when the port is 443 or a credential is
+    present (the cluster then has TLS, or the credential cannot be sent), and
+    to http otherwise; the port then defaults from the scheme.
+    """
+
+    if not params.get("user"):
+        raise CredentialDiscoveryError(
+            f"{source} names no Trino user; every query runs as a user, which "
+            "the cluster's access control decides on. Set TRINO_USER, or put the "
+            "user in the URL (http://dex_ro@host:8080)"
+        )
+    port = params.get("port")
+    port = int(port) if port not in (None, "") else None
+    credential = (
+        params.get("password") is not None or params.get("jwt_token") is not None
+    )
+    scheme = params.get("http_scheme") or (
+        "https" if credential or port == 443 else "http"
+    )
+    if scheme not in ("http", "https"):
+        raise CredentialDiscoveryError(
+            f"{source}: http_scheme must be http or https, got '{scheme}'"
+        )
+    if credential and scheme == "http":
+        raise CredentialDiscoveryError(
+            f"{source} supplies a password or token over plain HTTP. Trino sends "
+            "both as headers, so they are refused without TLS; use https (set "
+            "TRINO_HTTP_SCHEME=https, or an https:// URL) against a coordinator "
+            "with TLS, or connect without a credential on a cluster that needs none"
+        )
+    return {
+        **params,
+        "port": port if port is not None else (443 if scheme == "https" else 8080),
+        "http_scheme": scheme,
+    }
+
+
+def _trino_credential_kind(params: dict) -> str:
+    """The coarse credential class, never the credential."""
+
+    if params.get("jwt_token") is not None:
+        return "jwt"
+    if params.get("password") is not None:
+        return "password"
+    return "none"
+
+
+def _trino_from_dbt_profiles(
+    repo_root: str | Path, env: dict | os._Environ
+) -> tuple[dict | None, set[str]]:
+    """Best-effort: the connection fields of a ``type: trino`` output in the
+    discovered dbt project's profiles, and the refused auth methods it skipped.
+    Any failure reading the file means "not found".
+
+    dex's own rendered profiles keep the password and token as ``env_var``
+    references; an output whose credential the environment cannot render is
+    skipped rather than connected with a hole where the credential should be.
+    """
+
+    try:
+        from .dbt_project import PROFILES_FILE, find_project, profiles_dir
+
+        project_dir = find_project(repo_root)
+        profiles_path = profiles_dir(project_dir) / PROFILES_FILE
+        profiles = yaml.safe_load(profiles_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return None, set()
+    refused: set[str] = set()
+    for profile in profiles.values():
+        if not isinstance(profile, dict):
+            continue
+        for output in (profile.get("outputs") or {}).values():
+            if not isinstance(output, dict) or output.get("type") != "trino":
+                continue
+            method = str(output.get("method") or "none").lower()
+            if method in _TRINO_REFUSED_METHODS:
+                refused.add(f"method: {method} ({_TRINO_REFUSED_METHODS[method]})")
+                continue
+            host = _profile_scalar(output.get("host"), env)
+            if not host:
+                continue
+            params: dict = {
+                "host": host,
+                "port": _profile_scalar(output.get("port"), env),
+                "user": _profile_scalar(output.get("user"), env),
+                "http_scheme": _profile_scalar(output.get("http_scheme"), env),
+                "password": None,
+                "jwt_token": None,
+            }
+            if method == "ldap":
+                params["password"] = _profile_scalar(output.get("password"), env)
+                if not params["password"]:
+                    continue
+            elif method == "jwt":
+                params["jwt_token"] = _profile_scalar(output.get("jwt_token"), env)
+                if not params["jwt_token"]:
+                    continue
+            elif method != "none":
+                continue
+            return params, refused
+    return None, refused
+
+
 def _postgres_from_dbt_profiles(repo_root: str | Path) -> dict | None:
     """Best-effort: the connection fields of a ``type: postgres`` output in
     the discovered dbt project's profiles. Any failure means "not found"."""
@@ -1826,7 +2671,11 @@ def _redshift_serverless_iam(
 
     try:
         import boto3
-        from botocore.exceptions import BotoCoreError, ClientError
+        from botocore.exceptions import (
+            BotoCoreError,
+            ClientError,
+            MissingDependencyException,
+        )
     except ImportError as exc:
         raise CredentialDiscoveryError(
             "the Redshift client is not installed; install the connector "
@@ -1840,6 +2689,14 @@ def _redshift_serverless_iam(
     try:
         client = session.client("redshift-serverless")
         workgroup = client.get_workgroup(workgroupName=target.workgroup)["workgroup"]
+    except MissingDependencyException as exc:
+        # A BotoCoreError too, so it is caught first: the fix is an install
+        # (an `aws login` profile needs botocore[crt]), not chain configuration.
+        raise PrerequisiteError(
+            f"could not resolve Redshift Serverless workgroup "
+            f"'{target.workgroup}': {exc} Reinstall with the connector extra "
+            "exmergo-dex-core[redshift], which includes it"
+        ) from exc
     except (BotoCoreError, ClientError, ValueError) as exc:
         raise CredentialDiscoveryError(
             f"could not resolve Redshift Serverless workgroup "
@@ -1945,7 +2802,9 @@ def _redshift_host_compute(host: str | None) -> dict | None:
     return _redshift_compute(kind)
 
 
-_ENV_VAR_TEMPLATE = re.compile(r"\{\{\s*env_var\(\s*['\"]([^'\"]+)['\"]\s*\)\s*\}\}")
+_ENV_VAR_TEMPLATE = re.compile(
+    r"\{\{\s*env_var\(\s*['\"]([^'\"]+)['\"]\s*(?:,\s*['\"]([^'\"]*)['\"]\s*)?\)\s*\}\}"
+)
 
 
 def _profile_scalar(value, env: dict | os._Environ) -> str | None:
@@ -1962,7 +2821,12 @@ def _profile_scalar(value, env: dict | os._Environ) -> str | None:
         return text
     match = _ENV_VAR_TEMPLATE.fullmatch(text.strip())
     if match:
-        return env.get(match.group(1)) or None
+        var_name = match.group(1)
+        default_val = match.group(2)
+        val = env.get(var_name)
+        if val is not None:
+            return val
+        return default_val
     return None
 
 
@@ -2159,6 +3023,8 @@ def resolve_semantic_layer_connection(
                 "panel and neither is secret, so they belong in config next to the "
                 "connector rather than beside the token"
             )
+        # Before the token callable runs: a host it may not reach costs no read.
+        host = _checked_semantic_host(host, source.allowed_hosts)
         token = source.token()
         if not token:
             raise CredentialDiscoveryError(
@@ -2170,8 +3036,10 @@ def resolve_semantic_layer_connection(
             )
         return str(host), str(env_id), str(token), "host_supplied"
 
-    host = env.get("DBT_SL_HOST") or getattr(semantic, "host", None)
-    env_id = env.get("DBT_SL_ENV_ID") or getattr(semantic, "environment_id", None)
+    host = env.get(SEMANTIC_ENVIRONMENT["host"]) or getattr(semantic, "host", None)
+    env_id = env.get(SEMANTIC_ENVIRONMENT["environment_id"]) or getattr(
+        semantic, "environment_id", None
+    )
     if not host or not env_id:
         raise CredentialDiscoveryError(
             "the hosted semantic layer needs a host and environment id; set them "
@@ -2179,20 +3047,25 @@ def resolve_semantic_layer_connection(
             "DBT_SL_HOST and DBT_SL_ENV_ID (both are shown in the dbt Cloud "
             "Semantic Layer panel and are not secret)"
         )
+    # Before either token source is read. The host may come from a repository's
+    # .dex/config.yml and the token never does, so it goes only to dbt Cloud.
+    host = _checked_semantic_host(host, env_allowed_hosts(env))
     token = env.get("DBT_SL_TOKEN") or _dbt_cloud_service_token(env)
     if not token:
         raise CredentialDiscoveryError(
             "no dbt Cloud Semantic Layer token found; export DBT_SL_TOKEN (a "
-            "'Semantic Layer Only' service token) or add one to ~/.dbt/dbt_cloud.yml"
+            "'Semantic Layer Only' service token) or give the active project in "
+            "~/.dbt/dbt_cloud.yml a token-value (another project's token is never "
+            "used)"
         )
     return str(host), str(env_id), str(token), "service_token"
 
 
 def _dbt_cloud_service_token(env: dict | os._Environ) -> str | None:
     """A ``token-value`` from ``~/.dbt/dbt_cloud.yml`` (the dbt Cloud CLI config),
-    the active project's first. It may be a dbt Cloud API token rather than a
-    Semantic Layer service token; if so the API rejects it with a clear message,
-    which is why ``DBT_SL_TOKEN`` is the documented primary source."""
+    the active project's and no other. It may be a dbt Cloud API token rather
+    than a Semantic Layer service token; if so the API rejects it with a clear
+    message, which is why ``DBT_SL_TOKEN`` is the documented primary source."""
 
     directory = env.get("DBT_CLOUD_CONFIG_DIR")
     path = (Path(directory) if directory else Path.home() / ".dbt") / "dbt_cloud.yml"
@@ -2204,10 +3077,17 @@ def _dbt_cloud_service_token(env: dict | os._Environ) -> str | None:
         return None
     projects = data.get("projects") or []
     active = (data.get("context") or {}).get("active-project")
+    # The active project's token or none. Falling back to the first project
+    # holding one could hand dex a token for a dbt Cloud account the user never
+    # pointed it at.
     for project in projects:
         if str(project.get("project-id")) == str(active) and project.get("token-value"):
             return str(project["token-value"])
-    for project in projects:
-        if project.get("token-value"):
-            return str(project["token-value"])
     return None
+
+
+def _checked_semantic_host(host: object, extra_hosts: tuple[str, ...]) -> str:
+    try:
+        return check_semantic_layer_host(host, extra_hosts=extra_hosts)
+    except SemanticHostRefusedError as exc:
+        raise CredentialDiscoveryError(str(exc)) from exc

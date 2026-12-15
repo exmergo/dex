@@ -3,6 +3,8 @@ applied through `transform apply`, never written by reconcile itself."""
 
 from __future__ import annotations
 
+import pytest
+
 
 def _proposals_by_axis(payload: dict) -> dict[str, list[dict]]:
     grouped: dict[str, list[dict]] = {}
@@ -11,11 +13,87 @@ def _proposals_by_axis(payload: dict) -> dict[str, list[dict]]:
     return grouped
 
 
+def test_cardinality_contraction_advice_does_not_invent_a_new_value():
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    finding = DriftFinding(
+        axis="semantic",
+        code="dimension_cardinality_changed",
+        identifier="comparison.page",
+        detail="dimension 'page' narrowed: ~80 -> 77 distinct values",
+        exact=False,
+        data={"distinct_before": 80, "distinct_after": 77},
+    )
+
+    action = _advisory(finding).action
+    assert "missing categories" in action
+    assert "new categorical value" not in action
+    assert "approximate" in action
+
+
+def test_cardinality_expansion_advice_does_not_claim_a_specific_new_value():
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    finding = DriftFinding(
+        axis="semantic",
+        code="dimension_cardinality_changed",
+        identifier="comparison.page",
+        detail="dimension 'page' expanded: 77 -> 80 distinct values",
+        data={"distinct_before": 77, "distinct_after": 80},
+    )
+
+    action = _advisory(finding).action
+    assert "additional categories" in action
+    assert "new categorical value" not in action
+    assert "approximate" not in action
+
+
+def test_cardinality_advice_without_counts_stays_neutral():
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    finding = DriftFinding(
+        axis="semantic",
+        code="dimension_cardinality_changed",
+        detail="cardinality changed",
+        data={},
+    )
+
+    action = _advisory(finding).action
+    assert "population changed" in action
+    assert "missing categories" not in action
+    assert "additional categories" not in action
+
+
+_INTENDED_CHURN = (
+    "definition or model changes since the baseline are recorded but "
+    "not reconciled: if the current project state is intended, run "
+    "`explore map` then `maintain snapshot` to accept it as the new "
+    "baseline; otherwise repair the project through `transform plan`"
+)
+
+_GRAIN_FIRST_CHURN = (
+    "definition or model changes since the baseline are recorded but "
+    "not reconciled: repair the project through `transform plan` "
+    "before accepting a baseline, because a high-severity grain "
+    "finding is in this check; once the repair holds and the project "
+    "state is intended, run `explore map` then `maintain snapshot` "
+    "to accept it as the new baseline"
+)
+
+
+def _churn_warning(warnings: list[str]) -> str:
+    return next(w for w in warnings if w.startswith("definition or model changes"))
+
+
 def test_model_findings_warn_toward_resnapshot_rather_than_propose_a_fix():
     """A model added/removed/changed (#164's transform_drift) gets the same
     treatment as a semantic definition_* finding: it is the project's own
-    edit, so there is no warehouse-side fix to propose, only a nudge to
-    re-baseline if the change is intended."""
+    edit, so there is no warehouse-side fix to propose. The warning names
+    both ways forward: accept the state after `explore map`, or repair it
+    through `transform plan`."""
 
     from exmergo_dex_core.maintain.drift import DriftFinding
     from exmergo_dex_core.maintain.reconcile import build
@@ -45,7 +123,51 @@ def test_model_findings_warn_toward_resnapshot_rather_than_propose_a_fix():
 
     assert proposals == []
     assert edits == []
-    assert any("re-run `maintain snapshot`" in w for w in warnings)
+    assert warnings == [_INTENDED_CHURN]
+    churn = warnings[0]
+    assert churn.index("`explore map`") < churn.index("`maintain snapshot`")
+    assert churn.index("`maintain snapshot`") < churn.index("`transform plan`")
+
+
+def test_high_severity_grain_finding_is_not_offered_a_snapshot_first():
+    """definition_changed beside a high-severity key_lost_uniqueness is a
+    regression, not a state to baseline. Snapshot must not be the first
+    branch. A grain finding below high still uses the intended-state path."""
+
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import build
+    from exmergo_dex_core.maintain.snapshot import Snapshot, WarehouseBaseline
+
+    definition = DriftFinding(
+        axis="semantic",
+        code="definition_changed",
+        severity="low",
+        detail="the definition of metric 'revenue' changed since the baseline",
+        data={"kind": "metric", "name": "revenue"},
+    )
+    lost_key = DriftFinding(
+        axis="grain",
+        code="key_lost_uniqueness",
+        identifier="db.main.orders",
+        column="order_id",
+        severity="high",
+        detail="order_id on db.main.orders is no longer unique",
+    )
+    snap = Snapshot(
+        created_at="2026-07-03T10:00:00+00:00",
+        connector="duckdb",
+        warehouse=WarehouseBaseline(datasets=[]),
+    )
+
+    _proposals, _edits, warnings = build([definition, lost_key], snap, None, None)
+    churn = _churn_warning(warnings)
+    assert churn == _GRAIN_FIRST_CHURN
+    assert churn.index("`transform plan`") < churn.index("`explore map`")
+    assert churn.index("`explore map`") < churn.index("`maintain snapshot`")
+
+    damped = lost_key.model_copy(update={"severity": "medium"})
+    _proposals, _edits, warnings = build([definition, damped], snap, None, None)
+    assert _churn_warning(warnings) == _INTENDED_CHURN
 
 
 def test_drift_added_column_honors_pii_override():
@@ -53,14 +175,9 @@ def test_drift_added_column_honors_pii_override():
     aggregates exist yet, so it blocks until the next profile); an override
     clears it with the audit recorded."""
 
-    from exmergo_dex_core.cache import ColumnProfile, Dataset
     from exmergo_dex_core.maintain.drift import DriftFinding
-    from exmergo_dex_core.maintain.reconcile import _patched_dataset
+    from exmergo_dex_core.maintain.reconcile import _added_column
 
-    base = Dataset(
-        identifier="db.main.orders",
-        columns=[ColumnProfile(name="id", data_type="INTEGER")],
-    )
     finding = DriftFinding(
         axis="schema",
         code="column_added",
@@ -70,12 +187,10 @@ def test_drift_added_column_honors_pii_override():
         data={"data_type": "VARCHAR"},
     )
 
-    plain = _patched_dataset(base, [finding], set())
-    added = next(c for c in plain.columns if c.name == "customer_name")
+    added = _added_column("db.main.orders", finding, set())
     assert added.pii is not None and added.pii.confidence == 0.6
 
-    cleared = _patched_dataset(base, [finding], {"db.main.orders.customer_name"})
-    added = next(c for c in cleared.columns if c.name == "customer_name")
+    added = _added_column("db.main.orders", finding, {"db.main.orders.customer_name"})
     assert added.pii is None
     assert added.pii_overridden is not None
 
@@ -85,15 +200,10 @@ def test_drift_added_column_honors_pattern_pii_override():
     columns the same way an exact override does: this is the path
     `maintain/commands.py` feeds through `pii_override_paths()`."""
 
-    from exmergo_dex_core.cache import ColumnProfile, Dataset
     from exmergo_dex_core.config import PIIOverride, pii_override_paths
     from exmergo_dex_core.maintain.drift import DriftFinding
-    from exmergo_dex_core.maintain.reconcile import _patched_dataset
+    from exmergo_dex_core.maintain.reconcile import _added_column
 
-    base = Dataset(
-        identifier="db.raw_orders_qa",
-        columns=[ColumnProfile(name="id", data_type="INTEGER")],
-    )
     finding = DriftFinding(
         axis="schema",
         code="column_added",
@@ -106,8 +216,7 @@ def test_drift_added_column_honors_pattern_pii_override():
         [PIIOverride(column_name="customer_name", scope="db.raw_*")]
     )
 
-    cleared = _patched_dataset(base, [finding], matcher)
-    added = next(c for c in cleared.columns if c.name == "customer_name")
+    added = _added_column("db.raw_orders_qa", finding, matcher)
     assert added.pii is None
     assert added.pii_overridden is not None
 
@@ -190,8 +299,8 @@ def test_no_drift_reconciles_to_nothing(maintain_repo):
     assert "no drift" in payload["data"]["hint"]
 
 
-def test_schema_drift_is_mechanical_and_rescaffolds(maintain_repo):
-    # Give reconcile a dex-scaffolded staging model to rebuild.
+def test_schema_drift_is_mechanical_and_splices_the_model(maintain_repo):
+    # A dex-scaffolded staging model, which reconcile edits in place.
     rc, payload = maintain_repo.dex(
         "transform", "plan", "--scaffold", "orders", "scaffold stg_orders"
     )
@@ -212,7 +321,7 @@ def test_schema_drift_is_mechanical_and_rescaffolds(maintain_repo):
     assert proposal["kind"] == "mechanical"
     assert "models/staging/stg_orders.sql" in proposal["paths"]
 
-    # The re-scaffolded model reflects the drift: discount in, status out.
+    # The spliced model reflects the drift: discount in, status out.
     sql_diff = next(
         d for d in payload["diffs"] if d["path"] == "models/staging/stg_orders.sql"
     )
@@ -355,7 +464,10 @@ def test_the_unique_test_edit_is_a_one_line_splice_not_a_reprinted_file(maintain
     maintain_repo.dex("transform", "apply", payload["data"]["plan_id"])
     written = (maintain_repo.root / "models" / "staging" / "stg_orders.yml").read_text()
     assert "# built from the orders source" in written
-    assert "tests: [not_null, unique]" in written
+    # The added `unique` carries the unsampled flag a declaration renders (#1306).
+    assert (
+        "tests: [not_null, {unique: {config: {meta: {disable_test_samples: true}}}}]"
+    ) in written
 
 
 def test_schema_and_grain_drift_produce_one_edit_for_the_shared_yaml(maintain_repo):
@@ -369,10 +481,24 @@ def test_schema_and_grain_drift_produce_one_edit_for_the_shared_yaml(maintain_re
 
     _scaffolded(maintain_repo)
     yml = maintain_repo.root / "models" / "staging" / "stg_orders.yml"
-    # A key carrying no unique test, which is what makes the grain axis propose one.
-    yml.write_text(
-        yml.read_text().replace("[unique, not_null]", "[not_null]"), encoding="utf-8"
+    import yaml
+
+    parsed_before = yaml.safe_load(yml.read_text(encoding="utf-8"))
+    order_col = next(
+        c for c in parsed_before["models"][0]["columns"] if c["name"] == "order_id"
     )
+    # A key carrying no unique test, which is what makes the grain axis propose one.
+    order_col["data_tests"] = [
+        t
+        for t in order_col.get("data_tests", [])
+        if (t if isinstance(t, str) else next(iter(t))) != "unique"
+    ]
+    yml.write_text(yaml.safe_dump(parsed_before, sort_keys=False), encoding="utf-8")
+    before_parsed = yaml.safe_load(yml.read_text(encoding="utf-8"))
+    before_tests = before_parsed["models"][0]["columns"][0]["data_tests"]
+    assert [t if isinstance(t, str) else next(iter(t)) for t in before_tests] == [
+        "not_null"
+    ]
     maintain_repo.dex("explore", "map")
     maintain_repo.snapshot()
 
@@ -392,7 +518,20 @@ def test_schema_and_grain_drift_produce_one_edit_for_the_shared_yaml(maintain_re
     assert applied["status"] == "ok", applied.get("errors")
     written = yml.read_text(encoding="utf-8")
     assert "- name: discount" in written, written
-    assert "unique" in written, written
+    after_order = next(
+        c
+        for c in yaml.safe_load(written)["models"][0]["columns"]
+        if c["name"] == "order_id"
+    )
+    assert any(
+        isinstance(t, dict)
+        and "unique" in t
+        and (
+            t["unique"].get("config", {}).get("meta", {}).get("disable_test_samples")
+            is True
+        )
+        for t in after_order["data_tests"]
+    )
 
 
 def test_grain_drift_is_advisory_with_a_visibility_test(maintain_repo):
@@ -430,6 +569,33 @@ def test_grain_drift_is_advisory_with_a_visibility_test(maintain_repo):
     assert "unique" in yml_diff["unified"]
 
 
+def test_staging_grain_drift_uses_existing_unique_test(maintain_repo):
+    """A drift on stg_orders must resolve its existing declaration."""
+    maintain_repo.dex("explore", "map", "--verify")
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "INSERT INTO stg_orders SELECT * FROM stg_orders WHERE order_id <= 10"
+    )
+    rc, grain = maintain_repo.dex("maintain", "grain")
+    assert rc == 0 and any(
+        finding["code"] == "key_lost_uniqueness"
+        and finding["identifier"].endswith(".stg_orders")
+        for finding in grain["data"]["findings"]
+    ), grain
+
+    rc, payload = maintain_repo.dex("maintain", "reconcile", "grain")
+    assert rc == 0 and payload["status"] == "ok", payload
+    assert payload["diffs"] == []
+    assert not any("stg_stg_orders" in warning for warning in payload["warnings"])
+    assert not any("add a `unique` test" in warning for warning in payload["warnings"])
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    assert "fails on these duplicates" in proposal["action"]
+
+
 def test_grain_drift_adds_no_test_when_one_already_alerts(maintain_repo):
     # The fixture's stg_orders.yml already tests order_id for uniqueness, so a
     # broken key already fails builds; reconcile does not add a redundant test.
@@ -441,6 +607,177 @@ def test_grain_drift_adds_no_test_when_one_already_alerts(maintain_repo):
     assert rc == 0 and payload["status"] == "ok"
     assert payload["data"]["mechanical_count"] == 0
     assert payload["diffs"] == []
+    # The drift is on the source, so the staging model's own test may still pass:
+    # the proposal says the test exists, not that it is failing.
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    assert "already declares a unique test on order_id" in proposal["action"]
+    assert "fails on these duplicates" not in proposal["action"]
+
+
+def test_a_source_table_that_is_the_relation_keeps_the_staging_convention():
+    """A source whose identifier names the relation is ambiguous with a same-named
+    model, so the finding keeps resolving to the source's staging model (#1274)."""
+
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    files = {
+        "models/marts/dim_customers.sql": "select 1 as id\n",
+        "models/marts/dim_customers.yml": (
+            "version: 2\nmodels:\n  - name: dim_customers\n    columns:\n"
+            "      - name: id\n"
+        ),
+        "models/staging/stg_dim_customers.sql": "select 1 as id\n",
+        "models/staging/_sources.yml": (
+            "version: 2\nsources:\n  - name: raw\n    tables:\n"
+            "      - name: customer_input\n        identifier: dim_customers\n"
+        ),
+        "models/staging/stg_dim_customers.yml": (
+            "version: 2\nmodels:\n  - name: stg_dim_customers\n    columns:\n"
+            "      - name: id\n"
+        ),
+    }
+    view = DbtProjectView(
+        root=".",
+        project_name="p",
+        profile_name="p",
+        files={
+            path: SourceFile(path=path, content=content, sha256="x")
+            for path, content in files.items()
+        },
+    )
+    placed = DeclarationEdits(view, None).resolve("dim_customers")
+    assert isinstance(placed, Placed), placed
+    assert placed.model == "stg_dim_customers" and not placed.built
+
+
+def test_an_alias_keeps_the_staging_convention():
+    """Without a compiled manifest a filename does not say which model an alias
+    builds as, so an alias on either side keeps the convention (#1274)."""
+
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    def resolve(files: dict[str, str], table: str):
+        view = DbtProjectView(
+            root=".",
+            project_name="p",
+            profile_name="p",
+            files={
+                path: SourceFile(path=path, content=content, sha256="x")
+                for path, content in files.items()
+            },
+        )
+        return DeclarationEdits(view, None).resolve(table)
+
+    yml = "version: 2\nmodels:\n  - name: {0}\n    columns:\n      - name: id\n"
+    # orders.sql builds archived_orders; current_orders.sql builds orders
+    swapped = {
+        "models/marts/orders.sql": (
+            "{{ config(alias='archived_orders') }}\nselect 1 as id\n"
+        ),
+        "models/marts/orders.yml": yml.format("orders"),
+        "models/marts/current_orders.sql": (
+            "{{ config(alias='orders') }}\nselect 1 as id\n"
+        ),
+    }
+    # the alias is in the YAML instead
+    renamed = {
+        "models/marts/dim_x.sql": "select 1 as id\n",
+        "models/marts/dim_x.yml": (
+            yml.format("dim_x") + "    config:\n      alias: dim_x_live\n"
+        ),
+    }
+    for files, table in ((swapped, "orders"), (renamed, "dim_x")):
+        placed = resolve(files, table)
+        assert not (isinstance(placed, Placed) and placed.built), placed
+
+
+def _lost_key_on_a_mart(maintain_repo, id_tests: str) -> dict:
+    """A mart outside models/staging/ whose key repeats after the snapshot (#1274)."""
+
+    maintain_repo.edit(
+        "models/marts/dim_customers.sql",
+        "select * from {{ source('main', 'customers') }}\n",
+    )
+    maintain_repo.edit(
+        "models/marts/dim_customers.yml",
+        "version: 2\n"
+        "\n"
+        "models:\n"
+        "  - name: dim_customers\n"
+        "    columns:\n"
+        "      - name: id\n"
+        f"        tests: [{id_tests}]\n",
+    )
+    maintain_repo.sql("CREATE TABLE dim_customers AS SELECT * FROM customers")
+    maintain_repo.dex("explore", "map", "--verify")
+    maintain_repo.snapshot()
+    # Only the key repeats: the other columns stay unique, so `id` is the one
+    # lost key reconcile has to place.
+    maintain_repo.sql(
+        "INSERT INTO dim_customers SELECT id, name || '_again', "
+        "'again' || email, created_at + 1000 FROM dim_customers WHERE id <= 5"
+    )
+    rc, grain = maintain_repo.dex("maintain", "grain")
+    assert rc == 0 and any(
+        finding["code"] == "key_lost_uniqueness"
+        and finding["identifier"].endswith(".dim_customers")
+        for finding in grain["data"]["findings"]
+    ), grain
+    rc, payload = maintain_repo.dex("maintain", "reconcile", "grain")
+    assert rc == 0 and payload["status"] == "ok", payload
+    assert not any("stg_dim_customers" in w for w in payload["warnings"]), payload[
+        "warnings"
+    ]
+    return payload
+
+
+def test_a_lost_key_on_a_mart_gets_the_unique_test_in_the_marts_yaml(maintain_repo):
+    payload = _lost_key_on_a_mart(maintain_repo, "not_null")
+    diff = next(
+        d for d in payload["diffs"] if d["path"] == "models/marts/dim_customers.yml"
+    )
+    assert "unique" in diff["unified"]
+
+
+def test_a_lost_key_on_a_mart_keeps_its_existing_unique_test(maintain_repo):
+    payload = _lost_key_on_a_mart(maintain_repo, "unique, not_null")
+    assert payload["diffs"] == []
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    action = proposal["action"]
+    assert "on id in models/marts/dim_customers.yml fails on these" in action
+    assert not any("add a `unique` test" in w for w in payload["warnings"]), payload[
+        "warnings"
+    ]
+
+
+def test_a_filtered_unique_test_on_a_mart_is_named_not_called_failing(maintain_repo):
+    """A `where` filter can leave the duplicates out of the test, so the proposal
+    says the test exists rather than that it fails (#1274)."""
+
+    payload = _lost_key_on_a_mart(
+        maintain_repo, "{unique: {config: {where: 'id > 100'}}}, not_null"
+    )
+    assert payload["diffs"] == []
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    action = proposal["action"]
+    assert "models/marts/dim_customers.yml already declares a unique test on id" in (
+        action
+    )
+    assert "fails on these duplicates" not in action
 
 
 # --- a declared composite grain outranks a column-level unique -----------------
@@ -453,9 +790,8 @@ def test_grain_drift_adds_no_test_when_one_already_alerts(maintain_repo):
 # two the way dbt's semantics imply discards it and the plan applies having
 # changed nothing.
 #
-# Drift is induced on `orders` rather than on `stg_orders`, because the test edit
-# lands in the *staging model's* declaration: a finding on `stg_orders` resolves to
-# `stg_stg_orders.yml` and never reaches the check under test.
+# Drift is induced on `orders` here so the test edit is proposed on a different
+# model. Drift on `stg_orders` is separately covered by the regression above.
 
 _COMPOSITE_GRAIN = (
     "    tests:\n"
@@ -752,6 +1088,9 @@ def test_the_no_format_fallback_answers_exactly_what_dbt_answers():
     staged = "models/staging/stg_orders"
     assert _placed(None, EditKind.MODEL_SQL, "orders") == f"{staged}.sql"
     assert _placed(None, EditKind.SCHEMA_YML, "orders") == f"{staged}.yml"
+    for kind, suffix in ((EditKind.MODEL_SQL, "sql"), (EditKind.SCHEMA_YML, "yml")):
+        assert _placed(None, kind, "stg_orders") == f"{staged}.{suffix}"
+        assert DbtProject().edit_path(kind, "stg_orders") == f"{staged}.{suffix}"
     # `None` is a complete answer, not a gap: reconcile proposes staging models
     # and their schema.yml, and a kind it does not propose gets no path this
     # class would be inventing.
@@ -763,3 +1102,506 @@ def test_the_no_format_fallback_answers_exactly_what_dbt_answers():
         EditKind.ANALYSIS_SQL,
     ):
         assert _placed(None, unplaced, "orders") is None
+
+
+# --- #713: minimal edits, never a regenerated model ----------------------------
+
+_STG_SQL = "models/staging/stg_orders.sql"
+_STG_YML = "models/staging/stg_orders.yml"
+
+
+def _edit_sql(repo, old: str, new: str) -> None:
+    path = repo.root / _STG_SQL
+    content = path.read_text(encoding="utf-8")
+    assert old in content, content
+    path.write_text(content.replace(old, new, 1), encoding="utf-8")
+
+
+def _reconcile_after(repo, *statements: str) -> dict:
+    repo.dex("explore", "map")
+    repo.snapshot()
+    repo.sql(*statements)
+    repo.dex("maintain", "schema")
+    _rc, payload = repo.dex("maintain", "reconcile", "schema")
+    assert payload["status"] == "ok", payload.get("errors")
+    return payload
+
+
+def _diff(payload: dict, path: str) -> dict:
+    return next(d for d in payload["diffs"] if d["path"] == path)
+
+
+def test_a_hand_edited_staging_model_keeps_its_edit_when_a_column_drops(
+    maintain_repo,
+):
+    """The issue's repro: one dropped column, one hand-written cast beside it.
+
+    Regenerating from the scaffold template reverted the cast while removing the
+    column, under a `mechanical` label. The splice removes the one line.
+    """
+
+    _edit_sql(
+        maintain_repo,
+        "        amount,\n",
+        "        cast(amount as decimal(12,2)) as amount,\n",
+    )
+
+    payload = _reconcile_after(maintain_repo, "ALTER TABLE orders DROP status")
+
+    mechanical = [p for p in payload["data"]["proposals"] if p["kind"] == "mechanical"]
+    assert len(mechanical) == 1 and _STG_SQL in mechanical[0]["paths"]
+    diff = _diff(payload, _STG_SQL)
+    assert (diff["additions"], diff["deletions"]) == (0, 1), diff["unified"]
+    assert "-        status," in diff["unified"]
+
+    maintain_repo.dex("transform", "apply", payload["data"]["plan_id"])
+    written = (maintain_repo.root / _STG_SQL).read_text(encoding="utf-8")
+    assert "cast(amount as decimal(12,2)) as amount" in written
+    assert "status" not in written
+
+
+def test_a_dropped_column_projected_through_its_own_cast_loses_only_that_line(
+    maintain_repo,
+):
+    _edit_sql(
+        maintain_repo,
+        "        status,\n",
+        "        cast(status as varchar) as status,\n",
+    )
+
+    payload = _reconcile_after(maintain_repo, "ALTER TABLE orders DROP status")
+
+    diff = _diff(payload, _STG_SQL)
+    assert (diff["additions"], diff["deletions"]) == (0, 1), diff["unified"]
+    assert "-        cast(status as varchar) as status," in diff["unified"]
+
+
+def test_a_dropped_column_hand_written_logic_reads_is_advisory_and_unedited(
+    maintain_repo,
+):
+    """What `order_status` becomes without its input is the model's decision."""
+
+    _edit_sql(maintain_repo, "        status,\n", "        status as order_status,\n")
+
+    payload = _reconcile_after(maintain_repo, "ALTER TABLE orders DROP status")
+
+    assert payload["data"]["mechanical_count"] == 0
+    assert payload["data"].get("plan_id") is None
+    dropped = next(
+        p for p in payload["data"]["proposals"] if p["finding_code"] == "column_dropped"
+    )
+    assert dropped["kind"] == "advisory"
+    assert "order_status" in dropped["action"]
+
+
+def test_reconcile_does_not_edit_a_staging_model_reading_another_source(maintain_repo):
+    _edit_sql(
+        maintain_repo,
+        "source('main', 'orders')",
+        "ref('something_else')",
+    )
+    payload = _reconcile_after(
+        maintain_repo,
+        "ALTER TABLE orders ADD COLUMN discount DOUBLE",
+        "ALTER TABLE orders DROP status",
+    )
+    assert payload["data"]["mechanical_count"] == 0
+    assert payload["data"].get("plan_id") is None
+    assert payload["diffs"] == []
+    advisories = [
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] in {"column_added", "column_dropped"}
+    ]
+    assert len(advisories) == 2
+    assert all(p["kind"] == "advisory" for p in advisories)
+    assert all("does not read source" in p["action"] for p in advisories)
+
+
+def test_reconcile_accepts_case_insensitive_qualified_source_name(maintain_repo):
+    _edit_sql(
+        maintain_repo,
+        "source('main', 'orders')",
+        "source('RAW', 'ORDERS')",
+    )
+    payload = _reconcile_after(
+        maintain_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE"
+    )
+    assert payload["data"]["mechanical_count"] == 1
+    assert "discount" in _diff(payload, _STG_SQL)["unified"]
+
+
+def test_an_unedited_model_still_gets_a_mechanical_add_of_one_line(maintain_repo):
+    payload = _reconcile_after(
+        maintain_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE"
+    )
+
+    assert payload["data"]["mechanical_count"] == 1
+    sql = _diff(payload, _STG_SQL)
+    assert "+        discount" in sql["unified"]
+    assert (sql["additions"], sql["deletions"]) == (2, 1), sql["unified"]  # the comma
+    yml = _diff(payload, _STG_YML)
+    assert (yml["additions"], yml["deletions"]) == (1, 0), yml["unified"]
+
+
+def test_a_model_documented_in_a_shared_schema_yml_is_edited_there(maintain_repo):
+    """Comment item 1: no parallel `stg_orders.yml`, which dbt refuses at parse."""
+
+    staged = maintain_repo.root / _STG_YML
+    shared = maintain_repo.root / "models" / "schema.yml"
+    shared.write_text(staged.read_text(encoding="utf-8"), encoding="utf-8")
+    staged.unlink()
+
+    payload = _reconcile_after(
+        maintain_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE"
+    )
+
+    paths = sorted(d["path"] for d in payload["diffs"])
+    assert paths == ["models/schema.yml", _STG_SQL], paths
+    maintain_repo.dex("transform", "apply", payload["data"]["plan_id"])
+    assert not staged.exists()
+    assert "- name: discount" in shared.read_text(encoding="utf-8")
+
+
+def test_a_model_declared_in_two_files_is_named_rather_than_guessed(maintain_repo):
+    staged = maintain_repo.root / _STG_YML
+    for name in ("a.yml", "b.yml"):
+        (maintain_repo.root / "models" / name).write_text(
+            staged.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    staged.unlink()
+
+    payload = _reconcile_after(
+        maintain_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE"
+    )
+
+    assert [d["path"] for d in payload["diffs"]] == [_STG_SQL]
+    assert any("more than one file" in w for w in payload["warnings"])
+
+
+def test_no_test_is_invented_for_an_added_column(maintain_repo):
+    """Comment item 2: the template put `unique` on a column one profile found
+    distinct, which is a guess about the grain rather than a fact."""
+
+    payload = _reconcile_after(
+        maintain_repo,
+        "ALTER TABLE orders ADD COLUMN captured_at TIMESTAMP",
+        "UPDATE orders SET captured_at = "
+        "TIMESTAMP '2024-01-01' + order_id * INTERVAL 1 MINUTE",
+    )
+
+    added = [
+        line
+        for line in _diff(payload, _STG_YML)["unified"].splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    assert added == ["+      - name: captured_at"], added
+
+
+def test_aliased_source_rename_is_covered_without_yaml_edit(maintain_repo):
+    """#983: model already maps renamed source column; do not stage YAML from source.
+
+    Loader renames ``status`` -> ``st``. Staging keeps its contract with
+    ``st as status``. SQL splices are no-ops; YAML must not drop ``status`` /
+    add ``st`` (that would break the model contract).
+    """
+
+    _edit_sql(maintain_repo, "        status,\n", "        st as status,\n")
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE orders ADD COLUMN st VARCHAR",
+        "UPDATE orders SET st = status",
+        "ALTER TABLE orders DROP status",
+    )
+    maintain_repo.dex("maintain", "schema")
+
+    _rc, payload = maintain_repo.dex("maintain", "reconcile", "schema")
+    assert payload["status"] == "ok", payload.get("errors")
+    assert payload["data"]["mechanical_count"] == 0
+    assert payload["data"].get("plan_id") is None
+    # No YAML (or SQL) diff for the absorbed rename.
+    yml_diffs = [
+        d for d in payload.get("diffs") or [] if d["path"].endswith("stg_orders.yml")
+    ]
+    assert not yml_diffs
+    covered = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["kind"] == "advisory" and p["finding_code"] == "schema_drift"
+    )
+    assert "already reflects" in covered["action"]
+
+
+def test_star_model_drop_still_stages_stale_yaml(maintain_repo):
+    """#1117 / CodeRabbit: star SQL no-op must not skip YAML removal.
+
+    ``select *`` cannot be rewritten to exclude a dropped source column, but the
+    model output no longer contains it. Stale YAML ``not_null`` on that column
+    would fail the build if reconcile reported the drift as covered.
+    """
+
+    (maintain_repo.root / _STG_SQL).write_text(
+        "select * from {{ source('main', 'orders') }}\n", encoding="utf-8"
+    )
+    yml = maintain_repo.root / _STG_YML
+    yml.write_text(
+        yml.read_text(encoding="utf-8") + "      - name: status\n"
+        "        tests: [not_null]\n",
+        encoding="utf-8",
+    )
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    maintain_repo.sql("ALTER TABLE orders DROP status")
+    maintain_repo.dex("maintain", "schema")
+
+    _rc, payload = maintain_repo.dex("maintain", "reconcile", "schema")
+    assert payload["status"] == "ok", payload.get("errors")
+    assert payload["data"]["mechanical_count"] == 1
+    assert "-      - name: status" in _diff(payload, _STG_YML)["unified"]
+    covered = [
+        p
+        for p in payload["data"]["proposals"]
+        if p["kind"] == "advisory"
+        and p["finding_code"] == "schema_drift"
+        and "already reflects" in p["action"]
+    ]
+    assert not covered
+
+
+def test_hand_removed_sql_column_still_stages_stale_yaml(maintain_repo):
+    """#1117 / CodeRabbit: SQL already dropped the column; YAML must still go."""
+
+    _edit_sql(maintain_repo, "        status,\n", "")
+    yml = maintain_repo.root / _STG_YML
+    yml.write_text(
+        yml.read_text(encoding="utf-8") + "      - name: status\n"
+        "        tests: [not_null]\n",
+        encoding="utf-8",
+    )
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    maintain_repo.sql("ALTER TABLE orders DROP status")
+    maintain_repo.dex("maintain", "schema")
+
+    _rc, payload = maintain_repo.dex("maintain", "reconcile", "schema")
+    assert payload["status"] == "ok", payload.get("errors")
+    assert payload["data"]["mechanical_count"] == 1
+    assert "-      - name: status" in _diff(payload, _STG_YML)["unified"]
+
+
+def test_absorbed_alias_drop_does_not_warn_downstream_readers(maintain_repo):
+    """#1117 / CodeRabbit: preserved alias must not claim downstream will break."""
+
+    maintain_repo.edit(
+        "models/marts/fct_orders.sql",
+        "select order_id, status from {{ ref('stg_orders') }}\n",
+    )
+    _edit_sql(maintain_repo, "        status,\n", "        st as status,\n")
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE orders ADD COLUMN st VARCHAR",
+        "UPDATE orders SET st = status",
+        "ALTER TABLE orders DROP status",
+    )
+    maintain_repo.dex("maintain", "schema")
+
+    _rc, payload = maintain_repo.dex("maintain", "reconcile", "schema")
+    assert payload["status"] == "ok", payload.get("errors")
+    assert payload["data"]["mechanical_count"] == 0
+    assert not any("still read it" in w for w in payload.get("warnings") or [])
+
+
+def test_drift_the_project_already_reflects_is_advisory_and_stores_no_plan(
+    maintain_repo,
+):
+    """Comment item 4: a plan already applied the change, so there is no edit."""
+
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    maintain_repo.sql("ALTER TABLE orders ADD COLUMN discount DOUBLE")
+    _edit_sql(
+        maintain_repo, "        ordered_at\n", "        ordered_at,\n        discount\n"
+    )
+    yml = maintain_repo.root / _STG_YML
+    yml.write_text(
+        yml.read_text(encoding="utf-8") + "      - name: discount\n", encoding="utf-8"
+    )
+    maintain_repo.dex("maintain", "schema")
+
+    _rc, payload = maintain_repo.dex("maintain", "reconcile", "schema")
+
+    assert payload["data"]["mechanical_count"] == 0
+    assert payload["data"].get("plan_id") is None
+    assert not payload.get("diffs")
+    covered = next(
+        p for p in payload["data"]["proposals"] if p["finding_code"] == "schema_drift"
+    )
+    assert covered["kind"] == "advisory"
+    assert "already reflects" in covered["action"]
+    assert "maintain snapshot" in covered["action"]
+
+
+def test_a_model_still_reading_a_dropped_column_downstream_is_named(maintain_repo):
+    maintain_repo.edit(
+        "models/marts/fct_orders.sql",
+        "select order_id, status from {{ ref('stg_orders') }}\n",
+    )
+
+    payload = _reconcile_after(maintain_repo, "ALTER TABLE orders DROP status")
+
+    assert payload["data"]["mechanical_count"] == 1
+    reader = next(w for w in payload["warnings"] if "still read it" in w)
+    assert "models/marts/fct_orders.sql:1" in reader
+
+
+def test_a_declaration_spelled_in_another_case_is_still_the_column(maintain_repo):
+    """Snowflake reports `CHECKSUM` for the `checksum` a person wrote. Matching
+    by exact case read the entry as already gone and called the drift covered."""
+
+    yml = maintain_repo.root / _STG_YML
+    yml.write_text(
+        yml.read_text(encoding="utf-8") + "      - name: STATUS\n", encoding="utf-8"
+    )
+
+    payload = _reconcile_after(maintain_repo, "ALTER TABLE orders DROP status")
+
+    assert payload["data"]["mechanical_count"] == 1
+    assert "-      - name: STATUS" in _diff(payload, _STG_YML)["unified"]
+
+
+@pytest.mark.parametrize(
+    ("vendor", "command"),
+    [
+        ("dbt", "semantic update"),
+        (None, "semantic update"),
+        ("ossie", "semantic ossie update"),
+        ("slayer", "semantic slayer update"),
+        ("cube", "semantic cube update"),
+    ],
+)
+def test_dangling_reference_names_the_vendor_authoring_command(vendor, command):
+    """#974: name the vendor's own authoring command, not dbt's."""
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    finding = DriftFinding(
+        axis="semantic",
+        code="dangling_reference",
+        identifier="orders.revenue",
+        detail="metric references a measure that is gone",
+    )
+    action = _advisory(finding, semantic_vendor=vendor).action
+    assert f"`{command}`" in action
+    if command != "semantic update":
+        assert "`semantic update`" not in action
+    assert "restore the model/column it references" in action
+
+
+def test_dangling_reference_under_an_unauthored_vendor_names_no_command(
+    monkeypatch,
+):
+    """A vendor dex reads but does not author gets no route to run, never dbt's
+    `semantic update`, which would edit a layer nobody reads. Databricks was the
+    one such vendor until #1258; the tuple is narrowed to keep the rule tested."""
+    from exmergo_dex_core import config
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    monkeypatch.setattr(
+        config,
+        "SEMANTIC_DOCUMENT_AUTHORING",
+        tuple(v for v in config.SEMANTIC_DOCUMENT_AUTHORING if v != "databricks"),
+    )
+
+    finding = DriftFinding(
+        axis="semantic",
+        code="dangling_reference",
+        identifier="orders.revenue",
+        detail="metric references a measure that is gone",
+    )
+    action = _advisory(finding, semantic_vendor="databricks").action
+    assert "`semantic" not in action
+    assert "edit the semantic definition in its file" in action
+    assert "restore the model/column it references" in action
+
+
+def test_semantic_update_command_helper():
+    from exmergo_dex_core.maintain.reconcile import _semantic_update_command
+
+    assert _semantic_update_command("dbt") == "semantic update"
+    assert _semantic_update_command("OSSIE") == "semantic ossie update"
+    assert _semantic_update_command(None) == "semantic update"
+    # Databricks Metric Views are authored natively since #1258.
+    assert _semantic_update_command("databricks") == "semantic databricks update"
+
+
+def test_dangling_reference_under_snowflake_names_its_route():
+    """Snowflake Semantic Views are authored through `semantic snowflake` (#1292),
+    so a finding on that layer names the route."""
+    from exmergo_dex_core.config import SEMANTIC_DOCUMENT_AUTHORING
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    assert "snowflake" in SEMANTIC_DOCUMENT_AUTHORING
+    finding = DriftFinding(
+        axis="semantic",
+        code="dangling_reference",
+        identifier="sales.orders.revenue",
+        detail="metric references a measure that is gone",
+    )
+    action = _advisory(finding, semantic_vendor="snowflake").action
+    assert "`semantic snowflake update`" in action
+
+
+def test_a_vendor_with_no_authoring_route_names_its_file(monkeypatch):
+    """A layer dex reads but does not author names the file to edit, never a
+    route that would refuse."""
+    from exmergo_dex_core import config
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    monkeypatch.setattr(
+        config,
+        "SEMANTIC_DOCUMENT_AUTHORING",
+        tuple(v for v in config.SEMANTIC_DOCUMENT_AUTHORING if v != "snowflake"),
+    )
+    dangling = DriftFinding(
+        axis="semantic",
+        code="dangling_reference",
+        identifier="sales.orders.revenue",
+        detail="metric references a measure that is gone",
+    )
+    action = _advisory(dangling, semantic_vendor="snowflake").action
+    assert "`semantic" not in action
+    assert "edit the semantic definition in its file" in action
+    grain = DriftFinding(
+        axis="grain",
+        code="declared_grain_not_unique",
+        identifier="demo.main.orders",
+        detail="not unique",
+        data={"claim": "primary", "declared_by": "snowflake"},
+    )
+    assert "change the primary key in its file" in (
+        _advisory(grain, semantic_vendor="snowflake").action
+    )
+
+
+def test_a_contradicted_primary_key_names_the_vendor_route():
+    """Snowflake's and Cube's primary keys are changed through their own routes."""
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    def action(vendor: str) -> str:
+        finding = DriftFinding(
+            axis="grain",
+            code="declared_grain_not_unique",
+            identifier="demo.main.orders",
+            detail="not unique",
+            data={"claim": "primary", "declared_by": vendor},
+        )
+        return _advisory(finding, semantic_vendor=vendor).action
+
+    assert "`semantic snowflake update`" in action("snowflake")
+    assert "`semantic cube update`" in action("cube")

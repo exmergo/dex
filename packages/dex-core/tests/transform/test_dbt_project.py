@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
+import yaml
 from conftest import write_manifest, write_semantic_manifest
 from maintain.conftest import SEMANTIC_YAML
 
@@ -20,9 +22,12 @@ from exmergo_dex_core.dbt_project import (
     jinja_calls,
     jinja_regions,
     load,
+    mask_yaml_comments,
+    model_file,
     resolve_target,
     write_edits,
 )
+from exmergo_dex_core.errors import RequestError
 
 
 def test_load_parses_project_and_files(dbt_project_dir: Path):
@@ -130,6 +135,42 @@ def test_write_edits_create_new_file(dbt_project_dir: Path):
     assert result.written == ["models/marts/fct_orders.sql"]
     assert result.diffs[0]["op"] == "create"
     assert (dbt_project_dir / "models/marts/fct_orders.sql").is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="mode bits are synthetic on Windows")
+def test_write_edits_leaves_profiles_owner_only_and_other_files_alone(
+    dbt_project_dir: Path,
+):
+    """profiles.yml is the file people hand-edit a password into, so dex writes it
+    0600 whatever the umask, and tightens an existing one it rewrites. Everything
+    else keeps the umask's mode: a model is not a credential, and a 0600 model
+    would be a surprise in a shared checkout."""
+
+    profiles = dbt_project_dir / "profiles.yml"
+    profiles.chmod(0o644)
+    previous = os.umask(0o022)
+    try:
+        result = write_edits(
+            [
+                Edit(
+                    path="profiles.yml",
+                    new_content=profiles.read_text(encoding="utf-8") + "# touched\n",
+                    old_content_hash=content_hash(profiles.read_text(encoding="utf-8")),
+                ),
+                Edit(
+                    path="models/marts/fct_orders.sql",
+                    new_content="select 2 as id\n",
+                    old_content_hash=None,
+                ),
+            ],
+            dbt_project_dir,
+        )
+    finally:
+        os.umask(previous)
+    assert sorted(result.written) == ["models/marts/fct_orders.sql", "profiles.yml"]
+    assert profiles.stat().st_mode & 0o777 == 0o600
+    model = dbt_project_dir / "models/marts/fct_orders.sql"
+    assert model.stat().st_mode & 0o777 == 0o644
 
 
 def test_write_edits_human_edit_is_a_conflict(dbt_project_dir: Path):
@@ -489,6 +530,160 @@ def test_definitions_yaml_namespaced_composite_unique_key(dbt_project_dir: Path)
     assert composite.columns == ["id", "email"]
 
 
+def test_definitions_yaml_declared_grain(dbt_project_dir: Path):
+    """#496: a declaration's grain (`config.meta.dex.grain`) is read as its own
+    source, beside the tests, so `maintain verify` can rank it first."""
+
+    (dbt_project_dir / "models" / "staging" / "schema.yml").write_text(
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_customers\n"
+        "    config:\n"
+        "      meta:\n"
+        "        dex:\n"
+        "          grain: [id, email]\n",
+        encoding="utf-8",
+    )
+    defs = definitions(dbt_project_dir)
+    assert defs.declared_grains == {"stg_customers": ["id", "email"]}
+    assert defs.declared_composite_keys == []
+
+
+def test_definitions_manifest_declared_grain(dbt_project_dir: Path):
+    path = write_manifest(
+        dbt_project_dir, models={"stg_customers": '"dev"."main"."stg_customers"'}
+    )
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    node = manifest["nodes"]["model.dex_test.stg_customers"]
+    node["config"]["meta"] = {"dex": {"grain": ["id"]}}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    defs = definitions(dbt_project_dir)
+    assert defs.declared_grains == {"stg_customers": ["id"]}
+
+
+_GRAIN = {"combination_of_columns": ["order_id", "line_number"]}
+_JOIN = {"to": "ref('stg_customers')", "field": "id"}
+
+
+@pytest.mark.parametrize(
+    ("grain_test", "join_test"),
+    [
+        pytest.param(
+            {"dbt_utils.unique_combination_of_columns": _GRAIN},
+            {"relationships": _JOIN},
+            id="inputs-beside-the-name",
+        ),
+        pytest.param(
+            {"dbt_utils.unique_combination_of_columns": {"arguments": _GRAIN}},
+            {"relationships": {"arguments": _JOIN}},
+            id="inputs-under-arguments",
+        ),
+        pytest.param(
+            {
+                "name": "stg_orders_grain",
+                "test_name": "dbt_utils.unique_combination_of_columns",
+                "arguments": _GRAIN,
+            },
+            {
+                "name": "stg_orders_customer",
+                "test_name": "relationships",
+                "arguments": _JOIN,
+            },
+            id="test-name-with-arguments",
+        ),
+        pytest.param(
+            {"test_name": "dbt_utils.unique_combination_of_columns", **_GRAIN},
+            {"test_name": "relationships", **_JOIN},
+            id="test-name-with-inputs-beside-it",
+        ),
+    ],
+)
+def test_definitions_yaml_reads_every_spelling_dbt_reads(
+    dbt_project_dir: Path, grain_test: dict, join_test: dict
+):
+    """#565: dbt has asked for a generic test's inputs under ``arguments:``
+    since 1.10.8, and the compiled read always saw them because dbt merges
+    that block into the manifest's kwargs. The YAML read now merges it the
+    same way, and reads the ``test_name:`` spelling, so every form dbt
+    accepts yields the same composite key and the same foreign key."""
+
+    (dbt_project_dir / "models" / "staging" / "stg_orders.sql").write_text(
+        "select 1 as order_id, 1 as line_number, 1 as customer_id\n",
+        encoding="utf-8",
+    )
+    schema = {
+        "version": 2,
+        "models": [
+            {
+                "name": "stg_orders",
+                "data_tests": [grain_test],
+                "columns": [{"name": "customer_id", "data_tests": [join_test]}],
+            }
+        ],
+    }
+    (dbt_project_dir / "models" / "staging" / "orders_schema.yml").write_text(
+        yaml.safe_dump(schema, sort_keys=False), encoding="utf-8"
+    )
+    defs = definitions(dbt_project_dir)
+    assert defs.relationship_source == "yaml"
+    (composite,) = defs.declared_composite_keys
+    assert (composite.model, composite.columns) == (
+        "stg_orders",
+        ["order_id", "line_number"],
+    )
+    (fk,) = defs.foreign_keys
+    assert (fk.model, fk.column, fk.to_model, fk.to_column) == (
+        "stg_orders",
+        "customer_id",
+        "stg_customers",
+        "id",
+    )
+
+
+def test_definitions_yaml_arguments_win_over_the_keys_beside_them(
+    dbt_project_dir: Path,
+):
+    """dbt merges ``arguments:`` over its siblings, so where a project writes
+    an input in both places the one under ``arguments:`` is the one dbt
+    tests, and the one dex must report."""
+
+    (dbt_project_dir / "models" / "staging" / "schema.yml").write_text(
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_customers\n"
+        "    data_tests:\n"
+        "      - unique_combination_of_columns:\n"
+        "          combination_of_columns: [id, name]\n"
+        "          arguments:\n"
+        "            combination_of_columns: [id, email]\n",
+        encoding="utf-8",
+    )
+    (composite,) = definitions(dbt_project_dir).declared_composite_keys
+    assert composite.columns == ["id", "email"]
+
+
+def test_definitions_yaml_reads_unique_and_not_null_by_test_name(
+    dbt_project_dir: Path,
+):
+    (dbt_project_dir / "models" / "staging" / "schema.yml").write_text(
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_customers\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "        data_tests:\n"
+        "          - name: stg_customers_id_unique\n"
+        "            test_name: unique\n"
+        "          - test_name: not_null\n"
+        "            config:\n"
+        "              severity: warn\n",
+        encoding="utf-8",
+    )
+    (key,) = definitions(dbt_project_dir).declared_keys
+    assert (key.model, key.column) == ("stg_customers", "id")
+    assert key.unique is True and key.not_null is True
+
+
 def test_definitions_manifest_source_parent_and_backtick_quoting(
     dbt_project_dir: Path,
 ):
@@ -734,10 +929,440 @@ def test_jinja_skips_an_unbalanced_call_without_losing_the_rest():
 
 
 def test_jinja_reads_a_keyword_argument_as_unread():
+    # A keyword argument is left out of args.
     (call,) = jinja_calls("{{ config(materialized='view') }}")
-    assert call.args == (None,)
+    assert call.args == ()
+
+
+@pytest.mark.parametrize(
+    "template,args",
+    [
+        ("{{ ref('dim_orders', v=1) }}", ("dim_orders",)),
+        ("{{ ref('dim_orders', version=1) }}", ("dim_orders",)),
+        ("{{ ref('dim_orders', v = 1) }}", ("dim_orders",)),
+        ("{{ ref('dim_orders', version = 1) }}", ("dim_orders",)),
+        ("{{ ref('pkg', 'dim_orders', version=2) }}", ("pkg", "dim_orders")),
+        ("{{ ref(var('x')) }}", (None,)),
+    ],
+)
+def test_jinja_drops_a_keyword_argument_and_keeps_the_positional_name(template, args):
+    assert jinja_calls(template)[0].args == args
 
 
 def test_jinja_regions_returns_a_region_that_calls_nothing():
     regions, _masked = jinja_regions("select {{ some_var }}")
     assert [(r.kind, r.calls) for r in regions] == [("expression", [])]
+
+
+def test_jinja_calls_resolves_doubled_single_quoted_literals():
+    (call,) = jinja_calls("{{ var(''feature_fee'') }}")
+    assert call.callee == "var"
+    assert call.args == ("feature_fee",)
+    assert call.arg_spans == (((9, 20)),)
+
+    (dyn_call,) = jinja_calls("{{ var(''pre_'' ~ suffix ~ ''_post'') }}")
+    assert dyn_call.callee == "var"
+    assert dyn_call.args == (None,)
+    assert dyn_call.arg_spans == (None,)
+
+
+def test_mask_yaml_comments_preserves_hashes_in_scalars():
+    source = (
+        "description: \"prefix # {{ var('feature_fee') }}\" # actual comment\n"
+        "+schema: \"prefix#{{ var('schema_suffix') }}\" # note\n"
+        "# full line comment\n"
+        "key: value\n"
+    )
+    masked = mask_yaml_comments(source)
+    assert len(masked) == len(source)
+    assert (
+        masked.splitlines()[0]
+        == "description: \"prefix # {{ var('feature_fee') }}\"                 "
+    )
+    assert (
+        masked.splitlines()[1]
+        == "+schema: \"prefix#{{ var('schema_suffix') }}\"       "
+    )
+    assert masked.splitlines()[2] == "                   "
+    assert masked.splitlines()[3] == "key: value"
+
+
+# --- versioned models ----------------------------------------------------------
+
+
+def test_a_manifest_node_is_labelled_the_way_dbt_selects_it():
+    label = dbt_project.manifest_node_label
+    versioned = {"resource_type": "model", "name": "dim_customers", "version": 2}
+    assert label("model.shop.dim_customers.v2", versioned) == "dim_customers.v2"
+    assert (
+        label("model.shop.fct_orders", {"resource_type": "model", "name": "fct_orders"})
+        == "fct_orders"
+    )
+    # Without the node, the id alone settles it.
+    assert label("model.shop.dim_customers.v2") == "dim_customers.v2"
+    assert label("model.shop.fct_orders") == "fct_orders"
+    assert label("test.shop.not_null_orders_id.3249b83c15") == "not_null_orders_id"
+    assert label("test.shop.assert_positive") == "assert_positive"
+
+
+def _versioned_manifest(project: Path, *, relationship_to: str, depends_on: list[str]):
+    """Two versions of `dim_customers`, an unversioned `fct_orders` with a
+    relationships test to it, and one source, spelled the way dbt writes them."""
+
+    def model(name: str, relation: str, **extra) -> dict:
+        return {
+            "resource_type": "model",
+            "name": name,
+            "relation_name": relation,
+            "config": {"enabled": True},
+            **extra,
+        }
+
+    nodes = {
+        "model.dex_test.fct_orders": model("fct_orders", '"dev"."main"."fct_orders"'),
+        **{
+            f"model.dex_test.dim_customers.v{v}": model(
+                "dim_customers",
+                f'"dev"."main"."dim_customers_v{v}"',
+                version=v,
+                latest_version=2,
+            )
+            for v in (1, 2)
+        },
+        "test.dex_test.unique_dim_customers_v1_id.aaa": {
+            "resource_type": "test",
+            "name": "unique_dim_customers_v1_id",
+            "test_metadata": {"name": "unique", "kwargs": {"column_name": "id"}},
+            "attached_node": "model.dex_test.dim_customers.v1",
+            "depends_on": {"nodes": ["model.dex_test.dim_customers.v1"]},
+        },
+        "test.dex_test.relationships_fct_orders.bbb": {
+            "resource_type": "test",
+            "name": "relationships_fct_orders_customer_id",
+            "test_metadata": {
+                "name": "relationships",
+                "kwargs": {
+                    "column_name": "customer_id",
+                    "to": relationship_to,
+                    "field": "id",
+                },
+            },
+            "attached_node": "model.dex_test.fct_orders",
+            "depends_on": {"nodes": depends_on},
+        },
+    }
+    sources = {
+        "source.dex_test.raw.customers": {
+            "resource_type": "source",
+            "source_name": "raw",
+            "name": "customers",
+            "relation_name": '"dev"."raw"."customers"',
+        }
+    }
+    target = project / "target"
+    target.mkdir(exist_ok=True)
+    (target / "manifest.json").write_text(
+        json.dumps({"nodes": nodes, "sources": sources}), encoding="utf-8"
+    )
+
+
+def test_each_version_keeps_its_own_relation_and_sources_are_apart(
+    dbt_project_dir: Path,
+):
+    """One `name` across versions once collapsed them onto one entry, the last
+    one read, so a missing v1 relation was checked against v2's."""
+
+    _versioned_manifest(
+        dbt_project_dir,
+        relationship_to="ref('dim_customers')",
+        depends_on=["model.dex_test.dim_customers.v2", "model.dex_test.fct_orders"],
+    )
+    defs = definitions(dbt_project_dir)
+    assert defs.model_relations == {
+        "fct_orders": "dev.main.fct_orders",
+        "dim_customers.v1": "dev.main.dim_customers_v1",
+        "dim_customers.v2": "dev.main.dim_customers_v2",
+    }
+    assert defs.source_relations == {"raw.customers": "dev.raw.customers"}
+    (key,) = defs.declared_keys
+    assert (key.model, key.relation) == (
+        "dim_customers.v1",
+        "dev.main.dim_customers_v1",
+    )
+
+
+@pytest.mark.parametrize(
+    ("latest", "default"),
+    [(2, "dim_customers.v2"), (1, "dim_customers.v1"), (None, "dim_customers.v2")],
+)
+def test_a_versioned_model_s_default_is_its_latest_else_its_greatest(
+    dbt_project_dir: Path, latest, default
+):
+    """An unversioned ref() reads `latest_version`, and with none stated, the
+    greatest version, as dbt resolves it (#1710)."""
+
+    _versioned_manifest(
+        dbt_project_dir,
+        relationship_to="ref('dim_customers')",
+        depends_on=["model.dex_test.dim_customers.v2", "model.dex_test.fct_orders"],
+    )
+    path = dbt_project_dir / "target" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for node in manifest["nodes"].values():
+        if node.get("version") is not None:
+            node["latest_version"] = latest
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert definitions(dbt_project_dir).version_defaults == {"dim_customers": default}
+
+
+@pytest.mark.parametrize(
+    "to,depends_on,model,relation",
+    [
+        # A bare ref is the latest version, which dbt has already resolved.
+        (
+            "ref('dim_customers')",
+            ["model.dex_test.dim_customers.v2", "model.dex_test.fct_orders"],
+            "dim_customers.v2",
+            "dev.main.dim_customers_v2",
+        ),
+        (
+            "ref('dim_customers', v=1)",
+            ["model.dex_test.dim_customers.v1", "model.dex_test.fct_orders"],
+            "dim_customers.v1",
+            "dev.main.dim_customers_v1",
+        ),
+        # No usable dependency: the written name stands, and resolves nothing.
+        ("ref('dim_customers')", [], "dim_customers", None),
+    ],
+)
+def test_a_relationships_target_is_the_node_dbt_resolved(
+    dbt_project_dir: Path, to, depends_on, model, relation
+):
+    _versioned_manifest(dbt_project_dir, relationship_to=to, depends_on=depends_on)
+    (fk,) = definitions(dbt_project_dir).foreign_keys
+    assert (fk.model, fk.to_model, fk.to_relation) == ("fct_orders", model, relation)
+
+
+def test_a_semantic_model_s_grain_lands_on_the_version_it_reads(dbt_project_dir: Path):
+    """The semantic manifest names the relation by alias, `dim_customers_v2`,
+    which is not a model's label; filing the grain there made one relation two
+    models to every consumer."""
+
+    _versioned_manifest(
+        dbt_project_dir, relationship_to="ref('dim_customers')", depends_on=[]
+    )
+    write_semantic_manifest(
+        dbt_project_dir,
+        semantic_models=[
+            {
+                "name": "customers",
+                "model": "ref('dim_customers')",
+                "node_relation": {
+                    "alias": "dim_customers_v2",
+                    "relation_name": '"dev"."main"."dim_customers_v2"',
+                },
+                "entities": [{"name": "customer", "type": "primary", "expr": "id"}],
+            }
+        ],
+        metrics=[],
+    )
+    defs = definitions(dbt_project_dir)
+    assert "dim_customers_v2" not in defs.model_relations
+    assert defs.primary_entities == {"dim_customers.v2": "id"}
+
+
+# --- which file builds a model ------------------------------------------------
+
+
+def _layout(root: Path, files: list[str], **paths: list[str]):
+    """A project on disk with the given path keys, read back through `load()`, so
+    the keys under test are the ones the engine itself builds."""
+
+    lines = ["name: p", "profile: p"]
+    lines += [
+        f"{key.replace('_', '-')}: {json.dumps(value)}" for key, value in paths.items()
+    ]
+    (root / "dbt_project.yml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for rel in files:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("select 1 as id\n", encoding="utf-8")
+    return load(root)
+
+
+@pytest.mark.parametrize(
+    "model_paths,path",
+    [
+        (["models"], "models/staging/stg_one.sql"),
+        # Two segments in one entry: stringified with the platform separator it
+        # was `src\models` on Windows, which no POSIX key starts with.
+        (["src/models"], "src/models/staging/stg_one.sql"),
+        # dbt reads both as `models`, and `load()` keys never carry the `./` or
+        # the trailing slash.
+        (["./models"], "models/staging/stg_one.sql"),
+        (["models/"], "models/staging/stg_one.sql"),
+        (["lib", "models"], "models/stg_one.sql"),
+    ],
+)
+def test_model_file_finds_the_model_however_its_model_path_is_spelled(
+    tmp_path: Path, model_paths: list[str], path: str
+):
+    view = _layout(tmp_path, [path], model_paths=model_paths)
+    assert model_file(view, "stg_one") == path
+
+
+def test_model_file_does_not_take_a_sibling_directory_for_the_model_path(
+    tmp_path: Path,
+):
+    """`models_analysis` begins with the characters `models` and is not under it."""
+
+    view = _layout(
+        tmp_path,
+        ["models/stg_one.sql", "models_analysis/stg_ghost.sql"],
+        model_paths=["models"],
+        analysis_paths=["models_analysis"],
+    )
+    assert "models_analysis/stg_ghost.sql" in view.files
+    with pytest.raises(
+        RequestError, match="no model named 'stg_ghost' found under models"
+    ):
+        model_file(view, "stg_ghost")
+
+
+def test_model_file_takes_the_model_over_an_analysis_of_the_same_name(tmp_path: Path):
+    view = _layout(
+        tmp_path,
+        ["models/stg_one.sql", "models_analysis/stg_one.sql"],
+        model_paths=["models"],
+        analysis_paths=["models_analysis"],
+    )
+    assert model_file(view, "stg_one") == "models/stg_one.sql"
+
+
+def test_model_file_refuses_a_name_two_model_files_share(tmp_path: Path):
+    """dbt refuses two models of one name at parse, so naming both is the answer
+    rather than picking whichever the scan reached first."""
+
+    view = _layout(
+        tmp_path,
+        ["lib/stg_one.sql", "models/staging/stg_one.sql"],
+        model_paths=["lib", "models"],
+    )
+    with pytest.raises(RequestError, match="ambiguous") as caught:
+        model_file(view, "stg_one")
+    assert "lib/stg_one.sql" in str(caught.value)
+    assert "models/staging/stg_one.sql" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "path", ["snapshots/stg_one.sql", "models/stg_one.yml", "macros/stg_one.sql"]
+)
+def test_model_file_ignores_a_file_of_that_name_that_is_not_a_model(
+    tmp_path: Path, path: str
+):
+    view = _layout(tmp_path, [path], model_paths=["models"])
+    assert path in view.files
+    with pytest.raises(RequestError, match="no model named 'stg_one'"):
+        model_file(view, "stg_one")
+
+
+def test_model_file_matches_the_name_with_its_case(tmp_path: Path):
+    """`ref()` matches case, so a model is found by the name its file spells."""
+
+    view = _layout(tmp_path, ["models/Stg_One.sql"], model_paths=["models"])
+    assert model_file(view, "Stg_One") == "models/Stg_One.sql"
+    with pytest.raises(RequestError):
+        model_file(view, "stg_one")
+
+
+def test_write_edits_case_only_rename_keeps_the_model(
+    dbt_project_dir: Path, monkeypatch
+):
+    """On a case-insensitive filesystem, create+delete of the same path spelling
+    must not delete the model (#981). Simulated on Linux by casefolding path ops
+    under the project root.
+    """
+
+    staging = dbt_project_dir / "models" / "staging"
+    old_path = staging / "stg_ORDERS.sql"
+    content = "select 1 as id\n"
+    old_path.write_text(content, encoding="utf-8")
+
+    real_is_file = Path.is_file
+    real_read_text = Path.read_text
+    real_unlink = Path.unlink
+    real_replace = Path.replace
+    real_exists = Path.exists
+
+    root = dbt_project_dir.resolve()
+
+    def _ci_resolve(path: Path) -> Path:
+        # Use unpatched helpers so the monkeypatch cannot recurse into itself.
+        resolved = path if path.is_absolute() else (dbt_project_dir / path)
+        try:
+            resolved = resolved.resolve()
+        except OSError:
+            return path
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            return path
+        if real_exists(resolved):
+            return resolved
+        parent = resolved.parent
+        if not real_exists(parent):
+            return path
+        wanted = resolved.name.casefold()
+        try:
+            children = list(parent.iterdir())
+        except OSError:
+            return path
+        for child in children:
+            if child.name.casefold() == wanted and real_exists(child):
+                return child
+        return path
+
+    def is_file(self):  # type: ignore[no-untyped-def]
+        return real_is_file(_ci_resolve(self))
+
+    def exists(self):  # type: ignore[no-untyped-def]
+        return real_exists(_ci_resolve(self))
+
+    def read_text(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return real_read_text(_ci_resolve(self), *args, **kwargs)
+
+    def unlink(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return real_unlink(_ci_resolve(self), *args, **kwargs)
+
+    def replace(self, target):  # type: ignore[no-untyped-def]
+        return real_replace(_ci_resolve(self), target)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(Path, "replace", replace)
+
+    result = write_edits(
+        [
+            Edit(
+                path="models/staging/stg_ORDERS.sql",
+                new_content=None,
+                old_content_hash=content_hash(content),
+                op=EditOp.DELETE,
+            ),
+            Edit(
+                path="models/staging/stg_orders.sql",
+                new_content=content,
+                old_content_hash=None,
+            ),
+        ],
+        dbt_project_dir,
+    )
+
+    assert result.conflicts == []
+    assert "models/staging/stg_orders.sql" in result.written
+    # Exactly one model file remains, with the create's spelling when the FS
+    # is case-sensitive under the simulation's final replace.
+    remaining = sorted(p.name for p in staging.glob("stg_*rders.sql"))
+    assert remaining == ["stg_orders.sql"]
+    assert (staging / "stg_orders.sql").read_text(encoding="utf-8") == content

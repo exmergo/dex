@@ -9,7 +9,9 @@ Layout (all non-secret, committed to the user's repo):
     .dex/queries.jsonl  the append-only `explore query` decision ledger
     .dex/spend.jsonl    the append-only billed-command ledger
     .dex/spend.lock     an empty file; the spend-admission lock is held on it
+    .dex/cache.lock     an empty file; a cache read-merge-write holds it
     .dex/plans/*.json   the stored transform plans
+    .dex/mutations/*.json  the latest `transform test --mutate` record per model
 
 State on disk is what lets the CLI subcommands stay stateless: the agent
 orchestrates multi-step flows by re-reading the cache and the dbt project between
@@ -23,17 +25,20 @@ This module is the only place in the engine that knows these file names.
 from __future__ import annotations
 
 import json
+import os
+import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..cache import DexCache
 from ..errors import ConfigurationError
-from .base import Document, StoreContext, spend_total
+from .base import Document, LockScope, StoreContext, mutation_record_key, spend_total
 
 if TYPE_CHECKING:
     from ..maintain.drift import DriftReport
@@ -47,7 +52,9 @@ DRIFT_FILE = "drift.json"
 QUERIES_FILE = "queries.jsonl"
 SPEND_FILE = "spend.jsonl"
 SPEND_LOCK_FILE = "spend.lock"
+CACHE_LOCK_FILE = "cache.lock"
 PLANS_DIR = "plans"
+MUTATIONS_DIR = "mutations"
 
 # One re-entrant lock per resolved `.dex/` path, shared by every store instance
 # addressing it. The OS lock below is what serializes separate processes; this is
@@ -102,14 +109,135 @@ except ImportError:  # Windows
 
     def _lock_descriptor(handle) -> bool:
         try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         except OSError:
             return False
         return True
 
     def _unlock_descriptor(handle) -> None:
         handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+
+#: Win32 access and disposition flags for :func:`_append_line`.
+_FILE_APPEND_DATA = 0x0004
+_FILE_SHARE_ALL = 0x0007  # read, write and delete
+_OPEN_ALWAYS = 4
+
+
+def _append_line(path: Path, line: str) -> None:
+    """Append one whole line to ``path``, safely beside another process doing
+    the same.
+
+    POSIX ``O_APPEND`` moves to the end and writes as one step, so two
+    processes' lines never land on each other. Windows' C runtime emulates it
+    with a seek and then a write, and a second process writing in between is
+    overwritten: a spend row lost, a day's spend under-counted. A handle opened
+    with append access only (``FILE_APPEND_DATA``) has the system put every
+    write at the end as one step, so each line is written through one there.
+    """
+
+    data = line.encode("utf-8")
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+
+        handle = _winapi.CreateFile(
+            str(path), _FILE_APPEND_DATA, _FILE_SHARE_ALL, 0, _OPEN_ALWAYS, 0, 0
+        )
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+        with os.fdopen(fd, "wb", buffering=0) as stream:
+            stream.write(data)
+        return
+    with path.open("ab", buffering=0) as stream:
+        stream.write(data)
+
+
+@contextmanager
+def hold_file_lock(path: Path, label: str, timeout: float) -> Iterator[None]:
+    """Hold an exclusive advisory lock on ``path``, re-entrant for one thread.
+
+    The OS lock keeps processes apart and the per-path :func:`_process_lock`
+    keeps threads apart; a nested acquisition on the holding thread takes the
+    fast path and touches no descriptor. Holds on one thread are counted, and
+    the last to end releases the lock, whichever frame took it
+    (:func:`_release_file_lock`). Raises the builtin
+    :class:`TimeoutError` when ``timeout`` elapses, naming ``label``. The file
+    is created and never removed, for the reason :meth:`FilesystemStore.spend_lock`
+    gives.
+    """
+
+    key = str(path)
+    depths = _held_depths()
+    if depths.get(key, 0) > 0:
+        depths[key] += 1
+        try:
+            yield
+        finally:
+            _release_file_lock(key)
+        return
+
+    deadline = time.monotonic() + timeout
+    process_lock = _process_lock(key)
+    if not process_lock.acquire(timeout=max(timeout, 0.0)):
+        raise TimeoutError(
+            f"waited {timeout}s for the {label} lock at {path} and another "
+            "thread still holds it"
+        )
+    try:
+        handle = path.open("a", encoding="utf-8")
+        try:
+            while not _lock_descriptor(handle):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"waited {timeout}s for the {label} lock at {path} and "
+                        "another process still holds it"
+                    )
+                time.sleep(0.01)
+        except BaseException:
+            handle.close()
+            raise
+    except BaseException:
+        process_lock.release()
+        raise
+    depths[key] = 1
+    _held_handles()[key] = (handle, process_lock)
+    try:
+        yield
+    finally:
+        _release_file_lock(key)
+
+
+def _held_handles() -> dict[str, tuple[Any, threading.RLock]]:
+    handles = getattr(_HELD, "handles", None)
+    if handles is None:
+        handles = {}
+        _HELD.handles = handles
+    return handles
+
+
+def _release_file_lock(key: str) -> None:
+    """Drop one hold on ``key``; the hold that brings it to zero releases it.
+
+    Counted rather than owned by the outermost frame, because holds need not
+    end in the order they began: a SQLite cache lock taken inside a spend lock
+    is released when that lock commits, which can be after an enclosing
+    filesystem cache lock on the same file has ended. Whichever exit is last
+    unlocks the file and the thread lock, so neither is released while a hold
+    is still owed, and the count never goes below zero.
+    """
+
+    depths = _held_depths()
+    depths[key] -= 1
+    if depths[key] > 0:
+        return
+    depths.pop(key, None)
+    handle, process_lock = _held_handles().pop(key)
+    try:
+        _unlock_descriptor(handle)
+    finally:
+        handle.close()
+        process_lock.release()
 
 
 _DOCUMENT_FILES = {
@@ -118,11 +246,21 @@ _DOCUMENT_FILES = {
     Document.DRIFT: DRIFT_FILE,
     Document.QUERY_LOG: QUERIES_FILE,
     Document.SPEND_LOG: SPEND_FILE,
+    Document.MUTATIONS: MUTATIONS_DIR,
 }
 
 
 class FilesystemStore:
-    """Reads and writes the `.dex/` state for a given repo root."""
+    """Reads and writes the `.dex/` state for a given repo root.
+
+    Its spend lock is an advisory file lock beside the ledger, so it excludes
+    every process on this machine that opens the same `.dex/` and promises
+    nothing across machines (``lock_scope: host``); a network filesystem's
+    locking is not one dex relies on.
+    """
+
+    #: How far :meth:`spend_lock` reaches (see :class:`~.base.LockScope`).
+    lock_scope = LockScope.HOST
 
     def __init__(self, repo_root: Path | str = "."):
         self.root = Path(repo_root)
@@ -272,40 +410,23 @@ class FilesystemStore:
         """
 
         self.dex_dir.mkdir(parents=True, exist_ok=True)
-        path = self.dex_dir / SPEND_LOCK_FILE
-        key = str(path)
-        depths = _held_depths()
-        if depths.get(key, 0):
-            depths[key] += 1
-            try:
-                yield
-            finally:
-                depths[key] -= 1
-            return
+        with hold_file_lock(self.dex_dir / SPEND_LOCK_FILE, "spend", timeout):
+            yield
 
-        deadline = time.monotonic() + timeout
-        if not _process_lock(key).acquire(timeout=max(timeout, 0.0)):
-            raise TimeoutError(
-                f"waited {timeout}s for the spend lock at {path} and another "
-                "thread still holds it"
-            )
-        try:
-            with path.open("a", encoding="utf-8") as handle:
-                while not _lock_descriptor(handle):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"waited {timeout}s for the spend lock at {path} and "
-                            "another process still holds it"
-                        )
-                    time.sleep(0.01)
-                depths[key] = 1
-                try:
-                    yield
-                finally:
-                    depths[key] = 0
-                    _unlock_descriptor(handle)
-        finally:
-            _process_lock(key).release()
+    @contextmanager
+    def cache_lock(self, *, timeout: float = 30.0) -> Iterator[None]:
+        """Serialize a cache read-merge-write across every process holding this root.
+
+        The same two-lock shape as :meth:`spend_lock`, on its own file
+        (`.dex/cache.lock`), so a cache write never waits on a spend admission
+        and the reverse. A writer holds it from re-reading the cache to saving
+        the merged result, which is what stops a profile written by another
+        command in between from being overwritten by a stale copy.
+        """
+
+        self.dex_dir.mkdir(parents=True, exist_ok=True)
+        with hold_file_lock(self.dex_dir / CACHE_LOCK_FILE, "cache", timeout):
+            yield
 
     # --- plans ----------------------------------------------------------------
 
@@ -352,6 +473,45 @@ class FilesystemStore:
             for path in self.plans_dir.glob("*.json")
         ]
 
+    # --- mutation records (#1281) ----------------------------------------------
+
+    def save_mutation_record(self, record: dict) -> str:
+        """One file per model, so two models measured at once never race on a
+        shared document; each is replaced atomically."""
+
+        directory = self.dex_dir / MUTATIONS_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{mutation_record_key(str(record['model_id']))}.json"
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory, prefix=f".{path.name}.", suffix=".tmp"
+        )
+        temp_file = Path(temp_path)
+        try:
+            with open(fd, "w", encoding="utf-8") as handle:  # noqa: PTH123
+                handle.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+            temp_file.replace(path)
+        except BaseException:
+            with suppress(OSError):
+                temp_file.unlink()
+            raise
+        return str(path)
+
+    def load_mutation_records(self) -> dict[str, dict]:
+        directory = self.dex_dir / MUTATIONS_DIR
+        records: dict[str, dict] = {}
+        if not directory.is_dir():
+            return records
+        for path in sorted(directory.glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                # A torn or hand-edited file is one model's missing record, not
+                # a reason to lose every other model's.
+                continue
+            if isinstance(record, dict) and record.get("model_id"):
+                records[str(record["model_id"])] = record
+        return records
+
     # --- locators -------------------------------------------------------------
 
     def locator(self, document: Document) -> str:
@@ -365,11 +525,21 @@ class FilesystemStore:
     def _write_document(self, document: Document, body: str) -> str:
         self.dex_dir.mkdir(parents=True, exist_ok=True)
         path = self.dex_dir / _DOCUMENT_FILES[document]
-        path.write_text(body + "\n", encoding="utf-8")
+        fd, temp_path = tempfile.mkstemp(
+            dir=self.dex_dir, prefix=f".{path.name}.", suffix=".tmp"
+        )
+        temp_file = Path(temp_path)
+        try:
+            with open(fd, "w", encoding="utf-8") as handle:  # noqa: PTH123
+                handle.write(body + "\n")
+            temp_file.replace(path)
+        except BaseException:
+            with suppress(OSError):
+                temp_file.unlink()
+            raise
         return str(path)
 
     def _append(self, document: Document, entry: dict) -> None:
         self.dex_dir.mkdir(parents=True, exist_ok=True)
         path = self.dex_dir / _DOCUMENT_FILES[document]
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry) + "\n")
+        _append_line(path, json.dumps(entry) + "\n")

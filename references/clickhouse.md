@@ -157,8 +157,11 @@ compute_unit_hours = seconds * compute_units_per_hour / 3600
 ```
 
 The capacity read is cached for one command and fails closed when it is denied,
-empty, malformed, partial, or inconsistent. dex never substitutes a configured
-replica count, a guessed tier, or a public price. When
+empty, malformed, partial, or inconsistent. A service resuming from idle answers
+on one replica before the others join, so an unproved read is retried for about
+15 seconds before the refusal, which then names the server's reason; a denied
+grant refuses at once. dex never substitutes a configured replica count, a
+guessed tier, or a public price. When
 `compute_unit_price_usd` is present, estimates and settled spend also carry a USD
 translation using that supplied rate.
 
@@ -313,23 +316,32 @@ fine; what it cannot do is be capped. dex **warns** in that case rather than
 refusing, and the build result says the run was uncapped rather than claiming a
 cap it never injected.
 
-`transform build --verify` prices its row counts into the same estimate as the
-build itself, as a `(row counts)` entry in the per-table breakdown, so one
-`--budget` covers both phases. Only a relation the warehouse keeps no row count
-for costs anything, which is any view (dbt's default materialization); a table's
-count is free `system.tables` metadata, and a verdict resting on it is reported
-`exact: false` to say so. On a cold dev target the counts cannot be priced
-before the build has written the relations, so a note says so and they are
-priced again afterwards as a phase drawn against the reservation the build is
-already holding. A phase that does not fit returns `ok` with the counts in
-`data.offer`, never `needs_confirmation` for a build that has already run and
-billed.
+`transform build --verify` costs only where the warehouse keeps no row count, so a
+table's count is free `system.tables` metadata; how the counts are priced into the
+build's own estimate is in [`cost-controls.md`](cost-controls.md).
 
-`--verify` also folds `clickhouse.dev_database` into its read scope for the
-length of that one command, because dbt writes the relations it is judging there
-and that database is refused as a source everywhere else. The widening shows in
-the envelope's `connection.target`; nothing is written back to
-`.dex/config.yml`.
+`transform test --mutate` prices its whole batch as one number and confirms it
+once, then runs one dbt invocation per mutant. Nothing is materialized: a mutant
+builds as an ephemeral model, so the dev namespace holds exactly the relations it
+held before. A budget that runs out partway stops the run, and the remaining
+mutants are reported `not_run` rather than the budget being exceeded. Survivors
+are not yet compared with the model on the dev data on this connector, so each
+reports `equivalence.status: not_checked` with the reason, and nothing is
+priced or run for it.
+
+With `--downstream`, the tests of the models that read the mutated one run
+against each mutant too, routed through those models as ephemeral, so nothing
+is materialized there either. It is opt-in here because each downstream test
+recomputes the chain beneath it, and it is priced into the same single estimate:
+each mutant's line grows by the downstream tests it will run.
+
+
+`--verify` also reads `clickhouse.dev_database` for the length of that one
+command, because dbt writes the relations it is judging there and that database
+is refused as a source everywhere else. The database need not exist yet:
+dbt-clickhouse creates it on a first build, and dex lists it after dbt has run.
+How that read is bounded is under **Read scope** in
+[`command-contract.md`](command-contract.md).
 
 The shipped `unpivot_json_object` macro has a ClickHouse implementation built on
 `ARRAY JOIN` over `JSONExtractKeysAndValuesRaw`, since ClickHouse has no lateral
@@ -354,6 +366,19 @@ document written as `database.schema.table` reads cleanly and links to nothing o
 ClickHouse while linking on DuckDB. See
 [Apache Ossie compatibility](ossie-compatibility.md).
 
+## Statement refusals
+
+A server-side statement error raises `WarehouseQueryError`, with the server's
+numeric error code when available and `stage: run` for the query execution door.
+The diagnostic is limited to the first non-empty line and capped, as on the other
+connectors. `maintain verify` can therefore report a refused grain measurement
+against its model and continue checking the others. In values-free mode the
+server's message is withheld and the envelope reports `warehouse_refused`.
+
+The existing named errors for missing tables, insufficient grants, unreachable
+servers, timeouts and budget/read limits keep their behavior. An unexpected
+client-side programming error is not classified as a server refusal.
+
 ## Testing
 
 Offline, deterministic, and free: `tests/fakes/clickhouse.py` is a stateful fake
@@ -365,7 +390,7 @@ to provision and nothing to spend. The same script CI runs stands it up locally:
 
 ```bash
 scripts/setup_clickhouse_dev.sh
-DEX_TEST_CH_DSN=clickhouse://dex_ro:dex_ro@localhost:8124/app \
+DEX_TEST_CH_DSN=clickhouse://dex_ro:dex_ro@127.0.0.1:8124/app \
     DEX_TEST_CH_DEV_PASSWORD=dbt_dev \
     uv run pytest tests/integration -q -m clickhouse
 scripts/setup_clickhouse_dev.sh --down
@@ -379,8 +404,10 @@ service reaches 2 compute CHC in the current UTC day. The post-run report marks
 unlocked usage records provisional because Cloud metering can lag.
 
 Setup, rotation, local execution, troubleshooting, and bounded teardown are in
-`scripts/clickhouse_cloud/README.md`. To run locally after loading the protected
-environment values:
+`scripts/clickhouse_cloud/README.md`. To run locally, with the protected
+non-secret values and the two database credentials in the environment and the
+scoped API key's two files in `DEX_SECRETS_DIR` (the README shows how to write
+them; the key is never read from the environment):
 
 ```bash
 scripts/clickhouse_cloud/run_integration.sh

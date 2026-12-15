@@ -50,6 +50,30 @@ def test_cloud_clickhouse_paradigm_is_available_before_connection_failure():
     assert engine.paradigm is Paradigm.COMPUTE_TIME
 
 
+def test_a_refused_galaxy_run_is_denominated_in_compute_time(tmp_path: Path, capsys):
+    """Galaxy is refused before anything opens, and the refusal's envelope still
+    names the unit Galaxy bills in rather than the self-hosted one."""
+
+    import json
+
+    from exmergo_dex_core.cli import main
+    from exmergo_dex_core.config import TrinoTarget
+
+    engine = DexEngine(
+        config=DexConfig(connector="trino", trino=TrinoTarget(deployment="galaxy"))
+    )
+    assert engine.paradigm is Paradigm.COMPUTE_TIME
+
+    save_config(
+        DexConfig(connector="trino", trino=TrinoTarget(deployment="galaxy")), tmp_path
+    )
+    rc = main(["--repo-root", str(tmp_path), "connect", "test"])
+    envelope = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert envelope["cost"]["paradigm"] == "compute_time"
+    assert "Starburst Galaxy" in envelope["errors"][0]
+
+
 def test_the_public_import_works_and_defaults_to_writing_nothing(
     duckdb_file: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -102,15 +126,21 @@ def test_methods_return_domain_objects_never_envelopes(duckdb_file: Path):
 
 
 #: Subcommands that are not engine methods, each for a reason the reader can
-#: check. `test` is `transform test --scaffold`, reached as `test_scaffold`;
+#: check. `test` carries two modes and only one of them is a method: `--mutate`
+#: is `test_mutations`, while `--scaffold` is reached as `test_scaffold`.
 #: `semantic *` is spelled `semantic_*`; `demo` writes a warehouse and is not a
-#: command a library caller drives. Everything else must have a method.
+#: command a library caller drives. `config *` reads the file an engine is built
+#: from, before one exists, so it has nothing to be a method of. Everything else
+#: must have a method.
 _NOT_ENGINE_METHODS = {
     ("transform", "test"),
     ("semantic", "define"),
     ("semantic", "update"),
     ("semantic", "plan"),
-    ("viz", "preview"),
+    ("config", "get"),
+    ("config", "validate"),
+    ("config", "set"),
+    ("config", "unset"),
 }
 
 #: Where a subcommand's method is spelled differently from the subcommand.
@@ -118,12 +148,17 @@ _METHOD_NAMES = {
     ("connect", "test"): "connect_test",
     ("explore", "semantic"): "semantic_list",
     ("semantic", "ossie"): "semantic_ossie",
+    ("semantic", "slayer"): "semantic_slayer",
+    ("semantic", "cube"): "semantic_cube",
+    ("semantic", "databricks"): "semantic_databricks",
+    ("semantic", "snowflake"): "semantic_snowflake",
     ("maintain", "schema"): "schema_drift",
     ("maintain", "volume"): "volume_drift",
     ("maintain", "grain"): "grain_drift",
     ("maintain", "semantic"): "semantic_drift",
     ("transform", "init"): "init_project",
     ("transform", "export"): "export_plan",
+    ("transform", "graph-check"): "graph_check",
 }
 
 
@@ -234,10 +269,15 @@ def test_lone_duckdb_file_in_run_directory_is_used_and_warned(tmp_path: Path):
     with DexEngine(repo_root=str(tmp_path)) as eng:
         mapped = eng.inventory()
         assert len(mapped.objects) == 1
+        assert any("lone.duckdb" in w for w in mapped.warnings)
         assert len(eng.connection_warnings) == 1
         assert "lone.duckdb" in eng.connection_warnings[0]
         assert eng.connector == "duckdb"
         assert eng.path == str(lone)
+        # A second result does not repeat the connection warning
+        mapped2 = eng.inventory()
+        assert not any("lone.duckdb" in w for w in mapped2.warnings)
+        assert len(eng.connection_warnings) == 1
 
 
 def test_two_duckdb_files_in_run_directory_still_refuses_naming_both(
@@ -592,6 +632,101 @@ def test_each_call_gets_its_own_cost_gate(monkeypatch: pytest.MonkeyPatch, tmp_p
     second.cost_gate.charge(600.0)  # would raise if the first charge carried over
 
 
+class _DevTargetRecorder:
+    """An adapter that only records what the funnel asks it to read. No cost
+    gate, so the funnel has nothing to rebuild and only the dev target moves."""
+
+    name = "snowflake"
+    dialect = "snowflake"
+    paradigm = Paradigm.COMPUTE_TIME
+    cost_gate = None
+
+    def __init__(self) -> None:
+        self.dev_targets: list[str | None] = []
+
+    def read_dev_target(self, scope: str | None) -> None:
+        self.dev_targets.append(scope)
+
+    def close(self) -> None:
+        pass
+
+
+def _snowflake_engine(monkeypatch, *, databases, scopes=None):
+    import exmergo_dex_core.connect as connect_mod
+    from exmergo_dex_core.config import SnowflakeTarget
+
+    adapter = _DevTargetRecorder()
+    monkeypatch.setattr(connect_mod, "open_adapter", lambda **_kwargs: adapter)
+    config = DexConfig(
+        connector="snowflake",
+        snowflake=SnowflakeTarget(
+            warehouse="WH",
+            databases=databases,
+            dev_database="SHOP",
+            dev_schema="DBT_DEV",
+        ),
+    )
+    return DexEngine(config=config, store=MemoryStore(), scopes=scopes), adapter
+
+
+def test_the_dev_target_is_read_only_by_the_command_that_asks(monkeypatch):
+    """Per call, like the gate: a verified build reads the namespace dbt writes
+    into, and the next command on a held engine must not inherit it. The
+    committed config is never rewritten to get there."""
+
+    engine, adapter = _snowflake_engine(monkeypatch, databases=["SHOP.PUBLIC"])
+    config = engine.config
+
+    built = engine._adapter("transform build", reads_dev_target=True)
+    assert engine.connection_provenance().target["databases"] == [
+        "SHOP.PUBLIC",
+        "SHOP.DBT_DEV",
+    ]
+    explored = engine._adapter("explore inventory")
+
+    assert built is explored
+    assert adapter.dev_targets == ["SHOP.DBT_DEV", None]
+    assert engine.config is config
+    assert config.snowflake.databases == ["SHOP.PUBLIC"]
+    assert engine.connection_provenance().target["databases"] == ["SHOP.PUBLIC"]
+
+
+@pytest.mark.parametrize(
+    ("databases", "scopes", "shown"),
+    [
+        (["SHOP"], None, ["SHOP"]),
+        (["SHOP"], ["SHOP.PUBLIC"], ["SHOP.PUBLIC", "SHOP.DBT_DEV"]),
+        ([], None, None),
+    ],
+    ids=["covered-by-the-allowlist", "under-a-scope-flag", "empty-allowlist"],
+)
+def test_provenance_shows_the_dev_target_where_it_widens_what_is_read(
+    monkeypatch, databases, scopes, shown
+):
+    engine, _adapter = _snowflake_engine(
+        monkeypatch, databases=databases, scopes=scopes
+    )
+    engine._adapter("transform build", reads_dev_target=True)
+    assert engine.connection_provenance().target.get("databases") == shown
+
+
+def test_an_adapter_without_the_dev_target_convention_opens_as_before(
+    duckdb_file: Path,
+):
+    engine = DexEngine(
+        config=DexConfig(
+            connector="duckdb", duckdb=DuckDBTarget(path=str(duckdb_file))
+        ),
+        store=MemoryStore(),
+    )
+    with engine:
+        adapter = engine._adapter("transform build", reads_dev_target=True)
+        assert not hasattr(adapter, "read_dev_target")
+        assert engine.connection_provenance().target == {
+            "path": str(duckdb_file.resolve())
+        }
+
+
 def test_a_per_call_confirmation_overrides_the_engine_default(
     duckdb_file: Path, tmp_path: Path
 ):
@@ -688,6 +823,7 @@ def _no_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
         "resolve_postgres_connection",
         "resolve_redshift_connection",
         "resolve_clickhouse_connection",
+        "resolve_trino_connection",
     ):
         monkeypatch.setattr(connect_mod, name, unreachable)
 
@@ -1046,10 +1182,73 @@ def test_importing_the_package_pulls_in_no_connector_library():
         "before={m.split('.')[0] for m in sys.modules};"
         "import exmergo_dex_core;"
         "libs={'google','snowflake','databricks','psycopg','redshift_connector',"
-        "'clickhouse_connect','sklearn','httpx','metricflow','duckdb','sqlglot'};"
+        "'clickhouse_connect','trino','sklearn','httpx','metricflow','duckdb',"
+        "'sqlglot'};"
         "print(sorted(({m.split('.')[0] for m in sys.modules} - before) & libs))"
     )
     out = subprocess.run(  # noqa: S603  (this interpreter, a literal probe)
         [sys.executable, "-c", probe], capture_output=True, text=True, check=True
     )
     assert out.stdout.strip() == "[]", out.stdout
+
+
+@pytest.mark.parametrize(
+    ("connector", "target", "expected"),
+    [
+        (
+            "snowflake",
+            {
+                "databases": ["SHOP.PUBLIC"],
+                "dev_database": "SHOP",
+                "dev_schema": "DBT_DEV",
+            },
+            "SHOP.DBT_DEV",
+        ),
+        (
+            "snowflake",
+            {"databases": ["SHOP"], "dev_database": "SHOP", "dev_schema": "DBT_DEV"},
+            None,
+        ),
+        ("snowflake", {"dev_database": "SHOP", "dev_schema": "DBT_DEV"}, None),
+        ("postgres", {"schemas": ["public"], "dev_schema": "dbt_dev"}, "dbt_dev"),
+        ("postgres", {"schemas": ["public"]}, None),
+        ("duckdb", {"path": "x.duckdb"}, None),
+    ],
+)
+def test_the_dev_namespace_a_plain_read_cannot_reach(connector, target, expected):
+    """#893: the namespace a drafting hint must name `--target dev` for is the
+    dev one the committed allowlist does not reach; an empty allowlist reads
+    everything, and DuckDB has no namespace to be outside of."""
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.connect import dev_namespace_outside_allowlist
+
+    config = DexConfig.model_validate({"connector": connector, connector: target})
+    assert (
+        dev_namespace_outside_allowlist(connector, getattr(config, connector))
+        == expected
+    )
+
+
+def test_a_narrowing_scope_hides_the_dev_namespace_the_allowlist_reaches():
+    """A `--scope` that narrows past the dev namespace leaves a plain profile
+    unable to find a dev-only build, so the hint must name `--target dev`."""
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.connect import dev_namespace_outside_allowlist
+
+    config = DexConfig.model_validate(
+        {
+            "connector": "snowflake",
+            "snowflake": {
+                "databases": ["SHOP"],
+                "dev_database": "SHOP",
+                "dev_schema": "DBT_DEV",
+            },
+        }
+    )
+    assert dev_namespace_outside_allowlist("snowflake", config.snowflake) is None
+    assert (
+        dev_namespace_outside_allowlist("snowflake", config.snowflake, ["SHOP.PUBLIC"])
+        == "SHOP.DBT_DEV"
+    )

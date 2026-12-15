@@ -73,7 +73,7 @@ paths provably free:
   `explore query`, relationship verification probes, DESCRIBE DETAIL size
   probes, and `transform build`.
 
-`explore query` and `explore cluster` profile an object they name that this connection has but the `.dex/` cache cannot adjudicate. That scan is billed, and it is priced into the same handshake as the statements rather than added afterward, so the estimate you confirm is the whole cost. A call carrying several statements is quoted once for all of them, itemized per statement, and an object two of them share is scanned once rather than twice. Resolving which objects need it stays free: it is object listing and column metadata, the same reads the inventory uses. Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
+`explore query` and `explore cluster` bill an auto-profile of an object this connection has that the `.dex/` cache cannot adjudicate, priced into the same handshake as the statements: see [`cost-controls.md`](cost-controls.md). Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
 
 Budgets (`budget.ceiling`, `--budget`, `budget.session_ceiling`) are
 warehouse-seconds: the number you budget is the number the server enforces.
@@ -96,21 +96,33 @@ prices `transform build`: each compiled model, snapshot, and test is estimated
 and summed into the build's upfront cost, labeled `estimate_quality: "low"`
 like any other Databricks estimate.
 
-`transform build --verify` prices its row counts into the same estimate as the
-build itself, as a `(row counts)` entry in the per-table breakdown, so one
-`--budget` covers both phases. Only a relation the warehouse keeps no row count
-for costs anything, which is any view (dbt's default materialization); a table's
-count is free metadata, and a verdict resting on it is reported `exact: false`
-to say so. On a cold dev target the counts cannot be priced before the build has
-written the relations, so a note says so and they are priced again afterwards as
-a phase drawn against the reservation the build is already holding. A phase that
-does not fit returns `ok` with the counts in `data.offer`, never
-`needs_confirmation` for a build that has already run and billed.
+`transform build --verify` costs only where the warehouse keeps no row
+count, so a table's count is free metadata; how the counts are priced into
+the build's own estimate is in
+[`cost-controls.md`](cost-controls.md).
 
-`--verify` also folds `databricks.dev_schema` into its read scope for the length of that one
-command, because dbt writes the relations it is judging there and that namespace
-is refused as a source everywhere else. The widening shows in the envelope's
-`connection.target`; nothing is written back to `.dex/config.yml`.
+`transform test --mutate` prices its whole batch as one number and confirms it
+once, then runs one dbt invocation per mutant. Nothing is materialized: a mutant
+builds as an ephemeral model, so the dev namespace holds exactly the relations it
+held before. A budget that runs out partway stops the run, and the remaining
+mutants are reported `not_run` rather than the budget being exceeded. Survivors
+are not yet compared with the model on the dev data on this connector, so each
+reports `equivalence.status: not_checked` with the reason, and nothing is
+priced or run for it.
+
+With `--downstream`, the tests of the models that read the mutated one run
+against each mutant too, routed through those models as ephemeral, so nothing
+is materialized there either. It is opt-in here because each downstream test
+recomputes the chain beneath it, and it is priced into the same single estimate:
+each mutant's line grows by the downstream tests it will run.
+
+
+`--verify` also reads the dev schema (`databricks.dev_catalog` /
+`databricks.dev_schema`) for the length of that one command, because dbt writes
+the relations it is judging there and that schema is refused as a source
+everywhere else. The schema need not exist yet: dbt creates it on a first
+build, and dex lists it after dbt has run. How that read is bounded is under
+**Read scope** in [`command-contract.md`](command-contract.md).
 
 
 **The budget is hard-enforced regardless of estimate quality.** Before every
@@ -118,15 +130,11 @@ billed statement the session's `STATEMENT_TIMEOUT` is set to the remaining
 budget, so a weak floor cannot overrun the ceiling: Databricks kills the
 statement and dex reports the over-ceiling refusal. Actual spend is
 wall-clock seconds per statement (including any wake the statement caused),
-recorded to `.dex/spend.jsonl` as `billed_seconds` and summed into the daily
-session ceiling. Connections identify themselves with a `dex` user-agent for
+recorded as `billed_seconds` in the ledger. Connections identify themselves with a `dex` user-agent for
 attribution.
 
-The handshake is the same strict two-step as every billed connector: a
-scanning command without `--confirm` returns `needs_confirmation` carrying
-the seconds estimate (per table where relevant) and its DBU translation;
-re-issue with `--confirm --budget <seconds>`. Nothing executes unconfirmed or
-without a ceiling, and an estimate over the ceiling is refused outright.
+The estimate carries its DBU translation; the handshake itself is in
+[`cost-controls.md`](cost-controls.md).
 
 ## Read-only, enforced in depth
 

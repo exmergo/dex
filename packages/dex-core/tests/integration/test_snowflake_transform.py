@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -15,8 +16,12 @@ import yaml
 
 from .conftest import (
     SF_MAX_SECONDS,
+    assert_downstream_run,
+    assert_generated_test_parity,
     assert_ok,
     assert_unpivot_build,
+    beside_parity,
+    downstream_probe_edits,
     unpivot_fixture_edits,
 )
 from .test_snowflake_connect import run_cli, seed_repo
@@ -125,8 +130,18 @@ def test_init_plan_apply_build_into_the_scratch_database(
     assert built["status"] == "ok"
     statuses = {n["name"]: n["status"] for n in built["data"]["nodes"]}
     assert statuses.get(MODEL_NAME) == "success"
-    # Warehouse time is accounted: the compute-time build records seconds.
-    assert built["data"]["spend"]["seconds_billed"] >= 0
+    # Warehouse time is accounted, and as uptime: a build that left the
+    # warehouse idle owes at least its AUTO_SUSPEND tail, whatever dbt's
+    # statements took, and one that resumed it at least the 60-second minimum.
+    seconds = built["data"]["spend"]["seconds_billed"]
+    assert seconds >= 0
+    uptime = [w for w in built["warnings"] if "no statement reported" in w]
+    assert uptime, built["warnings"]
+    tail = re.search(r"its (\d+)-second AUTO_SUSPEND tail is charged", uptime[0])
+    if tail:
+        assert seconds >= int(tail.group(1))
+    if "This command resumed" in uptime[0]:
+        assert seconds >= 60
 
     # The relation exists exactly where the dev target points, then
     # best-effort cleanup; the transient database is the backstop.
@@ -150,6 +165,81 @@ def test_init_plan_apply_build_into_the_scratch_database(
         relation = f'"{sf_scratch_database}"."DBT_DEV"."{MODEL_NAME.upper()}"'
         cursor.execute(f"DROP VIEW IF EXISTS {relation}")
     finally:
+        conn.close()
+
+
+def test_a_first_verified_build_judges_the_dev_schema_it_creates(
+    tmp_path: Path, capsys, sf_scratch_database, sf_warehouse, sf_connection_name
+):
+    """The dev schema does not exist until this build creates it, so the sweep
+    has to resolve and list it after dbt has written, not while pricing."""
+
+    import uuid
+
+    import snowflake.connector
+
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.connect import resolve_snowflake_connection
+
+    root = str(tmp_path)
+    dev_schema = f"DBT_DEV_{uuid.uuid4().hex[:8].upper()}"
+    seed_repo(
+        tmp_path,
+        sf_scratch_database,
+        sf_warehouse,
+        sf_connection_name,
+        dev_schema=dev_schema,
+    )
+    params, _method = resolve_snowflake_connection(
+        SnowflakeTarget(connection_name=sf_connection_name), os.environ, tmp_path
+    )
+    conn = snowflake.connector.connect(**params)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"SHOW SCHEMAS LIKE '{dev_schema}' IN DATABASE \"{sf_scratch_database}\""
+        )
+        assert not cursor.fetchall(), "the dev schema must not exist before the build"
+
+        rc, envelope = run_cli(
+            ["--repo-root", root, "transform", "init", "analytics"], capsys
+        )
+        assert_ok(rc, envelope)
+        model = tmp_path / "analytics" / "models" / "marts" / "dim_nation.sql"
+        model.parent.mkdir(parents=True, exist_ok=True)
+        model.write_text(
+            "{{ config(materialized='table') }}\n"
+            "select n_nationkey, n_name from SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.NATION\n",
+            encoding="utf-8",
+        )
+
+        rc, built = run_cli(
+            [
+                "--repo-root",
+                root,
+                "transform",
+                "build",
+                "--verify",
+                "--confirm",
+                "--budget",
+                str(SF_MAX_SECONDS * 10),  # a dbt build resumes the warehouse
+            ],
+            capsys,
+        )
+        assert rc == 0, built
+        assert built["status"] == "ok"
+        verification = built["data"]["verification"]
+        assert verification["ran"] is True
+        assert verification["scope"] == ["dim_nation"]
+        assert "row_population" not in verification["suppressed"], verification
+        assert (
+            f"{sf_scratch_database}.{dev_schema}"
+            in (built["connection"]["target"]["databases"])
+        )
+    finally:
+        conn.cursor().execute(
+            f'DROP SCHEMA IF EXISTS "{sf_scratch_database}"."{dev_schema}" CASCADE'
+        )
         conn.close()
 
 
@@ -280,3 +370,248 @@ def test_config_drift_from_the_rendered_profile_is_refused(
     assert "DEX_RETARGETED_ELSEWHERE" in error
     assert sf_scratch_database in error
     assert "disagree about the dev target" in error
+
+
+def test_mutation_coverage_prices_in_seconds_and_materializes_nothing(
+    tmp_path: Path, capsys, sf_scratch_database, sf_warehouse, sf_connection_name
+):
+    """The compute-time half of the cost contract, and the isolation guarantee.
+
+    Snowflake prices the batch in warehouse-seconds from a heuristic rather than
+    a dry run, so what matters here is that one estimate covers every mutant and
+    that the confirmed run settles seconds against the same command. The dev
+    schema is checked before and after: an ephemeral mutant creates no object,
+    so a run that left one behind would be writing where dex promised not to.
+    """
+
+    root = str(tmp_path)
+    seed_repo(tmp_path, sf_scratch_database, sf_warehouse, sf_connection_name)
+
+    rc, envelope = run_cli(
+        ["--repo-root", root, "transform", "init", "analytics"], capsys
+    )
+    assert_ok(rc, envelope)
+
+    model = "dex_mutation_probe"
+    edits_file = tmp_path / "edits.json"
+    edits_file.write_text(
+        json.dumps(
+            {
+                "edits": [
+                    {
+                        "path": f"models/staging/{model}.sql",
+                        "kind": "model_sql",
+                        "content": (
+                            "select column1 as id, column2 as amount\n"
+                            "from values (1, 10), (2, 200)\n"
+                            "where column2 > 5\n"
+                        ),
+                    },
+                    {
+                        "path": "models/staging/schema.yml",
+                        "kind": "schema_yml",
+                        "content": (
+                            "version: 2\n"
+                            "models:\n"
+                            f"  - name: {model}\n"
+                            "    columns:\n"
+                            "      - name: id\n"
+                            "        data_tests: [not_null, unique]\n"
+                        ),
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, planned = run_cli(
+        [
+            "--repo-root",
+            root,
+            "transform",
+            "plan",
+            "mutation probe",
+            "--edits-file",
+            str(edits_file),
+        ],
+        capsys,
+    )
+    assert rc == 0, planned
+    rc, applied = run_cli(["--repo-root", root, "transform", "apply"], capsys)
+    assert rc == 0, applied
+
+    import snowflake.connector
+
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.connect import resolve_snowflake_connection
+
+    params, _method = resolve_snowflake_connection(
+        SnowflakeTarget(connection_name=sf_connection_name), os.environ, tmp_path
+    )
+    conn = snowflake.connector.connect(**params)
+
+    def objects() -> set:
+        cursor = conn.cursor()
+        cursor.execute(f'SHOW OBJECTS IN SCHEMA "{sf_scratch_database}"."DBT_DEV"')
+        return beside_parity(row[1] for row in cursor.fetchall())
+
+    try:
+        before = objects()
+
+        rc, unconfirmed = run_cli(
+            ["--repo-root", root, "transform", "test", "--mutate", model], capsys
+        )
+        assert unconfirmed["status"] == "needs_confirmation", unconfirmed
+        assert unconfirmed["cost"]["paradigm"] == "compute_time"
+        assert unconfirmed["cost"]["estimate"] is not None
+
+        rc, measured = run_cli(
+            [
+                "--repo-root",
+                root,
+                "transform",
+                "test",
+                "--mutate",
+                model,
+                "--max-mutants",
+                "2",
+                "--confirm",
+                "--budget",
+                str(SF_MAX_SECONDS * 10),
+            ],
+            capsys,
+        )
+        assert rc == 0, measured
+        assert measured["status"] == "ok"
+        data = measured["data"]
+        assert data["counts"]["generated"] == 2
+        assert data["spend"]["seconds_billed"] >= 0
+
+        # Asked for, the equivalence check goes into the same single estimate,
+        # in seconds, and the confirmed run labels the survivor.
+        equivalence_run = [
+            "--repo-root",
+            root,
+            "transform",
+            "test",
+            "--mutate",
+            model,
+            "--max-mutants",
+            "1",
+            "--check-equivalence",
+        ]
+        rc, unconfirmed = run_cli(equivalence_run, capsys)
+        assert unconfirmed["status"] == "needs_confirmation", unconfirmed
+        assert unconfirmed["cost"]["paradigm"] == "compute_time"
+        lines = unconfirmed["data"].get("per_table_seconds") or {}
+        assert "(equivalence self-check)" in lines, lines
+        assert "(equivalence checks, if every mutant survives)" in lines, lines
+
+        rc, labelled = run_cli(
+            [*equivalence_run, "--confirm", "--budget", str(SF_MAX_SECONDS * 10)],
+            capsys,
+        )
+        assert rc == 0, labelled
+        data = labelled["data"]
+        assert data["equivalence"]["self_check"] == "reproducible", data
+        survivor = data["mutants"][0]
+        # The amounts are 10 and 200, so no row sits on the boundary at 5.
+        assert survivor["operator"] == "comparison"
+        assert survivor["equivalence"]["status"] == "equivalent", survivor
+        assert survivor["equivalence"]["baseline_rows"] == 2
+        assert data["spend"]["seconds_billed"] >= 0
+
+        assert objects() == before
+    finally:
+        cursor = conn.cursor()
+        cursor.execute(
+            f'DROP VIEW IF EXISTS "{sf_scratch_database}"."DBT_DEV"."{model.upper()}"'
+        )
+        conn.close()
+
+
+def test_mutation_downstream_tests_catch_what_the_models_own_miss_live(
+    tmp_path: Path, capsys, sf_scratch_database, sf_warehouse, sf_connection_name
+):
+    """transform test --mutate --downstream (#648) on Snowflake: opt-in, priced
+    in warehouse-seconds into the one estimate, and the mart's count test
+    catches the dropped filter. The dev schema gains no object."""
+
+    root = str(tmp_path)
+    seed_repo(tmp_path, sf_scratch_database, sf_warehouse, sf_connection_name)
+    rc, envelope = run_cli(
+        ["--repo-root", root, "transform", "init", "analytics"], capsys
+    )
+    assert_ok(rc, envelope)
+    edits_file = tmp_path / "edits.json"
+    edits_file.write_text(
+        json.dumps(
+            downstream_probe_edits(
+                "select column1 as id, column2 as amount "
+                "from values (1, 10), (2, 200), (3, 1)"
+            )
+        ),
+        encoding="utf-8",
+    )
+    rc, planned = run_cli(
+        [
+            "--repo-root",
+            root,
+            "transform",
+            "plan",
+            "downstream mutation probe",
+            "--edits-file",
+            str(edits_file),
+        ],
+        capsys,
+    )
+    assert rc == 0, planned
+    rc, applied = run_cli(["--repo-root", root, "transform", "apply"], capsys)
+    assert rc == 0, applied
+
+    import snowflake.connector
+
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.connect import resolve_snowflake_connection
+
+    params, _method = resolve_snowflake_connection(
+        SnowflakeTarget(connection_name=sf_connection_name), os.environ, tmp_path
+    )
+    conn = snowflake.connector.connect(**params)
+
+    def objects() -> set:
+        # Every namespace this project's dbt can write: the dev schema and the
+        # schemas dbt derives from it (`DBT_DEV_<name>`, a package's or a
+        # folder's `+schema`). The rest of the database is other suites' scratch,
+        # which CI's other groups create and drop while this one runs
+        # (tests/integration_groups.py).
+        cursor = conn.cursor()
+        cursor.execute(f'SHOW OBJECTS IN DATABASE "{sf_scratch_database}"')
+        return beside_parity(
+            (row[4], row[1])
+            for row in cursor.fetchall()
+            if row[4] == "DBT_DEV" or row[4].startswith("DBT_DEV_")
+        )
+
+    try:
+        before = objects()
+        assert_downstream_run(run_cli, capsys, root, SF_MAX_SECONDS * 10)
+        assert objects() == before
+    finally:
+        conn.close()
+
+
+def test_generated_tests_agree_with_maintain_verify_live(
+    tmp_path: Path, capsys, sf_scratch_database, sf_warehouse, sf_connection_name
+):
+    """The generated-test parity harness (#1450, #1451) on Snowflake: each generated
+    test and `maintain verify` agree on a violating and a clean fixture."""
+    seed_repo(tmp_path, sf_scratch_database, sf_warehouse, sf_connection_name)
+    rc, envelope = run_cli(
+        ["--repo-root", str(tmp_path), "transform", "init", "analytics"], capsys
+    )
+    assert_ok(rc, envelope)
+    # The scratch database is transient; its tables go with it.
+    assert_generated_test_parity(
+        run_cli, capsys, tmp_path, connector="snowflake", budget=SF_MAX_SECONDS * 64
+    )

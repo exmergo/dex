@@ -36,11 +36,13 @@ its filesystem at all can supply the connection instead; see ``connection=`` and
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import functools
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import command_args, connect
+from .adapters.base import scope_within
 from .config import (
     CacheConfig,
     DexConfig,
@@ -51,10 +53,32 @@ from .config import (
 from .connect import ConnectionSource, SemanticSource
 from .envelope import Connection, Paradigm
 from .errors import RepoRootRequiredError, StoreRequiredError
-from .results import ConnectResult
-from .storage import ExploreStore, MemoryStore, Store, StoreContext, build_store
+from .results import ConnectResult, Result
+from .session_cap import (
+    SessionCeilingCap,
+    format_magnitude,
+    moot_write_warning,
+    parse_session_ceiling_cap,
+)
+from .storage import (
+    ExploreStore,
+    MemoryStore,
+    Store,
+    StoreContext,
+    build_store,
+    lock_scope_of,
+)
+from .values_free import (
+    ResultMode,
+    ValuesFreeCode,
+    ValuesFreeError,
+    call_withholding,
+    parse_result_mode,
+)
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from .adapters.base import Adapter
     from .adapters.project import (
         EditableProject,
@@ -66,6 +90,7 @@ if TYPE_CHECKING:
         ClusterResult,
         DiagramResult,
         InventoryResult,
+        LineageResult,
         MapResult,
         ProfileResult,
         QueryBatchResult,
@@ -75,32 +100,48 @@ if TYPE_CHECKING:
         SemanticQueryResult,
         SemanticValuesResult,
     )
+    from .graph_check import GraphCheckResult
+    from .maintain.diagnosis_codes import DiagnoseCodesResult
+    from .maintain.incident_sources import ExtraSource
     from .maintain.results import (
+        CoverageResult,
+        DiagnoseResult,
         DriftResult,
+        IncidentsResult,
         ReconcileResult,
         SnapshotResult,
         VerifyResult,
     )
+    from .maintain.verify_codes import VerifyCheckCodes
+    from .onboarding import SetupResult
+    from .orchestration_observe import ObservedSource, ProbeReading
     from .references import ReferencesResult
     from .semantic_source import SemanticCatalogSource
+    from .transform.orchestration_eject import EjectResult
     from .transform.plans import PlanEdit
     from .transform.results import (
         ApplyResult,
+        BridgeResult,
         BuildResult,
         ClassificationResult,
+        DeclareResult,
         DepsResult,
         GroundingResult,
         InitResult,
         MacroListResult,
         MacroResult,
+        MutationCoverageResult,
         PlacementResult,
         PlanExportResult,
         PlanListResult,
         PlanResult,
         PreflightResult,
         PropagationResult,
+        RefactorComparisonResult,
+        RepairResult,
     )
     from .transform.semantic import DefinitionEdit
+    from .verify_claims import Cadence, VerifyClaim
 
 
 class DexEngine:
@@ -161,6 +202,27 @@ class DexEngine:
     to a call, for the same reason the cache does: it is part of what this
     principal may see, and changing it is a different visibility posture, so it
     deserves a different engine.
+
+    ``result_mode="values_free"`` is the same kind of posture, for a host whose
+    model may see no value read from a table (#591; see :mod:`.values_free`). It
+    pins the engine: every call runs in the mode, a call that asks for
+    ``result_mode="full"`` is refused, and a method that was not reviewed for the
+    mode refuses before it opens anything. A full engine lets one call opt in
+    with ``result_mode="values_free"``. It is never read from ``config``.
+
+    ``session_ceiling_cap`` is a host's bound on the day's cumulative spend
+    (#787; see :mod:`.session_cap`), in the connector paradigm's unit. The
+    ceiling in force becomes the lower of it and ``budget.session_ceiling``, so
+    nothing the repository says, no ``session_ceiling`` or
+    ``decline_session_ceiling`` answer, and no config write lifts spend above
+    it. Like ``result_mode`` it is never read from ``config``, and every result
+    reports it as ``session_ceiling_cap``.
+
+    Neither is read from the environment either: the engine never reads
+    ``DEX_RESULT_MODE`` or ``DEX_SESSION_CEILING_CAP``. Those two variables are
+    the ``dex`` CLI's, which passes them in here. A library caller pins both by
+    passing them, as a Dagster code location's component does for its own
+    engine (:mod:`.dagster.component`).
     """
 
     def __init__(
@@ -181,6 +243,8 @@ class DexEngine:
         connection: ConnectionSource | None = None,
         semantic_source: SemanticSource | None = None,
         project_format: ExploreProject | None = None,
+        result_mode: ResultMode | str = ResultMode.FULL,
+        session_ceiling_cap: float | SessionCeilingCap | None = None,
     ) -> None:
         # Two config attributes, deliberately. `config` is what commands read and
         # is always a real object; `_declared` records whether one was actually
@@ -212,6 +276,11 @@ class DexEngine:
         # read authenticates with, and a deployment may well use one and not the
         # other. Read once per semantic command, never held.
         self.semantic_source = semantic_source
+        # The values-free mode (#591), held by the engine because the host that
+        # built it is the only party that may choose it: an engine built in the
+        # mode is pinned to it, and nothing a call or the repository says can
+        # take it back out. Never read from `config`, which an agent may write.
+        self.result_mode: ResultMode = parse_result_mode(result_mode) or ResultMode.FULL
         # Session defaults for the confirm handshake. Per-call arguments override
         # them; a confirmed engine confirms every call it makes, which is the
         # reason to prefer confirming the call.
@@ -222,7 +291,23 @@ class DexEngine:
         # `connection_warnings` is: a write must never be something a caller
         # discovers later in `git status`.
         self.config_diffs: list[dict[str, Any]] = []
+        # The host's cap on the daily ceiling (#787), parsed before the budget
+        # decision below so a moot answer can be warned about, and applied after
+        # it, because that decision replaces `config.budget` wholesale.
+        self.session_ceiling_cap: SessionCeilingCap | None = parse_session_ceiling_cap(
+            session_ceiling_cap, source="host"
+        )
+        # What the cap made of a write this engine performed, phrased for an
+        # envelope; read back into every one, as `config_diffs` is.
+        self.budget_warnings: list[str] = []
+        self._emitted_config_diffs: int = 0
+        self._emitted_budget_warnings: int = 0
+        self._emitted_connection_warnings: int = 0
         self._adapter_instance: Adapter | None = None
+        self._last_spend: dict[str, Any] | None = None
+        # The dev namespace the last command's adapter was told to read, kept
+        # only so provenance can show it; `_adapter` is what sets and clears it.
+        self._dev_target_read: str | None = None
         # The project seam, in its two shapes. `_project_format` is an instance a
         # host handed us and always wins; `_project_factory` is what a configured
         # name resolved to, called fresh per command. See `project_format()` for
@@ -236,6 +321,8 @@ class DexEngine:
         # Last, so it amends a config that is fully assembled. It is the one
         # thing here that writes: see `_record_budget_decision`.
         self._record_budget_decision(session_ceiling, decline_session_ceiling)
+        if self.session_ceiling_cap is not None:
+            self.config = self.config.with_session_ceiling_cap(self.session_ceiling_cap)
 
     @classmethod
     def from_repo(
@@ -299,6 +386,26 @@ class DexEngine:
             )
         return engine
 
+    # --- the values-free mode -------------------------------------------------
+
+    def resolve_result_mode(
+        self, requested: ResultMode | str | None = None
+    ) -> ResultMode:
+        """The mode one call runs in: what it asked for, within what the engine allows.
+
+        An engine built in values-free mode is pinned, so a call asking for full
+        results is refused rather than quietly granted or quietly downgraded: a
+        host that pinned the mode and sees a full result has a bug it needs to
+        hear about. A full engine lets a call opt in.
+        """
+
+        call = parse_result_mode(requested)
+        if self.result_mode is ResultMode.VALUES_FREE:
+            if call is ResultMode.FULL:
+                raise ValuesFreeError(ValuesFreeCode.RESULT_MODE_PINNED)
+            return ResultMode.VALUES_FREE
+        return call or ResultMode.FULL
+
     # --- the single adapter funnel ------------------------------------------
 
     def _adapter(
@@ -307,6 +414,7 @@ class DexEngine:
         *,
         budget: float | None = None,
         confirmed: bool | None = None,
+        reads_dev_target: bool = False,
     ) -> Adapter:
         """The open adapter, opening it on first use. The only opener in the tree.
 
@@ -330,11 +438,28 @@ class DexEngine:
         A rebuild settles the outgoing gate first. It has normally settled
         itself already, on its own way out; this covers the command that raised
         past that point, so the headroom it booked is released by the next
-        command rather than held until the UTC rollover.
+        command rather than held until the UTC rollover, and what the warehouse
+        billed it beyond its statements (Snowflake's resume minimum and idle
+        tail) is booked before the next command's gate starts afresh.
+
+        ``reads_dev_target`` is per call for the same reason the gate is. A
+        verified build judges the relations dbt writes into the dev namespace,
+        which every other command refuses as a source so exploration never
+        mistakes a built model for a source table. Reading it is not a
+        visibility choice the principal made, which is what ``scopes`` is and
+        why that one belongs to the engine: it is dex reading its own output
+        for one command, and the next command on a held engine must not
+        inherit it. Nor is it a ``--scope``, which may only narrow a committed
+        allowlist because that allowlist is a cost boundary; the spend the dev
+        namespace attracts is still bound by the budget and the handshake. It
+        is handed to the adapter rather than folded into ``config``, so the
+        committed entries keep their own rules (one that names nothing is still
+        refused) and the dev namespace keeps its (absent until dbt creates it).
         """
 
         budget = self.budget if budget is None else budget
         confirmed = self.confirmed if confirmed is None else confirmed
+        self._last_spend = None
 
         if self._adapter_instance is None:
             # Resolved first, as its own statement: it may auto-detect a
@@ -356,20 +481,37 @@ class DexEngine:
                 command=command,
                 connection=self.connection,
             )
-            return self._adapter_instance
+            adapter = self._adapter_instance
+            if getattr(self, "_mirror_of", None):
+                # The mirror holds the data as of its last refresh; a profile
+                # taken on it is dated so (explore/profile.py).
+                adapter.data_as_of = self._mirror_as_of
+        else:
+            adapter = self._adapter_instance
+            outgoing = command_args.cost_gate(adapter)
+            if outgoing is not None:
+                outgoing.settle()
+                adapter.cost_gate = connect.new_cost_gate(
+                    adapter.name,
+                    self.config,
+                    self.store,
+                    budget=budget,
+                    confirmed=confirmed,
+                    command=command,
+                )
 
-        adapter = self._adapter_instance
-        outgoing = command_args.cost_gate(adapter)
-        if outgoing is not None:
-            outgoing.settle()
-            adapter.cost_gate = connect.new_cost_gate(
-                adapter.name,
-                self.config,
-                self.store,
-                budget=budget,
-                confirmed=confirmed,
-                command=command,
-            )
+        # After opening, because nothing resolves a scope at open time, and on
+        # every call, so a command that does not ask clears what the last one
+        # set. An adapter without the method reads no namespace to begin with.
+        read_dev_target = getattr(adapter, "read_dev_target", None)
+        entry = None
+        if read_dev_target is not None:
+            if reads_dev_target:
+                entry = connect.dev_target_scope(
+                    adapter.name, getattr(self.config, adapter.name, None)
+                )
+            read_dev_target(entry)
+        self._dev_target_read = entry
         return adapter
 
     def _record_budget_decision(
@@ -400,8 +542,21 @@ class DexEngine:
         if session_ceiling is None and not declined:
             return
         root = self.require_repo_root("recording a cumulative spend ceiling")
+        before = self.config.budget.session_ceiling
         config, diff = record_session_ceiling_decision(
             root, session_ceiling=session_ceiling, declined=declined
+        )
+        self.budget_warnings.extend(
+            moot_write_warning(
+                self.session_ceiling_cap,
+                before=before,
+                after=config.budget.session_ceiling,
+                what=(
+                    "--no-session-ceiling"
+                    if declined
+                    else f"--session-ceiling {format_magnitude(session_ceiling)}"
+                ),
+            )
         )
         # The budget alone, not the whole re-read config: this run may hold
         # overrides (an injected config, `--connector`) that the file does not,
@@ -543,6 +698,8 @@ class DexEngine:
                 t and (t.workgroup or t.cluster_identifier or t.host or t.dbname)
             ),
             "clickhouse": lambda t: bool(t and (t.host or t.database)),
+            "trino": lambda t: bool(t and t.host),
+            "motherduck": lambda t: bool(t and t.database),
         }
         target = getattr(self.config, connector, None)
         if configured.get(connector, lambda _t: False)(target):
@@ -578,6 +735,15 @@ class DexEngine:
                 if value is not None and value != [] and value != ""
             }
 
+        def shown(allowlist: list[str] | None) -> list[str] | None:
+            # The scope this command read, which for a verified build includes
+            # the dev namespace it judged. Not added to an empty allowlist, which
+            # already means everything, nor twice to one that covers it.
+            dev = self._dev_target_read
+            if not allowlist or not dev or scope_within(dev, allowlist):
+                return allowlist
+            return [*allowlist, dev]
+
         if connector == "duckdb":
             path = getattr(adapter, "path", None) or self.path
             if path is None and configured is not None:
@@ -587,38 +753,44 @@ class DexEngine:
                     if raw.is_absolute() or self.repo_root is None
                     else Path(self.repo_root) / raw
                 )
-            if path is not None:
+            if path is not None and not str(path).strip().lower().startswith(
+                ("md:", "motherduck:")
+            ):
+                # A MotherDuck spelling is refused before it opens (#822); shown
+                # as typed rather than resolved into a local path it never was.
                 path = str(Path(path).resolve())
-            return compact(path=path)
+            return compact(path=path, mirror_of=getattr(self, "_mirror_of", None))
         if connector == "bigquery":
             return compact(
                 project=getattr(adapter, "project", None)
                 or self.project
                 or getattr(configured, "project", None),
-                datasets=self.datasets
-                or self.scopes
-                or getattr(configured, "datasets", None),
+                datasets=shown(
+                    self.datasets
+                    or self.scopes
+                    or getattr(configured, "datasets", None)
+                ),
             )
         if connector == "snowflake":
             return compact(
                 account=getattr(adapter, "account", None)
                 or getattr(configured, "account", None),
                 warehouse=getattr(configured, "warehouse", None),
-                databases=self.scopes or getattr(configured, "databases", None),
+                databases=shown(self.scopes or getattr(configured, "databases", None)),
             )
         if connector == "databricks":
             return compact(
                 host=getattr(adapter, "host", None)
                 or getattr(configured, "host", None),
                 warehouse=getattr(configured, "warehouse", None),
-                catalogs=self.scopes or getattr(configured, "catalogs", None),
+                catalogs=shown(self.scopes or getattr(configured, "catalogs", None)),
             )
         if connector in {"postgres", "redshift"}:
             return compact(
                 host=getattr(configured, "host", None),
                 database=getattr(adapter, "_database", None)
                 or getattr(configured, "dbname", None),
-                schemas=self.scopes or getattr(configured, "schemas", None),
+                schemas=shown(self.scopes or getattr(configured, "schemas", None)),
                 workgroup=getattr(configured, "workgroup", None),
                 cluster=getattr(configured, "cluster_identifier", None),
             )
@@ -627,7 +799,23 @@ class DexEngine:
                 host=getattr(configured, "host", None),
                 database=getattr(adapter, "_database", None)
                 or getattr(configured, "database", None),
-                databases=self.scopes or getattr(configured, "databases", None),
+                databases=shown(self.scopes or getattr(configured, "databases", None)),
+            )
+        if connector == "trino":
+            # The adapter's host is the bare hostname discovery resolved, never
+            # the URL it may have come from, which can carry a password.
+            return compact(
+                host=getattr(adapter, "host", None)
+                or getattr(configured, "host", None),
+                catalogs=shown(self.scopes or getattr(configured, "catalogs", None)),
+            )
+        if connector == "motherduck":
+            # The database and schemas only, never the md: connection string,
+            # which is where a token would sit if one were ever put there.
+            return compact(
+                database=getattr(configured, "database", None),
+                schemas=shown(self.scopes or getattr(configured, "schemas", None)),
+                instance=getattr(configured, "instance", None),
             )
         return {}
 
@@ -643,6 +831,16 @@ class DexEngine:
 
         from .guards.cost_guard import spend_field
 
+        spend = self._last_spend
+        if spend is not None:
+            if spend.get("unknown_settlement") or spend.get("settled") is False:
+                return spend
+            paradigm = self.paradigm
+            field = spend_field(paradigm) if paradigm is not None else None
+            if field is not None and not spend.get(field):
+                return None
+            return spend
+
         adapter = self._adapter_instance
         gate = None if adapter is None else command_args.cost_gate(adapter)
         if adapter is None or gate is None:
@@ -652,7 +850,11 @@ class DexEngine:
         # first statement is free, and a spend block of zeroes on it would read
         # as a claim about money where the honest answer is silence. The day's
         # cumulative total rides along only when this command contributed to it.
-        if not spend or not spend.get(spend_field(gate.paradigm)):
+        if not spend:
+            return None
+        if spend.get("unknown_settlement") or spend.get("settled") is False:
+            return spend
+        if not spend.get(spend_field(gate.paradigm)):
             return None
         return spend
 
@@ -769,6 +971,7 @@ class DexEngine:
                 repo_root=self.repo_root,
                 connector=self.connector or self.config.connector,
                 options=options,
+                deployment=getattr(self.config.semantic, "deployment", None),
             ),
         )
 
@@ -891,7 +1094,9 @@ class DexEngine:
 
     # --- connect --------------------------------------------------------------
 
-    def connect_test(self) -> ConnectResult:
+    def connect_test(
+        self, *, result_mode: ResultMode | str | None = None
+    ) -> ConnectResult:
         """Open the connection and report what this connector can do.
 
         Free on every connector, and the first thing worth running against a new
@@ -899,11 +1104,93 @@ class DexEngine:
         that will govern everything after it.
         """
 
-        adapter = self._adapter("connect test")
-        return ConnectResult(
-            capabilities=adapter.capabilities(),
-            cost=command_args.preflight_cost(adapter),
-        )
+        mode = self.resolve_result_mode(result_mode)
+
+        def run() -> ConnectResult:
+            adapter = self._adapter("connect test")
+            scope = lock_scope_of(self.store)
+            return ConnectResult(
+                capabilities=adapter.capabilities(),
+                cost=command_args.preflight_cost(adapter),
+                result_mode=mode,
+                lock_scope=scope.value if scope is not None else None,
+            )
+
+        return call_withholding(mode, run)
+
+    def mirror(self, *, attach_target: str | None = None) -> Any:
+        """Create or refresh the local DuckDB mirror of the configured
+        MotherDuck database (#1793). Priced and confirmed like any billed
+        command; refused in values-free mode, which it was not reviewed for.
+        ``attach_target`` replaces ``md:<database>`` and exists for tests."""
+
+        from .mirror.commands import run_mirror
+        from .values_free import require_allowed
+
+        # A held connection may be reading the mirror this replaces; closing it
+        # first lets the rename land (Windows refuses a file held open) and the
+        # next command reopen the refreshed file rather than the old one. Done
+        # before any refusal, so neither a refusal nor a failure here can report
+        # an earlier command's spend as its own.
+        self.close()
+        self._last_spend = None
+        require_allowed(self.result_mode, "mirror")
+        return run_mirror(self, attach_target=attach_target)
+
+    def serve_from_mirror(self, *, required: bool = True) -> None:
+        """Switch this engine onto the local mirror of the configured MotherDuck
+        database (#822), for a command that must not run on MotherDuck: dbt
+        builds there, and so does every read of the dev target.
+
+        The config becomes :func:`connect.mirror_view`, a DuckDB view of the
+        same project, so the build, compare and verify code runs unchanged and
+        free. ``--scope`` is refused by name rather than dropped: it narrows a
+        billed read, and the mirror is a local file holding only the
+        allowlisted schemas. With ``required``, a mirror that has not been
+        written yet is refused naming `dex mirror`, before dbt can create an
+        empty file in its place.
+        """
+
+        from .errors import PrerequisiteError, RequestError
+
+        target = self.config.motherduck
+        if target is None:
+            return
+        if self.scopes:
+            raise RequestError(
+                "--scope does not apply here: this command runs on the local "
+                f"mirror of MotherDuck database '{target.database}' "
+                f"({target.mirror_relative}), which is free and holds only the "
+                "allowlisted schemas. Drop --scope"
+            )
+        if self.path is not None:
+            raise RequestError(
+                "--path does not apply to the motherduck connector; the mirror "
+                "is motherduck.mirror.path in .dex/config.yml"
+            )
+        path = connect.mirror_path(self.config, self.repo_root or ".")
+        if required and (path is None or not path.is_file()):
+            raise PrerequisiteError(
+                f"this command runs on the local mirror of MotherDuck database "
+                f"'{target.database}' ({target.mirror_relative}), which does not "
+                "exist yet. Run `dex mirror` to see what the copy costs, then "
+                "`dex mirror --confirm` to write it. dbt never builds on "
+                "MotherDuck"
+            )
+        self.close()
+        self._last_spend = None
+        refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
+        view = connect.mirror_view(self.config)
+        self.config = view
+        self._declared = view
+        self.connector = None
+        self._mirror_of = target.database
+        # One cache for both reads of the same database: the mirror's profiles
+        # are the live database's, under the same identifiers.
+        from .storage.mirror_view import mirror_cache_view
+
+        self._mirror_as_of = refreshed_at
+        self.store = mirror_cache_view(self.store, live="motherduck")
 
     # --- explore --------------------------------------------------------------
     #
@@ -912,11 +1199,27 @@ class DexEngine:
     # bottom, and the CLI and a library call run identical code.
 
     def inventory(
-        self, *, rank: bool = False, limit: int | None = None, show_all: bool = False
+        self,
+        *,
+        rank: bool = False,
+        limit: int | None = None,
+        show_all: bool = False,
+        include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> InventoryResult:
         from .explore import commands as explore
 
-        return explore.inventory(self, rank=rank, limit=limit, show_all=show_all)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.inventory,
+            self,
+            rank=rank,
+            limit=limit,
+            show_all=show_all,
+            include_elementary=include_elementary,
+            result_mode=mode,
+        )
 
     def profile(
         self,
@@ -925,16 +1228,23 @@ class DexEngine:
         use_project: bool = False,
         check_cumulative: bool = False,
         show_all_columns: bool = False,
+        result_mode: ResultMode | str | None = None,
+        target: str | None = None,
     ) -> ProfileResult:
         from .explore import commands as explore
 
-        return explore.profile(
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.profile,
             self,
             list(objects),
             refresh=refresh,
             show_all_columns=show_all_columns,
             use_project=use_project,
             check_cumulative=check_cumulative,
+            result_mode=mode,
+            target=target,
         )
 
     def relationships(
@@ -945,16 +1255,23 @@ class DexEngine:
         refresh: bool = False,
         use_project: bool = False,
         use_hosted_semantic_layer: bool = False,
+        include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> RelationshipsResult:
         from .explore import commands as explore
 
-        return explore.relationships(
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.relationships,
             self,
             verify=verify,
             infer_by_overlap=infer_by_overlap,
             refresh=refresh,
             use_project=use_project,
             use_hosted_semantic_layer=use_hosted_semantic_layer,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def map(
@@ -967,10 +1284,15 @@ class DexEngine:
         refresh: bool = False,
         use_project: bool = False,
         use_hosted_semantic_layer: bool = False,
+        include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> MapResult:
         from .explore import commands as explore
 
-        return explore.map(
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.map,
             self,
             full=full,
             infer_by_overlap=infer_by_overlap,
@@ -979,15 +1301,45 @@ class DexEngine:
             refresh=refresh,
             use_project=use_project,
             use_hosted_semantic_layer=use_hosted_semantic_layer,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
-    def query(self, sql: str, *, auto_profile: bool | None = None) -> QueryResult:
+    def query(
+        self,
+        sql: str,
+        *,
+        auto_profile: bool | None = None,
+        result_mode: ResultMode | str | None = None,
+        target: str | None = None,
+    ) -> QueryResult:
+        """One SELECT through the query firewall.
+
+        In values-free mode only an aggregate-only statement runs (see
+        :mod:`.guards.values_free_shape`); any other shape is refused with a
+        :class:`~.values_free.ValuesFreeError` naming the rule, and no cell.
+        ``target='dev'`` also reads the dev namespace for this call (#1133).
+        """
+
         from .explore import commands as explore
 
-        return explore.query(self, sql, auto_profile=auto_profile)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.query,
+            self,
+            sql,
+            auto_profile=auto_profile,
+            result_mode=mode,
+            target=target,
+        )
 
     def query_batch(
-        self, *sql: str, auto_profile: bool | None = None
+        self,
+        *sql: str,
+        auto_profile: bool | None = None,
+        result_mode: ResultMode | str | None = None,
+        target: str | None = None,
     ) -> QueryBatchResult:
         """Several statements in one call, each with its own verdict.
 
@@ -999,7 +1351,46 @@ class DexEngine:
 
         from .explore import commands as explore
 
-        return explore.query_batch(self, list(sql), auto_profile=auto_profile)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.query_batch,
+            self,
+            list(sql),
+            auto_profile=auto_profile,
+            result_mode=mode,
+            target=target,
+        )
+
+    def query_across(
+        self,
+        *sql: str,
+        targets: list[str],
+        auto_profile: bool | None = None,
+        result_mode: ResultMode | str | None = None,
+        target: str | None = None,
+    ) -> QueryBatchResult:
+        """Each statement once per target dataset, in one call (#545).
+
+        Each statement names its dataset as ``{ds}``; every result carries the
+        ``target`` it ran against. See :func:`.explore.commands.query_across`.
+        ``target='dev'`` is the dbt dev target, not an ``--across`` dataset: it
+        also reads the dev namespace for this call (#1133).
+        """
+
+        from .explore import commands as explore
+
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.query_across,
+            self,
+            list(sql),
+            targets,
+            auto_profile=auto_profile,
+            result_mode=mode,
+            target=target,
+        )
 
     def cluster(
         self,
@@ -1015,18 +1406,74 @@ class DexEngine:
             self, obj, features=features, k=k, auto_profile=auto_profile
         )
 
-    def diagram(self, *, full: bool = False) -> DiagramResult:
+    def diagram(
+        self,
+        *,
+        full: bool = False,
+        include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
+    ) -> DiagramResult:
         """The cached map as a Mermaid ER diagram. Reads the store, nothing else.
 
         Free on every connector and the one explore method that opens no
         connection at all, so a host holding a populated store can call it with
         no credential in play. See :mod:`~.explore.diagram` for what the
-        rendered cardinalities are and are not allowed to claim.
+        rendered cardinalities are and are not allowed to claim. The Elementary
+        package's own tables are left out unless ``include_elementary`` (#1494).
         """
 
         from .explore import commands as explore
 
-        return explore.diagram(self, full=full)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.diagram,
+            self,
+            full=full,
+            include_elementary=include_elementary,
+            result_mode=mode,
+        )
+
+    def lineage(
+        self,
+        select: Sequence[str] | str | None = None,
+        *,
+        upstream: int | bool | None = None,
+        downstream: int | bool | None = None,
+        for_plan: str | None = None,
+        for_plan_document: Any = None,
+        full: bool = False,
+        result_mode: ResultMode | str | None = None,
+    ) -> LineageResult:
+        """The project graph from the dbt manifest, and what a plan reached (#1765).
+
+        Free and connectionless: it reads the manifest on disk, the exploration
+        cache (PII flags) and, with a plan, the plan store and the run artifacts.
+        ``select`` takes dbt selection syntax (a string or a list); ``upstream``
+        and ``downstream`` add the selection's ancestors or descendants, all of
+        them with ``True`` or within that many hops. ``for_plan`` (a stored plan
+        id) or ``for_plan_document`` (an exported plan document) marks each node
+        edited, reached or outside, with its evidence. Returns the envelope the
+        CLI prints; its payload validates against
+        :func:`~.explore.lineage.schema`.
+        """
+
+        from .explore import lineage as lineage_mod
+
+        mode = self.resolve_result_mode(result_mode)
+        selection = [select] if isinstance(select, str) else list(select or [])
+        return call_withholding(
+            mode,
+            lineage_mod.lineage,
+            self,
+            selection,
+            upstream=upstream,
+            downstream=downstream,
+            for_plan=for_plan,
+            for_plan_document=for_plan_document,
+            full=full,
+            result_mode=mode,
+        )
 
     # The two semantic methods import from `explore.semantic.commands`, not from
     # `explore.commands`: on the hosted backend dbt Cloud renders and executes the
@@ -1043,10 +1490,15 @@ class DexEngine:
         full: bool = False,
         api: bool = False,
         local: bool = False,
+        deployed: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> SemanticListResult:
         from .explore.semantic import commands as semantic_cmds
 
-        return semantic_cmds.semantic_list(
+        mode = self.resolve_result_mode(result_mode)
+        result = call_withholding(
+            mode,
+            semantic_cmds.semantic_list,
             self,
             metrics=metrics,
             for_dimensions=for_dimensions,
@@ -1054,7 +1506,10 @@ class DexEngine:
             full=full,
             api=api,
             local=local,
+            deployed=deployed,
         )
+        result.result_mode = mode
+        return result
 
     def semantic_values(
         self,
@@ -1102,25 +1557,51 @@ class DexEngine:
 
         return maintain.snapshot(self, project_only=project_only)
 
-    def check(self, objects: list[str] | None = None) -> DriftResult:
+    def check(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.check(self, objects)
+        return maintain.check(self, objects, include_elementary=include_elementary)
 
-    def schema_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def schema_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(self, objects)
+        return maintain.schema_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def volume_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def volume_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(self, objects)
+        return maintain.volume_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def grain_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def grain_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.grain_drift(self, objects)
+        return maintain.grain_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
     def semantic_drift(self, objects: list[str] | None = None) -> DriftResult:
         from .maintain import commands as maintain
@@ -1132,16 +1613,215 @@ class DexEngine:
 
         return maintain.reconcile(self, drift_class)
 
-    def verify(self, objects: list[str] | None = None) -> VerifyResult:
+    def verify(
+        self,
+        objects: list[str] | None = None,
+        *,
+        target: str | None = None,
+    ) -> VerifyResult:
         from .maintain import commands as maintain
 
-        return maintain.verify(self, objects)
+        return maintain.verify(self, objects, target=target)
+
+    def coverage(
+        self,
+        objects: list[str] | None = None,
+        *,
+        full: bool = False,
+        mutate: bool = False,
+        max_models: int | None = None,
+        target: str | None = None,
+    ) -> CoverageResult:
+        """Which project resources the dbt tests reach, from the manifest (#1280).
+
+        ``mutate`` also refreshes the stale and missing mutation scores (#1284),
+        the one part of the command that opens a connection.
+        """
+
+        from .maintain import commands as maintain
+
+        result = maintain.coverage(
+            self,
+            objects,
+            full=full,
+            mutate=mutate,
+            max_models=max_models,
+            target=target,
+        )
+        # The CLI stamps its envelope; a library caller reads the result, so
+        # the mode the engine is pinned to is stamped here too.
+        result.result_mode = self.resolve_result_mode(None)
+        return result
+
+    def incidents(
+        self,
+        objects: list[str] | None = None,
+        *,
+        invocations: int | None = None,
+    ) -> IncidentsResult:
+        """The incidents the sources hold for the selected models' tests (#1472).
+
+        Elementary's tables, read over the newest ``invocations`` runs (20 by
+        default) and priced first, and dbt's run results; ``sources`` says which
+        were read. On a billed connector an unconfirmed call raises
+        :class:`~.guards.cost_guard.ConfirmationRequiredError` before any
+        statement reads Elementary's tables. The confirmation gates those billed
+        reads only: the local manifest and run results, and the warehouse's
+        catalog metadata, are read before it is asked, and a call that reads
+        dbt's run results alone asks nothing.
+        """
+
+        from .maintain import incident_sources
+
+        return incident_sources.incidents(self, objects, invocations=invocations)
+
+    def diagnose(
+        self,
+        objects: list[str] | None = None,
+        *,
+        invocations: int | None = None,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> DiagnoseResult:
+        """Each open incident on the selected models' tests, diagnosed (#1475).
+
+        The incidents are read as :meth:`incidents` reads them, with the
+        repository's history, and each is bisected over its onset, bounded by
+        the committed snapshot series where there is one, and answered by the
+        checks Dex already has: one confirmed cause, several, or none, with
+        what was ruled out and the window no recorded state covers. On a billed
+        connector the incident read and then the checks each raise
+        :class:`~.guards.cost_guard.ConfirmationRequiredError` before they scan.
+
+        ``extra`` folds incident sources the caller read itself (the Dagster
+        sensor's check history), alone with ``exclusive``, and ``manifest`` is
+        a manifest the caller holds: the route that rebuilds, in full, a
+        diagnosis :meth:`diagnose_codes` made from the same history.
+        """
+
+        from .maintain import diagnose
+
+        return diagnose.diagnose(
+            self,
+            objects,
+            invocations=invocations,
+            extra=extra,
+            exclusive=exclusive,
+            manifest=manifest,
+        )
+
+    def diagnose_codes(
+        self,
+        objects: list[str] | None = None,
+        *,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> DiagnoseCodesResult:
+        """:meth:`diagnose`, reduced to codes, counts and manifest identifiers
+        (#1730): the ``dex_diagnosis`` entries the Dagster diagnosis sensor
+        writes, versioned as ``dex.dagster.diagnosis`` 1.
+
+        The one way to diagnose on an engine pinned to values-free mode, where
+        :meth:`diagnose` is refused. ``extra`` folds sources the caller read
+        itself (the sensor's Dagster check history), alone with ``exclusive``;
+        ``manifest`` is the manifest the caller holds. On a billed connector it
+        runs only with a committed ``budget.ceiling``. A refusal is a
+        :class:`~.maintain.diagnosis_codes.DiagnoseCodesError` carrying a code
+        and nothing else.
+        """
+
+        from .maintain import diagnose
+
+        return diagnose.diagnose_codes(
+            self, objects, extra=extra, exclusive=exclusive, manifest=manifest
+        )
+
+    def observe_codes(
+        self,
+        sources: Sequence[ObservedSource],
+        *,
+        now: datetime | None = None,
+    ) -> list[ProbeReading]:
+        """Each observed source's probe, reduced to counts and digests (#1729):
+        what the Dagster source observation sensor decides new data by.
+
+        Runs on an engine pinned to values-free mode, inside its reduced
+        scope. Every statement goes through the query firewall and the cost
+        gate; on a billed connector it runs only with a committed
+        ``budget.ceiling``. A source that could not be read is returned
+        ``unchecked`` with a reason code, never as no new data. See
+        :mod:`.orchestration_observe`.
+        """
+
+        from .orchestration_observe import observe
+
+        return observe(self, sources, now=now)
+
+    def verify_codes(
+        self,
+        claims: Sequence[VerifyClaim],
+        *,
+        cadence: Cadence,
+        artifacts: str | Path | None = None,
+    ) -> list[VerifyCheckCodes]:
+        """:meth:`verify`, one entry of codes and counts per claim (#1728): the
+        ``dex_verify`` entries the Dex Dagster component's asset checks write,
+        versioned as ``dex.dagster.verify`` 1.
+
+        Runs the classes ``cadence`` holds for ``claims``' models: the free
+        ones read only metadata and free counts; the paid ones run on a billed
+        connector only with a committed ``budget.ceiling``, else every claim is
+        ``unchecked`` with ``no_committed_budget``. ``artifacts`` is the dbt
+        artifact directory whose manifest is judged. A claim verify did not
+        measure is ``unchecked`` with a reason code, never a pass. See
+        :mod:`.maintain.verify_codes`.
+        """
+
+        from .maintain.verify_codes import verify_codes
+
+        return verify_codes(self, claims, cadence=cadence, artifacts=artifacts)
 
     # --- transform --------------------------------------------------------
     #
     # Every method here needs `repo_root`: the dbt project is the source of
     # truth and stays a git-reviewable filesystem artifact, so an engine that
     # was never told where the project lives refuses rather than inventing one.
+
+    def initialize(
+        self,
+        name: str | None = None,
+        *,
+        mode: str | None = None,
+        project_dir: str | None = None,
+        target: str | None = None,
+        dev_destination: str | None = None,
+        agent_files: list[str] | None = None,
+        no_agent_instructions: bool = False,
+        layered_schemas: bool = False,
+        in_place: bool = False,
+        elementary: bool | None = None,
+    ) -> SetupResult:
+        """Set up Dex, adopt an existing project, and verify its connection.
+
+        ``elementary=False`` leaves the Elementary install out (#1464).
+        """
+        from .onboarding import initialize
+
+        return initialize(
+            self,
+            name,
+            mode=mode,
+            project_dir=project_dir,
+            target=target,
+            dev_destination=dev_destination,
+            agent_files=agent_files,
+            no_agent_instructions=no_agent_instructions,
+            layered_schemas=layered_schemas,
+            in_place=in_place,
+            elementary=elementary,
+        )
 
     def init_project(
         self,
@@ -1151,6 +1831,7 @@ class DexEngine:
         path: str | None = None,
         layered_schemas: bool = False,
         in_place: bool = False,
+        orchestrator: str | None = None,
     ) -> InitResult:
         from .transform import commands as transform
 
@@ -1161,6 +1842,7 @@ class DexEngine:
             path=path,
             layered_schemas=layered_schemas,
             in_place=in_place,
+            orchestrator=orchestrator,
         )
 
     def plan(
@@ -1168,23 +1850,85 @@ class DexEngine:
         intent: str,
         *,
         edits: list[PlanEdit] | None = None,
+        declarations: list[Any] | None = None,
         scaffold: list[str] | None = None,
         attribute_rows: bool | None = None,
+        no_parse: bool = False,
     ) -> PlanResult:
+        """Store a transform plan of reviewable diffs (see ``transform plan``).
+
+        ``no_parse`` stores the plan without starting dbt (#1517): no
+        ``dbt parse`` of the post-change project, none for a declared mart's
+        derived semantic model, and no ``dbt compile``. It is for a host that
+        must not run repository-controlled code (Jinja, macros, hooks) where it
+        authors, and parses the plan in a sandbox of its own. Unlike
+        ``semantic_plan(no_parse=True)``, which still parses a derivation it
+        adds, nothing here starts dbt. Every structural check still
+        runs: admission, placement, deletions, the PII and secret gates, hash
+        pinning and the diffs. A model with Jinja control flow cannot be checked
+        without compiling it, so it is refused rather than stored unchecked.
+        """
+
         from .transform import commands as transform
 
         return transform.plan(
             self,
             intent,
             edits=edits,
+            declarations=declarations,
             scaffold=scaffold,
             attribute_rows=attribute_rows,
+            no_parse=no_parse,
         )
 
-    def apply(self, plan_id: str | None = None) -> ApplyResult:
+    def compare(
+        self,
+        plan_id: str | None = None,
+        *,
+        model: str | None = None,
+        column_mapping: dict[str, str] | None = None,
+        key_columns: list[str] | None = None,
+        target: str | None = None,
+        accepted_type_changes: list[str] | None = None,
+        expectation: dict[str, Any] | str | None = None,
+    ) -> RefactorComparisonResult:
+        """One model before and after a stored plan, on the same dev inputs.
+
+        ``expectation`` states an intended change (#1157), and the verdict is
+        then ``as_expected`` or ``unexpected``.
+        """
+
+        from .transform.refactor_compare import compare
+
+        return compare(
+            self,
+            plan_id,
+            model=model,
+            column_mapping=column_mapping,
+            key_columns=key_columns,
+            target=target,
+            accepted_type_changes=accepted_type_changes,
+            expectation=expectation,
+        )
+
+    def apply(
+        self,
+        plan_id: str | None = None,
+        *,
+        accept_population_change: str | None = None,
+    ) -> ApplyResult:
+        """Write a stored plan into the project.
+
+        A plan that changes a model's population with no assumption recording
+        it is refused unless ``accept_population_change`` states why, which is
+        recorded on the plan (#1230).
+        """
+
         from .transform import commands as transform
 
-        return transform.apply(self, plan_id)
+        return transform.apply(
+            self, plan_id, accept_population_change=accept_population_change
+        )
 
     def plans(self) -> PlanListResult:
         from .transform import commands as transform
@@ -1257,13 +2001,44 @@ class DexEngine:
         *,
         kind: str | None = None,
         full: bool = False,
+        usage: bool = False,
     ) -> ReferencesResult:
         # From `references` rather than `transform.commands`: this one reads the
         # project's files and needs neither the plan store nor the dialect engine,
         # and reaching it through the authoring module would require both.
         from . import references as references_mod
 
-        return references_mod.run(self, names, kind=kind, full=full)
+        return references_mod.run(self, names, kind=kind, full=full, usage=usage)
+
+    def graph_check(
+        self, graph_file: str | None = None, *, full: bool = False
+    ) -> GraphCheckResult:
+        """The reference index compared with the graph that runs (#1714): the
+        dbt manifest on disk, or ``graph_file``, a graph an orchestrator wrote
+        (:mod:`.graph_check`). Each edge on one side only, as identifiers and
+        codes. Repo-only and free on every connector: no connection, no dbt."""
+
+        from . import graph_check as graph_check_mod
+
+        return graph_check_mod.run(self, graph_file, full=full)
+
+    def orchestration(
+        self, action: str = "eject", *, component: str | None = None
+    ) -> EjectResult:
+        """``transform orchestration eject`` (#1751): one stored plan that
+        replaces the Dex component's ``defs.yaml`` with Python ``@dbt_assets``
+        the team owns, and marks the orchestration project ejected. ``component``
+        names the component's folder where the project holds more than one.
+        Repo-only and free: no Dagster import, no dbt, no connection."""
+
+        from .transform import orchestration_eject
+
+        if action not in orchestration_eject.EJECT_ACTIONS:
+            raise ValueError(
+                "transform orchestration takes an action: "
+                + ", ".join(orchestration_eject.EJECT_ACTIONS)
+            )
+        return orchestration_eject.eject(self, component=component)
 
     def rename(
         self,
@@ -1296,15 +2071,40 @@ class DexEngine:
 
         return transform.place(self, column, targets, expression, explain=explain)
 
+    def declare(
+        self,
+        models: list[str] | None = None,
+        *,
+        declarations: list[Any] | None = None,
+        limit: int | None = None,
+        intent: str | None = None,
+    ) -> DeclareResult:
+        from .transform import commands as transform
+
+        return transform.declare(
+            self, models, declarations=declarations, limit=limit, intent=intent
+        )
+
+    def repair(self, nodes: str | Sequence[str]) -> RepairResult:
+        """Draft the project overrides that repair failing package models
+        (#1229), stored as one plan and never applied."""
+
+        from .transform import commands as transform
+
+        return transform.repair(self, nodes)
+
     def build(
         self,
         *,
         target: str | None = None,
-        select: str | None = None,
+        select: str | Sequence[str] | None = None,
         verify: bool = False,
         for_plan: str | None = None,
         for_plan_document: Any = None,
         dependencies: Any = None,
+        full_refresh: bool = False,
+        artifacts: str | None = None,
+        cold_deps: bool = False,
     ) -> BuildResult:
         """Run ``dbt build`` against the dev target, cost-surfaced first.
 
@@ -1318,11 +2118,22 @@ class DexEngine:
         :class:`~.transform.build.DependencyPolicy`; the default installs missing
         packages as it always has, and ``REFUSE`` names them and stops, which is
         the right outcome in a sandbox with no network.
+        ``full_refresh`` passes ``--full-refresh`` to dbt, rebuilding the selected
+        incremental models and seeds from scratch, and prices them that way.
+        ``cold_deps`` reinstalls the packages into an isolated copy and builds from
+        it, proving a repair survives a reinstall; it may reach the network, and it
+        is refused with a ``dependencies`` policy that refuses to install.
+
+        ``artifacts`` overrides ``transform.artifacts`` for this call:
+        ``isolated`` writes Dex's own ``<target-path>/dex/<runtime>`` directory,
+        ``shared`` the project's target path, refused when another dbt runtime
+        left it incompatible.
         """
 
         from .transform import commands as transform
         from .transform.build import DependencyPolicy
 
+        self._last_spend = None
         return transform.build(
             self,
             target=target,
@@ -1331,6 +2142,52 @@ class DexEngine:
             for_plan=for_plan,
             for_plan_document=for_plan_document,
             dependencies=dependencies or DependencyPolicy.INSTALL,
+            full_refresh=full_refresh,
+            cold_deps=cold_deps,
+            artifacts=artifacts,
+        )
+
+    def test_mutations(
+        self,
+        model: str,
+        *,
+        max_mutants: int | None = None,
+        target: str | None = None,
+        check_equivalence: bool | None = None,
+        downstream: bool | None = None,
+    ) -> MutationCoverageResult:
+        """Measure a model's tests by planting defects and seeing what they catch.
+
+        Answers what a green suite cannot: whether the tests would notice if the
+        model were wrong. Each mutant is one standard analytics defect, built in
+        a throwaway copy as an ephemeral model, so nothing is written to the
+        project or materialized in the warehouse. Dev target only, and on a
+        billed connector the whole batch is priced and confirmed as one number.
+
+        ``max_mutants`` may only narrow the engine's ceiling, never raise it.
+
+        ``check_equivalence`` labels each survivor by whether its output differs
+        from the model's on the dev data: one that does not needs a fixture that
+        reaches the case, one that does needs an assertion. ``None`` checks where
+        it is free (DuckDB), ``True`` checks and prices the comparisons into the
+        same batch on a billed connector, ``False`` never checks.
+
+        ``downstream`` also runs the tests on the models downstream of this one
+        against each mutant, routed through them without materializing
+        anything, and reports a defect only those caught as
+        ``caught_downstream`` rather than ``killed``, so ``score`` still answers
+        for the model's own tests. Tri-state like ``check_equivalence``.
+        """
+
+        from .transform import commands as transform
+
+        return transform.test_mutations(
+            self,
+            model,
+            max_mutants=max_mutants,
+            target=target,
+            check_equivalence=check_equivalence,
+            downstream=downstream,
         )
 
     def deps(self) -> DepsResult:
@@ -1396,14 +2253,133 @@ class DexEngine:
             self, intent, edits, definitions=definitions, no_parse=no_parse
         )
 
-    def semantic_ossie(
-        self, mode: str, intent: str, edits: list[PlanEdit]
+    def semantic_native(
+        self,
+        vendor: str,
+        mode: str,
+        intent: str,
+        edits: list[PlanEdit],
+        *,
+        declarations: list[Any] | None = None,
     ) -> PlanResult:
-        """Plan native semantic-document edits on the semantic-layer axis."""
+        """Plan native semantic-document edits on the semantic-layer axis.
+
+        ``vendor`` must be the configured ``semantic.vendor``, and its layer
+        validates the edits in its own format. ``declarations`` (#927) annotate
+        the models they name through the layer's derivation hook, and are
+        refused by a layer that has none.
+        """
 
         from .transform import native_semantic
 
-        return native_semantic.semantic_ossie(self, intent, edits, mode=mode)
+        return native_semantic.semantic_native(
+            self, vendor, intent, edits, mode=mode, declarations=declarations
+        )
+
+    def semantic_ossie(
+        self,
+        mode: str,
+        intent: str,
+        edits: list[PlanEdit],
+        *,
+        declarations: list[Any] | None = None,
+    ) -> PlanResult:
+        """`semantic ossie`: :meth:`semantic_native` for a native Ossie layer."""
+
+        return self.semantic_native(
+            "ossie", mode, intent, edits, declarations=declarations
+        )
+
+    def semantic_slayer(
+        self,
+        mode: str,
+        intent: str,
+        edits: list[PlanEdit],
+        *,
+        declarations: list[Any] | None = None,
+    ) -> PlanResult:
+        """`semantic slayer`: :meth:`semantic_native` for SLayer model files."""
+
+        return self.semantic_native(
+            "slayer", mode, intent, edits, declarations=declarations
+        )
+
+    def semantic_cube(
+        self,
+        mode: str,
+        intent: str,
+        edits: list[PlanEdit],
+        *,
+        declarations: list[Any] | None = None,
+    ) -> PlanResult:
+        """`semantic cube`: :meth:`semantic_native` for Cube model files."""
+
+        return self.semantic_native(
+            "cube", mode, intent, edits, declarations=declarations
+        )
+
+    def semantic_databricks(
+        self,
+        mode: str,
+        intent: str,
+        edits: list[PlanEdit],
+        *,
+        declarations: list[Any] | None = None,
+    ) -> PlanResult:
+        """`semantic databricks`: :meth:`semantic_native` for Databricks Metric
+        View YAML files (#1258). Nothing is deployed to a workspace."""
+
+        return self.semantic_native(
+            "databricks", mode, intent, edits, declarations=declarations
+        )
+
+    def semantic_snowflake(
+        self,
+        mode: str,
+        intent: str,
+        edits: list[PlanEdit],
+        *,
+        declarations: list[Any] | None = None,
+    ) -> PlanResult:
+        """`semantic snowflake`: :meth:`semantic_native` for Snowflake Semantic
+        View YAML files (#1292). Nothing is deployed to an account."""
+
+        return self.semantic_native(
+            "snowflake", mode, intent, edits, declarations=declarations
+        )
+
+    def semantic_bridge(
+        self,
+        vendor: str,
+        mode: str,
+        intent: str,
+        source: str | list[str],
+        *,
+        fact: str | None = None,
+        name: str | None = None,
+        into: str | None = None,
+        dataset_metrics: bool = False,
+    ) -> BridgeResult:
+        """Propose the configured layer from one file of the other format (#1260).
+
+        ``vendor`` is the configured ``semantic.vendor`` and the layer written:
+        ``databricks`` reads Apache Ossie documents at ``source`` and proposes
+        a Metric View, ``ossie`` reads a Metric View file and proposes an Ossie
+        document, both through dex's port of apache/ossie-converters. ``fact``
+        names the dataset a view is on; ``name`` the model an import writes;
+        ``into`` the output path (default: beside the configured files);
+        ``dataset_metrics`` writes measures on the fact source as dataset-scoped
+        metrics. An output path off the write surface stores no plan and is
+        returned as a proposal.
+        """
+
+        from .transform.semantic_bridge import semantic_bridge
+
+        # Each direction takes its own options and refuses the other's by name,
+        # so only the ones set are passed.
+        options = {"fact": fact, "name": name, "into": into}
+        options["dataset_metrics"] = dataset_metrics or None
+        return semantic_bridge(self, vendor, mode, intent, source, **options)
 
     # --- lifecycle ------------------------------------------------------------
 
@@ -1413,9 +2389,11 @@ class DexEngine:
         Idempotent. The CLI closes from a ``finally``, so this is the funnel that
         catches a command interrupted partway: without it, a gate that had been
         admitted but never settled would hold its estimate against the day's
-        cumulative ceiling until the UTC rollover. Releasing must not be able to
-        stop the connection closing, so a store that cannot be reached at this
-        point loses the release rather than leaking the connection.
+        cumulative ceiling until the UTC rollover, and the warehouse time it
+        settles beyond the statements would never reach the ledger. Releasing
+        must not be able to stop the connection closing, so a store that cannot
+        be reached at this point loses the release rather than leaking the
+        connection.
         """
 
         adapter = self._adapter_instance
@@ -1434,3 +2412,126 @@ class DexEngine:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+# Every public method of the engine not named here refuses in values-free mode
+# (#591). An allowlist rather than a denylist, so a command added later refuses
+# until someone has reviewed what it returns. The allowlisted commands take a
+# per-call `result_mode` and hold their own errors to it; the rest are the helpers
+# those commands call on the engine, which return no warehouse data of their own.
+_VALUES_FREE_METHODS = frozenset(
+    {
+        # The reviewed commands (see `values_free.ALLOWED_COMMANDS`).
+        "connect_test",
+        "inventory",
+        "profile",
+        "relationships",
+        "map",
+        "diagram",
+        "lineage",
+        "query",
+        "query_batch",
+        "query_across",
+        "semantic_list",
+        "coverage",
+        # Returns codes, counts and manifest identifiers by its type alone
+        # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
+        # `values_free.reduced_scope`; the command itself stays refused.
+        "diagnose_codes",
+        # Returns counts and digests by its type alone (`orchestration_observe`,
+        # #1729), its statements held to the values-free shape, running inside
+        # `values_free.reduced_scope`.
+        "observe_codes",
+        # Returns one entry of codes, counts and manifest identifiers per claim
+        # by its type alone (`maintain.verify_codes`, #1728), running `maintain
+        # verify` inside `values_free.reduced_scope`.
+        "verify_codes",
+        # The engine's own plumbing.
+        "resolve_result_mode",
+        "connection_provenance",
+        "settled_spend",
+        "project_dir",
+        "project_format",
+        "semantic_catalog_source",
+        "semantic_catalog_format",
+        "maintain_project",
+        "project_tier_note",
+        "editable_project",
+        "require_repo_root",
+        "require_full_store",
+        "close",
+    }
+)
+
+
+def _refused_in_values_free(name: str, method: Any) -> Any:
+    @functools.wraps(method)
+    def guarded(self: DexEngine, *args: Any, **kwargs: Any) -> Any:
+        if self.result_mode is ResultMode.VALUES_FREE:
+            # A refused call spends nothing, so it must not report an earlier
+            # command's spend as its own on a reused engine: settle and drop
+            # what the last command held first.
+            self.close()
+            self._last_spend = None
+            raise ValuesFreeError(
+                ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=f"DexEngine.{name}"
+            )
+        return method(self, *args, **kwargs)
+
+    return guarded
+
+
+def _reports_session_cap(method: Any) -> Any:
+    """Stamp a host's cap and fold pending diffs and warnings onto every result
+    a public method returns (#787, #789), so a library caller receives them
+    on the first result that leaves the engine."""
+
+    @functools.wraps(method)
+    def stamped(self: DexEngine, *args: Any, **kwargs: Any) -> Any:
+        result = method(self, *args, **kwargs)
+        if isinstance(result, Result):
+            if self.session_ceiling_cap is not None:
+                result.session_ceiling_cap = self.session_ceiling_cap.payload(
+                    result.cost.unit
+                )
+            emitted_diffs = getattr(self, "_emitted_config_diffs", 0)
+            unemitted_diffs = self.config_diffs[emitted_diffs:]
+            if unemitted_diffs:
+                result.diffs = list(unemitted_diffs) + list(result.diffs)
+                self._emitted_config_diffs = len(self.config_diffs)
+
+            emitted_budget = getattr(self, "_emitted_budget_warnings", 0)
+            emitted_conn = getattr(self, "_emitted_connection_warnings", 0)
+            unemitted_warnings = (
+                self.budget_warnings[emitted_budget:]
+                + self.connection_warnings[emitted_conn:]
+            )
+            if unemitted_warnings:
+                result.warnings = list(unemitted_warnings) + list(result.warnings)
+                self._emitted_budget_warnings = len(self.budget_warnings)
+                self._emitted_connection_warnings = len(self.connection_warnings)
+        return result
+
+    return stamped
+
+
+for _name, _member in list(vars(DexEngine).items()):
+    if (
+        _name.startswith("_")
+        or not callable(_member)
+        or isinstance(_member, (classmethod, staticmethod, property))
+    ):
+        continue
+    setattr(DexEngine, _name, _reports_session_cap(_member))
+del _name, _member
+
+for _name, _member in list(vars(DexEngine).items()):
+    if (
+        _name.startswith("_")
+        or _name in _VALUES_FREE_METHODS
+        or not callable(_member)
+        or isinstance(_member, (classmethod, staticmethod))
+    ):
+        continue
+    setattr(DexEngine, _name, _refused_in_values_free(_name, _member))
+del _name, _member

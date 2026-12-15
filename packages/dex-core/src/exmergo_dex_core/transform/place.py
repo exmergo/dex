@@ -242,7 +242,7 @@ def _projected(
     if path is None or not path.endswith(".sql"):
         return None
     try:
-        return output_columns(view.files[path].content, path)
+        return output_columns(view.files[path].content, path, through_ctes=True)
     except RewriteError:
         return None
 
@@ -313,7 +313,11 @@ def _thread(
         source = expression if node == ancestor else column
         try:
             result = project_column_in_sql(
-                view.files[path].content, path, source, column
+                view.files[path].content,
+                path,
+                source,
+                column,
+                through_ctes=True,
             )
         except RewriteError as exc:
             raise PlacementRefusedError(str(exc)) from exc
@@ -419,17 +423,15 @@ def _edit_path(
 
 
 def _schema_path(view: DbtProjectView, node: str) -> str | None:
-    """The YAML file that documents ``node``, if any documents it."""
+    """The YAML file that documents ``node``, if any documents it.
 
-    from .rewrite import yaml_blocks
+    The one lookup declarations and reconcile use too, so all three agree on
+    where a model is declared.
+    """
 
-    for path in sorted(view.files):
-        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
-            continue
-        for block in yaml_blocks(view.files[path].content):
-            if block.form == "yaml_model_entry" and block.name == node:
-                return path
-    return None
+    from .declarations import schema_path
+
+    return schema_path({path: f.content for path, f in view.files.items()}, node)
 
 
 def _per_target(
@@ -457,7 +459,11 @@ def _per_target(
             continue
         try:
             result = project_column_in_sql(
-                view.files[path].content, path, expression, column
+                view.files[path].content,
+                path,
+                expression,
+                column,
+                through_ctes=True,
             )
         except RewriteError as exc:
             raise PlacementRefusedError(str(exc)) from exc

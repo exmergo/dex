@@ -1,5 +1,5 @@
 """Connector adapters: DuckDB, BigQuery, Snowflake, Databricks, Postgres,
-Redshift, and ClickHouse.
+Redshift, ClickHouse, and Trino.
 
 ``get_adapter`` is the single entry point so callers never import a connector
 client directly; the client libraries stay behind their extras and are imported
@@ -26,6 +26,8 @@ _DIALECTS = {
     "postgres": "postgres",
     "redshift": "redshift",
     "clickhouse": "clickhouse",
+    "trino": "trino",
+    "motherduck": "duckdb",
 }
 
 
@@ -64,6 +66,14 @@ def _adapter_class(connector: str):
         from .clickhouse import ClickHouseAdapter
 
         return ClickHouseAdapter
+    if connector == "trino":
+        from .trino import TrinoAdapter
+
+        return TrinoAdapter
+    if connector == "motherduck":
+        from .motherduck import MotherDuckAdapter
+
+        return MotherDuckAdapter
     raise ValueError(f"unknown connector '{connector}'")
 
 
@@ -78,10 +88,20 @@ class AdapterDeclarations:
     is a declaration, never a measurement.
     """
 
-    def __init__(self, name: str, paradigm: Any, estimate_quality: Any) -> None:
+    def __init__(
+        self,
+        name: str,
+        paradigm: Any,
+        estimate_quality: Any,
+        metadata_probe_estimate: Any = None,
+    ) -> None:
         self.name = name
         self.paradigm = paradigm
         self.estimate_quality = estimate_quality
+        #: What a ``metadata`` probe costs per tick, where the connector
+        #: declares it (``metadata_probe_estimate`` on its adapter), else
+        #: ``None`` (#1724).
+        self.metadata_probe_estimate = metadata_probe_estimate
 
 
 def adapter_declarations(connector: str, paradigm: Any = None) -> AdapterDeclarations:
@@ -98,6 +118,7 @@ def adapter_declarations(connector: str, paradigm: Any = None) -> AdapterDeclara
         name=getattr(cls, "name", connector),
         paradigm=paradigm if paradigm is not None else getattr(cls, "paradigm", None),
         estimate_quality=getattr(cls, "estimate_quality", None),
+        metadata_probe_estimate=getattr(cls, "metadata_probe_estimate", None),
     )
 
 
@@ -205,6 +226,8 @@ _RELATION_RULES: dict[str, _RelationRule] = {
     "postgres": _RelationRule(parts=3, fold="lower"),
     "redshift": _RelationRule(parts=3, fold="lower"),
     "clickhouse": _RelationRule(parts=2, fold=None),
+    "trino": _RelationRule(parts=3, fold="lower"),
+    "motherduck": _RelationRule(parts=3, fold=None),
 }
 
 # An unquoted identifier part, anchored. Deliberately narrow: a leading letter or
@@ -245,6 +268,22 @@ def parse_relation(connector: str, identifier: str) -> tuple[str, ...] | None:
         if not pattern.fullmatch(part):
             return None
     return tuple(parts)
+
+
+def fold_identifier(connector: str | None, name: str) -> str:
+    """An unquoted identifier part spelled the way ``connector`` resolves it.
+
+    The single-part companion to :func:`normalize_relation`: an authored
+    unquoted ``customer_id`` is the column ``CUSTOMER_ID`` on Snowflake and
+    ``customer_id`` on Postgres, so a layer that names a column unquoted names
+    the column the warehouse folded it to. An unknown or absent connector, or one
+    that keeps case, returns the name as written.
+    """
+
+    rule = _RELATION_RULES.get(connector or "")
+    if rule is None or rule.fold is None:
+        return name
+    return name.upper() if rule.fold == "upper" else name.lower()
 
 
 def normalize_relation(connector: str, identifier: str) -> str | None:

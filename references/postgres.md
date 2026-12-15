@@ -5,6 +5,41 @@ The operational database AEs pull from. Namespace: `database.schema.table`
 database). Cost paradigm: **database load**, expressed as database-seconds.
 Read-only against data, enforced in depth.
 
+## Managed Postgres platforms
+
+Use the same `postgres` connector with these platforms' PostgreSQL services:
+
+- [Supabase](https://supabase.com/docs/guides/database/connecting-to-postgres)
+- [Neon](https://neon.com/docs/connect/connect-from-any-app)
+- [PlanetScale Postgres](https://planetscale.com/docs/postgres/connecting)
+- [Amazon RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html)
+- [Amazon Aurora PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.AuroraPostgreSQL.html)
+- [Google Cloud SQL for PostgreSQL](https://docs.cloud.google.com/sql/docs/postgres/introduction)
+- [Google AlloyDB for PostgreSQL](https://docs.cloud.google.com/alloydb/docs/overview)
+- [Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/postgresql/overview)
+- [Render Postgres](https://render.com/docs/postgresql-creating-connecting)
+- [Railway PostgreSQL](https://docs.railway.com/databases/postgresql)
+- [Heroku Postgres](https://devcenter.heroku.com/articles/connecting-heroku-postgres)
+- [DigitalOcean Managed PostgreSQL](https://docs.digitalocean.com/products/databases/postgresql/how-to/connect/)
+- [Aiven for PostgreSQL](https://aiven.io/docs/products/postgresql/howto/list-code-samples)
+
+Set `connector: postgres` and supply the service's PostgreSQL connection details
+through the credential sources under Authentication below, such as
+`DATABASE_URL`. The endpoint must be reachable from the machine running Dex;
+keep the provider's required TLS settings in the connection details. Use a direct
+connection or a session pool that preserves session settings across statements,
+since Dex sets read-only mode and statement timeouts on the connection.
+
+The service names above refer to their PostgreSQL offerings. PlanetScale's
+Vitess offering, for example, uses MySQL. A PostgreSQL-compatible protocol alone
+does not establish compatibility with the catalogs, statistics, and session
+settings Dex uses. The [integration suite](#testing) exercises PostgreSQL; the
+list above describes hosted services using that connection path.
+
+Hosted services can charge for compute, storage, and other resources. Dex's
+database-seconds budget controls query load; it does not estimate the provider's
+hosting bill.
+
 ## Authentication: discover, don't ask
 
 The engine discovers a connection at runtime and never prompts for or
@@ -63,7 +98,7 @@ metered connector.
 - **Metered:** profiling aggregates, `explore query`, relationship
   verification probes, distinct-count escalations, and `transform build`.
 
-`explore query` and `explore cluster` profile an object they name that this connection has but the `.dex/` cache cannot adjudicate. That scan is billed, and it is priced into the same handshake as the statements rather than added afterward, so the estimate you confirm is the whole cost. A call carrying several statements is quoted once for all of them, itemized per statement, and an object two of them share is scanned once rather than twice. Resolving which objects need it stays free: it is object listing and column metadata, the same reads the inventory uses. Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
+`explore query` and `explore cluster` bill an auto-profile of an object this connection has that the `.dex/` cache cannot adjudicate, priced into the same handshake as the statements: see [`cost-controls.md`](cost-controls.md). Pass `--no-auto-profile` (or set `auto_profile: false` in `.dex/config.yml`) to be refused instead.
 
 Budgets (`budget.ceiling`, `--budget`, `budget.session_ceiling`) are
 database-seconds: the number you budget is the number the server enforces.
@@ -80,15 +115,11 @@ metered statement the session's `statement_timeout` is set to the remaining
 budget, so a wrong heuristic cannot overrun the ceiling: Postgres kills the
 statement and dex reports the over-ceiling refusal. Actual spend is
 wall-clock seconds per statement (a killed statement still bills what ran),
-recorded to `.dex/spend.jsonl` as `billed_seconds` and summed into the daily
-session ceiling. Every session connects as `application_name = 'dex'` for
+recorded as `billed_seconds` in the ledger. Every session connects as `application_name = 'dex'` for
 attribution in `pg_stat_activity`.
 
-The handshake is the same strict two-step as every metered connector: a
-scanning command without `--confirm` returns `needs_confirmation` carrying
-the seconds estimate (per table where relevant); re-issue with
-`--confirm --budget <seconds>`. Nothing executes unconfirmed or without a
-ceiling, and an estimate over the ceiling is refused outright.
+Budgets here are database-seconds; the handshake itself is in
+[`cost-controls.md`](cost-controls.md).
 
 ## Read-only, enforced in depth
 
@@ -129,6 +160,33 @@ autovacuum's ANALYZE cadence. `json`, `jsonb`, arrays, `bytea`, `xml`,
 Tables above `postgres.max_full_profile_bytes` are profiled from a block
 sample (`TABLESAMPLE SYSTEM`), noted, with uniqueness not judged.
 
+**The value-shape probes read a string column as text under the `C`
+collation.** The probes behind the type-contradiction, mixed-key-shape and
+generic-name findings use a regular expression and `replace()`, and Postgres
+refuses both under a nondeterministic collation (an ICU collation created with
+`deterministic = false`, such as a case-insensitive one). Each probe therefore
+reads `column::text COLLATE "C"`, so a table with such a column profiles like
+any other. The patterns are ASCII with explicit ranges, so `C` matches a text
+value exactly as its own collation would. The cast to `text` also means a
+`char(n)` column is matched without its padding, as `length()` already
+measures it, and a `citext` column is matched case-sensitively, as every other
+connector matches a string. Counts and min/max still read the column itself,
+in its own collation. Grouping, distinct counts and equality joins on a
+nondeterministic column follow that collation, so on a case-insensitive
+column `'A'` and `'a'` are one value to a uniqueness check or a join probe,
+as they are to a unique index on that column.
+
+**A cast key is measured through a guarded cast.** Postgres has no cast that
+returns NULL on failure, so where `transform plan` (identifier conversions) or
+`maintain verify` (join coverage) measures a key cast to `smallint`, `integer`
+or `bigint`, the probe casts the value only where its text is an integer in
+the type's range, and counts every other value as failed. The guard keeps
+every cast total, like the profiling probes, so it does not depend on the
+order Postgres evaluates a `CASE` in. A cast to any other type is reported
+`unchecked` with `reason_code: no_safe_cast_on_connector`.
+The guard reads the value as text, so a numeric, float or boolean source
+that Postgres would cast (`2.00`, `1e15`, `true`) also counts as failed.
+
 ## dbt builds
 
 `transform init` renders a `type: postgres` dev profile from the discovered
@@ -150,10 +208,27 @@ at all, which is any view (dbt's default materialization); a table's count is
 free catalog metadata, and a verdict resting on it is reported `exact: false` to
 say so.
 
-`--verify` also folds `postgres.dev_schema` into its read scope for the length of that one
-command, because dbt writes the relations it is judging there and that namespace
-is refused as a source everywhere else. The widening shows in the envelope's
-`connection.target`; nothing is written back to `.dex/config.yml`.
+`transform test --mutate` prices its whole batch as one number and confirms it
+once, then runs one dbt invocation per mutant. Nothing is materialized: a mutant
+builds as an ephemeral model, so the dev namespace holds exactly the relations it
+held before. A budget that runs out partway stops the run, and the remaining
+mutants are reported `not_run` rather than the budget being exceeded. Survivors
+are not yet compared with the model on the dev data on this connector, so each
+reports `equivalence.status: not_checked` with the reason, and nothing is
+priced or run for it.
+
+With `--downstream`, the tests of the models that read the mutated one run
+against each mutant too, routed through those models as ephemeral, so nothing
+is materialized there either. It is opt-in here because each downstream test
+recomputes the chain beneath it, and it is priced into the same single estimate:
+each mutant's line grows by the downstream tests it will run.
+
+
+`--verify` also reads `postgres.dev_schema` for the length of that one command,
+because dbt writes the relations it is judging there and that schema is refused
+as a source everywhere else. The schema need not exist yet: dbt creates it on a
+first build, and dex lists it after dbt has run. How that read is bounded is
+under **Read scope** in [`command-contract.md`](command-contract.md).
 
 
 `transform init` content-checks the dev schema (and, with `--layered-schemas`,
@@ -170,6 +245,6 @@ an injected clock, and enforces `statement_timeout` with psycopg's real
 `QueryCanceled`. Live: an env-gated integration suite (`DEX_TEST_PG_DSN`,
 plus `DEX_TEST_PG_DEV_PASSWORD` for builds) against the seeded database from
 `scripts/postgres_seed.sql`; `scripts/setup_postgres_dev.sh` stands up the
-same thing locally in Docker, and CI runs the suite against a free, keyless
-`postgres:16` service container (kept in the integration workflow for
-pattern parity, never a merge gate).
+same thing locally in Docker, and CI runs the suite against a free, keyless,
+digest-pinned `postgres:16` service container with its capabilities dropped
+(kept in the integration workflow for pattern parity, never a merge gate).

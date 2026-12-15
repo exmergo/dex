@@ -20,10 +20,11 @@ but transform and maintain require one, since dbt is what they edit and diff.
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,13 +45,30 @@ from .dbt_semantic import (
 )
 from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
-from .errors import ProjectError
+from .errors import ProjectError, RequestError
 from .metricflow_dialect import METRIC_TIME
+from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
 from .project_definitions import (
+    DeclaredColumnMeaning,
     DeclaredCompositeKey,
     DeclaredForeignKey,
     DeclaredKey,
+    ModelDeclaration,
     ProjectDefinitions,
+    read_history,
+    read_population,
+)
+from .project_definitions import (
+    DeclaredHistory as DeclaredHistory,
+)
+from .project_definitions import (
+    DeclaredHistoryMeasures as DeclaredHistoryMeasures,
+)
+from .project_definitions import (
+    DeclaredHistoryStatus as DeclaredHistoryStatus,
+)
+from .project_definitions import (
+    DeclaredHistoryTime as DeclaredHistoryTime,
 )
 from .semantic_catalog import (
     DIMENSIONS_PER_DECLARATION,
@@ -68,16 +86,85 @@ from .semantic_catalog import (
     merge_element_fields,
     qualified_dimension,
 )
+from .semantic_declarations import catalog_description
 
 PROJECT_FILE = "dbt_project.yml"
 PROFILES_FILE = "profiles.yml"
+# Where dbt writes by default. Readers go through :func:`manifest_file` and
+# :func:`semantic_manifest_file`, which honor the project's target path and
+# Dex's own isolated artifact directory (issue #1014); these name the default
+# for messages and for callers that predate them.
 MANIFEST_PATH = Path("target") / "manifest.json"
 SEMANTIC_MANIFEST_PATH = Path("target") / "semantic_manifest.json"
+
+
+def manifest_file(project: Path | str) -> Path:
+    """The ``manifest.json`` to read: the newest of Dex's and the project's.
+
+    See :func:`~.transform.artifact_runtime.readable_artifact`.
+    """
+
+    from .transform.artifact_runtime import readable_artifact
+
+    return readable_artifact(project, "manifest.json")
+
+
+def semantic_manifest_file(project: Path | str) -> Path:
+    """The ``semantic_manifest.json`` to read, chosen as :func:`manifest_file`."""
+
+    from .transform.artifact_runtime import readable_artifact
+
+    return readable_artifact(project, "semantic_manifest.json")
+
+
+def stale_semantic_files(project: Path | str) -> list[str]:
+    """Semantic YAML files written after the semantic manifest a reader would use.
+
+    ``transform apply`` writes the YAML and leaves the compiled manifest alone, so
+    until ``dbt parse`` runs, a local read answers from the old layer (#1269,
+    #1417). Only files newer than the manifest are parsed, to see whether their
+    top level declares ``semantic_models`` or ``metrics``. Empty with no manifest,
+    which has its own message.
+    """
+
+    root = Path(project)
+    try:
+        compiled = semantic_manifest_file(root).stat().st_mtime
+        raw = yaml.safe_load((root / PROJECT_FILE).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return []
+    model_paths = raw.get("model-paths", ["models"]) if isinstance(raw, dict) else []
+    if not isinstance(model_paths, list):
+        return []
+    stale: list[str] = []
+    for configured in model_paths:
+        for path in sorted((root / str(configured)).rglob("*")):
+            if path.suffix not in (".yml", ".yaml"):
+                continue
+            try:
+                if path.stat().st_mtime <= compiled or not path.is_file():
+                    continue
+                parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                continue
+            if (
+                isinstance(parsed, dict)
+                and {"semantic_models", "metrics"} & parsed.keys()
+            ):
+                stale.append(path.relative_to(root).as_posix())
+    return stale
+
 
 # The ref()/source() call shapes as they appear in model SQL, schema YAML test
 # arguments, and semantic-model `model:` fields. Shared by every reader that
 # traces a dbt-level name, so they can never disagree on what counts as a ref.
-REF_PATTERN = re.compile(r"ref\(\s*['\"]([^'\"]+)['\"]")
+# A ref's first positional argument is the package when a second one follows
+# (dbt's `ref('package', 'model')`); group 1 is always the model, never the
+# package, and groups 2/3 carry the optional `v=`/`version=` label.
+REF_PATTERN = re.compile(
+    r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]"
+    r"(?:\s*,\s*(?:v|version)\s*=\s*(?:['\"]([^'\"]+)['\"]|([^\s,)]+)))?"
+)
 SOURCE_PATTERN = re.compile(r"source\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]")
 
 # dbt project-root files dex may author outside the model paths: the package
@@ -150,6 +237,7 @@ class DbtProjectView(BaseModel):
     analysis_paths: list[str] = Field(default_factory=lambda: ["analyses"])
     files: dict[str, SourceFile] = Field(default_factory=dict)
     manifest: dict[str, Any] | None = None
+    vars: dict[str, Any] = Field(default_factory=dict)
 
     def path_families(self) -> list[tuple[str, list[str]]]:
         """Every authored path family, as ``(name, configured paths)``.
@@ -221,8 +309,13 @@ def find_project(repo_root: Path | str = ".") -> Path:
     )
 
 
-def load(project_dir: Path | str = ".") -> DbtProjectView:
-    """Load the dbt project (source files + manifest if compiled)."""
+def load(
+    project_dir: Path | str = ".", *, read_manifest: bool = True
+) -> DbtProjectView:
+    """Load the dbt project (source files + manifest if compiled).
+
+    ``read_manifest=False`` reads the source files alone, for a caller whose
+    answer does not rest on the manifest (a corrupt one is then no refusal)."""
 
     root = Path(project_dir)
     project_file = root / PROJECT_FILE
@@ -305,14 +398,12 @@ def load(project_dir: Path | str = ".") -> DbtProjectView:
             )
 
     manifest: dict[str, Any] | None = None
-    manifest_file = root / MANIFEST_PATH
-    if manifest_file.is_file():
+    compiled = manifest_file(root)
+    if read_manifest and compiled.is_file():
         try:
-            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            manifest = json.loads(compiled.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            raise DbtProjectError(
-                f"corrupt manifest at {manifest_file}: {exc}"
-            ) from exc
+            raise DbtProjectError(f"corrupt manifest at {compiled}: {exc}") from exc
 
     return DbtProjectView(
         root=str(root),
@@ -327,7 +418,27 @@ def load(project_dir: Path | str = ".") -> DbtProjectView:
         analysis_paths=analysis_paths,
         files=files,
         manifest=manifest,
+        vars=_project_vars(raw, str(project_name)),
     )
+
+
+def _project_vars(raw: dict[str, Any], project_name: str) -> dict[str, Any]:
+    """Static ``vars:`` declared in ``dbt_project.yml`` for ``project_name``.
+
+    Reads the root ``vars:`` mapping and overlays any sub-mapping scoped to the
+    project's own package name, matching dbt's precedence between global and
+    package-scoped project variables.
+    """
+
+    declared = raw.get("vars")
+    if not isinstance(declared, dict):
+        return {}
+    resolved = {str(key): value for key, value in declared.items()}
+    scoped = declared.get(project_name)
+    if isinstance(scoped, dict):
+        for key, value in scoped.items():
+            resolved[str(key)] = value
+    return resolved
 
 
 def resolve_target(project_dir: Path | str, target: str | None = None) -> TargetInfo:
@@ -378,10 +489,10 @@ def target_identifiers(
 
     Where ``resolve_target`` answers "which adapter", this answers "which
     database, schema, warehouse". It exists so the engine can compare the
-    rendered profile against ``.dex/config.yml`` and refuse a build whose config
-    has silently drifted out of the profile that actually governs it. Missing
-    profile or target yields ``{}``: the caller degrades to no check rather than
-    erroring on a project it cannot read.
+    profile's target identifiers against ``.dex/config.yml`` and refuse a build
+    whose config has silently drifted out of the profile that actually governs
+    it. Missing profile or target yields ``{}``: the caller degrades to no check
+    rather than erroring on a project it cannot read.
     """
 
     project = Path(project_dir)
@@ -402,6 +513,25 @@ def target_identifiers(
         for key, value in output.items()
         if key in _TARGET_IDENTIFIER_KEYS and value is not None
     }
+
+
+def target_names(project_dir: Path | str) -> list[str]:
+    """The output names the project's profile declares, and nothing else.
+
+    Only the names leave this module, never an output's fields, so the list is
+    envelope-safe as :func:`target_identifiers` is. ``dex init`` reads it to
+    propose ``dbt_prod_target`` (#1658). An unreadable profile yields ``[]``.
+    """
+
+    project = Path(project_dir)
+    try:
+        view_profile = load(project).profile_name
+        profiles = _load_profiles(project)
+    except (DbtProjectError, yaml.YAMLError):
+        return []
+    profile = profiles.get(view_profile)
+    outputs = profile.get("outputs") if isinstance(profile, dict) else None
+    return [str(name) for name in outputs] if isinstance(outputs, dict) else []
 
 
 def target_role(project_dir: Path | str, target: str | None = None) -> str | None:
@@ -495,6 +625,15 @@ def duckdb_target_path(
     raw_path = output.get("path")
     if not raw_path or str(raw_path) == ":memory:":
         return None
+    if "{{" in str(raw_path):
+        import os
+
+        from .connect import _profile_scalar
+
+        resolved = _profile_scalar(raw_path, os.environ)
+        if not resolved:
+            return None
+        raw_path = resolved
     path = Path(str(raw_path))
     return path if path.is_absolute() else project / path
 
@@ -521,6 +660,34 @@ def _load_profiles(project_dir: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
+def write_project_file(path: Path, content: str, *, newline: str | None = None) -> None:
+    """Write one file into a dbt project, creating its parent directories.
+
+    ``profiles.yml`` is written owner-only (0600) whatever the umask says. What
+    dex renders there holds ``env_var()`` references and key paths, never a
+    secret, but it is the file people hand-edit a password into, and at the
+    usual 0644 that password is readable by every account on the machine. The
+    mode is set on the open descriptor before anything is written, so the
+    new content is never briefly exposed, and an existing file dex rewrites is
+    tightened the same way. Windows governs access through ACLs rather than mode
+    bits, so there the call changes nothing that matters, and before Python 3.13
+    ``fchmod`` does not exist on it at all.
+
+    ``newline`` is :func:`open`'s: ``""`` writes ``content``'s line endings as
+    they are, for a caller that read the file as bytes and splices into it.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.name != PROFILES_FILE:
+        path.write_text(content, encoding="utf-8", newline=newline)
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
+        handle.write(content)
+
+
 def write_edits(
     edits: list[Edit], project_dir: Path | str, *, confirmed: bool = False
 ) -> ApplyResult:
@@ -536,10 +703,17 @@ def write_edits(
     Any conflict with ``confirmed=False`` writes nothing and surfaces the
     divergence as diffs of current content against the plan's proposal. With
     ``confirmed=True`` the conflicts are overridden explicitly.
+
+    A create and a delete whose paths differ only by case (#981) are one rename
+    on a case-insensitive filesystem: the create would otherwise read as already
+    applied against the file the delete then removes. Those two edits are kept
+    together and written through a temporary name so the model file survives.
     """
 
     root = Path(project_dir)
     view = load(project_dir)
+
+    case_renames = _case_only_renames(edits)
 
     staged: list[tuple[Path, Edit, str | None]] = []
     conflicts: list[Conflict] = []
@@ -549,24 +723,15 @@ def write_edits(
         current = (
             target_path.read_text(encoding="utf-8") if target_path.is_file() else None
         )
-        current_hash = content_hash(current) if current is not None else None
-
-        if edit.op is EditOp.DELETE and current is None:
-            # Already gone (e.g. a re-run): a no-op, not a conflict.
+        action = stage_action(edit, current, case_renames)
+        if action is None:
             continue
-        if (
-            edit.op is EditOp.UPSERT
-            and current is not None
-            and current == edit.new_content
-        ):
-            # Already applied (e.g. a re-run): a no-op, not a conflict.
-            continue
-        if current_hash != edit.old_content_hash:
+        if action == "conflict":
             conflicts.append(
                 Conflict(
                     path=edit.path,
                     expected_sha256=edit.old_content_hash,
-                    found_sha256=current_hash,
+                    found_sha256=content_hash(current) if current is not None else None,
                 )
             )
         # A delete renders as a diff against /dev/null (new is None).
@@ -577,14 +742,124 @@ def write_edits(
         return ApplyResult(written=[], diffs=diffs, conflicts=conflicts)
 
     written: list[str] = []
+    handled_keys: set[str] = set()
+    staged_by_path = {
+        edit.path: (target_path, edit, current) for target_path, edit, current in staged
+    }
     for target_path, edit, _current in staged:
+        key = _casefold_path(edit.path)
+        if key in handled_keys:
+            continue
+        pair = case_renames.get(key)
+        if (
+            pair is not None
+            and pair[0].path in staged_by_path
+            and pair[1].path in staged_by_path
+        ):
+            delete_edit, create_edit = pair
+            delete_path = staged_by_path[delete_edit.path][0]
+            create_path = staged_by_path[create_edit.path][0]
+            _apply_case_only_rename(
+                delete_path, create_path, create_edit.new_content or ""
+            )
+            written.append(create_edit.path)
+            handled_keys.add(key)
+            continue
         if edit.op is EditOp.DELETE:
             target_path.unlink(missing_ok=True)
         else:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(edit.new_content, encoding="utf-8")
+            write_project_file(target_path, edit.new_content)
         written.append(edit.path)
     return ApplyResult(written=written, diffs=diffs, conflicts=conflicts)
+
+
+def stage_action(
+    edit: Edit,
+    current: str | None,
+    case_renames: dict[str, tuple[Edit, Edit]],
+) -> str | None:
+    """What :func:`write_edits` does with ``edit`` against ``current``, the
+    file as it reads now: None to leave it out, ``"conflict"`` where a human
+    changed the file since planning, ``"write"`` otherwise. Read-only, so a
+    caller that reports conflicts without writing reports these.
+
+    A delete of a file already gone, and an upsert already on disk, are left
+    out (a re-run). A case-only rename's create (``case_renames``, from
+    :func:`case_only_renames`) resolves to the file being renamed on a
+    case-insensitive filesystem; that is neither applied nor a conflict
+    (#981)."""
+
+    current_hash = content_hash(current) if current is not None else None
+    if edit.op is EditOp.DELETE and current is None:
+        return None
+    pair = case_renames.get(_casefold_path(edit.path))
+    is_rename_create = (
+        pair is not None
+        and edit.op is EditOp.UPSERT
+        and edit.old_content_hash is None
+        and current_hash in (None, pair[0].old_content_hash)
+    )
+    if (
+        edit.op is EditOp.UPSERT
+        and current is not None
+        and current == edit.new_content
+        and not is_rename_create
+    ):
+        return None
+    if current_hash != edit.old_content_hash and not is_rename_create:
+        return "conflict"
+    return "write"
+
+
+def case_only_renames(edits: list[Edit]) -> dict[str, tuple[Edit, Edit]]:
+    """The case-only renames among ``edits``, as :func:`stage_action` reads
+    them."""
+
+    return _case_only_renames(edits)
+
+
+def _casefold_path(path: str) -> str:
+    return Path(path).as_posix().casefold()
+
+
+def _case_only_renames(edits: list[Edit]) -> dict[str, tuple[Edit, Edit]]:
+    """Casefold key → (delete, create) when both appear with different spellings."""
+
+    deletes: dict[str, Edit] = {}
+    creates: dict[str, Edit] = {}
+    for edit in edits:
+        key = _casefold_path(edit.path)
+        if edit.op is EditOp.DELETE:
+            deletes[key] = edit
+        elif edit.op is EditOp.UPSERT and edit.old_content_hash is None:
+            creates[key] = edit
+    out: dict[str, tuple[Edit, Edit]] = {}
+    for key, delete in deletes.items():
+        create = creates.get(key)
+        if create is not None and delete.path != create.path:
+            out[key] = (delete, create)
+    return out
+
+
+def _apply_case_only_rename(
+    delete_path: Path, create_path: Path, new_content: str
+) -> None:
+    """Rename through a temporary sibling so a case-only change sticks (#981)."""
+
+    parent = delete_path.parent
+    tmp_path = parent / (delete_path.name + ".__dex_case_rename__")
+    if tmp_path.exists():
+        tmp_path.unlink()
+    # Move the existing inode aside first. On a case-insensitive filesystem
+    # delete_path and create_path name the same file; replace through a temp so
+    # the final spelling is the create's.
+    source = delete_path if delete_path.exists() else create_path
+    if source.exists():
+        source.replace(tmp_path)
+    write_project_file(tmp_path, new_content)
+    if create_path.exists() and create_path.resolve() != tmp_path.resolve():
+        create_path.unlink()
+    tmp_path.replace(create_path)
 
 
 def contained_path(root: Path, rel_path: str, view: DbtProjectView) -> Path:
@@ -682,6 +957,40 @@ def node_name(path: str) -> str:
     return path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
 
 
+def model_file(view: DbtProjectView, name: str) -> str:
+    """The key in ``view.files`` of the one ``.sql`` file that builds model ``name``.
+
+    Every command that takes a model by name finds its file here, so two of them
+    cannot disagree about which file is the model. Membership is decided by
+    :func:`path_family`, the traversal containment uses, never by comparing the
+    configured string against the key: the keys are POSIX on every platform and a
+    configured ``src/models``, ``./models`` or ``models/`` is not spelled the way
+    the keys are, and a string prefix would put ``models_analysis/`` under
+    ``models``. A snapshot of the same name is not a model.
+
+    Raises ``RequestError`` when no model has the name, or when more than one file
+    does, which dbt would refuse at parse anyway.
+    """
+
+    root = Path(view.root)
+    # Name first: the family check resolves paths on disk, so it runs only on
+    # the candidates.
+    matches = sorted(
+        path
+        for path in view.files
+        if path.endswith(".sql")
+        and node_name(path) == name
+        and path_family(root, path, view) == "model"
+    )
+    if not matches:
+        raise RequestError(
+            f"no model named '{name}' found under {', '.join(view.model_paths)}"
+        )
+    if len(matches) > 1:
+        raise RequestError(f"'{name}' is ambiguous: {', '.join(matches)}")
+    return matches[0]
+
+
 # --- Jinja: what a template calls ---------------------------------------------
 #
 # One scanner, two policies on top of it. `render_model_sql` refuses anything it
@@ -699,16 +1008,20 @@ _JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
 _JINJA_REGION = re.compile(r"\{\{(.*?)\}\}|\{%(.*?)%\}", re.DOTALL)
 _CALL_START = re.compile(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_.]*)\s*\(")
 _QUOTED_ARG = re.compile(r"^(['\"])([^'\"]*)\1$")
+_QUOTED_DOUBLED_ARG = re.compile(r"^''([^']*)''$")
+# `==` is a comparison, not a keyword argument.
+_KEYWORD_ARG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)")
 
 
 class JinjaCall(BaseModel):
     """One call written inside a jinja region, with its arguments as read.
 
     An ``args`` entry is the literal string dex read, or ``None`` where the
-    argument was anything else: a variable, a concatenation, a nested call, a
-    keyword form. ``None`` means *dex did not resolve this*, never *there is
-    nothing here*, and every consumer has to keep that distinction: collapsing
-    the two is how a reference silently goes missing.
+    argument was anything else: a variable, a concatenation, or a nested call.
+    A keyword form is dropped from ``args`` rather than recorded as ``None``.
+    ``None`` means *dex did not resolve this*, never *there is nothing here*,
+    and every consumer has to keep that distinction: collapsing the two is how
+    a reference silently goes missing.
 
     Nested calls are reported in their own right, so ``{{ ref(var('x')) }}``
     yields both the resolved ``var('x')`` and the unresolved ``ref``. Reporting
@@ -812,6 +1125,43 @@ def jinja_calls(content: str) -> list[JinjaCall]:
     return [call for region in regions for call in region.calls]
 
 
+def mask_yaml_comments(content: str) -> str:
+    """Mask YAML comments with spaces, preserving character positions and lines.
+
+    Jinja expressions inside YAML comments must not become referenced sites,
+    while expressions in YAML scalar values (quoted, unquoted, or multi-line block
+    scalars) keep their original line and column positions.
+    """
+
+    try:
+        tokens = [
+            t for t in yaml.scan(content) if t.start_mark.index < t.end_mark.index
+        ]
+        ranges = [(t.start_mark.index, t.end_mark.index) for t in tokens]
+    except yaml.YAMLError:
+        return re.sub(r"(?m)^[ \t]*#.*$", lambda m: " " * len(m.group()), content)
+
+    starts = [s for s, _ in ranges]
+    chars = list(content)
+    n = len(content)
+    i = 0
+    while i < n:
+        hash_pos = content.find("#", i)
+        if hash_pos == -1:
+            break
+        pos = bisect.bisect_right(starts, hash_pos) - 1
+        if pos < 0 or not (ranges[pos][0] <= hash_pos < ranges[pos][1]):
+            line_end = content.find("\n", hash_pos)
+            if line_end == -1:
+                line_end = n
+            for j in range(hash_pos, line_end):
+                chars[j] = " "
+            i = line_end
+        else:
+            i = hash_pos + 1
+    return "".join(chars)
+
+
 #: One argument as read: its literal value (``None`` when dex did not resolve it)
 #: and the absolute half-open span of that literal's contents (``None`` likewise).
 _Argument = tuple[str | None, tuple[int, int] | None]
@@ -869,29 +1219,44 @@ def _split_args(inner: str, masked_inner: str, base: int) -> tuple[_Argument, ..
     args: list[_Argument] = []
     depth = 0
     start = 0
+
+    def append(end: int) -> None:
+        parsed = _literal(inner[start:end], base + start)
+        if parsed is not None:
+            args.append(parsed)
+
     for index, char in enumerate(masked_inner):
         if char in "([{":
             depth += 1
         elif char in ")]}":
             depth -= 1
         elif char == "," and depth == 0:
-            args.append(_literal(inner[start:index], base + start))
+            append(index)
             start = index + 1
-    args.append(_literal(inner[start:], base + start))
+    append(len(inner))
     return tuple(args)
 
 
-def _literal(text: str, base: int) -> _Argument:
+def _literal(text: str, base: int) -> _Argument | None:
     """One argument's literal value and the span of its contents, or two ``None``.
 
-    The span covers what is *between* the quotes, so a rewriter replaces the
-    name and leaves the quoting style the author chose alone.
+    Returns ``None`` for a keyword argument (``identifier=...``, optional
+    whitespace around ``=``), which is dropped from ``args`` rather than
+    recorded as an unread value. The span covers what is *between* the quotes,
+    so a rewriter replaces the name and leaves the quoting style the author
+    chose alone.
     """
 
-    quoted = _QUOTED_ARG.match(text.strip())
+    stripped = text.strip()
+    if _KEYWORD_ARG.match(stripped):
+        return None
+    offset = base + len(text) - len(text.lstrip())
+    doubled = _QUOTED_DOUBLED_ARG.match(stripped)
+    if doubled is not None:
+        return doubled.group(1), (offset + doubled.start(1), offset + doubled.end(1))
+    quoted = _QUOTED_ARG.match(stripped)
     if quoted is None:
         return None, None
-    offset = base + len(text) - len(text.lstrip())
     return quoted.group(2), (offset + quoted.start(2), offset + quoted.end(2))
 
 
@@ -1126,44 +1491,467 @@ def definitions(
 
     if defs.manifest_loaded:
         _flag_stale_manifest(view, defs)
+    if not defs.manifest_loaded or defs.manifest_stale:
+        _declarations_from_yaml(view, defs)
     return defs
 
 
-def strip_relation_quoting(relation: str) -> str:
-    """``"db"."schema"."table"`` / `` `project.dataset.table` `` / bracketed
-    forms down to plain dotted parts, matching adapter-normalized identifiers."""
+def _declarations_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
+    """Model declarations (#491) straight from the schema YAML (#498).
 
-    text = relation.strip()
-    # BigQuery wraps the whole dotted name in one backtick pair; strip before
-    # splitting so the dots become visible.
-    if text.startswith("`") and text.endswith("`"):
-        text = text.strip("`")
-    parts = [
-        part.strip().strip('"').strip("`").lstrip("[").rstrip("]")
-        for part in text.split(".")
-    ]
-    return ".".join(part for part in parts if part)
+    Used without a manifest, and also over a stale one: a declaration is plain
+    YAML a human edits, so a manifest compiled before the edit would report a
+    removed population or a changed grain as though it still held. The YAML is
+    the repository's current word, so it replaces whatever the manifest said;
+    the relation still comes from the manifest where it resolved one. A model
+    entry in two files (which dbt refuses) is read from the first path in sorted
+    order, as the declaration fingerprint reads it.
+    """
+
+    from .model_versions import entry_variants
+
+    declarations: dict[str, ModelDeclaration] = {}
+    for parsed, _path in sorted(yaml_documents(view), key=lambda d: d[1]):
+        variants = [
+            variant
+            for raw in parsed.get("models") or []
+            if isinstance(raw, dict)
+            for variant in entry_variants(raw)
+        ]
+        for model, entry in variants:
+            if model in declarations:
+                continue
+            declaration = declared_meaning(
+                entry,
+                model,
+                relation=defs.model_relations.get(model) or _version_alias(entry),
+                source="yaml",
+            )
+            if declaration is not None:
+                declarations[model] = declaration
+    defs.model_declarations = declarations
+
+
+def _version_alias(entry: dict[str, Any]) -> str | None:
+    """The relation name a version builds under, read from its YAML alone.
+
+    Only for a version (an effective entry carries ``version``), where there is
+    no manifest to say: its configured ``alias``, else dbt's default
+    ``<name>_v<v>``. A project overriding ``generate_alias_name`` can differ,
+    which only a compiled manifest settles.
+    """
+
+    version = entry.get("version")
+    if version is None or not isinstance(entry.get("name"), str):
+        return None
+    config = entry.get("config") if isinstance(entry.get("config"), dict) else {}
+    alias = config.get("alias")
+    return alias if isinstance(alias, str) and alias else f"{entry['name']}_v{version}"
+
+
+_BIGQUERY_TYPE_ALIASES: dict[str, str] = {
+    "int64": "INT64",
+    "integer": "INT64",
+    "int": "INT64",
+    "smallint": "INT64",
+    "bigint": "INT64",
+    "tinyint": "INT64",
+    "byteint": "INT64",
+    "float64": "FLOAT64",
+    "float": "FLOAT64",
+    "numeric": "NUMERIC",
+    "decimal": "NUMERIC",
+    "bignumeric": "BIGNUMERIC",
+    "bigdecimal": "BIGNUMERIC",
+    "bool": "BOOL",
+    "boolean": "BOOL",
+    "string": "STRING",
+    "varchar": "STRING",
+    "text": "STRING",
+    "timestamp": "TIMESTAMP",
+    "datetime": "DATETIME",
+    "date": "DATE",
+    "time": "TIME",
+    "bytes": "BYTES",
+    "record": "STRUCT",
+    "struct": "STRUCT",
+}
+
+_DUCKDB_TYPE_ALIASES: dict[str, str] = {
+    "integer": "INTEGER",
+    "int": "INTEGER",
+    "int4": "INTEGER",
+    "signed": "INTEGER",
+    "bigint": "BIGINT",
+    "int8": "BIGINT",
+    "long": "BIGINT",
+    "smallint": "SMALLINT",
+    "int2": "SMALLINT",
+    "short": "SMALLINT",
+    "tinyint": "TINYINT",
+    "int1": "TINYINT",
+    "hugeint": "HUGEINT",
+    "uinteger": "UINTEGER",
+    "uint4": "UINTEGER",
+    "ubigint": "UBIGINT",
+    "uint8": "UBIGINT",
+    "usmallint": "USMALLINT",
+    "uint2": "USMALLINT",
+    "utinyint": "UTINYINT",
+    "uint1": "UTINYINT",
+    "uhugeint": "UHUGEINT",
+    "varchar": "VARCHAR",
+    "char": "VARCHAR",
+    "bpchar": "VARCHAR",
+    "text": "VARCHAR",
+    "string": "VARCHAR",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "logical": "BOOLEAN",
+    "float": "FLOAT",
+    "float4": "FLOAT",
+    "real": "FLOAT",
+    "double": "DOUBLE",
+    "float8": "DOUBLE",
+    "decimal": "DECIMAL",
+    "numeric": "DECIMAL",
+    "timestamp": "TIMESTAMP",
+    "datetime": "TIMESTAMP",
+    "timestamp without time zone": "TIMESTAMP",
+    "timestamptz": "TIMESTAMPTZ",
+    "timestamp with time zone": "TIMESTAMPTZ",
+    "date": "DATE",
+    "time": "TIME",
+    "time without time zone": "TIME",
+    "timetz": "TIMETZ",
+    "time with time zone": "TIMETZ",
+    "blob": "BLOB",
+    "bytea": "BLOB",
+    "binary": "BLOB",
+    "varbinary": "BLOB",
+}
+
+_POSTGRES_TYPE_ALIASES: dict[str, str] = {
+    "integer": "INTEGER",
+    "int": "INTEGER",
+    "int4": "INTEGER",
+    "bigint": "BIGINT",
+    "int8": "BIGINT",
+    "smallint": "SMALLINT",
+    "int2": "SMALLINT",
+    "varchar": "VARCHAR",
+    "character varying": "VARCHAR",
+    "text": "VARCHAR",
+    "char": "CHARACTER",
+    "character": "CHARACTER",
+    "bpchar": "CHARACTER",
+    "string": "VARCHAR",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "double precision": "DOUBLE PRECISION",
+    "float8": "DOUBLE PRECISION",
+    "float": "DOUBLE PRECISION",
+    "real": "REAL",
+    "float4": "REAL",
+    "numeric": "NUMERIC",
+    "decimal": "NUMERIC",
+    "timestamp": "TIMESTAMP",
+    "timestamp without time zone": "TIMESTAMP",
+    "timestamptz": "TIMESTAMPTZ",
+    "timestamp with time zone": "TIMESTAMPTZ",
+    "date": "DATE",
+    "time": "TIME",
+    "time without time zone": "TIME",
+    "timetz": "TIMETZ",
+    "time with time zone": "TIMETZ",
+    "bytea": "BYTEA",
+}
+
+_SNOWFLAKE_TYPE_ALIASES: dict[str, str] = {
+    "number": "NUMBER",
+    "decimal": "NUMBER",
+    "numeric": "NUMBER",
+    "int": "NUMBER",
+    "integer": "NUMBER",
+    "bigint": "NUMBER",
+    "smallint": "NUMBER",
+    "tinyint": "NUMBER",
+    "byteint": "NUMBER",
+    "fixed": "NUMBER",
+    "varchar": "VARCHAR",
+    "string": "VARCHAR",
+    "text": "VARCHAR",
+    "char": "VARCHAR",
+    "character": "VARCHAR",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "float": "FLOAT",
+    "float4": "FLOAT",
+    "float8": "FLOAT",
+    "double": "FLOAT",
+    "double precision": "FLOAT",
+    "real": "FLOAT",
+    "timestamp": "TIMESTAMP_NTZ",
+    "datetime": "TIMESTAMP_NTZ",
+    "timestamp_ntz": "TIMESTAMP_NTZ",
+    "timestamp without time zone": "TIMESTAMP_NTZ",
+    "timestamptz": "TIMESTAMP_TZ",
+    "timestamp_tz": "TIMESTAMP_TZ",
+    "timestamp with time zone": "TIMESTAMP_TZ",
+    "timestamp_ltz": "TIMESTAMP_LTZ",
+    "date": "DATE",
+    "time": "TIME",
+    "binary": "BINARY",
+    "varbinary": "BINARY",
+}
+
+_CLICKHOUSE_TYPE_ALIASES: dict[str, str] = {
+    "int8": "INT8",
+    "tinyint": "INT8",
+    "int16": "INT16",
+    "smallint": "INT16",
+    "int32": "INT32",
+    "int": "INT32",
+    "integer": "INT32",
+    "int64": "INT64",
+    "bigint": "INT64",
+    "uint8": "UINT8",
+    "uint16": "UINT16",
+    "uint32": "UINT32",
+    "uint64": "UINT64",
+    "string": "STRING",
+    "text": "STRING",
+    "varchar": "STRING",
+    "char": "STRING",
+    "bool": "BOOL",
+    "boolean": "BOOL",
+    "float32": "FLOAT32",
+    "float": "FLOAT32",
+    "real": "FLOAT32",
+    "float64": "FLOAT64",
+    "double": "FLOAT64",
+    "double precision": "FLOAT64",
+    "decimal": "DECIMAL",
+    "datetime": "DATETIME",
+    "datetime64": "DATETIME64",
+    "date": "DATE",
+    "date32": "DATE32",
+}
+
+_DATABRICKS_TYPE_ALIASES: dict[str, str] = {
+    "int": "INT",
+    "integer": "INT",
+    "bigint": "BIGINT",
+    "long": "BIGINT",
+    "smallint": "SMALLINT",
+    "short": "SMALLINT",
+    "tinyint": "TINYINT",
+    "byte": "TINYINT",
+    "string": "STRING",
+    "text": "STRING",
+    "varchar": "STRING",
+    "char": "STRING",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "float": "FLOAT",
+    "real": "FLOAT",
+    "double": "DOUBLE",
+    "decimal": "DECIMAL",
+    "dec": "DECIMAL",
+    "numeric": "DECIMAL",
+    "timestamp": "TIMESTAMP",
+    "timestamp_ntz": "TIMESTAMP_NTZ",
+    "date": "DATE",
+}
+
+_TRINO_TYPE_ALIASES: dict[str, str] = {
+    "integer": "INTEGER",
+    "int": "INTEGER",
+    "bigint": "BIGINT",
+    "smallint": "SMALLINT",
+    "tinyint": "TINYINT",
+    "varchar": "VARCHAR",
+    "char": "VARCHAR",
+    "string": "VARCHAR",
+    "text": "VARCHAR",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "double": "DOUBLE",
+    "real": "REAL",
+    "decimal": "DECIMAL",
+    "timestamp": "TIMESTAMP",
+    "timestamp without time zone": "TIMESTAMP",
+    "timestamp with time zone": "TIMESTAMP WITH TIME ZONE",
+    "date": "DATE",
+    "time": "TIME",
+}
+
+_GENERIC_TYPE_ALIASES: dict[str, str] = {
+    "integer": "INTEGER",
+    "int": "INTEGER",
+    "int4": "INTEGER",
+    "signed": "INTEGER",
+    "bigint": "BIGINT",
+    "int8": "BIGINT",
+    "long": "BIGINT",
+    "smallint": "SMALLINT",
+    "int2": "SMALLINT",
+    "short": "SMALLINT",
+    "tinyint": "TINYINT",
+    "int1": "TINYINT",
+    "varchar": "VARCHAR",
+    "character varying": "VARCHAR",
+    "text": "VARCHAR",
+    "string": "VARCHAR",
+    "char": "VARCHAR",
+    "character": "VARCHAR",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "logical": "BOOLEAN",
+    "double": "DOUBLE",
+    "double precision": "DOUBLE",
+    "float8": "DOUBLE",
+    "float": "FLOAT",
+    "float4": "FLOAT",
+    "real": "FLOAT",
+    "decimal": "DECIMAL",
+    "numeric": "DECIMAL",
+    "timestamp": "TIMESTAMP",
+    "datetime": "TIMESTAMP",
+    "timestamp without time zone": "TIMESTAMP",
+    "timestamp_ntz": "TIMESTAMP",
+    "timestamptz": "TIMESTAMPTZ",
+    "timestamp with time zone": "TIMESTAMPTZ",
+    "timestamp_tz": "TIMESTAMPTZ",
+    "date": "DATE",
+    "time": "TIME",
+    "time without time zone": "TIME",
+    "timetz": "TIMETZ",
+    "time with time zone": "TIMETZ",
+}
+
+_CONNECTOR_TYPE_ALIASES: dict[str, dict[str, str]] = {
+    "bigquery": _BIGQUERY_TYPE_ALIASES,
+    "duckdb": _DUCKDB_TYPE_ALIASES,
+    "motherduck": _DUCKDB_TYPE_ALIASES,
+    "postgres": _POSTGRES_TYPE_ALIASES,
+    "redshift": _POSTGRES_TYPE_ALIASES,
+    "snowflake": _SNOWFLAKE_TYPE_ALIASES,
+    "clickhouse": _CLICKHOUSE_TYPE_ALIASES,
+    "databricks": _DATABRICKS_TYPE_ALIASES,
+    "trino": _TRINO_TYPE_ALIASES,
+}
+
+
+def _normalize_base_type(base: str, connector: str | None = None) -> str | None:
+    lowered = base.lower().strip()
+    if connector:
+        mapping = _CONNECTOR_TYPE_ALIASES.get(connector.lower().strip())
+        if mapping and lowered in mapping:
+            return mapping[lowered]
+    return _GENERIC_TYPE_ALIASES.get(lowered)
+
+
+def _split_type_and_params(type_str: str) -> tuple[str, str | None]:
+    """Split a data type into base name and normalized parameters.
+
+    Examples:
+        'VARCHAR(10)' -> ('VARCHAR', '10')
+        'decimal( 10, 2 )' -> ('DECIMAL', '10,2')
+        'TIMESTAMP(6) WITH TIME ZONE' -> ('TIMESTAMP WITH TIME ZONE', '6')
+        'ARRAY<INT64>' -> ('ARRAY<INT64>', None)
+    """
+    clean = type_str.strip()
+    if clean.upper().startswith("ARRAY<") and clean.endswith(">"):
+        return clean, None
+
+    match = re.search(r"\(([^)]*)\)", clean)
+    if not match:
+        return re.sub(r"\s+", " ", clean).strip().upper(), None
+
+    params = re.sub(r"\s+", "", match.group(1))
+    base = clean[: match.start()] + clean[match.end() :]
+    base = re.sub(r"\s+", " ", base).strip().upper()
+    return base, params
+
+
+def types_equal(
+    declared: str | None,
+    actual: str | None,
+    connector: str | None = None,
+) -> bool:
+    """Whether declared and actual data types are equivalent (#1033).
+
+    Normalizes connector-specific aliases across integer, string, float/numeric,
+    boolean, and temporal type families.
+
+    Parameterized types (such as `VARCHAR(10)` against `VARCHAR`) are treated as
+    compatible when one side omits parameters, accommodating engines (such as
+    DuckDB or Snowflake) that do not report length/scale in metadata reflection.
+    When both sides specify parameters, the parameters must match (normalizing
+    whitespace).
+
+    A type Dex cannot normalize falls back to case-insensitive exact string
+    match and is not silently assumed to pass.
+    """
+    if declared is None or actual is None:
+        return True
+
+    dec_clean = declared.strip()
+    act_clean = actual.strip()
+    if dec_clean.lower() == act_clean.lower():
+        return True
+
+    if (
+        dec_clean.upper().startswith("ARRAY<")
+        and dec_clean.endswith(">")
+        and act_clean.upper().startswith("ARRAY<")
+        and act_clean.endswith(">")
+    ):
+        return types_equal(dec_clean[6:-1], act_clean[6:-1], connector=connector)
+
+    base_dec, params_dec = _split_type_and_params(dec_clean)
+    base_act, params_act = _split_type_and_params(act_clean)
+
+    norm_dec = _normalize_base_type(base_dec, connector)
+    norm_act = _normalize_base_type(base_act, connector)
+
+    if norm_dec is None or norm_act is None:
+        return False
+
+    if norm_dec != norm_act:
+        return False
+
+    if params_dec is not None and params_act is not None:
+        return params_dec == params_act
+
+    # One side specified parameters and the other was unparameterized:
+    # Deliberately treated as compatible (e.g. varchar(10) against VARCHAR).
+    return True
 
 
 def column_contract_divergence(
-    declared: dict[str, str | None], actual: dict[str, str | None]
+    declared: dict[str, str | None],
+    actual: dict[str, str | None],
+    connector: str | None = None,
 ) -> tuple[list[str], list[str], list[tuple[str, str, str]]]:
     """A declared column contract against what actually exists, in both
     directions, plus type mismatches where both sides state one.
 
     Shared between `transform plan`'s authored-SELECT-list comparison
-    (#214) and `maintain verify`'s built-relation comparison (#230): both
-    reduce to the same set math over a model's declared and actual columns,
-    and only differ in where each side's names and types come from.
+    (#214) and `maintain verify`'s built-relation comparison (#230, #1033):
+    both reduce to the same set math over a model's declared and actual
+    columns, and only differ in where each side's names and types come from.
 
     ``declared``/``actual`` are column name (already lowercased by the
     caller) -> its type, or ``None`` where the caller has no type for that
-    side -- a plan-time SELECT list names no types at all, so #214's caller
+    side: a plan-time SELECT list names no types at all, so #214's caller
     never passes one. Returns ``(missing, extra, mismatched)``: names in
     ``declared`` and not ``actual``, names in ``actual`` and not
     ``declared``, and ``(name, declared_type, actual_type)`` for a name both
-    sides state with a type that disagrees. A name whose type is absent on
-    either side is not a mismatch: absence is not evidence of a difference.
+    sides state with a type that disagrees under the connector's type
+    aliases (#1033). A name whose type is absent on either side is not a
+    mismatch: absence is not evidence of a difference.
     """
 
     missing = sorted(set(declared) - set(actual))
@@ -1174,23 +1962,130 @@ def column_contract_divergence(
         if (
             declared_type
             and actual_type
-            and declared_type.lower() != actual_type.lower()
+            and not types_equal(declared_type, actual_type, connector=connector)
         ):
             mismatched.append((name, declared_type, actual_type))
     return missing, extra, mismatched
 
 
-def _parse_relation_ref(value: Any) -> str | None:
-    """A ``ref('x')`` / ``source('a', 'b')`` argument as a referable name."""
+#: The per-column declaration fields exploration reads back (#498).
+_MEANING_FIELDS = ("role", "unit", "additivity", "references")
+
+
+def declared_meaning(
+    entry: Any, model: str, *, relation: str | None, source: str
+) -> ModelDeclaration | None:
+    """A model's declaration (#491) as the neutral read model, or None.
+
+    Read from a YAML ``models:`` entry (``columns`` a list) or a compiled manifest
+    node (``columns`` a mapping), through the same ``meta`` precedence
+    :func:`declared_grain` uses. Lenient by design: a field of the wrong shape is
+    left out rather than raised on, because this is a read of what a human wrote,
+    and the writer (`transform plan`) is where a malformed declaration is refused.
+    None when the entry declares none of grain, population, columns, or history.
+    """
+
+    from .guards.pii_meta import entry_meta
+
+    dex = entry_meta(entry).get("dex")
+    dex = dex if isinstance(dex, dict) else {}
+    population = read_population(dex.get("population"))
+    history = read_history(dex.get("history"))
+
+    columns: dict[str, DeclaredColumnMeaning] = {}
+    raw = entry.get("columns") if isinstance(entry, dict) else None
+    items = (
+        list(raw.items())
+        if isinstance(raw, dict)
+        else [(None, column) for column in raw]
+        if isinstance(raw, list)
+        else []
+    )
+    for key, column in items:
+        if not isinstance(column, dict):
+            continue
+        name = column.get("name") if isinstance(column.get("name"), str) else key
+        if not isinstance(name, str) or not name:
+            continue
+        column_dex = entry_meta(column).get("dex")
+        if not isinstance(column_dex, dict):
+            continue
+        stated = {
+            field: column_dex[field].strip()
+            for field in _MEANING_FIELDS
+            if isinstance(column_dex.get(field), str) and column_dex[field].strip()
+        }
+        if stated:
+            columns[name] = DeclaredColumnMeaning(**stated)
+
+    grain = declared_grain(entry)
+    if not (grain or population or columns or history):
+        return None
+    return ModelDeclaration(
+        model=model,
+        relation=relation,
+        grain=grain,
+        population=population,
+        columns=columns,
+        history=history,
+        source=source,
+    )
+
+
+def _parse_relation_ref(
+    value: Any, *, vmap: Mapping[str, Any] | None = None
+) -> str | None:
+    """A ``ref('x')`` / ``source('a', 'b')`` argument as a referable name.
+
+    When the ref carries ``v=`` / ``version=``, the version label
+    (``dim_teams.v2``) is returned. A bare ``ref('x')`` resolves through
+    ``vmap`` to the version an unversioned ``ref()`` would read
+    (``latest_version``), matching the manifest reader (#1125). A two-argument
+    ``ref('package', 'model')`` resolves to the model, never the package
+    (#1789); the package is only a namespace, not a referable name.
+    """
 
     if not isinstance(value, str):
         return None
     ref = REF_PATTERN.search(value)
     if ref:
-        return ref.group(1)
+        from .model_versions import ref_target, version_text
+
+        name = ref.group(1)
+        raw_version = ref.group(2) or ref.group(3)
+        version = version_text(raw_version) if raw_version is not None else None
+        if vmap is not None:
+            resolved = ref_target(name, version, vmap)
+            if resolved is not None:
+                return resolved
+        if version is not None:
+            return label_of(name, version)
+        return name
     src = SOURCE_PATTERN.search(value)
     if src:
         return f"{src.group(1)}.{src.group(2)}"
+    return None
+
+
+def declared_grain(entry: Any) -> list[str] | None:
+    """The grain a model's declaration states (``config.meta.dex.grain``, #491).
+
+    Read the same way from a YAML entry and from a compiled manifest node,
+    since dbt carries a model's ``config.meta`` onto the node in that shape;
+    top-level ``meta`` is read too, overlaid by ``config.meta`` as dbt merges
+    them. Anything but a non-empty list of column names is no declaration.
+    """
+
+    from .guards.pii_meta import entry_meta
+
+    dex = entry_meta(entry).get("dex")
+    grain = dex.get("grain") if isinstance(dex, dict) else None
+    if (
+        isinstance(grain, list)
+        and grain
+        and all(isinstance(column, str) and column for column in grain)
+    ):
+        return list(grain)
     return None
 
 
@@ -1202,9 +2097,15 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
     nodes = manifest.get("nodes") or {}
     sources = manifest.get("sources") or {}
 
-    # unique_id -> referable name, and referable name -> physical relation.
+    # unique_id -> label, and label -> physical relation. A versioned model's
+    # label carries its version, so each version keeps its own relation;
+    # `written` keeps the unversioned name a `ref()` or `source()` spells, which
+    # is what a relationships test's `to:` is matched against.
     names: dict[str, str] = {}
+    written: dict[str, str] = {}
     relations: dict[str, str] = {}
+    model_relations: dict[str, str] = {}
+    source_relations: dict[str, str] = {}
     for uid, node in nodes.items():
         if not isinstance(node, dict) or node.get("resource_type") != "model":
             continue
@@ -1214,12 +2115,34 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
         name = node.get("name")
         if not isinstance(name, str) or not name:
             continue
-        names[uid] = name
+        label = manifest_node_label(uid, node)
+        names[uid] = label
+        written[uid] = name
+        version = node.get("version")
+        if version not in (None, "") and str(version) == str(
+            node.get("latest_version")
+        ):
+            defs.version_defaults[name] = label
         relation = node.get("relation_name")
         # Ephemeral models compile with a null relation_name: referable in the
         # project but not physically resolvable, so they stay out of relations.
         if isinstance(relation, str) and relation:
-            relations[name] = strip_relation_quoting(relation)
+            relations[label] = model_relations[label] = strip_relation_quoting(relation)
+        grain = declared_grain(node)
+        if grain:
+            defs.declared_grains[label] = grain
+        declaration = declared_meaning(
+            node, label, relation=model_relations.get(label), source="manifest"
+        )
+        if declaration is not None:
+            defs.model_declarations[label] = declaration
+    # A versioned model whose YAML states no `latest_version` still has a
+    # default: dbt resolves an unversioned ref() to its greatest version (#1710).
+    ids = NodeIds.from_manifest(manifest)
+    for base in ids.versioned_bases():
+        latest = ids.for_edge(base).label
+        if latest is not None:
+            defs.version_defaults.setdefault(base, latest)
     for uid, node in sources.items():
         if not isinstance(node, dict):
             continue
@@ -1227,10 +2150,10 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
         if not (isinstance(source_name, str) and isinstance(table, str)):
             continue
         key = f"{source_name}.{table}"
-        names[uid] = key
+        names[uid] = written[uid] = key
         relation = node.get("relation_name")
         if isinstance(relation, str) and relation:
-            relations[key] = strip_relation_quoting(relation)
+            relations[key] = source_relations[key] = strip_relation_quoting(relation)
 
     def attached_name(node: dict[str, Any], exclude: str | None = None) -> str | None:
         attached = node.get("attached_node")
@@ -1245,6 +2168,26 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
             if name is not None and name != exclude:
                 return name
         return None
+
+    def referenced_name(node: dict[str, Any], to: str) -> str:
+        """The label of the node a relationships test's ``to:`` names.
+
+        Read off the test's own dependencies rather than the ``to:`` string,
+        because dbt has already resolved the reference there: a bare
+        ``ref('dim_customers')`` depends on the latest version's node and
+        ``ref('dim_customers', v=1)`` on v1's, and neither is recoverable from
+        the name alone. The child is excluded first so a test between two
+        versions of one model lands on the other version; a self-referencing
+        test depends on its child alone and lands there. The written name is
+        kept when the dependencies do not settle it.
+        """
+
+        attached = node.get("attached_node")
+        depends = node.get("depends_on")
+        dep_nodes = depends.get("nodes") if isinstance(depends, dict) else None
+        spelled = [dep for dep in dep_nodes or [] if written.get(dep) == to]
+        matches = [dep for dep in spelled if dep != attached] or spelled
+        return names[matches[0]] if len(matches) == 1 else to
 
     keys: dict[tuple[str, str], DeclaredKey] = {}
     composite_keys: dict[tuple[str, tuple[str, ...]], DeclaredCompositeKey] = {}
@@ -1290,6 +2233,7 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
             field = kwargs.get("field")
             if not to_model or not isinstance(field, str) or not field:
                 continue
+            to_model = referenced_name(node, to_model)
             child = attached_name(node, exclude=to_model)
             if child is None:
                 continue
@@ -1324,9 +2268,42 @@ def _declared_from_manifest(manifest: dict[str, Any], defs: ProjectDefinitions) 
 
     defs.declared_keys = list(keys.values())
     defs.declared_composite_keys = list(composite_keys.values())
-    defs.model_relations.update(relations)
+    defs.model_relations.update(model_relations)
+    defs.source_relations.update(source_relations)
     defs.manifest_loaded = True
     defs.relationship_source = "manifest"
+
+
+def _named_tests(test: dict[str, Any]) -> list[tuple[str, Any]]:
+    """``(test name, its mapping)`` for one dict entry of a ``tests:`` list.
+
+    dbt documents two spellings and ``TestBuilder.extract_test_args`` reads
+    both: the name as the entry's key with the test's mapping as its value
+    (``{unique: {...}}``), and the name under ``test_name:`` beside the rest
+    of the mapping (``{name: ..., test_name: unique, arguments: {...}}``).
+    """
+
+    name = test.get("test_name")
+    if isinstance(name, str):
+        return [(name, test)]
+    return list(test.items())
+
+
+def _test_arguments(config: Any) -> dict[str, Any]:
+    """A generic test's inputs as dbt reads them from its YAML mapping.
+
+    Since dbt Core 1.10.8 (``require_generic_test_arguments_property``, on by
+    default) inputs are written under ``arguments:``, and dbt merges that
+    mapping over the keys beside it, ``arguments`` winning, before the test
+    sees them. The manifest path never needs this, because the manifest's
+    ``test_metadata.kwargs`` is the merged result; the YAML path does, or it
+    reads no input from a test written the way dbt now asks.
+    """
+
+    if not isinstance(config, dict):
+        return {}
+    arguments = config.get("arguments")
+    return {**config, **arguments} if isinstance(arguments, dict) else config
 
 
 def _declared_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
@@ -1338,22 +2315,40 @@ def _declared_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
     (it names no single column), so it is read from the model's own ``tests:``/
     ``data_tests:`` block -- sibling to ``columns:``, never reached by the
     column loop below.
+
+    Each test is read the way dbt reads it (``_named_tests``,
+    ``_test_arguments``), so the inputs are found whether they are written
+    beside the test's name or under ``arguments:``, and the compiled and
+    uncompiled reads of one project agree.
     """
 
     keys: dict[tuple[str, str], DeclaredKey] = {}
     composite_keys: dict[tuple[str, tuple[str, ...]], DeclaredCompositeKey] = {}
+    from .model_versions import cached_version_map, entry_variants
+
+    file_contents = {path: sf.content for path, sf in view.files.items()}
+    vmap = cached_version_map(file_contents, view.model_paths)
+
     for parsed, _path in yaml_documents(view):
-        for entry in parsed.get("models") or []:
-            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
-                continue
-            model = entry["name"]
+        # A versioned model is read per version, under the label the manifest
+        # reader gives it, so the compiled and uncompiled reads agree (#895).
+        variants = [
+            variant
+            for raw in parsed.get("models") or []
+            if isinstance(raw, dict)
+            for variant in entry_variants(raw)
+        ]
+        for model, entry in variants:
+            grain = declared_grain(entry)
+            if grain:
+                defs.declared_grains[model] = grain
             for test in entry.get("tests") or entry.get("data_tests") or []:
                 if not isinstance(test, dict):
                     continue
                 combo_cfg = next(
                     (
                         cfg
-                        for name, cfg in test.items()
+                        for name, cfg in _named_tests(test)
                         if name == "unique_combination_of_columns"
                         or name.endswith(".unique_combination_of_columns")
                     ),
@@ -1361,8 +2356,7 @@ def _declared_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
                 )
                 if combo_cfg is None:
                     continue
-                combo_cfg = combo_cfg if isinstance(combo_cfg, dict) else {}
-                combo = combo_cfg.get("combination_of_columns")
+                combo = _test_arguments(combo_cfg).get("combination_of_columns")
                 if (
                     isinstance(combo, list)
                     and len(combo) >= 2
@@ -1385,10 +2379,10 @@ def _declared_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
                 for test in tests:
                     kind = test if isinstance(test, str) else None
                     if isinstance(test, dict):
-                        if "relationships" in test:
-                            cfg = test.get("relationships")
-                            cfg = cfg if isinstance(cfg, dict) else {}
-                            to_model = _parse_relation_ref(cfg.get("to"))
+                        named = dict(_named_tests(test))
+                        if "relationships" in named:
+                            cfg = _test_arguments(named["relationships"])
+                            to_model = _parse_relation_ref(cfg.get("to"), vmap=vmap)
                             field = cfg.get("field")
                             if to_model and isinstance(field, str) and field:
                                 defs.foreign_keys.append(
@@ -1402,7 +2396,7 @@ def _declared_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
                                 )
                             continue
                         kind = next(
-                            (k for k in ("unique", "not_null") if k in test), None
+                            (k for k in ("unique", "not_null") if k in named), None
                         )
                     if kind in ("unique", "not_null"):
                         key = keys.setdefault(
@@ -1425,7 +2419,7 @@ def _declared_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
 
 
 def _read_semantic_manifest(project: Path) -> tuple[dict[str, Any], str] | None:
-    return _read_semantic_manifest_file(project, SEMANTIC_MANIFEST_PATH)
+    return _read_semantic_manifest_file(project, semantic_manifest_file(project))
 
 
 @dataclass
@@ -1477,6 +2471,8 @@ def semantic_catalog(
     declares it rather than letting a short list read as the whole layer.
     """
 
+    from .guards.pii_meta import entry_meta
+
     read = _read_semantic_manifest(project)
     if read is None:
         raise DbtProjectError(
@@ -1501,6 +2497,11 @@ def semantic_catalog(
     # gets. Without it the PII gate would fall back to the name heuristic on every
     # token the join resolution added, which is the weaker screening.
     columns_by_definition: dict[tuple[str, str], tuple[str, str]] = {}
+    # The same, for a declaration defined as an expression: (relation, expression),
+    # which the gate parses for the columns it reads rather than screening the
+    # element's name alone.
+    computed: dict[str, tuple[str, str]] = {}
+    expressions_by_definition: dict[tuple[str, str], tuple[str, str]] = {}
     # (semantic model, bare dimension name) -> what the project says about it and
     # which column it sits on, so a path that reaches a declaration carries the
     # same words and the same physical column the declaration does. The hosted API
@@ -1508,6 +2509,7 @@ def semantic_catalog(
     # backends should not find one of them silent.
     words_by_definition: dict[tuple[str, str], dict[str, Any]] = {}
     custom_grains = _custom_granularities(manifest)
+    found: list[str] = []
 
     for entry in manifest.get("semantic_models") or []:
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
@@ -1626,17 +2628,30 @@ def semantic_catalog(
             for element in [*(entry.get("dimensions") or []), *declared_entities]:
                 column = physical_column(element)
                 name = element.get("name") if isinstance(element, dict) else None
-                if not column or not isinstance(name, str):
+                if not isinstance(name, str):
+                    continue
+                tokens = {name, qualified_dimension(primary, name)}
+                if not column:
+                    expression = element.get("expr")
+                    if isinstance(expression, str) and expression.strip():
+                        target = (relation, expression)
+                        expressions_by_definition[(model_name, name)] = target
+                        for token in tokens:
+                            computed.setdefault(token, target)
                     continue
                 columns_by_definition[(model_name, name)] = (relation, column)
-                for token in {name, qualified_dimension(primary, name)}:
+                for token in tokens:
                     physical.setdefault(token, (relation, column))
 
         models.append(
             SemanticModelInfo(
                 name=model_name,
                 label=entry.get("label"),
-                description=entry.get("description"),
+                # Dex's generated population sentence is repository prose, not a
+                # screened result; the native catalogs omit it the same way.
+                description=catalog_description(
+                    entry.get("description"), entry_meta(entry), found
+                ),
                 model_ref=node_relation.get("alias")
                 or _parse_relation_ref(str(entry.get("model", ""))),
                 agg_time_dimension=agg_time,
@@ -1674,6 +2689,9 @@ def semantic_catalog(
             column = columns_by_definition.get(declaration)
             if column is not None:
                 physical.setdefault(path.token, column)
+            expression = expressions_by_definition.get(declaration)
+            if expression is not None:
+                computed.setdefault(path.token, expression)
 
     index = _LayerIndex(
         measure_owner=measure_owner,
@@ -1718,8 +2736,13 @@ def semantic_catalog(
         dimension_scope=(
             DIMENSIONS_PER_QUERYABLE_PATH if resolved else DIMENSIONS_PER_DECLARATION
         ),
-        notes=_catalog_notes(metrics),
+        notes=[*found, *_catalog_notes(metrics)],
         physical_columns=physical,
+        # A token both maps resolve belongs to the column, which is the stronger
+        # evidence: a bare name two models share can be a column on one of them.
+        computed_columns={
+            token: target for token, target in computed.items() if token not in physical
+        },
     )
 
 
@@ -1975,6 +2998,11 @@ def _semantic_from_manifest(payload: dict[str, Any], defs: ProjectDefinitions) -
     when manifest.json is absent). ``input_measures`` is pre-resolved there, so
     ratio/derived chains need no chasing."""
 
+    # A semantic model names its relation by alias, which for a versioned or
+    # aliased model is not the model's label. Where the compiled manifest has
+    # already placed a model on that relation, its grain is filed under that
+    # model, so one relation is never two models to a consumer.
+    owner_of = {relation: label for label, relation in defs.model_relations.items()}
     measure_owner: dict[str, str] = {}
     for entry in payload.get("semantic_models") or []:
         if not isinstance(entry, dict):
@@ -1987,11 +3015,14 @@ def _semantic_from_manifest(payload: dict[str, Any], defs: ProjectDefinitions) -
         if not isinstance(model, str) or not model:
             continue
         relation = node_relation.get("relation_name")
+        owner = model
         if isinstance(relation, str) and relation:
-            defs.model_relations.setdefault(model, strip_relation_quoting(relation))
+            physical = strip_relation_quoting(relation)
+            owner = owner_of.get(physical, model)
+            defs.model_relations.setdefault(owner, physical)
         grain = _primary_entity_column(entry.get("entities"))
         if grain:
-            defs.primary_entities[model] = grain
+            defs.primary_entities[owner] = grain
         for measure in entry.get("measures") or []:
             if isinstance(measure, dict) and isinstance(measure.get("name"), str):
                 measure_owner[measure["name"]] = model

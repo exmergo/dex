@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+import yaml
+
 from exmergo_dex_core.cli import main
+from exmergo_dex_core.transform.semantic import validate_semantic_yaml
+from exmergo_dex_core.transform.validate import EditValidationError
 
 _VALID_SEMANTIC_YAML = """\
 semantic_models:
@@ -105,6 +110,7 @@ def test_semantic_define_creates_a_plan_not_a_file(
     assert envelope["status"] == "ok"
     assert envelope["diffs"] and envelope["diffs"][0]["op"] == "create"
     assert "transform apply" in envelope["data"]["next"]
+    assert not any("structural check only" in w for w in envelope.get("warnings", []))
     assert not (dbt_project_dir / "models/semantic/customers.yml").exists()
 
 
@@ -127,6 +133,7 @@ def test_semantic_define_rejects_invalid_metricflow_yaml(
     )
     assert rc == 1
     assert envelope["status"] == "error"
+    assert any("'nope' is not one of" in err for err in envelope["errors"])
 
 
 def test_semantic_define_requires_semantic_content(
@@ -581,6 +588,101 @@ def test_no_time_spine_warning_when_the_project_has_one(
     assert not any("time spine" in w for w in envelope["warnings"])
 
 
+# --- cumulative period_agg (#730) --------------------------------------------
+
+_PERIOD_AGG_WARNING = (
+    "metric 'stars_from_history' is cumulative with no period_agg; MetricFlow "
+    "defaults to 'first', so at week or month grain it reports each period's "
+    "first day, not its last. Set period_agg: last for a running total."
+)
+
+_CUMULATIVE_YAML = """\
+semantic_models:
+  - name: repo_history
+    description: Daily star counts.
+    model: ref('stg_customers')
+    defaults:
+      agg_time_dimension: signup_date
+    entities:
+      - name: repo
+        type: primary
+        expr: id
+    dimensions:
+      - name: signup_date
+        type: time
+        expr: cast('2020-01-01' as date)
+        type_params:
+          time_granularity: day
+    measures:
+      - name: stars
+        agg: sum
+        expr: id
+
+metrics:
+  - name: stars_from_history
+    label: Stars from history
+    type: cumulative
+    type_params:
+      measure: stars
+      cumulative_type_params:
+        grain_to_date: month
+{period_agg}  - name: star_events
+    label: Star events
+    type: simple
+    type_params:
+      measure: stars
+"""
+
+
+def _cumulative_yaml(*, period_agg: str | None) -> str:
+    line = f"        period_agg: {period_agg}\n" if period_agg is not None else ""
+    return _CUMULATIVE_YAML.format(period_agg=line)
+
+
+def _author_semantic(tmp_path: Path, capsys, content: str, mode: str) -> dict:
+    payload = _payload_file(tmp_path, content, name=f"{mode}-stars.json")
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "semantic",
+            mode,
+            "stars",
+            "--edits-file",
+            str(payload),
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    return envelope
+
+
+def test_cumulative_metric_without_period_agg_warns(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """plan and define share `_semantic_plan`, so both name the default."""
+
+    content = _cumulative_yaml(period_agg=None)
+    for mode in ("plan", "define"):
+        envelope = _author_semantic(tmp_path, capsys, content, mode)
+        assert envelope["status"] == "ok"
+        assert _PERIOD_AGG_WARNING in envelope["warnings"]
+        assert not any(
+            "star_events" in warning and "period_agg" in warning
+            for warning in envelope["warnings"]
+        )
+
+
+def test_period_agg_set_and_a_simple_metric_do_not_warn(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    content = _cumulative_yaml(period_agg="last")
+    for mode in ("plan", "define"):
+        envelope = _author_semantic(tmp_path, capsys, content, mode)
+        assert envelope["status"] == "ok"
+        assert not any("period_agg" in warning for warning in envelope["warnings"])
+
+
 # --- the unchanged class (#109) ----------------------------------------------
 
 
@@ -889,6 +991,211 @@ def test_definition_edit_finds_the_file_that_already_declares_the_name(
     assert envelope["data"]["updated"] == ["doubled"]
 
 
+_TRIPLED = {
+    "kind": "metric",
+    "content": (
+        "name: tripled\n"
+        "label: Tripled\n"
+        "type: derived\n"
+        "type_params:\n"
+        "  expr: customer_count * 3\n"
+        "  metrics:\n"
+        "    - name: customer_count\n"
+    ),
+}
+_NO_PATH_REFUSAL = (
+    "metric 'tripled' is not in the project, so there is no file to rewrite: "
+    "give it a path"
+)
+
+
+def test_a_new_definition_defaults_to_the_only_file_of_its_kind(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """#738: one file declares every metric and semantic model, so a new one
+    with no path has exactly one place to go, and the plan says it went there."""
+
+    _land_baseline(tmp_path, capsys, _COMMENTED_YAML)
+    orders = {
+        "kind": "semantic_model",
+        "content": (
+            "name: orders\n"
+            "model: ref('stg_customers')\n"
+            "entities:\n"
+            "  - name: customer_order\n"
+            "    type: primary\n"
+            "    expr: id\n"
+        ),
+    }
+    rc, envelope = _plan_definitions(tmp_path, capsys, [_TRIPLED, orders], "new.json")
+    assert rc == 0, envelope
+    assert envelope["data"]["paths"] == ["models/semantic/customers.yml"]
+    assert sorted(envelope["data"]["defined"]) == ["orders", "tripled"]
+    assert (
+        "metric 'tripled' placed in models/semantic/customers.yml, the project's "
+        "only file that declares metrics"
+    ) in envelope["warnings"]
+    assert (
+        "semantic_model 'orders' placed in models/semantic/customers.yml, the "
+        "project's only file that declares semantic models"
+    ) in envelope["warnings"]
+    assert "+  - name: tripled" in envelope["diffs"][0]["unified"]
+
+
+def test_a_new_definition_follows_its_own_kind_not_any_semantic_file(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """Semantic models in one file and metrics in another: two semantic files,
+    but only one declares metrics, so a new metric still has one home."""
+
+    _land_baseline(tmp_path, capsys, _COMMENTED_YAML)
+    (dbt_project_dir / "models" / "semantic" / "more_models.yml").write_text(
+        "semantic_models:\n"
+        "  - name: accounts\n"
+        "    model: ref('stg_customers')\n"
+        "    entities:\n"
+        "      - name: account\n"
+        "        type: primary\n"
+        "        expr: id\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(tmp_path, capsys, [_TRIPLED], "split.json")
+    assert rc == 0, envelope
+    assert envelope["data"]["paths"] == ["models/semantic/customers.yml"]
+    assert envelope["data"]["defined"] == ["tripled"]
+    assert any(
+        w.startswith("metric 'tripled' placed in models/semantic/customers.yml")
+        for w in envelope["warnings"]
+    )
+
+
+def test_a_first_metric_defaults_to_the_only_semantic_file(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """No metric exists yet, but one file declares every semantic model, so the
+    project's first metric has one place to go."""
+
+    models_only = _VALID_SEMANTIC_YAML.split("\nmetrics:\n")[0] + "\n"
+    _land_baseline(tmp_path, capsys, models_only)
+    first = {
+        "kind": "metric",
+        "content": (
+            "name: customers_total\n"
+            "label: Customers total\n"
+            "type: simple\n"
+            "type_params:\n"
+            "  measure: customer_count\n"
+        ),
+    }
+    rc, envelope = _plan_definitions(tmp_path, capsys, [first], "first.json")
+    assert rc == 0, envelope
+    assert envelope["data"]["paths"] == ["models/semantic/customers.yml"]
+    assert envelope["data"]["defined"] == ["customers_total"]
+    assert (
+        "metric 'customers_total' placed in models/semantic/customers.yml, the "
+        "project's only semantic file"
+    ) in envelope["warnings"]
+
+
+def test_a_first_metric_with_two_semantic_files_is_still_refused(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """No metric exists yet and two files declare semantic models, so the first
+    metric has no single file to default to."""
+
+    models_only = _VALID_SEMANTIC_YAML.split("\nmetrics:\n")[0] + "\n"
+    _land_baseline(tmp_path, capsys, models_only)
+    (dbt_project_dir / "models" / "semantic" / "more_models.yml").write_text(
+        "semantic_models:\n"
+        "  - name: accounts\n"
+        "    model: ref('stg_customers')\n"
+        "    entities:\n"
+        "      - name: account\n"
+        "        type: primary\n"
+        "        expr: id\n",
+        encoding="utf-8",
+    )
+    first = {
+        "kind": "metric",
+        "content": (
+            "name: customers_total\n"
+            "label: Customers total\n"
+            "type: simple\n"
+            "type_params:\n"
+            "  measure: customer_count\n"
+        ),
+    }
+    rc, envelope = _plan_definitions(tmp_path, capsys, [first], "first.json")
+    assert rc == 1
+    assert envelope["errors"] == [
+        "metric 'customers_total' is not in the project, so there is no file to "
+        "rewrite: give it a path"
+    ]
+
+
+def test_a_new_definition_with_two_files_of_its_kind_is_still_refused(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    _land_baseline(tmp_path, capsys, _COMMENTED_YAML)
+    (dbt_project_dir / "models" / "semantic" / "more_metrics.yml").write_text(
+        "metrics:\n"
+        "  - name: quadrupled\n"
+        "    type: derived\n"
+        "    type_params:\n"
+        "      expr: customer_count * 4\n"
+        "      metrics:\n"
+        "        - name: customer_count\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(tmp_path, capsys, [_TRIPLED], "two.json")
+    assert rc == 1
+    assert envelope["errors"] == [_NO_PATH_REFUSAL]
+
+
+def test_a_new_definition_with_no_file_of_its_kind_is_still_refused(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    rc, envelope = _plan_definitions(tmp_path, capsys, [_TRIPLED], "none.json")
+    assert rc == 1
+    assert envelope["errors"] == [_NO_PATH_REFUSAL]
+
+
+def test_an_unparseable_file_is_named_when_its_definitions_read_as_absent(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """#1268: the file declaring `customer_count` does not parse, so the read
+    cannot see it. The refusal has to say the file could not be read, not send
+    the caller looking for a metric that is not in the project."""
+
+    _land_baseline(tmp_path, capsys, _COMMENTED_YAML)
+    broken = dbt_project_dir / "models" / "semantic" / "customers.yml"
+    broken.write_text(broken.read_text(encoding="utf-8") + "broken: [\n")
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "content": (
+                    "name: customer_count\n"
+                    "label: Renamed\n"
+                    "type: simple\n"
+                    "type_params:\n"
+                    "  measure: customer_count\n"
+                ),
+            }
+        ],
+        "broken.json",
+    )
+    assert rc == 1
+    assert envelope["errors"] == [
+        "metric 'customer_count' is not in the project, so there is no file to "
+        "rewrite: give it a path; models/semantic/customers.yml could not be "
+        "read (does not parse as YAML at line 42), so definitions in it are "
+        "not visible"
+    ]
+
+
 def test_definition_edit_drops_a_note_about_a_line_it_removed(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
@@ -973,6 +1280,148 @@ def test_definition_edit_refuses_a_file_it_cannot_span(
     assert rc == 1
     assert "flow" in envelope["errors"][0]
     assert "--edits-file" in envelope["errors"][0]
+
+
+_EMPHASIS_YAML = """\
+# see the *column* descriptions before editing
+semantic_models:
+  - name: customers
+    description: Customer grain, *active* and churned alike.
+    model: ref('stg_customers')
+    defaults:
+      agg_time_dimension: signup_date
+    entities:
+      - name: customer
+        type: primary
+        expr: id
+    dimensions:
+      - name: signup_date
+        type: time
+        expr: cast('2020-01-01' as date)
+        type_params:
+          time_granularity: day
+    measures:
+      - name: customer_count
+        agg: count
+        expr: id
+
+metrics:
+  - name: customer_count
+    label: Customer count
+    description: counts *active* users & churned ones
+    type: simple
+    type_params:
+      measure: customer_count
+"""
+
+
+def test_definition_edit_reads_emphasis_as_text_not_as_an_alias(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """#1255: `*word*` in a comment or a description is Markdown, not YAML.
+
+    Read as text it looked like an alias, so every hand-written file that
+    emphasised a word was refused and the caller rewrote the whole file to
+    change one definition. The parse knows the difference.
+    """
+
+    _land_baseline(tmp_path, capsys, _EMPHASIS_YAML)
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "content": (
+                    "name: customer_count\n"
+                    "label: Count of customers\n"
+                    "description: counts *active* users & churned ones\n"
+                    "type: simple\n"
+                    "type_params:\n"
+                    "  measure: customer_count\n"
+                ),
+            }
+        ],
+        "emphasis.json",
+    )
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["customer_count"]
+    changed = [
+        line
+        for line in envelope["diffs"][0]["unified"].splitlines()
+        if line[:1] in {"+", "-"} and not line.startswith(("+++", "---"))
+    ]
+    assert changed == ["-    label: Customer count", "+    label: Count of customers"]
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "version: 2\n\n_measure: &measure customer_count\nmetrics:\n"
+        "  - name: aliased_metric\n    type: simple\n    type_params:\n"
+        "      measure: *measure\n",
+        "version: 2\n\n_base: &base {type: simple}\nmetrics:\n"
+        "  - name: aliased_metric\n    <<: *base\n    type_params:\n"
+        "      measure: customer_count\n",
+    ],
+    ids=["alias", "merge_key"],
+)
+def test_definition_edit_still_refuses_a_real_anchor(
+    dbt_project_dir: Path, tmp_path: Path, capsys, layout: str
+):
+    """The fix narrows what counts as an alias; it does not stop refusing one."""
+
+    _land_baseline(tmp_path, capsys)
+    (dbt_project_dir / "models" / "semantic" / "aliased.yml").write_text(
+        layout, encoding="utf-8"
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "content": (
+                    "name: aliased_metric\n"
+                    "label: Renamed\n"
+                    "type: simple\n"
+                    "type_params:\n"
+                    "  measure: customer_count\n"
+                ),
+                "path": "models/semantic/aliased.yml",
+            }
+        ],
+        "aliased.json",
+    )
+    assert rc == 1
+    assert "anchors or aliases" in envelope["errors"][0]
+    assert "--edits-file" in envelope["errors"][0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# see the *column* descriptions\nsemantic_models: []\n",
+        "metrics:\n  - name: m\n    description: counts *active* users\n",
+        "metrics:\n  - name: m\n    description: '*quoted* & kept'\n",
+        "# * a bullet, & an ampersand\nmetrics: []\n",
+    ],
+)
+def test_unspannable_check_ignores_emphasis(text: str):
+    """The issue's repros, and their quoted and bulleted cousins, pass the check."""
+
+    from exmergo_dex_core.transform.semantic import _reject_unspannable
+
+    _reject_unspannable("m.yml", text)
+
+
+def test_unspannable_check_names_a_file_that_does_not_parse():
+    """A broken file is refused for what it is, with the line, not blamed on anchors."""
+
+    from exmergo_dex_core.transform.semantic import _reject_unspannable
+
+    with pytest.raises(EditValidationError, match="does not parse as YAML at line"):
+        _reject_unspannable("m.yml", "metrics: [\n  - name: m\n")
 
 
 def test_definition_payload_reads_the_name_from_the_content(
@@ -1349,6 +1798,9 @@ def test_a_delete_entry_is_a_name_and_no_content(
     )
     assert rc == 1
     assert "needs the name" in envelope["errors"][0]
+    assert envelope["errors"][0].endswith(
+        '{"kind": "metric", "op": "delete", "name": "<name>"}'
+    )
 
     rc, envelope = _plan_definitions(
         tmp_path,
@@ -1365,6 +1817,9 @@ def test_a_delete_entry_is_a_name_and_no_content(
     )
     assert rc == 1
     assert "carries no content" in envelope["errors"][0]
+    assert envelope["errors"][0].endswith(
+        '{"kind": "metric", "op": "delete", "name": "<name>"}'
+    )
 
 
 def test_one_payload_names_each_definition_once(
@@ -1420,3 +1875,164 @@ def test_the_removal_unit_reaches_the_engine_surface_too(
     assert result.removed == ["doubled"]
     assert result.updated == []
     assert len(result.diffs) == 1
+
+
+# --- indentless sequences (#728) -----------------------------------------------
+
+# `yaml.safe_dump` and many dbt projects write a top-level sequence with its
+# `- ` items at column 0, directly under the key. That is valid YAML, so the
+# definition editor has to splice into it rather than refuse the file.
+_INDENTLESS_YAML = "".join(
+    line[2:] if line.startswith("  ") else line
+    for line in _VALID_SEMANTIC_YAML.splitlines(keepends=True)
+)
+assert "metrics:\n- name: customer_count\n" in _INDENTLESS_YAML, "fixture must dedent"
+
+_NEW_METRIC = {
+    "kind": "metric",
+    "content": (
+        "name: doubled\n"
+        "label: Doubled\n"
+        "type: derived\n"
+        "type_params:\n"
+        "  expr: customer_count * 2\n"
+        "  metrics:\n"
+        "    - name: customer_count\n"
+    ),
+    "path": "models/semantic/customers.yml",
+}
+
+
+def test_definition_edit_adds_to_an_indentless_sequence(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    _land_baseline(tmp_path, capsys, _INDENTLESS_YAML)
+    envelope, landed = _apply_definitions(tmp_path, capsys, [_NEW_METRIC], "add.json")
+    assert envelope["data"]["defined"] == ["doubled"]
+    assert landed == (
+        _INDENTLESS_YAML
+        + "\n- name: doubled\n"
+        + "  label: Doubled\n"
+        + "  type: derived\n"
+        + "  type_params:\n"
+        + "    expr: customer_count * 2\n"
+        + "    metrics:\n"
+        + "      - name: customer_count\n"
+    )
+
+
+def test_definition_edit_updates_an_indentless_sequence_item(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    _land_baseline(tmp_path, capsys, _INDENTLESS_YAML)
+    envelope, landed = _apply_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "content": (
+                    "name: customer_count\n"
+                    "label: Count of customers\n"
+                    "type: simple\n"
+                    "type_params:\n"
+                    "  measure: customer_count\n"
+                ),
+            }
+        ],
+        "update.json",
+    )
+    assert envelope["data"]["updated"] == ["customer_count"]
+    assert landed == _INDENTLESS_YAML.replace(
+        "label: Customer count", "label: Count of customers"
+    )
+
+
+def test_definition_edit_removes_from_an_indentless_sequence(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    with_two = _INDENTLESS_YAML + (
+        "- name: doubled\n"
+        "  label: Doubled\n"
+        "  type: derived\n"
+        "  type_params:\n"
+        "    expr: customer_count * 2\n"
+        "    metrics:\n"
+        "      - name: customer_count\n"
+    )
+    _land_baseline(tmp_path, capsys, with_two)
+    _envelope, landed = _apply_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "doubled", "op": "delete"}],
+        "remove.json",
+    )
+    assert landed == _INDENTLESS_YAML
+
+
+def test_validate_semantic_yaml_uses_metricflow_semantic_interfaces(monkeypatch):
+    """When metricflow_semantic_interfaces is available, it validates the schema."""
+    imported = []
+    orig_import = __import__
+
+    def tracked_import(name, *args, **kwargs):
+        if name.startswith("metricflow_semantic_interfaces"):
+            imported.append("metricflow")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", tracked_import)
+
+    parsed = yaml.safe_load(_VALID_SEMANTIC_YAML)
+    warnings = validate_semantic_yaml("models/semantic/customers.yml", parsed)
+    assert warnings == []
+    assert "metricflow" in imported
+
+    no_model = yaml.safe_load(
+        "semantic_models:\n"
+        "  - name: customers\n"
+        "    entities:\n"
+        "      - name: customer\n"
+        "        type: primary\n"
+        "        expr: id\n"
+    )
+    with pytest.raises(EditValidationError, match="needs a model: ref"):
+        validate_semantic_yaml("models/semantic/customers.yml", no_model)
+
+    bad_metric = yaml.safe_load(
+        "metrics:\n  - name: revenue\n    type: nope\n    type_params: {}\n"
+    )
+    with pytest.raises(EditValidationError, match="'nope' is not one of"):
+        validate_semantic_yaml("models/semantic/customers.yml", bad_metric)
+
+
+def test_validate_semantic_yaml_falls_back_to_structural_check(monkeypatch):
+    """When neither interface package is installed, structural check warns cleanly."""
+    orig_import = __import__
+
+    def missing_both_import(name, *args, **kwargs):
+        if name.startswith(
+            ("metricflow_semantic_interfaces", "dbt_semantic_interfaces")
+        ):
+            raise ImportError(f"No module named '{name}'")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", missing_both_import)
+
+    parsed = yaml.safe_load(_VALID_SEMANTIC_YAML)
+    warnings = validate_semantic_yaml("models/semantic/customers.yml", parsed)
+    assert warnings == [
+        "metricflow is not installed (neither metricflow_semantic_interfaces "
+        "nor dbt_semantic_interfaces could be imported); semantic YAML got a "
+        "structural check only. Install the 'semantic' extra "
+        "(exmergo-dex-core[semantic]) to validate against MetricFlow's schemas."
+    ]
+
+    no_model = yaml.safe_load("semantic_models:\n  - name: customers\n")
+    with pytest.raises(EditValidationError, match="needs at least name and model"):
+        validate_semantic_yaml("models/semantic/customers.yml", no_model)
+
+    bad_metric = yaml.safe_load("metrics:\n  - name: revenue\n    type: simple\n")
+    with pytest.raises(
+        EditValidationError, match="needs at least name, type, and type_params"
+    ):
+        validate_semantic_yaml("models/semantic/customers.yml", bad_metric)

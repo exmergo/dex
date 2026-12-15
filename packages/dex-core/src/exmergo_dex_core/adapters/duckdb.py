@@ -10,6 +10,7 @@ deterministic in CI.
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 
 from ..envelope import Paradigm
@@ -27,8 +28,8 @@ from .base import (
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_continuity_sql,
@@ -98,10 +99,39 @@ class DuckDBAdapter:
         memory_limit: str = DEFAULT_MEMORY_LIMIT,
         threads: int = DEFAULT_THREADS,
     ):
+        """open a read-only duckdb connection for the command lifetime."""
         self.path = str(path)
         self._memory_limit = memory_limit
         self._threads = threads
         self._conn = self._connect()
+        self._database: str | None = None
+        self._objects: dict[str, ObjectMeta] = {}
+        try:
+            self._database = str(
+                self._conn.execute("SELECT current_database()").fetchone()[0]
+            )
+        except Exception:
+            self._database = None
+
+    def _current_database(self) -> str:
+        if self._database is None and self._conn is not None:
+            self._database = str(
+                self._conn.execute("SELECT current_database()").fetchone()[0]
+            )
+        return self._database or "memory"
+
+    def in_scope(self, namespace: str) -> bool:
+        """Whether a dotted namespace lies inside the attached DuckDB database.
+
+        DuckDB inspects a single local file; --scope is rejected, so every
+        schema in this database is within what this command looked at (#984).
+        """
+        token = namespace.strip().lower()
+        db = self._current_database().lower()
+        if "." in token:
+            ns_db = token.split(".")[0]
+            return ns_db == db
+        return True
 
     def _connect(self):
         # Imported lazily so the base package import does not require the [duckdb]
@@ -124,7 +154,9 @@ class DuckDBAdapter:
         return conn
 
     def capabilities(self) -> dict[str, object]:
-        version = self._conn.sql("SELECT version()").fetchone()[0]
+        # execute(), not sql(): DuckDB 2.0 removed fetchone() from relations
+        # (#797), and the cursor execute() returns keeps it on every release.
+        version = self._conn.execute("SELECT version()").fetchone()[0]
         return {
             "connector": self.name,
             "dialect": self.dialect,
@@ -141,37 +173,74 @@ class DuckDBAdapter:
 
     def list_objects(self, *, include_views: bool = True) -> list[ObjectMeta]:
         # One catalog round-trip, no table scans. estimated_size is DuckDB's own
-        # row estimate; column_count is catalog metadata. Both are free.
+        # row estimate; column_count is catalog metadata. Both are free. The
+        # `_dex_mirror` schema is a mirror's own bookkeeping (#1793), never data.
         sql = """
             SELECT database_name, schema_name, table_name,
                    estimated_size, column_count, 'table' AS object_type
-            FROM duckdb_tables() WHERE NOT internal
+            FROM duckdb_tables() WHERE NOT internal AND schema_name <> '_dex_mirror'
         """
         if include_views:
             sql += """
             UNION ALL
             SELECT database_name, schema_name, view_name,
                    NULL, column_count, 'view'
-            FROM duckdb_views() WHERE NOT internal
+            FROM duckdb_views() WHERE NOT internal AND schema_name <> '_dex_mirror'
             """
         sql += " ORDER BY schema_name, table_name"
         rows = self._run_select(sql)
         objects: list[ObjectMeta] = []
         for db, schema, name, est_size, col_count, obj_type in rows:
-            objects.append(
-                ObjectMeta(
-                    identifier=f"{db}.{schema}.{name}",
-                    object_type=obj_type,
-                    schema=schema,
-                    name=name,
-                    # byte_size stays None: DuckDB has no cheap per-object byte
-                    # size and a fabricated number would mislead ranking.
-                    row_count=int(est_size) if est_size is not None else None,
-                    byte_size=None,
-                    column_count=int(col_count) if col_count is not None else 0,
-                )
+            meta = ObjectMeta(
+                identifier=f"{db}.{schema}.{name}",
+                object_type=obj_type,
+                schema=schema,
+                name=name,
+                database=db,
+                # byte_size stays None: DuckDB has no cheap per-object byte
+                # size and a fabricated number would mislead ranking.
+                row_count=int(est_size) if est_size is not None else None,
+                byte_size=None,
+                column_count=int(col_count) if col_count is not None else 0,
             )
+            objects.append(meta)
+            self._objects[meta.identifier] = meta
         return objects
+
+    def _find_object_meta(self, identifier: str) -> ObjectMeta | None:
+        """find inventoried object meta matching identifier or its parts."""
+        if identifier in self._objects:
+            return self._objects[identifier]
+        for meta in self._objects.values():
+            if f"{meta.schema}.{meta.name}" == identifier:
+                return meta
+            if meta.name == identifier:
+                return meta
+            db = meta.database or self._current_database()
+            if (
+                f"{_quote_ident(db)}.{_quote_ident(meta.schema)}."
+                f"{_quote_ident(meta.name)}" == identifier
+            ):
+                return meta
+            if f"{_quote_ident(meta.schema)}.{_quote_ident(meta.name)}" == identifier:
+                return meta
+            if f"{meta.schema}.{_quote_ident(meta.name)}" == identifier:
+                return meta
+            if f"{db}.{meta.schema}.{_quote_ident(meta.name)}" == identifier:
+                return meta
+            if _quote_ident(meta.name) == identifier:
+                return meta
+        return None
+
+    def _get_object(self, identifier: str) -> ObjectMeta | None:
+        """resolve an identifier to its catalog object meta."""
+        if not self._objects:
+            self.list_objects()
+        meta = self._find_object_meta(identifier)
+        if meta is not None:
+            return meta
+        self.list_objects()
+        return self._find_object_meta(identifier)
 
     def list_namespace_objects(self, schema: str) -> list[str]:
         """Table and view names already in one schema of the attached file.
@@ -190,8 +259,71 @@ class DuckDBAdapter:
         )
         return sorted(str(name) for (name,) in rows)
 
+    def catalog_meta(self, identifier: str) -> ObjectMeta:
+        """One relation's catalog entry (#1462): DuckDB's own row estimate and
+        no byte size, reading no row, unlike :meth:`table_metadata`'s exact
+        count. ``LookupError`` where the file holds no such relation."""
+
+        meta = self._get_object(identifier)
+        if meta is None:
+            raise LookupError(identifier)
+        return meta
+
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """Nothing bills on DuckDB (#1462): every statement is free."""
+
+        return 0.0
+
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724):
+        free, since nothing bills on DuckDB."""
+
+        return 0.0
+
     def table_metadata(self, identifier: str) -> tuple[ObjectMeta, list[ColumnMeta]]:
-        db, schema, name = self._split(identifier)
+        """exact row count and column metadata for one object."""
+        meta_found = self._get_object(identifier)
+        if meta_found is not None:
+            schema = meta_found.schema
+            name = meta_found.name
+            db = meta_found.database or self._current_database()
+            obj_type = meta_found.object_type
+            canonical_ident = meta_found.identifier
+        else:
+            db, schema, name = self._split(identifier)
+            obj_type = "table"
+            canonical_ident = identifier
+
+        columns = self.table_columns(identifier)
+        # exact row count (one cheap aggregate), unlike the estimate in inventory.
+        # the only interpolation is the quoted+escaped identifier (never a value);
+        # the statement is parsed and refused if not a read-only SELECT.
+        (row_count,) = self._run_select(
+            f"SELECT COUNT(*) FROM {self._quote(identifier)}"  # noqa: S608
+        )[0]
+        meta = ObjectMeta(
+            identifier=canonical_ident,
+            object_type=obj_type,
+            schema=schema,
+            name=name,
+            database=db,
+            row_count=int(row_count),
+            byte_size=None,
+            column_count=len(columns),
+        )
+        return meta, columns
+
+    def table_columns(self, identifier: str) -> list[ColumnMeta]:
+        """one object's columns from the catalog alone, with no row count."""
+        meta = self._get_object(identifier)
+        if meta is not None:
+            db = meta.database or self._current_database()
+            schema = meta.schema
+            name = meta.name
+        else:
+            db, schema, name = self._split(identifier)
+
         col_rows = self._run_select(
             """
             SELECT column_name, data_type, is_nullable, column_index
@@ -201,7 +333,7 @@ class DuckDBAdapter:
             """,
             [db, schema, name],
         )
-        columns = [
+        return [
             ColumnMeta(
                 name=cname,
                 data_type=str(dtype),
@@ -210,22 +342,6 @@ class DuckDBAdapter:
             )
             for cname, dtype, is_nullable, idx in col_rows
         ]
-        # Exact row count (one cheap aggregate), unlike the estimate in inventory.
-        # The only interpolation is the quoted+escaped identifier (never a value);
-        # the statement is parsed and refused if not a read-only SELECT.
-        (row_count,) = self._run_select(
-            f"SELECT COUNT(*) FROM {self._quote(identifier)}"  # noqa: S608
-        )[0]
-        meta = ObjectMeta(
-            identifier=identifier,
-            object_type="table",
-            schema=schema,
-            name=name,
-            row_count=int(row_count),
-            byte_size=None,
-            column_count=len(columns),
-        )
-        return meta, columns
 
     def column_aggregates(
         self,
@@ -307,13 +423,7 @@ class DuckDBAdapter:
                     is_unique=is_unique,
                     min_value=values.get(f"mn_{i}") if wants_min_max else None,
                     max_value=values.get(f"mx_{i}") if wants_min_max else None,
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -492,13 +602,58 @@ class DuckDBAdapter:
 
     @staticmethod
     def _split(identifier: str) -> tuple[str, str, str]:
+        """split a three-part database.schema.name identifier from the right."""
         parts = identifier.rsplit(".", 2)
         if len(parts) != 3:
             raise ValueError(f"expected database.schema.name, got '{identifier}'")
         return parts[0], parts[1], parts[2]
 
     def _quote(self, identifier: str) -> str:
+        """quote an identifier's catalog components for duckdb statements."""
+        meta = self._get_object(identifier)
+        if meta is not None:
+            db = meta.database or self._current_database()
+            return (
+                f"{_quote_ident(db)}.{_quote_ident(meta.schema)}."
+                f"{_quote_ident(meta.name)}"
+            )
         return ".".join(_quote_ident(p) for p in self._split(identifier))
+
+    def describe_query(self, sql: str) -> list[ColumnMeta]:
+        """Output columns of one SELECT, in order, without executing it."""
+
+        assert_select_only(sql, dialect=self.dialect)
+        try:
+            rows = self._conn.execute(f"DESCRIBE ({sql})").fetchall()
+        except Exception as exc:
+            refusal = _refusal(exc)
+            if refusal is None:
+                raise
+            raise refusal from exc
+        columns: list[ColumnMeta] = []
+        for ordinal, row in enumerate(rows):
+            columns.append(
+                ColumnMeta(
+                    name=str(row[0]),
+                    data_type=str(row[1]),
+                    nullable=str(row[2]).upper() == "YES",
+                    ordinal=ordinal,
+                )
+            )
+        return columns
+
+    def pin_utc_session(self) -> None:
+        """Run this adapter's later statements in a UTC session.
+
+        For SQL rendered by a layer that assumes one: Cube's own drivers set the
+        session time zone to UTC, and a statement it renders reads a timestamp
+        with no zone through that setting, so run under another zone it buckets
+        rows differently. Only UTC, so nothing caller-supplied is interpolated.
+        """
+
+        # dex-built session statement, a constant; allowed on a read-only
+        # connection, since it changes the session and not the database.
+        self._conn.execute("SET TimeZone = 'UTC'")
 
     def run_query(
         self,

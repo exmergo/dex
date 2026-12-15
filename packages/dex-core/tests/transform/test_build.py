@@ -5,10 +5,13 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
+from tests.dbt_artifacts import dex_target
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.envelope import Paradigm
@@ -67,13 +70,13 @@ def forbid_dbt(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(build_module, "_default_runner", exploded)
 
 
-def test_unconfirmed_build_on_free_local_runs_and_warns_instead_of_asking(
+def test_unconfirmed_build_on_free_local_runs_without_a_handshake_warning(
     dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
 ):
-    """Issue #197: a confirm handshake is emitted only where spend is possible.
-    DuckDB is free, so an unconfirmed build runs rather than asking the caller
-    to confirm spending nothing, and the envelope says so instead of staying
-    silent about the skipped ask."""
+    """Issue #197 and #1520: a confirm handshake is emitted only where spend
+    is possible. DuckDB is free, so an unconfirmed build runs rather than
+    asking the caller to confirm spending nothing, and the envelope does not
+    carry a warning about the skipped ask."""
 
     _fake_runner_factory(monkeypatch, returncode=0)
     rc, envelope = _run(
@@ -83,7 +86,7 @@ def test_unconfirmed_build_on_free_local_runs_and_warns_instead_of_asking(
     assert envelope["status"] == "ok"
     assert envelope["cost"]["paradigm"] == "free_local"
     assert envelope["cost"]["estimate"] == 0.0
-    assert any("no confirm handshake" in w for w in envelope["warnings"])
+    assert not any("no confirm handshake" in w for w in envelope["warnings"])
 
 
 def test_confirmed_build_on_free_local_carries_no_skipped_handshake_note(
@@ -146,6 +149,44 @@ def test_configured_prod_target_is_still_refused(
     assert envelope["status"] == "error"
 
 
+def test_the_declared_production_target_is_refused_by_name(
+    dbt_project_dir: Path, tmp_path: Path, capsys, forbid_dbt
+):
+    """`dbt_prod_target` (#1462) is refused even where its name looks like
+    nothing production and the allowlist of dev targets would take it."""
+
+    dex_dir = tmp_path / ".dex"
+    dex_dir.mkdir()
+    (dex_dir / "config.yml").write_text(
+        "dbt_target: ci\ndbt_prod_target: analytics\n", encoding="utf-8"
+    )
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "build",
+            "--target",
+            "analytics",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert rc == 1
+    assert "dbt_prod_target" in envelope["errors"][0]
+
+
+def test_the_guard_refuses_the_production_target_before_the_configured_one():
+    from exmergo_dex_core.transform.build import (
+        ProdTargetRefusedError,
+        assert_dev_target,
+    )
+
+    with pytest.raises(ProdTargetRefusedError, match="dbt_prod_target"):
+        assert_dev_target("Analytics", "analytics", prod="analytics")
+    assert assert_dev_target("ci", "ci", prod="analytics") == "ci"
+
+
 def test_non_dev_target_is_refused(
     dbt_project_dir: Path, tmp_path: Path, capsys, forbid_dbt
 ):
@@ -168,10 +209,12 @@ def test_non_dev_target_is_refused(
 def _fake_runner_factory(
     monkeypatch,
     *,
-    returncode: int,
+    returncode: int = 0,
     stdout: str = "",
     stderr: str = "",
     run_results_json: tuple[Path, str] | None = None,
+    on_run=None,
+    raise_exc: Exception | None = None,
 ):
     """Replace _default_runner with a recorder returning a canned dbt result.
 
@@ -180,6 +223,10 @@ def _fake_runner_factory(
     part of running rather than beforehand (`build()` clears any stale one
     right before invocation, so pre-seeding it ahead of the call would just
     have it deleted unread).
+
+    ``on_run(argv)``, when given, runs first on every invocation: it is how a
+    fake dbt writes into a fake warehouse, the way a real build changes what
+    an adapter listed before it ran.
     """
 
     import subprocess
@@ -190,10 +237,14 @@ def _fake_runner_factory(
     def fake(timeout: float, cwd, env=None):
         def run(argv: list[str]):
             calls.append({"argv": argv, "cwd": cwd, "env": env})
+            if on_run is not None:
+                on_run(argv)
             if run_results_json is not None:
                 path, content = run_results_json
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
+            if raise_exc is not None:
+                raise raise_exc
             return subprocess.CompletedProcess(
                 args=argv, returncode=returncode, stdout=stdout, stderr=stderr
             )
@@ -422,6 +473,51 @@ def test_build_failure_names_the_cause_behind_a_whole_run_fatal(
     )
 
 
+def test_build_failure_surfaces_validation_error_details(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """Pydantic validation errors include the field and rule that failed on
+    the lines following the header; keeping only the generic header left the
+    cause hidden (issue #727)."""
+
+    real_error = (
+        "Encountered an error:\n"
+        "1 validation error for PydanticSemanticModel\n"
+        "node_relation -> relation_name\n"
+        "  none is not an allowed value (type=type_error.none.not_allowed)"
+    )
+    lines = [
+        json.dumps(
+            {
+                "info": {
+                    "level": "error",
+                    "name": "MainEncounteredError",
+                    "msg": real_error,
+                }
+            }
+        ),
+    ]
+    _fake_runner_factory(monkeypatch, returncode=2, stdout="\n".join(lines))
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert rc == 1
+    assert envelope["errors"][0] == (
+        "dbt build failed: Encountered an error: 1 validation error for "
+        "PydanticSemanticModel: node_relation -> relation_name: "
+        "none is not an allowed value (type=type_error.none.not_allowed)"
+    )
+
+
 def test_build_failure_message_strips_ansi_color_codes(
     dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
 ):
@@ -468,8 +564,8 @@ def test_build_ignores_a_stale_run_results_json_from_a_prior_invocation(
     build must not be reported as this invocation's node results -- verified
     against real dbt behavior (its mtime is untouched by such a failure)."""
 
-    target_dir = dbt_project_dir / "target"
-    target_dir.mkdir(exist_ok=True)
+    target_dir = dex_target(dbt_project_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
     (target_dir / "run_results.json").write_text(
         json.dumps(
             {
@@ -596,7 +692,22 @@ def test_confirmed_dev_build_runs_dbt_for_real(
         "outcome",
         "evidence",
         "verification",
+        # The assumptions the built models declare (#491); empty here, since the
+        # fixture project declares none.
+        "decisions",
+        # Where dbt wrote this build's artifacts (#1014).
+        "artifact_directory",
+        # The bounded lead, ahead of every unbounded list (#855).
+        "completion",
     }
+    assert next(iter(envelope["data"])) == "completion"
+    completion = envelope["data"]["completion"]
+    assert completion["outcome"] == envelope["data"]["outcome"]
+    # No plan was named, so nothing says which nodes were the point.
+    assert completion["deliverables"]["coverage"] == "unknown"
+    # The not_null test passed, so the model's rows were checked by something.
+    assert "stg_customers" in completion["assurance"]["asserted"]["names"]
+    assert envelope["data"]["decisions"] == []
     # `success` is dbt's exit code; `outcome` is whether anything was validated,
     # and this run built real nodes against current artifacts.
     assert envelope["data"]["outcome"] == "validated"
@@ -775,6 +886,8 @@ def _install_fake_pricing(
     objects: list | None = None,
     query_estimate: float = 0.0,
     counts: list[int] = (),
+    excluded: tuple[str, ...] = (),
+    estimate_quality=None,
 ):
     """Make ``cmd_build`` price a billed build without a real warehouse.
 
@@ -782,6 +895,10 @@ def _install_fake_pricing(
     ``compile_estimate`` so no dbt compile or dry-run runs, and neutralizes the
     dev-target check (which would otherwise open its own connection). Returns the
     fake adapter, whose ``.closed`` records that ``cmd_build`` closed it.
+
+    ``excluded`` names the nodes the stubbed compile could not price, and
+    ``estimate_quality`` is what the connector declares, so the build's own
+    completeness verdict (#1099) is exercised over BigQuery's ``exact``.
 
     ``objects``/``query_estimate``/``counts`` are what a ``--verify`` run needs
     on top: the catalog the sweep resolves its relations against, the dry-run
@@ -852,18 +969,30 @@ def _install_fake_pricing(
             self.closed = True
 
     adapter = FakeAdapter()
+    if estimate_quality is not None:
+        # Declared the way a real adapter declares it, on the adapter and on
+        # the gate it owns (`connect` wires the second from the first).
+        adapter.estimate_quality = estimate_quality
+        adapter.cost_gate.estimate_quality = estimate_quality
     if describe is not None:
         adapter.describe_estimate = describe
     if translate is not None:
         adapter.compute_spend_translation = translate
-    monkeypatch.setattr(DexEngine, "_adapter", lambda self, command=None, **kw: adapter)
+
+    def _fake_adapter(self, command=None, **kw):
+        self._adapter_instance = adapter
+        return adapter
+
+    monkeypatch.setattr(DexEngine, "_adapter", _fake_adapter)
     monkeypatch.setattr(
         build_module,
         "compile_estimate",
-        lambda project, adp, *, target, select=None, **kw: (
+        lambda project, adp, *, target, select=None, **kw: build_module.BuildEstimate(
             estimate,
             dict(per_node),
             list(notes),
+            complete=not excluded,
+            excluded=tuple(excluded),
         ),
     )
     monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
@@ -910,6 +1039,162 @@ def test_billed_build_unconfirmed_needs_confirmation_with_estimate(
     # BigQuery has no describe_estimate, so the default bytes payload is used.
     assert envelope["data"]["estimated_bytes"] == 5_000_000.0
     assert envelope["data"]["per_table_bytes"]["stg_customers"] == 5_000_000.0
+
+
+_WATERMARKED_EVENTS = (
+    "select * from `p`.`raw`.`events`\n"
+    "where event_date >= (select date_sub(max(event_date), interval 3 day) "
+    "from `p`.`dev`.`stg_events`)"
+)
+
+
+def _write_incremental_artifacts(project: Path) -> None:
+    """The compile artifacts of a build with one watermarked incremental model
+    beside a plain table, as `dbt compile` leaves them once the incremental
+    relation exists (so its `is_incremental()` branch is rendered)."""
+
+    nodes = {
+        "model.p.stg_events": {
+            "resource_type": "model",
+            "name": "stg_events",
+            "compiled_code": _WATERMARKED_EVENTS,
+            "config": {"materialized": "incremental"},
+        },
+        "model.p.dim_customers": {
+            "resource_type": "model",
+            "name": "dim_customers",
+            "compiled_code": "select * from `p`.`raw`.`customers`",
+            "config": {"materialized": "table"},
+        },
+    }
+    _write_manifest(project, nodes)
+    (dex_target(project) / "run_results.json").write_text(
+        json.dumps({"results": [{"unique_id": uid} for uid in nodes]}),
+        encoding="utf-8",
+    )
+
+
+def test_billed_build_marks_a_watermarked_incremental_line_an_upper_bound(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """Issue #323: a dry run cannot prune on a watermark computed by a subquery,
+    so the incremental line prices the whole history while the job bills the
+    window. The ask keeps the number and says which lines are upper bounds."""
+
+    from exmergo_dex_core.envelope import Paradigm
+
+    adapter = _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=7_000_000_000.0,
+        per_node={"stg_events": 6_000_000_000.0, "dim_customers": 1_000_000_000.0},
+        confirmed=False,
+        ceiling=10_000_000_000,
+    )
+    adapter.prunes_dynamic_bounds_at_run_time = True
+    _write_incremental_artifacts(bigquery_project_dir)
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--connector",
+            "bigquery",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--budget",
+            "10000000000",
+        ],
+        capsys,
+    )
+    assert rc == 0
+    assert envelope["status"] == "needs_confirmation"
+    # The breakdown is unchanged: an upper bound is still what to reserve.
+    assert envelope["data"]["per_table_bytes"]["stg_events"] == 6_000_000_000.0
+    assert set(envelope["data"]["upper_bounds"]) == {"stg_events"}
+    assert "event_date" in envelope["data"]["upper_bounds"]["stg_events"]
+    note = next(n for n in envelope["data"]["notes"] if "upper bounds" in n)
+    assert "stg_events" in note and "6,000,000,000" in note
+    assert "dim_customers" not in note
+
+
+def test_over_ceiling_build_refusal_names_its_upper_bound_lines(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """The refusal is what an operator acts on, so it has to tell an
+    over-estimate from a genuinely expensive build (#323)."""
+
+    from exmergo_dex_core.envelope import Paradigm
+
+    adapter = _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=7_000_000_000.0,
+        per_node={"stg_events": 6_000_000_000.0, "dim_customers": 1_000_000_000.0},
+        confirmed=True,
+        ceiling=5_000_000_000,
+    )
+    adapter.prunes_dynamic_bounds_at_run_time = True
+    _write_incremental_artifacts(bigquery_project_dir)
+    _rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--connector",
+            "bigquery",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--confirm",
+            "--budget",
+            "5000000000",
+        ],
+        capsys,
+    )
+    assert envelope["status"] == "error"
+    message = " ".join(str(e) for e in envelope["errors"])
+    assert "upper bounds" in message and "stg_events" in message
+
+
+def test_build_marks_no_upper_bound_where_the_estimator_prunes_dynamically(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """Only a connector that says its estimate cannot prune a dynamic bound gets
+    the label; elsewhere the same SQL carries no claim about its line."""
+
+    from exmergo_dex_core.envelope import Paradigm
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=7_000_000_000.0,
+        per_node={"stg_events": 6_000_000_000.0, "dim_customers": 1_000_000_000.0},
+        confirmed=False,
+        ceiling=10_000_000_000,
+    )
+    _write_incremental_artifacts(bigquery_project_dir)
+    _rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--connector",
+            "bigquery",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--budget",
+            "10000000000",
+        ],
+        capsys,
+    )
+    assert envelope["status"] == "needs_confirmation"
+    assert "upper_bounds" not in envelope["data"]
 
 
 def test_billed_build_surfaces_estimate_quality_on_compute_time(
@@ -1002,7 +1287,7 @@ def test_clickhouse_cloud_build_uses_compute_time_and_translates_settled_seconds
         monkeypatch,
         returncode=0,
         run_results_json=(
-            bigquery_project_dir / "target" / "run_results.json",
+            dex_target(bigquery_project_dir) / "run_results.json",
             run_results,
         ),
     )
@@ -1152,7 +1437,7 @@ def test_billed_build_sums_bytes_billed_into_the_ledger(
 
     from exmergo_dex_core.envelope import Paradigm
 
-    _install_fake_pricing(
+    adapter = _install_fake_pricing(
         monkeypatch,
         connector="bigquery",
         paradigm=Paradigm.BYTES_SCANNED,
@@ -1161,7 +1446,7 @@ def test_billed_build_sums_bytes_billed_into_the_ledger(
         confirmed=True,
         ceiling=100_000_000,
     )
-    target_dir = bigquery_project_dir / "target"
+    target_dir = dex_target(bigquery_project_dir)
     run_results = json_mod.dumps(
         {
             "results": [
@@ -1229,12 +1514,11 @@ def test_billed_build_sums_bytes_billed_into_the_ledger(
     # that refusal.
     assert entry["entry"] == "settlement"
     assert entry["estimate"] == envelope["cost"]["estimate"] == 5_000_000.0
-    # Issue #277: the whole row, not only the keys this test cares about. A build
-    # settles outside any gate, and the row it wrote used to say so by omission,
-    # carrying no `reservation_id` at all where every gate-written row carries
-    # one. A reader joining settlements on that key skipped or mis-joined every
-    # build, so the row now declares the absence instead of leaving it to be
-    # inferred, and pinning the shape here is what keeps the next writer honest.
+    # Issue #277 / #666: the whole row, not only the keys this test cares about.
+    # A build settles its dbt run outside the gate and stamps the gate's
+    # `reservation_id` when a gate exists (so a `--verify` build's dbt row and
+    # verification count rows join as one command in `settled_ratios`). Pinning
+    # the shape here is what keeps the next writer honest.
     assert set(entry) == {
         "at",
         "connector",
@@ -1245,8 +1529,9 @@ def test_billed_build_sums_bytes_billed_into_the_ledger(
         "estimate",
         "job_id",
         "statement_sha256",
+        "warehouse_claim",
     }
-    assert entry["reservation_id"] is None
+    assert entry["reservation_id"] == adapter.cost_gate.reservation_id
 
 
 def test_a_billed_build_that_billed_nothing_still_reports_a_spend_of_zero(
@@ -1286,7 +1571,7 @@ def test_a_billed_build_that_billed_nothing_still_reports_a_spend_of_zero(
         monkeypatch,
         returncode=0,
         run_results_json=(
-            bigquery_project_dir / "target" / "run_results.json",
+            dex_target(bigquery_project_dir) / "run_results.json",
             run_results,
         ),
     )
@@ -1351,7 +1636,7 @@ def test_a_build_whose_statements_reported_no_billing_figure_says_so(
         monkeypatch,
         returncode=0,
         run_results_json=(
-            bigquery_project_dir / "target" / "run_results.json",
+            dex_target(bigquery_project_dir) / "run_results.json",
             run_results,
         ),
     )
@@ -1376,6 +1661,337 @@ def test_a_build_whose_statements_reported_no_billing_figure_says_so(
     # A build's per-paradigm notes ride in `warnings`, where its cap note does.
     assert any("no billing figure" in w for w in envelope["warnings"])
     assert not (tmp_path / ".dex" / "spend.jsonl").exists()
+
+
+def test_engine_settled_spend_reports_unknown_settlement_on_failed_build(
+    bigquery_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #584: after a build on a connector whose dbt adapter reports no
+    billing figure raises after running statements, settled_spend() reports
+    unknown_settlement: true and settled: false."""
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.transform.commands import BuildFailedError
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=5_000_000.0,
+        per_node={"stg_customers": 5_000_000.0},
+        confirmed=True,
+        ceiling=100_000_000,
+    )
+    run_results = json.dumps(
+        {
+            "results": [
+                {
+                    "unique_id": "model.dex_test.stg_customers",
+                    "status": "error",
+                    "execution_time": 1.0,
+                    "adapter_response": {},
+                    "message": "compilation or execution error",
+                }
+            ]
+        }
+    )
+    _fake_runner_factory(
+        monkeypatch,
+        returncode=1,
+        run_results_json=(
+            dex_target(bigquery_project_dir) / "run_results.json",
+            run_results,
+        ),
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        connector="bigquery",
+        confirmed=True,
+        budget=100_000_000,
+    )
+    with pytest.raises(BuildFailedError):
+        engine.build(target="dev")
+
+    spend = engine.settled_spend()
+    assert spend is not None
+    assert spend["unknown_settlement"] is True
+    assert spend["settled"] is False
+    assert spend["bytes_billed"] is None
+
+
+def test_engine_settled_spend_returns_none_after_refusal_before_first_statement(
+    bigquery_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #584: after a refusal that stopped before the first statement,
+    settled_spend() returns None (nothing was billed)."""
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=5_000_000.0,
+        per_node={"stg_customers": 5_000_000.0},
+        confirmed=False,
+        ceiling=100_000_000,
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        connector="bigquery",
+        confirmed=False,
+        budget=100_000_000,
+    )
+    with pytest.raises(ConfirmationRequiredError):
+        engine.build(target="dev")
+
+    assert engine.settled_spend() is None
+
+
+def test_engine_settled_spend_reports_unknown_settlement_on_successful_build(
+    bigquery_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #584: when a build succeeds on an adapter reporting no billing figure,
+    settled_spend() returns the build's spend with unknown_settlement: true."""
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.envelope import Paradigm
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=5_000_000.0,
+        per_node={"stg_customers": 5_000_000.0},
+        confirmed=True,
+        ceiling=100_000_000,
+    )
+    run_results = json.dumps(
+        {
+            "results": [
+                {
+                    "unique_id": "model.dex_test.stg_customers",
+                    "status": "success",
+                    "execution_time": 1.0,
+                    "adapter_response": {},
+                }
+            ]
+        }
+    )
+    _fake_runner_factory(
+        monkeypatch,
+        returncode=0,
+        run_results_json=(
+            dex_target(bigquery_project_dir) / "run_results.json",
+            run_results,
+        ),
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        connector="bigquery",
+        confirmed=True,
+        budget=100_000_000,
+    )
+    res = engine.build(target="dev")
+    assert res.spend["unknown_settlement"] is True
+
+    spend = engine.settled_spend()
+    assert spend is not None
+    assert spend["unknown_settlement"] is True
+    assert spend["settled"] is False
+    assert spend["bytes_billed"] is None
+
+
+def test_engine_settled_spend_reflects_build_known_spend_on_success_and_failure(
+    bigquery_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #584: when a build reports a known billing figure, settled_spend()
+    reports the build's spend on both success and failure."""
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.transform.commands import BuildFailedError
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=5_000_000.0,
+        per_node={"stg_customers": 5_000_000.0},
+        confirmed=True,
+        ceiling=100_000_000,
+    )
+    # 1. Success case
+    run_results_success = json.dumps(
+        {
+            "results": [
+                {
+                    "unique_id": "model.dex_test.stg_customers",
+                    "status": "success",
+                    "execution_time": 1.0,
+                    "adapter_response": {"bytes_billed": 7500},
+                }
+            ]
+        }
+    )
+    _fake_runner_factory(
+        monkeypatch,
+        returncode=0,
+        run_results_json=(
+            dex_target(bigquery_project_dir) / "run_results.json",
+            run_results_success,
+        ),
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        connector="bigquery",
+        confirmed=True,
+        budget=100_000_000,
+    )
+    res = engine.build(target="dev")
+    assert res.spend["bytes_billed"] == 7500.0
+    spend = engine.settled_spend()
+    assert spend is not None
+    assert spend["bytes_billed"] == 7500.0
+    assert spend["settled"] is True
+    assert spend["unknown_settlement"] is False
+
+    # 2. Failure case
+    run_results_failure = json.dumps(
+        {
+            "results": [
+                {
+                    "unique_id": "model.dex_test.stg_customers",
+                    "status": "error",
+                    "execution_time": 1.0,
+                    "adapter_response": {"bytes_billed": 3200},
+                    "message": "compilation error",
+                }
+            ]
+        }
+    )
+    _fake_runner_factory(
+        monkeypatch,
+        returncode=1,
+        run_results_json=(
+            dex_target(bigquery_project_dir) / "run_results.json",
+            run_results_failure,
+        ),
+    )
+    with pytest.raises(BuildFailedError):
+        engine.build(target="dev")
+
+    spend_fail = engine.settled_spend()
+    assert spend_fail is not None
+    assert spend_fail["bytes_billed"] == 3200.0
+    assert spend_fail["settled"] is True
+    assert spend_fail["unknown_settlement"] is False
+
+
+def test_build_timeout_after_running_nodes_ledgers_their_seconds(
+    dbt_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #667: when a dbt build times out after running statements, the seconds
+    already spent are read from run_results.json and ledgered, and settled_spend()
+    reflects them rather than treating the run as free."""
+    import subprocess
+
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.envelope import Paradigm
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="databricks",
+        paradigm=Paradigm.COMPUTE_TIME,
+        estimate=60.0,
+        per_node={"stg_customers": 60.0},
+        confirmed=True,
+        ceiling=3600,
+    )
+    run_results = json.dumps(
+        {
+            "elapsed_time": 10.0,
+            "results": [
+                {
+                    "unique_id": "model.dex_test.stg_customers",
+                    "status": "success",
+                    "execution_time": 10.0,
+                    "adapter_response": {},
+                }
+            ],
+        }
+    )
+    _fake_runner_factory(
+        monkeypatch,
+        raise_exc=subprocess.TimeoutExpired(cmd=["dbt", "build"], timeout=30),
+        run_results_json=(
+            dex_target(dbt_project_dir) / "run_results.json",
+            run_results,
+        ),
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        connector="databricks",
+        confirmed=True,
+        budget=3600,
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        engine.build(target="dev")
+
+    spend = engine.settled_spend()
+    assert spend is not None
+    assert spend["seconds_billed"] == 10.0
+    assert spend["settled"] is True
+    assert spend["unknown_settlement"] is False
+
+    entries = engine.store.spend_entries()
+    settlement_entries = [
+        e
+        for e in entries
+        if e.get("entry") == "settlement" and e.get("command") == "transform build"
+    ]
+    assert len(settlement_entries) == 1
+    assert settlement_entries[0]["billed_seconds"] == 10.0
+
+
+def test_build_raising_with_no_artifact_reports_unknown_settlement(
+    dbt_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #667: when a dbt build raises without writing run_results.json,
+    settled_spend() reports unknown_settlement: true and settled: false."""
+    import subprocess
+
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.envelope import Paradigm
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="databricks",
+        paradigm=Paradigm.COMPUTE_TIME,
+        estimate=60.0,
+        per_node={"stg_customers": 60.0},
+        confirmed=True,
+        ceiling=3600,
+    )
+    _fake_runner_factory(
+        monkeypatch,
+        raise_exc=subprocess.TimeoutExpired(cmd=["dbt", "build"], timeout=30),
+        run_results_json=None,
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        connector="databricks",
+        confirmed=True,
+        budget=3600,
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        engine.build(target="dev")
+
+    spend = engine.settled_spend()
+    assert spend is not None
+    assert spend["seconds_billed"] is None
+    assert spend["settled"] is False
+    assert spend["unknown_settlement"] is True
+    assert engine.store.spend_entries() == []
 
 
 def test_billed_build_failure_names_the_real_error_in_errors(
@@ -1445,6 +2061,92 @@ def test_build_env_caps_postgres_statements_via_pgoptions(monkeypatch):
     assert _build_env("postgres", Paradigm.BYTES_SCANNED, 120.0) is None
 
 
+def _parent_env_with_unrelated_credentials(monkeypatch) -> None:
+    monkeypatch.setenv("CLICKHOUSE_CLOUD_API_KEY", "ch-cloud-key")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_not_real")
+    monkeypatch.setenv("DBT_SL_TOKEN", "sl-not-real")
+    monkeypatch.setenv("PGPASSWORD", "dbt-dev-pw")
+    monkeypatch.setenv("CLICKHOUSE_PASSWORD", "ch-dev-pw")
+    monkeypatch.setenv("DBT_INDIRECT_SELECTION", "cautious")
+
+
+def _assert_withheld_and_kept(env: dict[str, str]) -> None:
+    for name in ("CLICKHOUSE_CLOUD_API_KEY", "GITHUB_TOKEN", "DBT_SL_TOKEN"):
+        assert name not in env, name
+    # Dex-rendered profiles read warehouse credentials from this environment.
+    assert env["PGPASSWORD"] == "dbt-dev-pw"
+    assert env["CLICKHOUSE_PASSWORD"] == "ch-dev-pw"  # noqa: S105 (a dummy)
+    assert env["DO_NOT_TRACK"] == "1"
+
+
+def test_the_default_runner_never_lets_dbt_inherit_the_whole_environment(
+    monkeypatch, tmp_path: Path
+):
+    """`parse` and `deps` reach dbt through the default runner with no env of
+    their own. Inheriting would hand every macro in every installed package the
+    credentials dbt never reads, readable through `env_var()`."""
+
+    # The module, not the `build` function the package re-exports under it.
+    build = importlib.import_module("exmergo_dex_core.transform.build")
+
+    _parent_env_with_unrelated_credentials(monkeypatch)
+    seen: list[dict[str, str] | None] = []
+    monkeypatch.setattr(
+        build.subprocess,
+        "run",
+        lambda argv, **kwargs: (
+            seen.append(kwargs["env"]) or subprocess.CompletedProcess(argv, 0, "", "")
+        ),
+    )
+    build._default_runner(5.0, tmp_path)(["dbt", "parse"])
+    build._default_runner(5.0, tmp_path, None)(["dbt", "deps"])
+
+    assert len(seen) == 2
+    for env in seen:
+        assert env is not None
+        _assert_withheld_and_kept(env)
+        # An ordinary dbt run keeps the user's own dbt settings.
+        assert env["DBT_INDIRECT_SELECTION"] == "cautious"
+
+
+@pytest.mark.parametrize("connector", ["postgres", "clickhouse"])
+def test_a_capped_build_env_is_built_from_the_child_environment(monkeypatch, connector):
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.transform.build import _build_env
+
+    _parent_env_with_unrelated_credentials(monkeypatch)
+    paradigm = Paradigm.DB_LOAD
+    env = _build_env(connector, paradigm, 120.0)
+    assert env is not None
+    _assert_withheld_and_kept(env)
+    assert _build_env(connector, paradigm, None) is None
+
+
+def test_a_capped_shadow_run_keeps_its_dbt_settings_scrubbed(
+    monkeypatch, dbt_project_dir: Path
+):
+    """The shadow run scrubs the `DBT_*` settings that change what a run means,
+    then adds the cap. Merging a whole capped environment on top used to put
+    every scrubbed setting back, so a capped mutation run was not isolated."""
+
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.transform.build import ShadowRun
+
+    _parent_env_with_unrelated_credentials(monkeypatch)
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+    shadow = ShadowRun(
+        dbt_project_dir,
+        target="dev",
+        connector="postgres",
+        paradigm=Paradigm.DB_LOAD,
+        ceiling=60.0,
+    )
+    env = shadow._env()
+    _assert_withheld_and_kept(env)
+    assert "DBT_INDIRECT_SELECTION" not in env
+    assert env["PGOPTIONS"] == "-c statement_timeout=60s"
+
+
 def test_build_env_caps_clickhouse_statements_via_custom_settings(monkeypatch):
     """The second db-load connector caps by a different mechanism, and the cap
     is two settings rather than one.
@@ -1474,6 +2176,45 @@ def test_build_env_caps_clickhouse_statements_via_custom_settings(monkeypatch):
     assert _build_env("clickhouse", Paradigm.FREE_LOCAL, 120.0) is None
 
 
+def test_build_env_caps_trino_statements_via_session_properties(monkeypatch):
+    """dbt-trino sends the profile's session_properties with every statement, so
+    the ceiling becomes both caps in the units Trino's properties take. The
+    Postgres and ClickHouse tests above are the siblings that keep this from
+    passing by a dispatch table that hands every connector the same variables."""
+
+    from exmergo_dex_core.transform import init
+    from exmergo_dex_core.transform.build import (
+        _TRINO_SCAN_BYTES_PER_SECOND,
+        _build_env,
+    )
+
+    env = _build_env("trino", Paradigm.DB_LOAD, 120.0)
+    assert env is not None
+    assert env[init.TRINO_QUERY_MAX_RUN_TIME_ENV] == "120s"
+    assert env[init.TRINO_QUERY_MAX_SCAN_BYTES_ENV] == (
+        f"{120 * _TRINO_SCAN_BYTES_PER_SECOND}B"
+    )
+    assert init.CH_MAX_EXECUTION_TIME_ENV not in env or (
+        env[init.CH_MAX_EXECUTION_TIME_ENV]
+        == os.environ.get(init.CH_MAX_EXECUTION_TIME_ENV)
+    )
+    # A sub-second ceiling is floored to one second, never rendered as 0s,
+    # which Trino reads as "fail at once" rather than "unlimited".
+    assert (
+        _build_env("trino", Paradigm.DB_LOAD, 0.4)[init.TRINO_QUERY_MAX_RUN_TIME_ENV]
+        == "1s"
+    )
+    assert _build_env("trino", Paradigm.DB_LOAD, None) is None
+    assert _build_env("trino", Paradigm.FREE_LOCAL, 120.0) is None
+
+
+def test_the_trino_byte_cap_inverts_the_estimate_s_own_rate():
+    from exmergo_dex_core.adapters import trino as trino_adapter
+    from exmergo_dex_core.transform.build import _TRINO_SCAN_BYTES_PER_SECOND
+
+    assert _TRINO_SCAN_BYTES_PER_SECOND == trino_adapter._SCAN_BYTES_PER_SECOND
+
+
 def test_an_uncapped_db_load_connector_gets_no_cap_and_claims_none(monkeypatch):
     """The degradation and the non-degraded path, asserted together.
 
@@ -1498,9 +2239,107 @@ def test_an_uncapped_db_load_connector_gets_no_cap_and_claims_none(monkeypatch):
     )
     # And every connector that does register a mechanism has a note describing
     # it, so the pair can never drift into claiming a cap it did not inject.
+    from exmergo_dex_core.guards.execution import _BUDGET_CONTROLS
     from exmergo_dex_core.transform.build import _CAP_ENV_BUILDERS
 
     assert set(_CAP_ENV_BUILDERS) == set(_DB_LOAD_CAP_NOTES)
+    assert set(_CAP_ENV_BUILDERS) == set(_BUDGET_CONTROLS)
+
+
+def _cap_block(connector: str) -> dict:
+    """The profile block a dex-rendered profile carries the cap references in."""
+
+    from exmergo_dex_core.transform import init
+
+    return {
+        "clickhouse": {"custom_settings": init.clickhouse_custom_settings()},
+        "trino": {"session_properties": init.trino_session_properties()},
+    }[connector]
+
+
+def _write_cap_profile(project: Path, connector: str, *, with_caps: bool) -> None:
+    output = {"type": connector, "host": "localhost", "schema": "dbt_dev"}
+    if with_caps:
+        output.update(_cap_block(connector))
+    (project / "profiles.yml").write_text(
+        yaml.safe_dump({"proj": {"target": "dev", "outputs": {"dev": output}}}),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("connector", ["clickhouse", "trino"])
+def test_the_cap_reader_the_dev_target_warning_and_the_build_note_agree(
+    connector: str, tmp_path: Path
+):
+    """One reader decides whether a build was capped, and every place that says
+    so asks it. The dev-target check used to warn that a hand-written ClickHouse
+    profile could not be capped while the build note, on the same run, said the
+    build had been: two answers to one question.
+
+    Both halves are asserted, so a reader that always found the references (or
+    never did) cannot pass by agreeing with itself."""
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.envelope import Cost
+    from exmergo_dex_core.storage.memory import MemoryStore
+    from exmergo_dex_core.transform.commands import (
+        _DB_LOAD_CAP_NOTES,
+        _UNCAPPED_BUILD_NOTE,
+        _shape_build_result,
+    )
+    from exmergo_dex_core.transform.dev_target import (
+        _assert_build_cap_reachable,
+        missing_cap_references,
+    )
+
+    summary = {
+        "target": "dev",
+        "success": True,
+        "returncode": 0,
+        "nodes": [],
+        "counts": {},
+        "messages": [],
+    }
+    config = DexConfig(connector=connector)
+    for with_caps in (True, False):
+        _write_cap_profile(tmp_path, connector, with_caps=with_caps)
+        missing = missing_cap_references(tmp_path, "dev", connector)
+        warnings = _assert_build_cap_reachable(tmp_path, "dev", config)
+        result = _shape_build_result(
+            dict(summary),
+            Cost(paradigm=Paradigm.DB_LOAD, estimate=None, ceiling=60.0),
+            Paradigm.DB_LOAD,
+            connector,
+            MemoryStore(),
+            uncapped=bool(missing),
+        )
+        notes = [*result.warnings, *result.data().get("notes", [])]
+        if with_caps:
+            assert missing == [] and warnings == []
+            assert _DB_LOAD_CAP_NOTES[connector] in notes
+            assert _UNCAPPED_BUILD_NOTE not in notes
+        else:
+            assert missing and warnings
+            assert _UNCAPPED_BUILD_NOTE in notes
+            assert _DB_LOAD_CAP_NOTES[connector] not in notes
+
+
+def test_a_connector_whose_cap_rides_the_environment_is_never_missing_references(
+    tmp_path: Path,
+):
+    """Postgres's cap is PGOPTIONS on the dbt subprocess, which no profile can
+    remove, so a profile without any cap block is still a capped build."""
+
+    from exmergo_dex_core.transform.dev_target import missing_cap_references
+
+    (tmp_path / "profiles.yml").write_text(
+        yaml.safe_dump(
+            {"p": {"target": "dev", "outputs": {"dev": {"type": "postgres"}}}}
+        ),
+        encoding="utf-8",
+    )
+    assert missing_cap_references(tmp_path, "dev", "postgres") == []
+    assert missing_cap_references(tmp_path, "dev", "some-future-db") == []
 
 
 def test_dev_target_check_runs_before_the_cost_gate(
@@ -1564,7 +2403,11 @@ def test_build_hands_the_dev_target_preflight_a_store_for_a_billed_connector(
 
     monkeypatch.setattr(connect_mod, "open_adapter", opener)
     build_module = importlib.import_module("exmergo_dex_core.transform.build")
-    monkeypatch.setattr(build_module, "compile_estimate", lambda *a, **k: (1.0, {}, []))
+    monkeypatch.setattr(
+        build_module,
+        "compile_estimate",
+        lambda *a, **k: build_module.BuildEstimate(1.0, {}, []),
+    )
 
     _run(
         ["--repo-root", str(tmp_path), "transform", "build", "--target", "dev"], capsys
@@ -1674,8 +2517,8 @@ def _guard_compile_runner(monkeypatch, project, code, *, mode="ok"):
                 if mode == "failed":
                     return subprocess.CompletedProcess(argv, 1, "", "")
                 if mode != "absent":
-                    target = project / "target"
-                    target.mkdir(exist_ok=True)
+                    target = dex_target(project)
+                    target.mkdir(parents=True, exist_ok=True)
                     uid = "model.dex_test.guarded"
                     (target / "run_results.json").write_text(
                         json.dumps(
@@ -1698,7 +2541,7 @@ def _guard_compile_runner(monkeypatch, project, code, *, mode="ok"):
                     )
             else:
                 assert command == "build"
-                assert not (project / "target/run_results.json").exists()
+                assert not (dex_target(project) / "run_results.json").exists()
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         return run
@@ -1769,8 +2612,8 @@ def _compile_runner(
             assert env == expected_env
 
         def run(argv: list[str]):
-            (project / "target").mkdir(parents=True, exist_ok=True)
-            (project / "target" / "run_results.json").write_text(
+            (dex_target(project)).mkdir(parents=True, exist_ok=True)
+            (dex_target(project) / "run_results.json").write_text(
                 json.dumps(run_results), encoding="utf-8"
             )
             return subprocess.CompletedProcess(argv, returncode, "", "")
@@ -1791,13 +2634,15 @@ def test_compile_estimate_forwards_statement_caps_to_dbt_compile(
         "DEX_CLICKHOUSE_MAX_EXECUTION_TIME": "60",
         "DEX_CLICKHOUSE_MAX_BYTES_TO_READ": str(60 * 200 * 1024 * 1024),
     }
+    # dbt compile writes a manifest beside its run results.
+    _write_manifest(dbt_project_dir, {})
     _compile_runner(
         monkeypatch,
         dbt_project_dir,
         {"results": []},
         expected_env=env,
     )
-    total, per_node, notes = build_mod.compile_estimate(
+    total, per_node, notes, _complete, _excluded = build_mod.compile_estimate(
         dbt_project_dir, _EstimatingAdapter(), target="dev", env=env
     )
     assert (total, per_node) == (0.0, {})
@@ -1818,8 +2663,8 @@ class _EstimatingAdapter:
 
 
 def _write_manifest(project: Path, nodes: dict) -> None:
-    (project / "target").mkdir(parents=True, exist_ok=True)
-    (project / "target" / "manifest.json").write_text(
+    (dex_target(project)).mkdir(parents=True, exist_ok=True)
+    (dex_target(project) / "manifest.json").write_text(
         json.dumps({"nodes": nodes}), encoding="utf-8"
     )
 
@@ -1876,7 +2721,7 @@ def test_compile_estimate_sums_priced_nodes_and_skips_the_unbilled_ones(
         dbt_project_dir,
         {"results": [{"unique_id": uid} for uid in nodes]},
     )
-    total, per_node, notes = build_mod.compile_estimate(
+    total, per_node, notes, complete, excluded = build_mod.compile_estimate(
         dbt_project_dir, _EstimatingAdapter(), target="dev"
     )
     # model(view) + snapshot + test priced at 10 each; ephemeral, seed and
@@ -1884,6 +2729,95 @@ def test_compile_estimate_sums_priced_nodes_and_skips_the_unbilled_ones(
     assert total == 30.0
     assert set(per_node) == {"stg_a", "snap", "not_null_stg_a"}
     assert notes == []
+    # A node that bills nothing is not work left out: the estimate is whole.
+    assert complete is True
+    assert excluded == ()
+
+
+def test_compile_estimate_prices_each_version_of_a_model_separately(
+    dbt_project_dir: Path, monkeypatch
+):
+    """Two versions share a `name`, so keying the per-node estimate on it kept
+    one of them and the breakdown stopped adding up to the total."""
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+
+    nodes = {
+        f"model.p.dim_customers.v{v}": {
+            "resource_type": "model",
+            "name": "dim_customers",
+            "version": v,
+            "compiled_code": f"select {v}",
+            "config": {"materialized": "table"},
+        }
+        for v in (1, 2)
+    }
+    _write_manifest(dbt_project_dir, nodes)
+    _compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        {"results": [{"unique_id": uid} for uid in nodes]},
+    )
+    total, per_node, _notes, _complete, _excluded = build_mod.compile_estimate(
+        dbt_project_dir, _EstimatingAdapter(), target="dev"
+    )
+    assert per_node == {"dim_customers.v1": 10.0, "dim_customers.v2": 10.0}
+    assert total == sum(per_node.values())
+    assert build_mod.compiled_model_ids(dbt_project_dir) == set(nodes)
+
+
+def test_dynamic_bound_nodes_finds_an_incremental_watermark_and_nothing_else(
+    dbt_project_dir: Path,
+):
+    """Only an incremental model whose batch filter is bounded by a subquery is
+    an upper bound: a constant bound is pruned by the dry run itself, and a
+    subquery bound on a full rebuild prunes nothing either way."""
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+
+    def model(name, code, materialized):
+        return {
+            "resource_type": "model",
+            "name": name,
+            "compiled_code": code,
+            "config": {"materialized": materialized},
+        }
+
+    nodes = {
+        "model.p.watermarked": model("watermarked", _WATERMARKED_EVENTS, "incremental"),
+        # The watermark inside a CTE, as a staging model often writes it.
+        "model.p.cte_watermark": model(
+            "cte_watermark",
+            "with batch as (select * from `p`.`raw`.`events` e where e.loaded_at"
+            " > (select max(loaded_at) from `p`.`dev`.`cte_watermark`))"
+            " select * from batch",
+            "incremental",
+        ),
+        "model.p.constant_window": model(
+            "constant_window",
+            "select * from `p`.`raw`.`events` "
+            "where event_date >= date_sub(current_date(), interval 3 day)",
+            "incremental",
+        ),
+        "model.p.semi_join": model(
+            "semi_join",
+            "select * from `p`.`raw`.`events` where id in (select id from x)",
+            "incremental",
+        ),
+        "model.p.full_table": model("full_table", _WATERMARKED_EVENTS, "table"),
+        "model.p.unparseable": model(
+            "unparseable", "select from where (", "incremental"
+        ),
+    }
+    _write_manifest(dbt_project_dir, nodes)
+    (dex_target(dbt_project_dir) / "run_results.json").write_text(
+        json.dumps({"results": [{"unique_id": uid} for uid in nodes]}),
+        encoding="utf-8",
+    )
+    bounded = build_mod.dynamic_bound_nodes(dbt_project_dir, dialect="bigquery")
+    assert set(bounded) == {"watermarked", "cte_watermark"}
+    assert "event_date" in bounded["watermarked"]
+    assert "loaded_at" in bounded["cte_watermark"]
 
 
 def test_compile_estimate_skips_and_notes_unpriceable_nodes(
@@ -1911,12 +2845,38 @@ def test_compile_estimate_skips_and_notes_unpriceable_nodes(
         dbt_project_dir,
         {"results": [{"unique_id": uid} for uid in nodes]},
     )
-    total, per_node, notes = build_mod.compile_estimate(
+    total, per_node, notes, complete, excluded = build_mod.compile_estimate(
         dbt_project_dir, _EstimatingAdapter(), target="dev"
     )
     assert total == 10.0
     assert set(per_node) == {"stg_a"}
     assert any("could not be priced" in n and "mart_b" in n for n in notes)
+    # The same, in structured form, so a caller need not read the note (#1099).
+    assert complete is False
+    assert excluded == ("mart_b",)
+
+
+def test_compile_estimate_without_compile_artifacts_is_not_complete(
+    dbt_project_dir: Path, monkeypatch
+):
+    """A compile that exits zero yet leaves no run_results.json to read priced
+    nothing: an empty zero, not a complete one (#1099)."""
+
+    import subprocess
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+
+    def fake(timeout: float, cwd, env=None):
+        return lambda argv: subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(build_mod, "_default_runner", fake)
+    estimate = build_mod.compile_estimate(
+        dbt_project_dir, _EstimatingAdapter(), target="dev", overhead=60.0
+    )
+    assert estimate.complete is False
+    assert estimate.total == 60.0
+    assert estimate.per_node == {build_mod.UPTIME_LINE: 60.0}
+    assert any("no run_results.json" in n for n in estimate.notes)
 
 
 def test_compile_estimate_raises_when_compile_fails(dbt_project_dir: Path, monkeypatch):
@@ -1932,12 +2892,12 @@ def test_compile_estimate_without_an_estimator_is_a_zero_with_a_note(
 ):
     build_mod = importlib.import_module("exmergo_dex_core.transform.build")
 
-    total, per_node, notes = build_mod.compile_estimate(
-        dbt_project_dir, object(), target="dev"
-    )
-    assert total == 0.0
-    assert per_node == {}
-    assert any("no estimator" in n for n in notes)
+    estimate = build_mod.compile_estimate(dbt_project_dir, object(), target="dev")
+    assert estimate.total == 0.0
+    assert estimate.per_node == {}
+    assert any("no estimator" in n for n in estimate.notes)
+    # Nothing was priced, so the zero covers none of the build (#1099).
+    assert estimate.complete is False
 
 
 def test_a_failed_billed_build_still_reports_what_it_burned(
@@ -1985,7 +2945,7 @@ def test_a_failed_billed_build_still_reports_what_it_burned(
         returncode=1,
         stdout=json.dumps({"info": {"level": "error", "msg": msg}}),
         run_results_json=(
-            bigquery_project_dir / "target" / "run_results.json",
+            dex_target(bigquery_project_dir) / "run_results.json",
             run_results,
         ),
     )
@@ -2089,6 +3049,51 @@ def test_a_billed_build_under_a_cumulative_cap_stays_quiet(
     assert [w for w in envelope["warnings"] if "budget.session_ceiling" in w] == []
 
 
+def test_a_billed_build_under_a_host_cap_alone_stays_quiet(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """#787: a host's cap bounds the day even where the file sets no ceiling, so
+    the build must not say the day is unbounded."""
+
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.session_cap import SESSION_CEILING_CAP_ENV
+
+    monkeypatch.setenv(SESSION_CEILING_CAP_ENV, "1000000000")
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=5_000_000.0,
+        per_node={"stg_customers": 5_000_000.0},
+        confirmed=True,
+        ceiling=100_000_000,
+    )
+    _fake_runner_factory(monkeypatch, returncode=0)
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--connector",
+            "bigquery",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--confirm",
+            "--budget",
+            "100000000",
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert [w for w in envelope["warnings"] if "budget.session_ceiling" in w] == []
+    assert envelope["data"]["session_ceiling_cap"] == {
+        "value": 1_000_000_000.0,
+        "unit": "bytes",
+        "source": "environment",
+    }
+
+
 def test_a_running_build_holds_its_headroom_and_gives_it_back(
     bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
 ):
@@ -2144,7 +3149,7 @@ def test_a_running_build_holds_its_headroom_and_gives_it_back(
         finally:
             concurrent.settle()
 
-    target_dir = bigquery_project_dir / "target"
+    target_dir = dex_target(bigquery_project_dir)
     run_results = json_mod.dumps(
         {
             "results": [
@@ -2221,7 +3226,7 @@ def test_a_warning_test_node_is_named_rather_than_hashed(
         monkeypatch,
         returncode=0,
         run_results_json=(
-            dbt_project_dir / "target" / "run_results.json",
+            dex_target(dbt_project_dir) / "run_results.json",
             _node_results(
                 {
                     "unique_id": "model.dex_test.stg_customers",
@@ -2249,6 +3254,53 @@ def test_a_warning_test_node_is_named_rather_than_hashed(
     )
     # A model's id has no trailing hash, so its name is untouched.
     assert by_status["success"]["name"] == "stg_customers"
+
+
+def test_a_versioned_model_is_named_with_its_version(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """dbt's id for a versioned model ends in `v<N>`, so the last segment named
+    it `v2`, and the manifest's `name` is shared by every version of it. The
+    envelope names it the way `dbt ls` and `--select` do."""
+
+    _write_manifest(
+        dbt_project_dir,
+        {
+            f"model.dex_test.dim_customers.v{v}": {
+                "resource_type": "model",
+                "name": "dim_customers",
+                "version": v,
+                "latest_version": 2,
+            }
+            for v in (1, 2)
+        },
+    )
+    _fake_runner_factory(
+        monkeypatch,
+        returncode=0,
+        run_results_json=(
+            dex_target(dbt_project_dir) / "run_results.json",
+            _node_results(
+                *(
+                    {
+                        "unique_id": f"model.dex_test.dim_customers.v{v}",
+                        "status": "success",
+                        "execution_time": 1.0,
+                    }
+                    for v in (1, 2)
+                )
+            ),
+        ),
+    )
+    rc, envelope = _run(
+        ["--repo-root", str(tmp_path), "transform", "build", "--confirm"],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert sorted(n["name"] for n in envelope["data"]["nodes"]) == [
+        "dim_customers.v1",
+        "dim_customers.v2",
+    ]
 
 
 # --- --verify: the sweep folded onto the build --------------------------------
@@ -2279,7 +3331,7 @@ def test_a_verified_build_reports_findings_and_stays_ok(
     warnings alone still learns about them.
     """
 
-    target = dbt_project_dir / "target"
+    target = dex_target(dbt_project_dir)
     target.mkdir(parents=True, exist_ok=True)
     (target / "manifest.json").write_text(
         json.dumps(
@@ -2333,7 +3385,7 @@ def test_a_failed_verified_build_names_the_failed_and_skipped_nodes(
     when "which node failed, and what did it take down with it" is worth most.
     """
 
-    target = dbt_project_dir / "target"
+    target = dex_target(dbt_project_dir)
     target.mkdir(parents=True, exist_ok=True)
     (target / "manifest.json").write_text(
         json.dumps(
@@ -2409,7 +3461,7 @@ def _verifiable_manifest(project: Path, *, materialized: str) -> None:
     what scopes the sweep. A build that follows overwrites them with its own.
     """
 
-    target = project / "target"
+    target = dex_target(project)
     target.mkdir(parents=True, exist_ok=True)
     (target / "run_results.json").write_text(
         json.dumps(
@@ -2483,7 +3535,7 @@ def test_a_metered_build_does_not_verify_or_connect_unless_asked(
         monkeypatch,
         returncode=0,
         run_results_json=(
-            bigquery_project_dir / "target" / "run_results.json",
+            dex_target(bigquery_project_dir) / "run_results.json",
             _built_run_results(),
         ),
     )
@@ -2543,12 +3595,14 @@ def test_the_upfront_estimate_covers_the_build_and_its_verification(
     )
     assert rc == 0, envelope
     assert envelope["status"] == "needs_confirmation"
-    assert envelope["data"]["estimated_bytes"] == 51_000.0
+    # The build, the row counts, and the coverage probe of its one join (#857).
+    assert envelope["data"]["estimated_bytes"] == 101_000.0
     assert envelope["data"]["per_table_bytes"]["(row counts)"] == 50_000.0
+    assert envelope["data"]["per_table_bytes"]["(join overlap probes)"] == 50_000.0
     assert envelope["data"]["per_table_bytes"]["fct_orders"] == 1000.0
 
 
-def test_a_table_materialization_adds_nothing_to_the_estimate(
+def test_a_table_materialization_adds_no_row_count_to_the_estimate(
     bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
 ):
     """A warehouse keeps a row count for a table, so nothing has to be scanned
@@ -2578,8 +3632,10 @@ def test_a_table_materialization_adds_nothing_to_the_estimate(
         capsys,
     )
     assert rc == 0, envelope
-    assert envelope["data"]["estimated_bytes"] == 1000.0
+    # Only the join's coverage probe is a scan; the table's count is metadata.
+    assert envelope["data"]["estimated_bytes"] == 51_000.0
     assert "(row counts)" not in envelope["data"]["per_table_bytes"]
+    assert envelope["data"]["per_table_bytes"]["(join overlap probes)"] == 50_000.0
 
 
 def test_a_verified_metered_build_reports_the_count_spend_beside_the_build(
@@ -2590,8 +3646,16 @@ def test_a_verified_metered_build_reports_the_count_spend_beside_the_build(
     dbt bills outside the gate and the counts bill through it, so reporting
     dbt's figure alone would under-report the command. Under-reporting is the
     one direction a cost guard must never round.
+
+    Issue #666: both the dbt row and the verification count row carry the gate's
+    `reservation_id`, so `settled_ratios` folds them into one calibration point
+    against the combined estimate rather than splitting the command in two.
     """
 
+    from exmergo_dex_core.guards.cost_guard import settled_ratios
+    from exmergo_dex_core.storage import FilesystemStore
+
+    store = FilesystemStore(tmp_path)
     adapter = _install_fake_pricing(
         monkeypatch,
         connector="bigquery",
@@ -2600,9 +3664,11 @@ def test_a_verified_metered_build_reports_the_count_spend_beside_the_build(
         per_node={"fct_orders": 1000.0},
         confirmed=True,
         ceiling=1_000_000.0,
+        store=store,
         query_estimate=50_000.0,
         objects=[
             _Meta("dex-test.raw.orders", 1000),
+            _Meta("dex-test.raw.events", 1000),
             _Meta("dex-test.dbt_dev.fct_orders", None),
         ],
         counts=[0],
@@ -2612,7 +3678,7 @@ def test_a_verified_metered_build_reports_the_count_spend_beside_the_build(
         monkeypatch,
         returncode=0,
         run_results_json=(
-            bigquery_project_dir / "target" / "run_results.json",
+            dex_target(bigquery_project_dir) / "run_results.json",
             _built_run_results(),
         ),
     )
@@ -2633,13 +3699,30 @@ def test_a_verified_metered_build_reports_the_count_spend_beside_the_build(
     )
     assert rc == 0, envelope
     assert envelope["status"] == "ok"
-    assert len(adapter.queries) == 1, "the counts are one batched statement"
-    # 3000 from dbt, 50000 from the count statement dex issued through the gate.
-    assert envelope["data"]["spend"]["bytes_billed"] == 53_000.0
+    # The counts are one batched statement, and the join's coverage one more.
+    assert len(adapter.queries) == 2
+    assert sum("dex_cov_rows_0" in sql for sql in adapter.queries) == 1
+    # 3000 from dbt, 50000 each from the two statements dex issued through
+    # the gate.
+    assert envelope["data"]["spend"]["bytes_billed"] == 103_000.0
+    assert envelope["data"]["spend"]["session_spent_today"] == 103_000.0
     verification = envelope["data"]["verification"]
     assert verification["ran"] is True
     assert verification["scope"] == ["fct_orders"]
     assert [f["code"] for f in verification["findings"]] == ["row_loss"]
+
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / ".dex" / "spend.jsonl").read_text().splitlines()
+    ]
+    settlements = [r for r in rows if r["entry"] == "settlement"]
+    assert len(settlements) == 3
+    assert [r["reservation_id"] for r in settlements] == [
+        adapter.cost_gate.reservation_id
+    ] * 3
+    assert settled_ratios(rows, connector="bigquery", field="billed_bytes") == [
+        pytest.approx(103_000.0 / 101_000.0)
+    ]
 
 
 def test_a_verified_build_whose_dev_target_is_out_of_scope_says_so(
@@ -2665,7 +3748,7 @@ def test_a_verified_build_whose_dev_target_is_out_of_scope_says_so(
         monkeypatch,
         returncode=0,
         run_results_json=(
-            bigquery_project_dir / "target" / "run_results.json",
+            dex_target(bigquery_project_dir) / "run_results.json",
             _built_run_results(),
         ),
     )
@@ -2687,3 +3770,1259 @@ def test_a_verified_build_whose_dev_target_is_out_of_scope_says_so(
     assert rc == 0, envelope
     suppressed = envelope["data"]["verification"]["suppressed"]
     assert "outside dex's read scope" in suppressed["row_population"]
+
+
+# --- a verified build reads what dbt wrote, after dbt wrote it ---------------------
+#
+# A real Snowflake adapter over the fake connection, opened through the engine's
+# own funnel and priced by the real `compile_estimate`, with a fake dbt that writes
+# into the fake warehouse when it builds. What the earlier verify tests stub
+# (resolving the dev namespace, the listing the sweep judges) is the subject here.
+
+_SF_MODEL = "model.dex_test.dim_customers"
+_SF_RELATION = "DEV.DBT_DEV.DIM_CUSTOMERS"
+
+
+def _sf_table(database: str, schema: str, name: str, rows: int):
+    from fakes.snowflake import FakeSnowflakeTable
+
+    return FakeSnowflakeTable(
+        database=database,
+        schema=schema,
+        name=name,
+        columns=[("ID", "FIXED", False)],
+        rows=rows,
+        bytes=rows * 1_000_000,
+    )
+
+
+@dataclass
+class _SnowflakeBuild:
+    connection: object
+    ledger: Path
+    dbt: list
+
+
+def _snowflake_build(
+    monkeypatch,
+    project: Path,
+    repo: Path,
+    *,
+    built_rows: int,
+    rows_before: int | None = None,
+    empty_dev_schema: bool = False,
+    databases: tuple[str, ...] = ("RAW.PUBLIC",),
+    listing_fails: bool = False,
+    warehouse_state: str = "SUSPENDED",
+    auto_suspend: int | None = 60,
+    others_running: int = 0,
+    returncode: int = 0,
+    raise_exc: Exception | None = None,
+    write_run_results: bool = True,
+) -> _SnowflakeBuild:
+    """One project, one model, and a warehouse dbt is about to write into.
+
+    ``dim_customers`` left-joins orders onto customers, so a build that lands
+    more rows than the 4 customers is a fanout. ``rows_before`` is a relation
+    an earlier build left behind; without it the dev schema does not exist
+    until dbt creates it, unless ``empty_dev_schema`` says it was created empty.
+
+    dbt reports 1.5 seconds of node time spread over a 4-second run, and wakes
+    the warehouse the way a real build does. ``others_running`` is other
+    sessions' load, still there when the build finishes.
+    """
+
+    pytest.importorskip("snowflake.connector")
+    from fakes.snowflake import FakeSnowflakeConnection, FakeWarehouse
+
+    from exmergo_dex_core import connect
+    from exmergo_dex_core.adapters.snowflake import SnowflakeAdapter
+    from exmergo_dex_core.transform import dev_target
+
+    tables = [
+        _sf_table("RAW", "PUBLIC", "CUSTOMERS", 4),
+        _sf_table("RAW", "PUBLIC", "ORDERS", 5),
+    ]
+    if rows_before is not None:
+        tables.append(_sf_table("DEV", "DBT_DEV", "DIM_CUSTOMERS", rows_before))
+    connection = FakeSnowflakeConnection(
+        tables=tables,
+        warehouses=[
+            FakeWarehouse(
+                name="DEX_WH",
+                size="X-Small",
+                state=warehouse_state,
+                auto_suspend=auto_suspend,
+                running=others_running,
+            )
+        ],
+        empty_databases=["DEV"],
+        empty_schemas=["DEV.DBT_DEV"] if empty_dev_schema else [],
+    )
+
+    def opener(**kwargs):
+        config = kwargs["config"]
+        adapter = SnowflakeAdapter(
+            connection=connection,
+            cost_gate=connect.new_cost_gate(
+                "snowflake",
+                config,
+                kwargs["store"],
+                budget=kwargs.get("budget"),
+                confirmed=kwargs.get("confirmed", False),
+                command=kwargs.get("command"),
+            ),
+            target=config.snowflake,
+            account="TESTORG-TESTACCT",
+            auth_method="named_connection:key_pair",
+            scope_override=kwargs.get("scopes"),
+            clock=connection.clock,
+        )
+        if listing_fails:
+
+            def boom(*, include_views: bool = True):
+                raise RuntimeError("the metadata service went away")
+
+            adapter.list_objects = boom
+        return adapter
+
+    monkeypatch.setattr(connect, "open_adapter", opener)
+    monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
+
+    (repo / ".dex").mkdir(exist_ok=True)
+    (repo / ".dex" / "config.yml").write_text(
+        "connector: snowflake\n"
+        "dbt_project_dir: analytics\n"
+        "snowflake:\n"
+        "  connection_name: fake\n"
+        "  warehouse: DEX_WH\n"
+        f"  databases: [{', '.join(databases)}]\n"
+        "  dev_database: DEV\n"
+        "  dev_schema: DBT_DEV\n"
+        "budget:\n"
+        "  session_ceiling: 3600\n",
+        encoding="utf-8",
+    )
+    target = dex_target(project)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "manifest.json").write_text(
+        json.dumps(
+            {
+                "sources": {
+                    f"source.dex_test.raw.{name}": {
+                        "name": name,
+                        "relation_name": f"RAW.PUBLIC.{name.upper()}",
+                    }
+                    for name in ("customers", "orders")
+                },
+                "nodes": {
+                    _SF_MODEL: {
+                        "name": "dim_customers",
+                        "resource_type": "model",
+                        "relation_name": _SF_RELATION,
+                        "config": {"materialized": "table"},
+                        "compiled_code": (
+                            "select c.id, o.amount from RAW.PUBLIC.CUSTOMERS c "
+                            "left join RAW.PUBLIC.ORDERS o on o.customer_id = c.id"
+                        ),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def dbt_writes(argv: list[str]) -> None:
+        if "build" not in argv:
+            return
+        warehouse = connection.warehouses[0]
+        if warehouse.state != "STARTED":
+            warehouse.state = "STARTED"
+            warehouse.resumed_on = "2026-01-01T00:01:00.000-08:00"
+        connection.tables[:] = [
+            t for t in connection.tables if t.identifier.upper() != _SF_RELATION
+        ]
+        connection.tables.append(
+            _sf_table("DEV", "DBT_DEV", "DIM_CUSTOMERS", built_rows)
+        )
+
+    dbt = _fake_runner_factory(
+        monkeypatch,
+        returncode=returncode,
+        raise_exc=raise_exc,
+        run_results_json=(
+            (
+                target / "run_results.json",
+                json.dumps(
+                    {
+                        "elapsed_time": 4.0,
+                        "results": [
+                            {
+                                "unique_id": _SF_MODEL,
+                                "status": "success" if returncode == 0 else "error",
+                                "execution_time": 1.5,
+                            }
+                        ],
+                    }
+                ),
+            )
+            if write_run_results
+            else None
+        ),
+        on_run=dbt_writes,
+    )
+    return _SnowflakeBuild(
+        connection=connection, ledger=repo / ".dex" / "spend.jsonl", dbt=dbt
+    )
+
+
+def _sf_build_verify(repo: Path, capsys, *flags: str, confirm: bool = True):
+    argv = ["--repo-root", str(repo), *flags]
+    if confirm:
+        argv += ["--confirm", "--budget", "600"]
+    return _run([*argv, "transform", "build", "--verify"], capsys)
+
+
+def _settled_seconds(ledger: Path) -> float:
+    """What the build's own settlement row ledgered: dbt bills outside the gate,
+    so this row is the only record of its seconds."""
+
+    entries = [json.loads(line) for line in ledger.read_text().splitlines()]
+    return sum(
+        float(e.get("billed_seconds") or 0)
+        for e in entries
+        if e.get("entry") == "settlement" and e.get("command") == "transform build"
+    )
+
+
+def test_a_first_verified_snowflake_build_judges_the_schema_it_created(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """The dev schema does not exist until dbt creates it. Before, that priced
+    every node at nothing (each one failed to resolve the dev namespace), and
+    once dbt had built and billed, listing it raised: the envelope said `error`
+    and the build's seconds never reached the ledger."""
+
+    run = _snowflake_build(monkeypatch, dbt_project_dir, tmp_path, built_rows=6)
+
+    rc, priced = _sf_build_verify(tmp_path, capsys, confirm=False)
+    assert rc == 0, priced
+    assert priced["status"] == "needs_confirmation"
+    assert priced["data"]["per_table_seconds"]["dim_customers"] > 0
+    assert not any("could not be priced" in n for n in priced["data"]["notes"])
+
+    rc, envelope = _sf_build_verify(tmp_path, capsys)
+    assert rc == 0, envelope
+    assert envelope["status"] == "ok"
+    verification = envelope["data"]["verification"]
+    assert "row_population" not in verification["suppressed"]
+    fanout = [f for f in verification["findings"] if f["code"] == "row_fanout"]
+    assert [(f["identifier"], f["data"]["row_count"]) for f in fanout] == [
+        ("dim_customers", 6)
+    ]
+    assert envelope["connection"]["target"]["databases"] == [
+        "RAW.PUBLIC",
+        "DEV.DBT_DEV",
+    ]
+    # The 4-second run plus the 60-second idle tail, on a warehouse it resumed,
+    # plus the coverage probe of the model's one join (#857).
+    assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(64.5)
+    assert _settled_seconds(run.ledger) == pytest.approx(64.5)
+    # The counts came from the catalog: the only data statement is the probe.
+    assert [
+        "DEX_COV_ROWS_0" in stmt.sql.upper() for stmt in run.connection.data_statements
+    ] == [True]
+
+
+def test_a_first_verified_snowflake_build_into_an_empty_schema_judges_it(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """The schema exists and holds nothing, so before the build the listing is
+    empty. Judging on that listing reported the dev target as out of scope."""
+
+    _snowflake_build(
+        monkeypatch, dbt_project_dir, tmp_path, built_rows=6, empty_dev_schema=True
+    )
+    rc, envelope = _sf_build_verify(tmp_path, capsys)
+    assert rc == 0, envelope
+    verification = envelope["data"]["verification"]
+    assert "row_population" not in verification["suppressed"]
+    assert "row_fanout" in [f["code"] for f in verification["findings"]]
+
+
+@pytest.mark.parametrize(
+    ("rows_before", "built_rows", "codes"),
+    [(4, 6, ["row_fanout"]), (6, 4, [])],
+    ids=["introduces-a-fanout", "fixes-a-fanout"],
+)
+def test_a_verified_rebuild_is_judged_on_the_counts_dbt_just_wrote(
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+    rows_before,
+    built_rows,
+    codes,
+):
+    """A table's count comes from the catalog, and the catalog was listed while
+    pricing, before dbt rebuilt it. Judged on that, a rebuild that introduced a
+    fanout read clean, and one that fixed it was still flagged."""
+
+    _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        rows_before=rows_before,
+        built_rows=built_rows,
+    )
+    rc, envelope = _sf_build_verify(tmp_path, capsys)
+    assert rc == 0, envelope
+    findings = envelope["data"]["verification"]["findings"]
+    assert [f["code"] for f in findings if f["axis"] == "row_population"] == codes
+
+
+def test_a_verified_build_whose_listing_fails_still_settles_and_ledgers_its_spend(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """dbt has built and billed by the time the sweep lists, so a failure there
+    is a reason the sweep could not judge, never the command's result."""
+
+    run = _snowflake_build(
+        monkeypatch, dbt_project_dir, tmp_path, built_rows=6, listing_fails=True
+    )
+    rc, envelope = _sf_build_verify(tmp_path, capsys)
+    assert rc == 0, envelope
+    assert envelope["status"] == "ok"
+    reason = envelope["data"]["verification"]["suppressed"]["row_population"]
+    assert reason.startswith("the relations this build wrote could not be listed")
+    assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(64.0)
+    assert _settled_seconds(run.ledger) == pytest.approx(64.0)
+
+
+def test_a_snowflake_build_settled_without_the_uptime_model_says_it_is_a_floor():
+    """Pricing degrades to no adapter when no connection opens, and then nothing
+    read the warehouse, so dbt's statement time is all the settlement has. That
+    figure is a floor, and a caller enforcing a ceiling against it has to know."""
+
+    from exmergo_dex_core.envelope import Cost
+    from exmergo_dex_core.storage.memory import MemoryStore
+    from exmergo_dex_core.transform.commands import _shape_build_result
+
+    summary = {
+        "target": "dev",
+        "success": True,
+        "returncode": 0,
+        "nodes": [{"unique_id": _SF_MODEL, "status": "success", "execution_time": 1.5}],
+        "counts": {"success": 1},
+        "messages": [],
+        "elapsed_seconds": 4.0,
+    }
+    cost = Cost(paradigm=Paradigm.COMPUTE_TIME, estimate=None, ceiling=600.0)
+    store = MemoryStore()
+    result = _shape_build_result(
+        summary, cost, Paradigm.COMPUTE_TIME, "snowflake", store, adapter=None
+    )
+    assert result.spend["seconds_billed"] == pytest.approx(1.5)
+    assert any("which is a lower bound" in w for w in result.warnings)
+    assert "elapsed_seconds" not in result.data()
+    # Settled with no gate, so the row declares `reservation_id: null`.
+    assert store.spend_entries()[0]["reservation_id"] is None
+
+
+def _sf_build(repo: Path, capsys, *, confirm: bool = True):
+    argv = ["--repo-root", str(repo)]
+    if confirm:
+        argv += ["--confirm", "--budget", "600"]
+    return _run([*argv, "transform", "build"], capsys)
+
+
+def _uptime_notes(envelope: dict) -> list[str]:
+    return [w for w in envelope["warnings"] if "no statement reported" in w]
+
+
+def test_a_build_that_resumed_the_warehouse_settles_its_uptime(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """Snowflake bills uptime: the resume, the whole run, and the idle tail
+    until AUTO_SUSPEND. dbt's 1.5 seconds of node time was what used to settle,
+    flagged as settled."""
+
+    run = _snowflake_build(monkeypatch, dbt_project_dir, tmp_path, built_rows=4)
+    rc, priced = _sf_build(tmp_path, capsys, confirm=False)
+    assert priced["status"] == "needs_confirmation"
+    assert priced["data"]["per_table_seconds"]["(warehouse uptime)"] == 60
+    assert any("first statement resumes it" in n for n in priced["data"]["notes"])
+
+    rc, envelope = _sf_build(tmp_path, capsys)
+    assert rc == 0, envelope
+    spend = envelope["data"]["spend"]
+    assert spend["seconds_billed"] == pytest.approx(64.0)
+    assert spend["seconds_billed"] >= 60
+    assert spend["settled"] is True
+    assert spend["credits_billed"] == pytest.approx(64.0 / 3600, abs=1e-6)
+    assert _settled_seconds(run.ledger) == pytest.approx(64.0)
+    rows = [json.loads(line) for line in run.ledger.read_text().splitlines()]
+    # The claim on the resume cycle is a zero row of its own (#664).
+    settlements = [
+        r for r in rows if r["entry"] == "settlement" and not r["warehouse_claim"]
+    ]
+    assert len(settlements) == 1, "the uptime joins dbt's row, keeping one ratio"
+    assert settlements[0]["reservation_id"] == rows[0]["reservation_id"]
+    [note] = _uptime_notes(envelope)
+    assert "This command resumed DEX_WH" in note
+    assert "elapsed_seconds" not in envelope["data"]
+
+
+def test_a_build_on_a_running_warehouse_pays_its_idle_tail_and_no_minimum(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    run = _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        built_rows=4,
+        warehouse_state="STARTED",
+        auto_suspend=10,
+    )
+    rc, envelope = _sf_build(tmp_path, capsys)
+    assert rc == 0, envelope
+    # The 4-second run and a 10-second tail; nothing was resumed.
+    assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(14.0)
+    assert _settled_seconds(run.ledger) == pytest.approx(14.0)
+    assert "DEX_WH was already running" in _uptime_notes(envelope)[0]
+
+
+def test_a_build_on_a_warehouse_others_keep_busy_charges_no_idle_tail(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        built_rows=4,
+        warehouse_state="STARTED",
+        others_running=1,
+    )
+    rc, envelope = _sf_build(tmp_path, capsys)
+    assert rc == 0, envelope
+    # The run's own wall time, and no tail: the build is not the last user.
+    assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(4.0)
+    assert "no idle tail is charged" in _uptime_notes(envelope)[0]
+
+
+def test_a_failed_build_reports_the_uptime_it_ledgered_and_counts_it_once(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    run = _snowflake_build(
+        monkeypatch, dbt_project_dir, tmp_path, built_rows=4, returncode=1
+    )
+    rc, envelope = _sf_build(tmp_path, capsys)
+    assert rc != 0
+    assert envelope["status"] == "error"
+    assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(64.0)
+    assert _settled_seconds(run.ledger) == pytest.approx(64.0)
+    rows = [json.loads(line) for line in run.ledger.read_text().splitlines()]
+    assert sum(
+        float(r.get("billed_seconds") or 0) for r in rows if r["entry"] == "settlement"
+    ) == pytest.approx(64.0)
+
+
+def test_a_verified_build_narrowed_by_a_scope_flag_still_reads_its_dev_target(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """`--scope` narrows the sources; it does not take away the build's subject."""
+
+    _snowflake_build(
+        monkeypatch, dbt_project_dir, tmp_path, built_rows=6, databases=("RAW",)
+    )
+    rc, envelope = _sf_build_verify(tmp_path, capsys, "--scope", "RAW.PUBLIC")
+    assert rc == 0, envelope
+    verification = envelope["data"]["verification"]
+    assert "row_fanout" in [f["code"] for f in verification["findings"]]
+    assert envelope["connection"]["target"]["databases"] == [
+        "RAW.PUBLIC",
+        "DEV.DBT_DEV",
+    ]
+
+
+def test_a_dev_target_covered_by_the_allowlist_is_judged_on_a_first_build(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """An allowlist naming the whole dev database already covers the dev schema.
+    The old fold appended the schema anyway, as text, and a first build then
+    failed to resolve it."""
+
+    _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        built_rows=6,
+        databases=("RAW.PUBLIC", "DEV"),
+    )
+    rc, envelope = _sf_build_verify(tmp_path, capsys)
+    assert rc == 0, envelope
+    assert "row_fanout" in [
+        f["code"] for f in envelope["data"]["verification"]["findings"]
+    ]
+    assert envelope["connection"]["target"]["databases"] == ["RAW.PUBLIC", "DEV"]
+
+
+def test_snowflake_build_timeout_settles_uptime_and_nodes(
+    dbt_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #667: when a dbt build times out on Snowflake after running statements,
+    its execution time is observed in the warehouse uptime model, settled alongside
+    uptime overhead (resume minimum + auto-suspend tail), and ledgered."""
+    import subprocess
+
+    from exmergo_dex_core.config import load_config
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.storage import FilesystemStore
+
+    run = _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        built_rows=4,
+        raise_exc=subprocess.TimeoutExpired(cmd=["dbt", "build"], timeout=30),
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        config=load_config(tmp_path),
+        store=FilesystemStore(tmp_path),
+        connector="snowflake",
+        confirmed=True,
+        budget=3600,
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        engine.build(target="dev")
+
+    spend = engine.settled_spend()
+    assert spend is not None
+    assert spend["seconds_billed"] == 64.0
+    assert spend["settled"] is True
+    assert spend["unknown_settlement"] is False
+
+    # 1.5s statement time + 62.5s overhead (auto-suspend tail) = 64.0s
+    assert _settled_seconds(run.ledger) == 64.0
+
+
+def test_snowflake_build_timeout_with_no_artifact_reports_unknown_settlement(
+    dbt_project_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Issue #667: when a dbt build times out on Snowflake before writing
+    run_results.json, settled_spend() reports unknown_settlement: true and
+    settled: false."""
+    import subprocess
+
+    from exmergo_dex_core.config import load_config
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.storage import FilesystemStore
+
+    run = _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        built_rows=4,
+        write_run_results=False,
+        raise_exc=subprocess.TimeoutExpired(cmd=["dbt", "build"], timeout=30),
+    )
+    engine = DexEngine(
+        repo_root=tmp_path,
+        config=load_config(tmp_path),
+        store=FilesystemStore(tmp_path),
+        connector="snowflake",
+        confirmed=True,
+        budget=3600,
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        engine.build(target="dev")
+
+    spend = engine.settled_spend()
+    assert spend is not None
+    assert spend["seconds_billed"] is None
+    assert spend["settled"] is False
+    assert spend["unknown_settlement"] is True
+    assert not run.ledger.exists() or _settled_seconds(run.ledger) == 0.0
+
+
+def test_cli_build_timeout_populates_envelope_spend(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """Issue #667: when transform build times out from the CLI, the error envelope
+    carries data.spend with the partial settled spend or unknown_settlement."""
+    import subprocess
+
+    # 1. With run_results: carries settled spend
+    _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        built_rows=4,
+        raise_exc=subprocess.TimeoutExpired(cmd=["dbt", "build"], timeout=30),
+    )
+    rc, envelope = _sf_build_verify(tmp_path, capsys)
+    assert rc != 0
+    assert envelope["status"] == "error"
+    assert envelope["data"]["spend"]["seconds_billed"] == 64.0
+    assert envelope["data"]["spend"]["settled"] is True
+    assert envelope["data"]["spend"]["unknown_settlement"] is False
+
+    # 2. Without run_results: carries unknown_settlement
+    _snowflake_build(
+        monkeypatch,
+        dbt_project_dir,
+        tmp_path,
+        built_rows=4,
+        write_run_results=False,
+        raise_exc=subprocess.TimeoutExpired(cmd=["dbt", "build"], timeout=30),
+    )
+    rc, envelope = _sf_build_verify(tmp_path, capsys)
+    assert rc != 0
+    assert envelope["status"] == "error"
+    assert envelope["data"]["spend"]["seconds_billed"] is None
+    assert envelope["data"]["spend"]["settled"] is False
+    assert envelope["data"]["spend"]["unknown_settlement"] is True
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        # A custom `generate_schema_name` that lands outside the dev naming.
+        pytest.param("marts", id="outside-the-dev-naming"),
+        # dbt's default naming for `+schema: marts` (#1155).
+        pytest.param("dbt_dev_marts", id="derived-from-the-dev-dataset"),
+        # the layered schemas prefix form from transform init --layered-schemas (#1201).
+        pytest.param("marts_dev", id="layered-schemas-prefix-form"),
+    ],
+)
+def test_a_verified_build_whose_dev_dataset_was_never_created_says_so(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch, dataset
+):
+    """BigQuery prices with a dry run that never resolves the scope, and lists
+    afresh each time, so a dev dataset dbt creates reads after the build. The
+    one case left is a build that writes nothing into it (every model in a
+    custom schema), so it is never created. That listing once raised after the
+    build had billed; it is the out-of-scope suppression it should have been.
+
+    A custom schema dbt derives from the dev dataset (``dbt_dev_marts``) is this
+    target's own output, so it is read and judged instead (#1155)."""
+
+    pytest.importorskip("google.cloud.bigquery")
+    from fakes.bigquery import FakeBigQueryClient, FakeTable
+    from google.cloud import bigquery
+
+    from exmergo_dex_core import connect
+    from exmergo_dex_core.adapters.bigquery import BigQueryAdapter
+    from exmergo_dex_core.transform import dev_target
+
+    def table(dataset: str, name: str, rows: int) -> FakeTable:
+        return FakeTable(
+            project="dex-test",
+            dataset_id=dataset,
+            table_id=name,
+            schema=[bigquery.SchemaField("id", "INTEGER")],
+            num_rows=rows,
+            num_bytes=rows * 100,
+        )
+
+    client = FakeBigQueryClient(project="dex-test", tables=[table("raw", "orders", 5)])
+
+    def opener(**kwargs):
+        config = kwargs["config"]
+        return BigQueryAdapter(
+            project="dex-test",
+            cost_gate=connect.new_cost_gate(
+                "bigquery",
+                config,
+                kwargs["store"],
+                budget=kwargs.get("budget"),
+                confirmed=kwargs.get("confirmed", False),
+                command=kwargs.get("command"),
+            ),
+            target=config.bigquery,
+            client=client,
+            principal_type="user",
+        )
+
+    build_module = importlib.import_module("exmergo_dex_core.transform.build")
+    monkeypatch.setattr(connect, "open_adapter", opener)
+    monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
+    monkeypatch.setattr(
+        build_module,
+        "compile_estimate",
+        lambda *a, **k: build_module.BuildEstimate(0.0, {}, []),
+    )
+    (tmp_path / ".dex").mkdir(exist_ok=True)
+    (tmp_path / ".dex" / "config.yml").write_text(
+        "connector: bigquery\n"
+        "dbt_project_dir: analytics\n"
+        "bigquery:\n"
+        "  project: dex-test\n"
+        "  datasets: [raw]\n"
+        "  dev_dataset: dbt_dev\n",
+        encoding="utf-8",
+    )
+    target = dex_target(bigquery_project_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    "model.dex_test.fct_orders": {
+                        "name": "fct_orders",
+                        "resource_type": "model",
+                        "relation_name": f"`dex-test`.`{dataset}`.`fct_orders`",
+                        "config": {"materialized": "table"},
+                        "compiled_code": "select o.id from `dex-test`.`raw`.`orders` o",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def dbt_writes(argv: list[str]) -> None:
+        if "build" in argv:
+            client.tables[f"dex-test.{dataset}.fct_orders"] = table(
+                dataset, "fct_orders", 5
+            )
+
+    _fake_runner_factory(
+        monkeypatch,
+        returncode=0,
+        run_results_json=(target / "run_results.json", _built_run_results()),
+        on_run=dbt_writes,
+    )
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--confirm",
+            "--budget",
+            "1000000",
+            "transform",
+            "build",
+            "--verify",
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert envelope["status"] == "ok"
+    verification = envelope["data"]["verification"]
+    if dataset == "marts":
+        reason = verification["suppressed"]["row_population"]
+        assert "outside dex's read scope" in reason
+        assert "custom schema" in reason
+        assert "generate_schema_name" in reason
+    else:
+        assert "row_population" not in verification["suppressed"]
+        notes = envelope["data"].get("notes") or []
+        assert any(dataset in n for n in notes), notes
+
+
+def test_layered_schemas_build_verification_reads_all_layers_on_warehouse(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """a warehouse project scaffolded with layered schemas gets row-population
+    and declared-fact checks on staging, intermediate, and mart models, and notes
+    name each namespace read (#1201)."""
+
+    pytest.importorskip("google.cloud.bigquery")
+    from fakes.bigquery import FakeBigQueryClient, FakeTable
+    from google.cloud import bigquery
+
+    from exmergo_dex_core import connect
+    from exmergo_dex_core.adapters.bigquery import BigQueryAdapter
+    from exmergo_dex_core.transform import dev_target
+
+    def table(dataset: str, name: str, rows: int) -> FakeTable:
+        return FakeTable(
+            project="dex-test",
+            dataset_id=dataset,
+            table_id=name,
+            schema=[bigquery.SchemaField("id", "INTEGER")],
+            num_rows=rows,
+            num_bytes=rows * 100,
+        )
+
+    client = FakeBigQueryClient(project="dex-test", tables=[table("raw", "orders", 5)])
+
+    def opener(**kwargs):
+        config = kwargs["config"]
+        return BigQueryAdapter(
+            project="dex-test",
+            cost_gate=connect.new_cost_gate(
+                "bigquery",
+                config,
+                kwargs["store"],
+                budget=kwargs.get("budget"),
+                confirmed=kwargs.get("confirmed", False),
+                command=kwargs.get("command"),
+            ),
+            target=config.bigquery,
+            client=client,
+            principal_type="user",
+        )
+
+    build_module = importlib.import_module("exmergo_dex_core.transform.build")
+    monkeypatch.setattr(connect, "open_adapter", opener)
+    monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
+    monkeypatch.setattr(
+        build_module,
+        "compile_estimate",
+        lambda *a, **k: build_module.BuildEstimate(0.0, {}, []),
+    )
+    (tmp_path / ".dex").mkdir(exist_ok=True)
+    (tmp_path / ".dex" / "config.yml").write_text(
+        "connector: bigquery\n"
+        "dbt_project_dir: analytics\n"
+        "bigquery:\n"
+        "  project: dex-test\n"
+        "  datasets: [raw]\n"
+        "  dev_dataset: dbt_dev\n",
+        encoding="utf-8",
+    )
+    target = dex_target(bigquery_project_dir)
+    target.mkdir(parents=True, exist_ok=True)
+
+    layers = [
+        ("stg_orders", "staging_dev"),
+        ("int_orders", "intermediate_dev"),
+        ("fct_orders", "marts_dev"),
+    ]
+    sources = {
+        "stg_orders": "`dex-test`.`raw`.`orders`",
+        "int_orders": "`dex-test`.`staging_dev`.`stg_orders`",
+        "fct_orders": "`dex-test`.`intermediate_dev`.`int_orders`",
+    }
+    nodes = {
+        f"model.dex_test.{name}": {
+            "name": name,
+            "resource_type": "model",
+            "relation_name": f"`dex-test`.`{ds}`.`{name}`",
+            "config": {
+                "materialized": "table",
+                "meta": {"dex": {"grain": ["id"]}},
+            },
+            "columns": {
+                "id": {
+                    "name": "id",
+                    "data_type": "INT64",
+                }
+            },
+            "compiled_code": f"select id from {sources[name]}",  # noqa: S608
+        }
+        for name, ds in layers
+    }
+    (target / "manifest.json").write_text(
+        json.dumps({"nodes": nodes}), encoding="utf-8"
+    )
+
+    def dbt_writes(argv: list[str]) -> None:
+        if "build" in argv:
+            for name, ds in layers:
+                client.tables[f"dex-test.{ds}.{name}"] = table(ds, name, 5)
+
+    _fake_runner_factory(
+        monkeypatch,
+        returncode=0,
+        run_results_json=(
+            target / "run_results.json",
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "unique_id": f"model.dex_test.{name}",
+                            "status": "success",
+                            "execution_time": 1.0,
+                            "adapter_response": {"bytes_billed": 1000},
+                        }
+                        for name, _ in layers
+                    ]
+                }
+            ),
+        ),
+        on_run=dbt_writes,
+    )
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--confirm",
+            "--budget",
+            "1000000",
+            "transform",
+            "build",
+            "--verify",
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert envelope["status"] == "ok"
+    verification = envelope["data"]["verification"]
+    assert "row_population" not in verification["suppressed"]
+    notes = envelope["data"].get("notes") or []
+    assert any(
+        "intermediate_dev" in n and "marts_dev" in n and "staging_dev" in n
+        for n in notes
+    ), notes
+
+
+# --- ShadowRun.show ------------------------------------------------------------
+
+
+def _show_runner(calls: list, *, returncode: int = 0, stdout: str = ""):
+    """A dbt stand-in for the copy: writes run_results where argv says, as dbt does."""
+
+    import subprocess
+
+    def run(argv: list[str]):
+        calls.append(argv)
+        target = Path(argv[argv.index("--target-path") + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "run_results.json").write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "unique_id": "model.dex_test.dex_mutation_equivalence",
+                            "status": "success",
+                            "execution_time": 0.4,
+                            "adapter_response": {"bytes_billed": 10485760},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(
+            args=argv, returncode=returncode, stdout=stdout, stderr=""
+        )
+
+    return run
+
+
+def _show_node_line(rows) -> str:
+    return json.dumps(
+        {
+            "info": {"name": "ShowNode", "level": "info", "msg": "Previewing node"},
+            "data": {"node_name": "x", "preview": json.dumps(rows), "is_inline": False},
+        }
+    )
+
+
+def test_show_runs_one_select_in_the_copy_and_reads_its_row(dbt_project_dir: Path):
+    """`dbt show` executes the node's SELECT and nothing else, so it is the one
+    verb that can read an aggregate back without materializing anything."""
+
+    from exmergo_dex_core.transform.build import ShadowRun
+
+    calls: list = []
+    rows = [{"only_in_mutant": 0}]
+    runner = _show_runner(calls, stdout="not json\n" + _show_node_line(rows))
+    with ShadowRun(dbt_project_dir, target="dev", runner=runner) as shadow:
+        summary, got = shadow.show("dex_mutation_equivalence")
+        copy = shadow.shadow
+
+    assert got == rows
+    argv = calls[0]
+    assert argv[1] == "show"
+    assert argv[argv.index("--select") + 1] == "dex_mutation_equivalence"
+    assert argv[argv.index("--limit") + 1] == "1"
+    assert argv[argv.index("--output") + 1] == "json"
+    assert argv[argv.index("--indirect-selection") + 1] == "eager"
+    assert Path(argv[argv.index("--project-dir") + 1]) == copy
+    assert summary["nodes"][0]["execution_time"] == 0.4
+    assert summary["bytes_billed"] == 10485760
+
+
+def test_show_carries_no_dbt_message_when_the_warehouse_refuses(dbt_project_dir: Path):
+    """A warehouse error can quote the value it failed on, so a failed show
+    hands back no rows and none of dbt's text."""
+
+    from exmergo_dex_core.transform.build import ShadowRun
+
+    leaked = json.dumps(
+        {
+            "info": {
+                "name": "RunResultError",
+                "level": "error",
+                "msg": "Bad int64 value: 'someone@example.com'",
+            },
+            "data": {},
+        }
+    )
+    runner = _show_runner([], returncode=1, stdout=leaked)
+    with ShadowRun(dbt_project_dir, target="dev", runner=runner) as shadow:
+        summary, rows = shadow.show("dex_mutation_equivalence")
+
+    assert rows is None
+    assert summary["messages"] == []
+    assert "someone@example.com" not in json.dumps(summary)
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    ["", _show_node_line({"not": "a list"}), _show_node_line(["not a row"])],
+)
+def test_show_without_a_readable_preview_returns_no_rows(
+    dbt_project_dir: Path, stdout: str
+):
+    from exmergo_dex_core.transform.build import ShadowRun
+
+    runner = _show_runner([], stdout=stdout)
+    with ShadowRun(dbt_project_dir, target="dev", runner=runner) as shadow:
+        _summary, rows = shadow.show("dex_mutation_equivalence")
+    assert rows is None
+
+
+def test_a_failed_build_message_never_carries_the_value_a_cast_failed_on():
+    """A model that fails on a cast fails in the warehouse's words, which quote
+    the row's value; the build keeps the words and masks the value (#1070)."""
+
+    import subprocess
+
+    from exmergo_dex_core.transform.build import _collect_messages
+
+    line = json.dumps(
+        {
+            "info": {
+                "name": "RunResultError",
+                "level": "error",
+                "msg": "Conversion Error: Could not convert string "
+                "'zq_sentinel_7' to INT32",
+            },
+            "data": {},
+        }
+    )
+    completed = subprocess.CompletedProcess(
+        ["dbt"], 1, stdout=line + "\n", stderr="Bad int64 value: zq_sentinel_7"
+    )
+    messages = _collect_messages(completed)
+    assert "zq_sentinel_7" not in json.dumps(messages)
+    assert any(
+        "Could not convert string <value withheld> to INT32" in m for m in messages
+    )
+    stderr_only = _collect_messages(
+        subprocess.CompletedProcess(
+            ["dbt"], 1, stdout="", stderr="Bad int64 value: zq_sentinel_7"
+        )
+    )
+    assert stderr_only == ["Bad int64 value: <value withheld>"]
+
+
+def test_a_build_message_masks_a_value_that_spans_a_line_break():
+    """A value holding a line break is whole on no single line, so the message
+    is masked before it is split into lines (#1412)."""
+
+    import subprocess
+
+    from exmergo_dex_core.transform.build import _collect_messages, _failed_node
+
+    value = "zq_sentinel_7_head\nzq_sentinel_7_tail"
+    message = f"Conversion Error: Could not convert string '{value}' to INT32"
+    line = json.dumps(
+        {"info": {"name": "RunResultError", "level": "error", "msg": message}}
+    )
+    messages = _collect_messages(
+        subprocess.CompletedProcess(["dbt"], 1, stdout=line + "\n", stderr="")
+    )
+    assert "zq_sentinel_7" not in json.dumps(messages)
+    stderr_only = _collect_messages(
+        subprocess.CompletedProcess(["dbt"], 1, stdout="", stderr=message)
+    )
+    assert "zq_sentinel_7" not in json.dumps(stderr_only)
+    header = json.dumps(
+        {
+            "info": {
+                "level": "error",
+                "msg": f"Database Error in model bad (models/bad.sql)\n  {message}",
+            }
+        }
+    )
+    found = _failed_node(
+        subprocess.CompletedProcess(["dbt"], 1, stdout=header, stderr="")
+    )
+    assert found is not None
+    assert "zq_sentinel_7" not in found[1]
+
+
+def _write_elementary_artifacts(project: Path) -> None:
+    """A pricing compile's artifacts for a project with Elementary enabled: its
+    hooks declared, an anomaly test and dbt's own test selected (#1309). The
+    package is installed at a release the fixture runs, so the release decides
+    nothing here (#1445)."""
+
+    from .elementary_fixture import CURRENT_VERSION
+    from .test_elementary import _built
+
+    installed = project / "dbt_packages" / "elementary" / "dbt_project.yml"
+    installed.parent.mkdir(parents=True, exist_ok=True)
+    installed.write_text(
+        f'name: elementary\nversion: "{CURRENT_VERSION}"\n', encoding="utf-8"
+    )
+    built = _built()
+    built["nodes"]["model.shop.fct"].update(
+        compiled_code="select 1", config={"materialized": "table"}
+    )
+    dex_target(project).mkdir(parents=True, exist_ok=True)
+    (dex_target(project) / "manifest.json").write_text(
+        json.dumps(built), encoding="utf-8"
+    )
+    (dex_target(project) / "run_results.json").write_text(
+        json.dumps({"results": [{"unique_id": uid} for uid in built["nodes"]]}),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_a_billed_build_names_the_elementary_work_it_does_not_price(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch, confirmed
+):
+    """The ask, and a refusal over the ceiling, both say the estimate is a floor:
+    in ``cost.unpriced`` by code, and in a warning per kind of work. The
+    project's own flag is unset, so dbt keeps its own test materialization and
+    no per-test extras are owed."""
+
+    from exmergo_dex_core.envelope import Paradigm
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=7_000_000_000.0,
+        per_node={"fct": 7_000_000_000.0},
+        confirmed=confirmed,
+        ceiling=10_000_000_000 if not confirmed else 5_000_000_000,
+    )
+    _write_elementary_artifacts(bigquery_project_dir)
+    budget = "10000000000" if not confirmed else "5000000000"
+    _rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--connector",
+            "bigquery",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            *(["--confirm"] if confirmed else []),
+            "--budget",
+            budget,
+        ],
+        capsys,
+    )
+    codes = ["elementary_hooks", "elementary_monitoring_tests"]
+    assert envelope["cost"]["unpriced"] == codes
+    if confirmed:
+        assert envelope["status"] == "error"
+        message = " ".join(str(e) for e in envelope["errors"])
+        assert "the estimate is a floor" in message
+        assert "elementary_hooks" in message
+        return
+    assert envelope["status"] == "needs_confirmation"
+    assert envelope["data"]["unpriced"]["work"] == codes
+    assert envelope["data"]["unpriced"]["monitoring_tests"][1] == {
+        "name": "volume",
+        "days_back": 14,
+        "days_back_source": "default",
+    }
+    notes = " ".join(envelope["data"]["notes"])
+    assert "on-run-start and on-run-end hooks run" in notes
+    assert "volume over 14 days" in notes
+    assert "test materialization" not in notes
+
+
+def test_a_billed_build_without_elementary_claims_nothing_unpriced(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    from exmergo_dex_core.envelope import Paradigm
+
+    _install_fake_pricing(
+        monkeypatch,
+        connector="bigquery",
+        paradigm=Paradigm.BYTES_SCANNED,
+        estimate=7_000_000_000.0,
+        per_node={"stg_events": 6_000_000_000.0, "dim_customers": 1_000_000_000.0},
+        confirmed=False,
+        ceiling=10_000_000_000,
+    )
+    _write_incremental_artifacts(bigquery_project_dir)
+    _rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--connector",
+            "bigquery",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--budget",
+            "10000000000",
+        ],
+        capsys,
+    )
+    assert envelope["status"] == "needs_confirmation"
+    assert envelope["cost"]["unpriced"] is None
+    assert "unpriced" not in envelope["data"]
+
+
+def test_a_build_records_each_node_it_attempted(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """#1524: the next build replaces run_results.json, so each build folds its
+    statuses into Dex's node record first, for `maintain verify` to read a node
+    an earlier build attempted and a later one did not."""
+
+    from exmergo_dex_core.transform.node_record import RECORD
+
+    invocation = "55555555-5555-5555-5555-555555555555"
+    results = {
+        "metadata": {
+            "invocation_id": invocation,
+            "generated_at": "2026-11-20T10:00:00.000000Z",
+        },
+        "args": {"which": "build"},
+        "results": [
+            {
+                "unique_id": "unit_test.p.orders.week_on_week",
+                "status": "pass",
+                "message": "warehouse text that must not be kept",
+            }
+        ],
+    }
+    _fake_runner_factory(
+        monkeypatch,
+        run_results_json=(
+            dex_target(dbt_project_dir) / "run_results.json",
+            json.dumps(results),
+        ),
+    )
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+
+    record = json.loads(
+        (dex_target(dbt_project_dir) / RECORD).read_text(encoding="utf-8")
+    )
+    assert record["nodes"] == {
+        "unit_test.p.orders.week_on_week": {
+            "status": "pass",
+            "invocation_id": invocation,
+            "generated_at": "2026-11-20T10:00:00.000000Z",
+            "command": "build",
+        }
+    }

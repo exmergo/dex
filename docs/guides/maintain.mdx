@@ -1,0 +1,123 @@
+---
+title: Maintain a project
+sidebarTitle: Maintain
+description: Check the project as it stands, capture a known-good baseline, and compare later changes against it. Review reconciliation plans and verify repairs on dev.
+---
+
+**Outcome:** a clear account of what changed, what is wrong now, and which edits
+would fix it. You need a connected project. Drift comparisons also need a saved
+baseline; correctness checks do not.
+
+## Choose the question
+
+| You want to know | Command | Needs a previous snapshot? |
+| --- | --- | --- |
+| Is the project correct now? | `dex maintain verify` | No |
+| Which models, columns and sources have tests? Did they pass last run? How strong are they? What checks each declared fact? | `dex maintain coverage` | No |
+| Which mutation scores are out of date, and refresh them | `dex maintain coverage --mutate` | No |
+| Which tests are failing, since when, and are they still? | `dex maintain incidents` | No |
+| Why did this test start failing, whose change was it, or did its data arrive late? | `dex maintain diagnose` | No |
+| What changed since the baseline? | `dex maintain check` | Yes |
+| What edits would reconcile the drift? | `dex maintain reconcile` | Yes |
+
+Ask your agent:
+
+```text
+Use Dex to check this project against its last snapshot. Separate measured
+problems from checks that did not run, and show me the proposed fixes.
+```
+
+## 1. Check the current project
+
+```bash
+dex maintain verify
+```
+
+For relations built only on dev, use `--target dev`. Review both findings and
+suppressed checks. A missing baseline does not prevent this check, but missing
+build evidence or unmeasured relations can limit what it proves.
+
+## 2. Save a baseline you trust
+
+After reviewing and fixing the current state:
+
+```bash
+dex maintain snapshot
+```
+
+A snapshot records the state future drift checks compare against. It is not a
+backup of your warehouse, and saving one does not establish correctness.
+
+The snapshot pins what `explore map` last profiled, after checking each profile
+against the warehouse for free. If a build has changed a table's columns since
+it was profiled, the snapshot records the table as it is now and says so, so the
+columns you just shipped are not reported as drift. Refresh those profiles with
+the `explore profile ... --refresh` command it names to keep their grain and
+cardinality checks.
+
+## 3. Compare later changes
+
+```bash
+dex maintain check
+```
+
+Read schema, volume, grain, and semantic findings in context. On a metered
+connector, a free result may include an offer for additional measured checks.
+An offered check has not run; decide whether to approve it before drawing a
+conclusion from its absence.
+
+If the project installs the Elementary dbt package, the check leaves the
+package's own tables out: each run adds rows to its history and an upgrade adds
+columns, which is the package working rather than drift in your project. The
+result's excluded objects and a note name them, your own tables in the same
+schema are still checked, and `--include-elementary` checks the package's tables
+too. `dex maintain incidents` is where to ask whether the package is running.
+
+## 4. Review and verify a repair
+
+```bash
+dex maintain reconcile
+```
+
+Reconciliation proposes edits. It does not apply them. Review the mechanical
+changes and advisory findings, then apply the returned plan ID and build on dev:
+
+```bash
+dex transform apply PLAN_ID
+dex transform build --target dev --verify --for-plan PLAN_ID
+```
+
+Read `data.outcome` and `data.evidence.coverage`: only `validated` means the
+build ran every node the repair changed.
+
+Only refresh the baseline after the result is accepted. Taking a new snapshot
+before investigating drift makes the changed state the new comparison point.
+
+<Accordion title="Check repository changes without scanning the warehouse">
+
+`dex maintain snapshot --project-only` refreshes the project layers of the
+baseline without opening a warehouse connection. Use it when that is the state
+you intend to record. It does not prove row counts or data quality, and it is
+not a substitute for checking warehouse drift.
+
+</Accordion>
+
+## Check what Dagster runs
+
+With `orchestration.vendor: dagster` set, the schedule is part of what Dex checks:
+
+- `dex maintain verify` reports a deadline no trigger can meet, a model nothing
+  triggers, and a code location that does not load.
+- `dex maintain check` reports a schedule entry the declarations now derive
+  differently. With `orchestration.instance.url` naming the Dagster instance, it
+  also reports a deadline the recent runs are close to missing.
+- `dex maintain incidents` and `dex maintain diagnose` read Dagster's run
+  history as a source of test failures. Until the instance is configured, they
+  report that source as not read, never as a clean history.
+
+Repairs come back as plans, such as a re-derived schedule or a longer lead
+before a deadline. Review and apply them like any other. See
+[orchestration](/dex/reference/orchestration).
+
+See [`dex maintain`](/dex/cli/maintain) for individual drift commands and
+[cost controls](/dex/guardrails/cost-controls) for optional measurement offers.

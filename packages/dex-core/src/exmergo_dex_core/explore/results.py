@@ -19,9 +19,17 @@ from pydantic import BaseModel, Field
 
 from ..adapters.base import VALUE_DOMAIN_CAP
 from ..cache import Dataset, DexCache, Relationship
+from ..errors import StatementStage
 from ..results import Result
+from ..values_free import COLUMN_VALUE_FIELDS
 from .semantic import SemanticCatalog
-from .summary import MapObject
+from .summary import (
+    MAX_DECLARED_COLUMNS,
+    ExcludedObjects,
+    MapObject,
+    SkippedObjects,
+    capped_declaration,
+)
 
 
 class InventoryEntry(BaseModel):
@@ -58,14 +66,21 @@ class InventoryResult(Result):
     objects: list[InventoryEntry] = Field(default_factory=list)
     ranked: bool = False
     elided_object_count: int = 0
+    # What a ranked call left out by default (#1311). Reported on a ranked call
+    # only, where `count: 0` says nothing was left out; an unranked call leaves
+    # nothing out and carries no such block.
+    excluded: ExcludedObjects | None = None
 
     def data(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "object_count": len(self.objects),
             "objects": [o.model_dump(mode="json") for o in self.objects],
             "ranked": self.ranked,
             "elided_object_count": self.elided_object_count,
         }
+        if self.excluded is not None:
+            payload["excluded"] = self.excluded.model_dump(mode="json")
+        return payload
 
 
 def _profile_dataset_payload(
@@ -99,10 +114,17 @@ def _profile_dataset_payload(
     into the domain's ``elided`` count (``values`` plus ``elided`` stays the
     exact distinct total), so a wide enumeration reads as a summary rather than
     a column dump.
+
+    A dataset profiled or served in values-free mode (#591) carries no column
+    value at all: ``min_value``, ``max_value`` and ``value_domain`` are absent
+    from every column rather than null, named once in ``withheld_fields``, and
+    kept out of ``suppressed_fields``, whose meaning ("null on every column
+    shown") they do not share.
     """
 
+    withheld = list(COLUMN_VALUE_FIELDS) if dataset.values_withheld else []
     kept, elided = dataset.columns_with_findings(everything=show_all_columns)
-    columns = [c.model_dump(mode="json") for c in kept]
+    columns = [c.model_dump(mode="json", exclude=set(withheld)) for c in kept]
     cap = max(0, value_domain_cap)
     for column in columns:
         domain = column.get("value_domain")
@@ -113,22 +135,41 @@ def _profile_dataset_payload(
     for column in columns:
         for name in suppressed:
             del column[name]
-    return {
+    payload: dict[str, Any] = {
         "identifier": dataset.identifier,
         "object_type": dataset.object_type,
         "row_count": dataset.row_count,
         "byte_size": dataset.byte_size,
         "candidate_keys": dataset.candidate_keys,
         "grain": dataset.grain,
+        # Beside the two fields it explains, because a reason separated from
+        # them is meaningless and has to survive the same truncation.
+        "key_evidence": [e.model_dump(mode="json") for e in dataset.key_evidence],
         "composite_keys": dataset.composite_keys,
         "rank_score": dataset.rank_score,
         "data_quality": dataset.data_quality,
+        # Severity-ordered, structured: which of `data_quality`'s free-text
+        # notes and which columns' own `null_fraction` are worth acting on
+        # (#291), not a replacement for either.
+        "findings": [f.model_dump(mode="json") for f in dataset.findings],
         "profiled_at": dataset.profiled_at,
         "semantic_models": dataset.semantic_models,
-        "suppressed_fields": suppressed,
-        "columns": columns,
-        "elided_column_count": elided,
     }
+    if dataset.declaration is not None:
+        # Only under --use-project and only where a declaration resolved (#498):
+        # absent otherwise, so a run without the flag reads exactly as before.
+        payload["declaration"] = capped_declaration(
+            dataset.declaration,
+            None if show_all_columns else MAX_DECLARED_COLUMNS,
+        ).model_dump(mode="json")
+    payload["suppressed_fields"] = suppressed
+    if withheld:
+        # Ahead of `columns`, for the reason `suppressed_fields` is: a truncated
+        # read still says why the fields are not there.
+        payload["withheld_fields"] = withheld
+    payload["columns"] = columns
+    payload["elided_column_count"] = elided
+    return payload
 
 
 def _fields_null_everywhere(columns: list[dict[str, Any]]) -> list[str]:
@@ -223,6 +264,10 @@ class RelationshipsResult(Result):
     with different columns; see :class:`DeclaredRelationshipConflict`. Empty is
     the positive statement that every declaration touching the same two
     datasets agreed.
+
+    ``excluded`` names the Elementary package's own tables inference left out,
+    neither profiled nor joined (#1494), in the shape ``map`` reports them;
+    always present, so ``count: 0`` says nothing was left out.
     """
 
     relationships: list[Relationship] = Field(default_factory=list)
@@ -232,6 +277,7 @@ class RelationshipsResult(Result):
     cache_hit_count: int = 0
     carried_relationship_count: int = 0
     conflicts: list[DeclaredRelationshipConflict] = Field(default_factory=list)
+    excluded: ExcludedObjects = Field(default_factory=ExcludedObjects)
     cache_path: str = ""
     updated_at: str = ""
 
@@ -245,6 +291,7 @@ class RelationshipsResult(Result):
             "cache_hit_count": self.cache_hit_count,
             "carried_relationship_count": self.carried_relationship_count,
             "conflicts": [c.model_dump(mode="json") for c in self.conflicts],
+            "excluded": self.excluded.model_dump(mode="json"),
             "cache_path": self.cache_path,
             "updated_at": self.updated_at,
         }
@@ -282,6 +329,13 @@ class MapResult(Result):
     profiled_count: int = 0
     cache_hit_count: int = 0
     skipped_count: int = 0
+    # Which objects the rank cutoff did not profile, not only how many (#540).
+    # Always reported: `count: 0` is the positive statement that nothing was
+    # skipped, the same way an empty `notes` is.
+    skipped: SkippedObjects = Field(default_factory=SkippedObjects)
+    # What ranking left out by default (#1311): Elementary's own tables. Always
+    # reported, `count: 0` when nothing was left out.
+    excluded: ExcludedObjects = Field(default_factory=ExcludedObjects)
     carried_forward_count: int = 0
     out_of_scope_carried_count: int = 0
     dropped_count: int = 0
@@ -311,6 +365,8 @@ class MapResult(Result):
             "profiled_count": self.profiled_count,
             "cache_hit_count": self.cache_hit_count,
             "skipped_count": self.skipped_count,
+            "skipped": self.skipped.model_dump(mode="json"),
+            "excluded": self.excluded.model_dump(mode="json"),
             "carried_forward_count": self.carried_forward_count,
             "out_of_scope_carried_count": self.out_of_scope_carried_count,
             "dropped_count": self.dropped_count,
@@ -319,7 +375,15 @@ class MapResult(Result):
             "pii_column_count": self.pii_column_count,
             "data_quality_note_count": self.data_quality_note_count,
             "top_objects": [o.model_dump(mode="json") for o in self.top_objects],
-            "objects": [o.model_dump(mode="json") for o in self.objects],
+            # `declaration` only where one resolved (#498), so a map without
+            # --use-project reads exactly as it did before the field existed.
+            "objects": [
+                o.model_dump(
+                    mode="json",
+                    exclude={"declaration"} if o.declaration is None else None,
+                )
+                for o in self.objects
+            ],
             "edges": [e.model_dump(mode="json") for e in self.edges],
             "conflicts": [c.model_dump(mode="json") for c in self.conflicts],
             "elided_object_count": self.elided_object_count,
@@ -352,6 +416,10 @@ class DiagramResult(Result):
     elided_entity_count: int = 0
     elided_column_count: int = 0
     elided_edge_count: int = 0
+    #: The Elementary package's tables the diagram left out (#1494), in the
+    #: shape ``map`` reports them; always present, so ``count: 0`` is the
+    #: positive statement that nothing was left out.
+    excluded: ExcludedObjects = Field(default_factory=ExcludedObjects)
     full: bool = False
     updated_at: str = ""
 
@@ -374,9 +442,65 @@ class DiagramResult(Result):
             "elided_entity_count": self.elided_entity_count,
             "elided_column_count": self.elided_column_count,
             "elided_edge_count": self.elided_edge_count,
+            "excluded": self.excluded.model_dump(mode="json"),
             "full": self.full,
             "updated_at": self.updated_at,
         }
+
+
+class LineageResult(Result):
+    """The project graph from the manifest, with a plan's reach (#1765).
+
+    Versioned: ``schema`` and ``schema_version`` name the JSON schema the
+    payload validates against (:func:`~.lineage.schema`). Nodes and edges are
+    lists of records, never objects keyed by a node id, for the reason
+    :class:`DiagramResult` gives. Every field is an identifier, a code or a
+    count, so the payload is the same in values-free mode.
+
+    ``notes`` is always reported: an empty list would be the positive
+    statement that nothing was capped or left out, and lineage always leaves
+    tests out as nodes, which a note says.
+    """
+
+    always_reports_notes: ClassVar[bool] = True
+
+    schema_name: str = ""
+    schema_version: int = 0
+    manifest: dict[str, Any] = Field(default_factory=dict)
+    selection: dict[str, Any] = Field(default_factory=dict)
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+    node_count: int = 0
+    edge_count: int = 0
+    elided_node_count: int = 0
+    elided_edge_count: int = 0
+    elided_test_count: int = 0
+    elided_pii_count: int = 0
+    schedule: dict[str, Any] = Field(default_factory=dict)
+    #: The plan's summary; ``None`` (and absent from the payload) with no plan.
+    plan: dict[str, Any] | None = None
+    full: bool = False
+
+    def data(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": self.schema_name,
+            "schema_version": self.schema_version,
+            "manifest": dict(self.manifest),
+            "selection": dict(self.selection),
+            "nodes": [dict(node) for node in self.nodes],
+            "edges": [dict(edge) for edge in self.edges],
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "elided_node_count": self.elided_node_count,
+            "elided_edge_count": self.elided_edge_count,
+            "elided_test_count": self.elided_test_count,
+            "elided_pii_count": self.elided_pii_count,
+            "schedule": dict(self.schedule),
+            "full": self.full,
+        }
+        if self.plan is not None:
+            payload["plan"] = dict(self.plan)
+        return payload
 
 
 class QueryResult(Result):
@@ -431,6 +555,12 @@ class QueryStatementResult(BaseModel):
 
     ``line`` is the line the statement started on when it came from a file, and
     None when it came from argv, where the position is the whole address.
+
+    ``stage`` sits beside ``reason`` for the same reason ``reason`` does: a
+    failed statement's verdict is reported here and not through the envelope's
+    own error, so which door the warehouse refused it at has to be here too. It
+    is None on every statement the warehouse did not refuse, and on one refused
+    by an adapter that cannot tell its doors apart.
     """
 
     index: int
@@ -449,6 +579,15 @@ class QueryStatementResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     error: str | None = None
     reason: str | None = None
+    stage: StatementStage | None = None
+    # The stable code a statement's error carries in values-free mode (#591),
+    # the part of it guaranteed to quote no value. Absent outside the mode.
+    code: str | None = None
+    # Set only on a call run `--across` mirrored datasets (#545): which target
+    # this variant ran against, and which of the caller's templates it was
+    # expanded from (0-based), so variants of one probe line up across targets.
+    target: str | None = None
+    template: int | None = None
 
 
 class QueryBatchResult(Result):
@@ -465,17 +604,25 @@ class QueryBatchResult(Result):
 
     results: list[QueryStatementResult] = Field(default_factory=list)
     profiled_on_demand: list[str] = Field(default_factory=list)
+    # The targets a `--across` call fanned out over, in the order given; absent
+    # on an ordinary batch, whose payload stays exactly what it was.
+    across: list[str] | None = None
 
     def data(self) -> dict[str, Any]:
         results = []
         for result in self.results:
             payload = result.model_dump(mode="json")
-            if payload["column_notes"] is None:
-                payload.pop("column_notes")
-            if payload["query_notes"] is None:
-                payload.pop("query_notes")
+            for optional in (
+                "column_notes",
+                "query_notes",
+                "target",
+                "template",
+                "code",
+            ):
+                if payload[optional] is None:
+                    payload.pop(optional)
             results.append(payload)
-        return {
+        data: dict[str, Any] = {
             "shape": "columnar",
             "results": results,
             "statement_count": len(self.results),
@@ -483,6 +630,9 @@ class QueryBatchResult(Result):
             "failed_count": sum(1 for r in self.results if r.status != "ok"),
             "profiled_on_demand": self.profiled_on_demand,
         }
+        if self.across is not None:
+            data["across"] = self.across
+        return data
 
 
 class ClusterResult(Result):
@@ -562,6 +712,11 @@ class SemanticQueryResult(Result):
     # dbt Cloud's handle for the executed query, for correlating with its own
     # run history. Local queries have no such handle.
     query_id: str | None = None
+    # Where the definitions the statement was rendered from came from, for a
+    # layer that says (`account` under Snowflake's `snowflake_account`, #1357:
+    # read from the account, not checked against a reviewed file). Absent
+    # otherwise.
+    definition_source: str | None = None
 
     @classmethod
     def from_capped(
@@ -594,6 +749,8 @@ class SemanticQueryResult(Result):
         }
         if self.query_id is not None:
             payload["query_id"] = self.query_id
+        if self.definition_source is not None:
+            payload["definition_source"] = self.definition_source
         return payload
 
 

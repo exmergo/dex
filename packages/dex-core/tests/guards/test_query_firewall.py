@@ -5,11 +5,14 @@ is the point: the policy is static analysis."""
 from __future__ import annotations
 
 import pytest
+import sqlglot
 
 from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache, PIIFlag
 from exmergo_dex_core.config import QueryLimits
 from exmergo_dex_core.guards.query_firewall import (
     QueryRefusedError,
+    _query_outputs,
+    assert_query_shape,
     inspect_query,
 )
 
@@ -98,6 +101,84 @@ def test_countif_allowed_on_bigquery(cache: DexCache):
         dialect="bigquery",
     )
     assert inspected.sql
+
+
+@pytest.mark.parametrize(
+    "dialect",
+    ["duckdb", "postgres", "snowflake", "databricks", "bigquery", "redshift", "trino"],
+)
+@pytest.mark.parametrize(
+    "aggregate",
+    ["BOOL_AND(NAME IS NULL)", "BOOL_OR(NAME LIKE 'A%')"],
+)
+def test_boolean_aggregates_over_a_flagged_column_measure(
+    aggregate: str, dialect: str, cache: DexCache
+):
+    """sqlglot parses bool_and and bool_or into LogicalAnd and LogicalOr on every
+    dialect, whose canonical names are logical_and and logical_or. With only
+    the SQL spellings registered, every one of them was refused as carrying the
+    flagged column, although each reduces it to a single boolean."""
+
+    inspected = inspect_query(
+        f"SELECT {aggregate} FROM RAW_HOSTS",  # noqa: S608
+        cache,
+        LIMITS,
+        dialect=dialect,
+    )
+    assert inspected.sql
+
+
+@pytest.mark.parametrize(
+    "aggregate", ["EVERY(NAME IS NULL)", "GEOMETRIC_MEAN(LENGTH(NAME))"]
+)
+def test_trino_measuring_aggregates_over_a_flagged_column(
+    aggregate: str, cache: DexCache
+):
+    inspected = inspect_query(
+        f"SELECT {aggregate} FROM RAW_HOSTS",  # noqa: S608
+        cache,
+        LIMITS,
+        dialect="trino",
+    )
+    assert inspected.sql
+    # The sibling that returns a value from a row still carries the flag.
+    assert "PII" in _refusal_in("SELECT ARBITRARY(NAME) FROM RAW_HOSTS", cache, "trino")
+
+
+def _refusal_in(sql: str, cache: DexCache, dialect: str) -> str:
+    with pytest.raises(QueryRefusedError) as excinfo:
+        inspect_query(sql, cache, LIMITS, dialect=dialect)
+    return str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("sql", "fragment"),
+    [
+        # system.query is on the shape check's external-read denylist, which
+        # refuses it by name before the table-function rule is reached.
+        (
+            "SELECT * FROM TABLE(pg.system.query(query => 'SELECT 1'))",
+            "function query is not permitted",
+        ),
+        (
+            "SELECT * FROM TABLE(exclude_columns(input => TABLE(db.main.RAW_HOSTS), "
+            "columns => DESCRIPTOR(NAME)))",
+            "table function EXCLUDE_COLUMNS is not permitted",
+        ),
+    ],
+)
+def test_a_table_function_is_refused_by_name(sql: str, fragment: str, cache: DexCache):
+    """TABLE(...) returns rows the cache never profiled, and Trino's
+    system.query passes its text to a federated database unread. The refusal
+    names the function, where it used to say "unnest of Anonymous"."""
+
+    message = _refusal_in(sql, cache, "trino")
+    assert fragment in message
+    assert "Anonymous" not in message
+    # The sibling the refusal points at is admitted.
+    inspect_query(
+        "SELECT COUNT(*) FROM db.main.RAW_LISTINGS", cache, LIMITS, dialect="trino"
+    )
 
 
 @pytest.mark.parametrize(
@@ -210,6 +291,73 @@ def test_pii_refusal_without_a_twin_still_refuses_cleanly(cache: DexCache):
 # --- refused: shape, resolution, and introspection -------------------------------
 
 
+@pytest.mark.parametrize("dialect", ["duckdb", "bigquery"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM (DESCRIBE SELECT 1 AS due_at) AS d",
+        "WITH d AS (DESCRIBE SELECT 1 AS due_at) SELECT * FROM d",
+        "WITH unused AS (DESCRIBE SELECT 1 AS due_at) SELECT 1",
+        "SELECT * FROM ((DESCRIBE SELECT 1 AS due_at)) AS d",
+        "SELECT 1 UNION ALL (DESCRIBE SELECT 1 AS due_at)",
+        "SELECT (DESCRIBE SELECT 1 AS due_at)",
+        "SELECT COUNT((DESCRIBE SELECT 1 AS due_at))",
+    ],
+)
+def test_nested_introspection_is_refused_before_taint_analysis(sql, dialect, cache):
+    for inspect in (
+        lambda: assert_query_shape(sql, dialect=dialect),
+        lambda: inspect_query(sql, cache, LIMITS, dialect=dialect),
+    ):
+        with pytest.raises(QueryRefusedError, match="Describe") as exc:
+            inspect()
+        assert "explore profile" in str(exc.value)
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "bigquery"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM (DESCRIBE SELECT 1 AS due_at) AS d",
+        "WITH d AS (DESCRIBE SELECT 1 AS due_at) SELECT * FROM d",
+        "SELECT 1 UNION ALL (DESCRIBE SELECT 1 AS due_at)",
+    ],
+)
+def test_taint_walker_defensively_refuses_unsupported_query_nodes(sql, dialect):
+    # Parse independently: an early shape refusal must not hide a walker crash.
+    tree = sqlglot.parse_one(sql, dialect=dialect)
+    with pytest.raises(QueryRefusedError, match="Describe"):
+        _query_outputs(tree, {}, {}, set(), dialect)
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "bigquery"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH d AS (SELECT 1 AS due_at) SELECT due_at FROM d",
+        "SELECT * FROM ((SELECT 1 AS due_at)) AS d",
+        "SELECT 1 AS due_at UNION ALL SELECT 2 AS due_at",
+        "WITH d AS (SELECT ID FROM RAW_LISTINGS) SELECT ID FROM d",
+    ],
+)
+def test_supported_nested_queries_still_pass(sql, dialect, cache):
+    assert inspect_query(sql, cache, LIMITS, dialect=dialect).sql
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "bigquery"])
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("WITH d AS (SELECT NAME FROM RAW_HOSTS) SELECT NAME FROM d", "PII-flagged"),
+        ("WITH d AS (DELETE FROM RAW_HOSTS RETURNING ID) SELECT * FROM d", "write/DDL"),
+        ("WITH d AS (SELECT query('SELECT 1')) SELECT * FROM d", "not permitted"),
+    ],
+)
+def test_nested_shapes_do_not_weaken_existing_refusals(sql, message, dialect, cache):
+    with pytest.raises(QueryRefusedError, match=message):
+        inspect_query(sql, cache, LIMITS, dialect=dialect)
+
+
 @pytest.mark.parametrize(
     ("sql", "fragment"),
     [
@@ -231,6 +379,67 @@ def test_pii_refusal_without_a_twin_still_refuses_cleanly(cache: DexCache):
 )
 def test_refused_shape_and_resolution(sql: str, fragment: str, cache: DexCache):
     assert fragment.lower() in _refusal(sql, cache).lower()
+
+
+# --- refused: reading a table as it was --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT ID FROM db.main.RAW_LISTINGS FOR VERSION AS OF 3",
+        "SELECT l.ID FROM db.main.RAW_LISTINGS l "
+        "JOIN db.main.RAW_HOSTS FOR VERSION AS OF 3 h ON l.HOST_ID = h.ID",
+        "WITH old AS (SELECT ID FROM db.main.RAW_LISTINGS FOR VERSION AS OF 3) "
+        "SELECT ID FROM old",
+        "SELECT ID FROM db.main.RAW_LISTINGS WHERE EXISTS "
+        "(SELECT 1 FROM db.main.RAW_HOSTS FOR VERSION AS OF 3 WHERE NAME = 'x')",
+        "SELECT ID FROM db.main.RAW_LISTINGS UNION ALL "
+        "SELECT ID FROM db.main.RAW_LISTINGS FOR VERSION AS OF 3",
+    ],
+)
+def test_time_travel_is_refused_in_every_position(sql: str, cache: DexCache):
+    """A WHERE subquery projects nothing, but it can still test an old snapshot's
+    values one predicate at a time, so the refusal does not wait for the
+    projection to carry anything."""
+
+    with pytest.raises(QueryRefusedError, match="time travel is not permitted"):
+        inspect_query(sql, cache, LIMITS, dialect="trino")
+    plain = sql.replace(" FOR VERSION AS OF 3", "")
+    inspect_query(plain, cache, LIMITS, dialect="trino")
+
+
+def test_time_travel_refusal_names_the_table_and_the_fix(cache: DexCache):
+    with pytest.raises(QueryRefusedError) as excinfo:
+        inspect_query(
+            "SELECT * FROM db.main.RAW_LISTINGS VERSION AS OF 3",
+            cache,
+            LIMITS,
+            dialect="databricks",
+        )
+    message = str(excinfo.value)
+    assert "db.main.RAW_LISTINGS" in message
+    assert "Query the current table" in message
+
+
+def test_the_databricks_at_shorthand_never_reaches_the_warehouse_as_time_travel(
+    cache: DexCache,
+):
+    """sqlglot reads Delta's `table@v3` shorthand as a parameter alias, not a
+    version, and the firewall always sends its own re-rendering. Either the
+    shorthand is refused or what is sent no longer asks for a version."""
+
+    try:
+        inspected = inspect_query(
+            "SELECT ID FROM db.main.RAW_LISTINGS@v3",
+            cache,
+            LIMITS,
+            dialect="databricks",
+        )
+    except QueryRefusedError:
+        return
+    assert "@" not in inspected.sql
+    assert "VERSION" not in inspected.sql.upper()
 
 
 # --- LIMIT rewriting -------------------------------------------------------------
@@ -614,6 +823,19 @@ def test_unnest_allowed(dialect: str, sql: str, json_cache: DexCache):
 
 UNNEST_REFUSED = [
     (
+        "databricks",
+        "SELECT e.value FROM RAW_HOSTS, "
+        "LATERAL explode(from_json((SELECT ATTRS FROM RAW_HOSTS), "
+        "'map<string,string>')) e",
+        "table or subquery",
+    ),
+    (
+        "databricks",
+        "SELECT e.value FROM RAW_HOSTS, "
+        "LATERAL explode(from_json(some_udf(ATTRS), 'map<string,string>')) e",
+        "not a permitted",
+    ),
+    (
         "bigquery",
         "SELECT e FROM RAW_HOSTS, UNNEST((SELECT ATTRS FROM RAW_HOSTS)) AS e",
         "not permitted",
@@ -685,6 +907,11 @@ def test_unnest_refused(dialect: str, sql: str, fragment: str, json_cache: DexCa
 
 
 UNNEST_PII_BLOCKED = [
+    (
+        "databricks",
+        "SELECT e.value FROM RAW_HOSTS, "
+        "LATERAL explode(from_json(PROFILE, 'map<string,string>')) e",
+    ),
     ("bigquery", "SELECT k FROM RAW_HOSTS, UNNEST(JSON_KEYS(PROFILE)) AS k"),
     ("bigquery", "SELECT pos FROM RAW_HOSTS, UNNEST(PROFILE) AS e WITH OFFSET pos"),
     ("snowflake", "SELECT f.index FROM RAW_HOSTS, LATERAL FLATTEN(input => PROFILE) f"),
@@ -741,6 +968,128 @@ def test_sub_threshold_flag_flows_through_the_unnest_as_a_warning(
     assert any("HINT" in warning for warning in inspected.warnings)
 
 
+# --- FROM-clause VALUES: literal rows, no cache needed ----------------------------
+
+
+VALUES_ALLOWED = [
+    (
+        "duckdb",
+        "SELECT ID, w.window_days FROM RAW_HOSTS "
+        "CROSS JOIN (VALUES (7), (28)) AS w (window_days)",
+    ),
+    (
+        "postgres",
+        "SELECT h.ID, w.window_days FROM RAW_HOSTS h, "
+        "(VALUES (7), (28)) AS w (window_days) WHERE w.window_days > 7",
+    ),
+    (
+        "snowflake",
+        "SELECT ID, n, label FROM RAW_HOSTS "
+        "CROSS JOIN (VALUES (7, 'week'), (28, 'month')) AS w (n, label)",
+    ),
+    ("duckdb", "SELECT w.* FROM RAW_HOSTS, (VALUES (7), (28)) AS w (window_days)"),
+    (
+        "duckdb",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES (-1, NULL, TRUE, 'x')) AS w (v, a, b, c)",
+    ),
+    ("duckdb", "SELECT w.v FROM RAW_HOSTS, (VALUES (-(1))) AS w (v)"),
+    (
+        "clickhouse",
+        "SELECT w.n FROM RAW_HOSTS, "
+        "(VALUES (7, 'week'), (28, 'month')) AS w (n, label)",
+    ),
+]
+
+
+@pytest.mark.parametrize(("dialect", "sql"), VALUES_ALLOWED)
+def test_values_source_allowed(dialect: str, sql: str, json_cache: DexCache):
+    inspected = inspect_query(sql, json_cache, LIMITS, dialect=dialect)
+    assert inspected.tables == ["db.main.RAW_HOSTS"]
+    assert not inspected.warnings
+
+
+VALUES_REFUSED = [
+    # A VALUES list with unnamed columns would resolve by a dialect's positional
+    # default; the firewall will not guess names.
+    ("duckdb", "SELECT * FROM RAW_HOSTS, (VALUES (7), (28)) AS w", "name its columns"),
+    ("duckdb", "SELECT * FROM RAW_HOSTS, (VALUES (7), (28))", "name its columns"),
+    # A row that reads a column or a subquery is a side door around resolution.
+    (
+        "duckdb",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES (PROFILE)) AS w (v)",
+        "must be plain literals",
+    ),
+    (
+        "duckdb",
+        "SELECT w.v FROM RAW_HOSTS, "
+        "(VALUES ((SELECT PROFILE FROM RAW_HOSTS))) AS w (v)",
+        "must be plain literals",
+    ),
+    # Constant expressions are not literals either.
+    (
+        "duckdb",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES (1 + 1)) AS w (v)",
+        "must be plain literals",
+    ),
+    (
+        "duckdb",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES (UPPER('a'))) AS w (v)",
+        "must be plain literals",
+    ),
+    (
+        "duckdb",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES (-'x')) AS w (v)",
+        "must be plain literals",
+    ),
+    (
+        "duckdb",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES (DATE '2020-01-01')) AS w (v)",
+        "must be plain literals",
+    ),
+    # Only a one-element tuple is unwrapped: a column cannot ride in a second slot.
+    (
+        "clickhouse",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES ((1, PROFILE))) AS w (v)",
+        "must be plain literals",
+    ),
+    (
+        "clickhouse",
+        "SELECT w.v FROM RAW_HOSTS, (VALUES (1 + 1)) AS w (v)",
+        "must be plain literals",
+    ),
+    # Its columns are the only names it has: a stray column is still unknown.
+    (
+        "duckdb",
+        "SELECT w.nope FROM RAW_HOSTS, (VALUES (7)) AS w (window_days)",
+        "does not exist",
+    ),
+]
+
+
+@pytest.mark.parametrize(("dialect", "sql", "fragment"), VALUES_REFUSED)
+def test_values_source_refused(
+    dialect: str, sql: str, fragment: str, json_cache: DexCache
+):
+    with pytest.raises(QueryRefusedError) as excinfo:
+        inspect_query(sql, json_cache, LIMITS, dialect=dialect)
+    assert fragment.lower() in str(excinfo.value).lower()
+
+
+def test_values_source_does_not_launder_a_flagged_column(json_cache: DexCache):
+    """Joining a VALUES list changes nothing about what the tables carry: a
+    flagged column projected beside it is still refused as itself."""
+
+    with pytest.raises(QueryRefusedError) as excinfo:
+        inspect_query(
+            "SELECT PROFILE, w.window_days FROM RAW_HOSTS, "
+            "(VALUES (7)) AS w (window_days)",
+            json_cache,
+            LIMITS,
+            dialect="duckdb",
+        )
+    assert "PROFILE" in str(excinfo.value)
+
+
 # --- what a statement reads, ahead of the guard ----------------------------------
 
 
@@ -789,3 +1138,21 @@ def test_referenced_relations_is_silent_where_it_cannot_speak():
         referenced_relations("SELECT * FROM generate_series(1, 10)", dialect="postgres")
         == []
     )
+
+
+def test_refusal_says_why_a_refined_name_flag_still_blocks(cache: DexCache):
+    """#647: a generic name flag value evidence could not settle says so, so the
+    reader learns why the flag held rather than only that it did."""
+
+    (hosts, *_rest) = cache.datasets
+    hosts.columns[1].pii = PIIFlag(
+        category="name", confidence=0.6, refinement="unsettled"
+    )
+    message = _refusal("SELECT NAME FROM RAW_HOSTS", cache)
+    assert "value-shape evidence did not clear RAW_HOSTS.NAME (name)" in message
+    assert "no shape rule settled whether its values name people" in message
+
+
+def test_refusal_without_a_refinement_adds_no_verdict(cache: DexCache):
+    message = _refusal("SELECT NAME FROM RAW_HOSTS", cache)
+    assert "value-shape evidence" not in message

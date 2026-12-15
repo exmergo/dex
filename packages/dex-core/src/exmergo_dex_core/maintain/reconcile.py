@@ -5,8 +5,10 @@ finding to the most honest response its axis allows. The action space differs
 sharply by axis, and every proposal says which kind it is:
 
 - ``mechanical``: schema drift on a dex-scaffolded staging model maps to a
-  re-scaffold of the model pair from the drift-patched profile. High
-  confidence, automatable, still a reviewable diff.
+  splice of each drifted column into the model's column list and into the YAML
+  that already declares the model, and to nothing else. The model is never
+  regenerated, so whatever a person wrote into it since it was scaffolded
+  survives. High confidence, automatable, still a reviewable diff.
 - ``advisory``: grain and semantic drift have no clean automatic fix (the
   warehouse is read-only and dex cannot know whether a new categorical value
   belongs in a metric), so the proposal is a decision surfaced, at most backed
@@ -19,17 +21,26 @@ writes to the project and human edits stay authoritative at apply time.
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 from ..adapters.project import PlacingProject
-from ..cache import ColumnProfile, Dataset, DexCache
+from ..cache import ColumnProfile, DexCache
 from ..config import PIIOverrideMatcher
-from ..dbt_project import DbtProjectView, ProjectDefinitions
+from ..dbt_project import DbtProjectView, ProjectDefinitions, jinja_calls, node_name
 from ..explore.profile import detect_pii
+from ..references import ReferenceIndex
 from ..transform.plans import EditKind, PlanEdit
-from ..transform.rewrite import column_tests
-from ..transform.scaffold import model_edits
-from .declare import DeclarationEdits, Declined, Placed
+from ..transform.rewrite import (
+    RewriteError,
+    column_tests,
+    output_columns,
+    project_column_in_sql,
+    unproject_column_in_sql,
+)
+from .declare import Covered, DeclarationEdits, Declined, Placed
 from .drift import DriftFinding
 from .snapshot import Snapshot
 
@@ -49,9 +60,11 @@ class Proposal(BaseModel):
     column: str | None = None
     action: str
     paths: list[str] = Field(default_factory=list)
+    plan_id: str | None = None
+    finding: Any | None = Field(default=None, exclude=True)
 
 
-# Schema findings `_patched_dataset` knows how to apply to a profile.
+# Schema findings reconcile reads off the schema axis.
 _PATCHABLE = {"column_added", "column_dropped", "column_retyped", "nullability_changed"}
 
 #: The subset that has a written form. A retype has none: `data_type` carries the
@@ -60,6 +73,38 @@ _PATCHABLE = {"column_added", "column_dropped", "column_retyped", "nullability_c
 #: as ARRAY<STRUCT>), so a type dex wrote into a declaration would not be the
 #: warehouse's. It is surfaced as a decision instead.
 _MECHANICAL = {"column_added", "column_dropped", "nullability_changed"}
+
+
+def _semantic_update_command(vendor: str | None) -> str | None:
+    """Authoring command for the configured semantic vendor (#974).
+
+    MetricFlow/dbt keeps ``semantic update``. Ossie, SLayer, Cube and Databricks
+    Metric Views (#1258) each have their own ``semantic <vendor> update`` route;
+    naming the dbt command under those vendors sends the operator to the wrong
+    place. ``None`` for a vendor dex reads but does not author: there is no route
+    to name.
+    """
+
+    from ..config import SEMANTIC_DOCUMENT_AUTHORING
+
+    name = (vendor or "dbt").lower()
+    if name == "dbt":
+        return "semantic update"
+    if name not in SEMANTIC_DOCUMENT_AUTHORING:
+        return None
+    return f"semantic {name} update"
+
+
+def _semantic_update_hint(vendor: str | None) -> str:
+    """How to update a semantic definition, for an advisory proposal."""
+
+    command = _semantic_update_command(vendor)
+    if command is None:
+        return (
+            "edit the semantic definition in its file (dex does not author the "
+            f"{(vendor or '').lower()} layer yet)"
+        )
+    return f"update the semantic definition with `{command}`"
 
 
 def _placed(placement: PlacingProject | None, kind: EditKind, table: str) -> str | None:
@@ -77,7 +122,8 @@ def _placed(placement: PlacingProject | None, kind: EditKind, table: str) -> str
         # callers holding no format, so answering a path where it answers `None`
         # would make the shim and the format disagree about the same input.
         suffix = {EditKind.MODEL_SQL: "sql", EditKind.SCHEMA_YML: "yml"}.get(kind)
-        return None if suffix is None else f"models/staging/stg_{table}.{suffix}"
+        model = table if table.startswith("stg_") else f"stg_{table}"
+        return None if suffix is None else f"models/staging/{model}.{suffix}"
     return placement.edit_path(kind, table)
 
 
@@ -85,7 +131,7 @@ def build(
     findings: list[DriftFinding],
     snap: Snapshot,
     cache: DexCache | None,
-    view: DbtProjectView | None,
+    view: Any | None,
     *,
     pii_overrides: PIIOverrideMatcher | None = None,
     placement: PlacingProject | None = None,
@@ -119,23 +165,33 @@ def build(
     edits: list[PlanEdit] = []
     warnings: list[str] = []
 
+    semantic_vendor = (
+        snap.semantic_layer.vendor
+        if snap.semantic_layer is not None and snap.semantic_layer.vendor
+        else "dbt"
+    )
+
     schema_patches: dict[str, list[DriftFinding]] = {}
     definition_churn = False
     orphan_identifiers: list[str] = []
     for finding in findings:
-        if finding.axis == "schema" and finding.code in _PATCHABLE:
+        if (
+            finding.axis == "schema"
+            and finding.code in _PATCHABLE
+            and finding.identifier is not None
+        ):
             schema_patches.setdefault(finding.identifier, []).append(finding)
         elif finding.code.startswith("definition_") or finding.code.startswith(
             "model_"
         ):
             # A model added, removed, or content-changed is the project's own
             # edit, the same as a semantic definition changing: there is no
-            # warehouse-side fix to propose, only a baseline to catch up.
+            # warehouse-side fix to propose.
             definition_churn = True
         else:
-            if finding.code == "orphan_relation":
+            if finding.code == "orphan_relation" and finding.identifier is not None:
                 orphan_identifiers.append(finding.identifier)
-            proposals.append(_advisory(finding))
+            proposals.append(_advisory(finding, semantic_vendor=semantic_vendor))
 
     declarations = DeclarationEdits(view, placement)
     for identifier, table_findings in sorted(schema_patches.items()):
@@ -144,14 +200,13 @@ def build(
         # rebuild anything: nothing dex writes carries a type, so a plan built for
         # one would propose the file it already has.
         proposals.extend(
-            _retype_advisory(finding)
+            _retype_advisory(finding, semantic_vendor=semantic_vendor)
             for finding in table_findings
             if finding.code not in _MECHANICAL
         )
         written = [f for f in table_findings if f.code in _MECHANICAL]
         if not written:
             continue
-        base = _base_dataset(identifier, cache, snap)
         model_path = _placed(placement, EditKind.MODEL_SQL, table)
         if view is not None and model_path is None:
             # The format authors no staging model, and this drift was never about
@@ -175,30 +230,21 @@ def build(
                     for finding in written
                 )
             continue
-        if view is None or base is None or model_path not in view.files:
+        if view is None or model_path is None or model_path not in view.files:
             reason = (
                 "this project format cannot receive edits"
                 if view is None
-                else "no profiled baseline to rebuild from"
-                if base is None
                 else f"no dex-scaffolded staging model at {model_path}"
             )
             proposals.extend(
                 _schema_advisory(identifier, finding, reason) for finding in written
             )
             continue
-        patched = _patched_dataset(base, table_findings, pii_overrides or set())
-        table_edits = model_edits(patched)
-        # The scaffold generates both the path and the dbt SQL inside it, so a
-        # format that places a staging model somewhere else would receive dbt
-        # content written to a path the generator did not agree to. Placement
-        # alone cannot close this channel; authoring the content is the larger
-        # design the seam deliberately does not attempt. Refuse rather than
-        # write the mismatch, and say which of the two is missing.
-        misplaced = any(
-            edit.path != _placed(placement, edit.kind, table) for edit in table_edits
-        )
-        if misplaced:
+        if model_path != _placed(None, EditKind.MODEL_SQL, table):
+            # The splice reads and writes dbt SQL, so a format placing its staging
+            # model anywhere but dbt's scaffold path would have dbt edits written
+            # into a file dex has no reason to think is dbt. Placement alone cannot
+            # open that channel; refuse rather than write the mismatch.
             proposals.extend(
                 Proposal(
                     axis="schema",
@@ -208,42 +254,50 @@ def build(
                     column=finding.column,
                     action=(
                         "this project format places a staging model somewhere "
-                        "dex cannot author one for it; re-scaffold "
+                        "dex cannot author one for it; update "
                         f"stg_{table} wherever that model is defined"
                     ),
                 )
-                for finding in table_findings
+                for finding in written
             )
             continue
-        for edit in table_edits:
-            declarations.stage_whole(edit.path, edit.kind, edit.new_content or "")
-        changes = ", ".join(f"{f.code.replace('_', ' ')} ({f.column})" for f in written)
-        proposals.append(
-            Proposal(
-                axis="schema",
-                kind="mechanical",
-                finding_code="schema_drift",
-                identifier=identifier,
-                action=(
-                    f"re-scaffold stg_{table} from the drifted source "
-                    f"({changes}); review the diff for hand-written logic "
-                    "the scaffold cannot know about"
-                ),
-                paths=[edit.path for edit in table_edits],
+        if not any(
+            call.callee == "source"
+            and len(call.args) >= 2
+            and call.args[1] is not None
+            and call.args[1].casefold() == table.casefold()
+            for call in jinja_calls(view.files[model_path].content)
+        ):
+            reason = (
+                f"stg_{table} does not read source(..., '{table}'), "
+                "so dex did not edit it"
             )
+            proposals.extend(
+                _schema_advisory(identifier, finding, reason) for finding in written
+            )
+            continue
+        _splice_model(
+            declarations,
+            view,
+            model_path,
+            identifier,
+            table,
+            written,
+            proposals,
+            warnings,
+            pii_overrides,
         )
 
-    warnings.extend(_grain_test_edits(proposals, declarations, definitions))
+    if view is not None:
+        # With no project to edit there is nowhere a `unique` test could go,
+        # which the warning above already says once (#1293).
+        warnings.extend(_grain_test_edits(proposals, declarations, definitions))
     edits.extend(declarations.edits())
     warnings.extend(declarations.warnings)
     _drop_empty_proposals(proposals, {edit.path for edit in edits})
 
     if definition_churn:
-        warnings.append(
-            "definition or model changes since the baseline are recorded but "
-            "not reconciled: if the current project state is intended, "
-            "re-run `maintain snapshot` to accept it as the new baseline"
-        )
+        warnings.append(_definition_churn_warning(findings))
     if len(orphan_identifiers) > 1:
         warnings.append(
             f"{len(orphan_identifiers)} orphan relations found this run; once "
@@ -257,6 +311,34 @@ def build(
 # --- helpers -------------------------------------------------------------------
 
 
+def _definition_churn_warning(findings: list[DriftFinding]) -> str:
+    """Both ways forward for definition or model churn.
+
+    A high-severity grain finding in the same check is a regression. The
+    repair command comes first there, so a reader does not snapshot it.
+    """
+
+    recorded = (
+        "definition or model changes since the baseline are recorded but not reconciled"
+    )
+    accept = (
+        "run `explore map` then `maintain snapshot` to accept it as the new baseline"
+    )
+    repair = "repair the project through `transform plan`"
+    if any(
+        finding.axis == "grain" and finding.severity == "high" for finding in findings
+    ):
+        return (
+            f"{recorded}: {repair} before accepting a baseline, because a "
+            "high-severity grain finding is in this check; once the repair "
+            f"holds and the project state is intended, {accept}"
+        )
+    return (
+        f"{recorded}: if the current project state is intended, {accept}; "
+        f"otherwise {repair}"
+    )
+
+
 def _run_operation_args(identifiers: list[str]) -> str:
     """The ``--args`` payload for ``dbt run-operation drop_orphan_relations``."""
 
@@ -264,8 +346,15 @@ def _run_operation_args(identifiers: list[str]) -> str:
     return f"{{relations: [{relations}], dry_run: false}}"
 
 
-def _advisory(finding: DriftFinding) -> Proposal:
+def _advisory(
+    finding: DriftFinding,
+    *,
+    semantic_vendor: str | None = None,
+) -> Proposal:
     if finding.code == "orphan_relation":
+        operation_args = _run_operation_args(
+            [finding.identifier] if finding.identifier else []
+        )
         return Proposal(
             axis=finding.axis,
             kind="advisory",
@@ -278,9 +367,31 @@ def _advisory(finding: DriftFinding) -> Proposal:
                 "governed macro (dex never executes this itself): scaffold "
                 "it with `transform macro drop_orphan_relations` if the "
                 "project does not have it yet, then run dbt run-operation "
-                "drop_orphan_relations --args "
-                f"'{_run_operation_args([finding.identifier])}'"
+                f"drop_orphan_relations --args '{operation_args}'"
             ),
+        )
+    if finding.code == "dimension_cardinality_changed":
+        before = finding.data.get("distinct_before")
+        after = finding.data.get("distinct_after")
+        investigation = "check whether the dimension's population changed"
+        if isinstance(before, (int, float)) and isinstance(after, (int, float)):
+            if after < before:
+                investigation = "check for missing categories or upstream filters"
+            elif after > before:
+                investigation = (
+                    "check for additional categories or upstream population changes"
+                )
+        if not finding.exact:
+            investigation += (
+                "; the distinct counts are approximate, not proof of changed values"
+            )
+        return Proposal(
+            axis=finding.axis,
+            kind="advisory",
+            finding_code=finding.code,
+            identifier=finding.identifier,
+            column=finding.column,
+            action=investigation,
         )
     actions = {
         "table_added": (
@@ -322,15 +433,145 @@ def _advisory(finding: DriftFinding) -> Proposal:
             "investigate the upstream load; a dbt `relationships` test would "
             "make the orphaned keys visible in builds"
         ),
-        "dimension_cardinality_changed": (
-            "decide whether the new categorical value belongs in the impacted "
-            "metric definitions; a firewalled `explore query` can name it"
+        "declared_join_orphans": (
+            "the project declares a join the data does not meet, and no "
+            "baseline measurement shows it ever held, so this is not drift: repoint "
+            "the declaration at the parent that holds these keys, load the "
+            "missing parents, or drop the claim. Once the join is right, re-pin "
+            "with `explore map --verify --use-project` (the map reads no "
+            "declared join without it) and `maintain snapshot` so later runs "
+            "judge it against a before"
         ),
         "dangling_reference": (
-            "update the semantic definition with `semantic update`, or restore "
-            "the model/column it references"
+            _semantic_update_hint(semantic_vendor)
+            + ", or restore the model/column it references"
+        ),
+        "join_cardinality_exceeded": (
+            "the semantic layer declares an arity this join does not have, so "
+            "measures aggregated across it are inflated: dedup the side that "
+            "should be unique, or declare the cardinality the data has. dex "
+            "proposes no edit, because which of the two is right is a decision"
+        ),
+        # A declaration is the project's own record of a decision, so there is
+        # nothing to rewrite here: the change is either the decision someone
+        # meant to make or one to revert by hand, and only a human knows which.
+        "declaration_changed": (
+            "a declared rule changed since the baseline: confirm the model's SQL "
+            "and the metrics on it agree with the new declaration, or revert the "
+            "YAML; once it is intended, re-run `maintain snapshot --project-only` "
+            "to accept it"
+        ),
+        "declaration_added": (
+            "the model records new intent: confirm it describes what the SQL "
+            "does, then re-run `maintain snapshot --project-only` to accept it"
+        ),
+        "declaration_removed": (
+            "the record of these decisions is gone: restore the declaration, or "
+            "if dropping it is intended, re-run `maintain snapshot "
+            "--project-only` to accept it"
+        ),
+        "semantic_vendor_changed": (
+            "the semantic layer moved to another vendor since the baseline; "
+            "once the move is the state you vouch for, re-run `maintain "
+            "snapshot` to baseline it"
+        ),
+        "semantic_format_changed": (
+            "the semantic layer was read under another release or model format "
+            "than the baseline, so its definitions could not be compared; "
+            "re-run `maintain snapshot` to baseline the upgraded format"
+        ),
+        "compiled_only_changed": (
+            "a definition only the vendor's compiler can read changed since the "
+            "baseline, and dex cannot say how: review the change by hand, then "
+            "re-run `maintain snapshot --project-only` to accept it"
         ),
     }
+    if finding.code == "semantic_format_changed" and finding.data.get("path"):
+        actions["semantic_format_changed"] = (
+            f"{finding.data['path']} moved from format version "
+            f"{finding.data.get('format_version_before')} to "
+            f"{finding.data.get('format_version_after')}. If dex does not read "
+            "the new version, restore the old one or upgrade dex before "
+            "re-running `maintain snapshot`, since a baseline taken now accepts "
+            "a definition nothing checks"
+        )
+    if finding.code == "declared_grain_not_unique" and (
+        finding.data.get("claim") == "primary"
+    ):
+        source = finding.data.get("declared_by") or "semantic"
+        command = _semantic_update_command(source)
+        # A vendor dex reads but does not author yet has no route to name, so
+        # the key is changed in its file (#1291).
+        where = (
+            f"with `{command}`"
+            if command is not None and source != "semantic"
+            else "in its file"
+        )
+        actions["declared_grain_not_unique"] = (
+            f"the {source} semantic layer declares these columns its primary key "
+            "and the data says otherwise: dedup the table, or change the primary "
+            f"key {where}. dex proposes no edit, because which side is wrong is "
+            "a decision"
+        )
+    if finding.code == "join_cardinality_exceeded":
+        from .drift import ARITY_INFERRED_BY
+
+        source = str(finding.data.get("declared_by") or "")
+        inferred = ARITY_INFERRED_BY.get(source)
+        if inferred is not None:
+            # No cardinality is written to change: the arity follows from the
+            # key the referenced table declares (#1293).
+            command = _semantic_update_command(source)
+            where = f" with `{command}`" if command is not None else " in its file"
+            # The side that failed: a one-to-one relationship can fail on
+            # its left table too, not only on the one it references.
+            side = finding.data.get("side_model") or "the table"
+            actions["join_cardinality_exceeded"] = (
+                f"{inferred} reads this relationship as "
+                f"{finding.data.get('claim')} from the keys its tables declare, "
+                f"and ({finding.column}) on {side} is not unique, so measures "
+                f"aggregated across it are inflated: dedup {side}, or change its "
+                f"key or the relationship{where}. dex proposes no edit, because "
+                "which of the two is right is a decision"
+            )
+    if finding.code == "key_lost_uniqueness" and finding.data.get("declared_by"):
+        # The key lapsed, and a semantic layer still claims it (#1293): the
+        # claim is what a query trusts, so the advice names where to change it.
+        source = str(finding.data["declared_by"])
+        command = _semantic_update_command(source)
+        what = "its primary key" if finding.data.get("claim") == "primary" else "unique"
+        where = f" with `{command}`" if command is not None else " in its file"
+        actions["key_lost_uniqueness"] = (
+            f"the {source} semantic layer declares these columns {what}, and they "
+            "no longer are: dedup the table, or change the key"
+            f"{where}. dex proposes no edit, because which side is wrong is a "
+            "decision"
+        )
+    if finding.code == "declared_grain_not_unique" and (
+        finding.data.get("claim") == "unique"
+    ):
+        # A semantic layer's uniqueness claim is not the grain (#1259): a Metric
+        # View's `rely.at_most_one_match` asserts the join matches at most one
+        # row, and Databricks trusts it.
+        declared_by = finding.data.get("declared_by") or "semantic"
+        command = (
+            _semantic_update_command(declared_by) if declared_by != "semantic" else None
+        )
+        actions["declared_grain_not_unique"] = (
+            f"the {declared_by} layer asserts "
+            "these columns are unique and the data says otherwise: dedup the "
+            "table, or drop the claim"
+            + (
+                " (`rely.at_most_one_match` on the join, with `semantic "
+                "databricks update`), since Databricks trusts the flag and can "
+                "count a row more than once while it is false"
+                if declared_by == "databricks"
+                else f" with `{command}`"
+                if command is not None
+                else ""
+            )
+            + ". dex proposes no edit, because which side is wrong is a decision"
+        )
     return Proposal(
         axis=finding.axis,
         kind="advisory",
@@ -340,6 +581,7 @@ def _advisory(finding: DriftFinding) -> Proposal:
         action=actions.get(
             finding.code, "review the finding; no automatic fix applies"
         ),
+        finding=finding,
     )
 
 
@@ -353,10 +595,15 @@ def _schema_advisory(identifier: str, finding: DriftFinding, reason: str) -> Pro
         action=(
             f"{reason}; adjust the referencing models by hand or with `transform plan`"
         ),
+        finding=finding,
     )
 
 
-def _retype_advisory(finding: DriftFinding) -> Proposal:
+def _retype_advisory(
+    finding: DriftFinding,
+    *,
+    semantic_vendor: str | None = None,
+) -> Proposal:
     """A type change, surfaced rather than written.
 
     Nothing dex authors carries a type, and there is no type it could carry: the
@@ -367,7 +614,7 @@ def _retype_advisory(finding: DriftFinding) -> Proposal:
     """
 
     if finding.code != "column_retyped":
-        return _advisory(finding)
+        return _advisory(finding, semantic_vendor=semantic_vendor)
     before = finding.data.get("type_before", "?")
     after = finding.data.get("type_after", "?")
     return Proposal(
@@ -382,7 +629,49 @@ def _retype_advisory(finding: DriftFinding) -> Proposal:
             "the connector's spelling rather than a canonical one. Update the "
             "declared type and the models reading this column by hand"
         ),
+        finding=finding,
     )
+
+
+def _stage_declaration(
+    declarations: DeclarationEdits,
+    placed: Placed,
+    identifier: str,
+    findings: list[DriftFinding],
+    pii_overrides: PIIOverrideMatcher | None,
+) -> tuple[list[DriftFinding], list[DriftFinding], list[tuple[DriftFinding, str]]]:
+    """Stage each finding onto the declaration: staged, already covered, refused.
+
+    Three outcomes rather than two, because a column the declaration already
+    states is neither an edit nor a refusal. Reading it as a refusal would tell
+    the reader dex could not do something the project already did.
+    """
+
+    staged: list[DriftFinding] = []
+    covered: list[DriftFinding] = []
+    refused: list[tuple[DriftFinding, str]] = []
+    for finding in findings:
+        if finding.code == "column_added":
+            outcome = declarations.add_column(
+                placed, _added_column(identifier, finding, pii_overrides)
+            )
+        elif finding.code == "column_dropped":
+            outcome = declarations.drop_column(placed, finding.column or "")
+        else:
+            nullable = bool(finding.data.get("nullable_after", True))
+            outcome = declarations.want_tests(
+                placed,
+                finding.column or "",
+                add=() if nullable else ("not_null",),
+                remove=("not_null",) if nullable else (),
+            )
+        if outcome is None:
+            staged.append(finding)
+        elif isinstance(outcome, Covered):
+            covered.append(finding)
+        else:
+            refused.append((finding, outcome))
+    return staged, covered, refused
 
 
 def _declare(
@@ -403,29 +692,17 @@ def _declare(
     a consumer cannot see is indistinguishable from one dex dropped.
     """
 
-    staged: list[DriftFinding] = []
-    for finding in written:
-        if finding.code == "column_added":
-            refusal = declarations.add_column(
-                placed, _added_column(identifier, finding, pii_overrides)
-            )
-        elif finding.code == "column_dropped":
-            refusal = declarations.drop_column(placed, finding.column or "")
-        else:
-            nullable = bool(finding.data.get("nullable_after", True))
-            refusal = declarations.want_tests(
-                placed,
-                finding.column or "",
-                add=() if nullable else ("not_null",),
-                remove=("not_null",) if nullable else (),
-            )
-        if refusal is None:
-            staged.append(finding)
-        else:
-            proposals.append(_schema_advisory(identifier, finding, refusal))
+    staged, covered, refused = _stage_declaration(
+        declarations, placed, identifier, written, pii_overrides
+    )
+    proposals.extend(
+        _schema_advisory(identifier, finding, reason) for finding, reason in refused
+    )
+    if covered and not staged and not refused:
+        proposals.append(_covered_advisory(identifier, covered))
     if not staged:
         return
-    changes = ", ".join(f"{f.code.replace('_', ' ')} ({f.column})" for f in staged)
+    changes = _changes(staged)
     proposals.append(
         Proposal(
             axis="schema",
@@ -441,6 +718,209 @@ def _declare(
             paths=[placed.path],
         )
     )
+
+
+def _splice_model(
+    declarations: DeclarationEdits,
+    view: DbtProjectView,
+    model_path: str,
+    identifier: str,
+    table: str,
+    written: list[DriftFinding],
+    proposals: list[Proposal],
+    warnings: list[str],
+    pii_overrides: PIIOverrideMatcher | None,
+) -> None:
+    """Edit the drifted columns into a staging model and its declaration, and
+    nothing else.
+
+    The model is never regenerated. A file someone has edited since it was
+    scaffolded (a cast a warehouse needs, a key derived by hand, a filter) holds
+    work the scaffold cannot know about, and a regenerated file deletes it under a
+    `mechanical` label that invites applying it unread. So each drifted column is
+    one splice: its projection added to, or removed from, the list the model
+    names its columns in, and its entry in whichever YAML file already declares
+    the model. That file is found rather than assumed, because a model documented
+    in a shared `schema.yml` would otherwise get a second, parallel declaration
+    that dbt refuses at parse. No test is ever invented: `unique` from one
+    profile's distinct count is a guess about the grain, not a fact.
+
+    A finding the model's own logic still reads (``checksum as row_checksum``, a
+    ``where`` on it) becomes an advisory naming the use, and neither of its halves
+    is staged, since dropping only the declaration would leave the two disagreeing.
+    A finding the project already reflects stages nothing, and a table where that
+    is true of every finding is reported as covered rather than as an edit.
+    """
+
+    model = PurePosixPath(model_path).stem
+    settled: list[DriftFinding] = []
+    in_sql: list[DriftFinding] = []
+    already_reflected: list[DriftFinding] = []
+    for finding in written:
+        if finding.code == "nullability_changed":
+            settled.append(finding)
+            continue
+        column = finding.column or ""
+        content = declarations.content_for(model_path) or ""
+        try:
+            if finding.code == "column_added":
+                result = project_column_in_sql(
+                    content, model_path, column, column, through_ctes=True
+                )
+            else:
+                result = unproject_column_in_sql(
+                    content, model_path, column, through_ctes=True
+                )
+        except RewriteError as exc:
+            proposals.append(
+                Proposal(
+                    axis="schema",
+                    kind="advisory",
+                    finding_code=finding.code,
+                    identifier=identifier,
+                    column=finding.column,
+                    action=str(exc),
+                )
+            )
+            continue
+        if result.changed:
+            declarations.stage_sql(model_path, result.content)
+            in_sql.append(finding)
+            # Stage YAML only when the model's output actually changes (#983).
+            settled.append(finding)
+        else:
+            # SQL splice was a no-op. For a drop, only treat it as covered when
+            # the model still *outputs* that column (alias absorption, #983).
+            # A star over a dropped source column, or SQL already edited by
+            # hand, leaves the column absent from the declared output and still
+            # needs the YAML half cleaned up (CodeRabbit on #1117). Added
+            # columns keep the prior covered path: a no-op add is either a star
+            # that already carries the column or a rename the model already
+            # reads under another alias.
+            if finding.code == "column_dropped":
+                outs = output_columns(content, model_path, through_ctes=True)
+                if outs is not None and column.lower() in outs:
+                    already_reflected.append(finding)
+                else:
+                    settled.append(finding)
+            else:
+                already_reflected.append(finding)
+
+    placed = declarations.resolve(table)
+    in_yaml: list[DriftFinding] = []
+    unstaged: list[tuple[DriftFinding, str]] = []
+    if isinstance(placed, Placed):
+        in_yaml, _covered, unstaged = _stage_declaration(
+            declarations, placed, identifier, settled, pii_overrides
+        )
+    else:
+        unstaged = [(finding, placed.reason) for finding in settled]
+
+    changed = [f for f in settled if f in in_sql or f in in_yaml]
+    for finding, reason in unstaged:
+        if finding in in_sql:
+            # The model's half landed; say plainly which half did not, so a
+            # reader does not take the plan for the whole of the change.
+            warnings.append(
+                f"{reason}, so the {finding.code.replace('_', ' ')} "
+                f"({finding.column}) was edited into {model_path} and into no "
+                f"declaration; update the YAML that documents '{model}' by hand"
+            )
+        else:
+            proposals.append(_schema_advisory(identifier, finding, reason))
+    # Warn only for drops that actually change staging output. An absorbed
+    # alias (#983) keeps the contract name, so downstream readers still work.
+    warnings.extend(_downstream_readers(view, model, settled))
+
+    if not changed:
+        declined = [finding for finding, _reason in unstaged]
+        already = already_reflected + [f for f in settled if f not in declined]
+        if already:
+            proposals.append(_covered_advisory(identifier, already))
+        return
+    if already_reflected:
+        proposals.append(_covered_advisory(identifier, already_reflected))
+    paths = ([model_path] if in_sql else []) + (
+        [placed.path] if isinstance(placed, Placed) and in_yaml else []
+    )
+    proposals.append(
+        Proposal(
+            axis="schema",
+            kind="mechanical",
+            finding_code="schema_drift",
+            identifier=identifier,
+            action=(
+                f"update {model} for the drifted source ({_changes(changed)}): "
+                "only the drifted columns' lines change, and every other line of "
+                "the model and its declaration is left as it is"
+            ),
+            paths=paths,
+        )
+    )
+
+
+def _changes(findings: list[DriftFinding]) -> str:
+    return ", ".join(f"{f.code.replace('_', ' ')} ({f.column})" for f in findings)
+
+
+def _covered_advisory(identifier: str, findings: list[DriftFinding]) -> Proposal:
+    """The drift is real and the project already reflects it."""
+
+    return Proposal(
+        axis="schema",
+        kind="advisory",
+        finding_code="schema_drift",
+        identifier=identifier,
+        action=(
+            f"the project already reflects this drift ({_changes(findings)}), "
+            "most likely through a plan applied since the baseline, so dex "
+            "proposes no edit; re-run `maintain snapshot` to baseline it"
+        ),
+    )
+
+
+def _downstream_readers(
+    view: DbtProjectView, model: str, findings: list[DriftFinding]
+) -> list[str]:
+    """A warning per dropped column that a model built on ``model`` still reads.
+
+    The staging edit is what the drift requires, and it is still proposed: the
+    column is gone upstream, so the staging model fails without it. What breaks
+    next is every model reading it below, and none of those edits is dex's to
+    make, because what a mart should do without a column is a decision about the
+    mart.
+    """
+
+    dropped = [f.column for f in findings if f.code == "column_dropped" and f.column]
+    if not dropped:
+        return []
+    index = ReferenceIndex(view, scan_packages=False)
+    warnings: list[str] = []
+    for column in dropped:
+        hits, limits = index.references_to(f"{model}.{column}", "column")
+        readers = sorted(
+            {
+                f"{hit.path}:{hit.line}"
+                for hit in hits
+                if hit.note == "lineage_resolved"
+                and (hit.owner or node_name(hit.path)) != model
+            }
+        )
+        if not readers:
+            continue
+        shown = ", ".join(readers[:_MAX_READERS])
+        more = len(readers) - _MAX_READERS
+        warnings.append(
+            f"'{column}' is gone from the source of {model}, and models built on "
+            f"{model} still read it ({shown}{f', and {more} more' if more > 0 else ''})"
+            "; they break once the staging edit is applied, so update them by hand"
+            + (" (the reference search was incomplete)" if limits else "")
+        )
+    return warnings
+
+
+#: How many downstream readers a warning names before counting the rest.
+_MAX_READERS = 10
 
 
 def _added_column(
@@ -487,74 +967,30 @@ def _drop_empty_proposals(proposals: list[Proposal], written: set[str]) -> None:
                 "action": (
                     f"{proposal.action}. dex proposed no edit in the end: what it "
                     "would have written is what the project already holds, so the "
-                    "drift is real and does not show up in anything dex authors"
+                    "drift is real and does not show up in anything dex authors. "
+                    "If the project already reflects it, re-run `maintain "
+                    "snapshot` to baseline it"
                 ),
                 "paths": [],
             }
         )
 
 
-def _base_dataset(
-    identifier: str, cache: DexCache | None, snap: Snapshot
-) -> Dataset | None:
-    """The freshest profiled view of a table to patch: the cache wins over the
-    snapshot (it may carry newer profiles), profiled entries only."""
-
-    for source in (cache, snap.warehouse):
-        if source is None:
-            continue
-        for dataset in source.datasets:
-            if dataset.identifier == identifier and dataset.columns:
-                return dataset
-    return None
-
-
-def _patched_dataset(
-    base: Dataset,
-    findings: list[DriftFinding],
-    pii_overrides: PIIOverrideMatcher | set[str],
-) -> Dataset:
-    """Apply the detected column drift to the baseline profile, so the
-    re-scaffold reflects the warehouse as it is now without re-profiling.
-    New columns get name-based PII flags at base confidence (no aggregates
-    exist yet, so no shape evidence: the flag blocks until the next profile
-    refines it); an overridden column is cleared with the audit recorded."""
-
-    patched = base.model_copy(deep=True)
-    columns = {c.name: c for c in patched.columns}
-    for finding in findings:
-        if finding.code == "column_added" and finding.column not in columns:
-            data_type = str(finding.data.get("data_type", ""))
-            flag = detect_pii(finding.column, data_type)
-            overridden = f"{base.identifier}.{finding.column}".lower() in pii_overrides
-            profile = ColumnProfile(
-                name=finding.column,
-                data_type=data_type,
-                pii=None if overridden else flag,
-                pii_overridden=flag.category if overridden and flag else None,
-            )
-            patched.columns.append(profile)
-            columns[finding.column] = profile
-        elif finding.code == "column_dropped":
-            patched.columns = [c for c in patched.columns if c.name != finding.column]
-            columns.pop(finding.column, None)
-        elif finding.code == "column_retyped" and finding.column in columns:
-            columns[finding.column].data_type = str(finding.data.get("type_after", ""))
-        elif finding.code == "nullability_changed" and finding.column in columns:
-            columns[finding.column].nullable = bool(
-                finding.data.get("nullable_after", True)
-            )
-    live = set(columns)
-    patched.candidate_keys = [key for key in patched.candidate_keys if set(key) <= live]
-    if patched.grain and not set(patched.grain) <= live:
-        patched.grain = None
-    return patched
-
-
 #: Appended to a key_lost_uniqueness action only where a test edit is actually
 #: in the plan. Kept here rather than in `_advisory`'s table because the two run
 #: in that order and only this side knows the answer.
 _TEST_EDIT_CLAUSE = "; the unique test keeps the break visible in builds"
+
+#: Appended where the declaration already tests the key, so the reader learns why
+#: there is no test edit. Which test should be failing is named only where the finding
+#: is on the model's own relation and the test is a plain `unique`; even then the
+#: finding counts NULL keys and dbt's `unique` does not, so the clause says so. A
+#: source's drift, or a configured test (a `where` filter), only says the test exists.
+_FAILING_TEST_CLAUSE = (
+    "; the existing unique test on {column} in {path} fails on these duplicates "
+    "unless they are NULL keys, which dbt's unique test ignores"
+)
+_EXISTING_TEST_CLAUSE = "; {path} already declares a unique test on {column}"
 
 
 def _grain_test_edits(
@@ -606,7 +1042,11 @@ def _grain_test_edits(
             )
             continue
         if "unique" in current.values:
-            continue  # already alerting
+            failing = placed.built and "unique" in current.spans
+            proposal.action += (
+                _FAILING_TEST_CLAUSE if failing else _EXISTING_TEST_CLAUSE
+            ).format(column=proposal.column, path=placed.path)
+            continue
         composite, unresolved = _declared_grain(
             definitions, placed.model, proposal.column
         )

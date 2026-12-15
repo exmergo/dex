@@ -76,7 +76,11 @@ def _run_without_uv(skill, monkeypatch, argv):
 
     module = _load(skill)
     monkeypatch.setattr(module.shutil, "which", lambda _name: None)
-    for target, attr in ((module.subprocess, "call"), (module.os, "execvp")):
+    for target, attr in (
+        (module.subprocess, "call"),
+        (module.os, "execvp"),
+        (module.os, "execvpe"),
+    ):
         monkeypatch.setattr(
             target,
             attr,
@@ -99,44 +103,66 @@ def test_missing_uv_refuses_with_one_error_envelope(skill, monkeypatch, capsys):
     assert set(envelope) == {
         "status",
         "data",
+        "connection",
         "cost",
         "warnings",
         "diffs",
         "errors",
         "reason",
     }
-    assert envelope["cost"] == {"paradigm": None, "estimate": None, "ceiling": None}
+    assert envelope["connection"] == {
+        "connector": None,
+        "target": {},
+        "source": None,
+    }
+    assert envelope["cost"] == {
+        "paradigm": None,
+        "estimate": None,
+        "ceiling": None,
+        "estimate_quality": None,
+        "unit": None,
+        "unpriced": None,
+    }
     assert envelope["data"] == {}
 
 
 @pytest.mark.parametrize("skill", _SKILLS)
 def test_missing_uv_message_names_uv_and_how_to_install_it(skill, monkeypatch, capsys):
     # The whole point of the refusal: a user who is not a Python developer has to
-    # be able to act on it without reading our source.
+    # be able to act on it without reading our source. It leads with package
+    # managers and carries no piped installer, because the reader is usually an
+    # agent, and a `curl ... | sh` in front of an agent is a command it may run.
     _run_without_uv(skill, monkeypatch, ["connect", "test"])
     message = json.loads(capsys.readouterr().out)["errors"][0]
     assert "uv" in message
-    assert "astral.sh/uv/install.sh" in message
+    assert "brew install uv" in message and "pipx install uv" in message
+    assert "| sh" not in message and "install.sh" not in message
 
 
 def _exec_argv(module, monkeypatch, argv: list[str]) -> list[str]:
     """Drive `main()` on a machine that has uv, and return the argv it execs.
 
     The wrapper replaces itself with the engine rather than waiting on a child, so
-    the command under test is what reaches `os.execvp`. `subprocess.call` stays a
-    raiser: reaching it would mean the exec branch was skipped on a POSIX host.
+    the command under test is what reaches `os.execvpe`. `subprocess.call` and
+    `os.execvp` stay raisers: reaching the first would mean the exec branch was
+    skipped on a POSIX host, and the second would hand the engine this process's
+    whole environment.
     """
 
     monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/local/bin/uv")
+    # The uv version probe (the stale-CA warning) has tests of its own in
+    # packages/dex-core/tests/test_skill_wrapper.py; here it would shell out.
+    monkeypatch.setattr(module, "_uv_ca_warning", lambda: None)
     monkeypatch.setattr(module.os, "name", "posix")
-    monkeypatch.setattr(
-        module.subprocess,
-        "call",
-        lambda *a, **k: pytest.fail("the engine was spawned instead of exec'd"),
-    )
+    for target, attr in ((module.subprocess, "call"), (module.os, "execvp")):
+        monkeypatch.setattr(
+            target,
+            attr,
+            lambda *a, **k: pytest.fail("the engine was not exec'd with its own env"),
+        )
     execed: list[list[str]] = []
     monkeypatch.setattr(
-        module.os, "execvp", lambda _file, cmd: execed.append(cmd) or None
+        module.os, "execvpe", lambda _file, cmd, _env: execed.append(cmd) or None
     )
     monkeypatch.setattr(module.sys, "argv", ["run.py", *argv])
 
@@ -306,7 +332,14 @@ def _run_warm(module, monkeypatch, argv, *, returncode=0, stderr=""):
         return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr=stderr)
 
     monkeypatch.setattr(module.subprocess, "run", _fake_run)
-    for target, attr in ((module.os, "execvp"), (module.subprocess, "call")):
+    # The uv version probe is a second subprocess.run with tests of its own
+    # (packages/dex-core/tests/test_skill_wrapper.py); this counts installs.
+    monkeypatch.setattr(module, "_uv_ca_warning", lambda: None)
+    for target, attr in (
+        (module.os, "execvp"),
+        (module.os, "execvpe"),
+        (module.subprocess, "call"),
+    ):
         monkeypatch.setattr(
             target, attr, lambda *a, **k: pytest.fail("warm-up ran a dex command")
         )
@@ -370,6 +403,7 @@ def test_warm_reports_what_it_installed_in_one_ok_envelope(monkeypatch, capsys):
     assert set(envelope) == {
         "status",
         "data",
+        "connection",
         "cost",
         "warnings",
         "diffs",
@@ -382,7 +416,19 @@ def test_warm_reports_what_it_installed_in_one_ok_envelope(monkeypatch, capsys):
     assert envelope["reason"] is None
     # Warm-up opens no connection, so it claims no paradigm. `free_local` would be
     # a positive assertion that the connector in play bills nothing.
-    assert envelope["cost"] == {"paradigm": None, "estimate": None, "ceiling": None}
+    assert envelope["connection"] == {
+        "connector": None,
+        "target": {},
+        "source": None,
+    }
+    assert envelope["cost"] == {
+        "paradigm": None,
+        "estimate": None,
+        "ceiling": None,
+        "estimate_quality": None,
+        "unit": None,
+        "unpriced": None,
+    }
     assert envelope["data"]["connector"] == "duckdb"
     assert envelope["data"]["extras"] == ["duckdb", "cluster"]
     assert "exmergo-dex-core[duckdb,cluster]" in envelope["data"]["engine"]
@@ -399,16 +445,20 @@ def test_warm_refuses_with_an_actionable_envelope_when_the_install_fails(
         monkeypatch,
         ["--warm"],
         returncode=1,
-        stderr="  \n  x No solution found when resolving dependencies\n",
+        stderr="  \n  x No solution found when resolving dependencies (token=abc)\n",
     )
 
     assert code == 1
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["status"] == "error"
     assert envelope["reason"] == "prerequisite"
-    message = envelope["errors"][0]
-    assert "exmergo-dex-core[duckdb]" in message, "name what could not be installed"
-    assert "No solution found when resolving dependencies" in message
+    # A fixed message: uv's stderr and the engine spec can carry an index URL,
+    # a proxy credential or a local path, and the wrapper has no redaction of
+    # its own (GHSA-jm75-qwf5-vg52). It says where to look instead.
+    assert envelope["errors"] == [
+        "warm-up could not install the connector extra; re-run with uv directly "
+        "to see why"
+    ]
 
 
 def _write_config(repo_root: Path, body: str) -> Path:

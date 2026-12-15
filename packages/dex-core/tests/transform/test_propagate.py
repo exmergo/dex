@@ -222,6 +222,86 @@ class TestRefusals:
         with pytest.raises(PropagationRefusedError, match="already its name"):
             _propagate(project, "column", "stg_orders.order_id", "order_id")
 
+    def test_an_unparseable_python_model_blocks_relation_rename_and_remove(
+        self, project: Path
+    ):
+        """Regression for #658: a malformed Python model may hide a relation read.
+
+        Rename and remove for relation kinds (model, source, seed, snapshot)
+        must consume the reference-query limits and refuse, while unrelated
+        kinds like `var` retain their existing behavior.
+        """
+
+        _write(project / "seeds/codes.csv", "code,label\nUS,United States\n")
+        _write(
+            project / "snapshots/snap_orders.sql",
+            "{% snapshot snap_orders %}\n"
+            "select * from {{ source('raw', 'orders') }}\n"
+            "{% endsnapshot %}\n",
+        )
+        _write(
+            project / "models/marts/py_broken.py",
+            'def model(dbt, session)\n    return dbt.ref("stg_orders")\n',
+        )
+
+        for kind, old, new in [
+            ("model", "stg_orders", "renamed_orders"),
+            ("source", "raw.orders", "raw.order_events"),
+            ("seed", "codes", "country_codes"),
+            ("snapshot", "snap_orders", "orders_snapshot"),
+        ]:
+            with pytest.raises(PropagationRefusedError) as exc:
+                _propagate(project, kind, old, new)
+            assert "models/marts/py_broken.py" in str(exc.value)
+            assert "could not be parsed" in str(exc.value)
+
+            with pytest.raises(PropagationRefusedError) as exc:
+                _propagate(project, kind, old)
+            assert "models/marts/py_broken.py" in str(exc.value)
+            assert "could not be parsed" in str(exc.value)
+
+        var_rename = _propagate(project, "var", "using_department", "dept_enabled")
+        assert [edit.path for edit in var_rename.edits] == ["dbt_project.yml"]
+
+    def test_an_unreadable_python_model_blocks_relation_rename_and_remove(
+        self, project: Path, capsys
+    ):
+        """Regression for #658: a Python model that cannot be read as UTF-8
+        refuses relation rename/remove and leaves var operations intact."""
+
+        broken_py = project / "models/marts/py_unreadable.py"
+        broken_py.parent.mkdir(parents=True, exist_ok=True)
+        broken_py.write_bytes(b"\xff\xfe\x00\x00invalid utf-8")
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "model", "stg_orders", "renamed_orders")
+        assert "models/marts/py_unreadable.py" in str(exc.value)
+        assert "could not be read" in str(exc.value)
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "source", "raw.orders")
+        assert "models/marts/py_unreadable.py" in str(exc.value)
+        assert "could not be read" in str(exc.value)
+
+        rc = main(
+            [
+                "--repo-root",
+                str(project.parent),
+                "transform",
+                "rename",
+                "model",
+                "stg_orders",
+                "renamed_orders",
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert rc != 0
+        assert payload["status"] == "error"
+        assert "models/marts/py_unreadable.py" in json.dumps(payload["errors"])
+
+        var_remove = _propagate(project, "var", "using_department")
+        assert [edit.path for edit in var_remove.edits] == ["dbt_project.yml"]
+
 
 class TestNodeRename:
     def test_a_model_rename_is_a_move_plus_every_referrer(self, project: Path):
@@ -241,8 +321,129 @@ class TestNodeRename:
         sql = next(e for e in result.edits if e.path.endswith("stg_orders.sql"))
         assert "{{ source('landing', 'order_events') }}" in sql.new_content
 
+    def test_a_seed_rename_rewrites_refs_and_passes_the_delete_guard(
+        self, project: Path
+    ):
+        """Regression for #628: renaming a seed must rewrite the `ref()` calls
+        that read it so the plan's delete guard accepts the move."""
+
+        from exmergo_dex_core.engine import DexEngine
+
+        _write(project / "seeds/codes.csv", "code,label\nUS,United States\n")
+        _write(
+            project / "models/marts/uses_codes.sql",
+            "select code, label from {{ ref('codes') }}\n",
+        )
+
+        outcome = DexEngine(repo_root=project.parent).rename(
+            "seed", "codes", "country_codes"
+        )
+        assert outcome.plan_id
+        assert set(outcome.paths) == {
+            "seeds/codes.csv",
+            "seeds/country_codes.csv",
+            "models/marts/uses_codes.sql",
+        }
+        assert outcome.sites == {"definition": 1, "ref_call": 1}
+
+        result = _propagate(project, "seed", "codes", "country_codes")
+        referrer = next(
+            e for e in result.edits if e.path == "models/marts/uses_codes.sql"
+        )
+        assert "{{ ref('country_codes') }}" in referrer.new_content
+
+    def test_a_snapshot_rename_rewrites_refs_and_passes_the_delete_guard(
+        self, project: Path
+    ):
+        """Regression for #628: renaming a snapshot must rewrite the `ref()`
+        calls that read it so the plan's delete guard accepts the move."""
+
+        from exmergo_dex_core.engine import DexEngine
+
+        _write(
+            project / "snapshots/snap_orders.sql",
+            "{% snapshot snap_orders %}\n"
+            "{{ config(unique_key='order_id', strategy='check', check_cols='all') }}\n"
+            "select * from {{ source('raw', 'orders') }}\n"
+            "{% endsnapshot %}\n",
+        )
+        _write(
+            project / "models/marts/uses_snap.sql",
+            "select * from {{ ref('snap_orders') }}\n",
+        )
+
+        outcome = DexEngine(repo_root=project.parent).rename(
+            "snapshot", "snap_orders", "orders_snapshot"
+        )
+        assert outcome.plan_id
+        assert set(outcome.paths) == {
+            "snapshots/snap_orders.sql",
+            "snapshots/orders_snapshot.sql",
+            "models/marts/uses_snap.sql",
+        }
+        assert outcome.sites == {"definition": 1, "ref_call": 1}
+
+        result = _propagate(project, "snapshot", "snap_orders", "orders_snapshot")
+        referrer = next(
+            e for e in result.edits if e.path == "models/marts/uses_snap.sql"
+        )
+        assert "{{ ref('orders_snapshot') }}" in referrer.new_content
+
 
 class TestRemoval:
+    @pytest.mark.parametrize("column", ["order_id", "amount"])
+    def test_remove_scaffolded_column_edits_its_cte_projection(
+        self, project: Path, column: str
+    ):
+        original = (
+            "with renamed as (\n"
+            "    select\n"
+            "        order_id,\n"
+            "        customer_id,\n"
+            "        amount\n"
+            "    from {{ source('raw', 'orders') }}\n"
+            ")\n"
+            "select * from renamed\n"
+        )
+        _write(project / "models/staging/stg_orders.sql", original)
+        schema_path = project / "models/staging/schema.yml"
+        _write(schema_path, schema_path.read_text() + "      - name: amount\n")
+        for name in ("int_orders", "mart_a", "mart_b"):
+            _write(
+                project / f"models/marts/{name}.sql",
+                "select customer_id from {{ ref('stg_orders') }}\n",
+            )
+
+        result = _propagate(project, "column", f"stg_orders.{column}")
+        sql = next(e for e in result.edits if e.path.endswith("stg_orders.sql"))
+        assert sql.new_content is not None
+        if column == "order_id":
+            expected = original.replace("        order_id,\n", "")
+        else:
+            expected = original.replace(
+                "        customer_id,\n        amount\n", "        customer_id\n"
+            )
+        assert sql.new_content == expected
+        assert not any("carries the column through" in note for note in result.notes)
+        schema = next(e for e in result.edits if e.path.endswith("schema.yml"))
+        assert schema.new_content is not None
+        assert f"- name: {column}" not in schema.new_content
+
+    def test_remove_scaffolded_column_refuses_other_reads(self, project: Path):
+        _write(
+            project / "models/staging/stg_orders.sql",
+            "with renamed as (\n"
+            "    select order_id, customer_id, amount\n"
+            "    from {{ source('raw', 'orders') }}\n"
+            ")\n"
+            "select * from renamed where order_id > 0\n",
+        )
+        with pytest.raises(
+            PropagationRefusedError, match="read by hand-written logic"
+        ) as exc:
+            _propagate(project, "column", "stg_orders.order_id")
+        assert "where clause" in str(exc.value)
+
     def test_a_surviving_read_refuses_and_names_it(self, project: Path):
         """dex removes a declaration and will not invent what a read becomes.
 
@@ -314,6 +515,43 @@ class TestRemoval:
         assert "order_id" not in sql.new_content
         assert "customer_id" in sql.new_content
 
+    def test_a_removed_yml_entry_takes_its_own_comment_and_not_a_header(
+        self, project: Path
+    ):
+        """The comment directly above an entry is about it; one set apart is not."""
+
+        _write(
+            project / "models/staging/schema.yml",
+            "version: 2\n"
+            "models:\n"
+            "  - name: stg_orders\n"
+            "    columns:\n"
+            "      # keys\n"
+            "\n"
+            "      # the natural key, reused by the legacy system\n"
+            "      - name: order_id\n"
+            "        tests:\n          - unique\n"
+            "      - name: amount\n",
+        )
+        for name in ("int_orders", "mart_a", "mart_b"):
+            _write(
+                project / f"models/marts/{name}.sql",
+                "select\n    amount\nfrom {{ ref('stg_orders') }}\n",
+            )
+
+        result = _propagate(project, "column", "stg_orders.order_id")
+
+        schema = next(e for e in result.edits if e.path.endswith("schema.yml"))
+        assert schema.new_content == (
+            "version: 2\n"
+            "models:\n"
+            "  - name: stg_orders\n"
+            "    columns:\n"
+            "      # keys\n"
+            "\n"
+            "      - name: amount\n"
+        ), schema.new_content
+
 
 class TestCommandSurface:
     def test_the_command_stores_a_plan_and_reports_the_sites(
@@ -359,3 +597,224 @@ class TestCommandSurface:
         assert rc != 0
         assert payload["status"] == "error"
         assert "stg_orders.order_id" in json.dumps(payload["errors"])
+
+
+class TestPythonAndYamlSnapshotReaders:
+    """Regression for #657: rename/remove honor readers references already finds."""
+
+    def test_rename_rewrites_a_yaml_snapshot_relation(self, project: Path):
+        _write(
+            project / "snapshots/snapshots.yml",
+            "snapshots:\n  - name: orders_snapshot\n    relation: ref('stg_orders')\n",
+        )
+
+        result = _propagate(project, "model", "stg_orders", "stg_order_events")
+
+        yml = next(e for e in result.edits if e.path == "snapshots/snapshots.yml")
+        assert "ref('stg_order_events')" in yml.new_content
+        assert "ref('stg_orders')" not in yml.new_content
+        assert result.sites.get("yaml_snapshot_relation") == 1
+
+    def test_remove_refuses_a_surviving_yaml_snapshot_relation(self, project: Path):
+        _write(project / "models/staging/stg_isolated.sql", "select 1 as id\n")
+        _write(
+            project / "snapshots/snapshots.yml",
+            "snapshots:\n"
+            "  - name: isolated_snapshot\n"
+            "    relation: ref('stg_isolated')\n",
+        )
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "model", "stg_isolated")
+
+        assert "snapshots/snapshots.yml" in str(exc.value)
+        assert "read(s) behind" in str(exc.value)
+
+    def test_remove_accepts_when_the_yaml_snapshot_reader_is_edited_away(
+        self, project: Path
+    ):
+        _write(project / "models/staging/stg_isolated.sql", "select 1 as id\n")
+        _write(
+            project / "snapshots/snapshots.yml",
+            "snapshots:\n"
+            "  - name: isolated_snapshot\n"
+            "    relation: ref('stg_isolated')\n",
+        )
+
+        result = _propagate(
+            project,
+            "model",
+            "stg_isolated",
+            extra_edits=[
+                PlanEdit(
+                    path="snapshots/snapshots.yml",
+                    new_content="snapshots:\n"
+                    "  - name: isolated_snapshot\n"
+                    "    relation: ref('stg_orders')\n",
+                    kind=EditKind.SCHEMA_YML,
+                )
+            ],
+        )
+
+        paths = {edit.path for edit in result.edits}
+        assert "models/staging/stg_isolated.sql" in paths
+        assert "snapshots/snapshots.yml" in paths
+
+    def test_rename_refuses_a_surviving_python_ref(self, project: Path):
+        _write(
+            project / "models/marts/py_orders.py",
+            'def model(dbt, session):\n    return dbt.ref("stg_orders")\n',
+        )
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "model", "stg_orders", "stg_order_events")
+
+        assert "py_orders.py" in str(exc.value)
+        assert "Python reader" in str(exc.value)
+
+    def test_rename_accepts_when_the_python_reader_is_updated(self, project: Path):
+        _write(
+            project / "models/marts/py_orders.py",
+            'def model(dbt, session):\n    return dbt.ref("stg_orders")\n',
+        )
+
+        result = _propagate(
+            project,
+            "model",
+            "stg_orders",
+            "stg_order_events",
+            extra_edits=[
+                PlanEdit(
+                    path="models/marts/py_orders.py",
+                    new_content="def model(dbt, session):\n"
+                    '    return dbt.ref("stg_order_events")\n',
+                    kind=EditKind.MODEL_SQL,
+                )
+            ],
+        )
+
+        paths = {edit.path for edit in result.edits}
+        assert "models/marts/py_orders.py" in paths
+        assert ("models/staging/stg_orders.sql", EditOp.DELETE) in {
+            (e.path, e.op) for e in result.edits
+        }
+
+    def test_remove_refuses_a_surviving_python_ref(self, project: Path):
+        _write(project / "models/staging/stg_isolated.sql", "select 1 as id\n")
+        _write(
+            project / "models/marts/py_isolated.py",
+            'def model(dbt, session):\n    return dbt.ref("stg_isolated")\n',
+        )
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "model", "stg_isolated")
+
+        assert "py_isolated.py" in str(exc.value)
+
+
+class TestYamlVarPropagation:
+    def test_var_rename_rewrites_yaml_var_calls(self, project: Path):
+        _write(
+            project / "dbt_project.yml",
+            'name: shop\nprofile: shop\nversion: "1.0"\n'
+            "models:\n  shop:\n"
+            "    +enabled: \"{{ var('using_department') }}\"\n"
+            "vars:\n  using_department: true\n",
+        )
+        _write(
+            project / "models/staging/schema.yml",
+            "version: 2\nmodels:\n  - name: stg_orders\n    config:\n"
+            "      enabled: \"{{ var('using_department') }}\"\n",
+        )
+        result = _propagate(project, "var", "using_department", "dept_enabled")
+        edits = {e.path: e.new_content for e in result.edits}
+        assert "dept_enabled: true" in edits["dbt_project.yml"]
+        assert "var('dept_enabled')" in edits["dbt_project.yml"]
+        assert "using_department" not in edits["dbt_project.yml"]
+        assert "var('dept_enabled')" in edits["models/staging/schema.yml"]
+        assert "using_department" not in edits["models/staging/schema.yml"]
+        assert result.sites["project_yml_var"] == 1
+        assert result.sites["var_call"] == 2
+
+    def test_plain_var_removal_refuses_when_yaml_readers_survive(self, project: Path):
+        _write(
+            project / "dbt_project.yml",
+            'name: shop\nprofile: shop\nversion: "1.0"\n'
+            "models:\n  shop:\n"
+            "    +enabled: \"{{ var('using_department') }}\"\n"
+            "vars:\n  using_department: true\n",
+        )
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "var", "using_department")
+        assert "dbt_project.yml" in str(exc.value)
+
+    def test_var_rename_refuses_when_yaml_contains_dynamic_var_read(
+        self, project: Path
+    ):
+        _write(
+            project / "dbt_project.yml",
+            'name: shop\nprofile: shop\nversion: "1.0"\n'
+            "models:\n  shop:\n"
+            '    +enabled: "{{ var(dynamic_flag) }}"\n'
+            "vars:\n  using_department: true\n",
+        )
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "var", "using_department", "dept_enabled")
+        assert "dynamic_flag" in str(exc.value) or "dbt_project.yml" in str(exc.value)
+
+    def test_var_rename_rewrites_yaml_scalar_with_hash_and_comment(self, project: Path):
+        _write(
+            project / "dbt_project.yml",
+            'name: shop\nprofile: shop\nversion: "1.0"\n'
+            "models:\n  shop:\n"
+            "    +schema: \"prefix#{{ var('using_department') }}\" # note\n"
+            "vars:\n  using_department: true\n",
+        )
+        result = _propagate(project, "var", "using_department", "dept_enabled")
+        edits = {e.path: e.new_content for e in result.edits}
+        assert "prefix#{{ var('dept_enabled') }}\" # note" in edits["dbt_project.yml"]
+        assert "using_department" not in edits["dbt_project.yml"]
+        assert result.sites["var_call"] == 1
+
+    def test_var_rename_rewrites_single_quoted_yaml_scalar_with_doubled_quotes(
+        self, project: Path
+    ):
+        _write(
+            project / "dbt_project.yml",
+            'name: shop\nprofile: shop\nversion: "1.0"\n'
+            "models:\n  shop:\n"
+            "    +schema: '{{ var(''using_department'') }}'\n"
+            "vars:\n  using_department: true\n",
+        )
+        result = _propagate(project, "var", "using_department", "dept_enabled")
+        edits = {e.path: e.new_content for e in result.edits}
+        assert "var(''dept_enabled'')" in edits["dbt_project.yml"]
+        assert "using_department" not in edits["dbt_project.yml"]
+        assert result.sites["var_call"] == 1
+
+
+class TestColumnParseLimit:
+    """A statement the column scan reads as an opaque command is a limit, in
+    whichever statement of the file it sits."""
+
+    @pytest.fixture
+    def opaque(self, project: Path) -> Path:
+        # The opaque statement comes second: the scan has to read every one.
+        _write(
+            project / "models/marts/mart_c.sql",
+            "select order_id from {{ ref('int_orders') }};\n"
+            "CREATE POLICY p ON t USING (owner_id = current_user)\n",
+        )
+        return project
+
+    def test_a_later_opaque_statement_is_a_column_parse_limit(self, opaque: Path):
+        from exmergo_dex_core.references import ReferenceIndex, column_parse_limit
+
+        index = ReferenceIndex(load(opaque), scan_packages=False)
+
+        assert "models/marts/mart_c.sql" in index.column_unread
+        assert column_parse_limit("models/marts/mart_c.sql") in index.limits
+
+    def test_a_column_rename_is_refused(self, opaque: Path):
+        with pytest.raises(PropagationRefusedError, match="cannot promise"):
+            _propagate(opaque, "column", "stg_orders.order_id", "order_key")

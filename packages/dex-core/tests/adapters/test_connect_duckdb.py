@@ -9,6 +9,8 @@ import pytest
 
 from exmergo_dex_core.adapters.duckdb import DuckDBAdapter, DuckDBReadOnlyError
 from exmergo_dex_core.connect import open_adapter
+from exmergo_dex_core.explore.profile import profile
+from exmergo_dex_core.explore.relationships import candidate_keys
 
 
 def test_capabilities_report_read_only(duckdb_file: Path):
@@ -20,6 +22,39 @@ def test_capabilities_report_read_only(duckdb_file: Path):
         assert caps["paradigm"] == "free_local"
         assert "engine_version" in caps
     finally:
+        adapter.close()
+
+
+class _RelationWithoutFetchone:
+    """A DuckDB 2.0 relation: it keeps no result, so it has no fetchone()."""
+
+    def __getattr__(self, name: str):
+        if name == "fetchone":
+            raise AttributeError("Relations no longer have fetchone()")
+        raise AttributeError(name)
+
+
+class _Duckdb2Connection:
+    """The locked 1.x connection with its sql() answering as 2.0 does (#797)."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def sql(self, _query: str):
+        return _RelationWithoutFetchone()
+
+    def __getattr__(self, name: str):
+        return getattr(self._real, name)
+
+
+def test_capabilities_do_not_fetch_from_a_relation(duckdb_file: Path):
+    adapter = DuckDBAdapter(duckdb_file)
+    real = adapter._conn
+    try:
+        adapter._conn = _Duckdb2Connection(real)
+        assert adapter.capabilities()["engine_version"]
+    finally:
+        adapter._conn = real
         adapter.close()
 
 
@@ -120,3 +155,135 @@ def test_list_namespace_objects_lists_one_schema(tmp_path):
     ]
     assert adapter.list_namespace_objects("not_there") == []
     adapter.close()
+
+
+def test_a_host_cap_gates_nothing_on_duckdb(duckdb_file: Path):
+    """#787: DuckDB bills nothing and carries no cost gate, so a host's cap is
+    reported on every result and never applied."""
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.engine import DexEngine
+
+    engine = DexEngine(
+        connector="duckdb",
+        path=str(duckdb_file),
+        config=DexConfig(connector="duckdb"),
+        session_ceiling_cap=1.0,
+    )
+    result = engine.inventory()
+    assert result.session_ceiling_cap == {
+        "value": 1.0,
+        "unit": None,
+        "source": "host",
+    }
+    assert getattr(engine._adapter(), "cost_gate", None) is None
+
+
+def test_duckdb_in_scope_matches_attached_database(duckdb_file: Path):
+    """#984: duckdb inspects the attached database file, so namespaces in that
+    database are within scope and other databases are not."""
+    adapter = DuckDBAdapter(duckdb_file)
+    try:
+        db = adapter._current_database()
+        assert adapter.in_scope(f"{db}.legacy") is True
+        assert adapter.in_scope("legacy") is True
+        assert adapter.in_scope("other_warehouse.legacy") is False
+    finally:
+        adapter.close()
+
+
+def test_profile_never_counts_a_nested_column_exactly(tmp_path: Path):
+    """DuckDB can count a nested column, but the profile skips the type, so it
+    reports nulls only and cannot read as a key (#1050)."""
+
+    duckdb = pytest.importorskip("duckdb")
+    path = tmp_path / "nested.duckdb"
+    conn = duckdb.connect(str(path))
+    conn.execute(
+        "CREATE TABLE t AS SELECT i AS amount, {'a': i} AS s, [i] AS l, "
+        "map([i], [i]) AS m FROM range(50) r(i)"
+    )
+    conn.close()
+    adapter = DuckDBAdapter(path)
+    try:
+        identifier = next(o.identifier for o in adapter.list_objects())
+        dataset = profile(adapter, [identifier])[0]
+    finally:
+        adapter.close()
+    columns = {c.name: c for c in dataset.columns}
+    for name in ("s", "l", "m"):
+        assert columns[name].null_fraction == 0.0
+        assert columns[name].distinct_count is None
+    assert candidate_keys(dataset) == [["amount"]]
+
+
+def test_duckdb_relations_with_dots_in_table_or_schema_name(tmp_path: Path):
+    """a table or schema name containing dots can be inventoried, profiled,
+    and queried."""
+    duckdb = pytest.importorskip("duckdb")
+    from exmergo_dex_core.config import DexConfig, DuckDBTarget
+    from exmergo_dex_core.engine import DexEngine
+
+    path = tmp_path / "dots.duckdb"
+    conn = duckdb.connect(str(path))
+    conn.execute('CREATE SCHEMA "x.y"')
+    conn.execute('CREATE TABLE "x.y".t (id INTEGER, val VARCHAR)')
+    conn.execute("INSERT INTO \"x.y\".t VALUES (1, 'hello'), (2, 'world')")
+    conn.execute('CREATE TABLE main."a.b" (id INTEGER, amount DOUBLE)')
+    conn.execute('INSERT INTO main."a.b" VALUES (10, 3.14), (20, 6.28)')
+    conn.close()
+
+    adapter = DuckDBAdapter(path)
+    try:
+        objs = adapter.list_objects()
+        by_ident = {o.identifier: o for o in objs}
+        db = adapter._current_database()
+
+        ab_ident = f"{db}.main.a.b"
+        xy_ident = f"{db}.x.y.t"
+        assert ab_ident in by_ident
+        assert xy_ident in by_ident
+
+        assert by_ident[ab_ident].schema == "main"
+        assert by_ident[ab_ident].name == "a.b"
+        assert by_ident[ab_ident].database == db
+
+        assert by_ident[xy_ident].schema == "x.y"
+        assert by_ident[xy_ident].name == "t"
+        assert by_ident[xy_ident].database == db
+
+        meta_ab, cols_ab = adapter.table_metadata(ab_ident)
+        assert meta_ab.schema == "main"
+        assert meta_ab.name == "a.b"
+        assert meta_ab.row_count == 2
+        assert [c.name for c in cols_ab] == ["id", "amount"]
+
+        meta_xy, cols_xy = adapter.table_metadata(xy_ident)
+        assert meta_xy.schema == "x.y"
+        assert meta_xy.name == "t"
+        assert meta_xy.row_count == 2
+        assert [c.name for c in cols_xy] == ["id", "val"]
+
+        assert adapter.exact_distinct_counts(ab_ident, ["id"]) == {"id": 2}
+        assert adapter.exact_distinct_counts(xy_ident, ["val"]) == {"val": 2}
+
+        combos_ab = adapter.distinct_combination_counts(ab_ident, [["id", "amount"]])
+        assert combos_ab == {("id", "amount"): 2}
+
+        datasets = profile(adapter, [ab_ident, xy_ident])
+        assert len(datasets) == 2
+        dataset_by_ident = {d.identifier: d for d in datasets}
+        assert dataset_by_ident[ab_ident].row_count == 2
+        assert dataset_by_ident[xy_ident].row_count == 2
+    finally:
+        adapter.close()
+
+    cfg = DexConfig(connector="duckdb", duckdb=DuckDBTarget(path=str(path)))
+    engine = DexEngine(connector="duckdb", path=str(path), config=cfg)
+    res_xy = engine.query('SELECT * FROM "x.y".t ORDER BY id')
+    assert res_xy.columns == ["id", "val"]
+    assert res_xy.cells == [[1, "hello"], [2, "world"]]
+
+    res_ab = engine.query('SELECT * FROM main."a.b" ORDER BY id')
+    assert res_ab.columns == ["id", "amount"]
+    assert res_ab.cells == [[10, 3.14], [20, 6.28]]

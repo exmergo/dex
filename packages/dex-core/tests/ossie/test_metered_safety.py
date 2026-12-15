@@ -32,37 +32,36 @@ MB = 1024 * 1024
 #: shared dimension pays the scan once per edge that joins it.
 DOCUMENT = """
 version: "0.2.0.dev0"
-semantic_model:
-  - name: shop
-    datasets:
-      - name: orders
-        source: test-proj.shop.customers
-        primary_key: [id]
-        fields:
-          - name: id
-            expression:
-              dialects: [{dialect: BIGQUERY, expression: id}]
-          - name: email
-            expression:
-              dialects: [{dialect: BIGQUERY, expression: email}]
-      - name: events
-        source: test-proj.shop.events
-        primary_key: [id]
-        fields:
-          - name: id
-            expression:
-              dialects: [{dialect: BIGQUERY, expression: id}]
-    relationships:
-      - name: events_to_orders
-        from: events
-        to: orders
-        from_columns: [id]
-        to_columns: [id]
-      - name: orders_to_orders
-        from: orders
-        to: orders
-        from_columns: [id]
-        to_columns: [id]
+name: shop
+datasets:
+  - name: orders
+    source: test-proj.shop.customers
+    primary_key: [id]
+    fields:
+      - name: id
+        expression:
+          dialects: [{dialect: BIGQUERY, expression: id}]
+      - name: email
+        expression:
+          dialects: [{dialect: BIGQUERY, expression: email}]
+  - name: events
+    source: test-proj.shop.events
+    primary_key: [id]
+    fields:
+      - name: id
+        expression:
+          dialects: [{dialect: BIGQUERY, expression: id}]
+relationships:
+  - name: events_to_orders
+    from: events
+    to: orders
+    from_columns: [id]
+    to_columns: [id]
+  - name: orders_to_orders
+    from: orders
+    to: orders
+    from_columns: [id]
+    to_columns: [id]
 """
 
 
@@ -368,7 +367,7 @@ def test_cached_authoring_validation_runs_no_warehouse_query(
     write, which is a different command than the one the caller ran.
     """
 
-    from exmergo_dex_core.transform.native_semantic import semantic_ossie
+    from exmergo_dex_core.transform.native_semantic import semantic_native
     from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
     content = (tmp_path / "layer.ossie.yaml").read_text(encoding="utf-8")
@@ -380,6 +379,6 @@ def test_cached_authoring_validation_runs_no_warehouse_query(
 
     with ossie_bq() as engine:
         fake_bq_client.query_calls.clear()
-        semantic_ossie(engine, "revise the layer", [edit], mode="plan")
+        semantic_native(engine, "ossie", "revise the layer", [edit], mode="plan")
 
     assert fake_bq_client.query_calls == []

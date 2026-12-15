@@ -77,17 +77,83 @@ EXECUTABLE_SIGNALS = frozenset(
         "jinja_expression",
         "python_model",
         "sql_statement",
+        # A dependency declaration: `dbt deps` fetches whatever it names and the
+        # next build runs that package's macros and materializations. The
+        # source type is in the name, so a host can choose to admit, say, a hub
+        # package pinned to an exact version.
+        "dependency_hub",
+        "dependency_git",
+        "dependency_local",
+        "dependency_tarball",
+        "dependency_private",
+        "dependency",
+        # A Dagster component file read by allowlist (#1721): a `type:` that is
+        # not Dex's component or Dagster's dbt component names a Python class
+        # the code location imports and runs; a template the shared rule
+        # refuses renders code or a variable; `post_processing` or
+        # `template_vars_module` applies or imports something beside it.
+        "component_type",
+        "component_template",
+        "component_file_key",
     }
 )
 
-AUTHORITY_SIGNALS = frozenset({"grants", "external_location"})
+AUTHORITY_SIGNALS = frozenset(
+    {
+        "grants",
+        "external_location",
+        # dbt_project.yml keys that change which code runs (`dispatch` reroutes
+        # macro resolution to another package) or how dbt behaves project-wide.
+        "dispatch",
+        "flags",
+        # A profiles.yml target: the adapter, role and credentials a build
+        # connects as.
+        "profile",
+        # A .dex/config.yml key that changes what dex's own guards allow.
+        "dex_config",
+        # A read of the dbt child's environment, which is the agent's.
+        "env_var",
+    }
+)
+
+#: Signals that leave the verdict unknown: dex can see that the content depends
+#: on something but not on what, so neither declarative nor a weaker class is a
+#: claim it can make.
+UNKNOWN_SIGNALS = frozenset({"env_var_computed", "alias_expansion"})
 
 #: Jinja callees that name something the project already declares, rather than
 #: running code of the repository's choosing. `doc` is here because a
 #: `{{ doc('...') }}` in a description is the single most common jinja call in a
 #: schema.yml and flagging it would make the signal useless.
 _DECLARATIVE_CALLEES = frozenset(
-    {"ref", "source", "var", "config", "this", "target", "doc", "env_var"}
+    {"ref", "source", "var", "config", "this", "target", "doc"}
+)
+
+#: Hub, git, local, tarball and private package sources, keyed by the field
+#: that names each in a packages.yml or dependencies.yml entry.
+_DEPENDENCY_SOURCES = {
+    "package": "dependency_hub",
+    "git": "dependency_git",
+    "local": "dependency_local",
+    "tarball": "dependency_tarball",
+    "private": "dependency_private",
+}
+
+#: Top-level dbt_project.yml keys that carry authority rather than declare.
+_PROJECT_AUTHORITY_KEYS = ("dispatch", "flags")
+
+#: Top-level .dex/config.yml keys that change what dex reads, connects to, or
+#: allows: the budget and guards, the payload limits, the PII and blob
+#: clearances, on-demand profiling, the connector, and the semantic host.
+_DEX_CONFIG_AUTHORITY_KEYS = (
+    "budget",
+    "guards",
+    "query",
+    "pii_overrides",
+    "blob_overrides",
+    "auto_profile",
+    "connector",
+    "semantic",
 )
 
 #: Config keys that schedule execution, and the class each implies. Both the
@@ -146,6 +212,19 @@ class ArtifactClassification(BaseModel):
     signals: list[ArtifactSignal] = Field(default_factory=list)
     basis: str = "content"
     parsed: bool = False
+
+    def __getitem__(self, key: str) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in type(self).model_fields
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        return default
 
     def data(self) -> dict[str, Any]:
         return {
@@ -228,6 +307,21 @@ def _jinja_signals(
                         detail=f"{call.callee}({token})" if token else call.callee,
                     )
                 )
+            elif call.callee == "env_var":
+                # dbt renders jinja in YAML too, so this reads the dbt child's
+                # environment into whatever the content renders into. The
+                # variable is named, never its value; a computed name cannot be
+                # named at all, so the verdict cannot be either.
+                name = call.args[0] if call.args else None
+                signals.append(
+                    ArtifactSignal(signal="env_var", where=where, detail=name)
+                    if name
+                    else ArtifactSignal(
+                        signal="env_var_computed",
+                        where=where,
+                        detail="variable name is not a literal",
+                    )
+                )
             elif call.callee not in _DECLARATIVE_CALLEES:
                 signals.append(
                     ArtifactSignal(signal="macro_call", where=where, detail=call.callee)
@@ -282,6 +376,124 @@ def _walk_yaml(node: Any, path: str, signals: list[ArtifactSignal]) -> None:
             signals.append(ArtifactSignal(signal="run_operation", where=path))
 
 
+def _document_signals(document: Any, signals: list[ArtifactSignal]) -> None:
+    """Signals a document carries by its shape rather than by any one key.
+
+    Read from the content, never the path: a dependency list, a profile, and a
+    dex config are recognizable from what they hold, and a host classifying an
+    edit before it lands cannot trust the filename to say which file it is.
+    """
+
+    if not isinstance(document, dict):
+        return
+
+    entries = document.get("packages")
+    if isinstance(entries, list):
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            where = f"packages[{i}]"
+            source = next((k for k in _DEPENDENCY_SOURCES if k in entry), None)
+            if source is None:
+                signals.append(ArtifactSignal(signal="dependency", where=where))
+                continue
+            detail = None
+            if source == "package":
+                # The package and its pin are the facts a host's policy turns
+                # on. A git URL is not echoed: it can carry a token.
+                version = entry.get("version")
+                if isinstance(version, list):
+                    version = ",".join(str(v) for v in version)
+                detail = (
+                    f"{entry.get('package')}@{version}"
+                    if version
+                    else (str(entry.get("package")))
+                )
+            signals.append(
+                ArtifactSignal(
+                    signal=_DEPENDENCY_SOURCES[source],
+                    where=f"{where}.{source}",
+                    detail=detail,
+                )
+            )
+
+    signals.extend(
+        ArtifactSignal(signal=key, where=key)
+        for key in _PROJECT_AUTHORITY_KEYS
+        if key in document
+    )
+
+    for key, value in document.items():
+        if isinstance(value, dict) and isinstance(value.get("outputs"), dict):
+            signals.append(
+                ArtifactSignal(signal="profile", where=f"{key}.outputs", detail=key)
+            )
+
+    signals.extend(
+        ArtifactSignal(signal="dex_config", where=key, detail=key)
+        for key in _DEX_CONFIG_AUTHORITY_KEYS
+        if key in document
+    )
+
+
+def _is_component_file(document: Any) -> bool:
+    """A Dagster component file, read by its shape: a mapping with a
+    ``type``, which is all Dagster needs to load one (``attributes`` is
+    optional). Read from the content, as every shape here is, never from the
+    ``defs.yaml`` filename."""
+
+    return isinstance(document, dict) and "type" in document
+
+
+def _component_signals(document: dict[str, Any], signals: list[ArtifactSignal]) -> None:
+    """A component file read by allowlist, not by detection (#1721).
+
+    The rule is :mod:`exmergo_dex_core.orchestration_templates`, the one the
+    Dex component refuses to load by, so the two never disagree: a ``type``
+    outside the allowlist, a refused top-level key, and each template the rule
+    refuses is executable. The rest of the document is then read as any YAML
+    is, with the allowed templates taken out, so a hook or a grant inside it
+    still counts, and an allowed template decides nothing.
+    """
+
+    from ..orchestration_templates import (
+        ALLOWED_COMPONENT_TYPES,
+        component_file_problems,
+        without_allowed_templates,
+    )
+
+    component_type = document["type"]
+    if not isinstance(component_type, str) or (
+        component_type not in ALLOWED_COMPONENT_TYPES
+    ):
+        signals.append(
+            ArtifactSignal(
+                signal="component_type",
+                where="type",
+                detail=component_type
+                if isinstance(component_type, str)
+                else "not a class name",
+            )
+        )
+    for problem in component_file_problems(document):
+        if problem.code == "file_key":
+            signals.append(
+                ArtifactSignal(signal="component_file_key", where=problem.where)
+            )
+        else:
+            signals.append(
+                ArtifactSignal(
+                    signal="component_template",
+                    where=f"attributes.{problem.where}",
+                    detail=problem.code,
+                )
+            )
+    stripped = dict(document)
+    stripped["attributes"] = without_allowed_templates(document.get("attributes"))
+    _document_signals(stripped, signals)
+    _walk_yaml(stripped, "", signals)
+
+
 def _looks_like_delimited_data(content: str) -> bool:
     """A header row and at least one body row, every row the same width.
 
@@ -323,18 +535,60 @@ def classify_content(
     if _PYTHON_MODEL.search(content):
         signals.append(ArtifactSignal(signal="python_model", where="content"))
 
-    document: Any = None
+    from ..orchestration_templates import load_documents
+
+    loaded: list[tuple[Any, Any]] = []
     try:
-        document = yaml.safe_load(content)
+        # Every document: Dagster's loader reads each document of a component
+        # file as a component of its own (#1721), so the verdict is the
+        # strongest any of them reaches. Bounded before anything is built, so
+        # a chain of merge keys or a deep nest costs no more than the check.
+        loaded = load_documents(content)
         parsed = True
     except yaml.YAMLError:
         parsed = False
 
-    if parsed and isinstance(document, (dict, list)):
-        _walk_yaml(document, "", signals)
-        return _verdict(
-            path, signals, basis, parsed=True, default=ArtifactClass.DECLARATIVE
-        )
+    if parsed and any(
+        isinstance(document, (dict, list)) or unbounded is not None
+        for document, unbounded in loaded
+    ):
+        several = len(loaded) > 1
+        # A document dex cannot walk (an empty one, a scalar, one past the
+        # expansion bounds) leaves the verdict unknown unless another document
+        # settles it: what was read is still read, and what was not is not
+        # called declarative.
+        default = ArtifactClass.DECLARATIVE
+        for index, (document, unbounded) in enumerate(loaded):
+            where = f"document {index + 1}" if several else "content"
+            if unbounded is not None:
+                # This document is not walked: a few doubled aliases nested a
+                # few dozen deep expand to billions of values, and walking them
+                # is the attack. The documents after it still are.
+                signal = (
+                    "component_template"
+                    if _is_component_file(document)
+                    else "alias_expansion"
+                )
+                signals.append(
+                    ArtifactSignal(signal=signal, where=where, detail=unbounded.code)
+                )
+                default = ArtifactClass.UNKNOWN
+                continue
+            found: list[ArtifactSignal] = []
+            if _is_component_file(document):
+                _component_signals(document, found)
+            else:
+                if not isinstance(document, (dict, list)):
+                    default = ArtifactClass.UNKNOWN
+                _document_signals(document, found)
+                _walk_yaml(document, "", found)
+            signals.extend(
+                s.model_copy(update={"where": f"document {index + 1}: {s.where}"})
+                if several
+                else s
+                for s in found
+            )
+        return _verdict(path, signals, basis, parsed=True, default=default)
 
     # Not a declaration. Everything below reads the raw text, because a YAML
     # scalar and a parse failure are the same situation here: whatever this is,
@@ -372,16 +626,21 @@ def _verdict(
     parsed: bool,
     default: ArtifactClass,
 ) -> ArtifactClassification:
-    """Execution outranks authority; both outrank the default.
+    """Execution outranks an unknown, which outranks authority; all three
+    outrank the default.
 
     A document that both runs something and grants something is executable, and
     the grant stays in ``signals``. Reporting the weaker of two true findings as
-    the verdict would understate what applying the change does.
+    the verdict would understate what applying the change does. An unknown sits
+    above authority because dex cannot rule out that the part it could not read
+    is the stronger finding.
     """
 
     names = {s.signal for s in signals}
     if names & EXECUTABLE_SIGNALS:
         artifact_class = ArtifactClass.EXECUTABLE
+    elif names & UNKNOWN_SIGNALS:
+        artifact_class = ArtifactClass.UNKNOWN
     elif names & AUTHORITY_SIGNALS:
         artifact_class = ArtifactClass.AUTHORITY_BEARING
     else:

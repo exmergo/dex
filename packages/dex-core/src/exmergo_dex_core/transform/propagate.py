@@ -35,9 +35,18 @@ from dataclasses import dataclass, field
 from io import StringIO
 from typing import TYPE_CHECKING, Any
 
-from ..dbt_project import DbtProjectView, EditOp, node_files, node_name, path_family
+from .. import model_versions as mv
+from ..dbt_project import (
+    DbtProjectView,
+    EditOp,
+    mask_yaml_comments,
+    node_files,
+    node_name,
+    path_family,
+)
 from ..errors import RequestError
-from ..references import KINDS, ReferenceIndex
+from ..references import KINDS, ReferenceIndex, column_parse_limit
+from ..yaml_spans import with_leading_comments
 from .plans import EditKind, PlanEdit
 from .rewrite import (
     RewriteError,
@@ -45,7 +54,9 @@ from .rewrite import (
     narrow_quotes,
     rename_column_in_sql,
     splice,
+    stop_inheriting_column,
     unproject_column_in_sql,
+    version_list_removals,
     yaml_blocks,
     yaml_names,
 )
@@ -109,6 +120,8 @@ def propagate(
     new: str | None = None,
     *,
     extra_edits: list[PlanEdit] | None = None,
+    retirement: bool = False,
+    scoped: bool = False,
 ) -> Propagation:
     """Every edit a rename (``new`` given) or a removal (``new`` omitted) needs.
 
@@ -121,6 +134,11 @@ def propagate(
     caller who has already decided what each read should become passes those
     edits here and the whole change is checked as one project state. Without them
     the refusal would be unavoidable for every var a project actually reads.
+
+    ``scoped`` is a retirement whose contract says ``scope: authored`` (#1086):
+    the reasons the scan is incomplete, and dynamic var reads, are reported by
+    the caller rather than refused here. Every literal read the scan did find
+    is still refused while it survives.
     """
 
     if kind not in (RENAMEABLE if new is not None else REMOVABLE):
@@ -136,19 +154,32 @@ def propagate(
             )
         )
     index = ReferenceIndex(view)
-    _refuse_incomplete(index, kind, old)
-    owner, column = _resolve_target(index, kind, old)
+    verb = "rename" if new is not None else "remove"
+    if not scoped:
+        _refuse_incomplete(index, kind, old, verb=verb, retirement=retirement)
+    scope = _resolve_target(index, kind, old)
+    column = scope.column
     # Compared against the *bare* name for a column, since `old` carries the
     # model that scopes it and `new` never does: `stg_orders.order_id` renamed to
     # `order_id` is a no-op that these two strings do not look equal.
     if new is not None and new == (column if column is not None else old):
         raise PropagationRefusedError(f"'{new}' is already its name; nothing to do")
 
-    builder = _Builder(view, project_dir, index, kind, old, new, owner, column)
-    builder.run()
+    builder = _Builder(view, project_dir, index, kind, old, new, scope)
+    pins = index.version_pin_limits(builder.in_scope)
+    if pins and not scoped:
+        raise PropagationRefusedError(
+            f"dex cannot promise it found every use of '{old}': {'; '.join(pins)}. "
+            "Rewrite each to pin a literal version, then re-run"
+        )
+    builder.run(allow_nothing=retirement)
     edits = builder.edits() + list(extra_edits or [])
+    if retirement:
+        _refuse_local_dynamic_reads(view, old, edits, scoped=scoped)
     if new is None:
         _refuse_surviving_reads(view, kind, old, edits)
+    else:
+        _refuse_surviving_python_readers(view, kind, old, edits)
     verb = "rename" if new is not None else "remove"
     target = f"{kind} {old}" + (f" to {new}" if new else "")
     return Propagation(
@@ -171,7 +202,64 @@ _READING_FORMS = {
     "macro": ("macro_call", "yaml_test_ref"),
     "source": ("source_call", "semantic_model_ref", "yaml_relationship_to"),
 }
-_NODE_READING_FORMS = ("ref_call", "semantic_model_ref", "yaml_relationship_to")
+_NODE_READING_FORMS = (
+    "ref_call",
+    "semantic_model_ref",
+    "yaml_relationship_to",
+    "python_ref",
+    "python_source",
+    "yaml_snapshot_relation",
+)
+
+
+def _project_after_edits(view: DbtProjectView, edits: list[PlanEdit]) -> DbtProjectView:
+    """Project state after ``edits``, including Python models from disk.
+
+    ``load()`` leaves ``.py`` out of ``view.files``. Rename/remove guards need
+    those files in the overlay so :class:`~..references.ReferenceIndex` can
+    honor in-memory deletes and rewrites instead of re-reading the on-disk file.
+    """
+
+    from pathlib import Path as _Path
+
+    from ..dbt_project import SourceFile, content_hash
+
+    # An orchestration file is not in the dbt project (#1721): its path is read
+    # from the repository root, so a schedule at `models/dex_schedule.yml`
+    # beside a dbt project in `analytics/` would otherwise read as a properties
+    # file of that project, and a delete of it would drop that project's file.
+    edits = [edit for edit in edits if edit.kind is not EditKind.ORCHESTRATION_YML]
+    deleted = {edit.path for edit in edits if edit.op is EditOp.DELETE}
+    surviving: dict[str, str] = {}
+    root = _Path(view.root)
+    for model_path in view.model_paths:
+        base = root / model_path
+        if not base.is_dir():
+            continue
+        for python in base.rglob("*.py"):
+            rel = python.relative_to(root).as_posix()
+            if rel in deleted:
+                continue
+            try:
+                surviving[rel] = python.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+    for path, source in view.files.items():
+        if path not in deleted:
+            surviving[path] = source.content
+    for edit in edits:
+        if edit.op is EditOp.UPSERT and edit.new_content is not None:
+            surviving[edit.path] = edit.new_content
+    return view.model_copy(
+        update={
+            "files": {
+                path: SourceFile(
+                    path=path, content=content, sha256=content_hash(content)
+                )
+                for path, content in surviving.items()
+            }
+        }
+    )
 
 
 def _refuse_surviving_reads(
@@ -186,31 +274,13 @@ def _refuse_surviving_reads(
     at.
     """
 
-    from ..dbt_project import SourceFile, content_hash
-
-    deleted = {edit.path for edit in edits if edit.op is EditOp.DELETE}
-    surviving = {
-        path: source.content
-        for path, source in view.files.items()
-        if path not in deleted
-    }
-    for edit in edits:
-        if edit.op is EditOp.UPSERT and edit.new_content is not None:
-            surviving[edit.path] = edit.new_content
-
-    after = view.model_copy(
-        update={
-            "files": {
-                path: SourceFile(
-                    path=path, content=content, sha256=content_hash(content)
-                )
-                for path, content in surviving.items()
-            }
-        }
-    )
+    after = _project_after_edits(view, edits)
     index = ReferenceIndex(after, scan_packages=False)
     forms = _READING_FORMS.get(kind, _NODE_READING_FORMS)
-    hits, _limits = index.references_to(name, kind)
+    kinds = _FILE_NODES if kind in _FILE_NODES else (kind,)
+    hits = [
+        hit for candidate in kinds for hit in index.references_to(name, candidate)[0]
+    ]
     where = sorted(
         f"{hit.path}:{hit.line}"
         for hit in hits
@@ -228,7 +298,85 @@ def _refuse_surviving_reads(
     )
 
 
-def _refuse_incomplete(index: ReferenceIndex, kind: str, name: str) -> None:
+#: Appended to the refusals a scoped retirement reports instead (#1086).
+_SCOPED_HINT = (
+    '. If the scan cannot be finished, add `"scope": "authored"` to the '
+    "retirement contract: Dex then checks the outputs and metrics the contract "
+    "names and reports reference discovery as unchecked, never as complete"
+)
+
+
+def _refuse_local_dynamic_reads(
+    view: DbtProjectView, name: str, edits: list[PlanEdit], *, scoped: bool = False
+) -> None:
+    """Refuse a retirement while this project may still read the flag (#858).
+
+    Judged on the project *after* the plan, so the repair this names can be made
+    in the same payload. A package's dynamic read is outside the owner's scope
+    and is reported instead. A read in YAML is checked here too, since the index
+    records no var form there.
+    """
+
+    from .retirement import yaml_reads
+
+    after = _project_after_edits(view, edits)
+    index = ReferenceIndex(after, scan_packages=False)
+    dynamic = [f"{ref.path}:{ref.line}" for ref in index.indeterminate_for("var")]
+    if dynamic and not scoped:
+        raise PropagationRefusedError(
+            f"{len(dynamic)} var read(s) in this project name no literal variable, "
+            f"so any of them may read '{name}': {', '.join(sorted(dynamic))}. Dex "
+            "will not guess. In this payload, rewrite each to name its variable "
+            "directly, or remove it, and re-run" + _SCOPED_HINT
+        )
+    written = yaml_reads({p: s.content for p, s in after.files.items()}, name)
+    if written:
+        raise PropagationRefusedError(
+            f"'{name}' is still read in YAML at {', '.join(written)}. Dex will not "
+            "invent what that setting should become: edit it in this payload"
+        )
+
+
+def _refuse_surviving_python_readers(
+    view: DbtProjectView, kind: str, name: str, edits: list[PlanEdit]
+) -> None:
+    """Refuse a rename that would leave a Python reader on the old name.
+
+    dex does not rewrite Python models. A rename that moves the SQL and YAML
+    side and leaves ``dbt.ref(...)`` / ``dbt.source(...)`` behind is the partial
+    change #657 documents; the caller must update or remove those readers in the
+    same plan (``--edits-file``) before the rename can proceed.
+    """
+
+    after = _project_after_edits(view, edits)
+    index = ReferenceIndex(after, scan_packages=False)
+    kinds = _FILE_NODES if kind in _FILE_NODES else (kind,)
+    forms = ("python_ref", "python_source")
+    hits = [
+        hit
+        for candidate in kinds
+        for hit in index.references_to(name, candidate)[0]
+        if hit.form in forms
+    ]
+    if not hits:
+        return
+    where = sorted(f"{hit.path}:{hit.line}" for hit in hits)
+    raise PropagationRefusedError(
+        f"renaming the {kind} '{name}' would leave {len(where)} Python "
+        f"reader(s) on the old name: {', '.join(where)}. dex does not rewrite "
+        "Python models; update or remove those calls (for example with "
+        "--edits-file) and re-run"
+    )
+
+
+def _refuse_incomplete(
+    index: ReferenceIndex,
+    kind: str,
+    name: str,
+    *,
+    verb: str = "rename",
+    retirement: bool = False,
+) -> None:
     """Refuse while any reason to doubt the reference report is still standing.
 
     Each of these is a way the report can be short of complete, and acting on a
@@ -237,14 +385,38 @@ def _refuse_incomplete(index: ReferenceIndex, kind: str, name: str) -> None:
     than about whichever file dex happened to reach first.
     """
 
-    if index.limits:
+    unread_yaml = [path for path in index.unread if path.endswith((".yml", ".yaml"))]
+    if unread_yaml:
         raise PropagationRefusedError(
             "dex cannot promise it found every use of "
-            f"'{name}': {'; '.join(index.limits)}. Resolve that first, because a "
-            "rename applied to most of a project still compiles"
+            f"'{name}': YAML could not be parsed in {', '.join(unread_yaml)}. "
+            "Resolve that first, because a partial rewrite can still compile"
+            + (_SCOPED_HINT if retirement else "")
         )
 
-    unresolved = index.indeterminate_for(kind)
+    _, query_limits = index.references_to(
+        name.rpartition(".")[2] if kind == "column" else name, kind
+    )
+    limits = list(dict.fromkeys([*index.limits, *query_limits]))
+    if retirement and kind == "var":
+        # A var read is found by the Jinja scan, which read every one of these
+        # files; a column-parse limit bounds only the column reads the
+        # retirement checks itself, from compiled SQL, and reports as partial
+        # where it cannot (#1172). Every other limit still refuses.
+        column = {column_parse_limit(path) for path in index.column_unread}
+        limits = [limit for limit in limits if limit not in column]
+    if limits:
+        action = "a removal" if verb == "remove" else "a rename"
+        raise PropagationRefusedError(
+            "dex cannot promise it found every use of "
+            f"'{name}': {'; '.join(limits)}. Resolve that first, because {action} "
+            "applied to most of a project still compiles"
+            + (_SCOPED_HINT if retirement else "")
+        )
+
+    # A retirement judges these on the post-edit tree and keeps a package's out
+    # of its scope, so a repair in the same payload can satisfy it (#858).
+    unresolved = [] if retirement else index.indeterminate_for(kind)
     if unresolved:
         where = ", ".join(f"{ref.path}:{ref.line}" for ref in unresolved)
         raise PropagationRefusedError(
@@ -258,7 +430,7 @@ def _refuse_incomplete(index: ReferenceIndex, kind: str, name: str) -> None:
     definitions = index.definitions_of(name, kind)
     packaged = sorted({str(d.package) for d in definitions if d.package})
     local = [d for d in definitions if not d.package]
-    if packaged and local:
+    if packaged and local and not retirement:
         here = ", ".join(sorted({d.path for d in local}))
         raise PropagationRefusedError(
             f"'{name}' is defined both in this project ({here}) and in "
@@ -269,9 +441,23 @@ def _refuse_incomplete(index: ReferenceIndex, kind: str, name: str) -> None:
         )
 
 
-def _resolve_target(
-    index: ReferenceIndex, kind: str, name: str
-) -> tuple[str | None, str | None]:
+@dataclass
+class _Target:
+    """What a change is scoped to.
+
+    ``roots`` are the nodes that define the column: the model itself, or the
+    files that build the selected versions of a versioned model, whose base
+    name is no node (#1126). ``base`` names that versioned model.
+    """
+
+    owner: str | None = None
+    column: str | None = None
+    roots: set[str] = field(default_factory=set)
+    base: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def _resolve_target(index: ReferenceIndex, kind: str, name: str) -> _Target:
     """The node a change is scoped to, and the bare column where there is one.
 
     A column has to be addressed as ``model.column``. `transform references`
@@ -279,12 +465,15 @@ def _resolve_target(
     reading that list can see which hits are theirs. A rewrite cannot: renaming a
     bare ``id`` would rewrite every unrelated ``id`` in the project, and the
     result would compile.
+
+    A versioned model is addressed by its base name, which selects every version
+    that has the column, or by a version's label, ``dim_teams.v2.team_label``,
+    which selects that one (#1126).
     """
 
     if kind != "column":
-        return None, None
-    node, _, column = name.partition(".")
-    if not column:
+        return _Target()
+    if "." not in name:
         owners = sorted(
             {
                 reference.owner
@@ -298,12 +487,84 @@ def _resolve_target(
             f"column name anywhere in the project, and dex will not rewrite "
             f"every one of them. Try one of: {listed}"
         )
+    node, column = index.split_column(name)
+    selection = index.version_selection(node)
+    if selection is not None:
+        return _versioned_target(index, name, node, column, *selection)
     if index.node_kind(node) is None:
         raise PropagationRefusedError(
             f"'{node}' is not a model, seed or snapshot in this project, so dex "
             f"cannot scope '{name}' to its lineage"
         )
-    return node, column
+    return _Target(owner=node, column=column, roots={node})
+
+
+def _versioned_target(
+    index: ReferenceIndex,
+    name: str,
+    node: str,
+    column: str,
+    model: mv.VersionedModel,
+    labels: list[str],
+) -> _Target:
+    """The versions of ``model`` a change to ``column`` applies to.
+
+    A version that neither selects the column in its SQL nor declares it in its
+    YAML does not have it, so a change on the base name leaves that version and
+    its consumers alone, and a change naming that version is refused.
+    """
+
+    if not labels:
+        raise PropagationRefusedError(
+            f"'{model.base}' has no version '{node.partition('.')[2]}'; its "
+            f"versions are {', '.join(model.labels)}"
+        )
+    built = [label for label in labels if index.version_nodes([label])]
+    having = [label for label in built if _version_has(index, model, label, column)]
+    if not having:
+        which = (
+            f"'{labels[0]}' does not have"
+            if len(labels) == 1
+            else f"no version of '{model.base}' ({', '.join(labels)}) has"
+        )
+        raise PropagationRefusedError(
+            f"{which} a column '{column}': no version file selects it and no "
+            f"`versions:` entry declares it, so there is nothing to change for "
+            f"'{name}'"
+        )
+    notes = [
+        f"'{label}' has no column '{column}', so it and the models that read it "
+        "were left alone"
+        for label in labels
+        if label not in having
+    ]
+    return _Target(
+        owner=node,
+        column=column,
+        roots=index.version_nodes(having),
+        base=model.base,
+        notes=notes,
+    )
+
+
+def _version_has(
+    index: ReferenceIndex, model: mv.VersionedModel, label: str, column: str
+) -> bool:
+    """Whether version ``label`` has ``column``: its file selects it, or the
+    entry dbt builds it from declares it."""
+
+    nodes = index.version_nodes([label])
+    if any(
+        hit.form == "select_column" and hit.owner in nodes
+        for hit in index.references_to(column, "column")[0]
+    ):
+        return True
+    return any(
+        isinstance(declared, dict) and declared.get("name") == column
+        for variant, entry in mv.entry_variants(model.entry)
+        if variant == label
+        for declared in entry.get("columns") or []
+    )
 
 
 class _Builder:
@@ -322,8 +583,7 @@ class _Builder:
         kind: str,
         old: str,
         new: str | None,
-        owner: str | None,
-        column: str | None,
+        target: _Target,
     ) -> None:
         self.view = view
         self.project_dir = project_dir
@@ -331,20 +591,30 @@ class _Builder:
         self.kind = kind
         self.old = old
         self.new = new
-        self.owner = owner
-        self.column = column
+        self.owner = target.owner
+        self.column = target.column
+        self.roots = target.roots
+        self.base = target.base
         self.sites: dict[str, int] = defaultdict(int)
-        self.notes: list[str] = []
+        self.notes: list[str] = list(target.notes)
         self._spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
         self._whole: dict[str, str] = {}
         self._moves: list[tuple[str, str]] = []
         self._deletes: list[str] = []
         self._nodes = node_files(view)
-        self.lineage = index.descendants_of(owner) if owner is not None else set()
+        self.lineage = index.column_lineage(self.roots) if self.roots else set()
+        #: The versions of any versioned model the change reaches: the ones it
+        #: names, and the ones built from a model in its lineage (#1126).
+        self.in_scope = {
+            label
+            for model in index.versions.values()
+            for label in model.labels
+            if index.version_nodes([label]) & self.lineage
+        }
 
     # --- the walk ------------------------------------------------------------
 
-    def run(self) -> None:
+    def run(self, *, allow_nothing: bool = False) -> None:
         self._refuse_macro_arguments()
         for path in sorted(self.view.files):
             content = self.view.files[path].content
@@ -356,6 +626,10 @@ class _Builder:
                 self._seed_file(path, content)
         if self.kind in _FILE_NODES:
             self._node_file()
+        if allow_nothing:
+            # A read-only `var('x', true)` has no definition to remove, and the
+            # caller's read edits are the whole change.
+            return
         if not (self._spans or self._whole or self._moves or self._deletes):
             raise PropagationRefusedError(
                 f"'{self.old}' is not used as a {self.kind} anywhere in this "
@@ -419,8 +693,10 @@ class _Builder:
         try:
             if self.new is not None:
                 result = rename_column_in_sql(content, path, column, self.new)
-            elif node == self.owner:
-                result = unproject_column_in_sql(content, path, column)
+            elif node in self.roots:
+                result = unproject_column_in_sql(
+                    content, path, column, through_ctes=True
+                )
             else:
                 # A downstream model reading a removed column is a read the caller
                 # has to decide about, not one dex removes. `_refuse_reads` names
@@ -441,24 +717,116 @@ class _Builder:
         if self.new is None:
             self._yaml_removal(path, content)
             return
-        for name in yaml_names(content):
+        for name in yaml_names(content, self.index.versions):
             if not self._matches(name.name, name.kind):
                 continue
-            if name.kind == "column" and not self._owned(name.owner):
-                continue
+            if name.kind == "column":
+                scope = self._version_scope(name.versions)
+                if scope is None and not self._owned(name.owner):
+                    continue
+                if scope == "none":
+                    continue
+                if scope == "partial":
+                    self._partial(path, content, name)
+                    continue
             self.sites[name.form] += 1
             span = self._replacement_span(name, content)
             if span is not None:
                 self._spans[path].append(span)
+        if self.kind == "var":
+            masked = mask_yaml_comments(content)
+            for name in jinja_names(masked):
+                if not self._matches(name.name, name.kind):
+                    continue
+                self.sites[name.form] += 1
+                span = self._replacement_span(name)
+                if span is not None:
+                    self._spans[path].append(span)
 
     def _yaml_removal(self, path: str, content: str) -> None:
-        for block in yaml_blocks(content):
+        for block in yaml_blocks(content, versions=True):
             if not self._matches(block.name, block.kind):
                 continue
-            if block.kind == "column" and not self._owned(block.owner, defining=True):
-                continue
+            if block.kind == "column":
+                if block.versions is not None:
+                    # Only the entry of the versioned model being changed
+                    # defines the column; any other is a read, refused below.
+                    if self.base is None or block.owner != self.base:
+                        continue
+                    scope = self._version_scope(block.versions)
+                    if scope == "none":
+                        continue
+                    if scope == "partial":
+                        self._partial(path, content, block)
+                        continue
+                    if block.version is None:
+                        for form, span in version_list_removals(
+                            content, self.base, block.name
+                        ):
+                            self.sites[form] += 1
+                            self._spans[path].append(span)
+                elif not self._owned(block.owner, defining=True):
+                    continue
             self.sites[block.form] += 1
-            self._spans[path].append((block.span[0], block.span[1], ""))
+            start = with_leading_comments(content, block.span[0])
+            self._spans[path].append((start, block.span[1], ""))
+
+    def _version_scope(self, versions: list[str] | None) -> str | None:
+        """How much of a versioned model's YAML entry the change reaches.
+
+        ``None`` where the occurrence belongs to no versioned model; ``"all"``
+        where every version it applies to is in scope, ``"none"`` where none is,
+        and ``"partial"`` where it is shared with a version that is not (#1126).
+        """
+
+        if versions is None:
+            return None
+        reached = set(versions) & self.in_scope
+        if not reached:
+            return "none"
+        return "all" if reached == set(versions) else "partial"
+
+    def _partial(self, path: str, content: str, found: Any) -> None:
+        """An occurrence shared by versions in and out of the change's scope.
+
+        A top-level column entry stays for the versions the change does not
+        reach, and each version it does reach stops inheriting it, declaring its
+        own entry under the new name for a rename. The name in an ``include``
+        or ``exclude`` list goes with that edit. A test the versions share is
+        refused, since dex cannot split one test into two.
+        """
+
+        if found.form in ("yaml_version_include", "yaml_version_exclude"):
+            return
+        reached = sorted(set(found.versions) & self.in_scope)
+        others = sorted(set(found.versions) - self.in_scope)
+        line = content.count("\n", 0, found.span[0]) + 1
+        if found.form != "yaml_column" or found.version is not None:
+            raise PropagationRefusedError(
+                f"{path}:{line} names '{found.name}' for {', '.join(found.versions)}, "
+                f"and this change reaches only {', '.join(reached)}. dex will not "
+                "split one test between versions: give each version its own "
+                "tests, or change the column on every version, and re-run"
+            )
+        for label in reached:
+            try:
+                spans = stop_inheriting_column(
+                    content, found.owner, label, found.name, self.new
+                )
+            except RewriteError as exc:
+                raise PropagationRefusedError(str(exc)) from exc
+            self._spans[path].extend(spans)
+        self.sites[found.form] += 1
+        verb = (
+            f"declares its own '{self.new}', copied from it"
+            if self.new is not None
+            else "no longer has it"
+        )
+        self.notes.append(
+            f"{path}:{line}: the top-level column '{found.name}' is shared with "
+            f"{', '.join(others)}, so it was kept; {', '.join(reached)} now "
+            f"{'excludes' if len(reached) == 1 else 'exclude'} it and {verb}"
+        )
 
     def _seed_file(self, path: str, content: str) -> None:
         """A seed's header row, and never a row below it.
@@ -468,7 +836,7 @@ class _Builder:
         rename may touch.
         """
 
-        if self.kind != "column" or node_name(path) != self.owner:
+        if self.kind != "column" or node_name(path) not in self.roots:
             return
         header = next(csv.reader(StringIO(content)), [])
         if self.column not in header:
@@ -513,6 +881,8 @@ class _Builder:
     # --- helpers -------------------------------------------------------------
 
     def _matches(self, name: str, kind: str) -> bool:
+        if kind == "model":
+            kind = self.index.node_kind(name) or "model"
         if kind != self.kind:
             return False
         if self.kind == "column":
@@ -531,7 +901,7 @@ class _Builder:
             return True
         if owner is None:
             return False
-        return owner == self.owner if defining else owner in self.lineage
+        return owner in self.roots if defining else owner in self.lineage
 
     def _replacement_span(
         self, name: Any, content: str | None = None

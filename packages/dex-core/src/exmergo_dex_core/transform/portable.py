@@ -91,6 +91,19 @@ class PortableEdit(BaseModel):
     new_content: str | None = None
     classification: ArtifactClassification | None = None
 
+    def __getitem__(self, key: str) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in type(self).model_fields
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        return default
+
     def as_edit(self) -> PlanEdit:
         """The engine-side edit this document describes."""
 
@@ -110,7 +123,9 @@ class PortablePlan(BaseModel):
     not the repository root, and a checkout that puts the project somewhere else
     is a different checkout of a different source state. It is a declaration the
     applying side checks against its own layout rather than an instruction to
-    write there.
+    write there. It uses forward slashes, like every edit path, so one plan has
+    one digest whichever platform exported it; a backslash in a document written
+    before that is read as a separator when the document is applied.
     """
 
     schema_version: int = PLAN_DOCUMENT_SCHEMA_VERSION
@@ -122,6 +137,23 @@ class PortablePlan(BaseModel):
     engine_version: str = ""
     edits: list[PortableEdit] = Field(default_factory=list)
     digest: str = ""
+    #: The retirement contract (#858), absent from a plan that has none.
+    retirement: dict[str, Any] | None = None
+    #: The toggle contract (#1113), absent from a plan that has none.
+    toggle: dict[str, Any] | None = None
+
+    def __getitem__(self, key: str) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in type(self).model_fields
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        return default
 
     def data(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -152,14 +184,44 @@ def _canonical(plan: PortablePlan) -> str:
             for edit in sorted(plan.edits, key=lambda e: e.path)
         ],
     }
+    # Only where present, so every plan without a contract keeps its digest. A
+    # contract decides what the edits are checked against, so changing it must
+    # not pass as the plan a caller pinned (#858).
+    if plan.retirement is not None:
+        payload["retirement"] = plan.retirement
+    if plan.toggle is not None:
+        payload["toggle"] = plan.toggle
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
 
 
-def plan_digest(plan: PortablePlan) -> str:
-    """``sha256:<hex>`` over the plan's canonical form."""
+def _read_document(
+    document: PortablePlan | dict[str, Any] | str | bytes,
+) -> PortablePlan:
+    """The document as a fresh :class:`PortablePlan`, its shape the only check."""
 
+    if isinstance(document, PortablePlan):
+        return document.model_copy(deep=True)
+    try:
+        return (
+            PortablePlan.model_validate_json(document)
+            if isinstance(document, (str, bytes))
+            else PortablePlan.model_validate(document)
+        )
+    except Exception as exc:
+        raise PlanDocumentError(f"not a readable plan document: {exc}") from exc
+
+
+def plan_digest(plan: PortablePlan | dict[str, Any] | str | bytes) -> str:
+    """``sha256:<hex>`` over the plan's canonical form.
+
+    Takes the same four forms as :func:`verify_plan_document` and runs none of its
+    checks, so a caller can digest a document it has not verified yet.
+    """
+
+    if not isinstance(plan, PortablePlan):
+        plan = _read_document(plan)
     return "sha256:" + hashlib.sha256(_canonical(plan).encode("utf-8")).hexdigest()
 
 
@@ -209,6 +271,8 @@ def plan_document(
         edit_target=stored.edit_target,
         engine_version=__version__,
         edits=edits,
+        retirement=stored.retirement,
+        toggle=stored.toggle,
     )
     plan.digest = plan_digest(plan)
     return plan
@@ -231,17 +295,7 @@ def verify_plan_document(
     Pydantic is the only parser reached here. No YAML, no jinja, no SQL, no dbt.
     """
 
-    if isinstance(document, PortablePlan):
-        plan = document.model_copy(deep=True)
-    else:
-        try:
-            plan = (
-                PortablePlan.model_validate_json(document)
-                if isinstance(document, (str, bytes))
-                else PortablePlan.model_validate(document)
-            )
-        except Exception as exc:
-            raise PlanDocumentError(f"not a readable plan document: {exc}") from exc
+    plan = _read_document(document)
 
     if plan.schema_version != PLAN_DOCUMENT_SCHEMA_VERSION:
         raise PlanDocumentError(
@@ -296,6 +350,7 @@ def apply_document(
     confirmed: bool = False,
     project_dir: str | None = None,
     semantic_layer: SemanticEditTarget | None = None,
+    orchestration: Any = None,
 ) -> tuple[PortablePlan, ApplyResult]:
     """Apply a plan document in this checkout. Verifies before it writes.
 
@@ -317,12 +372,26 @@ def apply_document(
     """
 
     from ..dbt_project import load, write_edits
-    from .plans import assert_kind_placement
+    from .plans import assert_kind_placement, refuse_orchestration_in_dbt_paths
 
     plan = verify_plan_document(document, expect_digest=expect_digest)
-    project = Path(repo_root) / (project_dir or plan.project_dir)
+    # A document exported on Windows before `project_dir` was recorded with
+    # forward slashes carries `wh\dbt`, which POSIX reads as one directory name.
+    # Its digest covers that spelling, so the backslash is normalized only here,
+    # where the path is joined, the same rule `contained_key` applies to edits.
+    project = Path(repo_root) / (project_dir or plan.project_dir).replace("\\", "/")
     edits: list[Edit] = [edit.as_edit() for edit in plan.edits]
 
+    if plan.edit_target == "orchestration" or any(
+        edit.kind is EditKind.ORCHESTRATION_EJECT for edit in plan.edits
+    ):
+        # An eject's surface is the files the stored plan named under the
+        # orchestration project the planning checkout read (#1751); a plan
+        # document carries no orchestration target to re-check them against.
+        raise PlanDocumentError(
+            "this plan ejects an orchestration project; apply it with `dex "
+            "transform apply <plan-id>` in the checkout that made it"
+        )
     if plan.edit_target == "semantic":
         if semantic_layer is None:
             raise PlanDocumentError(
@@ -339,11 +408,27 @@ def apply_document(
             f"no dbt project at '{project}': this plan was authored against "
             f"'{plan.project_dir}' and this checkout does not have it"
         )
-    view = load(project)
+    # The source files alone: no placement or overlap check reads the compiled
+    # manifest, so a corrupt one refuses nothing here.
+    view = load(project, read_manifest=False)
     from ..dbt_project import path_family
+    from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
+    # An orchestration file is held to this checkout's dbt paths, which it may
+    # not overlap, rather than placed by them (#1721).
+    refuse_orchestration_in_dbt_paths(edits, edits, orchestration, project, view)
     for portable in plan.edits:
+        if portable.kind is EditKind.ORCHESTRATION_YML:
+            # Contained by this checkout's orchestration surface instead, as
+            # the writer re-checks it; never placed by dbt's path families.
+            continue
         assert_kind_placement(
             portable.as_edit(), path_family(project, portable.path, view), view
         )
-    return plan, write_edits(edits, project, confirmed=confirmed)
+    return plan, write_with_orchestration(
+        edits,
+        orchestration,
+        confirmed=confirmed,
+        write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+        rest_conflicts=lambda rest: dbt_conflicts(rest, project),
+    )

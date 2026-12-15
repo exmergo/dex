@@ -4,7 +4,10 @@ The snapshot is a frozen fingerprint of two worlds at a moment the user vouched
 for. The warehouse side pins the explore cache wholesale (datasets with column
 profiles, grain verdicts, and verified relationships), so the grain baseline is
 the exact-distinct verdicts explore already computed and snapshotting from a
-cache opens no connection and spends nothing. Without a cache, a metadata-only
+cache spends nothing. It does read the free table metadata of each pinned
+relation and the dbt runs on disk, so a profile a later build left behind is
+pinned from the metadata rather than as it was (#1518, :mod:`.stale_profiles`).
+Without a cache, a metadata-only
 baseline is captured directly (free on every connector); that covers the schema
 and volume axes but leaves no grain or cardinality baseline until `explore map`
 runs.
@@ -25,6 +28,7 @@ pass deemed safe to record.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -43,6 +47,13 @@ from ..dbt_project import (
     semantic_yaml_entries,
     yaml_documents,
 )
+from ..guards.pii_meta import entry_meta
+from ..model_versions import entry_variants, version_map
+
+#: The ``config.meta`` namespace a declaration lives under. The same string as
+#: ``transform.declarations.DEX_META_KEY``, restated rather than imported so
+#: reading a baseline does not load the declaration writer.
+DEX_META_KEY = "dex"
 
 SNAPSHOT_SCHEMA_VERSION = 1
 
@@ -123,6 +134,34 @@ class SourceTable(BaseModel):
     path: str | None = None
 
 
+class DeclarationFingerprint(BaseModel):
+    """What one model declares about its meaning, as one hash per field (#497).
+
+    A declaration (#491) is the model's ``description`` and its
+    ``config.meta.dex`` (grain, population, assumptions), and per column the
+    column's ``description`` and its own ``config.meta.dex`` (role, additivity,
+    unit, and the rest). ``fields`` and ``columns`` map each field that is set to
+    a hash of its canonical form, so drift can name the field that changed
+    without the baseline holding the declaration itself: a population filter's
+    values are authored text, but they are still values, and the snapshot holds
+    none (see the module docstring).
+
+    Every key under ``meta.dex`` is a field, not only the ones #491 defines, so a
+    declaration field added later is fingerprinted without a change here. A
+    column with nothing declared is absent from ``columns`` rather than present
+    and empty, and a model with nothing declared anywhere is absent from
+    :attr:`TransformLayer.declarations`.
+
+    ``path`` is the YAML file the entry was read from: provenance for the
+    finding, never opened, and excluded from comparison so moving an entry to
+    another file is not a change to what it says.
+    """
+
+    path: str | None = None
+    fields: dict[str, str] = Field(default_factory=dict)
+    columns: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+
 class TransformLayer(BaseModel):
     """The transformation layer's fingerprint: file hashes, model names, and the
     source declarations that bind the project to warehouse objects.
@@ -149,6 +188,15 @@ class TransformLayer(BaseModel):
     excluded from every comparison, so a changed note is never drift. Anything dex
     must *decide* from belongs in a project tier, which is checkable, rather than
     in prose the engine would have to trust.
+
+    ``declarations`` is each declared model's :class:`DeclarationFingerprint`.
+    ``None`` means *not captured*: every baseline pinned before #497, and any
+    format that does not read declarations. ``{}`` means captured, and nothing
+    is declared. The two are kept apart for the reason
+    ``SemanticLayerSnapshot.relationships_and_keys_captured`` gives: read as
+    empty, an old baseline would report every declaration in the project as
+    newly added, or a project with none as clean, when the axis was never
+    checked at all.
     """
 
     files: dict[str, str] = Field(default_factory=dict)
@@ -157,6 +205,12 @@ class TransformLayer(BaseModel):
     sources: list[SourceTable] = Field(default_factory=list)
     model_sources: dict[str, list[str]] = Field(default_factory=dict)
     model_refs: dict[str, list[str]] = Field(default_factory=dict)
+    declarations: dict[str, DeclarationFingerprint] | None = None
+    #: Each native dbt model version the project declares, by label
+    #: (``dim_teams.v2``), which is how ``declarations`` keys a versioned model
+    #: (#895). ``None`` on a baseline pinned before versions were read, whose
+    #: declarations keyed a versioned model by its bare name.
+    versions: list[str] | None = None
     notes: list[str] = Field(default_factory=list)
 
 
@@ -195,6 +249,13 @@ class SemanticModelDef(BaseModel):
     categorical_dimensions: dict[str, str] = Field(default_factory=dict)
     measures: dict[str, str | None] = Field(default_factory=dict)
     keys: list[list[str]] = Field(default_factory=list)
+    #: What each entry of ``keys`` claims, by position: ``primary`` for a
+    #: primary key, ``unique`` for a uniqueness claim that is not the grain (a
+    #: Semantic View's ``unique_keys``, a Metric View's ``rely`` key), so a
+    #: contradicted key is worded as the claim its layer made (#1293). ``None``
+    #: on a baseline pinned before it was recorded, and for a format that does
+    #: not say, where the grain axis falls back to the vendor's convention.
+    key_claims: list[str] | None = None
 
     def referenced_columns(self) -> set[str]:
         return {
@@ -256,6 +317,31 @@ class RelationshipDef(BaseModel):
     model: str
     to_model: str
     column_pairs: list[tuple[str, str]] = Field(default_factory=list)
+    #: The declared arity read in this row's own direction, ``model`` to
+    #: ``to_model``: ``many_to_one``, ``one_to_one`` or ``many_to_many``, or
+    #: ``None`` where nothing was declared. A format that declares a join the
+    #: other way round (``one_to_many``) is recorded oriented child to parent,
+    #: so the grain axis has one rule to read rather than four. Meaningful only
+    #: where the layer sets ``relationship_cardinality_captured``.
+    cardinality: str | None = None
+
+
+class OpaqueDef(BaseModel):
+    """A definition only the vendor's compiler can read, fingerprinted by bytes.
+
+    Some formats hold definitions dex reads no structure out of (a Cube JS
+    model, a Jinja-templated file, an ``extends``). They are still part of the
+    layer, so the fingerprint records them by their content: a change is then
+    reported as a change, never read as nothing having moved, and never
+    compared structurally either. ``name`` identifies the definition (a file,
+    or ``file: element`` where only one element is opaque); ``reason`` says why
+    dex does not read it.
+    """
+
+    name: str
+    path: str
+    reason: str
+    content_sha256: str
 
 
 class SemanticLayerSnapshot(BaseModel):
@@ -279,13 +365,76 @@ class SemanticLayerSnapshot(BaseModel):
     reporting false drift or a false clean bill; only a layer that set it
     ``True`` on both sides of a comparison is one the two new checks run
     against.
+
+    ``relationship_cardinality_captured`` is the same idea for
+    ``RelationshipDef.cardinality``: a layer that sets it declares that a
+    ``None`` there means the author declared no arity, which the grain axis
+    reports as unchecked, rather than that the format has nowhere to declare
+    one.
+
+    ``vendor``, ``vendor_release`` and ``format_version`` say which reader
+    produced the fingerprint and against which version of the vendor's own
+    format. The content hashes are hashes of what that reader produced, so two
+    fingerprints from different readers, or from one reader across a release
+    that changed its model, are not comparable definition by definition, and
+    ``semantic_free_drift`` reports the change itself instead of every model
+    in the layer as changed. ``None`` is "not recorded" (every baseline pinned
+    before these fields existed), and an unrecorded side is never read as a
+    change. Excluded from every content hash.
     """
 
     semantic_models: list[SemanticModelDef] = Field(default_factory=list)
     metrics: list[MetricDef] = Field(default_factory=list)
     relationships: list[RelationshipDef] = Field(default_factory=list)
     relationships_and_keys_captured: bool = False
+    relationship_cardinality_captured: bool = False
+    vendor: str | None = None
+    vendor_release: str | None = None
+    format_version: str | None = None
+    #: The format version each definition file declares, keyed by file, for a
+    #: layer whose files each name one (a Metric View's ``version``). A file
+    #: moving version is reported for that file alone, so the rest of the layer
+    #: is still compared by content (#1259). ``None`` is not captured.
+    definition_versions: dict[str, str] | None = None
+    #: Definitions recorded by their bytes alone, and whether this layer records
+    #: them: a baseline pinned before they were captured carries the list empty,
+    #: which must not read as every one of them being new (#912).
+    opaque_definitions: list[OpaqueDef] = Field(default_factory=list)
+    opaque_captured: bool = False
+    #: Each native definition's declaration, keyed by the definition's name, the
+    #: way :attr:`TransformLayer.declarations` keys a dbt model's (#995): the
+    #: ``dex`` block of its own metadata (Ossie's ``ai_context``, SLayer's and
+    #: Cube's ``meta``) and of each member's, plus its primary key as the
+    #: ``grain``. ``None`` is *not captured*: a baseline pinned before this field
+    #: existed, a layer that could not be read, and the dbt layer, whose
+    #: declarations live on the transformation layer.
+    declarations: dict[str, DeclarationFingerprint] | None = None
     notes: list[str] = Field(default_factory=list)
+
+
+class OrchestrationLayer(BaseModel):
+    """The orchestration project's fingerprint (#1736), the third project layer.
+
+    ``entries`` holds each entry of ``dex_schedule.yml`` by its identity
+    (``model:<name>``, ``source:<name>``) and the sha256 of its text as compared,
+    which is what Dex last wrote where no plan recorded a derivation since.
+    ``definitions`` holds each ``defs.yaml`` under ``orchestration.path`` by its
+    path from the repository root and its sha256. Read from the files alone:
+    no derivation, no connection.
+    """
+
+    schedule: str
+    schedule_sha256: str | None = None
+    entries: dict[str, str] = Field(default_factory=dict)
+    definitions: dict[str, str] = Field(default_factory=dict)
+    #: Why the schedule file was not fingerprinted, where it was not.
+    unread: str | None = None
+    #: Each ``defs.yaml`` found that could not be read, so it is never
+    #: compared as removed.
+    definitions_unread: list[str] = Field(default_factory=list)
+    #: ``False`` where the walk stopped short of the whole folder (the file
+    #: cap, or the depth limit), so an absent change proves nothing.
+    definitions_complete: bool = True
 
 
 class Snapshot(BaseModel):
@@ -305,10 +454,81 @@ class Snapshot(BaseModel):
     cache_updated_at: str | None = None
     transform_layer: TransformLayer | None = None
     semantic_layer: SemanticLayerSnapshot | None = None
+    #: ``None`` where orchestration is off, or the baseline predates #1736.
+    orchestration_layer: OrchestrationLayer | None = None
+
+
+#: Folders a ``defs.yaml`` is never looked for in, and how deep it is looked for.
+_DEFS_SKIPPED = frozenset({"node_modules", "__pycache__", "build", "dist"})
+_DEFS_DEPTH = 8
+_MAX_DEFINITIONS = 500
+
+
+def orchestration_layer(config: Any, repo_root: Any) -> OrchestrationLayer | None:
+    """Fingerprint the orchestration project ``config`` names under
+    ``repo_root``, or ``None`` where orchestration is off."""
+
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from ..orchestration_schedule import SCHEDULE_FILE, ScheduleFileError, load_schedule
+    from ..transform.orchestration_schedule_plan import entry_hash
+
+    orchestration = getattr(config, "orchestration", None)
+    if orchestration is None or not getattr(orchestration, "vendor", None):
+        return None
+    root = Path(repo_root)
+    folder = root / orchestration.path
+    layer = OrchestrationLayer(schedule=f"{orchestration.path}/{SCHEDULE_FILE}")
+    schedule = folder / SCHEDULE_FILE
+    if schedule.is_file():
+        try:
+            raw = schedule.read_bytes()
+            text = raw.decode("utf-8")
+            layer.schedule_sha256 = hashlib.sha256(raw).hexdigest()
+            layer.entries = {
+                f"{e.kind}:{e.name}": entry_hash(e.text)
+                for e in load_schedule(text).entries
+            }
+        except (OSError, UnicodeDecodeError, ScheduleFileError):
+            layer.unread = "unreadable"
+    else:
+        layer.unread = "absent"
+    if folder.is_dir():
+        found: dict[str, str] = {}
+        unread: list[str] = []
+        for current, dirs, files in os.walk(folder):
+            depth = len(Path(current).relative_to(folder).parts)
+            kept = sorted(
+                d for d in dirs if not d.startswith(".") and d not in _DEFS_SKIPPED
+            )
+            if depth >= _DEFS_DEPTH and kept:
+                layer.definitions_complete = False
+                kept = []
+            dirs[:] = kept
+            if "defs.yaml" not in files:
+                continue
+            path = Path(current) / "defs.yaml"
+            relative = path.relative_to(root).as_posix()
+            if len(found) + len(unread) >= _MAX_DEFINITIONS:
+                layer.definitions_complete = False
+                continue
+            try:
+                found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                unread.append(relative)
+        layer.definitions_unread = sorted(unread)
+        layer.definitions = dict(sorted(found.items()))
+    return layer
 
 
 def warehouse_from_cache(cache: DexCache) -> WarehouseBaseline:
-    """Pin the explore cache as the warehouse baseline, verbatim."""
+    """The explore cache as a warehouse baseline, verbatim.
+
+    `maintain snapshot` then checks each profile against the relation as it is
+    now (:mod:`.stale_profiles`) before pinning it.
+    """
 
     return WarehouseBaseline(
         datasets=[d.model_copy(deep=True) for d in cache.datasets],
@@ -373,14 +593,17 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
                 for name, table in SOURCE_PATTERN.findall(source.content)
             }
         )
-        ref_calls = sorted(set(REF_PATTERN.findall(source.content)) - {model})
+        ref_calls = sorted(
+            {name for name, *_ in REF_PATTERN.findall(source.content)} - {model}
+        )
         if source_calls:
             model_sources[model] = source_calls
         if ref_calls:
             model_refs[model] = ref_calls
     models.sort()
     sources: list[SourceTable] = []
-    for parsed, path in yaml_documents(view):
+    documents = yaml_documents(view)
+    for parsed, path in documents:
         for src in parsed.get("sources") or []:
             if not isinstance(src, dict) or not src.get("name"):
                 continue
@@ -407,7 +630,126 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
         sources=sources,
         model_sources=model_sources,
         model_refs=model_refs,
+        declarations=declaration_fingerprints(documents),
+        versions=sorted(
+            label
+            for model in version_map(
+                {path: source.content for path, source in view.files.items()},
+                view.model_paths,
+            ).values()
+            for label in model.labels
+        ),
     )
+
+
+def declaration_fingerprints(
+    documents: list[tuple[dict[str, Any], str]],
+) -> dict[str, DeclarationFingerprint]:
+    """Each declared model's per-field fingerprint, from the project's YAML.
+
+    Read from every ``models:`` entry, where #491 renders a declaration, through
+    the same ``meta`` precedence dbt applies (``config.meta`` over a top-level
+    ``meta``), so a key a human moved is read where they put it. A model entry
+    that appears in two files (which dbt refuses) is read from the first path in
+    sorted order, so the fingerprint does not depend on file-system order. A
+    versioned model is one fingerprint per version, under its label.
+    """
+
+    out: dict[str, DeclarationFingerprint] = {}
+    for parsed, path in sorted(documents, key=lambda document: document[1]):
+        # A versioned model is fingerprinted per version, from what dbt builds
+        # each one from, under its label (#895).
+        variants = [
+            variant
+            for raw in parsed.get("models") or []
+            if isinstance(raw, dict)
+            for variant in entry_variants(raw)
+        ]
+        for name, entry in variants:
+            if name in out:
+                continue
+            fields = _declared_fields(entry)
+            columns: dict[str, dict[str, str]] = {}
+            for column in entry.get("columns") or []:
+                if not isinstance(column, dict) or not isinstance(
+                    column.get("name"), str
+                ):
+                    continue
+                column_fields = _declared_fields(column)
+                if column_fields:
+                    columns[column["name"]] = column_fields
+            if fields or columns:
+                out[name] = DeclarationFingerprint(
+                    path=path, fields=fields, columns=columns
+                )
+    return out
+
+
+def native_declaration_fingerprint(
+    grain: list[str] | None,
+    metadata: Any,
+    members: Iterable[tuple[str, str | None, Any]],
+    *,
+    path: str | None = None,
+) -> DeclarationFingerprint | None:
+    """A native definition's declaration as one hash per field (#995).
+
+    Takes what ``semantic_declarations.read_native_declaration`` reads, so the
+    fingerprint covers the declaration ``explore --use-project`` reads back:
+    ``grain`` is the definition's primary key as physical columns (#976),
+    ``metadata`` the definition's own metadata (``ai_context`` or ``meta``), and
+    ``members`` ``(member, physical column or None, member metadata)``.
+
+    Every key under the ``dex`` block is a field, as on a dbt model, except
+    ``grain``: a native definition's primary key states that, and the reader
+    ignores a ``grain`` in the metadata, so a change to the key is the grain
+    changing. The definition's ``description`` is not a field here: on a native
+    layer it carries the generated population sentence, and an edit to it is
+    already ``definition_changed``. A member's fields are keyed by the physical
+    column it reads, the way the reader keys them, and a member that reads none
+    is left out, as the reader leaves it out. Two members on one column (a
+    dimension and a measure over ``amount``) share its fields; where they state
+    one field differently, the field's hash covers every value stated, in no
+    particular order.
+
+    Hashes only, over the same canonical form a dbt declaration is hashed in,
+    so reformatting a block or reordering its keys is not a change. ``None``
+    when the definition declares nothing.
+    """
+
+    fields = {
+        key: value for key, value in _dex_fields(metadata).items() if key != "grain"
+    }
+    if grain:
+        fields["grain"] = list(grain)
+    stated: dict[str, dict[str, list[Any]]] = {}
+    for _member, column, member_metadata in members:
+        member_fields = _dex_fields(member_metadata)
+        if column is None or not member_fields:
+            continue
+        for key, value in member_fields.items():
+            values = stated.setdefault(column, {}).setdefault(key, [])
+            canonical = _canonical(key, value)
+            if canonical not in values:
+                values.append(canonical)
+    columns = {
+        column: {
+            key: _field_hash(
+                values[0]
+                if len(values) == 1
+                else sorted(
+                    values,
+                    key=lambda item: json.dumps(item, sort_keys=True, default=str),
+                )
+            )
+            for key, values in by_key.items()
+        }
+        for column, by_key in stated.items()
+    }
+    hashed = {key: _field_hash(_canonical(key, value)) for key, value in fields.items()}
+    if not (hashed or columns):
+        return None
+    return DeclarationFingerprint(path=path, fields=hashed, columns=columns)
 
 
 def semantic_layer_snapshot(view: DbtProjectView) -> SemanticLayerSnapshot:
@@ -420,7 +762,9 @@ def semantic_layer_snapshot(view: DbtProjectView) -> SemanticLayerSnapshot:
             semantic_models.append(_semantic_model_def(entry, path))
         else:
             metrics.append(_metric_def(entry, path))
-    return SemanticLayerSnapshot(semantic_models=semantic_models, metrics=metrics)
+    return SemanticLayerSnapshot(
+        semantic_models=semantic_models, metrics=metrics, vendor="dbt"
+    )
 
 
 # RETRO: Compatibility names: the JSON field is intentionally still `semantic_layer`.
@@ -433,6 +777,72 @@ semantic_layer = semantic_layer_snapshot
 
 def _definition_hash(entry: dict[str, Any]) -> str:
     return content_hash(json.dumps(entry, sort_keys=True, default=str))
+
+
+def _declared_fields(entry: dict[str, Any]) -> dict[str, str]:
+    """One model or column entry's declared fields, each hashed canonically.
+
+    The ``description`` plus every key under ``meta.dex``. A field written but
+    empty (``description: ""``, ``grain: []``) declares nothing and is left out,
+    which is how #493's ``declared`` reader treats it too.
+    """
+
+    stated: dict[str, Any] = {}
+    description = entry.get("description")
+    if isinstance(description, str) and description.strip():
+        stated["description"] = description
+    stated.update(_dex_fields(entry_meta(entry)))
+    return {
+        field: _field_hash(_canonical(field, value)) for field, value in stated.items()
+    }
+
+
+def _dex_fields(metadata: Any) -> dict[str, Any]:
+    """Every field a ``dex`` metadata block states, an empty one left out."""
+
+    dex = metadata.get(DEX_META_KEY) if isinstance(metadata, dict) else None
+    if not isinstance(dex, dict):
+        return {}
+    return {
+        str(key): value for key, value in dex.items() if value not in (None, "", [], {})
+    }
+
+
+def _field_hash(canonical: Any) -> str:
+    return content_hash(json.dumps(canonical, sort_keys=True, default=str))
+
+
+#: Lists whose order says nothing. A grain is a set of columns, and a population
+#: is the conjunction of its filters, each over a set of values; reordering any
+#: of them in the YAML restates the same declaration. Every other list keeps its
+#: order, because dex cannot know an order is meaningless in a field it does not
+#: define.
+_UNORDERED = {("grain",), ("population", "filters"), ("assumptions",)}
+_UNORDERED_VALUES = {"includes", "excludes"}
+
+
+def _canonical(field: str, value: Any, path: tuple[str, ...] = ()) -> Any:
+    """``value`` with formatting and ordering that carry no meaning removed.
+
+    Whitespace inside a string is collapsed, so a description reflowed from a
+    plain scalar into a folded block (``>``) is not a change. Mapping order is
+    already discarded by the ``sort_keys`` dump that follows.
+    """
+
+    path = path or (field,)
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, dict):
+        return {
+            str(key): _canonical(field, item, (*path, str(key)))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        items = [_canonical(field, item, path) for item in value]
+        if path in _UNORDERED or path[-1] in _UNORDERED_VALUES:
+            items.sort(key=lambda item: json.dumps(item, sort_keys=True, default=str))
+        return items
+    return value
 
 
 def _semantic_model_def(entry: dict[str, Any], path: str) -> SemanticModelDef:

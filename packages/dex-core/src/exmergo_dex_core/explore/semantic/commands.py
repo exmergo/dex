@@ -18,7 +18,7 @@ packaging suite installs `[semantic-api]` alone and asserts sqlglot is absent.
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ... import envelope as env
 from ...results import to_envelope
@@ -37,6 +37,7 @@ def semantic_list(
     full: bool = False,
     api: bool = False,
     local: bool = False,
+    deployed: bool = False,
 ):
     """The semantic layer's objects: semantic models, metrics, dimensions,
     entities, measures.
@@ -64,7 +65,24 @@ def semantic_list(
     from . import SemanticBackendError, SemanticQuery, resolve_backend
 
     backend = resolve_backend(engine, api=api, local=local)
-    catalog = backend.list_definitions()
+    # The local backend adds why a name may be unknown: a stale manifest.
+    stale_noted = getattr(backend, "with_stale_note", lambda message: message)
+    if deployed:
+        # Read off a capability rather than a vendor name: a layer with a
+        # deployment it can read says so.
+        if not getattr(backend, "reads_deployed", False):
+            from .backend import descriptor_from_backend
+
+            described = descriptor_from_backend(backend)
+            raise SemanticBackendError(
+                f"--deployed reads the definitions deployed from the repository's "
+                f"files, and the '{described.name}' backend "
+                f"({described.vendor}) has no deployment dex reads. List "
+                "without --deployed"
+            )
+        catalog = backend.list_definitions(deployed=True)
+    else:
+        catalog = backend.list_definitions()
     # Normalized through the query object so `--metric a,b` and the repeated flag
     # mean the same thing here as they do on a metric query. The same normalization
     # for `--for-dimension`, whose values are identifiers too.
@@ -94,10 +112,12 @@ def semantic_list(
         groupable, unknown = catalog.metrics_for_dimensions(slicing)
         if unknown:
             raise SemanticBackendError(
-                f"no such dimension in this semantic layer: {', '.join(unknown)}. "
-                "List without --for-dimension to see what it exposes, and note "
-                "that a dimension reached through a join is only in the list when "
-                "the read resolved the join graph (see dimension_scope)"
+                stale_noted(
+                    f"no such dimension in this semantic layer: {', '.join(unknown)}. "
+                    "List without --for-dimension to see what it exposes, and note "
+                    "that a dimension reached through a join is only in the list "
+                    "when the read resolved the join graph (see dimension_scope)"
+                )
             )
         if wanted:
             # An explicit metric that cannot be grouped by the named dimensions is
@@ -136,8 +156,10 @@ def semantic_list(
         catalog, unknown = catalog.narrowed_to(wanted)
         if unknown:
             raise SemanticBackendError(
-                f"no such metric in this semantic layer: {', '.join(unknown)}. "
-                "List without --metric to see what it exposes"
+                stale_noted(
+                    f"no such metric in this semantic layer: {', '.join(unknown)}. "
+                    "List without --metric to see what it exposes"
+                )
             )
         catalog.scoped_to = wanted
         catalog.for_dimensions = slicing
@@ -181,7 +203,23 @@ def semantic_list(
 
     catalog = catalog.capped(full=full)
     catalog.notes = [*catalog.notes, *notes]
-    return SemanticListResult(catalog=catalog, notes=list(catalog.notes))
+    return _disclosed(
+        backend, SemanticListResult(catalog=catalog, notes=list(catalog.notes))
+    )
+
+
+def _disclosed(backend: Any, result: Any) -> Any:
+    """``result`` with the warnings its backend puts on every result, and the
+    source of its definitions where the backend says, read off the backend's
+    declarations rather than a vendor name (#1357)."""
+
+    disclose = getattr(backend, "disclosure", None)
+    if disclose is not None:
+        result.warnings.extend(w for w in disclose() if w not in result.warnings)
+    source = getattr(backend, "definition_source", None)
+    if source is not None and hasattr(result, "definition_source"):
+        result.definition_source = source
+    return result
 
 
 def semantic_values(
@@ -209,7 +247,9 @@ def semantic_values(
     read = getattr(backend, "values", None)
     if read is None:
         raise SemanticBackendError(values_gap(backend))
-    return read(dimension, SemanticQuery(metrics=list(metrics or [])).metrics)
+    return _disclosed(
+        backend, read(dimension, SemanticQuery(metrics=list(metrics or [])).metrics)
+    )
 
 
 def semantic_query(
@@ -245,12 +285,30 @@ def semantic_query(
         grain=grain,
         limit=limit,
     )
-    if not query.metrics:
-        raise SemanticBackendError(
-            "a metric query needs at least one metric (discover them with "
-            "`explore semantic list`)"
+    refusal = SemanticBackendError(
+        "a metric query needs at least one metric (discover them with "
+        "`explore semantic list`)"
+    )
+    # Refused before any backend is resolved, so the refusal never depends on
+    # which one would have answered. A query of facts alone names none and
+    # groups by the facts, which only a layer that says so answers.
+    if not query.metrics and not query.group_by:
+        raise refusal
+    backend = resolve_backend(engine, api=api, local=local)
+    if not query.metrics and not getattr(backend, "metricless_queries", False):
+        raise refusal
+    result = _disclosed(backend, backend.query(query))
+    from ...config import QueryLimits
+
+    limits = getattr(engine.config, "query", None) or QueryLimits()
+    max_rows = limits.max_rows
+    if query.limit is not None and query.limit > max_rows:
+        result.warnings.append(
+            f"--limit {query.limit} exceeds query.max_rows ({max_rows}); "
+            f"results are capped at {max_rows}. Raise query.max_rows in "
+            f".dex/config.yml to return more."
         )
-    return resolve_backend(engine, api=api, local=local).query(query)
+    return result
 
 
 def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -277,10 +335,12 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         for_dimensions = list(getattr(args, "for_dimension", None) or [])
         search = list(getattr(args, "search", None) or [])
         full = bool(getattr(args, "full", False))
+        deployed = bool(getattr(args, "deployed", False))
         catalog_only = {
             "--for-dimension": bool(for_dimensions),
             "--search": bool(search),
             "--full": full,
+            "--deployed": deployed,
         }
         misplaced = [flag for flag, given in catalog_only.items() if given]
         if misplaced and mode != "list":
@@ -302,6 +362,7 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                     full=full,
                     api=api,
                     local=local,
+                    deployed=deployed,
                 )
             )
         if mode == "values":

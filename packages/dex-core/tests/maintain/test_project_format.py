@@ -22,6 +22,7 @@ import types
 from pathlib import Path
 
 import pytest
+import yaml
 
 from exmergo_dex_core.dbt_project import (
     ApplyResult,
@@ -35,6 +36,7 @@ from exmergo_dex_core.maintain.snapshot import (
     SourceTable,
     TransformLayer,
 )
+from exmergo_dex_core.transform.declarations import parse_declarations, render
 from exmergo_dex_core.transform.plans import EditKind, contained_key
 
 _NOTE = "models are assets in an orchestrated graph, so no file backs a definition"
@@ -68,6 +70,18 @@ class GraphProject:
         return SemanticLayer(notes=[_NOTE])
 
 
+class VerifyGraphProject(GraphProject):
+    """A graph format with enough physical declarations for portable verify."""
+
+    def definitions(self) -> ProjectDefinitions:
+        return ProjectDefinitions(
+            present=True,
+            built_relation_names=["orders", "ghost"],
+            model_relations={"orders": "orders", "ghost": "ghost"},
+            notes=[_NOTE],
+        )
+
+
 @pytest.fixture
 def graph_repo(maintain_repo, monkeypatch):
     """The baseline repo, reconfigured to read the graph format instead of dbt."""
@@ -97,6 +111,64 @@ def test_a_named_non_dbt_format_becomes_the_drift_baseline(graph_repo):
 
     assert payload["data"]["transform_layer"]["model_count"] == 1
     assert payload["data"]["transform_layer"]["file_count"] == 0
+    assert _NOTE in payload["warnings"]
+
+
+def test_verify_runs_portable_checks_through_the_project_format(
+    graph_repo, monkeypatch
+):
+    """No dbt project is needed for relation existence and grain checks.
+
+    The format declares one relation that exists and one that does not. Removing
+    the coincidental dbt project from the shared fixture pins the original
+    failure mode: ``engine.project_dir()`` would refuse before the format seam
+    could answer anything.
+    """
+
+    monkeypatch.setattr(
+        sys.modules["dex_graph_format"], "graph_project", VerifyGraphProject
+    )
+    (graph_repo.root / "dbt_project.yml").unlink()
+
+    rc, payload = graph_repo.dex("maintain", "verify")
+
+    assert rc == 0 and payload["status"] == "ok", payload
+    missing = [
+        finding
+        for finding in payload["data"]["findings"]
+        if finding["code"] == "no_relation"
+    ]
+    assert [finding["identifier"] for finding in missing] == ["ghost"]
+    assert "no_relation" not in payload["data"]["suppressed"]
+    assert "grain" not in payload["data"]["suppressed"]
+    suppressed = dict(payload["data"]["suppressed"])
+    # The format's declared foreign keys are judged without dbt (#1197); this
+    # format declares none, which is a different reason from a missing target/.
+    assert suppressed.pop("foreign_key_contract") == (
+        "the project format declares no foreign key"
+    )
+    assert set(suppressed) == {
+        "compile",
+        "build_status",
+        "row_population",
+        "column_contract",
+        "join_contract",
+        "unit",
+        "additivity",
+        "population",
+        "parent_population",
+        "temporal",
+        "freshness",
+        # No orchestration project is configured (#1737): named, never clean.
+        "orchestration",
+        "orchestration_load",
+    }
+    for key in ("orchestration", "orchestration_load"):
+        assert "orchestration.vendor is unset" in suppressed.pop(key)
+    assert all(
+        "'graph' project format does not provide dbt target/ artifacts" in reason
+        for reason in suppressed.values()
+    )
     assert _NOTE in payload["warnings"]
 
 
@@ -422,6 +494,63 @@ def test_a_dropped_column_takes_its_own_entry_and_not_its_neighbour(sidecar_repo
     assert "description: the natural key" in written
 
 
+def test_a_dropped_column_takes_the_comment_written_directly_above_it(sidecar_repo):
+    """A note on a column goes with the column; a section header does not.
+
+    A comment at an entry's own indent belongs to the entry below it, which is
+    the rule the span already applies at the entry's far end. Leaving it behind
+    when that entry is removed puts the note above the neighbour, where it
+    describes a column it was never written about. A comment set apart by a blank
+    line is a header over everything after it, and a deeper comment closing the
+    entry above is that entry's, so both stay.
+    """
+
+    (sidecar_repo.root / _SIDECAR).write_text(
+        "version: 2\n"
+        "models:\n"
+        "  - name: orders\n"
+        "    columns:\n"
+        "      - name: order_id\n"
+        "        tests: [not_null]\n"
+        "        # order_id is reused by the legacy system\n"
+        "      # who placed the order\n"
+        "      # (one customer, many orders)\n"
+        "      - name: customer_id\n"
+        "        tests: [not_null]\n"
+        "\n"
+        "      # descriptive columns\n"
+        "\n"
+        "      # where the order is in its life\n"
+        "      - name: status\n"
+        "      - name: amount\n",
+        encoding="utf-8",
+    )
+    _schema_drift(
+        sidecar_repo,
+        "ALTER TABLE orders DROP customer_id",
+        "ALTER TABLE orders DROP status",
+    )
+
+    rc, payload = sidecar_repo.dex("maintain", "reconcile", "schema")
+    assert rc == 0, payload.get("errors")
+    sidecar_repo.dex("transform", "apply", payload["data"]["plan_id"])
+
+    written = (sidecar_repo.root / _SIDECAR).read_text(encoding="utf-8")
+    assert written == (
+        "version: 2\n"
+        "models:\n"
+        "  - name: orders\n"
+        "    columns:\n"
+        "      - name: order_id\n"
+        "        tests: [not_null]\n"
+        "        # order_id is reused by the legacy system\n"
+        "\n"
+        "      # descriptive columns\n"
+        "\n"
+        "      - name: amount\n"
+    ), written
+
+
 def test_a_retype_is_advisory_because_the_declaration_carries_no_type(sidecar_repo):
     """A type change is surfaced, not written, and the action says why.
 
@@ -478,6 +607,78 @@ def test_a_nullability_change_adds_and_removes_the_not_null_test(sidecar_repo):
     # The other declared test survives: only the one the drift is about moves.
     assert "-        tests: [not_null, unique]" in diff["unified"]
     assert "+        tests: [unique]" in diff["unified"]
+
+
+@pytest.mark.parametrize(
+    "listed", ["", "        tests:\n          - unique\n"], ids=["no-list", "block"]
+)
+def test_a_not_null_reconcile_adds_carries_the_unsampled_flag(sidecar_repo, listed):
+    """A test reconcile adds is one dex renders, so it keeps no failing-row sample.
+
+    Bare `- not_null` would be the one dex test Elementary still samples (#1306).
+    Both shapes: a column with no list, and a block list it extends.
+    """
+
+    sidecar = sidecar_repo.root / _SIDECAR
+    sidecar.write_text(
+        "version: 2\nmodels:\n  - name: orders\n    columns:\n"
+        "      - name: order_id\n" + listed + "      - name: status\n",
+        encoding="utf-8",
+    )
+    sidecar_repo.dex("explore", "map")
+    _schema_drift(sidecar_repo, "ALTER TABLE orders ALTER order_id SET NOT NULL")
+
+    rc, payload = sidecar_repo.dex("maintain", "reconcile", "schema")
+
+    assert rc == 0, payload.get("errors")
+    sidecar_repo.dex("transform", "apply", payload["data"]["plan_id"])
+    written = yaml.safe_load(sidecar.read_text(encoding="utf-8"))
+    [order_id, _status] = written["models"][0]["columns"]
+    unsampled = {"config": {"meta": {"disable_test_samples": True}}}
+    assert order_id.get("tests", order_id.get("data_tests")) == (
+        ["unique"] if listed else []
+    ) + [{"not_null": unsampled}]
+
+
+@pytest.mark.parametrize(
+    "listed", [None, "        tests: [unique]\n"], ids=["block", "flow"]
+)
+def test_a_column_that_starts_accepting_nulls_loses_the_not_null_dex_rendered(
+    sidecar_repo, listed
+):
+    """The `not_null` a declaration rendered is a mapping, and it still moves.
+
+    A rendered test carries Elementary's unsampled flag, so it is a mapping item
+    rather than a bare name. Reconcile has to recognise that exact body as its
+    own: missing it would keep a test the source can no longer pass. Block style
+    from an entry with no list, flow style from one that already had `unique`.
+    """
+
+    [declaration] = parse_declarations(
+        [{"model": "orders", "columns": {"order_id": {"null_rule": "never"}}}]
+    )
+    sidecar = sidecar_repo.root / _SIDECAR
+    base = (
+        "version: 2\nmodels:\n  - name: orders\n    columns:\n"
+        "      - name: order_id\n" + (listed or "") + "      - name: status\n"
+    )
+    sidecar.write_text(render(base, declaration), encoding="utf-8")
+    assert "disable_test_samples" in sidecar.read_text(encoding="utf-8")
+    sidecar_repo.sql("ALTER TABLE orders ALTER order_id SET NOT NULL")
+    sidecar_repo.dex("explore", "map")
+    sidecar_repo.snapshot()
+    sidecar_repo.sql("ALTER TABLE orders ALTER order_id DROP NOT NULL")
+    sidecar_repo.dex("maintain", "schema")
+
+    rc, payload = sidecar_repo.dex("maintain", "reconcile", "schema")
+
+    assert rc == 0, payload.get("errors")
+    sidecar_repo.dex("transform", "apply", payload["data"]["plan_id"])
+    written = yaml.safe_load(sidecar.read_text(encoding="utf-8"))
+    [order_id, _status] = written["models"][0]["columns"]
+    assert order_id.get("data_tests", order_id.get("tests")) == (
+        ["unique"] if listed else None
+    )
 
 
 def test_grain_and_schema_drift_on_one_table_arrive_as_one_edit(sidecar_repo):
@@ -565,6 +766,61 @@ def test_a_declarations_file_dex_cannot_span_stays_advisory(sidecar_repo):
     )
     assert added["kind"] == "advisory"
     assert "indents with tabs" in added["action"]
+    assert not payload.get("diffs")
+
+
+def test_emphasis_in_a_declarations_file_is_not_read_as_an_alias(sidecar_repo):
+    """#1255: `*active*` in a description is Markdown, and the edit stays mechanical.
+
+    The text scan that looked for aliases matched emphasis too, so a sidecar
+    whose description stressed a word had every edit downgraded to advice.
+    """
+
+    (sidecar_repo.root / _SIDECAR).write_text(
+        "version: 2\n"
+        "# see the *column* notes\n"
+        "models:\n"
+        "  - name: orders\n"
+        "    description: One row per *placed* order.\n"
+        "    columns:\n"
+        "      - name: order_id\n",
+        encoding="utf-8",
+    )
+    _schema_drift(sidecar_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE")
+
+    rc, payload = sidecar_repo.dex("maintain", "reconcile", "schema")
+
+    assert rc == 0 and payload["status"] == "ok", payload.get("errors")
+    mechanical = [p for p in payload["data"]["proposals"] if p["kind"] == "mechanical"]
+    assert mechanical, payload["data"]["proposals"]
+    assert mechanical[0]["paths"] == [_SIDECAR]
+    diff = next(d for d in payload.get("diffs") or [] if d["path"] == _SIDECAR)
+    assert "discount" in diff["unified"]
+
+
+def test_a_declarations_file_with_a_real_alias_stays_advisory(sidecar_repo):
+    """A real alias still declines the splice: the check narrowed, not the rule."""
+
+    (sidecar_repo.root / _SIDECAR).write_text(
+        "version: 2\n"
+        "_desc: &desc One row per order.\n"
+        "models:\n"
+        "  - name: orders\n"
+        "    description: *desc\n"
+        "    columns:\n"
+        "      - name: order_id\n",
+        encoding="utf-8",
+    )
+    _schema_drift(sidecar_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE")
+
+    rc, payload = sidecar_repo.dex("maintain", "reconcile", "schema")
+
+    assert rc == 0, payload.get("errors")
+    added = next(
+        p for p in payload["data"]["proposals"] if p["finding_code"] == "column_added"
+    )
+    assert added["kind"] == "advisory"
+    assert "anchors or aliases" in added["action"]
     assert not payload.get("diffs")
 
 

@@ -42,16 +42,17 @@ import hashlib
 import math
 import statistics
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..envelope import Cost, EstimateQuality, Paradigm
+from ..envelope import Cost, EstimateQuality, Paradigm, estimate_quality_given
 from ..errors import DexError
 from ..results import ConfirmationRequest
+from ..session_cap import SessionCeilingCap
 
 
 class CostGuardError(DexError):
@@ -278,6 +279,11 @@ def utc_day_start() -> str:
     )
 
 
+UPTIME_LINE = "(warehouse uptime)"
+"""The line of a per-table estimate that carries a warehouse's uptime overhead
+(Snowflake's resume minimum and idle tail): one line, added once per command by
+the handshake that shows the estimate, never folded into a statement's price."""
+
 LEDGER_ENTRY_KINDS = ("reservation", "settlement", "release")
 """Every kind a ledger row may declare, and there are no others.
 
@@ -298,6 +304,7 @@ def ledger_row(
     estimate: float | None = None,
     job_id: str | None = None,
     statement_sha256: str | None = None,
+    warehouse_claim: dict | None = None,
 ) -> dict:
     """One row of the spend ledger, in the one shape every row has.
 
@@ -319,6 +326,12 @@ def ledger_row(
     ``amount`` is signed: a release is a reservation with the sign flipped, and
     the three kinds net to actual spend precisely because nothing clamps it.
 
+    ``warehouse_claim`` is what one command claimed of a compute-time
+    warehouse's current resume cycle (its name, ``resumed_on``, the epoch end of
+    the command's last statement, its AUTO_SUSPEND and what a suspend did), on
+    a zero-amount settlement row. The next command that finds the warehouse in
+    the same cycle reads it back to charge only what it adds (issue #664).
+
     Raises on a kind outside :data:`LEDGER_ENTRY_KINDS`. Every call site passes a
     literal, so this can only fire on a writer being added, which is the moment
     the vocabulary needs defending.
@@ -339,6 +352,7 @@ def ledger_row(
         "estimate": estimate,
         "job_id": job_id,
         "statement_sha256": statement_sha256,
+        "warehouse_claim": warehouse_claim,
     }
 
 
@@ -487,7 +501,7 @@ def settled_ratios(entries: list[dict], *, connector: str, field: str) -> list[f
     own point would report six ratios of a sixth each. Entries are grouped by
     ``reservation_id``, which is exactly the "these settlements are one
     command" fact the ledger already records. A settlement without one (a dbt
-    build, which settles once outside any gate) is its own group.
+    build that settled with no gate) is its own group.
 
     **Nothing that did not finish paying.** A killed process leaves its
     reservation standing with no release, which the ledger documents as the safe
@@ -651,7 +665,11 @@ _UNSET: Any = object()
 
 
 def estimate_quality_of(
-    adapter: Any, estimate: float | None, *, paradigm: Paradigm
+    adapter: Any,
+    estimate: float | None,
+    *,
+    paradigm: Paradigm,
+    unpriced: Collection[str] = (),
 ) -> EstimateQuality | None:
     """How much this connector's estimate is worth, for this estimate.
 
@@ -666,6 +684,13 @@ def estimate_quality_of(
     ``query_estimate``: a third-party adapter that has not declared one reports
     ``unknown`` on a billed paradigm rather than being credited with exactness it
     never claimed.
+
+    ``unpriced`` is the third input (#1099): the codes of the work the command
+    runs that ``estimate`` leaves out. The connector's quality answers for the
+    statements it priced, not for a command that could not price all of its
+    work, so any code lowers it as :func:`~..envelope.estimate_quality_given`
+    says. A :class:`~..envelope.Cost` applies the same rule to its own
+    ``unpriced``, so a caller that stamps the codes on the cost gets it either way.
     """
 
     if paradigm is Paradigm.FREE_LOCAL:
@@ -673,9 +698,9 @@ def estimate_quality_of(
     if estimate is None:
         return EstimateQuality.UNKNOWN
     declared = getattr(adapter, "estimate_quality", None)
-    if isinstance(declared, EstimateQuality):
-        return declared
-    return EstimateQuality.UNKNOWN
+    if not isinstance(declared, EstimateQuality):
+        return EstimateQuality.UNKNOWN
+    return estimate_quality_given(declared, estimate, unpriced)
 
 
 def preflight(
@@ -726,13 +751,15 @@ def preflight(
     return cost
 
 
-def _cap_shortfall(remaining: int, floor: int, unit: str) -> str:
+def _cap_shortfall(remaining: int, floor: int, unit: str, reserve: float = 0.0) -> str:
     """The refusal :meth:`CostGate.statement_cap` raises when what is left of
     the budget cannot be expressed as a cap the server will honour.
 
     Two sentences rather than one per connector: the shortfall is the same
     event whether the floor is one second of statement timeout or BigQuery's
     per-query billing minimum, and the caller's move is the same either way.
+    A reserve is named when there is one, because then the budget is not gone:
+    it is spoken for by spend the command will owe after its statements.
     """
 
     shortfall = (
@@ -743,27 +770,12 @@ def _cap_shortfall(remaining: int, floor: int, unit: str) -> str:
             f"{floor:,}-{unit} minimum this connector can cap a statement at"
         )
     )
+    if reserve > 0:
+        shortfall = (
+            f"{shortfall} once {reserve:,.0f} {unit}s are held back for what the "
+            "warehouse bills outside any statement"
+        )
     return f"{shortfall}; raise --budget or narrow the work"
-
-
-def skipped_handshake_warning(paradigm: Paradigm, confirmed: bool) -> list[str]:
-    """The warning a command carries when the confirm handshake would have
-    fired but the paradigm cannot bill, so nothing needed confirming
-    (issue #197).
-
-    Empty when the caller already confirmed: passing ``--confirm`` on a free
-    connector does no harm and asking why it was unnecessary would only be
-    noise, so this is reserved for the case that would otherwise have been a
-    silent, meaningless ask. Empty on a billed paradigm too, since there the
-    handshake still gates real spend and nothing was skipped.
-    """
-
-    if paradigm is not Paradigm.FREE_LOCAL or confirmed:
-        return []
-    return [
-        "no confirm handshake: this connector cannot bill, so there was "
-        "nothing to confirm and the command ran without asking"
-    ]
 
 
 class CostGate:
@@ -804,10 +816,16 @@ class CostGate:
         session_ceiling_declined: bool = False,
         config_path: Path | None = None,
         history: Callable[[], list[dict]] | None = None,
+        session_ceiling_cap: SessionCeilingCap | None = None,
     ):
         self.paradigm = paradigm
         self.ceiling = ceiling
         self.session_ceiling = session_ceiling
+        # The host's cap (#787), already folded into `session_ceiling` by
+        # whoever built the gate. Held only so a refusal it causes can name it:
+        # "raise the session budget in .dex/config.yml" is wrong advice when
+        # nothing the file says can lift the bound.
+        self.session_ceiling_cap = session_ceiling_cap
         # What this connector's pricing method can achieve at best. Set by the
         # adapter after construction (the gate is built before the adapter that
         # owns it), and read only where a cost is reported, so a gate nobody set
@@ -831,6 +849,24 @@ class CostGate:
         # Nothing is admitted or refused on it, which is why a store without
         # `spend_entries` simply passes None here and loses a sentence.
         self._history = history
+        # The day's ceiling is checked against each command's estimate scaled by
+        # this connector's own settled history (#324). Read once per gate and
+        # cached, before the admission lock rather than inside it, so a ledger
+        # read never makes concurrent commands wait. `_ratio_read` separates
+        # "not read yet" from "read, and there is no usable ratio".
+        self._session_calibration: Calibration | None = None
+        self._ratio_read = False
+        # Whether a command was admitted only because its estimate was
+        # calibrated, so the envelope can say so (see `warnings`).
+        self._admitted_on_calibration = False
+        # Spend the warehouse bills for the command as a whole rather than for
+        # any statement in it (Snowflake's resume minimum and idle tail), set by
+        # the adapter that owns this gate the way `estimate_quality` is.
+        # `settle` books it, so every settlement funnel carries it. Returns the
+        # amount and the notes that explain it, which land in
+        # `settlement_notes` for the command to report.
+        self.settle_overhead: Callable[[], tuple[float, list[str]]] | None = None
+        self.settlement_notes: list[str] = []
         self._estimated = 0.0
         self._billed = 0.0
         self._command_estimate: float | None = None
@@ -884,14 +920,25 @@ class CostGate:
         )
 
     @property
-    def billed(self) -> float:
-        """What statements issued through this gate have actually charged.
+    def reservation_id(self) -> str:
+        """The token tying this gate's reservation, settlements, and release together.
 
-        ``settle`` releases the reservation and folds this into the ledger, so a
-        caller that needs the figure for its own reporting has to read it first.
-        The one caller that does is ``transform build``, where dbt's spend is
-        billed outside the gate entirely and this therefore holds exactly what
-        the folded verification phase charged on top of it.
+        ``transform build`` settles its dbt subprocess outside the gate and stamps
+        that row with this token when a gate exists, so the dbt row and any folded
+        ``--verify`` statement rows join as one command in :func:`settled_ratios`.
+        """
+
+        return self._reservation_id
+
+    @property
+    def billed(self) -> float:
+        """What this gate has actually charged: its statements, plus whatever
+        :meth:`settle` booked for the command as a whole.
+
+        Read it after ``settle`` to have the whole figure. ``transform build``
+        is the caller that needs it for its own reporting, because dbt's spend
+        is billed outside the gate entirely, so this holds exactly what the
+        folded verification phase charged on top of it.
         """
 
         return self._billed
@@ -983,6 +1030,7 @@ class CostGate:
         estimate: float | None = None,
         job_id: str | None = None,
         statement_sha256: str | None = None,
+        warehouse_claim: dict | None = None,
     ) -> None:
         """Write one row and charge it to this gate's own running total.
 
@@ -1004,6 +1052,7 @@ class CostGate:
                 estimate=estimate,
                 job_id=job_id,
                 statement_sha256=statement_sha256,
+                warehouse_claim=warehouse_claim,
             )
         )
         self._ledger_written += amount
@@ -1045,6 +1094,79 @@ class CostGate:
         bounds = [b for b in (self.ceiling, remaining_session) if b is not None]
         return min(bounds) if bounds else None
 
+    def session_ratio(self) -> float | None:
+        """The factor an estimate is scaled by before it meets the day's remainder.
+
+        The worst (``high``) billed-over-estimated ratio among this connector's
+        recent settled commands (#324). A dry-run estimate on a partitioned or
+        clustered table is an upper bound, and the cumulative ceiling summed
+        those bounds as if they were bills, so the last command of a working day
+        was refused against headroom that real spending had never touched. The
+        worst observed ratio, not the median, because it never admits a command
+        the project's own history says would not have fit.
+
+        ``None``, meaning the raw estimate is compared as before, wherever the
+        answer would not be honest: no session ceiling, a free connector, no
+        history reader, too few settled commands (the same minimum the refusal's
+        calibration clause uses), a ratio at or above 1 (calibration only ever
+        loosens the daily check, never tightens it), a ratio of 0 (every recent
+        command billed nothing, which says nothing about the next), or a history
+        read that failed.
+
+        Read before the admission lock and cached, so it never holds the lock
+        across a ledger read; a reading a few milliseconds stale is the same
+        reading, since the ratio is a property of the day's history.
+        """
+
+        if not self._ratio_read:
+            self._ratio_read = True
+            if (
+                self.session_ceiling is not None
+                and self.paradigm is not Paradigm.FREE_LOCAL
+                and self._history is not None
+            ):
+                try:
+                    self._session_calibration = calibration_of(
+                        settled_ratios(
+                            self._history(),
+                            connector=self.connector,
+                            field=self.ledger_field(),
+                        )
+                    )
+                except Exception:
+                    # Same reasoning as `_calibrated`: the reader is a backend's
+                    # own code, and an unreadable history is a missing sentence of
+                    # evidence, never a reason to refuse or to admit.
+                    self._session_calibration = None
+        calibration = self._session_calibration
+        if calibration is None or not 0.0 < calibration.high < 1.0:
+            return None
+        return calibration.high
+
+    def admission_ceiling(self) -> float | None:
+        """The bound an estimate is admitted against: :meth:`effective_ceiling`
+        with its session term calibrated.
+
+        ``min(--budget, remaining / ratio)``, which is the same comparison as
+        ``estimate x ratio <= remaining``. The per-command ``--budget`` keeps
+        meeting the raw estimate, since that is the handshake the caller
+        confirmed. Everything that is not admission keeps the raw remainder:
+        :meth:`effective_ceiling` is what ``cost.ceiling`` reports and what
+        :meth:`statement_cap` hands the warehouse, so the day stays bounded
+        physically by what is really left whatever the estimate was scaled by.
+        """
+
+        ratio = self.session_ratio()
+        if ratio is None:
+            return self.effective_ceiling()
+        remaining_session = (
+            max(self.session_ceiling - self.session_spent, 0.0) / ratio
+            if self.session_ceiling is not None and self.session_spent is not None
+            else None
+        )
+        bounds = [b for b in (self.ceiling, remaining_session) if b is not None]
+        return min(bounds) if bounds else None
+
     def preflight_command(self, estimate: float) -> Cost:
         """The confirm handshake, called once per command with the free
         whole-command dry-run total.
@@ -1075,10 +1197,11 @@ class CostGate:
         """
 
         self._command_estimate = estimate
+        self.session_ratio()  # the history read, outside the lock
         try:
             with self._admission():
-                ceiling = self.effective_ceiling()
-                cost = self._cost(estimate, ceiling)
+                ceiling = self.admission_ceiling()
+                cost = self._cost(estimate)
                 if ceiling is not None and estimate > ceiling:
                     raise OverCeilingError(
                         f"estimated cost {estimate} exceeds the ceiling {ceiling} "
@@ -1086,6 +1209,7 @@ class CostGate:
                         "work",
                         cost=cost,
                     )
+                self._note_calibrated_admission(estimate)
                 if self.paradigm is not Paradigm.FREE_LOCAL:
                     if not self.confirmed:
                         raise ConfirmationRequiredError(cost)
@@ -1105,8 +1229,40 @@ class CostGate:
             # refusal's history read. Re-raised rather than mutated, the way
             # every other refusal in this engine that gains a clause is, so the
             # exception stays a plain immutable refusal carrying the same cost.
-            raise self._calibrated(exc) from exc
+            raise self._calibrated(self._capped(exc)) from exc
         return cost
+
+    def cap_binds(self) -> bool:
+        """Whether the host's cap is what an over-ceiling refusal ran into: a
+        cap is set, it is the ceiling in force (not a lower committed one), and
+        the day's remainder rather than the per-command budget is the tighter
+        bound. Read only on a refusal, so the readings it needs already exist."""
+
+        cap = self.session_ceiling_cap
+        if cap is None or self.session_ceiling is None:
+            return False
+        if self.session_ceiling < cap.value:
+            return False
+        if self.session_spent is None:
+            return False
+        remaining = max(self.session_ceiling - self.session_spent, 0.0)
+        return self.ceiling is None or remaining < self.ceiling
+
+    def _capped(self, exc: OverCeilingError) -> OverCeilingError:
+        """``exc`` naming the host's cap as its source, when the cap is what
+        bound; ``exc`` untouched otherwise, so a run with no cap refuses in
+        exactly the words it always has."""
+
+        if self.session_ceiling_cap is None or not self.cap_binds():
+            return exc
+        capped = OverCeilingError(
+            f"{exc}. The daily ceiling in force is "
+            f"{self.session_ceiling_cap.named()}; neither --budget nor "
+            ".dex/config.yml can raise it, only the host can",
+            cost=exc.cost,
+        )
+        capped.__cause__ = exc
+        return capped
 
     def _calibrated(self, exc: OverCeilingError) -> OverCeilingError:
         """``exc`` with what the ledger knows about this connector's estimates.
@@ -1207,20 +1363,38 @@ class CostGate:
         ``FREE_LOCAL`` never asks here either (issue #197), even if a numeric
         ceiling happens to be configured for it: the phase spends nothing to
         fit against.
+
+        A command that was never confirmed asks here even when the phase fits.
+        That happens when nothing before the phase needed paying for (every
+        profile `explore relationships --verify` reads was fresh in the
+        cache), so no earlier handshake ran. Admitting the phase there only
+        moved the ask to the first statement, whose bare refusal carried no
+        hint and one statement's unfloored bytes (#892 dogfood).
         """
 
+        self.session_ratio()  # the history read, outside the lock
         with self._admission():
-            ceiling = self.effective_ceiling()
+            ceiling = self.admission_ceiling()
             needed = self._estimated + estimate
-            cost = self._cost(needed, ceiling)
-            if (
-                self.paradigm is not Paradigm.FREE_LOCAL
-                and ceiling is not None
-                and needed > ceiling
+            cost = self._cost(needed)
+            if self.paradigm is not Paradigm.FREE_LOCAL and (
+                not self.confirmed or (ceiling is not None and needed > ceiling)
             ):
                 raise ConfirmationRequiredError(cost)
+            self._note_calibrated_admission(needed)
             self._reserve_to(needed)
         return cost
+
+    def _note_calibrated_admission(self, estimate: float) -> None:
+        """Remember that ``estimate`` fit only because it was calibrated.
+
+        Called inside admission, after the decision, with the reading the
+        decision was made on.
+        """
+
+        raw = self.effective_ceiling()
+        if raw is not None and estimate > raw:
+            self._admitted_on_calibration = True
 
     def charge(self, estimate: float) -> None:
         """Gate one statement on the confirmed run. Accumulates estimates so a
@@ -1243,27 +1417,51 @@ class CostGate:
         The reading has to exist before a ceiling derived from it can be trusted.
         """
 
+        try:
+            self._charge(estimate)
+        except OverCeilingError as exc:
+            raise self._capped(exc) from exc
+
+    def _charge(self, estimate: float) -> None:
         needed = self._estimated + estimate
         unmeasured_session = (
             self.session_ceiling is not None and self.session_spent is None
         )
+        self.session_ratio()  # the history read, outside the lock
         if unmeasured_session or (self._reserved and needed > self._reserved):
             with self._admission():
                 preflight(
                     needed,
-                    self.effective_ceiling(),
+                    self.admission_ceiling(),
                     paradigm=self.paradigm,
                     confirmed=self.confirmed,
                 )
+                self._note_calibrated_admission(needed)
                 self._reserve_to(needed)
         else:
             preflight(
                 needed,
-                self.effective_ceiling(),
+                self.admission_ceiling(),
                 paradigm=self.paradigm,
                 confirmed=self.confirmed,
             )
+            self._note_calibrated_admission(needed)
         self._estimated = needed
+
+    def release_charge(self, estimate: float) -> None:
+        """Give back part of what :meth:`charge` accumulated, for headroom a
+        statement booked and did not need.
+
+        An adapter whose cap is a client-side watchdog books more than a
+        statement's estimate so the watchdog does not stop honest work at the
+        estimate itself. That headroom belongs to the one statement: left in the
+        running total, the next statement of the same confirmed command would
+        find the ceiling already taken by time nothing spent. Only the running
+        estimate moves. The reservation stays where it was until the command
+        settles, and what was billed is never touched.
+        """
+
+        self._estimated = max(0.0, self._estimated - max(float(estimate), 0.0))
 
     def try_charge(self, estimate: float) -> bool:
         """Non-raising :meth:`charge` for optional spend (e.g. distinct-count
@@ -1275,7 +1473,14 @@ class CostGate:
             return False
         return True
 
-    def statement_cap(self, *, unit: str, minimum: int = 1) -> int | None:
+    def statement_cap(
+        self,
+        *,
+        unit: str,
+        minimum: int = 1,
+        reserve: float = 0.0,
+        reserve_in_booking: bool = False,
+    ) -> int | None:
         """The server-side cap to hand the warehouse for the next statement, in
         the paradigm's unit (bytes for ``maximum_bytes_billed``, seconds for a
         statement timeout), or ``None`` when no ceiling applies at all.
@@ -1299,18 +1504,35 @@ class CostGate:
         refused by the server rather than bounded by it. ``unit`` names that unit
         in the refusal in the connector's own vocabulary (a "database-second", a
         "byte"), because it is what the caller has to raise ``--budget`` in.
+
+        ``reserve`` is spend the command will owe after this statement that no
+        statement will report, held out of the cap so the server stops the
+        statement while the whole command still fits the confirmed budget:
+        Snowflake bills a resumed warehouse's 60-second minimum and its idle
+        tail until auto-suspend, and a statement allowed to run to the ceiling
+        would leave the tail over it.
+
+        ``reserve_in_booking`` says the caller booked that reserve on top of the
+        statement's own allowance, so it comes off the booking as well. Without
+        it a statement could run into the part of the reservation held for the
+        overhead, and the command would settle past what it reserved of the
+        day's headroom.
         """
 
         floor = max(minimum, 1)
-        remaining = self._remaining_for_statement()
+        remaining = self._remaining_for_statement(
+            reserve, reserve_in_booking=reserve_in_booking
+        )
         if remaining is not None and remaining < floor:
             raise OverCeilingError(
-                _cap_shortfall(remaining, floor, unit),
+                _cap_shortfall(remaining, floor, unit, reserve),
                 cost=self._cost(self._estimated),
             )
         return remaining
 
-    def _remaining_for_statement(self) -> int | None:
+    def _remaining_for_statement(
+        self, reserve: float = 0.0, *, reserve_in_booking: bool = False
+    ) -> int | None:
         """What remains of the effective ceiling after everything already
         charged, as the integer every connector's cap setting takes: ``None``
         when nothing bounds the statement, 0 when the budget is exhausted, and
@@ -1339,14 +1561,23 @@ class CostGate:
         ``session_ceiling`` was set, since that is what creates a reservation at
         all. So the exhaustion test reads the ceiling, and the booking is only
         ever allowed to *tighten* the cap, never to turn it into a refusal.
+
+        **The reserve comes off the ceiling term only.** The ceiling is the
+        promise, so what the command will owe after its statements has to fit
+        under it. The booking is the estimate, and the estimate already carries
+        that same overhead as one of its lines; taking it off the booking a
+        second time would leave a statement capped at its bare heuristic, which
+        on a warehouse that has just resumed is a cap the resume alone can hit.
         """
 
         ceiling = self.effective_ceiling()
-        remaining = None if ceiling is None else ceiling - self._billed
+        remaining = None if ceiling is None else ceiling - self._billed - reserve
         if remaining is not None and remaining < 1:
             return 0
         if self._reserved:
             booked = self._reserved - self._billed
+            if reserve_in_booking:
+                booked -= reserve
             remaining = booked if remaining is None else min(remaining, booked)
         if remaining is None:
             return None
@@ -1374,6 +1605,28 @@ class CostGate:
             *unserialized_ledger_warning(
                 self.paradigm, self.session_ceiling, self.serialized
             ),
+            *self._calibrated_admission_warning(),
+        ]
+
+    def _calibrated_admission_warning(self) -> list[str]:
+        """Say so when a command fit the day's ceiling only once calibrated (#324).
+
+        Its raw estimate was above what remains of ``budget.session_ceiling``, and
+        it was admitted because this connector's worst observed ratio puts its
+        likely bill under that remainder. The warehouse cap still binds at the
+        real remainder, which is the part a reader must not lose.
+        """
+
+        calibration = self._session_calibration
+        if not self._admitted_on_calibration or calibration is None:
+            return []
+        return [
+            "admitted against the cumulative ceiling on a calibrated estimate: "
+            "its raw estimate exceeds what remains of budget.session_ceiling "
+            f"today, but the last {calibration.samples} settled {self.connector} "
+            f"commands billed at most {calibration.high:.0%} of estimate, which "
+            "puts it under the remainder. The warehouse is still capped at the "
+            "real remainder, so the day cannot overspend"
         ]
 
     def record_billed(
@@ -1411,6 +1664,36 @@ class CostGate:
             else None,
         )
 
+    def record_claim(self, claim: dict) -> None:
+        """Ledger what this command claimed of a warehouse's resume cycle, as a
+        zero-amount settlement row in its own reservation group (see
+        :func:`ledger_row`). Zero, because what the claim cost is already
+        booked by the overhead row beside it; the row exists to be read back."""
+
+        self._append(
+            "settlement", 0.0, estimate=self._command_estimate, warehouse_claim=claim
+        )
+
+    def warehouse_claims(self) -> list[dict]:
+        """Every warehouse claim in this connector's recent ledger, oldest
+        first, for the uptime model to find the cycle it joins. Empty when the
+        store keeps no readable history, which leaves the model charging a
+        full tail: the safe direction."""
+
+        if self._history is None:
+            return []
+        try:
+            entries = self._history()
+        except Exception:
+            return []
+        return [
+            entry["warehouse_claim"]
+            for entry in entries
+            if isinstance(entry, dict)
+            and entry.get("connector") == self.connector
+            and isinstance(entry.get("warehouse_claim"), dict)
+        ]
+
     def settle(self) -> None:
         """Release the unspent hold and re-read the day, once per command.
 
@@ -1425,21 +1708,35 @@ class CostGate:
         expiry: expiring a hold would mean teaching every backend's
         ``spend_since`` to tell the entry kinds apart and reason about time,
         which is a protocol change for a case the three funnels already cover.
+
+        **What the warehouse bills for the command as a whole is booked here
+        first**, through ``settle_overhead``, as one more settlement row inside
+        this command's reservation group. Here because this is the one moment
+        every funnel shares, a failed or interrupted command included, and
+        because the overhead is only knowable once the last statement is done.
+        It runs outside the admission section, since it may ask the warehouse a
+        question, and the release runs even when it fails.
         """
 
         if self._settled:
             return
         self._settled = True
-        # Entering the section re-reads the day, which is what makes
-        # `spend_summary` report the true total rather than this command's view
-        # of it. Releasing after that needs no second read: the release lowers
-        # the live total and this gate's own written total by the same amount,
-        # so the difference between them, which is what `session_spent` holds,
-        # does not move.
-        with self._admission(strict=False):
-            if self._reserved:
-                self._append("release", -self._reserved)
-                self._reserved = 0.0
+        try:
+            if self.settle_overhead is not None:
+                overhead, self.settlement_notes = self.settle_overhead()
+                if overhead > 0:
+                    self.record_billed(overhead)
+        finally:
+            # Entering the section re-reads the day, which is what makes
+            # `spend_summary` report the true total rather than this command's
+            # view of it. Releasing after that needs no second read: the release
+            # lowers the live total and this gate's own written total by the
+            # same amount, so the difference between them, which is what
+            # `session_spent` holds, does not move.
+            with self._admission(strict=False):
+                if self._reserved:
+                    self._append("release", -self._reserved)
+                    self._reserved = 0.0
 
     def cost(self) -> Cost:
         """The preflight cost to stamp into the envelope: the whole-command
@@ -1480,7 +1777,9 @@ class CostGate:
                 else None
             ),
             # A gate settles from figures the warehouse handed back statement by
-            # statement, so what it reports is always settled. The flag is
+            # statement, plus any overhead the adapter booked at settlement from
+            # the warehouse's billing rules (named in `settlement_notes`), so what
+            # it reports is always a ledgered figure and always settled. The flag is
             # reported anyway, and always, because a key present on some spend
             # blocks and absent on others reads as a default rather than as a key
             # to look for elsewhere. `transform build` is where it varies: dbt

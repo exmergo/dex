@@ -27,7 +27,14 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, Field
 
-from ..cache import Dataset, DexCache, PIIFlag, Relationship, join_columns_by_dataset
+from ..cache import (
+    Dataset,
+    DatasetDeclaration,
+    DexCache,
+    PIIFlag,
+    Relationship,
+    join_columns_by_dataset,
+)
 
 # Matches `DexConfig.profile_top_n`, so a default map's payload covers exactly the
 # objects a default map profiled: the cap binds on a warehouse big enough to have
@@ -40,6 +47,97 @@ MAX_COLUMNS_PER_OBJECT = 12
 # at the same point.
 MAX_EDGES = 40
 MAX_DATA_QUALITY_PER_OBJECT = 5
+# A declaration's columns (#498) are budgeted like the profiled ones, for the
+# same reason: past a dozen, an object's declaration is its schema again.
+MAX_DECLARED_COLUMNS = MAX_COLUMNS_PER_OBJECT
+# The rank cutoff's leftovers, named rather than counted (#540). Sized like the
+# objects the map does report, so a default cutoff names as many objects as it
+# profiled; namespaces get the same budget, which a source allowlist rarely nears.
+MAX_SKIPPED_OBJECTS = 25
+MAX_SKIPPED_NAMESPACES = 25
+
+
+class SkippedNamespace(BaseModel):
+    """How many of the rank cutoff's skipped objects sit in one namespace.
+
+    A record rather than a ``{namespace: count}`` mapping for the reason
+    :meth:`..results.MapResult.data` gives: a warehouse name must never become a
+    JSON key, because the envelope sanitizer matches keys against secret-like
+    words, and a schema named ``auth_tokens`` would take the command down.
+    """
+
+    namespace: str
+    count: int
+
+
+class SkippedObjects(BaseModel):
+    """What the rank cutoff did not profile, so a caller can decide up front.
+
+    ``count`` is every skipped object. ``by_namespace`` groups them by the
+    dataset or schema they sit in, largest first, and ``objects`` names them in
+    rank order, highest first, which is the order worth profiling them in. Both
+    lists are capped, and each cut is counted (``elided_namespaces``,
+    ``elided``), so a short list is never read as the whole of it. A run that
+    profiled everything reports ``count: 0`` and two empty lists.
+    """
+
+    count: int = 0
+    by_namespace: list[SkippedNamespace] = Field(default_factory=list)
+    objects: list[str] = Field(default_factory=list)
+    elided: int = 0
+    elided_namespaces: int = 0
+
+
+class ExcludedObjects(BaseModel):
+    """What ranking left out by default, and why (#1311).
+
+    ``reason`` names what the objects were recognised as (``elementary``, the
+    Elementary dbt package's own tables), and is ``None`` when nothing was left
+    out. An excluded object is not ranked, not profiled by ``explore map`` and not
+    described in its payload, and it is not in ``skipped``, which is the rank
+    cutoff's: the two answer different questions. ``explore diagram`` and
+    ``explore relationships`` report the same block for the tables they leave out
+    (#1494). ``by_namespace``, ``objects`` and the elision counts are capped and
+    counted as ``skipped``'s are, and ``objects`` is sorted by name, since an
+    excluded object has no rank.
+    """
+
+    count: int = 0
+    reason: str | None = None
+    by_namespace: list[SkippedNamespace] = Field(default_factory=list)
+    objects: list[str] = Field(default_factory=list)
+    elided: int = 0
+    elided_namespaces: int = 0
+
+
+def summarize_skipped(
+    ranked: list[str],
+    *,
+    max_objects: int = MAX_SKIPPED_OBJECTS,
+    max_namespaces: int = MAX_SKIPPED_NAMESPACES,
+) -> SkippedObjects:
+    """``ranked`` (skipped identifiers, highest rank first) as a bounded block.
+
+    The namespace is everything before an identifier's last dot, the split the
+    map's own scope bookkeeping uses, so ``project.staging.orders`` and
+    ``db.staging.orders`` stay distinct where two databases share a schema name.
+    """
+
+    counts: dict[str, int] = {}
+    for identifier in ranked:
+        namespace = identifier.rpartition(".")[0] or identifier
+        counts[namespace] = counts.get(namespace, 0) + 1
+    grouped = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return SkippedObjects(
+        count=len(ranked),
+        by_namespace=[
+            SkippedNamespace(namespace=name, count=n)
+            for name, n in grouped[:max_namespaces]
+        ],
+        objects=ranked[:max_objects],
+        elided=max(len(ranked) - max_objects, 0),
+        elided_namespaces=max(len(grouped) - max_namespaces, 0),
+    )
 
 
 class MapColumn(BaseModel):
@@ -67,6 +165,10 @@ class MapObject(BaseModel):
     load-bearing" rather than only "how big is it". Empty means the layer reaches
     it through none, or that no project was read, which is the ordinary case: the
     link is folded in only under ``--use-project``.
+
+    ``declaration`` is the project's declaration of the model on this relation
+    (#498), present only under ``--use-project`` and only where one resolved;
+    the payload leaves the key out otherwise rather than reporting it null.
     """
 
     identifier: str
@@ -77,6 +179,7 @@ class MapObject(BaseModel):
     grain: list[str] | None = None
     candidate_key: list[str] | None = None
     semantic_models: list[str] = Field(default_factory=list)
+    declaration: DatasetDeclaration | None = None
     columns: list[MapColumn] = Field(default_factory=list)
     elided_column_count: int = 0
     pii_column_count: int = 0
@@ -104,6 +207,7 @@ def summarize_map(
     max_columns: int = MAX_COLUMNS_PER_OBJECT,
     max_edges: int = MAX_EDGES,
     max_data_quality: int = MAX_DATA_QUALITY_PER_OBJECT,
+    excluded: frozenset[str] = frozenset(),
 ) -> MapView:
     """Reduce ``cache`` to the findings worth returning in one envelope.
 
@@ -116,9 +220,18 @@ def summarize_map(
     ``detail`` widens eligibility to objects that were inventoried but never
     profiled, and the selection to every column. It lifts none of the caps, which
     always bind.
+
+    ``excluded`` (lowered identifiers) are objects ranking left out by default
+    (#1311): never described here, even where an earlier ``explore profile``
+    left a profile in the cache, and counted in the result's ``excluded`` block
+    rather than in ``elided_object_count``.
     """
 
-    ranked = cache.ranked_datasets(profiled_only=not detail)
+    ranked = [
+        d
+        for d in cache.ranked_datasets(profiled_only=not detail)
+        if d.identifier.lower() not in excluded
+    ]
     kept = ranked[:max_objects]
     kept_lower = {d.identifier.lower() for d in kept}
 
@@ -156,6 +269,7 @@ def summarize_map(
                 grain=dataset.grain,
                 candidate_key=_best_key(dataset),
                 semantic_models=list(dataset.semantic_models),
+                declaration=capped_declaration(dataset.declaration, max_columns),
                 columns=[
                     MapColumn(
                         name=column.name,
@@ -203,6 +317,16 @@ def summarize_map(
         notes.append(
             f"{dropped_edges} relationship(s) are not listed: " + ", ".join(reasons)
         )
+    trimmed_declared = sum(
+        o.declaration.elided_column_count for o in objects if o.declaration
+    )
+    if trimmed_declared:
+        notes.append(
+            f"{trimmed_declared} declared column(s) are not listed: each "
+            f"declaration reports at most {max_columns} columns, with the rest "
+            "counted in its elided_column_count; `explore profile <object> "
+            "--use-project --columns all` lists every one"
+        )
     trimmed_findings = sum(o.elided_data_quality_count for o in objects)
     if trimmed_findings:
         notes.append(
@@ -233,3 +357,25 @@ def _best_key(dataset: Dataset) -> list[str] | None:
         if group:
             return list(group)
     return None
+
+
+def capped_declaration(
+    declaration: DatasetDeclaration | None, max_columns: int | None
+) -> DatasetDeclaration | None:
+    """``declaration`` with at most ``max_columns`` columns, the rest counted.
+
+    None lifts the cap. A copy, so the dataset keeps every column for a library
+    caller reading it directly.
+    """
+
+    if declaration is None or max_columns is None:
+        return declaration
+    cut = max(0, len(declaration.columns) - max_columns)
+    if not cut:
+        return declaration
+    return declaration.model_copy(
+        update={
+            "columns": declaration.columns[:max_columns],
+            "elided_column_count": declaration.elided_column_count + cut,
+        }
+    )

@@ -13,14 +13,16 @@ re-planning the same change is idempotent and yields the same id.
 
 from __future__ import annotations
 
+import contextlib
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..diffs import file_diff
 from ..edits import ApplyResult, Edit, EditOp, content_hash
@@ -81,6 +83,18 @@ class EditKind(str, Enum):
     # profiles carries a secret-guard so no credential enters the plan diff.
     PROJECT_YML = "project_yml"
     PROFILES_YML = "profiles_yml"
+    # A file of an orchestration project that `transform orchestration eject`
+    # writes or removes (#1751): the component's defs.yaml, the Python module
+    # replacing it, and the eject marker. Admitted only on that route's own edit
+    # target, whose surface is exactly those files, so no other route authors
+    # Python in an orchestration project.
+    ORCHESTRATION_EJECT = "orchestration_eject"
+    # A file of the orchestration project beside the dbt project (#1721):
+    # `dex_schedule.yml` and a component's `defs.yaml`, under
+    # `orchestration.path` and nowhere else. Its path is written from the
+    # repository root, since the orchestration project is not inside the dbt
+    # project, and `transform.orchestration_edits` is its containment.
+    ORCHESTRATION_YML = "orchestration_yml"
 
 
 class PlanEdit(Edit):
@@ -92,13 +106,72 @@ class TransformPlan(BaseModel):
     plan_id: str
     created_at: str
     intent: str
-    # Relative to the repo root, so a plan stays valid when the repo moves.
+    # Relative to the repo root, so a plan stays valid when the repo moves, and
+    # spelled with forward slashes on every platform: an exported plan digests
+    # this string and another checkout joins it, possibly on another OS.
     project_dir: str
     # Which independent repository axis owns the edits. Old stored plans omit
     # this and remain transformation-project plans by default.
     edit_target: str = "project"
     edits: list[PlanEdit]
     applied_at: str | None = None
+    # The existing models this plan rewrites, each with what static row
+    # attribution could say about it (`attributed`, `unattributed`, `none`),
+    # recorded when the plan offered `transform compare` (#1049). None on a plan
+    # that rewrites no existing model, and on plans stored before the field.
+    refactor_models: dict[str, str] | None = None
+    # Per rewritten model, whether the offer found its baseline ready to compare
+    # (no upstream build attempt failed or skipped, #1114). A `--for-plan` build
+    # reads it: a rewrite applied uncompared while it could have been compared
+    # is unfinished work (#1230). None on plans stored before the field.
+    refactor_baseline_ready: dict[str, bool] | None = None
+    # The last `transform compare` verdict per model (status, reason_code,
+    # compared_at, input_scope, compiled digests), so `transform apply` and a
+    # `--for-plan` build can say whether a rewrite was compared. Bookkeeping
+    # about the plan rather than part of it: the portable document and its
+    # digest carry the edits alone, so recording a verdict moves no digest.
+    comparisons: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Per model, the identifier conversions the plan adds and what each did to
+    # the model's entities when planned (#861): status, reason_code, column and
+    # the conversion as authored. Bookkeeping like `comparisons`, outside the
+    # digest, so a `--for-plan` build can carry an undeclared loss or an
+    # unchecked conversion into its completion obligations.
+    identifier_conversions: dict[str, list[dict[str, Any]]] | None = None
+    # Per model, the changes the plan makes beside its request that an
+    # assumption must record (#1115): a population change, a removed output,
+    # a changed cast, aggregate or NULL treatment, each `declared` or
+    # `undeclared`, plus `unchecked` where the edit could not be read.
+    # Bookkeeping outside the digest, read by a `--for-plan` build.
+    change_scope: dict[str, list[dict[str, Any]]] | None = None
+    # What `transform apply --accept-population-change "<reason>"` accepted
+    # (#1230): the reason, when, and the undeclared population changes it
+    # covered. Bookkeeping outside the digest like `change_scope`, read by a
+    # `--for-plan` build, which reports each as `accepted`.
+    population_acceptance: dict[str, Any] | None = None
+    # A package override `transform repair` drafted (#1229): the node, the
+    # conversions and what they rest on, read by a `--for-plan` build to hold the
+    # repair to its obligations. Bookkeeping outside the digest, like the two above.
+    repair: dict[str, Any] | None = None
+    # Each model file this plan replaced or deleted, as it read just before
+    # `transform apply` wrote over it (#1231): the pre-plan SQL a `--for-plan`
+    # build re-executes to measure what the change did to the models below it.
+    # Bookkeeping outside the digest, like the fields above; None until applied
+    # and on plans applied before the field.
+    baseline_sources: dict[str, str] | None = None
+    # The retirement contract (#858): which flag value's behavior survives and
+    # what each output must hold. Intent rather than bookkeeping, so unlike the
+    # two above it travels in the plan document and, where present, its digest.
+    retirement: dict[str, Any] | None = None
+    # The toggle contract (#1113): a flag that stays live, its on and off values
+    # and the columns it governs, plus the producers the plan's compile found.
+    # Intent like `retirement`, so it travels in the plan document and digest.
+    toggle: dict[str, Any] | None = None
+    # The schedule this plan derived from the declarations (#1723): the path and
+    # the whole file a fresh derivation writes, before any hand edit on disk is
+    # kept. Once the plan is applied, the next plan reads it as what Dex last
+    # wrote, so an entry on disk that differs from it is a hand edit. Recorded
+    # outside the digest, as `population_acceptance` is.
+    orchestration: dict[str, Any] | None = None
 
 
 def contained_key(rel_path: str, surface: list[str]) -> str:
@@ -276,6 +349,8 @@ def admit_edit(
     *,
     cache: Any = None,
     pii_overrides: Any = None,
+    compiled: Any = None,
+    defer_compilation: bool = False,
 ) -> list[str]:
     """Every check that can refuse one dbt-shaped edit, and the warnings it
     raises. Stores nothing, writes nothing, reads no subprocess.
@@ -295,6 +370,12 @@ def admit_edit(
     ("a snapshot_sql edit must live under the project's snapshot paths"). dex
     refuses on its own terms first; dbt's parser is the backstop behind it.
     """
+
+    # An orchestration file is not in the dbt project, so none of dbt's
+    # placement applies to it; `plan` admits it against the orchestration
+    # surface instead (`orchestration_edits.admit_orchestration_edit`).
+    if edit.kind is EditKind.ORCHESTRATION_YML:
+        return []
 
     from ..dbt_project import contained_path, path_family
 
@@ -327,7 +408,135 @@ def admit_edit(
         return []
     from .validate import validate_edit
 
-    return validate_edit(edit, cache=cache, pii_overrides=pii_overrides)
+    return validate_edit(
+        edit,
+        cache=cache,
+        pii_overrides=pii_overrides,
+        compiled=compiled,
+        defer_compilation=defer_compilation,
+        # Both the project view and the disk: a file the view skipped (an
+        # existing seed it could not decode) is not a new one (#647).
+        created=edit.path not in view.files and not resolved.exists(),
+    )
+
+
+#: Each path family's key in ``dbt_project.yml``, and dbt's default where the
+#: key is absent, in :meth:`DbtProjectView.path_families`'s order.
+_PATH_FAMILY_KEYS = (
+    ("macro", "macro-paths", "macros"),
+    ("snapshot", "snapshot-paths", "snapshots"),
+    ("seed", "seed-paths", "seeds"),
+    ("test", "test-paths", "tests"),
+    ("analysis", "analysis-paths", "analyses"),
+    ("model", "model-paths", "models"),
+)
+
+
+def _proposed_path_families(
+    view: Any, edits: list[PlanEdit]
+) -> list[tuple[str, list[str]]]:
+    """The dbt project's path families as the plan leaves them: read from the
+    ``dbt_project.yml`` the plan writes, where it writes one, and otherwise
+    the project's own. A proposed file that is not a YAML mapping is the
+    ``project_yml`` edit's to refuse; until then the project's paths stand.
+
+    A plan with more than one ``project_yml`` edit is refused: the writer
+    applies them in order, so the paths it leaves are the last one's, and
+    reading another would hold the orchestration files to paths the project
+    never has."""
+
+    projects = [e for e in edits if e.kind is EditKind.PROJECT_YML]
+    if len(projects) > 1:
+        raise PlanError(
+            f"the plan holds {len(projects)} edits of dbt_project.yml; one edit "
+            "per file, so the paths an orchestration file is held to are the "
+            "ones the plan leaves"
+        )
+    for edit in edits:
+        if edit.kind is not EditKind.PROJECT_YML or edit.op is not EditOp.UPSERT:
+            continue
+        families = path_families_in(edit.new_content or "")
+        if families is None:
+            break
+        return families
+    return view.path_families()
+
+
+def path_families_in(text: str) -> list[tuple[str, list[str]]] | None:
+    """The path families a ``dbt_project.yml`` text declares, in
+    :meth:`DbtProjectView.path_families`'s order, or ``None`` where the text is
+    not a YAML mapping."""
+
+    try:
+        raw = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    families: list[tuple[str, list[str]]] = []
+    for family, key, default in _PATH_FAMILY_KEYS:
+        # A null key is dbt's default, as an absent one is.
+        configured = raw.get(key)
+        if configured is None:
+            configured = [default]
+        elif isinstance(configured, str):
+            configured = [configured]
+        if not isinstance(configured, list):
+            configured = []
+        families.append(
+            (family, [path for path in configured if isinstance(path, str)])
+        )
+    return families
+
+
+def overlapping_path_family(
+    target: Path, project: Path, families: list[tuple[str, list[str]]]
+) -> tuple[str, str] | None:
+    """The ``(family, configured path)`` of the dbt project at ``project`` that
+    ``target`` sits at or under, or ``None``. dbt reads any YAML under its
+    paths, so nothing of the orchestration project's may be there."""
+
+    target = target.resolve()
+    for family, configured_paths in families:
+        for configured in configured_paths:
+            under = (project / configured).resolve()
+            if target == under or under in target.parents:
+                return family, configured
+    return None
+
+
+def refuse_orchestration_in_dbt_paths(
+    checked: list[PlanEdit],
+    edits: list[PlanEdit],
+    orchestration: Any,
+    project: Path,
+    view: Any,
+) -> None:
+    """Refuse an ``orchestration_yml`` edit in ``checked`` whose file sits under
+    one of the dbt project's path families, as ``edits`` leave them (#1721).
+
+    dbt reads any YAML under its paths (a model path's YAML is model
+    properties), so a file there would be two projects' at once. Checked where a
+    plan is made and again where it is applied, against the applying
+    checkout's own dbt project, since a stored plan or a plan document is never
+    trusted for where its files may go. ``orchestration`` None is the writer's
+    to refuse."""
+
+    ours = [e for e in checked if e.kind is EditKind.ORCHESTRATION_YML]
+    if not ours or orchestration is None:
+        return
+    families = _proposed_path_families(view, edits)
+    for edit in ours:
+        target = orchestration.contained(edit.path)
+        overlap = overlapping_path_family(target, project, families)
+        if overlap is not None:
+            family, configured = overlap
+            raise PlanError(
+                f"{edit.path} is inside the dbt project's {family} "
+                f"paths ({configured}), which dbt reads; "
+                "orchestration.path must not overlap the dbt project's "
+                "paths"
+            )
 
 
 def plan(
@@ -342,8 +551,15 @@ def plan(
     edit_target: str = "project",
     pii_overrides: Any = None,
     conventions: ConventionWarnings | None = None,
+    dialect: str | None = None,
+    compiled_models: Any = None,
+    orchestration: Any = None,
 ) -> tuple[TransformPlan, list[dict[str, Any]], list[str]]:
     """Validate agent-authored edits and store them as a plan. Writes no source file.
+
+    ``orchestration`` is the orchestration project an ``orchestration_yml`` edit
+    may write into (:class:`~.orchestration_edits.OrchestrationSurface`), or
+    ``None`` where orchestration is off, which refuses such an edit.
 
     Returns the plan, the reviewable diffs against the current project, and any
     validation warnings. Each edit is pinned to the sha256 of the file it would
@@ -378,16 +594,23 @@ def plan(
     directly gets the same reading a configured repo gets by default; switching
     one off is a choice a project makes, not something a caller falls into by
     not passing it.
+
+    ``dialect`` is the connector's sqlglot dialect, which
+    :func:`reserved_column_warnings` checks column names against. Absent, that
+    check is skipped.
     """
 
     if not edits:
         raise PlanError("a plan needs at least one edit")
-    if edit_target not in {"project", "semantic"}:
+    if edit_target not in {"project", "semantic", "orchestration"}:
         raise PlanError(f"unknown edit target '{edit_target}'")
-    if (edit_target == "semantic") != (semantic_layer is not None):
+    # An orchestration eject (#1751) is a document target too: its surface is
+    # the exact files it names, pinned, diffed and applied as a semantic
+    # document's are.
+    if (edit_target != "project") != (semantic_layer is not None):
         raise PlanError(
-            "semantic plans need a semantic-layer edit target, and project "
-            "plans may not carry one"
+            "semantic and orchestration plans need a document edit target, and "
+            "project plans may not carry one"
         )
 
     # A format that does not place is not routed through this seam at all: it goes
@@ -440,12 +663,13 @@ def plan(
 
     warnings: list[str] = []
     pinned: list[PlanEdit] = []
+    orchestration_paths: set[str] = set()
     diffs: list[dict[str, Any]] = []
-    # Read at most once, and only when a seed is actually in the plan: the cache
-    # is a stored document, and every other kind has no use for it.
+    # Read at most once, and only when something needs it: a seed in the plan, or
+    # a star the contract comparison can only read through a profile.
     cached: list[Any] = []
 
-    def seed_cache() -> Any:
+    def read_cache() -> Any:
         if not cached:
             from ..storage import CacheUnreadableError, readable_cache
 
@@ -455,15 +679,109 @@ def plan(
                 # An unreadable cache narrows the seed's PII gate to the header
                 # detector rather than stopping the plan. Said out loud, because
                 # a check that quietly got weaker is worse than one that failed.
-                cached.append(None)
+                from .validate import UNREADABLE_CACHE
+
+                cached.append(UNREADABLE_CACHE)
                 warnings.append(
                     f"the exploration cache could not be read ({exc}), so a "
                     "seed's columns were checked against their own names only, "
-                    "not against columns a profile already flagged"
+                    "not against columns a profile already flagged, and a `*` "
+                    "over a relation was not read through a profile"
                 )
         return cached[0]
 
+    # One file, one edit, across kinds: an orchestration edit and another
+    # kind's edit that land on the same file would both be pinned to its
+    # hash, and apply would write one and then the other over it. Checked
+    # before any edit is admitted, so it is named for what it is.
+    if orchestration is not None:
+        orchestration_targets = {
+            orchestration.contained(e.path).resolve(): e.path
+            for e in edits
+            if e.kind is EditKind.ORCHESTRATION_YML
+        }
+        for edit in edits:
+            if edit.kind is EditKind.ORCHESTRATION_YML:
+                continue
+            other = orchestration_targets.get((project / edit.path).resolve())
+            if other is not None:
+                raise PlanError(
+                    f"{edit.path} and {other} are the same file; one edit per file"
+                )
+        if dbt_shaped:
+            # Once for the plan: the paths are the ones the plan leaves, read
+            # from a dbt_project.yml it writes.
+            refuse_orchestration_in_dbt_paths(
+                edits, edits, orchestration, project, view
+            )
+
     for edit in edits:
+        # The eject's kind is the orchestration target's alone, whichever format
+        # branch would read it below (#1751): no other route authors Python in
+        # an orchestration project or deletes a file by that kind.
+        if (edit.kind is EditKind.ORCHESTRATION_EJECT) != (
+            edit_target == "orchestration"
+        ):
+            raise PlanError(
+                f"{edit.path}: an `orchestration_eject` edit is written only by "
+                "`dex transform orchestration eject`, and that plan holds no other "
+                "kind"
+            )
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # Beside the dbt project, not in it: pinned against the file on
+            # disk under orchestration.path, never against the project view.
+            from .orchestration_edits import (
+                admit_orchestration_edit,
+                refuse_shown_credentials,
+            )
+
+            if edit_target != "project":
+                raise PlanError(
+                    f"an orchestration_yml edit ('{edit.path}') belongs in a "
+                    "project plan, not a semantic one"
+                )
+            admit_orchestration_edit(edit, orchestration)
+            # One edit per orchestration file: a second, however spelled on a
+            # case-insensitive disk, would be staged too and silently win.
+            if edit.path.casefold() in orchestration_paths:
+                raise PlanError(
+                    f"{edit.path}: the plan holds two edits of this file; one "
+                    "edit per file"
+                )
+            orchestration_paths.add(edit.path.casefold())
+            found = orchestration.read(edit.path)
+            # The removed side of the diff below: a credential a person wrote
+            # into the file on disk never reaches it.
+            refuse_shown_credentials(
+                edit.path, found.content if found else None, "the file on disk"
+            )
+            if edit.op is EditOp.DELETE and found is None:
+                raise PlanError(
+                    f"nothing to delete at '{edit.path}': the orchestration "
+                    "project has no such file"
+                )
+            # An edit written against a file (the payload's base_sha256, over
+            # its bytes) is refused once that file has changed, its line
+            # endings included: the edit repeats the whole file, so planning
+            # it would revert the change unannounced.
+            base = edit.old_content_hash
+            if base is not None and (
+                found is None or base != _raw_sha256(orchestration, edit.path)
+            ):
+                raise PlanError(
+                    f"{edit.path} has changed since this edit was written against "
+                    "it (base_sha256): produce the edit again from the file as it "
+                    "is now"
+                )
+            pinned.append(
+                edit.model_copy(
+                    update={"old_content_hash": found.sha256 if found else None}
+                )
+            )
+            diffs.append(
+                file_diff(edit.path, found.content if found else None, edit.new_content)
+            )
+            continue
         # Containment is checked at plan time as well as at write time, so a bad
         # path is refused before it ever becomes a stored proposal. Which surface
         # it is checked against is the format's to say; that it is checked at all
@@ -474,8 +792,9 @@ def plan(
                     edit,
                     view,
                     project,
-                    cache=seed_cache() if edit.kind is EditKind.SEED_CSV else None,
+                    cache=read_cache() if edit.kind is EditKind.SEED_CSV else None,
                     pii_overrides=pii_overrides,
+                    compiled=(compiled_models or {}).get(edit.path),
                 )
             )
         else:
@@ -486,10 +805,25 @@ def plan(
             # allow. Agreement there is the format's own, expressed through what
             # `edit_path` places and what `write_edits` accepts.
             contained_key(edit.path, surface)
-            if edit.op is EditOp.UPSERT and edit.kind is not EditKind.SEMANTIC_DOCUMENT:
+            if edit.op is EditOp.UPSERT and edit.kind not in (
+                EditKind.SEMANTIC_DOCUMENT,
+                EditKind.ORCHESTRATION_EJECT,
+            ):
                 from .validate import validate_edit
 
-                warnings.extend(validate_edit(edit))
+                # The seed gate reads the cache and the reviewed overrides on
+                # every format, so an override clears a seed column here too.
+                warnings.extend(
+                    validate_edit(
+                        edit,
+                        cache=read_cache() if edit.kind is EditKind.SEED_CSV else None,
+                        pii_overrides=pii_overrides,
+                        # Another format's keys are not paths dex can
+                        # check on disk, so a seed absent from its view is
+                        # never assumed new: the relaxation is dbt's only.
+                        created=False,
+                    )
+                )
         current = view.files.get(edit.path)
         if edit.op is EditOp.DELETE and current is None:
             raise PlanError(
@@ -547,6 +881,9 @@ def plan(
             file_diff(edit.path, current.content if current else None, edit.new_content)
         )
 
+    if dbt_shaped:
+        _append_scaffold_gitkeep_deletes(project, view, pinned, diffs)
+
     # The whole-plan delete guard: a delete is refused if any file that survives
     # the plan still refers to a deleted model. Run against the pinned edits so
     # an update in this same plan that removes the offending ref is honored.
@@ -557,13 +894,31 @@ def plan(
     # over its files would find nothing and report that absence as a clean bill.
     # Silence is more honest than a check that cannot see what it is checking.
     if dbt_shaped:
-        warnings.extend(validate_deletions(view, pinned))
+        # The orchestration project's files are not the dbt project's: none of
+        # the checks below reads them.
+        edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+        warnings.extend(
+            validate_deletions(
+                view,
+                [e for e in pinned if e.kind is not EditKind.ORCHESTRATION_YML],
+            )
+        )
 
         # Late import: scaffold imports PlanEdit from this module.
         from .scaffold import missing_macro_warnings
 
         warnings.extend(missing_macro_warnings(edits, view))
-        warnings.extend(column_contract_warnings(edits, view))
+        warnings.extend(
+            column_contract_warnings(
+                edits,
+                view,
+                cache=read_cache,
+                dialect=dialect,
+                compiled_models=compiled_models,
+            )
+        )
+        if dialect is not None:
+            warnings.extend(reserved_column_warnings(edits, dialect))
 
         # The one plan-time check that reads a convention rather than a
         # declaration, and the only one a project can switch off, because it is
@@ -578,11 +933,18 @@ def plan(
 
     created_at = datetime.now(UTC).isoformat()
     try:
-        rel_project = str(project.resolve().relative_to(Path(repo_root).resolve()))
+        rel_project = (
+            project.resolve().relative_to(Path(repo_root).resolve()).as_posix()
+        )
     except ValueError:
-        rel_project = str(project)
+        rel_project = project.as_posix()
     new_plan = TransformPlan(
-        plan_id=_plan_id(intent, pinned, edit_target=edit_target),
+        plan_id=_plan_id(
+            intent,
+            pinned,
+            project_dir=rel_project,
+            edit_target=edit_target,
+        ),
         created_at=created_at,
         intent=intent,
         project_dir=rel_project,
@@ -601,9 +963,14 @@ def apply(
     confirmed: bool = False,
     project_format: EditableProject | None = None,
     semantic_layer: SemanticEditTarget | None = None,
+    orchestration: Any = None,
 ) -> ApplyResult:
     """Write a stored plan's edits into its source, hash-checked and
     all-or-nothing.
+
+    ``orchestration`` is where the plan's ``orchestration_yml`` edits are
+    written (:class:`~.orchestration_edits.OrchestrationSurface`), re-checked
+    against what the configuration names now; ``None`` refuses them.
 
     ``project_format`` is the tier-3 format the plan should be written through.
     Omitting it writes with dbt's own writer, which is what every caller
@@ -624,11 +991,38 @@ def apply(
 
     stored = store.load_plan(plan_id)
     project = Path(repo_root) / stored.project_dir
-    if stored.edit_target == "semantic":
+    preimages = _model_preimages(stored, project)
+    # The schedule as it read before the plan, so a build through Dagster
+    # reads which entries the plan added or changed (#1726).
+    from .orchestration_build import schedule_preimages
+
+    preimages.update(schedule_preimages(stored.edits, Path(repo_root)))
+    if (
+        stored.edit_target == "project"
+        and any(e.kind is EditKind.ORCHESTRATION_YML for e in stored.edits)
+        and (project / "dbt_project.yml").is_file()
+    ):
+        # Re-checked where the plan is applied: the dbt project's paths may
+        # have moved over orchestration.path since the plan was made.
+        from ..dbt_project import load as load_dbt_project
+
+        refuse_orchestration_in_dbt_paths(
+            list(stored.edits),
+            list(stored.edits),
+            orchestration,
+            project,
+            # The paths come from dbt_project.yml; a corrupt compiled manifest
+            # is no reason to refuse the schedule.
+            load_dbt_project(project, read_manifest=False),
+        )
+    if stored.edit_target in ("semantic", "orchestration"):
         if semantic_layer is None:
             raise PlanError(
                 "this plan targets a semantic layer, but the configured layer "
                 "does not provide a semantic-document write surface"
+                if stored.edit_target == "semantic"
+                else "this plan targets an orchestration project, and no "
+                "orchestration write surface was given"
             )
         surface = list(semantic_layer.semantic_editing_surface())
         for edit in stored.edits:
@@ -638,8 +1032,15 @@ def apply(
         )
     elif project_format is None:
         from ..dbt_project import write_edits
+        from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
-        result = write_edits(list(stored.edits), project, confirmed=confirmed)
+        result = write_with_orchestration(
+            list(stored.edits),
+            orchestration,
+            confirmed=confirmed,
+            write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+            rest_conflicts=lambda rest: dbt_conflicts(rest, project),
+        )
     else:
         # Containment is re-checked here, against the surface the format declares
         # now, for the same reason the hashes are re-checked: a plan is a stored
@@ -652,17 +1053,81 @@ def apply(
         # A hard refusal rather than a conflict: `confirmed` is the handshake for
         # a human edit someone can look at and accept, and no one accepts a write
         # outside the surface the format itself declared.
-        if isinstance(project_format, PlacingProject):
+        from .orchestration_edits import dbt_conflicts, write_with_orchestration
+
+        # The orchestration project is not the format's: its edits are
+        # contained by the orchestration surface, and the format writes the rest.
+        theirs = [e for e in stored.edits if e.kind is not EditKind.ORCHESTRATION_YML]
+        # Nothing to contain where the plan holds orchestration files alone, and
+        # reading the surface would read the compiled manifest for nothing.
+        if theirs and isinstance(project_format, PlacingProject):
             surface = list(project_format.editing_surface())
-            for edit in stored.edits:
+            for edit in theirs:
                 contained_key(edit.path, surface)
-        result = project_format.write_edits(
-            list(stored.edits), project, confirmed=confirmed
+        result = write_with_orchestration(
+            list(stored.edits),
+            orchestration,
+            confirmed=confirmed,
+            write_rest=lambda rest: project_format.write_edits(
+                rest, project, confirmed=confirmed
+            ),
+            rest_conflicts=lambda rest: dbt_conflicts(rest, project),
         )
-    if result.written:
+    if (
+        stored.edit_target == "orchestration"
+        and stored.applied_at is None
+        and not result.written
+        and not result.conflicts
+        and not result.diffs
+    ):
+        # A retry after an apply that wrote every file but was not recorded: the
+        # tree already is the plan, so it is settled rather than left pending.
         stored.applied_at = datetime.now(UTC).isoformat()
         store.save_plan(stored)
+    if result.written:
+        # The first apply's preimages only: a confirmed re-apply over a human
+        # edit would otherwise record that edit as the tree before the plan.
+        first_apply = stored.applied_at is None
+        stored.applied_at = datetime.now(UTC).isoformat()
+        if preimages and first_apply:
+            stored.baseline_sources = preimages
+        store.save_plan(stored)
     return result
+
+
+def _raw_sha256(surface: Any, rel_path: str) -> str | None:
+    """The sha256 of ``rel_path``'s bytes as they are on disk, line endings
+    included, which a base written against the raw file is held to."""
+
+    import hashlib
+
+    try:
+        return hashlib.sha256(surface.contained(rel_path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _model_preimages(stored: TransformPlan, project: Path) -> dict[str, str]:
+    """The model files a plan is about to replace or delete, as they read now.
+
+    Read before the write, so a `--for-plan` build can compile the tree as it
+    stood before the plan (#1231). Best effort: a file that cannot be read is
+    left out, and the build then reports its models as having no baseline.
+    """
+
+    if stored.edit_target != "project":
+        return {}
+    found: dict[str, str] = {}
+    for edit in stored.edits:
+        if edit.kind is not EditKind.MODEL_SQL:
+            continue
+        path = project / edit.path
+        try:
+            if path.is_file():
+                found[edit.path] = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+    return found
 
 
 #: Reference forms that stop the project compiling once their target is gone.
@@ -673,8 +1138,110 @@ def apply(
 #: soft warning it has always been rather than becoming a refusal a caller cannot
 #: see the reason for.
 _BREAKS_ON_DELETE = frozenset(
-    {"ref_call", "semantic_model_ref", "yaml_relationship_to"}
+    {
+        "ref_call",
+        "semantic_model_ref",
+        "yaml_relationship_to",
+        "python_ref",
+        "python_source",
+        "yaml_snapshot_relation",
+    }
 )
+
+
+def _append_scaffold_gitkeep_deletes(
+    project: Path,
+    _view: DbtProjectView,
+    pinned: list[PlanEdit],
+    diffs: list[dict[str, Any]],
+) -> None:
+    """Drop a Dex-scaffolded empty ``.gitkeep`` once a folder gets its first file.
+
+    ``transform init`` leaves ``.gitkeep`` in ``models/staging``, ``marts``, and
+    (with layered schemas) ``intermediate``. When a plan upserts the first real
+    file into one of those folders and the only thing still there is an empty
+    ``.gitkeep``, include a ``delete`` for it in the same plan so apply removes
+    it under the plan/apply guard (issue #653). A non-empty keeper, a folder that
+    already holds other files, or a keeper the plan already touches is left alone.
+    """
+
+    already = {edit.path for edit in pinned}
+    # Folders this plan is creating a file into (upsert whose path is new or
+    # replacing content under models/).
+    candidate_dirs: set[str] = set()
+    for edit in pinned:
+        # An orchestration file is read from the repository root, never inside
+        # the dbt project's models (#1721).
+        if edit.op is not EditOp.UPSERT or edit.kind is EditKind.ORCHESTRATION_YML:
+            continue
+        parent = PurePosixPath(edit.path).parent.as_posix()
+        if parent == "." or not parent.startswith("models/"):
+            continue
+        # Only the layer folders init scaffolds keepers into, not arbitrary nests.
+        parts = parent.split("/")
+        if len(parts) != 2 or parts[1] not in {"staging", "intermediate", "marts"}:
+            continue
+        candidate_dirs.add(parent)
+
+    for folder in sorted(candidate_dirs):
+        keep_rel = f"{folder}/.gitkeep"
+        if keep_rel in already:
+            continue
+        keep_path = project / keep_rel
+        if not keep_path.is_file():
+            continue
+        try:
+            content = keep_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if content != "":
+            continue
+        # Folder must hold only this keeper on disk (the plan's new files are not
+        # written yet). Anything else means a human already filled the folder.
+        siblings = [p.name for p in (project / folder).iterdir() if p.is_file()]
+        if siblings != [".gitkeep"]:
+            continue
+        pinned.append(
+            PlanEdit(
+                path=keep_rel,
+                op=EditOp.DELETE,
+                kind=EditKind.MODEL_SQL,
+                old_content_hash=content_hash(content),
+            )
+        )
+        diffs.append(file_diff(keep_rel, content, None))
+
+
+def _package_models_restored(
+    root: Path, names: set[str], project_yml: str | None
+) -> dict[str, str]:
+    """The deleted names an installed package defines as a model that the
+    project's ``dbt_project.yml`` after the plan leaves enabled, by package.
+
+    Deleting a project override of a package model hands the name back to the
+    package, the reverse of the repair the #860 recipe describes (#1083 needs
+    it when a project adaptation gives way to repairing the data). A ref with no
+    package argument then resolves to the package's model, so it does not
+    dangle. dbt reads ``enabled`` from the most specific level of
+    ``models.<package>.<folder>...<model>``, and that is what is read here; a
+    package model disabled after the plan is not restored. Package SQL that
+    disables itself with ``config(enabled=false)`` is not read, which can only
+    leave a name restored that dbt then reports as missing at parse time.
+    """
+
+    if not names:
+        return {}
+    from .package_overrides import package_models
+
+    text = project_yml
+    if text is None:
+        with contextlib.suppress(OSError, UnicodeError):
+            text = (root / "dbt_project.yml").read_text(encoding="utf-8")
+    restored: dict[str, str] = {}
+    for model in package_models(root, names, text):
+        if model.enabled:
+            restored.setdefault(model.name, model.package)
+    return restored
 
 
 def validate_deletions(view: DbtProjectView, edits: list[PlanEdit]) -> list[str]:
@@ -703,7 +1270,11 @@ def validate_deletions(view: DbtProjectView, edits: list[PlanEdit]) -> list[str]
     because no edit the caller could make would make it resolvable.
 
     Packages are not scanned. The question is whether *this project* still points
-    at what it is deleting, and a package cannot be edited to fix it anyway.
+    at what it is deleting, and a package cannot be edited to fix it anyway. A
+    package does answer one case: deleting a project model that overrides a
+    package model of the same name, which the project leaves enabled after the
+    plan, hands the name back to the package, so a ref to it does not dangle
+    (see :func:`_package_models_restored`).
     """
 
     from ..dbt_project import SourceFile, node_files, node_name
@@ -722,11 +1293,22 @@ def validate_deletions(view: DbtProjectView, edits: list[PlanEdit]) -> list[str]
     if not deleted_models:
         return []
 
-    surviving: dict[str, str] = {
-        path: source.content
-        for path, source in view.files.items()
-        if path not in delete_paths
-    }
+    surviving: dict[str, str] = {}
+    root = Path(view.root)
+    for model_path in view.model_paths:
+        base = root / model_path
+        if base.is_dir():
+            for python in base.rglob("*.py"):
+                rel = python.relative_to(root).as_posix()
+                if rel in delete_paths:
+                    continue
+                try:
+                    surviving[rel] = python.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    continue
+    for path, source in view.files.items():
+        if path not in delete_paths:
+            surviving[path] = source.content
     for edit in edits:
         if edit.op is EditOp.UPSERT and edit.new_content is not None:
             surviving[edit.path] = edit.new_content
@@ -745,11 +1327,34 @@ def validate_deletions(view: DbtProjectView, edits: list[PlanEdit]) -> list[str]
     )
     index = ReferenceIndex(after, scan_packages=False)
 
+    restored = _package_models_restored(
+        root, deleted_models, surviving.get("dbt_project.yml")
+    )
+    # A file that goes while the post-change `versions:` keeps its name
+    # referable (`dim_teams.sql` renamed to `dim_teams_v1.sql` under a
+    # versioned `dim_teams`) leaves every `ref('dim_teams')` resolving (#859).
+    from ..model_versions import version_map
+
+    still_versioned = {
+        base
+        for base, model in version_map(surviving, view.model_paths).items()
+        if any(item.file is not None for item in model.versions)
+    }
+    deleted_models -= still_versioned
     danglers: dict[str, list[str]] = {}
     for model in sorted(deleted_models):
         for kind in ("model", "seed", "snapshot"):
             for reference in index.references_to(model, kind)[0]:
                 if reference.form not in _BREAKS_ON_DELETE:
+                    continue
+                provider = restored.get(model)
+                if (
+                    kind == "model"
+                    and provider is not None
+                    and reference.qualifier in (None, provider)
+                ):
+                    # The project's override goes and the package's own model of
+                    # the same name, enabled after this plan, answers the ref.
                     continue
                 danglers.setdefault(reference.path, []).append(
                     f"{model} (line {reference.line}, {reference.form})"
@@ -804,7 +1409,14 @@ def validate_deletions(view: DbtProjectView, edits: list[PlanEdit]) -> list[str]
     return warnings
 
 
-def column_contract_warnings(edits: list[PlanEdit], view: DbtProjectView) -> list[str]:
+def column_contract_warnings(
+    edits: list[PlanEdit],
+    view: DbtProjectView,
+    *,
+    cache: Callable[[], Any] | None = None,
+    dialect: str | None = None,
+    compiled_models: Any = None,
+) -> list[str]:
     """Warn when a model's authored SELECT list diverges from what its
     schema.yml declares, in either direction (issue #214).
 
@@ -822,10 +1434,12 @@ def column_contract_warnings(edits: list[PlanEdit], view: DbtProjectView) -> lis
     together in the same plan are compared against each other, not against a
     stale on-disk declaration.
 
-    Where the authored SELECT list cannot be resolved statically (a bare
-    ``select *``, a qualified ``t.*``, or an unaliased macro call standing in
-    for a column), the comparison is skipped and that is said outright,
-    rather than guessed at.
+    A star is followed to what it mirrors (#643): a CTE, a subquery, the other
+    models of this project as this plan leaves them, then a cached profile, named
+    in any warning that rests on one, since a profile can be stale. ``cache`` is
+    called only when a star needs it. Where the columns still cannot be resolved,
+    the comparison is skipped and the warning says which case it was, rather than
+    guessing.
     """
 
     schema_sources = {
@@ -837,6 +1451,8 @@ def column_contract_warnings(edits: list[PlanEdit], view: DbtProjectView) -> lis
         if edit.kind is EditKind.SCHEMA_YML and edit.new_content is not None:
             schema_sources[edit.path] = edit.new_content
 
+    from ..model_versions import entry_variants
+
     declared_by_model: dict[str, list[str]] = {}
     for content in schema_sources.values():
         try:
@@ -845,20 +1461,33 @@ def column_contract_warnings(edits: list[PlanEdit], view: DbtProjectView) -> lis
             continue
         if not isinstance(parsed, dict):
             continue
-        for entry in parsed.get("models") or []:
-            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
-                continue
+        # A version is held to its own columns, the shared ones its
+        # include/exclude admits plus its own (#859).
+        variants = [
+            variant
+            for raw in parsed.get("models") or []
+            if isinstance(raw, dict)
+            for variant in entry_variants(raw)
+        ]
+        for name, entry in variants:
             columns = [
                 column["name"]
                 for column in entry.get("columns") or []
                 if isinstance(column, dict) and isinstance(column.get("name"), str)
             ]
             if columns:
-                declared_by_model[entry["name"]] = columns
+                declared_by_model[name] = columns
 
     from ..dbt_project import column_contract_divergence
+    from ..model_versions import cached_version_map, label_for_file
+    from .select_list import resolve_select_list
+    from .validate import lists_columns
 
     warnings: list[str] = []
+    catalog = _ProjectCatalog(
+        edits, view, schema_sources, cache, dialect, compiled_models=compiled_models
+    )
+    versions = cached_version_map(catalog.files, view.model_paths)
     for edit in edits:
         if (
             edit.kind is not EditKind.MODEL_SQL
@@ -866,21 +1495,40 @@ def column_contract_warnings(edits: list[PlanEdit], view: DbtProjectView) -> lis
             or edit.new_content is None
         ):
             continue
-        model = Path(edit.path).stem
+        model = label_for_file(edit.path, versions) or Path(edit.path).stem
         declared = declared_by_model.get(model)
         if not declared:
             continue
         declared_lower = {c.lower(): None for c in declared}
 
-        produced = select_columns(edit.new_content)
+        compiled = (compiled_models or {}).get(edit.path)
+        if compiled is None and lists_columns(edit.new_content):
+            warnings.append(
+                f"{edit.path}: schema.yml declares column(s) for {model}, but "
+                "the SELECT list could not be resolved statically "
+                "(compilation was not possible); the contract comparison was skipped"
+            )
+            continue
+        sql_to_resolve = compiled.sql if compiled is not None else edit.new_content
+        resolved = resolve_select_list(
+            sql_to_resolve,
+            dialect=dialect,
+            relation_columns=catalog.reader(frozenset({model.lower()})),
+        )
+        produced = resolved.columns
         if produced is None:
             warnings.append(
                 f"{edit.path}: schema.yml declares column(s) for {model}, but "
-                "the SELECT list could not be resolved statically (a `select "
-                "*`/`t.*`, or a macro standing in for a column); the "
-                "contract comparison was skipped"
+                f"the SELECT list could not be resolved statically ({resolved.reason}"
+                "); the contract comparison was skipped"
             )
             continue
+        basis = (
+            " (a `*` was read from the cached profile of "
+            f"{', '.join(resolved.read_from)}, which may be stale)"
+            if resolved.read_from
+            else ""
+        )
 
         # No type info on either side here: a SELECT list names no types at
         # all, so this call never resolves a mismatch, only the two name-only
@@ -891,12 +1539,203 @@ def column_contract_warnings(edits: list[PlanEdit], view: DbtProjectView) -> lis
         if missing:
             warnings.append(
                 f"{edit.path}: schema.yml declares column(s) {', '.join(missing)} "
-                f"for {model} that the SELECT list does not produce"
+                f"for {model} that the SELECT list does not produce{basis}"
             )
         if extra:
             warnings.append(
                 f"{edit.path}: the SELECT list produces column(s) "
-                f"{', '.join(extra)} not declared in schema.yml for {model}"
+                f"{', '.join(extra)} not declared in schema.yml for {model}{basis}"
+            )
+    return warnings
+
+
+class _ProjectCatalog:
+    """What a star over a relation reads, for the contract comparison.
+
+    A project model is read from its own SQL as this plan leaves it, which beats
+    any profile: a profile predates the plan. A model this plan changes or removes
+    is never read from the cache, for the same reason. Everything else, and a
+    model whose SQL cannot be read, comes from the cache when it has a profile.
+    """
+
+    def __init__(
+        self,
+        edits: list[PlanEdit],
+        view: DbtProjectView,
+        schema_sources: dict[str, str],
+        cache: Callable[[], Any] | None,
+        dialect: str | None,
+        compiled_models: Any = None,
+    ) -> None:
+        from .declarations import post_change_files
+
+        self.files = post_change_files(view, edits)
+        self.model_paths = view.model_paths
+        self.schema_sources = schema_sources
+        self.cache = cache
+        self.dialect = dialect
+        self.compiled_models = compiled_models
+        self.project_name = getattr(view, "project_name", None)
+        from ..model_versions import cached_version_map, label_for_file
+
+        vmap = cached_version_map(self.files, self.model_paths)
+        self.changed = {
+            (label_for_file(edit.path, vmap) or Path(edit.path).stem).lower()
+            for edit in edits
+            if edit.kind is EditKind.MODEL_SQL
+        } | {
+            Path(edit.path).stem.lower()
+            for edit in edits
+            if edit.kind is EditKind.MODEL_SQL
+        }
+
+    def reader(self, stack: frozenset[str]) -> Callable[[Any], Any]:
+        """Build a column reader for the given recursion stack."""
+
+        return lambda relation: self._columns(relation, stack)
+
+    def _columns(self, relation: Any, stack: frozenset[str]) -> Any:
+        """Resolve columns for a relation, using compiled model SQL if available."""
+
+        from .declarations import model_sql_path
+        from .select_list import RelationColumns, resolve_select_list
+
+        inner: str | None = None
+        is_own_ref = relation.kind == "ref" and (
+            len(relation.parts) == 1
+            or (
+                len(relation.parts) == 2
+                and self.project_name is not None
+                and relation.parts[0].lower() == self.project_name.lower()
+            )
+        )
+        if is_own_ref:
+            model = relation.label.lower()
+            if model in stack:
+                return RelationColumns(reason=f"a ref() cycle through {relation.name}")
+            path = model_sql_path(self.files, self.model_paths, relation.label)
+            if path is not None:
+                compiled = (self.compiled_models or {}).get(path)
+                from .validate import lists_columns
+
+                if compiled is None and lists_columns(self.files[path]):
+                    inner = "compilation was not possible"
+                else:
+                    sql = compiled.sql if compiled is not None else self.files[path]
+                    resolved = resolve_select_list(
+                        sql,
+                        dialect=self.dialect,
+                        relation_columns=self.reader(stack | {model}),
+                    )
+                    if resolved.columns is not None:
+                        return RelationColumns(
+                            sorted(resolved.columns), read_from=resolved.read_from
+                        )
+                    inner = resolved.reason
+            if model in self.changed:
+                return RelationColumns(
+                    reason=(
+                        f"a `*` over {relation}, which this plan changes and whose "
+                        f"own columns could not be read ({inner or 'it is removed'})"
+                    )
+                )
+        return self._profiled(relation, inner)
+
+    def _profiled(self, relation: Any, inner: str | None) -> Any:
+        from .drafting import _dataset_for_model, dataset_for
+        from .select_list import RelationColumns
+
+        cache = self.cache() if self.cache is not None else None
+        if relation.kind == "ref":
+            dataset = _dataset_for_model(
+                cache, relation.name, self.files, self.model_paths
+            )
+        elif relation.kind == "source":
+            dataset = dataset_for(cache, self._source_identifier(relation))
+        else:
+            dataset = dataset_for(cache, str(relation))
+        if dataset is None or not dataset.columns:
+            why = f"; its own SELECT list holds {inner}" if inner else ""
+            return RelationColumns(
+                reason=(
+                    f"a `*` over {relation} with no single cached profile{why}; "
+                    f"`dex explore profile {relation.name}` would supply one"
+                )
+            )
+        return RelationColumns(
+            [column.name for column in dataset.columns],
+            read_from=[dataset.identifier],
+        )
+
+    def _source_identifier(self, relation: Any) -> str:
+        """``schema.identifier`` as the project's YAML names this source table, or
+        the bare table name where the YAML does not say so literally."""
+
+        source = relation.parts[0] if len(relation.parts) > 1 else None
+        for content in self.schema_sources.values():
+            try:
+                parsed = yaml.safe_load(content)
+            except yaml.YAMLError:
+                continue
+            entries = parsed.get("sources") if isinstance(parsed, dict) else None
+            for entry in entries or []:
+                if not isinstance(entry, dict) or entry.get("name") != source:
+                    continue
+                for table in entry.get("tables") or []:
+                    if isinstance(table, dict) and table.get("name") == relation.name:
+                        schema = entry.get("schema") or source
+                        identifier = table.get("identifier") or relation.name
+                        if "{{" in f"{schema}{identifier}":
+                            return relation.name
+                        return f"{schema}.{identifier}"
+        return relation.name
+
+
+def reserved_column_warnings(edits: list[PlanEdit], dialect: str) -> list[str]:
+    """Warn when a schema.yml in this plan puts generic tests on a column whose
+    name ``dialect`` reserves, without ``quote: true`` (issue #651).
+
+    dbt writes the column bare into the test's SQL, so the test fails to compile
+    on the first build. Both ``models:`` and ``sources:`` tables are read, since
+    the case that prompted this was a source column.
+    """
+
+    from ..reserved_words import reserved_column_names
+
+    warnings: list[str] = []
+    for edit in edits:
+        if edit.kind is not EditKind.SCHEMA_YML or edit.new_content is None:
+            continue
+        try:
+            parsed = yaml.safe_load(edit.new_content)
+        except yaml.YAMLError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        # (table entry, how the warning names it): a source table by
+        # `source.table`, the way `source()` does.
+        tables = [(m, "") for m in parsed.get("models") or []]
+        for source in parsed.get("sources") or []:
+            if isinstance(source, dict):
+                prefix = f"{source.get('name')}."
+                tables += [(t, prefix) for t in source.get("tables") or []]
+        for table, prefix in tables:
+            if not isinstance(table, dict):
+                continue
+            tested = [
+                column["name"]
+                for column in table.get("columns") or []
+                if isinstance(column, dict)
+                and isinstance(column.get("name"), str)
+                and (column.get("tests") or column.get("data_tests"))
+                and column.get("quote") is not True
+            ]
+            name = f"{prefix}{table.get('name')}"
+            warnings.extend(
+                f"{edit.path}: column {column} of {name} is a reserved word in "
+                f"{dialect} and has tests but no `quote: true`; dbt writes it "
+                "unquoted, so the tests fail to compile"
+                for column in reserved_column_names(dialect, tested)
             )
     return warnings
 
@@ -905,54 +1744,37 @@ def select_columns(sql: str) -> set[str] | None:
     """The lowercased output column names of a model's outermost SELECT, or
     ``None`` if they cannot be resolved statically.
 
-    Unresolvable covers a bare ``select *``, a qualified ``t.*``, an unaliased
-    macro call standing in for a column (indistinguishable from a real column
-    once jinja is stripped to a placeholder, and can expand to any number of
-    real columns), a set operation (a UNION's branches can each project
-    differently), and anything that fails to parse. An *aliased* macro call
-    (``{{ some_macro(x) }} as total``) is resolvable: the alias is the real
-    output name regardless of what expression computed it.
+    Follows a star through this statement's own CTEs and subqueries and no further
+    (:mod:`.select_list`): callers refuse on this answer, so it never rests on a
+    cached profile. Unresolvable covers a star over a relation, an unaliased macro
+    call standing in for a column (indistinguishable from a real column once jinja
+    is stripped to a placeholder, and can expand to any number of real columns),
+    and anything that fails to parse. An *aliased* macro call (``{{ some_macro(x) }}
+    as total``) is resolvable: the alias is the real output name regardless of what
+    expression computed it.
     """
 
-    import sqlglot
-    from sqlglot import expressions as exp
+    from .select_list import resolve_select_list
 
-    from .validate import _PLACEHOLDER, strip_jinja
-
-    stripped = strip_jinja(sql)
-    if not stripped:
-        return None
-    try:
-        parsed = sqlglot.parse_one(stripped, read="duckdb")
-    except Exception:
-        return None
-
-    node = parsed
-    while isinstance(node, (exp.With, exp.Subquery)):
-        node = node.this
-    if not isinstance(node, exp.Select):
-        return None
-
-    columns: set[str] = set()
-    for projection in node.expressions:
-        if isinstance(projection, exp.Star):
-            return None
-        if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
-            return None
-        name = projection.alias_or_name
-        if not name or _PLACEHOLDER in name:
-            return None
-        columns.add(name.lower())
-    return columns or None
+    return resolve_select_list(sql).columns
 
 
 def _plan_id(
-    intent: str, edits: list[PlanEdit], *, edit_target: str = "project"
+    intent: str,
+    edits: list[PlanEdit],
+    *,
+    project_dir: str | Path | None = None,
+    edit_target: str = "project",
 ) -> str:
     payload: dict[str, Any] = {
         "intent": intent,
         "edits": [e.model_dump(mode="json") for e in edits],
     }
+    if project_dir is not None:
+        norm = str(project_dir).replace("\\", "/")
+        if norm.startswith("./"):
+            norm = norm[2:]
+        payload["project_dir"] = norm or "."
     # Preserve every existing project plan id. The discriminator is needed only
     # for the new axis, where an identical path/content must not collide with a
     # transformation-project proposal.

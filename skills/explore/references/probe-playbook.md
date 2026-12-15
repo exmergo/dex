@@ -5,7 +5,8 @@ firewall guarantees safety; this playbook is about effectiveness: asking the
 question in a shape that returns a small, decisive answer instead of a wall of
 rows. Map first (`explore map`) when you are getting your bearings: the profile
 usually already holds the answer (null fractions, distinct counts, min/max,
-candidate keys), and probes exist for the questions it does not. But you do not
+ranked candidate keys and the reason behind each), and probes exist for the
+questions it does not. But you do not
 have to map before you can probe. A table the engine has not profiled, including
 a model you built moments ago, is profiled as part of answering, so a probe
 against something new costs one call.
@@ -53,8 +54,11 @@ to this recipe for you: the joins that share a child are measured in one
 statement, so it costs what the relations cost rather than what the join count
 costs.
 
-**2. Duplicate / grain check.** How badly is a key broken, and what does the
-duplication look like?
+**2. Duplicate distribution.** How badly a key is broken is already in the
+profile: it reports the distinct count, the row count, and how many rows would
+have to be removed for the column to be unique, exactly, whenever the distinct
+count was escalated and the column has no nulls. Probe when you need the *shape*
+of the duplication rather than its size.
 
 ```sql
 SELECT COUNT(*)                          AS rows,
@@ -63,6 +67,10 @@ SELECT COUNT(*)                          AS rows,
        MAX(cnt)                          AS worst_repeat
 FROM (SELECT id, COUNT(*) AS cnt FROM t GROUP BY id)
 ```
+
+`worst_repeat` is the column the profile cannot give you, and it is the one that
+separates a double-loaded batch (every repeat is 2) from a single id that
+swallowed the table.
 
 **3. Top-K categorical distribution.** What values dominate a (non-flagged)
 column, and how concentrated is it?
@@ -144,6 +152,28 @@ FROM t
 
 `COUNTIF(cond)` is equivalent to `COUNT(*) FILTER (WHERE cond)` and passes the
 firewall the same way: the condition is a filter, not a projected value.
+
+## Unnesting JSON and arrays
+
+The FROM clause may unnest JSON and array columns in the connector's native
+idiom, which is the right way to explore schemaless data (for example "which keys
+appear across every row of this JSON column"):
+
+| Connector | Idiom |
+|---|---|
+| BigQuery | `t, UNNEST(JSON_KEYS(doc)) AS k` |
+| Snowflake | `t, LATERAL FLATTEN(input => doc) f` |
+| Databricks | `t LATERAL VIEW EXPLODE(json_object_keys(doc)) x AS k` |
+| Postgres | `t, jsonb_object_keys(doc) AS k` |
+| Redshift | `t, UNPIVOT t.doc AS v AT k` |
+| DuckDB | `t, UNNEST(json_keys(doc)) AS u(k)` |
+| ClickHouse | `t ARRAY JOIN JSONExtractKeysAndValuesRaw(doc) AS kv` (there is no lateral join; ARRAY JOIN is the expansion) |
+| Trino | `t CROSS JOIN UNNEST(CAST(json_parse(doc) AS MAP(VARCHAR, JSON))) AS u(k, v)` (Trino unnests maps and arrays, not JSON; relations are always `catalog.schema.table`) |
+
+The unnested value must come from a column of a table in the query, bare or
+through a JSON or array function. Unnesting a subquery, another table, a
+literal, or a generator is refused, and the unnest's outputs inherit the source
+column's PII flags.
 
 ## When a probe is refused
 

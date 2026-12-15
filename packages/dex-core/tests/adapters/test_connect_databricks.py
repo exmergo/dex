@@ -26,6 +26,7 @@ from exmergo_dex_core.adapters.databricks import (
 )
 from exmergo_dex_core.config import DatabricksTarget
 from exmergo_dex_core.envelope import Paradigm
+from exmergo_dex_core.explore.profile import profile
 from exmergo_dex_core.guards.cost_guard import (
     ConfirmationRequiredError,
     CostGate,
@@ -115,6 +116,55 @@ def test_list_objects_uses_free_rest_metadata_only(fake_databricks):
     assert customers.byte_size is None
     assert customers.column_count == 2
     assert fake_databricks.connect_count == 0
+
+
+def test_a_deployed_metric_view_is_not_inventoried(fake_databricks):
+    """Databricks refuses a plain SELECT of a Metric View's measures, so a
+    profile or a grain probe over one would fail the command (#1259)."""
+
+    from fakes.databricks import FakeDatabricksTable
+
+    fake_databricks.workspace._tables.append(
+        FakeDatabricksTable(
+            catalog="shop",
+            schema="core",
+            name="orders_mv",
+            columns=[("revenue", "decimal(10,2)", True)],
+            kind="metric_view",
+        )
+    )
+    adapter = make_adapter(fake_databricks)
+
+    assert "shop.core.orders_mv" not in {o.identifier for o in adapter.list_objects()}
+
+
+def test_a_metric_view_typed_by_the_sdk_enum_is_not_inventoried(fake_databricks):
+    """The SDK's `table_type` is an enum, whose `str()` is `TableType.METRIC_VIEW`."""
+
+    from enum import Enum
+
+    from exmergo_dex_core.adapters.databricks import DatabricksAdapter
+
+    class TableType(Enum):
+        METRIC_VIEW = "METRIC_VIEW"
+
+    adapter = make_adapter(fake_databricks)
+    assert isinstance(adapter, DatabricksAdapter)
+    adapter._register(
+        type(
+            "Info",
+            (),
+            {
+                "full_name": "shop.core.mv",
+                "name": "mv",
+                "schema_name": "core",
+                "table_type": TableType.METRIC_VIEW,
+                "columns": None,
+            },
+        )()
+    )
+
+    assert "shop.core.mv" not in adapter._objects
 
 
 def test_catalog_allowlist_scopes_inventory(fake_databricks):
@@ -483,6 +533,7 @@ def _aggregate_resolver(sql: str):
     for i in range(10):
         values[f"nn_{i}"] = 100
         values[f"nd_{i}"] = 100 if i == 0 else 40
+        values[f"d_{i}"] = 100 if i == 0 else 40
         values[f"mn_{i}"] = 1
         values[f"mx_{i}"] = 100
     return [values]
@@ -521,6 +572,7 @@ def test_shape_stats_ride_the_aggregate_batch(fake_databricks):
             "su_1": 0.8,
             "sp_1": 0.1,
             "st_1": 2.5,
+            "so_1": 0.25,
         }
     ]
     adapter = make_adapter(fake_databricks, ceiling=100_000.0)
@@ -533,12 +585,13 @@ def test_shape_stats_ride_the_aggregate_batch(fake_databricks):
     }
     sql = data_statements(fake_databricks)[0].sql
     assert "`email` RLIKE '" in sql
-    for alias in ("su_1", "sp_1", "st_1"):
+    for alias in ("su_1", "sp_1", "st_1", "so_1"):
         assert f" AS {alias}" in sql
     assert assert_select_only(sql, dialect="databricks") == sql
     assert aggs["email"].upper_vocab_fraction == pytest.approx(0.8)
     assert aggs["email"].person_shape_fraction == pytest.approx(0.1)
     assert aggs["email"].avg_token_count == pytest.approx(2.5)
+    assert aggs["email"].org_suffix_fraction == pytest.approx(0.25)
     # id was not requested: its shape fields stay None.
     assert aggs["id"].upper_vocab_fraction is None
     assert aggs["id"].person_shape_fraction is None
@@ -594,22 +647,63 @@ def test_exact_distinct_counts_degrade_when_budget_cannot_cover(fake_databricks)
     assert data_statements(fake_databricks) == []
 
 
+def test_profile_never_counts_a_skipped_column_exactly(fake_databricks):
+    """A skipped type reports no distinct count, which the engine must not take
+    for a column the catalog knows nothing about (#1050)."""
+
+    warm(fake_databricks)
+    fake_databricks.connection.row_resolver = _aggregate_resolver
+    adapter = make_adapter(fake_databricks, ceiling=100_000.0)
+    columns = {c.name: c for c in profile(adapter, ["shop.core.events"])[0].columns}
+    for name in ("payload", "labels"):
+        assert columns[name].null_fraction == 0.0
+        assert columns[name].distinct_count is None
+    statements = [s.sql for s in data_statements(fake_databricks)]
+    assert "COUNT(DISTINCT `payload`)" not in " ".join(statements)
+    assert "COUNT(DISTINCT `labels`)" not in " ".join(statements)
+
+
+def test_exact_distinct_counts_ride_with_count_star(fake_databricks):
+    """exact distinct count selects count(*) to refresh the row count (#946)."""
+
+    warm(fake_databricks)
+    fake_databricks.connection.row_resolver = lambda sql: [{"n_total": 120, "d_0": 120}]
+    adapter = make_adapter(fake_databricks, ceiling=100_000.0)
+    counts = adapter.exact_distinct_counts("shop.core.customers", ["id"])
+    assert counts == {"id": 120}
+    stmts = data_statements(fake_databricks)
+    assert len(stmts) == 1
+    sql = stmts[0].sql
+    assert "COUNT(*) AS n_total" in sql
+    assert "COUNT(DISTINCT `id`) AS d_0" in sql
+    meta, _ = adapter.table_metadata("shop.core.customers")
+    assert meta.row_count == 120
+
+
 def test_distinct_combination_counts_batch_into_one_guarded_statement(
     fake_databricks,
 ):
+    """composite distinct probe selects count(*) to refresh the row count (#946)."""
+
     from exmergo_dex_core.guards.sql_guard import assert_select_only
 
     warm(fake_databricks)
-    fake_databricks.connection.row_resolver = lambda sql: [{"d_0": 97, "d_1": 100}]
+    fake_databricks.connection.row_resolver = lambda sql: [
+        {"n_total": 137, "d_0": 97, "d_1": 100}
+    ]
     adapter = make_adapter(fake_databricks, ceiling=100_000.0)
     counts = adapter.distinct_combination_counts(
         "shop.core.customers", [["id", "email"], ["email", "id"]]
     )
     assert counts == {("id", "email"): 97, ("email", "id"): 100}
+    meta, _ = adapter.table_metadata("shop.core.customers")
+    assert meta.row_count == 137
     stmts = data_statements(fake_databricks)
     assert len(stmts) == 1
-    assert "SELECT DISTINCT" in stmts[0].sql
-    assert assert_select_only(stmts[0].sql, dialect="databricks") == stmts[0].sql
+    sql = stmts[0].sql
+    assert "(SELECT COUNT(*) FROM `shop`.`core`.`customers`) AS n_total" in sql
+    assert "SELECT DISTINCT" in sql
+    assert assert_select_only(sql, dialect="databricks") == sql
     assert adapter.distinct_combination_counts("shop.core.customers", []) == {}
 
 
@@ -628,6 +722,72 @@ def test_distinct_combination_counts_degrade_when_budget_cannot_cover(
         for note in adapter.table_notes("shop.core.customers")
     )
     assert data_statements(fake_databricks) == []
+
+
+def test_databricks_distinct_probes_judge_key_and_join_without_numrows(
+    fake_databricks,
+):
+    """tables with no numrows from describe detail capture row count during
+    distinct probes so maintain grain detects lost keys and join fanout
+    without warnings (#946)."""
+
+    from exmergo_dex_core.cache import Dataset
+    from exmergo_dex_core.maintain.drift import (
+        GrainPlan,
+        JoinCardinalityCheck,
+        grain_drift,
+    )
+
+    warm(fake_databricks)
+    # simulate a databricks table whose describe detail has no numrows
+    for t in fake_databricks.connection.tables:
+        if t.identifier == "shop.core.customers":
+            t.rows = None
+
+    def resolver(sql: str) -> list[dict]:
+        """simulated query results for distinct and row count probes (#946)."""
+        if "SELECT DISTINCT" in sql or "d_0" in sql:
+            return [{"n_total": 50, "d_0": 45}]
+        return [{"n_total": 50}]
+
+    fake_databricks.connection.row_resolver = resolver
+    adapter = make_adapter(fake_databricks, ceiling=100_000.0)
+
+    dataset = Dataset(
+        identifier="shop.core.customers",
+        grain=["id"],
+        candidate_keys=[["id"]],
+    )
+    plan = GrainPlan(
+        key_checks=[(dataset, ["id"], None)],
+        fanout_pairs=[],
+        composite_checks=[],
+        declared_composite_checks=[],
+        notes=[],
+        join_cardinality_checks=[
+            JoinCardinalityCheck(
+                relationship="orders->customers:customer_id=id",
+                cardinality="many_to_one",
+                model="orders",
+                to_model="customers",
+                side_model="customers",
+                identifier="shop.core.customers",
+                columns=["id"],
+                row_count=None,
+            )
+        ],
+    )
+    findings = grain_drift(adapter, plan, min_rows=10)
+    codes = {f.code for f in findings}
+    assert "key_lost_uniqueness" in codes
+    assert "join_cardinality_exceeded" in codes
+    assert not any("nothing counted" in note for note in plan.notes)
+    (key_finding,) = [f for f in findings if f.code == "key_lost_uniqueness"]
+    assert key_finding.data["distinct_count"] == 45
+    assert key_finding.data["row_count"] == 50
+    (join_finding,) = [f for f in findings if f.code == "join_cardinality_exceeded"]
+    assert join_finding.data["distinct_count"] == 45
+    assert join_finding.data["row_count"] == 50
 
 
 def test_value_domain_counts_batch_into_one_guarded_statement(fake_databricks):
@@ -981,3 +1141,103 @@ def test_list_namespace_objects_reads_an_absent_namespace_as_empty(fake_databric
     assert adapter.list_namespace_objects("not_there", "dbt_dev") == []
     assert adapter.list_namespace_objects("shop", "not_there") == []
     assert fake_databricks.connect_count == 0
+
+
+# --- a warehouse that changes mid-command, and the dev target ----------------------
+
+
+def _dev_table(schema: str = "dbt_dev", name: str = "dim_customers"):
+    from fakes.databricks import FakeDatabricksTable
+
+    return FakeDatabricksTable(
+        catalog="shop",
+        schema=schema,
+        name=name,
+        columns=[("id", "bigint", False)],
+        rows=4,
+        bytes=1_000,
+    )
+
+
+def _identifiers(adapter) -> list[str]:
+    return [o.identifier for o in adapter.list_objects()]
+
+
+def test_forgetting_metadata_lists_what_was_written_since(fake_databricks):
+    """Free throughout, and the SQL session stays closed: opening one can wake
+    the warehouse, which a re-listing has no reason to do."""
+
+    adapter = make_adapter(
+        fake_databricks,
+        target=DatabricksTarget(warehouse="fake-wh", catalogs=["shop.core"]),
+    )
+    before = _identifiers(adapter)
+    fake_databricks.tables.append(_dev_table(schema="core", name="orders"))
+    assert _identifiers(adapter) == before, "cached"
+
+    adapter.forget_metadata()
+    assert "shop.core.orders" in _identifiers(adapter)
+    calls = fake_databricks.workspace.metadata_calls
+    # dbt creates schemas, never a catalog, so the catalog list is kept.
+    assert calls.count("catalogs.list") == 1
+    assert calls.count("schemas.list:shop") == 2
+    assert fake_databricks.connect_count == 0
+
+
+def test_a_dev_target_that_does_not_exist_yet_reads_as_empty(fake_databricks):
+    adapter = make_adapter(
+        fake_databricks,
+        target=DatabricksTarget(warehouse="fake-wh", catalogs=["shop.core"]),
+    )
+    adapter.read_dev_target("shop.dbt_dev")
+    assert "shop.dbt_dev.dim_customers" not in _identifiers(adapter)
+
+    fake_databricks.tables.append(_dev_table())
+    adapter.forget_metadata()
+    assert "shop.dbt_dev.dim_customers" in _identifiers(adapter)
+    assert fake_databricks.connect_count == 0
+
+
+def test_a_dev_target_in_a_catalog_that_does_not_exist_reads_as_empty(
+    fake_databricks,
+):
+    adapter = make_adapter(
+        fake_databricks,
+        target=DatabricksTarget(warehouse="fake-wh", catalogs=["shop.core"]),
+    )
+    adapter.read_dev_target("no_such_catalog.dbt_dev")
+    assert _identifiers(adapter) == ["shop.core.customers", "shop.core.events"]
+
+
+def test_an_existing_empty_dev_target_is_read(fake_databricks):
+    fake_databricks.workspace.empty_schemas.add("shop.dbt_dev")
+    adapter = make_adapter(
+        fake_databricks,
+        target=DatabricksTarget(warehouse="fake-wh", catalogs=["shop.core"]),
+    )
+    adapter.read_dev_target("SHOP.DBT_DEV")
+    adapter.list_objects()
+    assert "tables.list:shop.dbt_dev" in fake_databricks.workspace.metadata_calls
+
+
+def test_a_dev_target_inside_a_committed_catalog_is_read_once(fake_databricks):
+    fake_databricks.tables.append(_dev_table())
+    adapter = make_adapter(
+        fake_databricks,
+        target=DatabricksTarget(warehouse="fake-wh", catalogs=["shop"]),
+    )
+    adapter.read_dev_target("shop.dbt_dev")
+    assert _identifiers(adapter).count("shop.dbt_dev.dim_customers") == 1
+    assert (
+        fake_databricks.workspace.metadata_calls.count("tables.list:shop.dbt_dev") == 1
+    )
+
+
+def test_a_committed_entry_that_names_nothing_is_still_refused(fake_databricks):
+    adapter = make_adapter(
+        fake_databricks,
+        target=DatabricksTarget(warehouse="fake-wh", catalogs=["shop.gone"]),
+    )
+    adapter.read_dev_target("shop.dbt_dev")
+    with pytest.raises(DatabricksConnectionError, match="does not exist"):
+        adapter.list_objects()

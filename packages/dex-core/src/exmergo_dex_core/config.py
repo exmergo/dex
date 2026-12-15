@@ -9,15 +9,24 @@ Secrets (passwords, keys, tokens) are read at runtime from their own stores by
 from __future__ import annotations
 
 import fnmatch
+import re
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
-from .diffs import file_diff
-from .envelope import Paradigm
+from .cron import valid_cron
 from .errors import ConfigurationError
+from .semantic_declarations import lag_seconds, normalized_lag, valid_timezone
+from .session_cap import SessionCeilingCap, ceiling_in_force, ceiling_source
 from .storage import DEX_DIR
 
 CONFIG_FILE = "config.yml"
@@ -44,15 +53,135 @@ class Budget(BaseModel):
     should see in a diff.
     """
 
-    paradigm: Paradigm = Paradigm.FREE_LOCAL
     ceiling: float | None = None
     session_ceiling: float | None = None
     session_ceiling_declined: bool = False
 
 
+#: How many dot-separated parts each connector's ``prod`` is spelled with
+#: (#1462): the same vocabulary its dev namespace uses.
+PROD_PARTS: dict[str, tuple[int, ...]] = {
+    "duckdb": (1,),
+    "bigquery": (1, 2),
+    "snowflake": (2,),
+    "databricks": (2,),
+    "postgres": (1,),
+    "redshift": (1,),
+    "clickhouse": (1,),
+    "trino": (2,),
+    "motherduck": (1,),
+}
+
+_PROD_SPELLING = {
+    "duckdb": "a schema of the file, such as main",
+    "bigquery": "dataset or project.dataset",
+    "snowflake": "DATABASE.SCHEMA",
+    "databricks": "catalog.schema",
+    "postgres": "a schema",
+    "redshift": "a schema",
+    "clickhouse": "a database",
+    "trino": "catalog.schema",
+    "motherduck": "a schema, such as main",
+}
+
+
+def check_prod(
+    connector: str, prod: str | None, dev: str | None, container: str | None = None
+) -> str | None:
+    """Refuse a ``<connector>.prod`` no command could read (#1462): one spelled
+    with the wrong number of parts, or naming the dev namespace, where dbt dev
+    builds write. ``container`` qualifies a bare name on either side (BigQuery's
+    ``project``), so two datasets of one name in different projects are told
+    apart and two spellings of one dataset are not. Returns the value, stripped."""
+
+    if prod is None:
+        return None
+    value = prod.strip()
+    parts = value.split(".")
+    if not value or any(not part.strip() for part in parts):
+        raise ValueError(
+            f"{connector}.prod is empty or has an empty part; spell it as "
+            f"{_PROD_SPELLING[connector]}"
+        )
+    if len(parts) not in PROD_PARTS[connector]:
+        raise ValueError(
+            f"{connector}.prod is spelled as {_PROD_SPELLING[connector]}, got '{value}'"
+        )
+    if dev:
+        dev_parts = [part.lower() for part in dev.split(".")]
+        lowered = [part.lower() for part in parts]
+        if container:
+            if len(dev_parts) == 1:
+                dev_parts = [container.lower(), *dev_parts]
+            if len(lowered) == 1:
+                lowered = [container.lower(), *lowered]
+        width = min(len(dev_parts), len(lowered))
+        if dev_parts[-width:] == lowered[-width:]:
+            raise ValueError(
+                f"{connector}.prod names the dev namespace ('{dev}'), where dbt "
+                "dev builds write; prod is where the project's models build in "
+                "production, and the two never share a namespace"
+            )
+    return value
+
+
+#: Aliases kept for the dev namespace of each connector (#1541), accepted
+#: alongside the canonical ``dev`` key.
+DEV_ALIASES: dict[str, tuple[str, ...]] = {
+    "bigquery": ("dev_dataset",),
+    "snowflake": ("dev_database", "dev_schema"),
+    "databricks": ("dev_catalog", "dev_schema"),
+    "postgres": ("dev_schema",),
+    "redshift": ("dev_schema",),
+    "clickhouse": ("dev_database",),
+    "trino": ("dev_catalog", "dev_schema"),
+}
+
+
+def check_dev(connector: str, dev: str | None) -> str | None:
+    """Validate a ``<connector>.dev`` namespace string (#1541): spelled in the
+    connector's namespace vocabulary with the correct number of parts. Returns
+    the stripped value."""
+
+    if dev is None:
+        return None
+    value = dev.strip()
+    parts = value.split(".")
+    if not value or any(not part.strip() for part in parts):
+        raise ValueError(
+            f"{connector}.dev is empty or has an empty part; spell it as "
+            f"{_PROD_SPELLING[connector]}"
+        )
+    if len(parts) not in PROD_PARTS[connector]:
+        raise ValueError(
+            f"{connector}.dev is spelled as {_PROD_SPELLING[connector]}, got '{value}'"
+        )
+    return value
+
+
+def _pair(container: str | None, schema: str | None) -> str | None:
+    """A two-part dev namespace, or ``None`` until both parts are set."""
+
+    return f"{container}.{schema}" if container and schema else None
+
+
 class DuckDBTarget(BaseModel):
     # A local DuckDB file, or a directory of Parquet/CSV. Opened read-only.
     path: str
+    #: Where this project's models build in dev (#1541), spelled as a schema
+    #: of the file (``main``).
+    dev: str | None = None
+    #: Where this project's models build in production (#1462), spelled as a schema
+    #: of the file (``main``). Not a source allowlist: dex reads only its catalog
+    #: metadata (names, row counts, bytes), never its rows, and never builds there.
+    #: See ``connect.prod_target_scope``.
+    prod: str | None = None
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> DuckDBTarget:
+        self.dev = check_dev("duckdb", self.dev)
+        self.prod = check_prod("duckdb", self.prod, self.dev)
+        return self
 
 
 class BigQueryTarget(BaseModel):
@@ -62,8 +191,9 @@ class BigQueryTarget(BaseModel):
     ``project`` is the billing/quota project jobs run in (also the default
     project whose datasets are explored). ``datasets`` is a source allowlist
     (entries ``dataset`` or ``project.dataset``); empty means every dataset in
-    the project. ``dev_dataset`` is where dbt dev builds write, and is refused
+    the project. ``dev`` is where dbt dev builds write (#1541), and is refused
     as a source so reads and writes can never share a dataset.
+    ``dev_dataset`` is accepted as an alias.
     ``max_full_profile_bytes`` opts large tables into block-sampled profiling
     (TABLESAMPLE) instead of a full scan; unset means profile fully, bounded
     only by the budget.
@@ -72,8 +202,45 @@ class BigQueryTarget(BaseModel):
     project: str | None = None
     location: str | None = None
     datasets: list[str] = Field(default_factory=list)
+    #: Where this project's models build in dev (#1541), spelled as ``dataset``
+    #: or ``project.dataset``.
+    dev: str | None = None
     dev_dataset: str | None = None
+    #: Where this project's models build in production (#1462), spelled as
+    #: ``dataset`` or ``project.dataset``. Not a source allowlist: dex reads only
+    #: its catalog metadata (names, row counts, bytes), never its rows, and never
+    #: builds there. See ``connect.prod_target_scope``.
+    prod: str | None = None
     max_full_profile_bytes: int | None = None
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> BigQueryTarget:
+        dev_set = "dev" in self.model_fields_set
+        alias_set = "dev_dataset" in self.model_fields_set
+        if dev_set and alias_set:
+            raise ValueError(
+                "bigquery.dev and bigquery.dev_dataset cannot both be set; "
+                "keep whichever you prefer and remove the other"
+            )
+        if self.dev is not None:
+            self.dev = check_dev("bigquery", self.dev)
+            object.__setattr__(self, "dev_dataset", self.dev)
+        elif self.dev_dataset is not None:
+            stripped = self.dev_dataset.strip() if self.dev_dataset else None
+            object.__setattr__(self, "dev", stripped)
+        self.prod = check_prod("bigquery", self.prod, self.dev, container=self.project)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "dev_dataset" and "dev" not in self.model_fields_set:
+            object.__setattr__(
+                self, "dev", value.strip() if isinstance(value, str) else value
+            )
+        elif name == "dev":
+            object.__setattr__(
+                self, "dev_dataset", value.strip() if isinstance(value, str) else value
+            )
 
 
 class SnowflakeTarget(BaseModel):
@@ -93,16 +260,70 @@ class SnowflakeTarget(BaseModel):
     (SAMPLE SYSTEM) instead of a full scan. ``credit_price_usd`` is the
     contract-specific dollar price of one credit; set it to see dollar figures
     next to the credit translation (no API exposes it, so dex never guesses).
+    ``suspend_after_command`` (off by default) suspends the pinned warehouse at
+    the end of a command that woke it and left it idle, so the command bills
+    its statements plus Snowflake's 60-second resume minimum rather than the
+    whole AUTO_SUSPEND tail. It needs OPERATE on the warehouse, and it never
+    touches a warehouse that was already running or that other queries are
+    using (issue #664).
     """
 
     account: str | None = None
     connection_name: str | None = None
     warehouse: str | None = None
     databases: list[str] = Field(default_factory=list)
+    #: Where this project's models build in dev (#1541), spelled as ``DATABASE.SCHEMA``.
+    dev: str | None = None
     dev_database: str | None = None
     dev_schema: str | None = None
+    #: Where this project's models build in production (#1462), spelled as
+    #: ``DATABASE.SCHEMA``. Not a source allowlist: dex reads only its catalog
+    #: metadata (names, row counts, bytes), never its rows, and never builds there.
+    #: See ``connect.prod_target_scope``.
+    prod: str | None = None
     max_full_profile_bytes: int | None = None
     credit_price_usd: float | None = None
+    suspend_after_command: bool = False
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> SnowflakeTarget:
+        dev_set = "dev" in self.model_fields_set
+        alias_set = (
+            "dev_database" in self.model_fields_set
+            or "dev_schema" in self.model_fields_set
+        )
+        if dev_set and alias_set:
+            raise ValueError(
+                "snowflake.dev and snowflake.dev_database/dev_schema "
+                "cannot both be set; keep whichever you prefer and remove the other"
+            )
+        if self.dev is not None:
+            self.dev = check_dev("snowflake", self.dev)
+            db, schema = self.dev.split(".", 1)
+            object.__setattr__(self, "dev_database", db)
+            object.__setattr__(self, "dev_schema", schema)
+        elif self.dev_database and self.dev_schema:
+            object.__setattr__(self, "dev", f"{self.dev_database}.{self.dev_schema}")
+        self.prod = check_prod("snowflake", self.prod, self.dev)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        has_alias = (
+            "dev_database" in self.model_fields_set
+            or "dev_schema" in self.model_fields_set
+        )
+        if (
+            name in ("dev_database", "dev_schema")
+            and not ("dev" in self.model_fields_set and not has_alias)
+            and self.dev_database
+            and self.dev_schema
+        ):
+            object.__setattr__(self, "dev", f"{self.dev_database}.{self.dev_schema}")
+        elif name == "dev" and isinstance(value, str) and "." in value:
+            db, sc = value.split(".", 1)
+            object.__setattr__(self, "dev_database", db)
+            object.__setattr__(self, "dev_schema", sc)
 
 
 class DatabricksTarget(BaseModel):
@@ -118,9 +339,10 @@ class DatabricksTarget(BaseModel):
     for every billed statement: dex refuses to spend on a warehouse the config
     does not name. ``catalogs`` is a source allowlist (entries ``catalog`` or
     ``catalog.schema``); empty means every Unity Catalog catalog the principal
-    can see except ``system``. ``dev_catalog``/``dev_schema`` are where dbt dev
-    builds write; the pair is refused as a source so reads and writes never
-    share a schema. ``max_full_profile_bytes`` opts large tables into sampled
+    can see except ``system``. ``dev`` is where dbt dev builds write (#1541),
+    spelled as ``catalog.schema``; ``dev_catalog``/``dev_schema`` are accepted
+    as aliases.
+    ``max_full_profile_bytes`` opts large tables into sampled
     profiling (TABLESAMPLE) instead of a full scan; table sizes are not free on
     Databricks, so the threshold binds once a size is learned in-budget.
     ``dbu_price_usd`` is the contract-specific dollar price of one DBU; set it
@@ -132,10 +354,57 @@ class DatabricksTarget(BaseModel):
     host: str | None = None
     warehouse: str | None = None
     catalogs: list[str] = Field(default_factory=list)
+    #: Where this project's models build in dev (#1541), spelled as ``catalog.schema``.
+    dev: str | None = None
     dev_catalog: str | None = None
     dev_schema: str | None = None
+    #: Where this project's models build in production (#1462), spelled as
+    #: ``catalog.schema``. Not a source allowlist: dex reads only its catalog
+    #: metadata (names, row counts, bytes), never its rows, and never builds there.
+    #: See ``connect.prod_target_scope``.
+    prod: str | None = None
     max_full_profile_bytes: int | None = None
     dbu_price_usd: float | None = None
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> DatabricksTarget:
+        dev_set = "dev" in self.model_fields_set
+        alias_set = (
+            "dev_catalog" in self.model_fields_set
+            or "dev_schema" in self.model_fields_set
+        )
+        if dev_set and alias_set:
+            raise ValueError(
+                "databricks.dev and databricks.dev_catalog/dev_schema "
+                "cannot both be set; keep whichever you prefer and remove the other"
+            )
+        if self.dev is not None:
+            self.dev = check_dev("databricks", self.dev)
+            cat, schema = self.dev.split(".", 1)
+            object.__setattr__(self, "dev_catalog", cat)
+            object.__setattr__(self, "dev_schema", schema)
+        elif self.dev_catalog and self.dev_schema:
+            object.__setattr__(self, "dev", f"{self.dev_catalog}.{self.dev_schema}")
+        self.prod = check_prod("databricks", self.prod, self.dev)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        has_alias = (
+            "dev_catalog" in self.model_fields_set
+            or "dev_schema" in self.model_fields_set
+        )
+        if (
+            name in ("dev_catalog", "dev_schema")
+            and not ("dev" in self.model_fields_set and not has_alias)
+            and self.dev_catalog
+            and self.dev_schema
+        ):
+            object.__setattr__(self, "dev", f"{self.dev_catalog}.{self.dev_schema}")
+        elif name == "dev" and isinstance(value, str) and "." in value:
+            cat, sc = value.split(".", 1)
+            object.__setattr__(self, "dev_catalog", cat)
+            object.__setattr__(self, "dev_schema", sc)
 
 
 class PostgresTarget(BaseModel):
@@ -150,10 +419,11 @@ class PostgresTarget(BaseModel):
     profile. ``host``/``port``/``dbname``/``user`` are an optional committed
     non-secret target used only when no other source resolves. ``schemas`` is
     a source allowlist of schema names inside the connected database; empty
-    means every non-system schema the role can see. ``dev_schema`` is where
-    dbt dev builds write, and is refused as a source so reads and writes never
-    share a schema. ``max_full_profile_bytes`` opts large tables into sampled
-    profiling (TABLESAMPLE SYSTEM) instead of a full scan.
+    means every non-system schema the role can see. ``dev`` is where
+    dbt dev builds write (#1541), spelled as a schema; ``dev_schema`` is
+    accepted as an alias. Reads and writes never share a schema.
+    ``max_full_profile_bytes`` opts large tables into sampled profiling
+    (TABLESAMPLE SYSTEM) instead of a full scan.
     """
 
     service: str | None = None
@@ -162,8 +432,43 @@ class PostgresTarget(BaseModel):
     dbname: str | None = None
     user: str | None = None
     schemas: list[str] = Field(default_factory=list)
+    #: Where this project's models build in dev (#1541), spelled as a schema.
+    dev: str | None = None
     dev_schema: str | None = None
+    #: Where this project's models build in production (#1462), spelled as a schema.
+    #: Not a source allowlist: dex reads only its catalog metadata (names, row
+    #: counts, bytes), never its rows, and never builds there. See
+    #: ``connect.prod_target_scope``.
+    prod: str | None = None
     max_full_profile_bytes: int | None = None
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> PostgresTarget:
+        dev_set = "dev" in self.model_fields_set
+        alias_set = "dev_schema" in self.model_fields_set
+        if dev_set and alias_set:
+            raise ValueError(
+                "postgres.dev and postgres.dev_schema cannot both be set; "
+                "keep whichever you prefer and remove the other"
+            )
+        if self.dev is not None:
+            self.dev = check_dev("postgres", self.dev)
+            object.__setattr__(self, "dev_schema", self.dev)
+        elif self.dev_schema is not None:
+            stripped = self.dev_schema.strip() if self.dev_schema else None
+            object.__setattr__(self, "dev", stripped)
+        self.prod = check_prod("postgres", self.prod, self.dev)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        has_alias = "dev_schema" in self.model_fields_set
+        if name == "dev_schema" and not (
+            "dev" in self.model_fields_set and not has_alias
+        ):
+            object.__setattr__(self, "dev", value)
+        elif name == "dev":
+            object.__setattr__(self, "dev_schema", value)
 
 
 class RedshiftTarget(BaseModel):
@@ -182,13 +487,14 @@ class RedshiftTarget(BaseModel):
     optional committed non-secret target for native password auth (password
     supplied by REDSHIFT_PASSWORD, never by this config). ``schemas`` is a
     source allowlist of schema names inside the connected database; empty
-    means every non-system schema the user can see. ``dev_schema`` is where
-    dbt dev builds write, and is refused as a source so reads and writes
-    never share a schema. ``rpu_price_usd`` is the region-specific dollar
-    price of one RPU-hour; set it to see dollar figures next to the RPU
-    translation (it varies by region and contract, so dex never guesses).
-    There is no sampled-profiling threshold: Redshift has no TABLESAMPLE, so
-    the budget is the only bound on profiling cost.
+    means every non-system schema the user can see. ``dev`` is where
+    dbt dev builds write (#1541), spelled as a schema; ``dev_schema`` is
+    accepted as an alias. Reads and writes never share a schema.
+    ``rpu_price_usd`` is the region-specific dollar price of one RPU-hour;
+    set it to see dollar figures next to the RPU translation (it varies by
+    region and contract, so dex never guesses). There is no
+    sampled-profiling threshold: Redshift has no TABLESAMPLE, so the budget
+    is the only bound on profiling cost.
     """
 
     workgroup: str | None = None
@@ -200,8 +506,43 @@ class RedshiftTarget(BaseModel):
     dbname: str | None = None
     user: str | None = None
     schemas: list[str] = Field(default_factory=list)
+    #: Where this project's models build in dev (#1541), spelled as a schema.
+    dev: str | None = None
     dev_schema: str | None = None
+    #: Where this project's models build in production (#1462), spelled as a schema.
+    #: Not a source allowlist: dex reads only its catalog metadata (names, row
+    #: counts, bytes), never its rows, and never builds there. See
+    #: ``connect.prod_target_scope``.
+    prod: str | None = None
     rpu_price_usd: float | None = None
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> RedshiftTarget:
+        dev_set = "dev" in self.model_fields_set
+        alias_set = "dev_schema" in self.model_fields_set
+        if dev_set and alias_set:
+            raise ValueError(
+                "redshift.dev and redshift.dev_schema cannot both be set; "
+                "keep whichever you prefer and remove the other"
+            )
+        if self.dev is not None:
+            self.dev = check_dev("redshift", self.dev)
+            object.__setattr__(self, "dev_schema", self.dev)
+        elif self.dev_schema is not None:
+            stripped = self.dev_schema.strip() if self.dev_schema else None
+            object.__setattr__(self, "dev", stripped)
+        self.prod = check_prod("redshift", self.prod, self.dev)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        has_alias = "dev_schema" in self.model_fields_set
+        if name == "dev_schema" and not (
+            "dev" in self.model_fields_set and not has_alias
+        ):
+            object.__setattr__(self, "dev", value)
+        elif name == "dev":
+            object.__setattr__(self, "dev_schema", value)
 
 
 class ClickHouseTarget(BaseModel):
@@ -212,9 +553,9 @@ class ClickHouseTarget(BaseModel):
 
     ClickHouse namespaces are two-part, ``database.table``: there is no
     catalog level, and dbt-clickhouse's ``schema:`` *is* the ClickHouse
-    database. So ``databases`` is the source allowlist and ``dev_database``
-    is where dbt dev builds write, refused as a source so reads and writes
-    never share a database.
+    database. So ``databases`` is the source allowlist and ``dev`` is where
+    dbt dev builds write (#1541), spelled as a database; ``dev_database`` is
+    accepted as an alias. Reads and writes never share a database.
 
     ``deployment`` declares which ClickHouse this is, and is a cost decision
     rather than a connection one. Self-hosted bills no currency, so dex
@@ -236,7 +577,14 @@ class ClickHouseTarget(BaseModel):
     user: str | None = None
     secure: bool | None = None
     databases: list[str] = Field(default_factory=list)
+    #: Where this project's models build in dev (#1541), spelled as a database.
+    dev: str | None = None
     dev_database: str | None = None
+    #: Where this project's models build in production (#1462), spelled as a
+    #: database. Not a source allowlist: dex reads only its catalog metadata (names,
+    #: row counts, bytes), never its rows, and never builds there. See
+    #: ``connect.prod_target_scope``.
+    prod: str | None = None
     deployment: str = "self_hosted"
     compute_unit_price_usd: float | None = None
     max_full_profile_bytes: int | None = None
@@ -262,6 +610,266 @@ class ClickHouseTarget(BaseModel):
                 "it, or set deployment: cloud"
             )
         return self
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> ClickHouseTarget:
+        dev_set = "dev" in self.model_fields_set
+        alias_set = "dev_database" in self.model_fields_set
+        if dev_set and alias_set:
+            raise ValueError(
+                "clickhouse.dev and clickhouse.dev_database cannot both be set; "
+                "keep whichever you prefer and remove the other"
+            )
+        if self.dev is not None:
+            self.dev = check_dev("clickhouse", self.dev)
+            object.__setattr__(self, "dev_database", self.dev)
+        elif self.dev_database is not None:
+            stripped = self.dev_database.strip() if self.dev_database else None
+            object.__setattr__(self, "dev", stripped)
+        self.prod = check_prod("clickhouse", self.prod, self.dev)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        has_alias = "dev_database" in self.model_fields_set
+        if name == "dev_database" and not (
+            "dev" in self.model_fields_set and not has_alias
+        ):
+            object.__setattr__(self, "dev", value)
+        elif name == "dev":
+            object.__setattr__(self, "dev_database", value)
+
+
+#: The host suffix every Starburst Galaxy cluster is reached under. Matched only
+#: to refuse a ``self_hosted`` declaration that points at one; the deployment
+#: itself is always declared, never sniffed from the host.
+GALAXY_HOST_SUFFIX = ".galaxy.starburst.io"
+
+
+class TrinoTarget(BaseModel):
+    """Non-secret Trino connection target. Credentials are never here: auth is
+    discovered at runtime by connect.py (TRINO_URL, the TRINO_* environment,
+    this committed target plus TRINO_PASSWORD or TRINO_JWT_TOKEN, or a dbt
+    profile), and passwords and tokens are never written or logged.
+
+    Trino relations are three-part, ``catalog.schema.table``, and one cluster
+    serves many catalogs of different kinds (memory, iceberg, a federated
+    postgresql), so ``catalogs`` is the source allowlist with entries
+    ``catalog`` or ``catalog.schema``; empty means every catalog the identity
+    can see except ``system``. dex never sets a session catalog or schema.
+    ``dev`` is where dbt dev builds write (#1541), spelled as ``catalog.schema``;
+    ``dev_catalog``/``dev_schema`` are accepted as aliases. Reads and writes
+    never share a schema. dbt creates the schema but never the catalog, so
+    the dev catalog must already exist and be writable.
+
+    ``deployment`` declares which Trino this is, and is a cost decision rather
+    than a connection one. ``self_hosted`` (Trino, Starburst Enterprise, Trino
+    on EMR) bills no currency, so dex guards it as cluster-seconds
+    (``db_load``). ``galaxy`` is Starburst Galaxy, which bills credits per
+    worker-hour of cluster uptime; it is accepted here so the configuration is
+    already in its final shape, and refused by name until its uptime model
+    exists. ``credit_price_usd`` is Galaxy's optional dollar translation and is
+    refused under ``self_hosted``, where it would otherwise be accepted and
+    ignored.
+
+    ``max_full_profile_bytes`` opts large tables into sampled profiling
+    (``TABLESAMPLE BERNOULLI``), measured against the plan's own byte estimate.
+    BERNOULLI still reads every split, so it saves CPU rather than the scan.
+    """
+
+    host: str | None = None
+    port: int | None = None
+    user: str | None = None
+    http_scheme: str | None = None
+    catalogs: list[str] = Field(default_factory=list)
+    #: Where this project's models build in dev (#1541), spelled as ``catalog.schema``.
+    dev: str | None = None
+    dev_catalog: str | None = None
+    dev_schema: str | None = None
+    #: Where this project's models build in production (#1462), spelled as
+    #: ``catalog.schema``. Not a source allowlist: dex reads only its catalog
+    #: metadata (names, row counts, bytes), never its rows, and never builds there.
+    #: See ``connect.prod_target_scope``.
+    prod: str | None = None
+    deployment: str = "self_hosted"
+    credit_price_usd: float | None = None
+    max_full_profile_bytes: int | None = None
+
+    @model_validator(mode="after")
+    def _check_deployment(self) -> TrinoTarget:
+        allowed = ("self_hosted", "galaxy")
+        if self.deployment not in allowed:
+            raise ValueError(
+                f"trino.deployment must be one of {', '.join(allowed)}, "
+                f"got '{self.deployment}'"
+            )
+        if self.http_scheme is not None and self.http_scheme not in ("http", "https"):
+            raise ValueError(
+                f"trino.http_scheme must be http or https, got '{self.http_scheme}'"
+            )
+        if self.deployment == "self_hosted":
+            if self.credit_price_usd is not None:
+                raise ValueError(
+                    "trino.credit_price_usd applies to deployment: galaxy, which "
+                    "bills credits. A self-hosted cluster bills no currency, so "
+                    "dex guards it in cluster-seconds and would never spend this "
+                    "number. Remove it, or set deployment: galaxy"
+                )
+            if self.host and self.host.strip().lower().rstrip(".").endswith(
+                GALAXY_HOST_SUFFIX
+            ):
+                raise ValueError(
+                    f"trino.host '{self.host}' is a Starburst Galaxy cluster, but "
+                    "trino.deployment is 'self_hosted'. Galaxy bills cluster "
+                    "uptime, which a self-hosted declaration would never count; "
+                    "set deployment: galaxy"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _check_dev_and_prod(self) -> TrinoTarget:
+        dev_set = "dev" in self.model_fields_set
+        alias_set = (
+            "dev_catalog" in self.model_fields_set
+            or "dev_schema" in self.model_fields_set
+        )
+        if dev_set and alias_set:
+            raise ValueError(
+                "trino.dev and trino.dev_catalog/dev_schema cannot both be set; "
+                "keep whichever you prefer and remove the other"
+            )
+        if self.dev is not None:
+            self.dev = check_dev("trino", self.dev)
+            cat, schema = self.dev.split(".", 1)
+            object.__setattr__(self, "dev_catalog", cat)
+            object.__setattr__(self, "dev_schema", schema)
+        elif self.dev_catalog and self.dev_schema:
+            object.__setattr__(self, "dev", f"{self.dev_catalog}.{self.dev_schema}")
+        self.prod = check_prod("trino", self.prod, self.dev)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        has_alias = (
+            "dev_catalog" in self.model_fields_set
+            or "dev_schema" in self.model_fields_set
+        )
+        if (
+            name in ("dev_catalog", "dev_schema")
+            and not ("dev" in self.model_fields_set and not has_alias)
+            and self.dev_catalog
+            and self.dev_schema
+        ):
+            object.__setattr__(self, "dev", f"{self.dev_catalog}.{self.dev_schema}")
+        elif name == "dev" and isinstance(value, str) and "." in value:
+            cat, sc = value.split(".", 1)
+            object.__setattr__(self, "dev_catalog", cat)
+            object.__setattr__(self, "dev_schema", sc)
+
+
+class MotherDuckMirror(BaseModel):
+    """Where ``dex mirror`` writes its local copy (#1793): a path relative to
+    the repository root, named ``<database>.duckdb`` so the copy's three-part
+    identifiers match the live database's. That it resolves inside the
+    repository, symlinks included, is checked when the mirror is written,
+    since only then is the root known."""
+
+    path: str
+
+
+class MotherDuckTarget(BaseModel):
+    """Non-secret MotherDuck connection target (#822). The token is never here:
+    it is read from ``MOTHERDUCK_TOKEN`` or ``motherduck_token`` in the
+    environment, and Dex refuses before opening anything when neither is set,
+    because the extension would otherwise start an interactive browser login.
+
+    ``database`` is one database, or a share attached to the workspace under
+    an alias, spelled as a plain identifier: nothing here can add a connection
+    option. ``schemas`` is the source allowlist inside it. ``dev`` is the
+    schema dbt builds into inside the local mirror, never on MotherDuck.
+    ``instance`` is the size of the instance Dex's token runs on (the
+    read-scaling size for a read-scaling token), declared because a
+    read-scaling token cannot discover it; it decides how a command is priced.
+    ``read_from`` is where ``explore`` and ``maintain`` read: ``live`` (the
+    default) is MotherDuck, priced; ``mirror`` is the local copy, free and as
+    old as its last refresh. dbt runs on the mirror under either.
+    """
+
+    database: str
+    schemas: list[str] = Field(default_factory=list)
+    #: The schema dbt builds into inside the local mirror (#1793).
+    dev: str | None = "dbt_dev"
+    #: Where the project's models build in production on MotherDuck (#1462).
+    #: Catalog metadata only, never rows, never a build.
+    prod: str | None = None
+    instance: str = "pulse"
+    cooldown_seconds: int | None = None
+    compute_unit_price_usd: float | None = None
+    memory_limit: str = "2GB"
+    threads: int = 4
+    mirror: MotherDuckMirror | None = None
+    read_from: Literal["live", "mirror"] = "live"
+
+    @model_validator(mode="after")
+    def _check_target(self) -> MotherDuckTarget:
+        from .motherduck_pricing import COOLDOWN_RANGE, DATABASE_NAME, INSTANCES
+
+        database = self.database.strip()
+        if not DATABASE_NAME.fullmatch(database):
+            raise ValueError(
+                "motherduck.database is a plain identifier: the name of one "
+                "database, or the alias a share is attached under. It never "
+                "carries md:, a share URL, or connection options"
+            )
+        self.database = database
+        for schema in self.schemas:
+            if not DATABASE_NAME.fullmatch(schema.strip()):
+                raise ValueError(
+                    f"motherduck.schemas entries are plain schema names, got '{schema}'"
+                )
+        self.schemas = [schema.strip() for schema in self.schemas]
+        if self.instance not in INSTANCES:
+            raise ValueError(
+                f"motherduck.instance must be one of {', '.join(INSTANCES)}, "
+                f"got '{self.instance}'"
+            )
+        if self.cooldown_seconds is not None:
+            if self.instance == "pulse":
+                raise ValueError(
+                    "motherduck.cooldown_seconds does not apply to a pulse "
+                    "instance, which bills per query and has no cooldown. "
+                    "Remove it, or set the instance size the token runs on"
+                )
+            low, high = COOLDOWN_RANGE
+            if not low <= self.cooldown_seconds <= high:
+                raise ValueError(
+                    f"motherduck.cooldown_seconds is between {low} and {high}, "
+                    f"got {self.cooldown_seconds}"
+                )
+        self.dev = check_dev("motherduck", self.dev)
+        self.prod = check_prod("motherduck", self.prod, self.dev)
+        if self.mirror is not None:
+            raw = self.mirror.path.strip()
+            pure = PurePosixPath(raw.replace("\\", "/"))
+            if not raw or pure.is_absolute() or re.match(r"^[A-Za-z]:", raw):
+                raise ValueError(
+                    "motherduck.mirror.path is relative to the repository root"
+                )
+            if pure.name != f"{self.database}.duckdb":
+                raise ValueError(
+                    f"motherduck.mirror.path is named {self.database}.duckdb, so "
+                    "the copy's identifiers match the live database's, got "
+                    f"'{pure.name}'"
+                )
+        return self
+
+    @property
+    def mirror_relative(self) -> str:
+        """The mirror's path relative to the repository root."""
+
+        if self.mirror is not None:
+            return self.mirror.path.strip()
+        return f".dex/mirror/{self.database}.duckdb"
 
 
 class QueryLimits(BaseModel):
@@ -320,13 +928,14 @@ class MaintainConfig(BaseModel):
     """Tuning for `maintain`'s detectors.
 
     ``grain_min_rows``: below this row count, a lost-uniqueness finding
-    (``key_lost_uniqueness`` / ``declared_grain_not_unique``) is damped to
-    ``low`` rather than reported at ``high`` (issue #280). A handful of rows
-    is exactly the shape where losing uniqueness means the least: a 4-row
-    table with a boolean column "loses" a uniqueness it never meaningfully
-    had once a fifth row repeats a value. The finding is never dropped, only
-    downgraded, and the damping is named in the finding's own `data` so
-    nothing about the run is silent.
+    (``key_lost_uniqueness`` / ``declared_grain_not_unique``) or a
+    ``fully_null_column`` finding is damped to ``low`` rather than reported
+    at ``high`` (issue #280 and issue #778). A handful of rows is exactly the
+    shape where losing uniqueness means the least: a 4-row table with a
+    boolean column "loses" a uniqueness it never meaningfully had once a
+    fifth row repeats a value. The finding is never dropped, only downgraded,
+    and the damping is named in the finding's own `data` so nothing about
+    the run is silent.
     """
 
     grain_min_rows: int = 100
@@ -490,6 +1099,439 @@ class ConventionWarnings(BaseModel):
     resolved_keys: bool = True
 
 
+class DeclarationsConfig(BaseModel):
+    """What a declaration renders into a model's YAML beyond the facts it states.
+
+    ``render_tests``: whether a declaration also renders Dex's generated tests
+    (#1449), the ones that check a declared fact dbt's ``unique``, ``not_null``
+    and ``relationships`` cannot (a composite grain, a population filter, ...).
+    Those three built-ins always render and are not governed here. Off by
+    default, because a generated test runs in the project's production runs,
+    which dex does not run and whose cost the project pays; each turns on by
+    default only once its false-positive rate has been measured on real
+    projects. ``true`` turns on every kind this release renders, a later
+    release's new kinds included. A list turns on the kinds it names, by test
+    name (``dex_unique_combination``) or by cadence tag (``dex_every_run``,
+    ``dex_scheduled``), so a project can start with the cheap ones or pin the
+    kinds it reviewed. A name this release does not render is reported by
+    ``config validate`` and turns nothing on. Turning the switch off renders no
+    new generated test and removes none already in the YAML.
+    """
+
+    render_tests: bool | list[str] = False
+
+    @field_validator("render_tests", mode="before")
+    @classmethod
+    def _check_render_tests(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return value
+        if not isinstance(value, list) or not all(isinstance(e, str) for e in value):
+            raise ValueError(
+                "is true, false, or a list naming generated tests and cadences "
+                "(dex_every_run, dex_scheduled)"
+            )
+        if any(not entry.strip() for entry in value):
+            raise ValueError(
+                "lists an empty name; each entry names a generated test or a "
+                "cadence (dex_every_run, dex_scheduled)"
+            )
+        repeated = sorted({entry for entry in value if value.count(entry) > 1})
+        if repeated:
+            raise ValueError(f"lists {', '.join(repeated)} more than once")
+        return value
+
+
+MONITOR_VENDORS = ("elementary",)
+
+
+class MonitorsConfig(BaseModel):
+    """Which observability vendor's monitors a declaration also writes.
+
+    ``vendor``: unset by default, so a plan writes no monitor and a project that
+    sets nothing sees no change. ``elementary`` writes the Elementary dbt
+    package's own tests from a model's declaration, in the same YAML entry and
+    the same plan as the declaration: a column declared with role ``time``
+    becomes the ``timestamp_column`` of ``elementary.volume_anomalies`` and
+    ``elementary.freshness_anomalies``. A monitor is written only where the
+    package is installed (or the same plan adds it) and where the repository's
+    ``dbt_project.yml`` shows the package enabled on ``dbt_prod_target``; where
+    it is disabled there, or that cannot be read, nothing is written and the
+    plan says which. Dex chooses no training setting (sensitivity,
+    ``days_back``, seasonality): each stays the package's default. Unsetting it
+    writes no new monitor and removes none already in the YAML.
+    """
+
+    vendor: str | None = None
+
+    @field_validator("vendor", mode="before")
+    @classmethod
+    def _check_vendor(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str) or value.strip() not in MONITOR_VENDORS:
+            raise ValueError(
+                f"monitors.vendor must be one of {', '.join(MONITOR_VENDORS)}"
+            )
+        return value.strip()
+
+
+#: The orchestrators an ``orchestration:`` block can name. The skill wrappers
+#: read ``orchestration.vendor`` before the engine is installed, to select the
+#: matching extra, and a test holds their spelling to this one.
+ORCHESTRATION_VENDORS = ("dagster",)
+
+#: The longest ``orchestration.deadline_lead``, exclusive. Dagster refuses a
+#: freshness window longer than the smallest interval between a deadline's
+#: ticks, which is a day for any daily or weekday deadline, and it refuses it
+#: when the code location loads, in production. Refused here instead.
+DEADLINE_LEAD_LIMIT_SECONDS = 86400
+
+#: Where an orchestration project cannot live: the repository root (every
+#: edit confined to the folder would be confined to nothing) and the folders
+#: dex and git keep their own state in.
+_ORCHESTRATION_PATHS_REFUSED = (DEX_DIR, ".git")
+
+#: An environment variable's name, as ``orchestration.instance.token_env``
+#: writes it: upper case, digits and underscores, not starting with a digit.
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
+#: A part of such a name, between underscores, that reads as a key rather than
+#: a word: long and holding a digit, as an AWS access key id does.
+_KEY_LIKE_PART = re.compile(r"(?=[A-Z0-9]*[0-9])[A-Z0-9]{16,}")
+
+
+def is_env_name(value: Any) -> bool:
+    """Whether ``value`` is an environment variable's name as
+    ``orchestration.instance.token_env`` takes one: upper case, digits and
+    underscores, with no part that reads as a key. The one rule the schema
+    refuses by and the config editor shows by, so a value one accepts is never
+    one the other withholds, and a token is never shown."""
+
+    if not isinstance(value, str) or not _ENV_NAME.fullmatch(value.strip()):
+        return False
+    return not any(_KEY_LIKE_PART.fullmatch(p) for p in value.strip().split("_"))
+
+
+def _orchestration_duration(setting: str, value: Any) -> str:
+    """``value`` in the declarations' duration grammar, normalized to the
+    largest unit that divides it, or a refusal naming ``setting``."""
+
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{setting} is a whole number and a unit, s, m, h, d or w, written as "
+            "text (for example '2h')"
+        )
+    try:
+        return normalized_lag(lag_seconds(value))
+    except ValueError as exc:
+        raise ValueError(
+            f"{setting}: {str(exc).replace('max_lag', 'the duration')}"
+        ) from exc
+
+
+class OrchestrationSchedule(BaseModel):
+    """A cron and the IANA time zone it ticks in.
+
+    ``orchestration.default_schedule`` is what a model with nothing declared
+    about when it must be current is scheduled on. ``cron`` is five fields
+    (``exmergo_dex_core.cron``); ``tz`` is an IANA zone name, read as the
+    declarations read a deadline's ``timezone``, so ``Europe/Rome`` loads and
+    ``CET+1`` does not.
+    """
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    cron: str = "0 5 * * *"
+    tz: str = "UTC"
+
+    @field_validator("cron", mode="before")
+    @classmethod
+    def _check_cron(cls, value: Any) -> str:
+        return valid_cron("orchestration.default_schedule.cron", value)
+
+    @field_validator("tz", mode="before")
+    @classmethod
+    def _check_tz(cls, value: Any) -> str:
+        try:
+            return valid_timezone(value)
+        except ValueError as exc:
+            raise ValueError(f"orchestration.default_schedule.tz: {exc}") from exc
+
+
+class OrchestrationInstance(BaseModel):
+    """The orchestrator instance whose run history ``maintain`` reads.
+
+    ``url`` is its API, an http or https URL with no user, password, query
+    string or fragment, since this file is committed. ``token_env`` names the
+    environment variable the token is read from at run time. It is a name, not
+    a token: written in upper case, digits and underscores, and refused as
+    credential-like where it reads as a token or a key, without echoing it.
+    Both unset means no instance is read.
+    """
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    url: str | None = None
+    token_env: str | None = None
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _check_url(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("orchestration.instance.url is a URL written as text")
+        _check_api_url(
+            "orchestration.instance.url",
+            value.strip(),
+            example="http://localhost:3000/graphql",
+            where_read=(
+                "The token is read from the environment variable "
+                "orchestration.instance.token_env names"
+            ),
+        )
+        return value.strip()
+
+    @field_validator("token_env", mode="before")
+    @classmethod
+    def _check_token_env(cls, value: Any) -> Any:
+        # No message carries the value: one that is not a name may be the
+        # token itself. Each opens with the setting in backticks, because the
+        # envelope masks the word after `token_env:` as a token's value, and
+        # these words are the reason, not a value.
+        if value is None:
+            return None
+        if not isinstance(value, str) or not _ENV_NAME.fullmatch(value.strip()):
+            raise ValueError(
+                "`orchestration.instance.token_env` names an environment variable "
+                "in upper case, digits and underscores (for example "
+                "`DAGSTER_CLOUD_API_TOKEN`). What is written there is not one, and "
+                "may be a credential; this file is committed, so set the token in "
+                "the environment and name the variable here"
+            )
+        name = value.strip()
+        if any(_KEY_LIKE_PART.fullmatch(part) for part in name.split("_")):
+            raise ValueError(
+                "`orchestration.instance.token_env` reads as a credential rather "
+                "than an environment variable's name, and this file is committed; "
+                "set the token in the environment and name the variable here"
+            )
+        return name
+
+
+class OrchestrationObservation(BaseModel):
+    """How often an observed source is probed. ``minimum_interval`` is a
+    duration in the declarations' grammar; the probes a day are a day divided
+    by it, which is what a plan prices."""
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    enabled: bool = True
+    minimum_interval: str = "15m"
+
+    @field_validator("minimum_interval", mode="before")
+    @classmethod
+    def _check_interval(cls, value: Any) -> str:
+        return _orchestration_duration(
+            "orchestration.observation.minimum_interval", value
+        )
+
+    @property
+    def minimum_interval_seconds(self) -> int:
+        return lag_seconds(self.minimum_interval)
+
+
+class OrchestrationConfig(BaseModel):
+    """Where the project's orchestration lives, and the defaults it is derived
+    with.
+
+    ``vendor``: unset by default, which is orchestration off; ``dagster`` is
+    the one orchestrator. ``path`` is the orchestration project's folder,
+    relative to the repository and inside it. ``default_schedule`` schedules a
+    model nothing declares a deadline or a lag for. ``deadline_lead`` is how
+    long before a declared deadline its build is triggered, under a day.
+    ``lag_margin`` is the room a capture lag's cadence leaves for a run's
+    delay: the largest gap between its ticks plus the margin is at most the
+    lag (#1723), under a day as the lead is.
+    ``scheduled_checks_cron`` is the cron of the ``dex_scheduled_checks`` job
+    ``transform plan`` derives into ``dex_schedule.yml`` (#1725), in
+    ``default_schedule``'s zone: the job runs the ``dex_scheduled`` tests and the
+    monitors every materialization leaves out. ``instance`` is the
+    orchestrator's API and the variable its token is read from.
+    ``observation`` is how often an observed source is probed.
+    ``source_keys`` maps a dbt source (``shop.orders``) to the Dagster asset
+    key of what loads it (``fivetran/shop/orders``), so lineage runs from the
+    ingestion asset into the dbt assets (#1747).
+
+    The block holds no store. What dex runs inside an orchestrator run (its
+    checks and probes, which go through the cost gate) spends through the
+    repository's own store, the one ``cache.backend`` selects, so in
+    development, where every run is a process on one machine, that work counts
+    against the same cumulative ceiling as the agent session that started it
+    (the store's ``lock_scope`` says how far that holds). A ``dbt build`` the
+    orchestrator runs directly does not pass through dex's gate and is not in
+    its ledger. Production has no session
+    to bound: there the per-command ceiling and a schedule priced on the plan
+    bound the spend.
+    """
+
+    # Built directly by a host, a refused value would otherwise be rendered in
+    # the ValidationError's text; ``DexConfig`` sets the same for the file.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    vendor: str | None = None
+    path: str = "orchestration"
+    default_schedule: OrchestrationSchedule = Field(
+        default_factory=OrchestrationSchedule
+    )
+    deadline_lead: str = "2h"
+    lag_margin: str = "2h"
+    scheduled_checks_cron: str = "0 3 * * *"
+    instance: OrchestrationInstance = Field(default_factory=OrchestrationInstance)
+    observation: OrchestrationObservation = Field(
+        default_factory=OrchestrationObservation
+    )
+    source_keys: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+
+    @field_validator("source_keys", mode="before")
+    @classmethod
+    def _check_source_keys(cls, value: Any) -> dict[str, tuple[str, ...]]:
+        from .orchestration_source_keys import parse_mapping
+
+        return parse_mapping(value)
+
+    @field_validator("vendor", mode="before")
+    @classmethod
+    def _check_vendor(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        # Case-insensitive, as `semantic.vendor` is and as the skill wrappers
+        # read it to pick the extra: a spelling that selects the extra loads.
+        name = value.strip().lower() if isinstance(value, str) else None
+        if name not in ORCHESTRATION_VENDORS:
+            raise ValueError(
+                "orchestration.vendor must be one of "
+                f"{', '.join(ORCHESTRATION_VENDORS)}, or unset for no orchestration"
+            )
+        return name
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _check_path(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("orchestration.path is a folder written as text")
+        path = _repository_relative("orchestration.path", value.strip().rstrip("/"))
+        if not path.parts:
+            raise ValueError(
+                "orchestration.path names the repository root; name the folder the "
+                "orchestration project lives in, such as 'orchestration'"
+            )
+        # Case folded: on a case-insensitive filesystem (macOS and Windows by
+        # default) `.GIT/hooks` is git's own hooks folder.
+        refused = next(
+            (
+                name
+                for name in _ORCHESTRATION_PATHS_REFUSED
+                if path.parts[0].casefold() == name.casefold()
+            ),
+            None,
+        )
+        if refused is not None:
+            raise ValueError(
+                f"orchestration.path: '{path}' is inside {refused}/, which "
+                "holds dex's or git's own state; name a folder of the repository's own"
+            )
+        return str(path)
+
+    @field_validator("deadline_lead", mode="before")
+    @classmethod
+    def _check_lead(cls, value: Any) -> str:
+        lead = _orchestration_duration("orchestration.deadline_lead", value)
+        if lag_seconds(lead) >= DEADLINE_LEAD_LIMIT_SECONDS:
+            raise ValueError(
+                f"orchestration.deadline_lead: {value.strip()} is a day or more. "
+                "Dagster refuses a freshness window longer than the time between "
+                "a daily deadline's ticks, when the code location loads in "
+                "production; write a lead under 24h"
+            )
+        return lead
+
+    @field_validator("lag_margin", mode="before")
+    @classmethod
+    def _check_margin(cls, value: Any) -> str:
+        margin = _orchestration_duration("orchestration.lag_margin", value)
+        if lag_seconds(margin) >= DEADLINE_LEAD_LIMIT_SECONDS:
+            raise ValueError(
+                f"orchestration.lag_margin: {value.strip()} is a day or more. A "
+                "capture lag's cadence leaves the margin between its ticks and "
+                "the lag, and a margin of a day leaves no cadence a lag of a day "
+                "or two could take; write a margin under 24h"
+            )
+        return margin
+
+    @field_validator("scheduled_checks_cron", mode="before")
+    @classmethod
+    def _check_checks_cron(cls, value: Any) -> str:
+        return valid_cron("orchestration.scheduled_checks_cron", value)
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the project names an orchestrator at all."""
+
+        return self.vendor is not None
+
+    @property
+    def deadline_lead_seconds(self) -> int:
+        return lag_seconds(self.deadline_lead)
+
+    @property
+    def lag_margin_seconds(self) -> int:
+        return lag_seconds(self.lag_margin)
+
+
+class TransformConfig(BaseModel):
+    """Where the project's layers live, for what ``transform plan`` derives.
+
+    ``marts_paths``: the folders, relative to the dbt project directory, whose
+    models are marts. A declared mart is the one model a semantic model is
+    derived from (issue #499): a staging model's declaration describes a source,
+    and a semantic model on it would put an unconformed relation in front of
+    every metric. The default is the folder ``transform init`` scaffolds, so a
+    project dex created needs nothing here; a house that keeps marts elsewhere
+    names its own. A folder covers everything beneath it.
+
+    ``artifacts``: where the dbt invocations Dex runs on the project write
+    their artifacts (issue #1014). ``isolated``, the default, is a directory of
+    Dex's own per dbt runtime, ``<target-path>/dex/<runtime>``, so a project or
+    CI runtime of another dbt version never trips on what Dex's left behind.
+    ``shared`` writes the project's own target path for a caller whose other
+    tooling reads it there, and refuses one another runtime left incompatible
+    rather than writing over it.
+    """
+
+    marts_paths: list[str] = Field(default_factory=lambda: ["models/marts"])
+    artifacts: Literal["isolated", "shared"] = "isolated"
+
+    @model_validator(mode="after")
+    def _check_marts_paths(self) -> TransformConfig:
+        normalized: list[str] = []
+        for name in self.marts_paths:
+            path = PurePosixPath(name.strip())
+            if not name.strip() or path.is_absolute() or ".." in path.parts:
+                raise ValueError(
+                    f"transform.marts_paths: '{name}' has to name a folder inside "
+                    "the dbt project, written relative to it"
+                )
+            normalized.append(str(path))
+        self.marts_paths = normalized
+        return self
+
+
 # Which deployments each semantic-layer vendor ships, and the spellings that name
 # them. The table exists because `backend:` collapsed vendor and deployment into
 # one enum, which only extends while there is exactly one vendor, and there is
@@ -503,7 +1545,50 @@ SEMANTIC_DEPLOYMENTS: dict[str, tuple[str, ...]] = {
     # speaking its own protocol, which is a different vendor rather than a second
     # deployment of this one.
     "ossie": ("local",),
+    # SLayer can also run as a server, and that server is deliberately not a
+    # deployment here: dex reads and authors the model files committed to this
+    # repository, and a server is a second copy of them that nobody reviews in a
+    # pull request. `local` is those files and nothing else.
+    "slayer": ("local",),
+    # Cube's YAML model files committed here. `local` is a Cube Core the user
+    # runs (on this machine by default); `cube_cloud` (#914) is the same files
+    # deployed to Cube Cloud, whose catalog `explore semantic` reads from the
+    # deployment's compiled `/v1/meta`. Every Cube deployment serves the same
+    # REST API, so who executes is a separate axis: dex (render over `/v1/sql`,
+    # run through dex's connector) or Cube (`/v1/load`), chosen per deployment
+    # by default and per command by `--local` / `--api`. The files stay required
+    # under both, since authoring and drift read them.
+    "cube": ("local", "cube_cloud"),
+    # Databricks Unity Catalog Metric Views. `local` is the Metric View YAML
+    # bodies committed here, read statically: a governed query finds the view
+    # deployed from a file by its stem (#1362), reads it back from Unity Catalog
+    # and holds it to the file before it runs (#1363), and `list --deployed`
+    # reads the deployed views on request. `databricks_workspace` (#1364) reads
+    # the catalog from Unity Catalog alone, every Metric View the source
+    # allowlist holds, with no file needed: the Databricks counterpart of
+    # `snowflake_account`, read by `explore` only. Dex still renders and executes
+    # the query, and every result says its definition was not checked against a
+    # file. dex never writes a deployed view.
+    "databricks": ("local", "databricks_workspace"),
+    # Snowflake Semantic Views. `local` is the Semantic View YAML documents
+    # committed here, read statically; a governed query reads back the view it
+    # runs on and holds it to the file, and `list --deployed` reads the views
+    # deployed from the files (#1290). `snowflake_account` (#1357) reads the
+    # catalog from the account alone, every semantic view the source allowlist
+    # holds, with no file needed: the Snowflake counterpart of `dbt_cloud`, read
+    # by `explore` only. Dex still renders and executes the query, so only the
+    # catalog source changes, and the trust reverses: the deployed definition is
+    # the only one, and every result says it was not checked against a file.
+    "snowflake": ("local", "snowflake_account"),
 }
+
+#: The (vendor, deployment) pairs whose catalog is not the vendor's repository
+#: files, so `semantic.<vendor>.<listing>` is optional under them. The files,
+#: when configured, keep serving `maintain`, `transform`, `--use-project` and
+#: `--local`, as a local dbt project does beside `dbt_cloud`.
+SEMANTIC_DEPLOYMENTS_READING_NO_FILES: frozenset[tuple[str, str]] = frozenset(
+    {("snowflake", "snowflake_account"), ("databricks", "databricks_workspace")}
+)
 
 #: The factory that builds a vendor's own semantic source, for the vendors whose
 #: layer is not the transformation project. A table rather than a branch, and
@@ -524,14 +1609,62 @@ SEMANTIC_DEPLOYMENTS: dict[str, tuple[str, ...]] = {
 #: as the source's options verbatim. That convention is what keeps the engine
 #: from growing a per-vendor coordinate reader.
 SEMANTIC_SOURCE_FACTORIES: dict[str, str] = {
-    "ossie": "exmergo_dex_core.ossie.project:build_semantic_layer"
+    "ossie": "exmergo_dex_core.ossie.project:build_semantic_layer",
+    "slayer": "exmergo_dex_core.slayer.project:build_semantic_layer",
+    "cube": "exmergo_dex_core.cube.project:build_semantic_layer",
+    "databricks": "exmergo_dex_core.metric_views.project:build_semantic_layer",
+    "snowflake": "exmergo_dex_core.semantic_views.project:build_semantic_layer",
 }
+
+#: The vendors whose native documents `semantic <vendor> define|update|plan`
+#: authors, each as a subcommand of its own name. A subset of
+#: `SEMANTIC_SOURCE_FACTORIES` rather than all of it, because a vendor's reader
+#: can land before it can be authored: the route validates through the layer's
+#: own `SemanticEditTarget.validate_semantic_edits`, and a subcommand registered
+#: before the layer implements it would exist only to refuse. The route takes
+#: no vendor name of its own; it reads the vendor off the subcommand, and refuses
+#: one that is not the configured `semantic.vendor`.
+SEMANTIC_DOCUMENT_AUTHORING: tuple[str, ...] = (
+    "ossie",
+    "slayer",
+    "cube",
+    "databricks",
+    "snowflake",
+)
 _SEMANTIC_DEPLOYMENT_SPELLINGS: dict[str, str] = {
     "local": "local",
     "dbt_cloud": "dbt_cloud",
     "api": "dbt_cloud",
     "cloud": "dbt_cloud",
+    "snowflake_account": "snowflake_account",
+    "cube_cloud": "cube_cloud",
+    "databricks_workspace": "databricks_workspace",
 }
+
+
+#: The environment variables that beat a ``semantic:`` coordinate at run time,
+#: keyed by the field they override. Declared once so the connection that reads
+#: them and ``dex config get``, which reports a setting the environment is
+#: overriding, cannot disagree about which variable wins.
+#:
+#: Per vendor, because each vendor's hosted coordinates live in a different
+#: place: dbt Cloud's on ``semantic`` itself, Cube's in ``semantic.cube``. Keys
+#: are dotted paths under ``semantic.``. Cube's URL is ``DEX_CUBE_URL`` and not
+#: ``CUBE_API_URL``, which the ``cube`` CLI already reads as the Cube Cloud
+#: console's API base, a different endpoint from a deployment's REST API.
+SEMANTIC_ENVIRONMENT_BY_VENDOR: dict[str, dict[str, str]] = {
+    "dbt": {
+        "host": "DBT_SL_HOST",
+        "environment_id": "DBT_SL_ENV_ID",
+    },
+    "cube": {
+        "cube.url": "DEX_CUBE_URL",
+    },
+}
+
+#: dbt Cloud's row of :data:`SEMANTIC_ENVIRONMENT_BY_VENDOR`, under its released
+#: name.
+SEMANTIC_ENVIRONMENT: dict[str, str] = SEMANTIC_ENVIRONMENT_BY_VENDOR["dbt"]
 
 
 def canonical_semantic_deployment(value: str) -> str:
@@ -550,6 +1683,14 @@ class OssieSemanticConfig(BaseModel):
     written rather than several frames into a command. They are checked once
     more by the reader itself for callers that construct it directly.
     """
+
+    #: The key holding the allowlist the vendor reads, and what it lists. Read by
+    #: the per-vendor loop in `SemanticConfig`, so each vendor names its own
+    #: coordinates without the loop learning a vendor name.
+    LISTING: ClassVar[str] = "files"
+    LISTING_MEANS: ClassVar[str] = (
+        "the native documents to read, named relative to the repository root"
+    )
 
     files: list[str] = Field(default_factory=list)
 
@@ -578,14 +1719,370 @@ class OssieSemanticConfig(BaseModel):
         return self
 
 
+#: Characters that make a path a pattern. Refused rather than expanded: an
+#: allowlist is exact, and a model dex was not told to read is a model nobody
+#: reviewed.
+_GLOB_CHARACTERS = frozenset("*?[]{}")
+
+#: What SLayer keeps under its storage root besides models. Named so a listing
+#: that points at one is refused with the reason rather than with a shape error.
+_SLAYER_NEVER_READ = ("datasources", "priority.yaml")
+
+
+def _repository_relative(
+    setting: str, name: str, within: str = "the repository"
+) -> PurePosixPath:
+    """``name`` as a path inside ``within``, or a refusal naming ``setting``.
+
+    Written exactly as it normalizes, so two spellings of one file cannot both
+    pass a duplicate check, and free of glob characters, absolute roots and
+    ``..``, because each of those makes the path something other than one
+    reviewed file in this repository.
+    """
+
+    if not name or not name.strip():
+        raise ValueError(f"{setting}: an empty path names nothing")
+    if glob := sorted(set(name) & _GLOB_CHARACTERS):
+        raise ValueError(
+            f"{setting}: '{name}' is a pattern ({' '.join(glob)}); list each file "
+            "exactly, because a file dex was not told to read is a file nobody "
+            "reviewed"
+        )
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise ValueError(
+            f"{setting}: '{name}' has to name a path inside {within}, written "
+            "relative to it with forward slashes"
+        )
+    if str(path) != name:
+        raise ValueError(f"{setting}: write '{name}' as '{path}'")
+    return path
+
+
+class SlayerSemanticConfig(BaseModel):
+    """The repository-confined SLayer model files behind ``vendor: slayer``.
+
+    ``base_dir`` is SLayer's storage root inside the repository. SLayer keeps a
+    model at ``<base_dir>/models/<data_source>/<name>.yaml``, so every entry in
+    ``models`` is written relative to ``base_dir`` in that shape, and the shape
+    is checked here: a path dex reads is a path SLayer would read.
+
+    ``models`` is an exact allowlist with the rules ``semantic.ossie.files``
+    follows: no globs, no absolute paths, no ``..``, no duplicates. Nothing under
+    the storage root but a model file can be listed. SLayer's datasource files
+    and ``priority.yaml`` live there too, and a datasource carries passwords,
+    connection strings and service-account JSON, so dex neither reads nor writes
+    them, and naming one here is refused rather than ignored.
+
+    Validated where it is written, so a bad path is refused at its line rather
+    than several frames into a command. The reader checks again for callers that
+    build it directly.
+    """
+
+    LISTING: ClassVar[str] = "models"
+    LISTING_MEANS: ClassVar[str] = (
+        "the SLayer model files to read, named relative to semantic.slayer.base_dir"
+    )
+
+    base_dir: str | None = None
+    models: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_paths(self) -> SlayerSemanticConfig:
+        if self.base_dir is not None:
+            _repository_relative("semantic.slayer.base_dir", self.base_dir)
+        if self.models and self.base_dir is None:
+            raise ValueError(
+                "semantic.slayer.models are named relative to "
+                "semantic.slayer.base_dir, which is not set: name SLayer's storage "
+                "root inside the repository"
+            )
+        for name in self.models:
+            path = _repository_relative(
+                "semantic.slayer.models", name, within="semantic.slayer.base_dir"
+            )
+            parts = path.parts
+            if parts and parts[0] in _SLAYER_NEVER_READ:
+                raise ValueError(
+                    f"semantic.slayer.models: '{name}' is not a model. SLayer "
+                    "datasource files and priority.yaml carry connection "
+                    "credentials and settings, and dex neither reads nor writes them"
+                )
+            if (
+                len(parts) != 3
+                or parts[0] != "models"
+                or not parts[2].endswith((".yaml", ".yml"))
+            ):
+                raise ValueError(
+                    f"semantic.slayer.models: '{name}' is not where SLayer keeps a "
+                    "model; write it as models/<data_source>/<name>.yaml, relative "
+                    "to semantic.slayer.base_dir"
+                )
+        if duplicated := sorted({n for n in self.models if self.models.count(n) > 1}):
+            raise ValueError(
+                "semantic.slayer.models names the same model twice: "
+                f"{', '.join(duplicated)}"
+            )
+        return self
+
+
+#: Cube files that configure a deployment rather than declare a model. Named so a
+#: listing that points at one is refused with the reason: `globals.py` feeds the
+#: Jinja renderer and `cube.py`/`cube.js` configure the server, and neither is a
+#: cube or a view dex can read.
+_CUBE_NEVER_READ = frozenset({"globals.py", "cube.py", "cube.js"})
+
+#: The model files Cube compiles. YAML is read statically; a JS model is listed
+#: so the layer's extent is declared, and is named compiled-only rather than read.
+CUBE_MODEL_SUFFIXES = (".yml", ".yaml", ".js")
+
+_IDENTIFIER_SHAPE = re.compile(r"[_a-zA-Z][_a-zA-Z0-9]*")
+
+
+class CubeSemanticConfig(BaseModel):
+    """The repository-confined Cube model files behind ``vendor: cube``.
+
+    ``files`` is an exact allowlist with the rules ``semantic.ossie.files``
+    follows: no globs, no absolute paths, no ``..``, no duplicates, each written
+    relative to the repository root. A ``.yml``/``.yaml`` file is read
+    statically. A ``.js`` file, and a YAML file carrying Jinja, are listed so the
+    layer's whole extent is declared: Cube compiles them, dex names them as
+    compiled-only and translates nothing out of them. ``globals.py`` and
+    ``cube.py``/``cube.js`` are deployment configuration, not models, and are
+    refused by name.
+
+    ``url`` is the non-secret base of a Cube REST API, read by ``explore
+    semantic``: a Cube Core under ``deployment: local``
+    (``http://localhost:4000/cubejs-api`` when unset), or a Cube Cloud
+    deployment's REST API under ``deployment: cube_cloud``, where it has no
+    default. ``DEX_CUBE_URL`` in the environment beats it at run time. It may name
+    no credential: a token in a committed URL is a token in git, and the secret a
+    Cube server needs is read from the environment. ``data_source`` is the Cube
+    data source dex treats as the warehouse it is connected to (Cube's own
+    default is ``default``); a cube on another one is named in the catalog.
+
+    Validated where it is written, so a bad path is refused at its line. The
+    reader checks again for callers that build it directly.
+    """
+
+    LISTING: ClassVar[str] = "files"
+    LISTING_MEANS: ClassVar[str] = (
+        "the Cube model files to read, named relative to the repository root"
+    )
+
+    files: list[str] = Field(default_factory=list)
+    url: str | None = None
+    data_source: str = "default"
+
+    @model_validator(mode="after")
+    def _check(self) -> CubeSemanticConfig:
+        listed = ", ".join(CUBE_MODEL_SUFFIXES)
+        for name in self.files:
+            path = _repository_relative("semantic.cube.files", name)
+            if path.name in _CUBE_NEVER_READ:
+                raise ValueError(
+                    f"semantic.cube.files: '{name}' configures a Cube deployment "
+                    "rather than declaring a model, so dex neither reads nor "
+                    "writes it; list the cube and view files instead"
+                )
+            if not name.endswith(CUBE_MODEL_SUFFIXES):
+                raise ValueError(
+                    f"semantic.cube.files: '{name}' is not a Cube model file; "
+                    f"they are named {listed}"
+                )
+        if duplicated := sorted({n for n in self.files if self.files.count(n) > 1}):
+            raise ValueError(
+                "semantic.cube.files names the same file twice: "
+                f"{', '.join(duplicated)}"
+            )
+        if self.url is not None:
+            _check_cube_url(self.url)
+        if not _IDENTIFIER_SHAPE.fullmatch(self.data_source or ""):
+            raise ValueError(
+                f"semantic.cube.data_source: '{self.data_source}' is not a Cube "
+                "data source name, which is an identifier such as `default`"
+            )
+        return self
+
+
+def _check_cube_url(url: str) -> None:
+    """Refuse a ``semantic.cube.url`` that is not a plain API base.
+
+    A scheme and a host, optionally a port and a path, and nothing that carries
+    a secret or changes per request: no user or password, no query string, no
+    fragment. Which hosts dex will actually send a token to is not decided here,
+    because this file may be one an agent wrote; the commands that call a Cube
+    server bind hosts from the environment.
+    """
+
+    _check_api_url(
+        "semantic.cube.url",
+        url,
+        example="https://cube.example.com/cubejs-api",
+        where_read="A Cube server's secret is read from the environment",
+    )
+
+
+def _check_api_url(setting: str, url: str, *, example: str, where_read: str) -> None:
+    """Refuse a committed API URL that is not a plain base: an http or https
+    URL naming a host, with no user or password (this file is committed), and
+    no query string or fragment (where a token travels, or what changes per
+    request). ``where_read`` says where the service's secret is read instead.
+    """
+
+    from urllib.parse import urlsplit
+
+    # No message carries the URL: one written with a password, or a token in
+    # its query string, would otherwise be echoed into an envelope and a log.
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018  (raises on a malformed port)
+    except ValueError as exc:
+        raise ValueError(
+            f"{setting} is not a URL; write one such as {example}"
+        ) from exc
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(
+            f"{setting} carries a user or password, and this file is "
+            f"committed. {where_read}, never from configuration; write the URL "
+            "without it"
+        )
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError(
+            f"{setting} has to be an http or https URL naming a host, such as {example}"
+        )
+    if parts.query or parts.fragment:
+        raise ValueError(
+            f"{setting} carries a query string or fragment, which is where a token "
+            "travels; write only the API base"
+        )
+
+
+#: The suffixes a Metric View YAML body is read from. The SQL that deploys one
+#: (``CREATE VIEW ... WITH METRICS LANGUAGE YAML AS $$ ... $$``) is a different
+#: artifact, and is refused by name rather than having its YAML guessed out of it.
+METRIC_VIEW_SUFFIXES = (".yaml", ".yml")
+
+
+class DatabricksSemanticConfig(BaseModel):
+    """The repository-confined Metric View files behind ``vendor: databricks``.
+
+    ``files`` is an exact allowlist with the rules ``semantic.ossie.files``
+    follows: no globs, no absolute paths, no ``..``, no duplicates, each written
+    relative to the repository root. Each file is one Metric View YAML body,
+    the document ``CREATE VIEW ... WITH METRICS LANGUAGE YAML`` holds between its
+    ``$$`` delimiters, and the view's name is the file's stem, because the YAML
+    carries none. The DDL itself (a ``.sql`` file) is refused by name: it bundles
+    deployment settings (``OR REPLACE``, ``TBLPROPERTIES``, column aliases) with
+    the definition, and dex reads definitions, never deployments.
+
+    Two files whose stems match would name one view twice, so they are refused
+    here rather than one shadowing the other.
+    """
+
+    LISTING: ClassVar[str] = "files"
+    LISTING_MEANS: ClassVar[str] = (
+        "the Metric View YAML files to read, named relative to the repository root"
+    )
+
+    files: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check(self) -> DatabricksSemanticConfig:
+        stems: dict[str, list[str]] = {}
+        for name in self.files:
+            path = _repository_relative("semantic.databricks.files", name)
+            if path.suffix.lower() == ".sql":
+                raise ValueError(
+                    f"semantic.databricks.files: '{name}' is SQL. dex reads the "
+                    "Metric View YAML body, not the `CREATE VIEW ... WITH METRICS` "
+                    "statement that deploys it: keep the YAML between the `$$` "
+                    "delimiters in a .yaml file named after the view, and list that"
+                )
+            if not name.endswith(METRIC_VIEW_SUFFIXES):
+                raise ValueError(
+                    f"semantic.databricks.files: '{name}' is not a Metric View "
+                    "YAML file; they are named .yaml or .yml"
+                )
+            stems.setdefault(path.stem.lower(), []).append(name)
+        if duplicated := sorted({n for n in self.files if self.files.count(n) > 1}):
+            raise ValueError(
+                "semantic.databricks.files names the same file twice: "
+                f"{', '.join(duplicated)}"
+            )
+        if clashes := [names for names in stems.values() if len(names) > 1]:
+            raise ValueError(
+                "semantic.databricks.files names one Metric View twice, because a "
+                "view is named after its file's stem (ignoring case): "
+                + "; ".join(" and ".join(names) for names in clashes)
+            )
+        return self
+
+
+#: The suffixes a Semantic View YAML document is read from. The DDL that creates
+#: one (``CREATE SEMANTIC VIEW ...``) is a different artifact, and is refused by
+#: name rather than having a definition guessed out of it.
+SEMANTIC_VIEW_SUFFIXES = (".yaml", ".yml")
+
+
+class SnowflakeSemanticConfig(BaseModel):
+    """The repository-confined Semantic View files behind ``vendor: snowflake``.
+
+    ``files`` is an exact allowlist with the rules ``semantic.ossie.files``
+    follows: no globs, no absolute paths, no ``..``, no duplicates, each written
+    relative to the repository root. Each file is one document in Snowflake's
+    Semantic View YAML specification: the input of
+    ``SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML`` and the output of
+    ``SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW``. The view is named by the document's
+    own ``name``, so two files may not share a stem only where the documents say
+    so (the reader refuses two documents declaring one view). The DDL (a
+    ``.sql`` file, ``CREATE SEMANTIC VIEW ...``) is refused by name: dex reads the
+    YAML form, never a deployment statement.
+    """
+
+    LISTING: ClassVar[str] = "files"
+    LISTING_MEANS: ClassVar[str] = (
+        "the Semantic View YAML files to read, named relative to the repository root"
+    )
+
+    files: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check(self) -> SnowflakeSemanticConfig:
+        for name in self.files:
+            path = _repository_relative("semantic.snowflake.files", name)
+            if path.suffix.lower() == ".sql":
+                raise ValueError(
+                    f"semantic.snowflake.files: '{name}' is SQL. dex reads the "
+                    "Semantic View YAML document (what "
+                    "SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW returns), not the "
+                    "`CREATE SEMANTIC VIEW` statement: keep the YAML in a .yaml "
+                    "file and list that"
+                )
+            if not name.endswith(SEMANTIC_VIEW_SUFFIXES):
+                raise ValueError(
+                    f"semantic.snowflake.files: '{name}' is not a Semantic View "
+                    "YAML file; they are named .yaml or .yml"
+                )
+        if duplicated := sorted({n for n in self.files if self.files.count(n) > 1}):
+            raise ValueError(
+                "semantic.snowflake.files names the same file twice: "
+                f"{', '.join(duplicated)}"
+            )
+        return self
+
+
 class SemanticConfig(BaseModel):
     """How ``explore semantic`` reaches the semantic layer, on two axes.
 
-    ``vendor`` is which semantic-layer format answers: ``dbt``/MetricFlow, or
-    ``ossie`` for native Apache Ossie documents in the repository. It is
-    ambient per repo, chosen once, the same rule ``connector:`` follows: a repo
-    has one semantic layer, so there is no more reason to retype the vendor per
-    command than to retype the warehouse.
+    ``vendor`` is which semantic-layer format answers: ``dbt``/MetricFlow,
+    ``ossie`` for native Apache Ossie documents in the repository, ``slayer``
+    for SLayer model files in the repository, ``cube`` for Cube YAML model
+    files in the repository, or ``databricks`` for Databricks Unity Catalog
+    Metric View YAML files in the repository. It is ambient per repo, chosen
+    once, the same rule ``connector:`` follows: a repo has one semantic layer, so
+    there is no more reason to retype the vendor per command than to retype the
+    warehouse.
 
     ``deployment`` is which endpoint or artifact of that vendor is read. For dbt:
     ``local`` renders metric queries with MetricFlow and executes them through
@@ -593,7 +2090,9 @@ class SemanticConfig(BaseModel):
     DuckDB needs a local file); ``dbt_cloud`` sends the query to a hosted dbt Cloud
     Semantic Layer over GraphQL and needs no local project (like BigQuery needs no
     local DuckDB). For Ossie there is one deployment, ``local``, because Ossie
-    specifies an interchange document rather than a service to reach.
+    specifies an interchange document rather than a service to reach. SLayer has
+    one too, ``local``, the model files committed here; a SLayer server is not a
+    deployment dex authors against.
 
     ``ossie.files`` names those documents, relative to the repository root, and
     is required with ``vendor: ossie`` and refused without it. It is the whole
@@ -601,6 +2100,29 @@ class SemanticConfig(BaseModel):
     a document dex was not told to read is a document nobody reviewed. This
     remains true for a repository with no dbt project: Ossie is configured on
     the semantic axis and supplies the semantic catalog only.
+
+    ``slayer.base_dir`` and ``slayer.models`` are SLayer's equivalent, with the
+    same rules (see :class:`SlayerSemanticConfig`). Under ``vendor: slayer`` the
+    SLayer files are the repository's one semantic layer: a dbt project beside
+    them keeps the transformation tiers, and its MetricFlow semantic models are
+    not read.
+
+    ``cube.files`` is Cube's equivalent, with the same rules (see
+    :class:`CubeSemanticConfig`): a dbt project beside them keeps the
+    transformation tiers, and Cube is the repository's one semantic layer.
+
+    ``databricks.files`` is the Metric View equivalent (see
+    :class:`DatabricksSemanticConfig`), on the same terms. Databricks has a
+    second deployment, ``databricks_workspace`` (#1364), on the terms of
+    Snowflake's ``snowflake_account`` below: the catalog is the Metric Views the
+    source allowlist holds in Unity Catalog, and ``files`` is optional.
+
+    ``snowflake.files`` is the Semantic View equivalent. Snowflake has a second
+    deployment, ``snowflake_account`` (#1357): ``explore semantic`` reads the
+    catalog from the semantic views the source allowlist holds on the account,
+    and dex still renders and executes the query. ``files`` is optional there;
+    configured files keep serving ``maintain``, ``transform``, ``--use-project``
+    and ``--local``, as a local dbt project does beside ``dbt_cloud``.
 
     A third property, **who executes**, is derived from those two and never
     configured, because it is what decides whether the cost guard can apply at
@@ -613,10 +2135,20 @@ class SemanticConfig(BaseModel):
     when they contradict, because a config dex accepts and then ignores is worse
     than one it refuses.
 
+    Cube has a second deployment, ``cube_cloud`` (#914): the same files deployed
+    to Cube Cloud. ``explore semantic`` reads its catalog from the deployment's
+    compiled ``/v1/meta``, and Cube executes the query (``/v1/load``) unless
+    ``--local`` asks Cube Cloud to render it for dex to execute. Under ``local``
+    dex executes unless ``--api`` asks the Cube Core to. ``cube.url`` is the
+    hosted coordinate; the token is ``CUBE_API_TOKEN``, from the environment.
+
     ``host`` and ``environment_id`` are the non-secret hosted coordinates, copied
     from the dbt Cloud Semantic Layer panel (or ``DBT_SL_HOST`` / ``DBT_SL_ENV_ID``
     at runtime). The service token is a secret and is never here: connect.py reads
-    it from ``DBT_SL_TOKEN`` (then ``~/.dbt/dbt_cloud.yml``) at runtime.
+    it from ``DBT_SL_TOKEN`` (then ``~/.dbt/dbt_cloud.yml``) at runtime. Because
+    this file may be one the repository wrote, ``host`` cannot choose where that
+    token goes: it must be a dbt Cloud host (``semantic_hosts.py``), and only the
+    user's environment or an embedding host can admit another.
     """
 
     backend: str = "local"
@@ -625,6 +2157,12 @@ class SemanticConfig(BaseModel):
     host: str | None = None
     environment_id: str | None = None
     ossie: OssieSemanticConfig = Field(default_factory=OssieSemanticConfig)
+    slayer: SlayerSemanticConfig = Field(default_factory=SlayerSemanticConfig)
+    cube: CubeSemanticConfig = Field(default_factory=CubeSemanticConfig)
+    databricks: DatabricksSemanticConfig = Field(
+        default_factory=DatabricksSemanticConfig
+    )
+    snowflake: SnowflakeSemanticConfig = Field(default_factory=SnowflakeSemanticConfig)
 
     @model_validator(mode="after")
     def _check_axes(self) -> SemanticConfig:
@@ -678,15 +2216,21 @@ class SemanticConfig(BaseModel):
         # written per vendor, so the next one is a row rather than three more
         # conditions here.
         for named, section in _vendor_sections(self):
-            if named == vendor and not section.files:
+            listing = section.LISTING
+            if (
+                named == vendor
+                and not getattr(section, listing)
+                and (vendor, deployment) not in SEMANTIC_DEPLOYMENTS_READING_NO_FILES
+            ):
                 raise ValueError(
-                    f"semantic.vendor: {named} needs semantic.{named}.files: "
-                    "the native documents to read, named relative to the "
-                    "repository root"
+                    f"semantic.vendor: {named} needs semantic.{named}.{listing}: "
+                    f"{section.LISTING_MEANS}"
                 )
-            if named != vendor and section.files:
+            if named != vendor and (written := _written_keys(section)):
+                keys = " and ".join(f"semantic.{named}.{key}" for key in written)
+                verb = "is" if len(written) == 1 else "are"
                 raise ValueError(
-                    f"semantic.{named}.files is only valid for semantic.vendor: {named}"
+                    f"{keys} {verb} only valid for semantic.vendor: {named}"
                 )
         # `host` and `environment_id` reach a hosted service, so they are
         # meaningless for a vendor with no hosted deployment. Read off the
@@ -698,6 +2242,23 @@ class SemanticConfig(BaseModel):
                 f"hosted deployment (it offers {', '.join(allowed)})"
             )
         return self
+
+
+def _written_keys(section: BaseModel) -> list[str]:
+    """The keys of a vendor section that say something, in declaration order.
+
+    A key written with its default value (``files: []``) says nothing and is not
+    counted, which keeps a config that spells out an empty section valid under
+    any vendor, as it always has been.
+    """
+
+    fields = type(section).model_fields
+    return [
+        key
+        for key in fields
+        if key in section.model_fields_set
+        and getattr(section, key) != fields[key].get_default(call_default_factory=True)
+    ]
 
 
 def _vendor_sections(semantic: SemanticConfig) -> list[tuple[str, Any]]:
@@ -801,6 +2362,10 @@ class GuardConfig(BaseModel):
     name. ``explore query`` never consults this: its firewall governs what a
     caller may read, and narrowing what SQL may *call* is a different question
     asked by a different caller.
+
+    Nothing listed here can admit a function on the external-read denylist in
+    ``guards/sql_guard.py`` (files, URLs, other databases, SQL in a string) on
+    any surface that applies it, because this file may be one an agent wrote.
     """
 
     #: Function names a guarded build may call beyond the dialect's own builtins.
@@ -813,6 +2378,13 @@ class DexConfig(BaseModel):
     """The shape of ``.dex/config.yml``: one optional target per connector plus
     the connector selection, budgets, and engine limits."""
 
+    # A refusal's text never carries the value refused: the file is one a person
+    # may have pasted a token into (``orchestration.instance.token_env``), and a
+    # host printing a ValidationError would otherwise echo it. The document layer
+    # builds its own messages from each error's ``msg`` and says when it may
+    # quote a value.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     # Where this config was read from, stamped by `load_config` and absent on one
     # a host built itself. Private, so it never joins a dump and can never be
     # written back into the file it names.
@@ -824,12 +2396,65 @@ class DexConfig(BaseModel):
     # settings are not the ones in play would record a decision about the wrong
     # project's budget. See `session_ceiling_undecided`.
     _source_path: Path | None = PrivateAttr(default=None)
+    # What the file says that does not stop a command (a key the schema does not
+    # know, a key written twice), phrased for an envelope. Stamped by
+    # `load_config` beside the path, since only a config read from a file can
+    # have said anything wrong.
+    _load_warnings: list[str] = PrivateAttr(default_factory=list)
+    # A host's cap on the daily ceiling (#787), set by the engine from its
+    # constructor or the environment and never parsed from the file. Private for
+    # the reason `_source_path` is: it never joins a dump, so it can never be
+    # written into a file an agent may edit.
+    _session_ceiling_cap: SessionCeilingCap | None = PrivateAttr(default=None)
 
     @property
     def source_path(self) -> Path | None:
         """The file this config was loaded from, or None if it was not loaded."""
 
         return self._source_path
+
+    @property
+    def load_warnings(self) -> list[str]:
+        """Problems the file has that every command reports and none refuses."""
+
+        return list(self._load_warnings)
+
+    @property
+    def session_ceiling_cap(self) -> SessionCeilingCap | None:
+        """The host's cap on the daily ceiling, or None when no host set one."""
+
+        return self._session_ceiling_cap
+
+    def with_session_ceiling_cap(self, cap: SessionCeilingCap | None) -> DexConfig:
+        """A copy of this config carrying ``cap``, so a host's own config object
+        is never amended by the engine it was handed to."""
+
+        capped = self.model_copy()
+        capped._session_ceiling_cap = cap
+        return capped
+
+    @property
+    def session_ceiling_in_force(self) -> float | None:
+        """The daily ceiling that binds: ``budget.session_ceiling``, the host's
+        cap, or the lower of the two. What every reader of the daily bound reads,
+        so no write to the file can lift spend above a cap (#787)."""
+
+        return ceiling_in_force(self.budget.session_ceiling, self._session_ceiling_cap)
+
+    @property
+    def session_ceiling_declined_in_force(self) -> bool:
+        """Whether the day runs unbounded by a recorded choice. A cap overrides a
+        decline: the day is bounded, so nothing should say it is not."""
+
+        declined = self.budget.session_ceiling_declined
+        return declined and self._session_ceiling_cap is None
+
+    @property
+    def session_ceiling_source(self) -> str:
+        """``config``, ``environment`` or ``host``: whichever set the ceiling in
+        force, so a refusal can name the one place it can be raised."""
+
+        return ceiling_source(self.budget.session_ceiling, self._session_ceiling_cap)
 
     # The DuckDB on-ramp: a config that omits `connector:` (or a bare `--path`
     # read with no config) means the free local connector. This default only
@@ -845,7 +2470,16 @@ class DexConfig(BaseModel):
     postgres: PostgresTarget | None = None
     redshift: RedshiftTarget | None = None
     clickhouse: ClickHouseTarget | None = None
+    trino: TrinoTarget | None = None
+    motherduck: MotherDuckTarget | None = None
     dbt_target: str | None = None
+    # The dbt target the project's production runs use (#1462, #1481): the
+    # production counterpart of `dbt_target`, beside each connector's `prod`
+    # namespace. dex never runs dbt against it: every guarded dbt call refuses
+    # it by name, even where the name looks like nothing production. It is read
+    # where dex has to say what production does (the layered schema naming
+    # `<layer>_<target name>`), never passed to dbt.
+    dbt_prod_target: str | None = None
     # Which format owns the source of truth. Defaults to dbt, so a repo that
     # selects nothing behaves exactly as it did before this setting existed.
     project: ProjectConfig = Field(default_factory=ProjectConfig)
@@ -875,6 +2509,18 @@ class DexConfig(BaseModel):
     # on by default: each stays silent unless the project's own models agree
     # unanimously, so a repo with no convention never hears from them.
     conventions: ConventionWarnings = Field(default_factory=ConventionWarnings)
+    # Where the project's marts live, which is where `transform plan` derives a
+    # semantic model from a declaration (issue #499).
+    transform: TransformConfig = Field(default_factory=TransformConfig)
+    # Whether a declaration renders Dex's generated tests beside the built-ins
+    # (issue #1449). Off by default: they run in the project's production runs.
+    declarations: DeclarationsConfig = Field(default_factory=DeclarationsConfig)
+    # Which vendor's monitors a declaration also writes (issue #1482). Unset
+    # by default: a plan writes no monitor.
+    monitors: MonitorsConfig = Field(default_factory=MonitorsConfig)
+    # Where the project's orchestration lives and the defaults a schedule is
+    # derived with (issue #1717). Unset vendor by default: orchestration off.
+    orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
     query: QueryLimits = Field(default_factory=QueryLimits)
     # Opt-in tightening for a guarded build in a sandbox. Off by default, so an
     # interactive build behaves exactly as it did before this existed.
@@ -893,6 +2539,12 @@ class DexConfig(BaseModel):
     # (`adapters.base.VALUE_DOMAIN_CAP`), so nothing is cut unless a repo asks;
     # lowering it trims the payload and never what is probed or cached.
     profile_value_domain_cap: int = 25
+    # `explore profile`'s quieter finding band (issue #291): a column at or
+    # above this null fraction, but short of fully NULL, is reported as
+    # `mostly_null_column` rather than only carrying the number on its own
+    # `null_fraction`. Below it, nothing is reported -- a near-miss is
+    # frequently legitimate sparse data, not a defect.
+    profile_high_null_fraction: float = 0.95
     # Whether `explore query` and `explore cluster` may profile an object the
     # connection has but the cache cannot speak for, instead of refusing. Priced
     # and disclosed when it happens. Top-level rather than under `query:` because
@@ -907,6 +2559,28 @@ class DexConfig(BaseModel):
     # reviewed and wants profiled despite the default exclusion. Re-applied on
     # every profile, same durability rationale as pii_overrides.
     blob_overrides: list[BlobOverride] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_prod_target(self) -> DexConfig:
+        """``dbt_prod_target`` names production, so it can never also be the
+        target dex builds on (#1462): equal to ``dbt_target``, or to ``dev``
+        (the target dex builds on when ``dbt_target`` is unset), it would make
+        every guarded build refuse itself, or name the dev target as prod."""
+
+        prod = self.dbt_prod_target
+        if prod is None:
+            return self
+        prod = prod.strip()
+        if not prod:
+            raise ValueError("dbt_prod_target is empty; name the production dbt target")
+        if prod.lower() == (self.dbt_target or "dev").lower() or prod.lower() == "dev":
+            raise ValueError(
+                f"dbt_prod_target '{prod}' is the dev target dex builds on "
+                f"(dbt_target: {self.dbt_target or 'dev'}); name the target the "
+                "project's production runs use"
+            )
+        self.dbt_prod_target = prod
+        return self
 
 
 def config_path(repo_root: Path | str = ".") -> Path | None:
@@ -937,8 +2611,12 @@ def record_session_ceiling_decision(
     Re-read from disk rather than amended in memory on purpose. The config the
     engine is holding may have been overridden for this run (``--connector``, an
     injected object), and writing that back would commit a one-run override as a
-    project setting. Only the budget field the decision names is touched.
+    project setting. Only the budget lines the decision names are touched: the
+    file is edited in place, so its comments, key order, and any key this release
+    does not read all survive the answer.
     """
+
+    from .config_document import ConfigDocument
 
     if (session_ceiling is None) == (not declined):
         raise ConfigurationError(
@@ -962,52 +2640,60 @@ def record_session_ceiling_decision(
             "first (`dex transform init` writes one), or pass --budget alone "
             "for an ad-hoc read"
         )
-    old = path.read_text(encoding="utf-8")
-    config = DexConfig.model_validate(yaml.safe_load(old) or {})
+    before = ConfigDocument.read(path)
+    # Set before the other key is removed, so the block is never left empty
+    # in between (an emptied block goes with its last key, and re-adding it
+    # would move it to the end of the file).
     if declined:
-        config.budget.session_ceiling = None
-        config.budget.session_ceiling_declined = True
-        config.budget.model_fields_set.discard("session_ceiling")
+        after = before.with_value("budget.session_ceiling_declined", True).without(
+            "budget.session_ceiling"
+        )
     else:
-        config.budget.session_ceiling = session_ceiling
         # A ceiling supersedes an earlier decline, and once it does, the flag is
-        # noise in a committed file: dropped rather than written as an explicit
+        # noise in a committed file: removed rather than written as an explicit
         # `false` that reads like a second setting.
-        config.budget.session_ceiling_declined = False
-        config.budget.model_fields_set.discard("session_ceiling_declined")
-    # `budget` itself has to join `model_fields_set`, or `save_config`'s
-    # `exclude_unset` dump drops the whole block a nested assignment landed in.
-    config.budget = config.budget
-    save_config(config, root)
-    return config, file_diff(
-        f"{DEX_DIR}/{CONFIG_FILE}", old, path.read_text(encoding="utf-8")
-    )
+        after = before.with_value("budget.session_ceiling", session_ceiling).without(
+            "budget.session_ceiling_declined"
+        )
+    config = after.config()
+    after.write(path)
+    return config, after.diff_from(before)
 
 
 def load_config(repo_root: Path | str = ".") -> DexConfig | None:
+    from .config_document import ConfigDocument
+
     path = Path(repo_root) / DEX_DIR / CONFIG_FILE
     if not path.is_file():
         return None
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    config = DexConfig.model_validate(raw)
+    document = ConfigDocument.read(path)
+    config = document.config()
     # Stamped here and nowhere else: this is the only function that turns a file
     # into a config, so it is the only one that can honestly say a config came
     # from one. See `DexConfig.source_path`.
     config._source_path = path
+    config._load_warnings = document.warnings()
     return config
+
+
+def config_yaml(config: DexConfig) -> str:
+    """The text ``save_config`` writes for ``config``.
+
+    Its own function so a writer with other rules about the file (``dex demo``
+    creates it exclusively and never replaces one) writes the same text.
+    """
+
+    # Only fields that were loaded or assigned are written: the committed file
+    # stays a record of explicit choices, not a dump of every engine default.
+    return yaml.safe_dump(
+        config.model_dump(mode="json", exclude_unset=True, exclude_none=True),
+        sort_keys=False,
+    )
 
 
 def save_config(config: DexConfig, repo_root: Path | str = ".") -> Path:
     dex_dir = Path(repo_root) / DEX_DIR
     dex_dir.mkdir(parents=True, exist_ok=True)
     path = dex_dir / CONFIG_FILE
-    # Only fields that were loaded or assigned are written: the committed file
-    # stays a record of explicit choices, not a dump of every engine default.
-    path.write_text(
-        yaml.safe_dump(
-            config.model_dump(mode="json", exclude_unset=True, exclude_none=True),
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
+    path.write_text(config_yaml(config), encoding="utf-8")
     return path

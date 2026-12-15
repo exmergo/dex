@@ -5,9 +5,15 @@
 only what its host uses; the sibling modules are the backends. Callers receive a
 store; only the entry point picks which one.
 
-It also holds three separate, optional contracts that sit alongside the tiers
+It also holds five separate, optional contracts that sit alongside the tiers
 rather than inside them: :class:`~.base.SpendLock`, which lets the cost gate make
-the spend admission atomic so the cumulative ceiling binds under concurrency;
+the spend admission atomic so the cumulative ceiling binds under concurrency
+(each store declares how far that lock reaches as a :class:`~.base.LockScope`,
+read back with :func:`~.base.lock_scope_of`);
+:class:`~.base.CacheLock`, which keeps one command's cache write from reverting
+another's;
+:class:`~.base.MutationRecords`, which keeps the latest mutation score
+per model for ``maintain coverage`` to read back;
 :class:`~.base.SpendHistory`, which hands the ledger's entries back so an
 over-ceiling refusal can say how far this connector's past estimates ran from
 what they billed; and the construction contract (:class:`~.base.StoreFactory`
@@ -23,15 +29,19 @@ this package. It is deliberately not imported here: it needs pytest, and a bare
 """
 
 from .base import (
+    CacheLock,
     CacheUnreadableError,
     Document,
     ExploreStore,
+    LockScope,
     MaintainStore,
+    MutationRecords,
     SpendHistory,
     SpendLock,
     Store,
     StoreContext,
     StoreFactory,
+    lock_scope_of,
     readable_cache,
     spend_total,
 )
@@ -42,12 +52,15 @@ from .sqlite import SqliteStore
 
 __all__ = [
     "DEX_DIR",
+    "CacheLock",
     "CacheUnreadableError",
     "Document",
     "ExploreStore",
     "FilesystemStore",
+    "LockScope",
     "MaintainStore",
     "MemoryStore",
+    "MutationRecords",
     "SpendHistory",
     "SpendLock",
     "SqliteStore",
@@ -55,6 +68,7 @@ __all__ = [
     "StoreContext",
     "StoreFactory",
     "build_store",
+    "lock_scope_of",
     "readable_cache",
     "resolve_store_factory",
     "spend_total",

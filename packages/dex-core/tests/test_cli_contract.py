@@ -13,6 +13,7 @@ import pytest
 from exmergo_dex_core import envelope as env
 from exmergo_dex_core.cli import COMMAND_SURFACE, main
 from exmergo_dex_core.engine import DexEngine
+from exmergo_dex_core.session_cap import SESSION_CEILING_CAP_ENV
 
 _VALID_STATUSES = {s.value for s in env.Status}
 
@@ -54,12 +55,24 @@ def _all_commands() -> list[list[str]]:
                     ]
                 if group == "semantic" and sub == "ossie":
                     argv.append("define")
+                if group == "config":
+                    # No config file there, so every config verb refuses cleanly
+                    # and `set` has nothing it could write to.
+                    if sub == "set":
+                        argv += ["connector", "duckdb"]
+                    if sub == "unset":
+                        argv.append("budget.session_celing")
+                    argv += ["--repo-root", "missing-dex-fixture-dir"]
                 argvs.append(argv)
         elif group == "demo":
             # The one verb that creates a file. Pointed at a directory that does
             # not exist so the contract is exercised through its clean refusal
             # rather than by seeding a warehouse into the checkout.
             argvs.append([group, "missing-dex-fixture-dir/demo.duckdb"])
+        elif group == "mirror":
+            # The other verb that creates a file (#1793). With no config there it
+            # refuses before any token check, open or write.
+            argvs.append([group, "--repo-root", "missing-dex-fixture-dir"])
         else:
             argvs.append([group])
     return argvs
@@ -87,11 +100,109 @@ def test_every_command_emits_one_valid_envelope(argv, capsys):
     assert rc in (0, 1)
 
 
-def test_unbuilt_commands_report_not_implemented(capsys):
-    # The Viz preview is the one remaining stub; it lands later as an
-    # integration with the Viz product.
-    assert main(["viz", "preview"]) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "not_implemented"
+def test_removed_viz_preview_is_an_unknown_command(capsys):
+    assert main(["viz", "preview"]) == 1
+    captured = capsys.readouterr()
+    assert "invalid choice: 'viz'" in json.loads(captured.out)["errors"][0]
+    assert "invalid choice: 'viz'" in captured.err
+
+
+@pytest.mark.parametrize(
+    "argv,message",
+    [
+        (
+            ["explore", "profile"],
+            "dex explore profile: error: the following arguments are required: object",
+        ),
+        (["--bogus-flag", "explore", "map"], "unrecognized arguments: --bogus-flag"),
+        (["explore"], "the following arguments are required: subcommand"),
+        (["explore", "query", "--budget", "abc", "x"], "invalid float value: 'abc'"),
+    ],
+    ids=["missing-positional", "unknown-flag", "missing-verb", "bad-type"],
+)
+def test_an_argparse_refusal_prints_one_request_envelope(
+    argv, message, tmp_path, capsys
+):
+    """An argv argparse refuses still prints exactly one envelope (#1404), so a
+    host reading stdout can tell a bad argument from a crash. The usage stays on
+    stderr for a person at a terminal."""
+
+    rc = main(["--repo-root", str(tmp_path), *argv])
+    captured = capsys.readouterr()
+    assert rc == 1
+    payload = json.loads(captured.out)
+    assert payload["status"] == "error"
+    assert payload["reason"] == "request"
+    assert message in payload["errors"][0]
+    assert "usage: dex" in captured.err
+
+
+def test_an_argparse_refusal_carries_the_bare_subcommand_tip(capsys):
+    assert main(["plan"]) == 1
+    errors = json.loads(capsys.readouterr().out)["errors"]
+    assert "invalid choice: 'plan'" in errors[0]
+    assert "subcommand 'plan' is ambiguous" in errors[1]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["semantic", "ossie", "plan", "--from-ossie", "x"],
+        ["--confirm", "profile"],
+    ],
+    ids=["group-name", "rewritten-bare-subcommand"],
+)
+def test_an_argparse_refusal_tips_only_an_ambiguous_bare_subcommand(argv, capsys):
+    """A group name, or a bare subcommand main already rewrote, was refused for
+    some other reason; a tip there would point an agent at the wrong fix."""
+
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    assert len(json.loads(captured.out)["errors"]) == 1
+    assert "did you mean" not in captured.err
+    assert "is ambiguous" not in captured.err
+
+
+@pytest.mark.parametrize(
+    "argv,pinned",
+    [
+        (["plan"], True),
+        (["explore", "profile"], True),
+        (["--values-free", "explore"], False),
+        (["--values-fr", "explore"], False),
+    ],
+    ids=["ambiguous-verb", "missing-positional", "flag", "abbreviated-flag"],
+)
+def test_an_argparse_refusal_in_values_free_mode_states_the_mode(
+    argv, pinned, tmp_path, monkeypatch, capsys
+):
+    """Every envelope a values-free process prints carries data.result_mode
+    (#591), and a capped one the cap (#787), an argument refusal included."""
+
+    if pinned:
+        monkeypatch.setenv("DEX_RESULT_MODE", "values_free")
+    else:
+        monkeypatch.delenv("DEX_RESULT_MODE", raising=False)
+    monkeypatch.setenv(SESSION_CEILING_CAP_ENV, "5")
+    assert main(["--repo-root", str(tmp_path), *argv]) == 1
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert data["result_mode"] == "values_free"
+    assert "session_ceiling_cap" in data
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["explore", "profile", "--help"]])
+def test_help_still_exits_zero_without_an_envelope(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.startswith("usage: dex")
+
+
+def test_root_help_does_not_advertise_viz(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+    assert "viz" not in capsys.readouterr().out.lower()
 
 
 def test_connect_test_against_duckdb_is_ok(duckdb_file: Path, capsys):
@@ -106,6 +217,28 @@ def test_connect_test_against_duckdb_is_ok(duckdb_file: Path, capsys):
         "target": {"path": str(duckdb_file)},
         "source": "flag",
     }
+
+
+def test_connect_test_reports_how_far_the_spend_lock_reaches(duckdb_file, capsys):
+    """The CLI's store is the repo's `.dex/`, whose file lock reaches every
+    process on this machine and no further, so that is what it reports (#1727)."""
+
+    # Its own repo root, bounded by a `.git` marker so discovery cannot walk up
+    # to a `.dex/config.yml` (and a `cache.backend`) above the fixture.
+    (duckdb_file.parent / ".git").mkdir(exist_ok=True)
+    rc = main(
+        [
+            "--repo-root",
+            str(duckdb_file.parent),
+            "connect",
+            "test",
+            "--path",
+            str(duckdb_file),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["data"]["lock_scope"] == "host"
 
 
 @pytest.mark.parametrize(
@@ -440,6 +573,87 @@ def test_every_group_carries_its_own_help_text():
         assert " ".join(help_text.split()) in normalized_out
 
 
+def _walk_parsers(parser, path=()):
+    """Yield (command path, parser) for the root and every subparser beneath it."""
+
+    import argparse
+
+    yield path, parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, child in action.choices.items():
+                yield from _walk_parsers(child, (*path, name))
+
+
+def test_every_subcommand_and_argument_has_help():
+    """`--help` is where agents look (they ran it in about half of the benchmark
+    trials) and what the published CLI reference renders from, so a flag added
+    without help, or a subcommand without a summary, fails here rather than
+    shipping as a bare name."""
+
+    import argparse
+    import importlib.util
+    import re
+
+    from exmergo_dex_core.cli import (
+        _EPILOG,
+        _GROUP_HELP,
+        _SUBCOMMAND_HELP,
+        _build_parser,
+    )
+
+    expected = {
+        (group, name) for group, names in COMMAND_SURFACE.items() for name in names
+    }
+    assert set(_SUBCOMMAND_HELP) == expected
+
+    parser = _build_parser()
+    gaps: list[str] = []
+    for path, sub in _walk_parsers(parser):
+        command = " ".join(("dex", *path))
+        if path and not sub.description:
+            gaps.append(f"{command}: no description")
+        for action in sub._actions:
+            if isinstance(action, argparse._HelpAction):
+                continue
+            label = action.option_strings[-1] if action.option_strings else action.dest
+            if isinstance(action, argparse._SubParsersAction):
+                # The groups' own lines are the orientation `dex --help` opens
+                # with, held to their own test above; the 60-character budget
+                # is for the subcommand lists beneath them.
+                limit = 60 if path else 200
+                gaps.extend(
+                    f"{command} {choice.dest}: summary missing or over {limit}"
+                    for choice in action._choices_actions
+                    if not choice.help or len(choice.help) > limit
+                )
+                continue
+            if not action.help or action.help == argparse.SUPPRESS:
+                gaps.append(f"{command} {label}: no help")
+            elif len(action.help) > 80:
+                gaps.append(f"{command} {label}: help over 80 characters")
+            if action.dest == "argument" and action.metavar is None:
+                gaps.append(f"{command}: positional shown as 'argument'")
+    assert not gaps, "\n".join(gaps)
+
+    checker_path = Path(__file__).resolve().parents[3] / "scripts/check_no_em_dashes.py"
+    if not checker_path.is_file():
+        pytest.skip("em-dash checker not present outside the repository")
+    spec = importlib.util.spec_from_file_location("check_no_em_dashes", checker_path)
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    # The prose, not the rendered help, and with flag names masked: help text
+    # names `--scope` the way Markdown would put it in a code span, which the
+    # checker skips. A dash (`first -- it`) has no letter after it and stays.
+    prose = [_EPILOG, parser.description, *_GROUP_HELP.values()]
+    for _, sub in _walk_parsers(parser):
+        prose.append(sub.description or "")
+        prose += [a.help or "" for a in sub._actions]
+    prose = [re.sub(r"(?<![\w-])--(?=[a-z])", "", text) for text in prose]
+    findings = [(text, f) for text in prose for f in checker.check(text)]
+    assert not findings, findings
+
+
 def test_a_refusal_before_the_engine_exists_reports_the_flagged_connector(
     tmp_path: Path, capsys
 ):
@@ -492,10 +706,31 @@ _TRANSLATED = object()
 # options every subcommand takes) mapped to the `DexEngine` keyword it
 # expresses, or `_TRANSLATED`.
 _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
+    ("init", None): {
+        "method": "initialize",
+        "args": {
+            "name": "name",
+            "mode": "mode",
+            "project_dir": "project_dir",
+            "target": "target",
+            "dev_destination": "dev_destination",
+            "agent_file": "agent_files",
+            "no_agent_instructions": "no_agent_instructions",
+            "layered_schemas": "layered_schemas",
+            "in_place": "in_place",
+            "no_interactive": _TRANSLATED,
+            "no_elementary": _TRANSLATED,
+        },
+    },
     ("connect", "test"): {"method": "connect_test", "args": {}},
     ("explore", "inventory"): {
         "method": "inventory",
-        "args": {"rank": "rank", "limit": "limit", "all": "show_all"},
+        "args": {
+            "rank": "rank",
+            "limit": "limit",
+            "all": "show_all",
+            "include_elementary": "include_elementary",
+        },
     },
     ("explore", "profile"): {
         "method": "profile",
@@ -504,6 +739,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "refresh": "refresh",
             "use_project": "use_project",
             "check_cumulative": "check_cumulative",
+            "target": "target",
             # --columns takes the literal "all" (argparse `choices=["all"]"),
             # translated to the engine's boolean `show_all_columns`.
             "columns": _TRANSLATED,
@@ -517,6 +753,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "refresh": "refresh",
             "use_project": "use_project",
             "use_hosted_semantic_layer": "use_hosted_semantic_layer",
+            "include_elementary": "include_elementary",
         },
     },
     ("explore", "map"): {
@@ -529,15 +766,35 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "refresh": "refresh",
             "use_project": "use_project",
             "use_hosted_semantic_layer": "use_hosted_semantic_layer",
+            "include_elementary": "include_elementary",
         },
     },
-    ("explore", "diagram"): {"method": "diagram", "args": {"full": "full"}},
+    ("explore", "diagram"): {
+        "method": "diagram",
+        "args": {"full": "full", "include_elementary": "include_elementary"},
+    },
+    ("explore", "lineage"): {
+        "method": "lineage",
+        "args": {
+            "select": "select",
+            "upstream": "upstream",
+            "downstream": "downstream",
+            "for_plan": "for_plan",
+            # Read from the file into `for_plan_document`.
+            "for_plan_file": _TRANSLATED,
+            "full": "full",
+        },
+    },
     ("explore", "query"): {
-        "method": ("query", "query_batch"),
+        "method": ("query", "query_batch", "query_across"),
         "args": {
             "sql": _TRANSLATED,
             "sql_file": _TRANSLATED,
             "no_auto_profile": _TRANSLATED,
+            # Comma-separated and repeatable on the CLI, a list on the engine.
+            "across": "targets",
+            # The dbt dev target (#1133), not an `--across` dataset.
+            "target": "target",
         },
     },
     ("explore", "cluster"): {
@@ -559,6 +816,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
                 "for_dimension",
                 "search",
                 "full",
+                "deployed",
                 "group_by",
                 "where",
                 "order_by",
@@ -576,6 +834,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "argument": _TRANSLATED,
             "layered_schemas": "layered_schemas",
             "in_place": "in_place",
+            "orchestrator": "orchestrator",
         },
     },
     ("transform", "plan"): {
@@ -585,6 +844,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "edits_file": _TRANSLATED,
             "scaffold": "scaffold",
             "attribute_rows": "attribute_rows",
+            "no_parse": "no_parse",
         },
     },
     ("transform", "apply"): {
@@ -596,6 +856,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "argument": _TRANSLATED,
             "plan_file": _TRANSLATED,
             "expect_digest": "expect_digest",
+            "accept_population_change": "accept_population_change",
         },
     },
     ("transform", "build"): {
@@ -609,6 +870,8 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "for_plan_file": _TRANSLATED,
             # An off switch the shim turns into a DependencyPolicy value.
             "no_install_deps": _TRANSLATED,
+            "cold_deps": "cold_deps",
+            "full_refresh": "full_refresh",
         },
     },
     ("transform", "export"): {
@@ -629,7 +892,15 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     ("transform", "macro"): {"method": "macro", "args": {"argument": _TRANSLATED}},
     ("transform", "references"): {
         "method": "references",
-        "args": {"names": "names", "kind": "kind", "full": "full"},
+        "args": {"names": "names", "kind": "kind", "full": "full", "usage": "usage"},
+    },
+    ("transform", "graph-check"): {
+        "method": "graph_check",
+        "args": {"graph_file": "graph_file", "full": "full"},
+    },
+    ("transform", "orchestration"): {
+        "method": "orchestration",
+        "args": {"action": "action", "component": "component"},
     },
     ("transform", "rename"): {
         "method": "rename",
@@ -653,12 +924,42 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "explain": "explain",
         },
     },
+    ("transform", "declare"): {
+        "method": "declare",
+        "args": {
+            "objects": "models",
+            # The payload file is read by the shim; the engine takes its
+            # `declarations` list.
+            "edits_file": _TRANSLATED,
+            "limit": "limit",
+            "intent": "intent",
+        },
+    },
+    ("transform", "repair"): {"method": "repair", "args": {"nodes": "nodes"}},
     ("transform", "test"): {
         "reason": (
-            "scaffold-only; reachable as "
-            "exmergo_dex_core.transform.test_scaffold.test_scaffold(engine, "
-            "scaffold), not a DexEngine method"
+            "two modes on one verb: --mutate is DexEngine.test_mutations (with "
+            "--check-equivalence/--no-check-equivalence collapsing into its "
+            "check_equivalence tri-state and --downstream/--no-downstream into "
+            "its downstream tri-state, both asserted separately), while "
+            "--scaffold is reachable as "
+            "exmergo_dex_core.transform.commands.test_scaffold(engine, scaffold) "
+            "and is not a DexEngine method"
         ),
+    },
+    ("transform", "compare"): {
+        "method": "compare",
+        "args": {
+            "plan_id": "plan_id",
+            "model": "model",
+            "map": "column_mapping",
+            "key": "key_columns",
+            "accept_type": "accepted_type_changes",
+            "target": "target",
+            # Both read into one JSON text: the file form is read by the shim.
+            "expect": "expectation",
+            "expect_file": _TRANSLATED,
+        },
     },
     ("semantic", "define"): {
         "method": "semantic_define",
@@ -697,7 +998,46 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         },
     },
     ("semantic", "ossie"): {
-        "method": "semantic_ossie",
+        "method": ("semantic_ossie", "semantic_bridge"),
+        "args": {
+            "mode": "mode",
+            "argument": _TRANSLATED,
+            "edits_file": _TRANSLATED,
+            "from_metric_view": "source",
+            "name": "name",
+            "into": "into",
+            "dataset_metrics": "dataset_metrics",
+        },
+    },
+    ("semantic", "slayer"): {
+        "method": "semantic_slayer",
+        "args": {
+            "mode": "mode",
+            "argument": _TRANSLATED,
+            "edits_file": _TRANSLATED,
+        },
+    },
+    ("semantic", "cube"): {
+        "method": "semantic_cube",
+        "args": {
+            "mode": "mode",
+            "argument": _TRANSLATED,
+            "edits_file": _TRANSLATED,
+        },
+    },
+    ("semantic", "databricks"): {
+        "method": ("semantic_databricks", "semantic_bridge"),
+        "args": {
+            "mode": "mode",
+            "argument": _TRANSLATED,
+            "edits_file": _TRANSLATED,
+            "from_ossie": "source",
+            "fact": "fact",
+            "into": "into",
+        },
+    },
+    ("semantic", "snowflake"): {
+        "method": "semantic_snowflake",
         "args": {
             "mode": "mode",
             "argument": _TRANSLATED,
@@ -708,30 +1048,80 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "snapshot",
         "args": {"project_only": "project_only"},
     },
-    ("maintain", "check"): {"method": "check", "args": {"objects": "objects"}},
-    ("maintain", "schema"): {"method": "schema_drift", "args": {"objects": "objects"}},
-    ("maintain", "volume"): {"method": "volume_drift", "args": {"objects": "objects"}},
-    ("maintain", "grain"): {"method": "grain_drift", "args": {"objects": "objects"}},
+    ("maintain", "check"): {
+        "method": "check",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "schema"): {
+        "method": "schema_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "volume"): {
+        "method": "volume_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
+    ("maintain", "grain"): {
+        "method": "grain_drift",
+        "args": {"objects": "objects", "include_elementary": "include_elementary"},
+    },
     ("maintain", "semantic"): {
         "method": "semantic_drift",
         "args": {"objects": "objects"},
     },
-    ("maintain", "verify"): {"method": "verify", "args": {"objects": "objects"}},
+    ("maintain", "verify"): {
+        "method": "verify",
+        "args": {"objects": "objects", "target": "target"},
+    },
+    ("maintain", "coverage"): {
+        "method": "coverage",
+        "args": {
+            "objects": "objects",
+            "full": "full",
+            "mutate": "mutate",
+            "max_models": "max_models",
+            "target": "target",
+        },
+    },
+    ("maintain", "incidents"): {
+        "method": "incidents",
+        "args": {"objects": "objects", "invocations": "invocations"},
+    },
+    ("maintain", "diagnose"): {
+        "method": "diagnose",
+        "args": {"objects": "objects", "invocations": "invocations"},
+    },
     ("maintain", "reconcile"): {
         "method": "reconcile",
         "args": {"drift_class": "drift_class"},
-    },
-    ("viz", "preview"): {
-        "reason": (
-            "not yet implemented; returns a not_implemented envelope until the "
-            "Viz integration lands"
-        ),
     },
     ("demo", None): {
         "reason": (
             "creates a warehouse file on disk via demo/warehouse.py; not a "
             "command a library caller drives through DexEngine"
         ),
+    },
+    ("mirror", None): {"method": "mirror", "args": {}},
+    ("procedure", None): {
+        "reason": (
+            "package text, not an engine operation: a library caller reads "
+            "exmergo_dex_core.procedure.text() / .block() / .check() directly"
+        ),
+    },
+    ("feedback", None): {
+        "reason": (
+            "reports the environment and issue links, not an engine operation: "
+            "a library caller reads exmergo_dex_core.feedback.environment() and "
+            ".bug_link() directly"
+        ),
+    },
+    **{
+        ("config", sub): {
+            "reason": (
+                "reads the committed .dex/config.yml before an engine can exist "
+                "(config_commands.py); a host holding a DexConfig owns its config"
+            ),
+        }
+        for sub in ("get", "validate", "set", "unset")
     },
 }
 
@@ -752,6 +1142,9 @@ _CONNECTION_DESTS = {
     # subparser via `_sub_connection_options()` same as --budget.
     "session_ceiling",
     "no_session_ceiling",
+    # Values-free mode (#591): an engine-construction concern like --budget, and
+    # the per-call `result_mode` keyword is the library's spelling of it.
+    "values_free",
 }
 
 
@@ -845,3 +1238,216 @@ def test_maintain_check_accepts_an_object_scope_like_its_sibling_detectors():
     through like `schema_drift`/`volume_drift`/`grain_drift`/`semantic_drift`."""
 
     assert "objects" in inspect.signature(DexEngine.check).parameters
+
+
+@pytest.mark.parametrize(
+    "flags,expected",
+    [([], None), (["--check-equivalence"], True), (["--no-check-equivalence"], False)],
+)
+def test_the_equivalence_flag_pair_reaches_the_engine_as_one_tri_state(
+    flags, expected, monkeypatch
+):
+    """`transform test` is a reason-only parity entry, so its one negating pair
+    is checked here: absent means the connector decides, and either spelling
+    overrides it, all through the one engine keyword."""
+
+    from exmergo_dex_core.cli import _build_parser
+    from exmergo_dex_core.transform import commands
+
+    args = _build_parser().parse_args(["transform", "test", "--mutate", "fct", *flags])
+    assert args.check_equivalence is expected
+
+    seen: dict = {}
+
+    def capture(engine, model, **kwargs):
+        seen.update(kwargs, model=model)
+        raise ValueError("captured")
+
+    monkeypatch.setattr(commands, "test_mutations", capture)
+    commands.cmd_test(args, engine=None)
+    assert seen["model"] == "fct"
+    assert seen["check_equivalence"] is expected
+
+    with pytest.raises(SystemExit):
+        _build_parser().parse_args(
+            [
+                "transform",
+                "test",
+                "--mutate",
+                "fct",
+                "--check-equivalence",
+                "--no-check-equivalence",
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "flags,expected",
+    [([], None), (["--downstream"], True), (["--no-downstream"], False)],
+)
+def test_the_downstream_flag_pair_reaches_the_engine_as_one_tri_state(
+    flags, expected, monkeypatch
+):
+    """Absent means the connector decides (on where it is free, opt-in where
+    it bills), and either spelling overrides it, through one engine keyword."""
+
+    from exmergo_dex_core.cli import _build_parser
+    from exmergo_dex_core.transform import commands
+
+    args = _build_parser().parse_args(["transform", "test", "--mutate", "fct", *flags])
+    assert args.downstream is expected
+
+    seen: dict = {}
+
+    def capture(engine, model, **kwargs):
+        seen.update(kwargs, model=model)
+        raise ValueError("captured")
+
+    monkeypatch.setattr(commands, "test_mutations", capture)
+    commands.cmd_test(args, engine=None)
+    assert seen["downstream"] is expected
+
+    with pytest.raises(SystemExit):
+        _build_parser().parse_args(
+            ["transform", "test", "--mutate", "fct", "--downstream", "--no-downstream"]
+        )
+
+
+def test_transform_build_select_accepts_several_values_or_quoted(monkeypatch):
+    """`transform build --select` accepts multiple space-separated selectors or a
+    quoted list, joining them as dbt reads them (#1061)."""
+
+    from exmergo_dex_core.cli import _build_parser
+    from exmergo_dex_core.transform import commands
+
+    parser = _build_parser()
+
+    # Multiple space-separated values
+    args = parser.parse_args(
+        [
+            "transform",
+            "build",
+            "--select",
+            "stg_accounts",
+            "stg_users",
+            "stg_display_names",
+        ]
+    )
+    assert args.select == ["stg_accounts", "stg_users", "stg_display_names"]
+
+    # Quoted string value
+    args_quoted = parser.parse_args(
+        ["transform", "build", "--select", "stg_accounts stg_users"]
+    )
+    assert args_quoted.select == ["stg_accounts stg_users"]
+
+    # Single value
+    args_single = parser.parse_args(["transform", "build", "--select", "stg_accounts"])
+    assert args_single.select == ["stg_accounts"]
+
+    # Dispatch to build joins multiple values into space-separated string
+    seen: dict = {}
+
+    def capture(engine, **kwargs):
+        seen.update(kwargs)
+        raise ValueError("captured")
+
+    monkeypatch.setattr(commands, "build", capture)
+
+    with pytest.raises(ValueError, match="captured"):
+        commands.cmd_build(args, engine=None)
+    assert seen["select"] == "stg_accounts stg_users stg_display_names"
+
+    seen.clear()
+    with pytest.raises(ValueError, match="captured"):
+        commands.cmd_build(args_quoted, engine=None)
+    assert seen["select"] == "stg_accounts stg_users"
+
+    monkeypatch.undo()
+
+    # Direct library call with a sequence joins values as well
+    seen.clear()
+
+    def capture_project(engine, **kwargs):
+        seen.update(kwargs)
+        raise ValueError("captured_project")
+
+    monkeypatch.setattr(commands, "_build_project", capture_project)
+    with pytest.raises(ValueError, match="captured_project"):
+        commands.build(None, select=["stg_accounts", "stg_users"])
+    assert seen["select"] == "stg_accounts stg_users"
+
+    seen.clear()
+    with pytest.raises(ValueError, match="captured_project"):
+        commands.build(None, select=("stg_accounts", "stg_users"))
+    assert seen["select"] == "stg_accounts stg_users"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--key", "a,b,c"],
+        ["--key", "a", "--key", "b", "--key", "c"],
+    ],
+)
+def test_transform_compare_accepts_comma_separated_or_repeated_keys(flags, monkeypatch):
+    from exmergo_dex_core.cli import _build_parser
+    from exmergo_dex_core.transform import commands, refactor_compare
+
+    args = _build_parser().parse_args(["transform", "compare", *flags])
+    seen: dict = {}
+
+    def capture(_engine, _plan_id, **kwargs):
+        seen.update(kwargs)
+        raise ValueError("captured")
+
+    monkeypatch.setattr(refactor_compare, "compare", capture)
+    commands.cmd_compare(args, engine=None)
+    assert seen["key_columns"] == ["a", "b", "c"]
+
+
+# --- the config file, as every command reads it -----------------------------------
+
+
+def _committed(root, text: str) -> None:
+    (root / ".dex").mkdir(parents=True, exist_ok=True)
+    (root / ".dex" / "config.yml").write_text(text, encoding="utf-8")
+
+
+def test_an_invalid_config_refuses_any_command_as_configuration(tmp_path, capsys):
+    """Not `request`, which reads as this call's input being wrong, and not
+    pydantic's text: the setting, its line, and the verb that lists the rest."""
+
+    _committed(
+        tmp_path,
+        "connector: duckdb\nduckdb:\n  path: x.duckdb\nquery:\n  max_rows: lots\n",
+    )
+    rc = main(["--repo-root", str(tmp_path), "connect", "test"])
+    payload = json.loads(capsys.readouterr().out)
+    assert (rc, payload["status"], payload["reason"]) == (1, "error", "configuration")
+    assert "line 5: query.max_rows" in payload["errors"][0]
+    assert "dex config validate" in payload["errors"][0]
+
+
+def test_a_config_that_does_not_parse_is_configuration_not_internal(tmp_path, capsys):
+    _committed(tmp_path, "connector: [\n")
+    main(["--repo-root", str(tmp_path), "connect", "test"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["reason"] == "configuration"
+
+
+def test_an_unknown_config_key_warns_on_every_command(tmp_path, capsys, duckdb_file):
+    """A typo in a setting is otherwise a setting that silently does nothing."""
+
+    _committed(
+        tmp_path,
+        f"connector: duckdb\nduckdb:\n  path: {duckdb_file}\n"
+        "budget:\n  session_celing: 5\n",
+    )
+    rc = main(["--repo-root", str(tmp_path), "connect", "test"])
+    payload = json.loads(capsys.readouterr().out)
+    assert (rc, payload["status"]) == (0, "ok")
+    assert (
+        ".dex/config.yml line 5: budget.session_celing is not a setting dex reads, "
+        "so it is ignored; did you mean budget.session_ceiling?"
+    ) in payload["warnings"]

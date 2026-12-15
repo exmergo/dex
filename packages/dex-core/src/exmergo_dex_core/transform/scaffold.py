@@ -7,8 +7,10 @@ and its per-model YAML with key tests and PII flags propagated into column
 bridge that carries them into emitted dbt; the agent then refines the skeleton
 through the normal edits-file flow.
 
-Per-model YAML files (plus one shared sources file) keep the scaffold merge-free:
-it never has to rewrite an existing hand-written schema.yml.
+Per-model YAML files keep the scaffold merge-free: it never has to rewrite an
+existing hand-written schema.yml. The one shared sources file is the exception,
+since every scaffolded model needs it to declare the same source consistently;
+`_merge_sources` inserts what a call adds into it rather than reprinting it.
 
 Shipped macros: dbt macro files carried as package assets and scaffolded into
 the user's project through the same plan/apply flow (`transform macro <name>`).
@@ -18,15 +20,29 @@ shipped version.
 
 from __future__ import annotations
 
+import re
 from importlib import resources
+from pathlib import Path
+
+import yaml
 
 from ..cache import Dataset
-from ..dbt_project import DbtProjectView
-from ..errors import DexError
+from ..dbt_project import DbtProjectError, DbtProjectView
+from ..dbt_project import load as load_dbt_project
+from ..errors import ConfigurationError, DexError, PrerequisiteError
+from ..guards.pii_meta import stamp_lines
 from ..storage import ExploreStore, readable_cache
+from ..yaml_spans import uses_anchors_or_aliases
 from .plans import EditKind, PlanEdit
+from .rewrite import _unsampled
 
 _SOURCES_FILE = "models/staging/_dex_sources.yml"
+
+# A scaffolded model's one source() call, read back to tell a re-scaffold of the
+# same relation from a different relation that happens to share its table name.
+_SOURCE_CALL = re.compile(
+    r"""source\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*\)"""
+)
 
 # name -> one-line description, surfaced by `transform macro` with no argument.
 MACRO_ASSETS: dict[str, str] = {
@@ -45,19 +61,120 @@ MACRO_ASSETS: dict[str, str] = {
         "or source; dry-run by default, refuses to run at all if any named "
         "relation is still a live model, seed, or snapshot"
     ),
+    "dex_relations_exist": (
+        "whether each named model's relation exists, from catalog metadata "
+        "(#1740): a partitioned Dagster run reads it with dbt run-operation "
+        "before dbt builds, and refuses a never-built model's run without "
+        "full_refresh over the whole range; the plan that writes a partitions "
+        "entry adds it where the project lacks it"
+    ),
+    "dex_unique_combination": (
+        "the generic test a declared composite grain renders (#1452): fails "
+        "with the count of rows beyond the first of each grain value, never a "
+        "key value; a declaration plan adds it where the project lacks it"
+    ),
+    "dex_population_filter": (
+        "the generic test a declared population filter renders (#1453): fails "
+        "with the count of rows whose column breaks the filter's includes or "
+        "excludes list, never a value; a declaration plan adds it where the "
+        "project lacks it"
+    ),
+    "dex_parent_population": (
+        "the generic test a declared parent population renders (#1454), once per "
+        "direction: fails with the count of eligible parent keys the model lacks "
+        "(missing) or of model keys the parent lacks (unexpected), never a key; "
+        "a declaration plan adds it where the project lacks it"
+    ),
+    "dex_unit_range": (
+        "the generic test a column declared a fraction renders (#1455): fails "
+        "with the count of rows whose value sits below 0 or above 1, never a "
+        "value; a declaration plan adds it where the project lacks it"
+    ),
+    "dex_freshness": (
+        "the generic test a time column's declared freshness renders (#1460): "
+        "fails with one row when the column's newest value trails the "
+        "warehouse's clock by more than max_lag, or when it holds no value, "
+        "counting rows within the limit and never computing the newest value; a "
+        "declaration plan adds "
+        "it where the project lacks it"
+    ),
+    "dex_continuity": (
+        "the generic test a time column's declared continuity renders (#1461): "
+        "fails with the count of gaps, runs of empty buckets at the declared "
+        "grain between two buckets holding rows (per `by` key), never a date or "
+        "a key; a declaration plan adds it where the project lacks it"
+    ),
+    "dex_join_coverage": (
+        "the generic test an INNER join a declared references requires renders "
+        "(#1456): fails with the count of the join's eligible driving rows that "
+        "find no parent row, never a key; a declaration plan adds it where the "
+        "project lacks it"
+    ),
+    "dex_referenced_key": (
+        "the generic test a column another model references renders on the "
+        "parent (#1457): fails with the count of rows repeating a non-NULL key, "
+        "never a key; a declaration plan adds it where the project lacks it"
+    ),
+    "dex_temporal_contract": (
+        "the generic test a declared history renders per measure (#1458): fails "
+        "with the count of entities whose column disagrees with what the "
+        "snapshot's versions and the declared policy give, never a key; a "
+        "declaration plan adds it where the project lacks it"
+    ),
 }
 
 
 class ScaffoldError(DexError):
-    pass
+    """A scaffold refusal, and the base every one of them shares.
+
+    Raised bare for the caller's own input: a name that matches several cached
+    objects, or a macro the engine does not ship. The two subclasses below are
+    the other two things that can stop a scaffold, and a host tells them apart
+    because what clears each one is different (#514). All three are
+    ``ScaffoldError``, so a caller catching the base sees every refusal.
+    """
 
 
-def scaffold_edits(tables: list[str], store: ExploreStore) -> list[PlanEdit]:
-    """Build the plan edits that scaffold staging models for the named tables."""
+class ScaffoldPrerequisiteError(ScaffoldError, PrerequisiteError):
+    """A named ``explore`` command has not been run, and the scaffold needs
+    what it produces.
+
+    The scaffold builds from the exploration cache: no cache, an object the
+    cache does not hold, or a table with no column profile each name the
+    command that fills the gap. The same condition reads ``prerequisite`` from
+    ``explore`` (``CacheRequiredError``), and a host that resolves one by
+    running the named command and retrying resolves this one the same way.
+    """
+
+
+class SourcesFileError(ScaffoldError, ConfigurationError):
+    """The project's shared sources file is in a shape the merge will not
+    rewrite.
+
+    ``_merge_sources`` inserts declarations into ``_dex_sources.yml`` without
+    serializing what a person already wrote there, so it declines a file it
+    cannot edit in place: invalid YAML, flow style, anchors and aliases,
+    duplicate keys, a root or a ``sources:`` that is not the shape it expects.
+    The call's input is fine and no command repairs the file; someone edits it
+    before any scaffold into that project can succeed. That is the repository
+    wired without something it needs, ``configuration``, not a bad request.
+    """
+
+
+def scaffold_edits(
+    tables: list[str], store: ExploreStore, project_dir: Path | None = None
+) -> list[PlanEdit]:
+    """Build the plan edits that scaffold staging models for the named tables.
+
+    ``project_dir``, when given, lets the shared sources file be merged with
+    whatever it already declares (see `_sources_edit`) rather than reprinted
+    from only this call's tables; omitted, the first call in a project with no
+    sources file yet behaves exactly as before.
+    """
 
     cache = readable_cache(store)
     if cache is None:
-        raise ScaffoldError(
+        raise ScaffoldPrerequisiteError(
             "no exploration cache yet; run `explore map` first so the scaffold has "
             "profiles and PII flags to build from"
         )
@@ -65,15 +182,22 @@ def scaffold_edits(tables: list[str], store: ExploreStore) -> list[PlanEdit]:
     datasets = [_resolve_dataset(cache.datasets, name) for name in tables]
     unprofiled = [d.identifier for d in datasets if not d.columns]
     if unprofiled:
-        raise ScaffoldError(
+        raise ScaffoldPrerequisiteError(
             "no column profiles cached for: "
             + ", ".join(unprofiled)
             + "; re-run `explore map` (or `explore profile`) on them first"
         )
 
-    edits = [_sources_edit(datasets)]
+    connector = cache.provenance.connector
+    view = _project_view(project_dir)
+    _refuse_model_collisions(datasets, view, connector)
+    existing = view.files.get(_SOURCES_FILE) if view is not None else None
+    sources_edit = _sources_edit(
+        datasets, existing.content if existing is not None else None, connector
+    )
+    edits = [sources_edit] if sources_edit is not None else []
     for dataset in datasets:
-        edits.extend(model_edits(dataset))
+        edits.extend(model_edits(dataset, connector))
     return edits
 
 
@@ -92,10 +216,101 @@ def macro_edit(name: str, macro_dir: str) -> PlanEdit:
         / f"{name}.sql"
     )
     return PlanEdit(
-        path=f"{macro_dir}/{name}.sql",
+        path=f"{macro_dir.rstrip('/')}/{name}.sql",
         kind=EditKind.MACRO_SQL,
         new_content=asset.read_text(encoding="utf-8"),
     )
+
+
+def defines_test(view: DbtProjectView, edits: list[PlanEdit], name: str) -> bool:
+    """Whether the project or this plan already defines the generic test
+    ``name`` (``{% test name(`` under a macro or test path, or in a macro or
+    test edit the plan carries, outside Jinja comments). Presence-based, as
+    :func:`missing_macro_warnings` is: a copy that differs from the shipped one
+    is the project's, and ``transform macro <name>`` reconciles it."""
+
+    return _defined(view, edits, "test", name)
+
+
+def _defined(
+    view: DbtProjectView, edits: list[PlanEdit], keyword: str, name: str
+) -> bool:
+    """Whether any file dbt reads definitions from, as this plan leaves the
+    project, defines ``{% keyword name(``: the project's macro and test files
+    the plan does not rewrite, then the plan's own macro and test edits."""
+
+    roots = [root.rstrip("/") for root in (*view.macro_paths, *view.test_paths)]
+    planned = {e.path for e in edits}
+    for source in view.files.values():
+        if source.path in planned:
+            continue
+        if any(source.path.startswith(f"{root}/") for root in roots) and (
+            _defines(source.content, keyword, name)
+        ):
+            return True
+    return any(
+        e.kind in (EditKind.MACRO_SQL, EditKind.TEST_SQL)
+        and e.new_content is not None
+        and _defines(e.new_content, keyword, name)
+        for e in edits
+    )
+
+
+_JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
+_DEFINITION = re.compile(
+    r"\{%-?\s*(macro|test)\s+(\w+)\s*\(.*?\{%-?\s*end\1\s*-?%\}", re.DOTALL
+)
+
+
+def _defines(content: str, keyword: str, name: str) -> bool:
+    """Whether ``content`` defines ``{% keyword name(``, outside Jinja comments,
+    which dbt never executes."""
+
+    live = _JINJA_COMMENT.sub("", content)
+    return (
+        re.search(r"\{%-?\s*" + keyword + r"\s+" + re.escape(name) + r"\s*\(", live)
+        is not None
+    )
+
+
+def with_shipped_test(
+    view: DbtProjectView, edits: list[PlanEdit], name: str
+) -> list[PlanEdit]:
+    """``edits`` with the shipped generic test ``name`` written into the project.
+
+    Each definition the asset holds (the test, its ``default__`` macro) is
+    written only where no file dbt reads already defines it, since dbt refuses
+    one name defined twice. A free asset path gets the asset as shipped when
+    every definition is missing, and only the missing ones otherwise. A file
+    already at the path (one holding a ``postgres__<name>`` override, say)
+    keeps every byte and gains the missing definitions after them."""
+
+    edit = macro_edit(name, view.macro_paths[0])
+    asset = edit.new_content or ""
+    blocks = list(_DEFINITION.finditer(asset))
+    missing = [
+        match.group(0)
+        for match in blocks
+        if not _defined(view, edits, match.group(1), match.group(2))
+    ]
+    if not missing:
+        return list(edits)
+    planned = next((e for e in edits if e.path == edit.path), None)
+    if planned is not None:
+        existing = planned.new_content
+    else:
+        source = view.files.get(edit.path)
+        existing = source.content if source is not None else None
+    if existing is None:
+        content = asset if len(missing) == len(blocks) else "\n\n".join(missing) + "\n"
+    else:
+        content = existing.rstrip("\n") + "\n\n" + "\n\n".join(missing) + "\n"
+    if planned is not None:
+        return [
+            e.model_copy(update={"new_content": content}) if e is planned else e
+            for e in edits
+        ]
+    return [*edits, edit.model_copy(update={"new_content": content})]
 
 
 def missing_macro_warnings(edits: list[PlanEdit], view: DbtProjectView) -> list[str]:
@@ -136,11 +351,13 @@ def missing_macro_warnings(edits: list[PlanEdit], view: DbtProjectView) -> list[
     return warnings
 
 
-def model_edits(dataset: Dataset) -> list[PlanEdit]:
+def model_edits(dataset: Dataset, connector: str | None = None) -> list[PlanEdit]:
     """The scaffold pair (model SQL + per-model YAML) for one profiled dataset.
 
     Shared with maintain's reconcile, which regenerates a staging model from a
-    drift-patched dataset without touching the shared sources file.
+    drift-patched dataset without touching the shared sources file. Both pass
+    the cache's connector, so the source() a regenerated model calls is the one
+    the scaffold declared.
     """
 
     table = _table_name(dataset.identifier)
@@ -148,7 +365,7 @@ def model_edits(dataset: Dataset) -> list[PlanEdit]:
         PlanEdit(
             path=f"models/staging/stg_{table}.sql",
             kind=EditKind.MODEL_SQL,
-            new_content=_model_sql(dataset),
+            new_content=_model_sql(dataset, connector),
         ),
         PlanEdit(
             path=f"models/staging/stg_{table}.yml",
@@ -172,7 +389,9 @@ def _resolve_dataset(datasets: list[Dataset], name: str) -> Dataset:
         }
     )
     if not matches:
-        raise ScaffoldError(f"no cached object named '{name}'; run `explore map` first")
+        raise ScaffoldPrerequisiteError(
+            f"no cached object named '{name}'; run `explore map` first"
+        )
     if len(matches) > 1:
         raise ScaffoldError(f"'{name}' is ambiguous: {', '.join(matches)}; qualify it")
     by_id = {d.identifier: d for d in datasets}
@@ -188,38 +407,274 @@ def _source_schema(identifier: str) -> str:
     return parts[-2] if len(parts) >= 2 else "main"
 
 
-def _sources_edit(datasets: list[Dataset]) -> PlanEdit:
-    # One shared sources file for everything dex scaffolds, so per-table YAML
-    # files never redeclare (and thus never collide on) the source name.
-    schemas: dict[str, list[str]] = {}
-    for dataset in datasets:
-        schema = _source_schema(dataset.identifier)
-        schemas.setdefault(schema, []).append(_table_name(dataset.identifier))
+# Connectors whose dev target can sit in another database (catalog, project) than
+# the sources it reads: `dev_database`, `dev_catalog`, or a source project other
+# than the billing one. Elsewhere one connection is one database (DuckDB's file,
+# Postgres and Redshift's database), so the target's is always the source's.
+_SOURCE_DATABASE_CONNECTORS = {"snowflake", "databricks", "bigquery", "trino"}
 
-    lines = ["version: 2", "", "sources:"]
-    for schema in sorted(schemas):
-        lines += [
-            f"  - name: {schema}",
-            f"    schema: {schema}",
-            "    tables:",
-        ]
-        lines += [f"      - name: {table}" for table in sorted(schemas[schema])]
+
+def _source_location(
+    identifier: str, connector: str | None
+) -> tuple[str, str | None, str]:
+    """``(source name, database, schema)`` for the source a model reads.
+
+    dbt resolves a source with no ``database`` in the profile's, which is the
+    dev database, never a source database, so where the two can differ the
+    source names its own (#802). On Trino one cluster also federates catalogs
+    that share schema names (``app`` in a lake and in a Postgres), so the source
+    name carries the catalog too. Elsewhere the source stays named for its
+    schema, so the ``source()`` calls in existing models keep resolving.
+    """
+
+    schema = _source_schema(identifier)
+    parts = identifier.split(".")
+    if len(parts) != 3 or connector not in _SOURCE_DATABASE_CONNECTORS:
+        return schema, None, schema
+    if connector == "trino":
+        return f"{parts[0]}_{schema}", parts[0], schema
+    return schema, parts[0], schema
+
+
+def _project_view(project_dir: Path | None) -> DbtProjectView | None:
+    """The dbt project, or ``None`` before ``transform init`` has made one."""
+
+    if project_dir is None:
+        return None
+    try:
+        return load_dbt_project(project_dir)
+    except DbtProjectError:
+        return None
+
+
+def _refuse_model_collisions(
+    datasets: list[Dataset], view: DbtProjectView | None, connector: str | None
+) -> None:
+    """Refuse a scaffold that would turn one relation's model into another's.
+
+    Models are named ``stg_<table>``, so two relations sharing a table name in
+    different schemas or catalogs map to one file. Re-scaffolding the relation a
+    model already reads is an update; replacing it with a different relation
+    would silently repoint every model downstream, so it is refused with both
+    named.
+    """
+
+    by_table: dict[str, str] = {}
+    for dataset in datasets:
+        table = _table_name(dataset.identifier)
+        other = by_table.setdefault(table, dataset.identifier)
+        if other != dataset.identifier:
+            raise ScaffoldError(
+                f"{other} and {dataset.identifier} would both scaffold "
+                f"stg_{table}; scaffold them in separate calls, renaming the "
+                "first model in between (`transform rename model`)"
+            )
+    if view is None:
+        return
+    for dataset in datasets:
+        table = _table_name(dataset.identifier)
+        path = f"models/staging/stg_{table}.sql"
+        current = view.files.get(path)
+        if current is None:
+            continue
+        reads = _SOURCE_CALL.findall(current.content)
+        wanted = (_source_location(dataset.identifier, connector)[0], table)
+        if reads and wanted not in reads:
+            named = ", ".join(f"source('{s}', '{t}')" for s, t in reads)
+            raise ScaffoldError(
+                f"{path} already reads {named}, not {dataset.identifier}; "
+                f"scaffolding it would repoint stg_{table} at a different "
+                "relation. Rename the existing model first (`transform rename "
+                f"model stg_{table} <new name>`), then scaffold"
+            )
+
+
+def _sources_edit(
+    datasets: list[Dataset], existing_content: str | None, connector: str | None
+) -> PlanEdit | None:
+    requested: dict[str, set[str]] = {}
+    locations: dict[str, tuple[str | None, str]] = {}
+    for dataset in datasets:
+        name, database, schema = _source_location(dataset.identifier, connector)
+        requested.setdefault(name, set()).add(_table_name(dataset.identifier))
+        locations[name] = (database, schema)
+    content = _merge_sources(existing_content, requested, locations)
+    if content == existing_content:
+        return None
     return PlanEdit(
         path=_SOURCES_FILE,
         kind=EditKind.SCHEMA_YML,
-        new_content="\n".join(lines) + "\n",
+        new_content=content,
     )
 
 
-def _model_sql(dataset: Dataset) -> str:
+def _merge_sources(
+    content: str | None,
+    requested: dict[str, set[str]],
+    locations: dict[str, tuple[str | None, str]] | None = None,
+) -> str:
+    """Insert missing declarations without serializing existing user content.
+
+    Match the logical source name used by the generated source() calls, not
+    its physical schema: several independent sources can share a schema.
+    YAML marks locate block insertions; unsupported shapes refuse a rewrite.
+    ``locations`` gives a new source's ``(database, schema)``; a source it does
+    not name is declared with its name as its schema and no database.
+    """
+    original = content or "version: 2\n\n"
+    try:
+        root = yaml.compose(original)
+    except yaml.YAMLError as exc:
+        raise SourcesFileError("cannot merge _dex_sources.yml: invalid YAML") from exc
+
+    def fields(node):
+        if not isinstance(node, yaml.MappingNode):
+            raise SourcesFileError("cannot merge _dex_sources.yml: expected a mapping")
+        result = {}
+        for key, value in node.value:
+            if key.value in result or key.value == "<<":
+                raise SourcesFileError("cannot merge duplicate keys or YAML merge keys")
+            result[key.value] = value
+        return result
+
+    def scalar(value: str) -> str:
+        return yaml.safe_dump(value, default_flow_style=True).split("\n...")[0].strip()
+
+    def line_start(node):
+        return original.rfind("\n", 0, node.start_mark.index) + 1
+
+    edits: list[tuple[int, int, str]] = []
+    newline = "\r\n" if "\r\n" in original else "\n"
+    sources = fields(root).get("sources")
+    if sources is not None and not isinstance(sources, yaml.SequenceNode):
+        raise SourcesFileError("cannot merge _dex_sources.yml: sources must be a list")
+    by_name = {}
+    for source in sources.value if sources is not None else []:
+        source_fields = fields(source)
+        name = source_fields.get("name")
+        if not isinstance(name, yaml.ScalarNode) or name.value in by_name:
+            raise SourcesFileError("cannot merge unnamed or duplicate sources")
+        by_name[name.value] = (source, source_fields)
+
+    new_sources = []
+    for name, tables in sorted(requested.items()):
+        if name not in by_name:
+            new_sources.append((name, sorted(tables)))
+            continue
+        source, source_fields = by_name[name]
+        table_node = source_fields.get("tables")
+        if table_node is not None and not isinstance(table_node, yaml.SequenceNode):
+            raise SourcesFileError(
+                "cannot merge _dex_sources.yml: tables must be a list"
+            )
+        declared = set()
+        for table in table_node.value if table_node is not None else []:
+            table_name = fields(table).get("name")
+            if not isinstance(table_name, yaml.ScalarNode):
+                raise SourcesFileError("cannot merge a table without a name")
+            declared.add(table_name.value)
+        missing = sorted(tables - declared)
+        if not missing:
+            continue
+        if root.flow_style or sources.flow_style or source.flow_style:
+            raise SourcesFileError("cannot extend flow-style sources; use block YAML")
+        if table_node is not None and table_node.value:
+            if table_node.flow_style:
+                raise SourcesFileError(
+                    "cannot extend flow-style tables; use block YAML"
+                )
+            first = table_node.value[0]
+            indent = first.start_mark.column - 2
+            offset = line_start(first)
+            addition = "".join(
+                " " * indent + "- name: " + scalar(t) + newline for t in missing
+            )
+            edits.append((offset, offset, addition))
+        elif table_node is not None:
+            indent = source.start_mark.column + 2
+            addition = newline + "".join(
+                " " * indent + "- name: " + scalar(t) + newline for t in missing
+            )
+            edits.append(
+                (
+                    table_node.start_mark.index,
+                    table_node.end_mark.index,
+                    addition.rstrip("\r\n"),
+                )
+            )
+        else:
+            # Insert the field before the second key, or after the source's
+            # final line when name is its only key.
+            if len(source.value) > 1:
+                offset = line_start(source.value[1][0])
+            else:
+                end = original.find("\n", source.value[0][1].end_mark.index)
+                offset = end + 1 if end >= 0 else len(original)
+            indent = source.start_mark.column
+            addition = " " * indent + "tables:" + newline
+            addition += "".join(
+                " " * (indent + 2) + "- name: " + scalar(t) + newline for t in missing
+            )
+            if offset and original[offset - 1] != "\n":
+                addition = newline + addition
+            edits.append((offset, offset, addition))
+
+    if new_sources:
+        if root.flow_style or (
+            sources is not None and sources.flow_style and sources.value
+        ):
+            raise SourcesFileError("cannot extend flow-style sources; use block YAML")
+        indent = (
+            sources.value[0].start_mark.column - 2
+            if sources is not None and sources.value
+            else 2
+        )
+        addition = ""
+        for name, tables in new_sources:
+            database, schema = (locations or {}).get(name, (None, name))
+            addition += " " * indent + "- name: " + scalar(name) + newline
+            if database:
+                addition += " " * (indent + 2) + "database: " + scalar(database)
+                addition += newline
+            addition += " " * (indent + 2) + "schema: " + scalar(schema) + newline
+            addition += " " * (indent + 2) + "tables:" + newline
+            addition += "".join(
+                " " * (indent + 4) + "- name: " + scalar(t) + newline for t in tables
+            )
+        if sources is not None and sources.value:
+            offset = line_start(sources.value[0])
+            edits.append((offset, offset, addition))
+        elif sources is not None:
+            edits.append(
+                (
+                    sources.start_mark.index,
+                    sources.end_mark.index,
+                    newline + addition.rstrip("\r\n"),
+                )
+            )
+        else:
+            prefix = "" if original.endswith("\n") else newline
+            edits.append(
+                (len(original), len(original), prefix + "sources:" + newline + addition)
+            )
+    if edits and uses_anchors_or_aliases(original):
+        raise SourcesFileError(
+            "cannot extend YAML anchors or aliases; expand them first"
+        )
+    for start, end, addition in sorted(edits, reverse=True):
+        original = original[:start] + addition + original[end:]
+    return original
+
+
+def _model_sql(dataset: Dataset, connector: str | None = None) -> str:
     table = _table_name(dataset.identifier)
-    schema = _source_schema(dataset.identifier)
+    source = _source_location(dataset.identifier, connector)[0]
     columns = ",\n".join(f"        {c.name}" for c in dataset.columns)
     # This renders a dbt model source file, never SQL that gets executed; the
     # interpolated names come from the adapter's own catalog metadata.
     return (
         "with source as (\n"  # noqa: S608
-        f"    select * from {{{{ source('{schema}', '{table}') }}}}\n"
+        f"    select * from {{{{ source('{source}', '{table}') }}}}\n"
         "),\n\n"
         "renamed as (\n"
         "    select\n"
@@ -236,23 +691,26 @@ def _model_yaml(dataset: Dataset) -> str:
 
     lines = ["version: 2", "", "models:", f"  - name: stg_{table}"]
     if any(c.pii for c in dataset.columns):
-        lines += ["    meta:", "      contains_pii: true"]
+        lines += stamp_lines("    ")
     lines.append("    columns:")
     for column in dataset.columns:
         lines.append(f"      - name: {column.name}")
         if column.pii is not None:
-            # The flag propagates, never an example value (PII is flagged, not
-            # surfaced); confidence is the profiler's, recorded for reviewers.
-            lines += [
-                "        meta:",
-                "          contains_pii: true",
-                f"          pii_category: {column.pii.category.value}",
-            ]
+            # The flag and its category propagate, never an example value: PII
+            # is flagged, not surfaced.
+            lines += stamp_lines("        ", column.pii.category.value)
         tests = []
         if column.name in key_columns:
             tests = ["unique", "not_null"] if len(key_columns) == 1 else ["not_null"]
         elif column.nullable is False or column.null_fraction == 0.0:
             tests = ["not_null"]
         if tests:
-            lines.append(f"        tests: [{', '.join(tests)}]")
+            rendered = [
+                yaml.safe_dump(
+                    _unsampled(name, personal=column.pii is not None),
+                    default_flow_style=True,
+                ).strip()
+                for name in tests
+            ]
+            lines.append(f"        data_tests: [{', '.join(rendered)}]")
     return "\n".join(lines) + "\n"

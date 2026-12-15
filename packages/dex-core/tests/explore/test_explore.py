@@ -138,6 +138,90 @@ def test_inventory_rank_states_its_basis(duckdb_file: Path, capsys):
     assert "connectivity" in basis
 
 
+def _inventory_from_a_stub(monkeypatch, rows: dict[str, int | None]):
+    """An inventory whose objects carry the row counts the connector reported.
+
+    The DuckDB fixture cannot stand in here: it always knows a row count, and the
+    defect this pins is what `--rank` says when nothing does (Trino's
+    `information_schema` carries none, and neither does any view on the other
+    connectors).
+    """
+
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.adapters.base import ObjectMeta
+    from exmergo_dex_core.envelope import Paradigm
+
+    class StubAdapter:
+        paradigm = Paradigm.FREE_LOCAL
+
+        def list_objects(self, *, include_views: bool = True):
+            return [
+                ObjectMeta(
+                    identifier=f"db.shop.{name}",
+                    object_type="table",
+                    schema="shop",
+                    name=name,
+                    row_count=row_count,
+                    byte_size=0,
+                    column_count=4,
+                )
+                for name, row_count in rows.items()
+            ]
+
+    monkeypatch.setattr(
+        DexEngine, "_adapter", lambda self, cmd=None, **kw: StubAdapter()
+    )
+    return DexEngine().inventory(rank=True)
+
+
+def test_inventory_rank_without_row_counts_does_not_claim_a_size_order(monkeypatch):
+    """No object reported a count, so size ranked nothing (#717).
+
+    The note used to say "ranked by size (row count)" over an inventory where
+    every object tied on that signal and the order was the catalog's, which is
+    exactly the state `explore inventory --rank` reports on Trino.
+    """
+
+    result = _inventory_from_a_stub(
+        monkeypatch, {"orders": None, "customers": None, "stg_orders": None}
+    )
+
+    basis = " ".join(result.notes)
+    assert "ranked by size" not in basis
+    assert "no object reported a count" in basis
+    assert "size (row count) contributed nothing" in basis
+    # The other two signals are still claimed, and they did order the list.
+    assert "naming convention" in basis
+    assert "shape (column count)" in basis
+
+
+def test_inventory_rank_with_row_counts_keeps_the_size_note(monkeypatch):
+    """One object with a count is enough for size to have ranked something."""
+
+    result = _inventory_from_a_stub(
+        monkeypatch, {"orders": 10, "customers": 5, "stg_orders": 2}
+    )
+
+    basis = " ".join(result.notes)
+    assert "ranked by size (row count)" in basis
+    assert "reported no row count" not in basis
+
+
+def test_inventory_rank_names_the_objects_size_could_not_rank(monkeypatch):
+    """A partial inventory says how much of it size could not order, rather than
+    letting the reader believe every object was compared by size."""
+
+    result = _inventory_from_a_stub(
+        monkeypatch, {"orders": 10, "customers": 5, "v_orders": None}
+    )
+
+    notes = result.notes
+    assert "ranked by size (row count)" in " ".join(notes)
+    assert (
+        "1 of 3 object(s) reported no row count, so size ranked only the rest" in notes
+    )
+
+
 def test_inventory_without_rank_reports_empty_notes(duckdb_file: Path, capsys):
     # always_reports_notes: an empty list is itself the "nothing to say" signal,
     # and it must still be present rather than omitted (map/diagram/query convention).
@@ -238,8 +322,54 @@ def test_profile_leads_with_the_verdict_not_columns(duckdb_file: Path, capsys):
     )
     keys = list(payload["data"]["datasets"][0].keys())
     assert keys.index("columns") == len(keys) - 2  # elided_column_count trails it
-    for verdict_field in ("grain", "candidate_keys", "data_quality", "row_count"):
+    for verdict_field in (
+        "grain",
+        "candidate_keys",
+        "key_evidence",
+        "data_quality",
+        "row_count",
+    ):
         assert keys.index(verdict_field) < keys.index("columns")
+    # `key_evidence` explains `grain` and `candidate_keys`, and a reason
+    # separated from them says nothing, so it sits directly beside them rather
+    # than merely somewhere ahead of `columns`.
+    assert keys.index("key_evidence") == keys.index("grain") + 1
+
+
+def test_key_evidence_reported_half_matches_candidate_keys_in_order(
+    duckdb_file: Path, capsys
+):
+    """The invariant that keeps the two fields from drifting. A caller reads the
+    ranking off `candidate_keys` and the reasoning off `key_evidence`, so the
+    reported entries have to be the same list in the same order."""
+
+    payload = _run(
+        ["explore", "profile", "customers,orders", "--path", str(duckdb_file)], capsys
+    )
+    for dataset in payload["data"]["datasets"]:
+        reported = [
+            e["columns"] for e in dataset["key_evidence"] if e["status"] == "reported"
+        ]
+        assert reported == dataset["candidate_keys"], dataset["identifier"]
+        for entry in dataset["key_evidence"]:
+            assert entry["columns"], entry
+            assert entry["status"] in {"reported", "suppressed"}
+            assert entry["reason"]
+
+
+def test_key_evidence_is_a_profile_field_and_not_a_map_field(duckdb_file: Path, capsys):
+    """`explore map` is budgeted at a handful of findings per object across many
+    objects; the full key ranking belongs to the command whose subject is one
+    relation in full. The same split already puts summarized columns in `map`
+    and every column in `profile`."""
+
+    from exmergo_dex_core.explore.summary import MapObject
+
+    assert "key_evidence" not in MapObject.model_fields
+
+    payload = _run(["explore", "map", "--path", str(duckdb_file)], capsys)
+    for obj in payload["data"]["objects"]:
+        assert "key_evidence" not in obj
 
 
 def test_profile_columns_default_summarizes_to_findings(
@@ -649,6 +779,238 @@ def test_map_reports_a_profiled_object_that_joins_to_nothing(tmp_path: Path, cap
     )
 
 
+def test_map_one_object_profile_failure_turns_into_note_and_reports_rest(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """When one object's profile raises WarehouseQueryError, explore map
+    returns ok, names that object and the reason in notes, and reports the
+    rest (#925)."""
+
+    duckdb = pytest.importorskip("duckdb")
+    warehouse = tmp_path / "failing.duckdb"
+    con = duckdb.connect(str(warehouse))
+    con.execute("create table broken (id integer, geom varchar)")
+    con.execute("insert into broken values (1, 'point(0 0)')")
+    con.execute("create table healthy (id integer, name varchar)")
+    con.execute("insert into healthy values (1, 'alpha')")
+    con.close()
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    original_aggs = DuckDBAdapter.column_aggregates
+
+    def failing_aggs(self, identifier, columns, **kwargs):
+        if "broken" in identifier:
+            raise WarehouseQueryError(
+                "aggregate functions with distinct cannot be used with "
+                "arguments of type geography"
+            )
+        return original_aggs(self, identifier, columns, **kwargs)
+
+    monkeypatch.setattr(DuckDBAdapter, "column_aggregates", failing_aggs)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    payload = _run(
+        ["explore", "map", "--path", str(warehouse), "--repo-root", str(repo)], capsys
+    )
+    assert payload["status"] == "ok"
+    notes = payload["data"]["notes"]
+    assert any(
+        "broken" in n and "not profiled" in n and "type geography" in n for n in notes
+    )
+    reported = {o["identifier"].rsplit(".", 1)[-1] for o in payload["data"]["objects"]}
+    assert "healthy" in reported
+    assert "broken" not in reported
+    healthy_obj = next(
+        o for o in payload["data"]["objects"] if o["identifier"].endswith("healthy")
+    )
+    assert healthy_obj["columns"]
+
+    payload_detail = _run(
+        [
+            "explore",
+            "map",
+            "--detail",
+            "--path",
+            str(warehouse),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+    )
+    detail_reported = {
+        o["identifier"].rsplit(".", 1)[-1] for o in payload_detail["data"]["objects"]
+    }
+    assert "broken" in detail_reported
+    broken_obj = next(
+        o
+        for o in payload_detail["data"]["objects"]
+        if o["identifier"].endswith("broken")
+    )
+    assert not broken_obj["columns"]
+    not_profiled_notes = [
+        q for q in broken_obj["data_quality"] if q.startswith("not profiled: ")
+    ]
+    assert len(not_profiled_notes) == 1
+    assert "type geography" in not_profiled_notes[0]
+
+
+def test_relationships_one_object_profile_failure_turns_into_note_and_reports_rest(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """When one object's profile raises WarehouseQueryError, explore
+    relationships returns ok, names that object and the reason in notes, and
+    infers relationships among the rest (#925)."""
+
+    duckdb = pytest.importorskip("duckdb")
+    warehouse = tmp_path / "failing_rel.duckdb"
+    con = duckdb.connect(str(warehouse))
+    con.execute("create table broken (id integer, geom varchar)")
+    con.execute("insert into broken values (1, 'point(0 0)')")
+    con.execute("create table parent (id integer)")
+    con.execute("insert into parent values (1), (2)")
+    con.execute("create table child (id integer, parent_id integer)")
+    con.execute("insert into child values (10, 1), (20, 2)")
+    con.close()
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    original_aggs = DuckDBAdapter.column_aggregates
+
+    def failing_aggs(self, identifier, columns, **kwargs):
+        if "broken" in identifier:
+            raise WarehouseQueryError(
+                "aggregate functions with distinct cannot be used with "
+                "arguments of type geography"
+            )
+        return original_aggs(self, identifier, columns, **kwargs)
+
+    monkeypatch.setattr(DuckDBAdapter, "column_aggregates", failing_aggs)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    payload = _run(
+        [
+            "explore",
+            "relationships",
+            "--path",
+            str(warehouse),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+    )
+    assert payload["status"] == "ok"
+    notes = payload["data"]["notes"]
+    assert any(
+        "broken" in n and "not profiled" in n and "type geography" in n for n in notes
+    )
+    rels = payload["data"]["relationships"]
+    assert len(rels) >= 1
+    rel = rels[0]
+    assert rel["from_dataset"].endswith("child")
+    assert rel["to_dataset"].endswith("parent")
+
+
+def test_profile_failure_withholds_warehouse_error_in_values_free_mode(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """values-free mode withholds warehouse error text in notes and cache."""
+
+    duckdb = pytest.importorskip("duckdb")
+    warehouse = tmp_path / "failing_vf.duckdb"
+    con = duckdb.connect(str(warehouse))
+    con.execute("create table broken (id integer, geom varchar)")
+    con.execute("insert into broken values (1, 'point(0 0)')")
+    con.execute("create table healthy (id integer)")
+    con.execute("insert into healthy values (1)")
+    con.close()
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    original_aggs = DuckDBAdapter.column_aggregates
+
+    def failing_aggs(self, identifier, columns, **kwargs):
+        if "broken" in identifier:
+            raise WarehouseQueryError("sensitive warehouse detail for geography")
+        return original_aggs(self, identifier, columns, **kwargs)
+
+    monkeypatch.setattr(DuckDBAdapter, "column_aggregates", failing_aggs)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    map_payload = _run(
+        [
+            "explore",
+            "map",
+            "--detail",
+            "--values-free",
+            "--path",
+            str(warehouse),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+    )
+    assert map_payload["status"] == "ok"
+    map_notes = map_payload["data"]["notes"]
+    assert any("broken" in n and "warehouse_refused" in n for n in map_notes)
+    assert not any("sensitive warehouse detail" in n for n in map_notes)
+    broken_obj = next(
+        o for o in map_payload["data"]["objects"] if o["identifier"].endswith("broken")
+    )
+    assert broken_obj["data_quality"] == ["not profiled: warehouse_refused"]
+
+    rel_payload = _run(
+        [
+            "explore",
+            "relationships",
+            "--values-free",
+            "--path",
+            str(warehouse),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+    )
+    assert rel_payload["status"] == "ok"
+    rel_notes = rel_payload["data"]["notes"]
+    assert any("broken" in n and "warehouse_refused" in n for n in rel_notes)
+    assert not any("sensitive warehouse detail" in n for n in rel_notes)
+
+
+def test_map_data_quality_notes_omit_flag_encodings(tmp_path: Path):
+    import duckdb
+
+    from exmergo_dex_core import DexEngine
+
+    warehouse = tmp_path / "flags.duckdb"
+    conn = duckdb.connect(str(warehouse))
+    conn.execute("CREATE TABLE flags (is_active VARCHAR)")
+    conn.executemany(
+        "INSERT INTO flags VALUES (?)",
+        [("Y",), ("N",), ("yes",)] * 40,
+    )
+    conn.close()
+
+    with DexEngine(connector="duckdb", path=str(warehouse)) as engine:
+        mapped = engine.map()
+
+    notes = [note for obj in mapped.objects for note in obj.data_quality]
+    blob = " ".join(notes)
+    for token in ("Y=", "N=", "yes=", "Y=40", "N=40"):
+        assert token not in blob, notes
+    assert "yes=40" not in blob
+    assert any("is_active looks boolean-shaped by name" in note for note in notes)
+    assert any("3 distinct non-null values" in note for note in notes)
+    assert any("`explore profile`" in note for note in notes)
+
+
 def test_map_payload_carries_no_column_value(duckdb_file: Path, tmp_path: Path, capsys):
     """The cache holds min/max and value domains for the columns that earned them.
     This command deliberately does not read them; `explore profile` is where a
@@ -784,6 +1146,35 @@ def test_map_announces_profile_cutoff(many_tables_duckdb: Path, tmp_path: Path, 
     assert "--full" in note
 
 
+def test_map_names_the_objects_its_cutoff_skipped(
+    many_tables_duckdb: Path, tmp_path: Path, capsys
+):
+    """#540: the cutoff says which objects it skipped, not only how many, so one
+    targeted `explore profile` replaces a refused probe per object."""
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    data = _run(
+        ["explore", "map", "--path", str(many_tables_duckdb), "--repo-root", str(repo)],
+        capsys,
+    )["data"]
+    skipped = data["skipped"]
+
+    assert skipped["count"] == data["skipped_count"] == 35
+    # Capped like the rest of the payload, with the cut counted.
+    assert len(skipped["objects"]) == summary.MAX_SKIPPED_OBJECTS
+    assert skipped["elided"] == 35 - summary.MAX_SKIPPED_OBJECTS
+    assert sum(g["count"] for g in skipped["by_namespace"]) == 35
+    assert skipped["elided_namespaces"] == 0
+    # The named objects are the ones not profiled, never the ones that were.
+    profiled = {o["identifier"] for o in data["objects"]}
+    assert not profiled & set(skipped["objects"])
+    # The note names a concrete next step, led by the highest-ranked skipped.
+    note = next(n for n in data["notes"] if "profile_top_n" in n)
+    assert f"explore profile {skipped['objects'][0]}" in note
+    assert any("data.skipped.elided" in n for n in data["notes"])
+
+
 def test_map_full_has_no_cutoff(many_tables_duckdb: Path, tmp_path: Path, capsys):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -801,7 +1192,47 @@ def test_map_full_has_no_cutoff(many_tables_duckdb: Path, tmp_path: Path, capsys
     )
     assert payload["data"]["profiled_count"] == 60
     assert payload["data"]["skipped_count"] == 0
+    assert payload["data"]["skipped"] == {
+        "count": 0,
+        "by_namespace": [],
+        "objects": [],
+        "elided": 0,
+        "elided_namespaces": 0,
+    }
     assert not any("profile_top_n" in n for n in payload["data"]["notes"])
+
+
+def test_skipped_objects_keep_rank_order_and_group_by_namespace():
+    block = summary.summarize_skipped(
+        [
+            "db.staging.orders",
+            "db.raw.events",
+            "db.staging.customers",
+            "other.staging.orders",
+        ]
+    )
+
+    assert block.count == 4
+    # Rank order is the caller's, unchanged: the head is what only just missed.
+    assert block.objects[0] == "db.staging.orders"
+    # Largest group first; a schema name shared by two databases stays two groups.
+    assert [(g.namespace, g.count) for g in block.by_namespace] == [
+        ("db.staging", 2),
+        ("db.raw", 1),
+        ("other.staging", 1),
+    ]
+    assert block.elided == block.elided_namespaces == 0
+
+
+def test_skipped_objects_count_every_cut():
+    ranked = [f"db.s{i % 3}.t{i}" for i in range(10)]
+
+    block = summary.summarize_skipped(ranked, max_objects=4, max_namespaces=2)
+
+    assert block.objects == ranked[:4]
+    assert block.elided == 6
+    assert len(block.by_namespace) == 2
+    assert block.elided_namespaces == 1
 
 
 def test_map_carries_forward_prior_profiles(
@@ -1032,6 +1463,76 @@ def test_map_drops_relation_deleted_from_the_warehouse_between_maps(
     identifiers = {d.identifier for d in cache.datasets}
     assert not any(i.endswith(".customers") for i in identifiers)
     assert any(i.endswith(".orders") for i in identifiers)
+
+
+def test_map_drops_relation_when_whole_schema_is_dropped_between_maps(
+    tmp_path: Path, capsys
+):
+    """#984: a relation whose whole schema was dropped from the warehouse
+    between two `explore map` runs must be dropped from the cache rather than
+    carried forward as out-of-scope; a subsequent maintain snapshot and
+    maintain check then report no table_dropped findings."""
+
+    duckdb = pytest.importorskip("duckdb")
+    path = tmp_path / "warehouse.duckdb"
+    conn = duckdb.connect(str(path))
+    conn.execute("CREATE SCHEMA legacy")
+    conn.execute("CREATE TABLE legacy.stg_orders (id INTEGER)")
+    conn.execute("CREATE SCHEMA marts")
+    conn.execute("CREATE TABLE marts.orders (id INTEGER)")
+    conn.close()
+
+    argv = ["explore", "map", "--path", str(path)]
+    payload1 = _run(argv, capsys)
+    assert payload1["data"]["profiled_count"] == 2
+
+    # The operator drops the entire legacy schema outside dex.
+    conn = duckdb.connect(str(path))
+    conn.execute("DROP SCHEMA legacy CASCADE")
+    conn.close()
+
+    payload2 = _run(argv, capsys)
+    data = payload2["data"]
+    assert data["dropped_count"] == 1
+    assert data["out_of_scope_carried_count"] == 0
+    assert any("stg_orders" in w for w in payload2["warnings"])
+
+    cache = FilesystemStore(tmp_path).load_cache()
+    identifiers = {d.identifier for d in cache.datasets}
+    assert not any(i.endswith(".stg_orders") for i in identifiers)
+    assert any(i.endswith(".orders") for i in identifiers)
+
+    # maintain snapshot followed by maintain check reports no table_dropped.
+    _run(["maintain", "snapshot", "--path", str(path)], capsys)
+    check_payload = _run(["maintain", "check", "--path", str(path)], capsys)
+    findings = check_payload["data"]["findings"]
+    table_dropped = [f for f in findings if f.get("code") == "table_dropped"]
+    assert not any("stg_orders" in f.get("detail", "") for f in table_dropped)
+
+
+def test_compute_observed_namespaces_includes_prior_namespace_in_scope():
+    """#984: when an adapter reports a prior namespace is in scope, it is
+    included in observed_namespaces even if inventory found no objects in it."""
+
+    from exmergo_dex_core.explore.commands import _compute_observed_namespaces
+
+    class _StubAdapter:
+        name = "duckdb"
+
+        def in_scope(self, namespace: str) -> bool:
+            return namespace.startswith("db.legacy")
+
+    prior = DexCache(
+        datasets=[
+            _stub_dataset("db.legacy.stg_orders"),
+            _stub_dataset("db.other.customers"),
+        ]
+    )
+    metas = [_stub_meta("db.marts.orders")]
+    observed = _compute_observed_namespaces(metas, prior, _StubAdapter())
+    assert "db.marts" in observed
+    assert "db.legacy" in observed
+    assert "db.other" not in observed
 
 
 def test_carry_forward_relationships_still_carries_a_truly_unscoped_edge():
@@ -1291,8 +1792,7 @@ def _orphan_repo(tmp_path: Path) -> tuple[Path, Path]:
     return db, repo
 
 
-def test_map_downranks_and_badges_orphan_relation(tmp_path: Path, capsys):
-    db, repo = _orphan_repo(tmp_path)
+def _map_orphan_repo(db: Path, repo: Path, capsys) -> tuple:
     _run(
         [
             "explore",
@@ -1310,8 +1810,68 @@ def test_map_downranks_and_badges_orphan_relation(tmp_path: Path, capsys):
         d for d in cache.datasets if d.identifier.endswith(".stg_legacy_orders")
     )
     backed = next(d for d in cache.datasets if d.identifier.endswith(".stg_orders"))
-    assert any("orphaned residue" in n for n in orphan.data_quality)
+    return orphan, backed
+
+
+_NOT_DECLARED = "no dbt source declares this relation yet"
+
+
+def test_map_downranks_and_badges_orphan_relation(tmp_path: Path, capsys):
+    """No baseline, so the leftover may just be a table the loader added (#735):
+    it is still downranked, but not called residue of a removal."""
+
+    db, repo = _orphan_repo(tmp_path)
+    orphan, backed = _map_orphan_repo(db, repo, capsys)
+    assert any(_NOT_DECLARED in n for n in orphan.data_quality)
+    assert not any("orphaned residue" in n for n in orphan.data_quality)
     assert orphan.rank_score < backed.rank_score
+
+
+def test_map_calls_orphan_residue_only_when_baseline_knew_it(tmp_path: Path, capsys):
+    db, repo = _orphan_repo(tmp_path)
+    legacy_model = repo / "models" / "stg_legacy_orders.sql"
+    legacy_model.write_text("select * from x", encoding="utf-8")
+    _run(
+        ["maintain", "snapshot", "--path", str(db), "--repo-root", str(repo)],
+        capsys,
+    )
+    legacy_model.unlink()
+    orphan, backed = _map_orphan_repo(db, repo, capsys)
+    assert any("orphaned residue" in n for n in orphan.data_quality)
+    assert not any(_NOT_DECLARED in n for n in orphan.data_quality)
+    assert orphan.rank_score < backed.rank_score
+
+
+def test_map_unreadable_snapshot_counts_as_no_baseline(tmp_path: Path, capsys):
+    db, repo = _orphan_repo(tmp_path)
+    (repo / ".dex").mkdir(exist_ok=True)
+    (repo / ".dex" / "snapshot.json").write_text("{not json", encoding="utf-8")
+    orphan, _backed = _map_orphan_repo(db, repo, capsys)
+    assert any(_NOT_DECLARED in n for n in orphan.data_quality)
+
+
+def test_map_orphan_note_on_an_explore_only_store(tmp_path: Path):
+    """An explore-tier store keeps no snapshot, so it counts as no baseline."""
+
+    from fakes.stores import TenantStore
+
+    from exmergo_dex_core import DexEngine
+
+    db, repo = _orphan_repo(tmp_path)
+    TenantStore.reset()
+    with DexEngine(
+        connector="duckdb",
+        path=str(db),
+        store=TenantStore("t"),
+        repo_root=str(repo),
+    ) as engine:
+        engine.map(use_project=True)
+    cache = TenantStore("t").load_cache()
+    TenantStore.reset()
+    orphan = next(
+        d for d in cache.datasets if d.identifier.endswith(".stg_legacy_orders")
+    )
+    assert any(_NOT_DECLARED in n for n in orphan.data_quality)
 
 
 def test_map_declared_grain_overrides_heuristic(tmp_path: Path, capsys):
@@ -1940,3 +2500,29 @@ def test_map_still_warns_when_every_profile_is_a_cache_hit(
         "the same warning, from carried profiles"
     )
     assert len(orphaned) == 1, orphaned
+
+
+@pytest.mark.parametrize("command", ["map", "profile"])
+def test_reserved_word_column_gets_a_quote_note(tmp_path: Path, command: str):
+    """A DuckDB column named `window` passed explore silently, then broke dbt's
+    generic tests on the first build (#651)."""
+
+    import duckdb
+
+    from exmergo_dex_core import DexEngine
+
+    warehouse = tmp_path / "reserved.duckdb"
+    conn = duckdb.connect(str(warehouse))
+    conn.execute('CREATE TABLE events (id INTEGER, "window" VARCHAR, kind VARCHAR)')
+    conn.execute("INSERT INTO events VALUES (1, 'day', 'a'), (2, 'week', 'b')")
+    conn.close()
+
+    with DexEngine(connector="duckdb", path=str(warehouse)) as engine:
+        result = engine.map() if command == "map" else engine.profile("events")
+
+    objects = result.objects if command == "map" else result.datasets
+    notes = [note for obj in objects for note in obj.data_quality]
+    reserved = [note for note in notes if "reserved words" in note]
+    assert len(reserved) == 1, notes
+    assert "window" in reserved[0] and "kind" not in reserved[0]
+    assert "quote: true" in reserved[0]

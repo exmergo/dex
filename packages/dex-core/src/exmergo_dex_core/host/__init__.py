@@ -63,6 +63,7 @@ _EXPORTS = {
     "GroundedDependency": "transform.grounding",
     "Grounding": "transform.grounding",
     "GroundingBinding": "transform.grounding",
+    "MissingReference": "transform.grounding",
     "UnresolvedReference": "transform.grounding",
     "config_digest": "transform.grounding",
     "ground_plan": "transform.grounding",
@@ -72,17 +73,27 @@ _EXPORTS = {
     "BuildCoverage": "transform.evidence",
     "BuildDigests": "transform.evidence",
     "BuildEvidence": "transform.evidence",
+    "BuildEvidenceError": "transform.evidence",
     "BuildNode": "transform.evidence",
     "BuildOutcome": "transform.evidence",
     "BuildSelection": "transform.evidence",
     "PlanDrift": "transform.evidence",
     "build_evidence": "transform.evidence",
     "plan_drift": "transform.evidence",
+    "recompute_outcome": "transform.evidence",
+    "RequiredNodes": "transform.evidence",
     "required_nodes": "transform.evidence",
+    "verify_build_evidence": "transform.evidence",
+    # What a build established, bounded to lead its payload (#855).
+    "BuildCompletion": "transform.completion",
+    "COMPLETION_BUDGET_BYTES": "transform.completion",
+    "summarize_completion": "transform.completion",
     # What a guarded build may install and may run.
     "DeclaredPackage": "transform.build",
     "DependencyPolicy": "transform.build",
     "MissingPackagesError": "transform.build",
+    "PlanDeclaresMissingPackagesError": "transform.build",
+    "RepairRefusedError": "transform.package_repair",
     "declared_packages": "transform.build",
     "installed_packages": "transform.build",
     "missing_packages": "transform.build",
@@ -99,6 +110,10 @@ _EXPORTS = {
     "EstimateQuality": "envelope",
     "Paradigm": "envelope",
     "paradigm_unit": "envelope",
+    # Why a refusal refused: the classification every CLI error envelope carries
+    # in `reason`, for a host that caught the exception instead of reading one.
+    "Reason": "envelope",
+    "reason_for": "envelope",
     # The edit vocabulary a host builds payloads from. Reachable nowhere else
     # from the package root, which is why it is here rather than assumed.
     "Conflict": "edits",
@@ -114,7 +129,14 @@ _EXPORTS = {
 
 if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from ..edits import Conflict, Edit, EditOp, content_hash
-    from ..envelope import Cost, EstimateQuality, Paradigm, paradigm_unit
+    from ..envelope import (
+        Cost,
+        EstimateQuality,
+        Paradigm,
+        Reason,
+        paradigm_unit,
+        reason_for,
+    )
     from ..guards.execution import (
         GuardedExecution,
         ProviderControl,
@@ -127,6 +149,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         DeclaredPackage,
         DependencyPolicy,
         MissingPackagesError,
+        PlanDeclaresMissingPackagesError,
         declared_packages,
         installed_packages,
         missing_packages,
@@ -139,29 +162,40 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         classify_content,
         classify_edit,
     )
+    from ..transform.completion import (
+        COMPLETION_BUDGET_BYTES,
+        BuildCompletion,
+        summarize_completion,
+    )
     from ..transform.evidence import (
         BuildCoverage,
         BuildDigests,
         BuildEvidence,
+        BuildEvidenceError,
         BuildNode,
         BuildOutcome,
         BuildSelection,
         PlanDrift,
+        RequiredNodes,
         build_evidence,
         plan_drift,
+        recompute_outcome,
         required_nodes,
+        verify_build_evidence,
     )
     from ..transform.grounding import (
         AmbiguousReference,
         GroundedDependency,
         Grounding,
         GroundingBinding,
+        MissingReference,
         UnresolvedReference,
         config_digest,
         ground_plan,
         packages_digest,
         source_digest,
     )
+    from ..transform.package_repair import RepairRefusedError
     from ..transform.plans import (
         EditKind,
         PlanEdit,
@@ -185,14 +219,17 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
 #: contract without executing anything. `tests/test_host_contract.py` asserts the
 #: two stay in step and that every name resolves.
 __all__ = [
+    "COMPLETION_BUDGET_BYTES",
     "PLAN_DOCUMENT_SCHEMA_VERSION",
     "AmbiguousReference",
     "ArtifactClass",
     "ArtifactClassification",
     "ArtifactSignal",
+    "BuildCompletion",
     "BuildCoverage",
     "BuildDigests",
     "BuildEvidence",
+    "BuildEvidenceError",
     "BuildNode",
     "BuildOutcome",
     "BuildSelection",
@@ -209,8 +246,10 @@ __all__ = [
     "GroundingBinding",
     "GuardedExecution",
     "MissingPackagesError",
+    "MissingReference",
     "NotSelectOnlyError",
     "Paradigm",
+    "PlanDeclaresMissingPackagesError",
     "PlanDigestMismatchError",
     "PlanDocumentError",
     "PlanDrift",
@@ -220,7 +259,10 @@ __all__ = [
     "PortableEdit",
     "PortablePlan",
     "ProviderControl",
+    "Reason",
     "RefusalReason",
+    "RepairRefusedError",
+    "RequiredNodes",
     "StatementVerdict",
     "TransformPlan",
     "UnresolvedReference",
@@ -242,9 +284,13 @@ __all__ = [
     "plan_digest",
     "plan_document",
     "plan_drift",
+    "reason_for",
+    "recompute_outcome",
     "required_nodes",
     "source_digest",
+    "summarize_completion",
     "unverifiable_packages",
+    "verify_build_evidence",
     "verify_plan_document",
 ]
 

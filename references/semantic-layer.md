@@ -1,12 +1,17 @@
 # Querying the semantic layer (`explore semantic`)
 
+Start with [Use a semantic layer](https://docs.exmergo.com/dex/guides/semantic-layer) for the workflow.
+This reference covers catalog fields, backend configuration, and query support.
+
 dex can author a semantic layer (`transform` / `semantic define|update` for dbt,
-`semantic ossie define|update` for native Apache Ossie documents) and detect drift
+`semantic ossie define|update` for native Apache Ossie documents, `semantic slayer
+define|update` for SLayer model files, `semantic cube define|update` for Cube
+model files) and detect drift
 in it (`maintain semantic`). `explore semantic` is the third piece: it *queries*
 the layer, so an agent can discover metrics and, where the layer defines a
-runtime, run governed metric queries. Three backends answer the same commands
-through one abstraction, and the differences between them are load-bearing, so
-they are spelled out here.
+runtime, run governed metric queries. The catalog covers local dbt projects,
+hosted dbt Cloud deployments, and native Apache Ossie, SLayer, and Cube files.
+Query capabilities differ by backend; the sections below explain those limits.
 
 ## The three commands
 
@@ -45,6 +50,12 @@ like any other. Positional metrics and the `--metric`, `--group-by`, and
 and the two forms mix freely: `--group-by a,b` and
 `--group-by a --group-by b` are the same query. `--where` never splits, because a
 filter clause carries commas of its own.
+
+A SLayer layer keeps the same flags and spells its tokens the way SLayer does: a
+metric is `orders.revenue`, a group-by token is `orders.status`, `--where` is
+SLayer's own filter syntax (`status = 'paid'`), and `--grain` buckets the model's
+default time dimension. What that changes is under
+[Governed `query` and `values`](#governed-query-and-values).
 
 ## What `list` returns
 
@@ -118,6 +129,13 @@ nullable key. `column` is that key resolved to a plain column, which is what mak
 declared entity a drawable join. The top-level `type` is kept and is **derived**:
 primary wherever any declaration is primary. Read `roles` for the join graph; read
 `type` for a summary.
+
+An entity's `description` is the exception: a dbt project cannot author one.
+dbt-semantic-interfaces' `entity_schema` has no `description` property and sets
+`additionalProperties: false`, so a `description:` key under an entity is refused at
+parse time. On `--local` the field is therefore structurally absent, not merely
+unset: the shape above lists it because the model type carries it and other
+backends can supply it, not because a dbt project can fill it.
 
 ### The physical link
 
@@ -355,12 +373,11 @@ request), so the second attempt is free. The metric it settled on is in `scoped_
 and named in a note along with the alternatives and the `--metric` flag that
 overrides the choice, because the narrowing must never be silent.
 
-**PII is screened harder here than on a metric query.** A metric query returns
-aggregates that a dimension merely slices, so a flagged dimension can be dropped
-from the grouping and the query still answers something. Here the result *is* the
-values, so a flagged dimension refuses the command, and the refusal names the
-durable ways to clear a dimension reviewed as not PII (a `pii_overrides` entry in
-`.dex/config.yml`, or `meta: {pii: false}` in the project). The evidence is the same
+**PII is screened harder here than on a metric query**, because the result *is*
+the values rather than aggregates a dimension slices, so a flagged dimension
+refuses the command instead of being dropped from the grouping. That rule and
+the two durable ways to clear a dimension are in
+[`pii-policy.md`](pii-policy.md). The evidence is the same
 on each backend as it is for a query: the `.dex/` cache's flag on the resolved
 physical column locally, the layer's own `config.meta` hosted, fetched one metric at
 a time and unioned across every metric that reaches the dimension, with the name
@@ -386,7 +403,8 @@ warehouse connector does. The default is `.dex/config.yml`:
 ```yaml
 semantic:
   vendor: dbt             # which semantic-layer format answers
-  deployment: local       # or dbt_cloud
+  deployment: local       # or dbt_cloud (dbt), cube_cloud (cube), snowflake_account (snowflake),
+                          # databricks_workspace (databricks)
   host: <account>.semantic-layer.<region>.dbt.com   # hosted only, not secret
   environment_id: "70506183145969"                  # hosted only, not secret
 ```
@@ -395,8 +413,8 @@ Two configured axes, and one that is derived:
 
 | axis | values | what it decides | set how |
 |---|---|---|---|
-| `vendor` | `dbt`, `ossie` | which semantic-layer format answers | configured, ambient per repo |
-| `deployment` | `local`, `dbt_cloud` (`local` only for `ossie`) | which endpoint or artifact is read | configured |
+| `vendor` | `dbt`, `ossie`, `slayer`, `cube`, `databricks`, `snowflake` | which semantic-layer format answers | configured, ambient per repo |
+| `deployment` | `local`, `dbt_cloud` for `dbt`; `local`, `cube_cloud` for `cube`; `local`, `snowflake_account` for `snowflake`; `local`, `databricks_workspace` for `databricks`; `local` only for `ossie`, `slayer` and `cube` | which endpoint or artifact is read | configured |
 | `execution` | `dex`, `vendor` | **whether dex's cost guard applies** | derived, never configured |
 
 `execution` is the one the guards read, so it is reported on every result rather
@@ -424,13 +442,13 @@ open a connection or see a credential, and dex then runs that SQL through its ow
 spine, in order:
 
 1. **PII request-gate.** Each grouped or filtered dimension is resolved through the
-   manifest to its physical column, and that column's `.dex/` cache flag decides
-   (with `pii_overrides` from `.dex/config.yml` applied). Evidence rules in both
-   directions: a dimension whose name reads innocuous is refused when its column is
-   flagged, and a profiled, cleared column is not re-blocked by a PII-shaped name.
-   When the cache cannot speak to a dimension (never profiled, or a computed
-   expression rather than a bare column), the name heuristic is the fail-closed
-   floor, so silence never clears.
+   manifest to its physical column, and that column's `.dex/` cache flag decides.
+   `metric_time` is resolved to each input measure's agg time dimension, a grain
+   suffix to the dimension it buckets, and a dimension defined as an expression to
+   every column the expression reads (refused when dex cannot parse it). The
+   evidence rules, in both directions, and the name heuristic that floors them are
+   in [`pii-policy.md`](pii-policy.md). A result names each dimension that only
+   the heuristic screened.
 2. **SELECT-only assertion.** Before anything else touches the statement or the
    connection, the rendered SQL is proven read-only.
 3. **Relation pre-check.** The rendered SQL bakes in `relation_name` from the
@@ -498,15 +516,17 @@ The PII gate's column resolution comes through the same seam: the format maps ev
 dimension and entity token to the `(relation, column)` behind it, resolved paths
 included, so a token the join resolution added is adjudicated from its column's
 evidence rather than dropping to the name heuristic. A token whose reference is a
-computed expression is absent rather than guessed, since guessing a column out of
-an expression would make the gate over-claim.
+computed expression is absent from that map rather than guessed, since guessing a
+column out of an expression would make the gate over-claim. The format hands the
+expression over separately instead, and the gate screens every column it reads.
 
 ## Hosted backend (`--api`, dbt Cloud Semantic Layer)
 
 Needs no local dbt project, the way BigQuery needs no local DuckDB: only a host,
 an environment id, and a service token. dex talks to the dbt Cloud Semantic Layer
 GraphQL API (`createQuery` then poll then read the result). The token is
-discovered from `DBT_SL_TOKEN` (then `~/.dbt/dbt_cloud.yml`), held only for the
+discovered from `DBT_SL_TOKEN` (then the active project's `token-value` in
+`~/.dbt/dbt_cloud.yml`, and never another project's), held only for the
 `Authorization` header, and never written to config or an envelope. Needs the
 `[semantic-api]` extra, which is an httpx client and nothing heavier: no warehouse
 client, no dbt-core, and no SQL parser, because dbt Cloud renders and executes the
@@ -523,20 +543,30 @@ no connector. When a token is supplied, nothing ambient is read, the coordinates
 included, so a stray `DBT_SL_HOST` cannot redirect the request. The CLI is
 unaffected and discovers exactly as described above.
 
+**The token is only sent to dbt Cloud.** The host can come from
+`.dex/config.yml`, which a cloned repository, a fork, or a pull request writes,
+and the token never does, so the two are bound before any token is read: the
+host must be a bare hostname that is, or ends in `.` plus, `getdbt.com` or
+`dbt.com` (`sl.cloud.getdbt.com`, `<account>.semantic-layer.<region>.dbt.com`).
+Anything else is refused naming the host, with no token read and no request
+sent, on every path: config, `DBT_SL_HOST`, and a supplied `SemanticSource`. The
+transport checks the URL again before each request. A private-link or
+single-tenant host outside those domains is admitted by exact name only, and
+only from somewhere the repository cannot write: `DEX_SL_ALLOWED_HOSTS`
+(comma-separated) in your own environment, or `SemanticSource(allowed_hosts=...)`
+for a library caller, where the ambient variable is not read. No
+`.dex/config.yml` key widens the list.
+
 Selecting this backend is explicit: the deployment defaults to `local`, so a
 deployment with no dbt project sets `semantic.deployment: dbt_cloud` in config or
 passes `--api`. Leaving the default in place there is refused with that fix named,
 rather than failing further in on a missing project.
 
 **The cost guard is unavailable on this backend, and dex says so on every
-result.** dbt Cloud owns the warehouse connection and executes the query
-server-side under its own credential, so dex cannot dry-run to estimate cost and
-cannot set a byte or credit ceiling. The hosted backend therefore does not ask for
-a `--confirm` (a confirmation dex could not back with a ceiling would be
-dishonest); it runs, and it attaches a warning to every result stating that dbt
-Cloud, not dex, governs the spend, with the cost paradigm reported as `hosted` and
-no estimate or ceiling. Spend is bounded only by the dbt Cloud environment's own
-limits.
+result.** It asks for no `--confirm`, reports the paradigm as `hosted` with no
+estimate and no ceiling, and warns on every result that dbt Cloud governs the
+spend. Why no ceiling is possible here, and what a caller must not conclude from
+a missing estimate, are in [`cost-controls.md`](cost-controls.md).
 
 Both backends screen the group-by tokens and the dimensions a filter clause names.
 Reading a clause is the **backend's** job, not the shared gate's, because the
@@ -547,11 +577,10 @@ no note is emitted, because nothing was found to adjudicate). A backend that can
 read its own filter dialect therefore refuses filtered queries instead of passing
 them.
 
-PII is still screened before the query is sent: a dimension the layer's own
-metadata marks as PII is refused, and a name heuristic (the same detector the
-profiler uses) is the fail-closed floor for a layer that carries no such metadata.
-Grouping or filtering by a PII-shaped dimension (`user__email`) is refused with a
-recovery hint before anything reaches dbt Cloud.
+PII is still screened before the query is sent, and the evidence here is the
+layer's own metadata rather than the `.dex/` cache. Grouping or filtering by a
+PII-shaped dimension (`user__email`) is refused with a recovery hint before
+anything reaches dbt Cloud.
 
 That metadata is fetched one metric at a time and unioned, in a single request
 that carries one aliased field per metric. The API's `dimensions(metrics:)` field
@@ -563,6 +592,14 @@ dimension a query touches, and the aliases keep it to one round trip. A group-by
 token that carries a time grain (`user__created_at__month`) is looked up under the
 dimension name too, since no dimension name carries a grain.
 
+`metric_time` is the exception. dbt Cloud resolves it server-side, and nothing
+the gate reads before sending a query says which dimension it resolves to: the
+metadata is keyed by token, and a measure's agg time dimension arrives as a bare
+name with no semantic model to qualify it by. So `metric_time` is screened by its
+name, and the result names it among the dimensions only the heuristic screened.
+Group by the time dimension's own token to have the layer's metadata adjudicate
+it.
+
 The same request carries the layer's queryable grains per metric, which is what
 `--grain` is validated against. It is one more field on a document that was already
 being posted, so the pre-query metadata still costs one round trip and nothing
@@ -571,7 +608,7 @@ billable.
 Where the floor was all that ran, the result says so, the same way the local
 backend discloses an unprofiled relation. The two silences are reported separately
 because their fixes differ: a layer that answered and carries no PII metadata for a
-dimension wants `meta: {pii: true}` on it in the dbt project, while a
+dimension wants `config: {meta: {pii: true}}` on it in the dbt project, while a
 dimension-metadata call that never answered (which degrades every ref to the
 heuristic at once) wants retrying.
 
@@ -637,6 +674,44 @@ before storing the plan. `define` refuses an existing semantic-model name;
 `update` refuses a new one; `plan` accepts and reports both. These commands do
 not remove models or files.
 
+Each document is one semantic model, flat at its root (`version`, `name`,
+`datasets`, `relationships`, `metrics`), as upstream's current schema requires. A
+document in the earlier wrapped shape, a `semantic_model` list of models, is
+refused by its own rule, `wrapped_document`, whose message names the migration:
+move the model's properties to the root, remove `semantic_model`, drop any
+root-level `dialects` and `vendors`, and split a file holding several models into
+one document per model, each listed in `semantic.ossie.files`.
+
+#### Declarations on a dataset
+
+The payload may also carry `declarations`, beside or instead of `edits`. Each
+names a dataset the payload or the layer already defines and is rendered into it
+field by field: the grain becomes `primary_key` on the fields exposing the grain
+columns (refused by name where no field exposes one, since a key names fields),
+descriptions are native, a declared aggregation becomes a dataset-scoped metric
+`<field>_<agg>`, a foreign key becomes a relationship to the parent dataset's
+field, population and assumptions go to the dataset's `ai_context` (the population
+sentence as `instructions`, the declaration under a structured `dex` key), and
+unit, NULL rule and additivity go to the field's `ai_context.dex`. Only that
+dataset's list item is rewritten and a relationship is appended, so every other
+byte of the document is kept; the result passes the same validation as an
+authored document. `custom_extensions` is never written, because its `data` is an
+opaque string and a declaration inside one could not be reviewed in a diff. The
+full mapping is in [Apache Ossie compatibility](ossie-compatibility.md#declarations).
+
+#### Derived from a declared dbt mart
+
+In a repository with a dbt project beside the Ossie layer, `transform plan` (and
+`transform declare`) on a declared mart derives an Ossie dataset for it under
+`data.semantic_proposal`, on the same mapping. It is appended to the configured
+document holding the datasets its foreign keys reference (or the only configured
+document, where it references none) and stored as a plan of its own on the Ossie
+layer, named by `data.semantic_proposal.plan_id`; apply both. Where the parents
+span documents or no document can hold it, it is proposed as a document of its
+own, validated the same way, with the `dex config set semantic.ossie.files` that
+adopts it. If that new document's path is already in `semantic.ossie.files`, it
+is included as a companion plan even before the file exists.
+
 The preservation contract is exact and predictable: Dex does not parse and
 re-serialize accepted content. Apply writes the authored bytes byte-for-byte,
 including comments, quoting, ordering, and whitespace; configured files absent
@@ -692,8 +767,8 @@ relation that is gone; a dimension or declared key naming a column that is gone;
 and a relationship whose endpoint or column pairs no longer resolve, which is
 `high` because a join nothing can resolve is a broken layer rather than a stale
 one. All of it is free. The command's billed half, dimension cardinality, needs a
-semantic model naming a transformation model, and an Ossie dataset names none, so
-that axis never offers a scan here.
+semantic model that records which of its dimensions are categorical, and an
+Ossie dataset records none, so that axis never offers a scan here.
 
 `maintain grain` is the one place Ossie's declarations meet the warehouse for
 money. A declared composite is measured as one composite through the identical
@@ -753,21 +828,27 @@ that any consumer can execute it.
 
 ### Which expression dex reads
 
-An Ossie field or metric may declare an expression per dialect, and the enum mixes
-SQL with languages that are not SQL. dex partitions it once: `ANSI_SQL`,
-`SNOWFLAKE`, `DATABRICKS` and `BIGQUERY` are read; `MDX`, `TABLEAU` and `MAQL` are
-preserved verbatim, never parsed, and never a source of a physical column claim.
-Upstream's own validator maintains the same partition.
+An Ossie field or metric states a portable top-level `sql` (written in
+`OSSIE_SQL_2026`, the one dialect the specification defines), an expression per
+dialect under `dialects`, or both. `Dialect` is an open string, so any token is
+valid. dex partitions it once: `OSSIE_SQL_2026`, `ANSI_SQL`, `SNOWFLAKE`,
+`DATABRICKS` and `BIGQUERY` are read; every other token (`MDX`, `TABLEAU`,
+`MAQL`, `DAX`, `THOUGHTSPOT`, or one no registry names) is preserved verbatim,
+never parsed, and never a source of a physical column claim. Upstream's own
+validator maintains the same partition.
 
 Selection is deterministic given a document and a connector:
 
 1. the active connector's own Ossie dialect, where it has one;
-2. the portable dialect, `ANSI_SQL`;
-3. the first declared SQL dialect, in the document's own order.
+2. `OSSIE_SQL_2026`, the top-level `sql` first, since upstream makes it
+   authoritative over an `OSSIE_SQL_2026` dialect entry;
+3. `ANSI_SQL`;
+4. the first other declared SQL dialect, in the document's own order.
 
-It never falls through to a non-SQL language. DuckDB, Postgres, Redshift and
-ClickHouse have no token in Ossie's enum, so they fall to the portable dialect,
-which is correct and is stated here rather than left to be inferred. Every
+It never falls through to a non-SQL language. DuckDB, Postgres, Redshift,
+ClickHouse and Trino have no Ossie dialect of their own, so they fall to the
+portable forms, which is correct and is stated here rather than left to be
+inferred. Every
 declared dialect is preserved on the element's `vendor_params`, along with the
 datatype, the AI context, and any custom extensions, so nothing the document says
 is dropped and nothing is smuggled into an unrelated field.
@@ -785,7 +866,7 @@ says which of them applies:
 | a computed expression | a column guessed out of an expression makes the PII gate screen the wrong column and report it as evidence |
 | a quoted identifier | an unquoted identifier is folded the way the warehouse folds it while a quoted one is exact, so the two need not name the same column and dex cannot tell which was meant |
 | a query-backed source | Ossie documents a source as `database.schema.table` **or a query** with no portable discriminator, and a query read as a relation would reach the PII gate as physical evidence that does not exist |
-| a field declaring only non-SQL dialects | dex does not read MDX, Tableau or MAQL, so it has nothing to resolve |
+| a field declaring only non-SQL dialects | dex does not read MDX, Tableau, DAX or any other non-SQL token, so it has nothing to resolve |
 
 The relation rule is the connector's own, so the same document links on DuckDB and
 does not on ClickHouse, whose relations are two parts rather than three.
@@ -806,7 +887,10 @@ absence from a field the author left blank:
 - **no metric-to-dataset reference.** Lineage comes only from qualified
   `dataset.field` references that resolve, and **when nothing resolves it is
   empty**: naming every dataset in the semantic model would be the maximal claim
-  dressed as a conservative one.
+  dressed as a conservative one. A dataset-scoped metric (`datasets[].metrics`) is
+  the exception the format itself makes: it belongs to one dataset, is listed as
+  `dataset.metric`, and its lineage is that dataset whenever it names one of the
+  dataset's fields.
 - **no grain vocabulary.** A categorical dimension states `queryable_granularities:
   []`, which is a fact. A time dimension leaves it unset, because Ossie was never
   asked and an empty list there would positively state that no grain is queryable.
@@ -818,7 +902,11 @@ absence from a field the author left blank:
 
 Ossie satisfies none of the project tiers and never becomes the transformation
 project, so this is the only route its declarations have into exploration. An
-Ossie-only repository still contributes all of it:
+Ossie-only repository still contributes all of it. A key and a relationship's
+`from_columns` and `to_columns` name **fields** (upstream's Name Resolution), so
+each member reaches the warehouse through its field's own physical link; a key or
+relationship any of whose fields links no column is opaque as a whole, named in a
+note, and never verified or probed:
 
 - a single-column `primary_key` or `unique_keys` entry becomes a declared unique
   key;
@@ -832,10 +920,13 @@ Ossie-only repository still contributes all of it:
 `explore map --use-project` marks each source relation with the Ossie semantic
 models sitting on it, and rewrites that mark on every read, so a dataset dropped
 from the layer clears rather than leaving a stale claim. `explore profile
---use-project` lets a declared key override the heuristic grain, noting the
-disagreement rather than replacing it silently, and
-`explore relationships --verify` measures a declared composite as one complete
-tuple. A measurement never revises a declared join's confidence: it stays at the
+--use-project` reports a declared `primary_key` as the grain at either arity,
+noting any disagreement with measurement rather than replacing it silently, and
+never reports a `unique_keys` entry as the grain. It also carries `declaration`,
+read from `ai_context.dex`, with no dbt project needed; SLayer and Cube do the same
+from `meta.dex`. Where a dbt model declares the same relation its declaration is
+reported, and `notes` says so. `explore relationships --verify` measures a declared
+composite as one complete tuple. A measurement never revises a declared join's confidence: it stays at the
 1.0 the document asserts, and a probe that finds the parent largely missing is
 reported as a finding instead.
 
@@ -850,6 +941,886 @@ The pin lives in four places and two of them are asserted by an offline test, so
 the procedure is written out once in
 [Apache Ossie compatibility](ossie-compatibility.md#upgrading-the-pin). Follow it
 there rather than from memory; updating the hash alone is not an upgrade.
+
+## SLayer models (`vendor: slayer`)
+
+[SLayer](https://github.com/MotleyAI/slayer) keeps a semantic layer as YAML model
+files validated by pydantic. dex reads the configured model files from the
+repository, with no MetricFlow in the path and with SLayer itself never touching
+the warehouse: no datasource is opened, and SLayer's storage is never opened
+either, because opening it runs layout migrations that move and rename files.
+
+```yaml
+semantic:
+  vendor: slayer
+  slayer:
+    base_dir: semantics/slayer          # SLayer's storage root, in the repository
+    models:
+      - models/warehouse/orders.yaml    # models/<data_source>/<name>.yaml
+      - models/warehouse/customers.yaml
+```
+
+The `[slayer]` extra pins one exact SLayer release (`motley-slayer==1.8.4`), and
+selecting the vendor without it refuses by name with `reason: prerequisite`.
+
+### What a model file is checked against
+
+Each file is read with `yaml.safe_load` and validated by SLayer's own
+`SlayerModel`, so what dex accepts is what the pinned release accepts. On top of
+that, and before any of it reaches a catalog:
+
+- **the format version.** `SlayerModel` migrates an older `version` while parsing
+  and reads a newer one best-effort. dex checks first and refuses anything but the
+  pinned release's current format (15 at 1.8.4), naming both numbers. A file with
+  no `version` is stale, because SLayer's storage reads it as version 1.
+- **the path.** A file has to sit where SLayer keeps it,
+  `models/<data_source>/<name>.yaml`, with its `name` and `data_source` agreeing.
+- **the set.** A model name declared twice refuses every file declaring it, since
+  SLayer resolves joins and references by name. A join to a model the set does not
+  hold, or to a column the target does not declare as a base column, refuses the
+  model declaring it, and that runs to a fixed point.
+- **unknown keys.** `SlayerModel` and every model nested in it ignore a key they
+  do not declare, so a field SLayer does not have validates and does nothing.
+  dex compares every mapping with the fields the pinned release declares at its
+  level (model, column and its `format`, saved measure, aggregation and its
+  `params`, join) and names each other key as `unknown_key`, with what SLayer
+  uses instead where the key is a MetricFlow habit. Reading, this is a warning:
+  SLayer reads the file, so dex does too. Authoring refuses it (below).
+
+Every refusal names the file and the element (`columns['order id'].name`,
+`joins[0].target_model`). One broken file leaves the rest readable: the catalog
+answers for the models that read and carries a note for each that did not, and it
+raises only when none could be read.
+
+### How SLayer maps onto the catalog
+
+dex's catalog is shaped by MetricFlow, and SLayer is shaped differently:
+
+| SLayer | catalog |
+|---|---|
+| `SlayerModel` | a semantic model, on the relation `sql_table` names. A model backed by `sql` or `source_queries`, or a `sql_table` that is not fully qualified for the connector, carries no relation and a note says why |
+| `Column` | a dimension, keyed `model.column`, the reference a SLayer query uses. `time` for `DATE` and `TIMESTAMP`, `categorical` otherwise. The `column` is the physical one behind it, and `None` for an expression or a quoted identifier |
+| `Column` of `type: ARRAY` | a list column (SLayer 1.8). Listed, keyed `model.column`, with `data_type: ARRAY`, its `element_type` and `groupable: false` under `vendor_params`, and in no metric's groupable tokens: SLayer refuses to group on a whole list. Its elements are a second dimension, `model.column.value`, typed from `element_type` (`time` for a `DATE` or `TIMESTAMP` element), groupable by every metric of the model, with the same physical `column`. A list whose `element_type` is `UNKNOWN` (a list of lists or structs) has no `.value` row, since SLayer has no element to reach |
+| saved `ModelMeasure` | a metric of type `formula`, named `model.measure`, with the formula under `composition.expr`, the model's filters under `filter`, and every column of its own model as a groupable token |
+| `Column.filter` | part of a metric's `filter` where every aggregation in its formula reads a column carrying that one filter, since a filtered column is where SLayer puts a predicate meant for one metric. A formula that aggregates filtered and unfiltered columns (a ratio over a filtered side) is narrowed in part only, so the column filter is not the metric's. A formula SLayer's parser could not read reports only the model's filters, with a note |
+| `default_time_dimension` | the model's `agg_time_dimension` and each of its metrics' `time_axis`, resolved the way SLayer resolves it (the declared column, else the model's only date or timestamp column) |
+| `Aggregation` | named in a note: a function a formula applies to a column, not an element that answers a number |
+| `Column.primary_key`, `Column.unique` | declared keys, through the declaration channel |
+| `ModelJoin` | a declared relationship with every ordered pair, through the declaration channel |
+
+What has no home is declared in `unavailable` rather than left empty:
+
+- **no measures and no entities.** A saved measure is a formula with no
+  aggregation of its own, and a column becomes an aggregation input only inside a
+  query, so nothing is a measure in the catalog's sense. SLayer has no entities;
+  its keys and joins reach `explore` through the declaration channel instead.
+- **no label, `model_ref` or primary entity on a semantic model.**
+- **no `input_measures` and no queryable grains on a metric.**
+
+`dimension_scope` is `declarations`: a metric's groupable tokens are its own
+model's columns, and columns reached through a join are not listed, because which
+paths SLayer accepts depends on join arity it resolves at query time.
+
+**What is never read.** A `Column` can carry `sampled`, `sampled_values` and
+`distinct_count`, values and cardinalities SLayer cached from the warehouse. None
+of them reaches the catalog, the declarations, or the fingerprint, since values
+reach agent context only through `explore query`'s firewall. `meta` is not carried
+either.
+
+### Derived from a declared dbt mart
+
+In a repository that keeps dbt for its models and SLayer for its semantics, a
+model declaration (`transform plan` with `declarations`, or `transform declare`) on
+a mart under `transform.marts_paths` derives the SLayer model it states, through
+the same per-vendor hook that derives a MetricFlow semantic model under
+`vendor: dbt`:
+
+- the grain is `primary_key: true` on each grain column, a composite grain
+  included;
+- a `foreign_key` with `references` is a `many_to_one` join to the SLayer model
+  already sitting on the parent's table, and where none does, no join is invented;
+- every declared column is a column, typed from the SQL's casts or the profiled
+  cache, and the first `time` column is the `default_time_dimension`. A list
+  type (DuckDB and Postgres `VARCHAR[]` and `text[]`, BigQuery `ARRAY<STRING>`,
+  Snowflake `ARRAY` or `ARRAY(VARCHAR)`) is `type: ARRAY` with the
+  `element_type` its element names, `UNKNOWN` where the element is not a scalar
+  (a list of lists or structs, a semi-structured Snowflake `ARRAY`). Redshift's
+  `SUPER` is a document, not a list, and is not typed;
+- a declared aggregation is a saved measure `<column>_<agg>` (formula
+  `<column>:<agg>`); a `semi_additive` measure is left to the author, since SLayer's
+  `last` is not a total across entities on the last period;
+- the population and assumptions sit in the model's `meta.dex`, units, NULL rules
+  and additivity in each column's, and the population also closes the model's
+  description as one sentence. It is never a `filters` entry: the mart's SQL
+  already enforces it.
+
+`sql_table` takes the `database.schema` the SLayer models on the project's other
+models share, else the relation the compiled dbt manifest names (with a note,
+since that is whatever target compiled it last), else the bare table name as a
+named limitation. The model is validated by exactly the checks `semantic slayer
+define` runs and read back through the SLayer catalog. Where its path,
+`models/<data_source>/<mart>.yaml`, is already under `semantic.slayer.models`, it is
+stored as a plan of its own on the SLayer layer beside the dbt plan
+(`data.semantic_proposal.plan_id`; apply both); otherwise it is proposed with the
+`dex config set` that adds the path. `semantic slayer define|update|plan` take
+`declarations` too, and there they annotate a model the payload or the layer
+already defines. Nothing opens SLayer storage, a datasource, or a warehouse.
+
+### What SLayer's declarations reach in `explore`
+
+- a sole primary-key column, or a `unique` column, becomes a declared unique key;
+  several primary-key columns become one composite grain in declared order, never
+  also split into single keys;
+- a join becomes a declared relationship at confidence 1.0, written child to
+  parent: the joining model is the child, except where `cardinality` is
+  `one_to_many`. A single-pair join is also a foreign key, except where
+  `cardinality` is `many_to_many`, which says the far side is not a key;
+- `explore map --use-project` marks each relation with the SLayer models on it,
+  and `explore profile|map --use-project` report the primary key as the grain and
+  `meta.dex` as `declaration`.
+
+### Governed `query` and `values`
+
+**SLayer renders, dex executes.** SLayer has a query runtime of its own, but it
+executes through SLayer's datasource connection, which carries credentials dex
+does not read and spends outside the cost guard and the query firewall. So dex
+never calls it. SLayer is handed a query and the model files dex already
+validated, renders the SQL it would run as a dry run (`dry_run=True`), and returns
+before any SQL client exists. That SQL reaches the warehouse only through the same
+spine the local MetricFlow backend uses, so `execution` is `dex`, the full cost
+guard applies, and no cost-guard-unavailable warning is attached. No datasource
+and no SLayer storage is opened, and the storage SLayer renders against refuses
+every write.
+
+`explore semantic query` runs in the local backend's order, because the order is
+the safety contract:
+
+1. **The PII request-gate**, on every grouped column and every column a `--where`
+   clause names. A clause is read with SLayer's own filter grammar, against the
+   model the query is rooted at: a bare column belongs to that model, and a dotted
+   one is walked through the model's declared joins, so a filter on a joined PII
+   column is caught too, including inside an aggregation's argument. A saved
+   measure named in a clause (`revenue > 100`) is read as the columns its formula
+   reads, since that is what SLayer renders in its place. Each column is looked up
+   in the `.dex/` cache through the catalog's physical columns, and a column
+   defined by `sql` through every column that expression reads, with the name
+   heuristic as the floor. A result names each column that only the heuristic
+   screened. A clause dex cannot read is refused rather than screened by half.
+   A list column's elements (`tags.value`, grouped or filtered) are screened as
+   the list column they read: the profile's flag on it, its confidence and any
+   `pii_overrides` entry decide, the heuristic floor reads the list column's
+   name, and a refusal names `model.tags.value`, never the element model SLayer
+   resolves it to. `explore profile` flags a list from its element's type, so
+   `email VARCHAR[]` and BigQuery's repeated `ARRAY<STRING>` are flagged as a
+   string column of that name would be. A saved measure that answers with a column's
+   values rather than a number about it (`min`, `max`, `first`, `last`, `median`,
+   `percentile`, `collect`, or the model's own custom aggregation) has the columns it aggregates screened
+   as grouped columns, so `collect(email.value)` is refused where grouping by
+   `email.value` would be; a formula dex cannot read refuses the query.
+2. **The grain check**, then **translation** into a SLayer query, which refuses
+   whatever this release does not map (below).
+3. **A dry-run render**, in the dialect of dex's own connector. A SLayer resolution
+   error is redacted and reported as `could not resolve the metric query`, as
+   MetricFlow's is.
+4. **The governed spine**: SELECT-only, the relation pre-check against the
+   connection's own inventory (a relation the connection lacks is refused before
+   spend, with a hint to correct the model's `sql_table`), the cost handshake,
+   dex's connector, and the columnar cap.
+
+What a query can say, in this release:
+
+- **A metric is a saved measure**, named `model.measure`. Every metric in one query
+  sits on the same model, because a SLayer query is rooted at one model and
+  choosing a root for metrics on several is a modelling decision dex will not make
+  for the caller. An ad-hoc formula (`sum(amount)`) is refused: SLayer would accept
+  it, but it is a definition written at query time that the layer never reviewed.
+- **`--group-by` takes the root model's own columns**, `model.column`, which is what
+  the catalog reports as groupable (`dimension_scope: declarations`). A column on a
+  joined model is refused by name, even where the layer declares the join.
+- **A list column groups by its elements**, `model.column.value` (SLayer 1.8's
+  `type: ARRAY`): one row per element, NULL elements left out. dex sends the
+  query with SLayer's `to_many_handling: associate`, so each element row counts
+  the parents holding that element once, and a result note says the rows overlap
+  and do not sum to the metric's total. SLayer's default, `broadcast`, would
+  repeat the metric's whole total on every element row. A parent with an empty
+  or NULL list is in no row. Grouping by the whole list (`model.column`), or
+  reading its values, is refused before anything renders, naming the `.value`
+  token. Redshift has no native lists, so there a list column in a grouping, a
+  filter or `values` is refused by name.
+- **`--grain` buckets the model's `default_time_dimension`** at one of SLayer's
+  built-in granularities: `second`, `minute`, `hour`, `day`, `week`,
+  `week_sunday`, `month`, `quarter`, `year`. A datasource's custom grain is not
+  available, since dex reads no datasource, and a model with no time dimension
+  refuses `--grain`. Grouping by the time column as well folds it into the bucket.
+- **`--where` is SLayer's filter syntax**, passed to SLayer verbatim once the gate
+  has read it. A clause carrying `{variable}` syntax is refused, because SLayer
+  fills a placeholder from the model's declared defaults after the gate has
+  screened the clause; write the value in. List membership reads like any
+  other clause: `contains(tags, 'dbt')`, `contains_any(tags, ['dbt', 'sql'])`,
+  `contains_all(tags, ['dbt', 'sql'])` and `tags.value = 'dbt'` are screened as
+  the `tags` column and run.
+- **`--order-by`** (`-token` for descending) names one of the query's own metrics or
+  grouped columns. Anything else would reach a column the gate never screened.
+- **Result columns are named `model.column`** on every connector. BigQuery rejects
+  a dotted output column, so the statement emits `orders___status` there and dex
+  renames it on the way back. Redshift folds a quoted name to lowercase unless
+  `enable_case_sensitive_identifier` is on, so a model spelt `Orders.Status`
+  comes back as `orders.status` and dex restores the model's spelling; two result
+  columns that differ only in case are refused there, since the rows could not
+  tell them apart.
+- **A week starts on the day its grain names.** `week` is Monday-based and
+  `week_sunday` Sunday-based on every connector. Snowflake's own week truncation
+  follows the account's `WEEK_START`, so dex rewrites it to a Monday computed with
+  `DAYOFWEEKISO`, which ignores that setting.
+
+`explore semantic values` runs the same spine behind a different front. The token
+is resolved against the catalog first, so an unknown dimension, or an unknown
+scoping metric, is refused by name. The values gate then refuses a PII-flagged
+dimension before anything renders. The render is a dimension-only query (one
+column, no measure, `distinct_dimension_values`), rooted at the dimension's own
+model, so `scoped_to` is empty and the model's own filters still apply: the domain
+is the column's values among the rows the model keeps. `--metric` roots it at that
+metric's model instead, the dimension must be one the metric groups by, and
+`scoped_to` names the metric. A grain suffix (`orders.ordered_at__month`) buckets a
+time dimension and is refused on a categorical one. A list's elements are a
+dimension of their own (`posts.tags.value`, `posts.posted_on.value__month`), and
+the whole list is refused, naming that token. There is no escalation to a
+metric: a SLayer dimension is a column of its own model, so the unscoped form
+always answers. SLayer's own value profiling (`update_column_sampled`, the samples
+it caches in a model file) is never reached.
+
+**Which connectors.** A connector joins only once a golden of the SQL SLayer renders
+for it has been read for that dialect:
+
+| connector | |
+|---|---|
+| DuckDB, BigQuery, Snowflake, Postgres, Redshift | supported |
+| Databricks | refused: SLayer buckets a timestamp with Spark's `TRUNC`, which answers NULL below a week, and (with a sqlglot before 30.34) renders a median with `PERCENTILE_APPROX`; both run and return wrong numbers |
+| ClickHouse | refused: SLayer probes the server through a live client while preparing a correlated semi-join, which a dry run would not survive |
+| Trino | refused: SLayer has a Trino dialect, but no golden of its rendered SQL has been read yet |
+
+Any other connector is refused too, rather than rendered in SLayer's Postgres
+fallback, because that SQL would run and the numbers would be wrong. `--api` is
+refused, since dex reads no hosted SLayer.
+
+Not in this release: a dimension reached through a join, an ad-hoc formula, and
+SLayer's row-level policy.
+
+### What `maintain` makes of the layer
+
+`maintain snapshot` fingerprints each model (excluding the values SLayer caches,
+so a re-profile is not a definition change), each saved measure, each declared
+key, and each join with its full ordered pairs and its declared `cardinality`.
+No `maintain` command opens a SLayer datasource or SLayer storage: every axis
+reads the model files and the metadata dex captured through its own connection.
+
+- **Semantic.** The layer-neutral detection runs on the fingerprint unchanged: a
+  definition added, removed or changed, and a dimension, key or join naming a
+  column that is gone. The fingerprint also records the vendor, the SLayer
+  release and the model format version. A content hash is a hash of what the
+  pinned release made of a file, so an upgrade changes every hash without anyone
+  editing one: a release or format change is reported once, as
+  `semantic_format_changed`, and definitions are not compared by content until
+  `maintain snapshot` baselines the new format. Added and removed definitions
+  are still reported. A move from another vendor is `semantic_vendor_changed`,
+  and no definition is compared across it.
+- **Grain.** Every declared key, from `primary_key` (a composite one measured
+  whole) and `unique`, is checked for uniqueness on the model's table, and a
+  failure is `declared_grain_not_unique`. Each join's declared `cardinality` is
+  measured too: `many_to_one` says the target's join columns are unique,
+  `one_to_one` says both sides' are, and a side that is not is
+  `join_cardinality_exceeded`, because every row on the other side can then
+  match several and anything aggregated across the join is counted more than
+  once. A `one_to_many` join is read the other way round. A join declaring no
+  cardinality is named in `warnings` as unchecked, never passed silently.
+  Each join's orphans are measured as well. A join the baseline measured is
+  compared with its earlier fraction (`join_orphans_increased`); one declared
+  since, or already over the bound when the baseline was pinned, is held to a
+  20% orphan bound (`declared_join_orphans`). A `many_to_many` join states no
+  containment, so it is held to no bound.
+- **Schema.** SLayer's `validate-models` compares each `sql_table` model with the
+  live schema through SLayer's own datasource connection, which carries
+  credentials dex does not read. dex runs the same comparison instead, through
+  SLayer's pure entry points (`diff_sql_table_model`, `compute_datasource_drops`),
+  on the columns and types dex's own metadata reports. A declared column the
+  table no longer has is `declared_column_missing`; one whose declared type is in
+  another of SLayer's buckets (number, string, boolean, temporal, and a list,
+  `ARRAY`) than the warehouse's is `declared_type_conflict`; a model whose table was in the
+  baseline and is gone is `declared_relation_missing`; and a model that loses a
+  join, measure or filter only because another drop cascaded into it is
+  `declared_dependency_dropped`. Each of those carries the model's whole removal
+  as SLayer computes it, except `declared_type_conflict`: SLayer reports a retype
+  through `retype_findings` and removes nothing, so that finding carries SLayer's
+  remedy (`remedy_kind` and `remedy`, such as "set the column's type to TEXT")
+  and reconcile proposes it as advisory rather than cutting the column. The
+  remedy alone can leave a broken metric (a measure summing a column that is
+  now TEXT), so the finding also lists `breaks_measures`, each saved measure the
+  proposed type cannot aggregate, and the remedy says they have to go or change;
+  `semantic slayer update` refuses the type change while one remains. A
+  column the warehouse now holds as a list (`VARCHAR[]`, `ARRAY<STRING>`, a
+  Snowflake `ARRAY`) is SLayer's re-ingest case, `remedy_kind: reingest`, and the
+  finding also carries the `element_type` the warehouse names; a list counts
+  only, so a measure summing or distinct-counting it is in `breaks_measures`. The
+  element type itself is not compared: a list of text that became a list of
+  integers is not a finding, as it is not in SLayer. A warehouse type dex cannot
+  place in a bucket is never
+  reported as a conflict, a column matches case-insensitively when exactly one
+  does, and a model backed by `sql` or `source_queries` is named as not compared,
+  because SLayer checks those by running the query.
+- **Reconcile.** `maintain reconcile` turns those removals into edits of the
+  model files and stores them as a plan of their own, through the `semantic
+  slayer update` route and its validation, reported as `data.semantic_plan_id`
+  beside any dbt plan. Each removed entry is cut out by the lines it occupies, so
+  comments and formatting survive and the diff shows the removal alone; an entry
+  that cannot be cut that way (a flow-style list) leaves the proposal advisory
+  rather than reformatting the file. A model whose table is gone is never
+  removed: deleting the file is advisory, because a vanished table is as often a
+  rename as a retirement. A type conflict is advisory and cuts nothing: it names
+  SLayer's remedy (change the declared type with `semantic slayer update`), or
+  restoring the warehouse type if the change was not intended. For a column that
+  became a list, SLayer's remedy is `slayer ingest`, which would rewrite a file
+  dex owns, so the proposal states the declaration it leads to instead
+  (`type: ARRAY` with its `element_type`, grouped by `column.value`) and names
+  the measures to remove.
+
+### Authoring SLayer models
+
+The repository's SLayer model files are the source of truth, and dex writes them
+through plan and apply like every other edit. They are not generated from dbt with
+`slayer import-dbt`, which is one-way and turns dbt references into bare model
+names, losing custom schemas and aliases.
+
+Use `semantic slayer define|update|plan <intent> --edits-file <path|->`. Each edit
+is one whole model file, and `kind` may be omitted because the command implies
+`semantic_document`. A path is written exactly as `semantic.slayer.models` lists
+it, relative to `semantic.slayer.base_dir`:
+
+```json
+{"edits": [{"path": "models/warehouse/orders.yaml", "content": "..."}]}
+```
+
+The write surface is that list and nothing else. A datasource file (it carries
+connection credentials), `priority.yaml`, SLayer's search index and memories, a
+model file nobody configured, and a path outside the storage root are refused, as
+is a configured model symlinked anywhere but the storage root's `models/`. To add
+a model, add its path to `semantic.slayer.models` first (`dex config set`), then
+`define` it: a configured file may be absent until then.
+
+dex overlays the edits on the other configured models and validates the whole set
+they would leave before storing anything, with no warehouse connection and without
+opening SLayer's storage:
+
+- every model parses as the pinned release's current `SlayerModel`. An authored
+  file must carry the current `version`; a lower one is refused, naming the
+  version dex expects, because SLayer would rewrite the file on its next save;
+- names are unique, and each file sits at `models/<data_source>/<name>.yaml`
+  agreeing with the model inside;
+- every join's `target_model` is in the set, and every join pair names a column
+  both sides have;
+- an edited model's `default_time_dimension` names one of its columns (the reader
+  only warns about this; a model dex is about to write is held to more);
+- an edited model carries no key the pinned release does not declare at its
+  level. The reader only warns about one too, and the refusal names the file,
+  the element (`measures['revenue'].agg`) and the release, since SLayer would
+  ignore the key and dex would be writing one that does nothing;
+- an edited model's saved measures parse with SLayer's own formula parser, with
+  sibling measures available by bare name. SLayer checks scalar calls inside a
+  formula with sqlglot, so without the `[sql]` extra this check is skipped and a
+  note says so;
+- an edited model's saved measures aggregate each column with an aggregation
+  SLayer allows on it: a sole primary key only counts, takes `min`/`max` or
+  collects; a column's `allowed_aggregations` is a whitelist; otherwise the
+  column's type decides (TEXT, DATE and TIMESTAMP have no `sum` or `avg`). SLayer
+  applies this rule only when it binds a query, so without the check
+  `amount:sum` over a TEXT column would validate, be listed and fail every query.
+  A model's own custom aggregation is exempt, as it is in SLayer. A file dex did
+  not author still reads, and the catalog's notes name the measure
+  (`aggregation_not_applicable`).
+
+Every refusal names the file and the element. `define` refuses a model that
+exists, `update` one that does not, and `plan` reports both under `defined` and
+`updated`. These commands remove no model and no file.
+
+`transform apply` re-hashes every target, validates the set again, and writes the
+authored bytes exactly (comments, key order and line endings included), all files
+or none. **dex owns the configured model files.** SLayer's own tooling rewrites
+model files it saves (`slayer serve`, `slayer ingest`,
+`slayer validate-models --persist-cardinality`, a storage migration on open), and
+a file rewritten after planning no longer matches the plan's pin. The apply
+refuses, and the conflict says SLayer's storage is the likely author and that the
+plan has to be remade with `semantic slayer plan`; `--confirm` overwrites the
+change deliberately instead. Keep SLayer tooling from writing the files dex owns.
+
+Not in this release: propagating a rename or a removal, and grounding authored
+models against the warehouse or the exploration cache. Both stay dbt-only.
+
+## Cube models (`vendor: cube`)
+
+[Cube](https://github.com/cube-js/cube) keeps a semantic layer as cubes and views
+in YAML (or JavaScript) model files. Dex reads the configured plain-YAML files
+from the repository statically, validated by its own port of Cube's model rules.
+It needs no Node runtime, no Cube server and no `cube_dbt`, and reading the layer
+opens no warehouse connection and writes no file.
+
+```yaml
+semantic:
+  vendor: cube
+  cube:
+    files:                       # exact paths, relative to the repository root
+      - model/cubes/orders.yml
+      - model/cubes/customers.yml
+      - model/views/sales.yml
+    data_source: default         # the Cube data source dex is connected to
+    url: http://localhost:4000/cubejs-api   # the Cube server dex asks; never a credential
+```
+
+Cube has two deployments, and on each of them `--local` and `--api` choose who
+executes, leaving the deployment alone:
+
+| | `--local` (`execution: dex`) | `--api` (`execution: vendor`) |
+|---|---|---|
+| `deployment: local` (a Cube Core you run) | the default: Core renders over `/v1/sql`, Dex executes | Core executes over `/v1/load` |
+| `deployment: cube_cloud` (the same files on Cube Cloud) | Cloud renders, Dex executes, held to the files | the default: Cloud executes, catalog from Cloud's `/v1/meta` |
+
+`files` is an exact allowlist, like `semantic.ossie.files`: no globs, no absolute
+paths, no `..`, no duplicates. `.yml`, `.yaml` and `.js` are accepted;
+`globals.py`, `cube.py` and `cube.js` configure a Cube deployment rather than
+declare a model, and are refused by name. `url` may carry no user, password,
+query string or fragment, since the file is committed. `url` is read by
+`explore semantic`: it defaults to `http://localhost:4000/cubejs-api` under
+`deployment: local` and has no default under `cube_cloud`, and `DEX_CUBE_URL` in
+the environment beats it. To run a Cube Core for Dex locally,
+`scripts/setup_cube_dev.sh --db <type>` starts a render-only one (it holds no
+warehouse credential) and `--execute` an executing one for `--api`. The `[cube]` extra is the
+dialect engine (`exmergo-dex-core[sql]`), which every connector extra already
+carries; selecting the vendor without it refuses by name with
+`reason: prerequisite`.
+
+In short:
+
+- **Plain YAML is read, nothing else is guessed.** A `.js` file, a YAML file
+  carrying Jinja and a cube or view using `extends` are compiled-only: named in
+  the catalog's `notes` and `compiled_only`, never translated.
+- **Each file is validated** by Dex's own port of Cube's model rules, and every
+  refusal names the file and the element.
+- **Cubes and views are semantic models.** Dimensions are keyed `cube.member`,
+  aggregating measures are measures and metrics, calculated measures are `ratio`
+  or `derived` metrics, and `primary_key` and joins reach `explore` through the
+  declaration channel at confidence 1.0. Cube has no entities, declared in
+  `unavailable`.
+- **`query` and `values`: Cube renders, Dex executes.** Dex asks the Cube server
+  at `url` to render the query over `/v1/sql` and runs the SQL through its own
+  connector under the PII gate and the cost guard, `execution: dex`. Before
+  rendering it holds every member the query names to the server's `/v1/meta`,
+  and refuses a server serving a different model, a plan read from a
+  pre-aggregation, more than one statement, or SQL rendered for another
+  warehouse. Members are `cube.member`; a time grouping names its dimension with
+  the grain suffix (`orders.ordered_at__month`); `--where` is Cube's JSON filter.
+  The token is minted from `CUBEJS_API_SECRET` (environment only); a host other
+  than loopback needs `DEX_CUBE_ALLOWED_HOSTS`. DuckDB, Postgres, BigQuery,
+  Snowflake, Redshift, ClickHouse and Trino; needs `[cube]` and `[semantic-api]`. In full:
+  [Querying: Cube renders, Dex executes](cube-compatibility.md#querying-cube-renders-dex-executes).
+- **`--api`: Cube executes** over `/v1/load`, on any warehouse Cube supports,
+  `execution: vendor`. The PII gate still runs before anything is sent (the
+  model's own `meta: {pii: true}`, the profiled column behind the member, the
+  name heuristic), a Core is still held to the files, and every result carries
+  a `cost guard unavailable` warning, since Cube has no API that prices a query.
+- **Cube Cloud** (`deployment: cube_cloud`): Cube Cloud executes by default and
+  the catalog is the deployment's compiled `/v1/meta`, which answers JS, Jinja
+  and `extends` but names no relation, and every result says it was not checked
+  against the files; `--local` has Cloud render and Dex execute, held to the
+  files. The token is `CUBE_API_TOKEN` (or a host-supplied `SemanticSource`),
+  sent only to `*.cubecloudapp.dev` / `*.cubecloud.dev` or a host named in
+  `DEX_CUBE_ALLOWED_HOSTS`. In full:
+  [Cube Cloud](cube-compatibility.md#cube-cloud-deployment-cube_cloud).
+- **`semantic cube define|update|plan` authors the files** through plan/apply,
+  whole plain-YAML files written byte-for-byte, validated as one prospective set
+  by the same rules the reader runs, with a key Cube does not declare refused in
+  a file the plan writes. JS models, `globals.py`, `cube.py`/`cube.js` and
+  compiled-only files are refused by name. Declarations annotate a cube, rewriting
+  only its own entry in its file.
+- **A declared dbt mart derives a cube** of its own, `<dir>/<mart>.yml`:
+  `primary_key` on the grain dimensions, every other role a dimension, declared
+  aggregations as measures named after the column, `many_to_one` joins from
+  foreign keys to the cube on the parent's table, and the population as
+  `meta.dex` plus one sentence in the description, never a filter or a segment.
+  It is stored as a plan of its own beside the dbt plan where its path is already
+  in `semantic.cube.files`, and proposed with the `dex config set` that adds it
+  otherwise.
+
+- **Every `maintain` axis runs on the layer**, beside a dbt project or with
+  none, without a Cube server: compiled-only definitions recorded by their
+  content and never reported clean, `primary_key`s and each join's
+  `relationship` measured on the grain axis, categorical dimensions re-counted,
+  members' columns and types held to Dex's metadata on the schema axis, and the
+  removals planned through `semantic cube update` under `data.semantic_plan_id`.
+
+What Dex accepts, checks, maps and declines to claim, rule by rule, is in
+[Cube compatibility](cube-compatibility.md).
+
+## Databricks Metric Views (`vendor: databricks`)
+
+Databricks Unity Catalog [Metric Views](https://docs.databricks.com/aws/en/uc-semantics/metric-views/yaml-reference)
+define a semantic layer as YAML: a source, nested joins, fields (dimensions) and
+measures. Dex reads the configured Metric View YAML files from the repository
+statically, validated by its own port of the YAML 1.1 rules, with the catalog
+mapping ported from the `databricks` spoke of apache/ossie-converters. Reading the
+layer opens no Databricks connection, never deploys anything, and writes no file.
+To read the Metric Views deployed in Unity Catalog with no file at all, set
+`semantic.deployment: databricks_workspace` (see
+[Reading Unity Catalog alone](#reading-unity-catalog-alone-deployment-databricks_workspace)).
+
+```yaml
+semantic:
+  vendor: databricks
+  databricks:
+    files:                       # exact paths, relative to the repository root
+      - semantic/views/orders.yaml
+      - semantic/views/customers.yaml
+```
+
+- **The file is the YAML body.** Each file is the document `CREATE VIEW ... WITH
+  METRICS LANGUAGE YAML AS $$ ... $$` holds, and the view is named after the
+  file's stem. A `.sql` file is refused by name, as are two files with one stem.
+- **`files` is an exact allowlist**, like `semantic.ossie.files`: no globs, no
+  absolute paths, no `..`, no duplicates; `.yaml` or `.yml`.
+- **The `[metric-views]` extra** is the dialect engine (`exmergo-dex-core[sql]`),
+  which every connector extra carries; without it, selecting the vendor refuses by
+  name with `reason: prerequisite`. `databricks:` at the top level of the file is
+  the warehouse connector's target, a different section.
+- **Version `1.1` only.** Any other version refuses the view, naming the re-save
+  that upgrades it.
+- **A view is a semantic model** on its source. Fields are dimensions keyed
+  `view.field`. A measure that is one aggregate is a measure and a `simple` metric;
+  `MEASURE(a) / MEASURE(b)` is a `ratio`, anything else is `derived`. Joins are
+  declared relationships with their key pairs and arity, and `rely.at_most_one_match`
+  is a declared unique key on the joined table. All of them reach exploration
+  with `--use-project` at confidence 1.0. Entities, time grains, `parameters`,
+  `materialization`, window and `partition` measures and wildcards are declared or
+  named rather than invented.
+- **`query` and `values` run governed on the Databricks connector** (#1362):
+  `SELECT ... MEASURE(<measure>) ... FROM <deployed view> GROUP BY ALL`, rendered
+  by dex, found by the file's stem with a warehouse-free Unity Catalog listing,
+  priced from the base tables the request reaches, and executed through dex's
+  connector under `STATEMENT_TIMEOUT`. `values` runs the PII gate first.
+- **The deployment is held to the file** (#1363). Before a governed query is
+  priced, the deployed view is read back from Unity Catalog (`tables.get`, whose
+  `view_definition` holds the YAML body; no warehouse) and validated as a file
+  is, so another spec version refuses it. Everything the query relies on is
+  compared: the `source` and `filter`, each member and every member it reads,
+  a grained field's `format`, and every join those reach with `on`/`using` and
+  `rely.at_most_one_match`. Expressions compare as parsed SQL with identifiers
+  folded, so reserialization and case are not differences. A difference refuses,
+  naming the member and the field.
+- **`list --deployed` reads the views deployed from the files**, explicitly: a
+  plain `list` never contacts Databricks. The catalog says `source: deployed`,
+  and `coverage` names, per view, where it is deployed and whether it was read
+  `full`, `limited` (elements the reader refused in the read-back) or `refused`
+  (not deployed, ambiguous, refused to this identity, browsable without its
+  definition, or not valid), so a partial read is never presented as the layer.
+- **The repository against the deployment is not drift.** As for Snowflake
+  below, `maintain` compares the files with the baseline it accepted, never with
+  the workspace; a deployed view that differs from its file is reported where it
+  is used (the query refuses), not as a drift finding.
+- **`maintain` reads the fingerprint**: definition drift on `maintain semantic`
+  (a view re-saved in another spec version is `semantic_format_changed`), and
+  each `rely` key and join arity measured by `maintain grain`. `maintain schema`
+  holds each view's fields, measures, `filter`, joins and query sources to the
+  warehouse metadata (the four `declared_*` codes, naming the view, the element
+  and the column), and `maintain reconcile` cuts the removals out of the view
+  files through `semantic databricks update` (#1259).
+- **The Ossie bridge** (#1260): `semantic databricks ... --from-ossie <file>`
+  proposes a view from an Ossie document, and
+  `semantic ossie ... --from-metric-view <file>` proposes an Ossie document from
+  a view. Both go
+  through Dex's port of the converter, held to its fixtures, with every lossy
+  element named in `data.bridge`. See
+  [The Ossie bridge](databricks-metric-views-compatibility.md#the-ossie-bridge).
+- **Authoring is `semantic databricks define|update|plan`** (#1258): whole files
+  on `semantic.databricks.files`, validated by the same port with an unknown key
+  and `fields` beside `dimensions` refused on write, stored as a plan and written
+  by `transform apply`. A declared dbt mart derives a Metric View (its population
+  carried as the comment's last sentence, never as a `filter`), and a
+  `declarations` payload annotates an existing view. Nothing is deployed.
+
+### Reading Unity Catalog alone (`deployment: databricks_workspace`)
+
+`semantic.deployment: databricks_workspace` (#1364) reads the catalog from Unity
+Catalog, with no repository file: every Metric View the source allowlist's scopes
+hold, listed with `tables.list` per scope and read back with `tables.get` (its
+`view_definition`), each read-back validated by the reader that reads a file.
+Both are REST metadata reads that wake no SQL warehouse. It is the Databricks
+counterpart of `snowflake_account` (below), and like it is read by `explore` only:
+`explore semantic list`, `values` and `query`, and `explore relationships` and
+`explore map` with `--use-hosted-semantic-layer`, which folds the views' joins
+and `rely` keys in on the tables they join.
+
+```yaml
+connector: databricks
+databricks:
+  warehouse: <warehouse id>
+  catalogs: [analytics.metrics, analytics.marts]  # the views, and their source tables
+semantic:
+  vendor: databricks
+  deployment: databricks_workspace   # opt-in only; never a fallback for empty files
+```
+
+The two differences from dbt Cloud are `snowflake_account`'s, and each is stated
+on every result:
+
+1. **Execution stays with Dex.** Dex renders `SELECT ... MEASURE(...) FROM <view>
+   GROUP BY ALL` and runs it through its own Databricks connector: the result says
+   `execution: dex`, and the cost guard (priced from the base tables the request
+   reaches), the source allowlist (a base table outside it is refused, not
+   under-priced) and the PII gate apply unchanged. Only the catalog source
+   changes.
+2. **There is no reviewed definition to hold the deployment to.** Under `local` a
+   governed query answers with the repository's definition or not at all. Here
+   Unity Catalog is the source of truth. Every `list`, `values` and `query` result
+   carries a warning that its definitions were read from Unity Catalog and not
+   checked against a reviewed file, and says so structurally (`source: account`
+   on the catalog, `definition_source: account` on a query or values result: the
+   value `snowflake_account` uses too, so a host checks one value whatever the
+   vendor).
+
+What else differs from `local`:
+
+- **Each view is named by its Unity Catalog name**, which Unity Catalog stores
+  lower-cased; tokens are `<view>.<field>` and `<view>.<measure>`, matched
+  ignoring case.
+- **Files are optional, and a file is never silently passed over.** Configured
+  `semantic.databricks.files` keep serving `maintain`, `transform`,
+  `--use-project` and `--local`, which switches one command back to the files and
+  holds the deployment to them (#1363). A deployed view a configured file
+  describes (by its stem) carries `repository_file` in `coverage`, and a note on
+  each query or values result says it was not checked against that file.
+- **`coverage`** names every view the listing found: `full`; `limited` where the
+  reader refused elements of the read-back (named, and absent from the catalog);
+  or `refused` (the read-back was refused to this identity, the view is browsable
+  without its definition, it did not validate, another spec version included, or
+  the name is held in two allowlisted scopes, naming both and `--scope`). An
+  empty scope is an empty catalog that says so.
+- **The PII gate runs after the free read-back.** A token can only be resolved
+  against the deployed definitions, so a refused `values` or `query` has made the
+  two REST reads and opened no SQL session. `query` and `values` read back only
+  the view their tokens name.
+- **`maintain` and `transform` read no workspace layer**, as with dbt Cloud. With
+  no file configured, each says so rather than reporting a clean layer, and
+  `semantic databricks define|update|plan` refuses a path no file configures.
+- **`--deployed` changes nothing** (the catalog already is the deployed one),
+  and `--api` is refused: there is no vendor execution to switch to.
+- **The extras are `[metric-views]` and `[databricks]`**; the shipped wrapper
+  takes both from the config.
+
+What Dex accepts, checks, maps and declines to claim, rule by rule, is in
+[Databricks Metric View compatibility](databricks-metric-views-compatibility.md).
+
+## Snowflake Semantic Views (`vendor: snowflake`)
+
+Snowflake [Semantic Views](https://docs.snowflake.com/en/user-guide/views-semantic/overview)
+define a semantic layer as YAML: logical tables on base tables, with primary and
+unique keys, dimensions, time dimensions, facts and metrics, plus relationships
+and view-level metrics. Dex reads the configured Semantic View YAML files from the
+repository statically, validated by its own port of Snowflake's specification and
+validation rules, qualified against Snowflake's own `verify_only` check. Reading
+the layer opens no Snowflake connection, never deploys anything, and writes no
+file; a governed `query` or `values`, and `list --deployed`, read the views
+deployed from those files through the Snowflake connector. To read the account's
+views with no file at all, set `semantic.deployment: snowflake_account` (see
+[Reading the account alone](#reading-the-account-alone-deployment-snowflake_account)).
+
+```yaml
+semantic:
+  vendor: snowflake
+  snowflake:
+    files:                       # exact paths, relative to the repository root
+      - semantic/views/sales.yaml
+```
+
+- **The file is the YAML document** `SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML` takes
+  and `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW` returns, so a repository file and a
+  deployed view compare like for like. The view is named by its `name`; a file
+  stem that disagrees warns. A `.sql` file (`CREATE SEMANTIC VIEW`) and a legacy
+  Cortex Analyst semantic model are refused by name.
+- **`files` is an exact allowlist**, like `semantic.ossie.files`: no globs, no
+  absolute paths, no `..`, no duplicates; `.yaml` or `.yml`.
+- **The `[semantic-views]` extra** is the dialect engine (`exmergo-dex-core[sql]`),
+  which every connector extra carries; without it, selecting the vendor refuses by
+  name with `reason: prerequisite`. `snowflake:` at the top level of the file is
+  the warehouse connector's target, a different section.
+- **Every name carries its view.** A logical table is the semantic model
+  `view.table`, a member `view.table.member`, a view-level metric `view.metric`.
+  Inside the view, the name is the one `SEMANTIC_VIEW(...)` takes.
+- **Entities are mapped.** A single-column primary key is a primary entity, and a
+  relationship referencing it a foreign declaration. Every primary and unique
+  key, composite ones included, and every key-equality relationship with its
+  arity, reaches exploration with `--use-project` at confidence 1.0.
+- **Facts are dimension rows that never group**: `vendor_params.kind: fact`,
+  `groupable: false`. A metric that is one aggregate is a measure and a `simple`
+  metric, one metric over another a `ratio`, anything else `derived`.
+  `sample_values` are counted and never surfaced. Window metrics, `NON ADDITIVE
+  BY`, ASOF and range relationships, LOD, filters, `variables` and the Cortex
+  Analyst keys are carried and named rather than modelled.
+- **`query` and `values` are governed, Dex renders and Snowflake executes**
+  (#1290). Dex renders `SELECT * FROM SEMANTIC_VIEW(<deployed view> DIMENSIONS
+  ... METRICS ... [WHERE ...])` from the catalog and runs it through its own
+  Snowflake connector under the cost guard (`execution: dex`); every other
+  connector is refused by name. Tokens are the catalog's (`sales.orders.revenue`,
+  `sales.revenue_per_customer`), and every token of one query names one view.
+  The order is the safety contract:
+  1. translation, with every refusal a request earns on its own: facts beside
+     metrics, facts beside dimensions (Snowflake's 2026_07 behaviour change, in
+     force on the dogfood account: "Querying FACTS with DIMENSIONS in a semantic
+     view is not supported"), a private member, a window, level-of-detail or `using_relationships` member,
+     a view declaring `variables`, a dimension the metric's table does not reach
+     many-to-one (Snowflake's own `Invalid dimension specified`), a grain on a
+     dimension that is not temporal, a bare `--grain` (there is no
+     `metric_time`), and a `--where` naming a metric or a private member;
+  2. the PII request-gate, through the catalog's lineage, on every grouped
+     member, every member `--where` names, the dimension a grain buckets, and
+     every input of a metric that returns one of its values (`MAX`, `MIN`,
+     `ANY_VALUE`, `LISTAGG`, ...);
+  3. the deployed view, located with a warehouse-free `SHOW SEMANTIC VIEWS` over the
+     source allowlist (a view defined only in the repository is refused, since
+     Dex never deploys one; one name in two allowlisted schemas is refused,
+     and `--scope` narrows it) and read back with
+     `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW`, which Snowflake answers from its
+     cloud-services layer without resuming a warehouse. Every member the query
+     names, every metric they read, and the base tables, keys and relationships
+     of the tables they reach are held to the repository's file: kind,
+     expression, access modifier, `non_additive_dimensions` and
+     `using_relationships`. A difference refuses the query before it runs,
+     naming the member and the field. What Snowflake does on the way back
+     (upper-cased names, `access_modifier` written out, a re-inferred
+     `data_type`, empty `synonyms` and `description`) is not a difference;
+  4. the render, against the deployed view's own name, as text: sqlglot parses
+     the clause but would move `METRICS` ahead of `DIMENSIONS` if it wrote it;
+  5. the governed spine: SELECT-only, the relation pre-check, the cost
+     handshake, Dex's connector, the columnar cap. Snowflake keeps no bytes for
+     a semantic view, so the statement is priced from the base tables the
+     rendered members reach, and a query reaching a base table outside the
+     source allowlist (or a narrowed `--scope`) is refused by name rather than
+     quoted as nothing.
+
+  A grain-suffixed token (`sales.orders.order_date__month`) renders as
+  `DATE_TRUNC('month', orders.order_date)`, at `second` through `year`.
+  `--where` is a Snowflake predicate over `view.table.member` or `table.member`
+  dimensions and facts, with no subquery, aggregate, window or placeholder, and
+  a clause Dex cannot read is refused rather than screened by half. A query of
+  facts alone names no metric: `query --group-by sales.orders.total_price`.
+  `--order-by` takes the query's own tokens (`-` for descending). `values`
+  renders a `DIMENSIONS`-only clause, or one carrying `--metric`, which
+  `scoped_to` names; a fact has no values to list. Window metrics, `variables`,
+  LOD, `using_relationships`, the standard-SQL form (`AGG(metric) FROM sv`),
+  Cortex Analyst and a query spanning views are not rendered in this release.
+- **`list --deployed` reads the views deployed from the files** instead of the
+  files, explicitly: a plain `list` never contacts Snowflake. Each configured
+  view is located and read back the same way; the catalog says `source:
+  deployed`, and `coverage` names, per view, where it is deployed and whether it
+  was read `full`, `limited` (a member the repository makes private and this
+  role could not read back) or `refused` (not deployed, ambiguous, or unreadable
+  by this role), so a partial read is never presented as the layer. A name the
+  repository also has keeps the repository's spelling. On the dogfood account a
+  role holding only SELECT on the view read every private member back, so
+  `limited` guards a behaviour Snowflake does not show today.
+- **The repository against the deployment is not drift.** `maintain` compares
+  the repository's files with the baseline it accepted, never with the account.
+  The deployed comparison is the query's precondition (it refuses), and
+  `list --deployed` is how to look at the account's copy; neither writes a
+  baseline, and a deployed view that differs from its file is reported where it
+  is used, not as a drift finding.
+- **`maintain` reads the fingerprint**: definition drift on `maintain semantic`
+  (a changed primary key is `declaration_changed` on `grain`), and each key and
+  relationship arity measured by `maintain grain`, worded as the view's claim.
+  A view read back from Snowflake fingerprints as the file it came from.
+  `maintain schema` holds each view to the columns and types Dex captured
+  (`declared_column_missing`, `declared_relation_missing`,
+  `declared_type_conflict`, `declared_dependency_dropped`), and `maintain
+  reconcile` cuts the removals out of the files as a `semantic snowflake update`
+  plan (#1293).
+- **Authoring is `semantic snowflake define|update|plan`** (#1292): whole
+  configured files through a stored plan, validated by the same port with three
+  read-time warnings refused on write (an unknown key, `access_modifier` on a
+  dimension, a qualified read naming no member), each logical table and derived
+  metric classified, never deployed. A declared dbt mart derives a logical table,
+  spliced into the file whose tables its foreign keys reference, and a
+  `declarations` payload annotates a table in place.
+- **What this release does not do.** It reads and authors the Semantic View YAML
+  specification only: a `CREATE SEMANTIC VIEW` DDL file and a
+  `dbt_semantic_view` model are refused by name (#1298), and there is no bridge
+  to or from Ossie (#1297). It never deploys, replaces or drops a view; applying
+  a plan writes the file and stops, so a maintainer deploys it (after
+  `verify_only`). It runs no Cortex Analyst or natural-language request. A
+  governed query renders the `SEMANTIC_VIEW` clause only, not the standard-SQL
+  form, over one view, and refuses window metrics, `variables`, level-of-detail
+  and `using_relationships` members by name. Window metrics, `NON ADDITIVE BY`,
+  ASOF and range relationships, filters, `variables` and the Cortex Analyst keys
+  are carried in the catalog and named rather than modelled, and
+  `sample_values` is counted, never surfaced.
+
+### Reading the account alone (`deployment: snowflake_account`)
+
+`semantic.deployment: snowflake_account` (#1357) reads the catalog from the
+account, with no repository file: every semantic view the source allowlist's
+scopes hold, listed with a warehouse-free `SHOW SEMANTIC VIEWS` per scope and read
+back with `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW`, each read-back validated by the
+reader that reads a file. It is the Snowflake counterpart of `dbt_cloud`, and like
+it is read by `explore` only: `explore semantic list`, `values` and `query`, and
+`explore relationships` and `explore map` with `--use-hosted-semantic-layer`,
+which folds the views' keys and relationships in on the base tables they join.
+
+```yaml
+semantic:
+  vendor: snowflake
+  deployment: snowflake_account   # opt-in only; never a fallback for empty files
+snowflake:
+  warehouse: ANALYTICS_WH
+  databases: [ANALYTICS.SEMANTIC, ANALYTICS.MARTS]  # the views, and their base tables
+```
+
+Two differences from dbt Cloud, each stated on every result:
+
+1. **Execution stays with Dex.** dbt Cloud runs a hosted query, so no cost guard
+   can apply. Here Dex still renders `SEMANTIC_VIEW(...)` and runs it through its
+   own Snowflake connector: the result says `execution: dex`, and the cost guard,
+   the source allowlist (a base table outside it is refused, not under-priced)
+   and the PII gate apply unchanged. Only the catalog source changes.
+2. **There is no reviewed definition to hold the deployment to.** Under `local` a
+   governed query answers with the repository's definition or not at all. Here
+   the deployed definition is the only one, so the trust reverses: the account is
+   the source of truth. Every `list`, `values` and `query` result carries a
+   warning that its definitions were read from the account and not checked
+   against a reviewed file, and says so structurally (`source: account` on the
+   catalog, `definition_source: account` on a query or values result).
+
+What else differs from `local`:
+
+- **Files are optional, and a file is never silently passed over.** As a local
+  dbt project sits beside `dbt_cloud`, configured `semantic.snowflake.files` keep
+  serving `maintain`, `transform`, `--use-project` and `--local`, which switches
+  one command back to the files and holds the deployment to them. A deployed view
+  a configured file describes carries `repository_file` in `coverage`, a note on
+  each query or values result saying it was not checked against that file, and
+  the file's spelling. Any other name keeps Snowflake's (an unquoted name comes
+  back upper-cased); tokens match ignoring case either way.
+- **`coverage`** names every view SHOW listed: `full`; `limited` where the
+  read-back reads a member it does not carry (a private member this role cannot
+  read back, or a base column only the warehouse can vouch for), and a query
+  relying on one is refused; or `refused` (the read-back was refused, did not
+  validate, or the name is held in two allowlisted scopes, naming both and
+  `--scope`). An empty scope is an empty catalog that says so.
+- **The PII gate runs after the free read-back.** A token can only be resolved
+  against the account's definitions, so a refused `values` or `query` has sent
+  SHOW and the read-back (cloud services, no warehouse) and nothing billed.
+  `query` and `values` read back only the view their tokens name.
+- **`maintain` and `transform` read no account layer**, as with dbt Cloud. With
+  no file configured, each says so rather than reporting a clean layer, and
+  `semantic snowflake define|update|plan` refuses a path no file configures.
+- **`--deployed` changes nothing** (the catalog already is the deployed one),
+  and `--api` is refused: there is no vendor execution to switch to.
+
+What Dex accepts, checks, maps and declines to claim, rule by rule, is in
+[Snowflake Semantic View compatibility](snowflake-semantic-views-compatibility.md).
 
 ## Internal architecture
 
@@ -900,6 +1871,7 @@ from exmergo_dex_core.explore.semantic.conformance import (
     SemanticBackendContract,
     SemanticCatalogContract,
 )
+
 
 class TestMyBackend(SemanticBackendContract, SemanticCatalogContract):
     def make_backend(self):
@@ -1006,34 +1978,58 @@ single-hop read), and `--api` against a transport reproducing the dbt Cloud API'
 real asymmetries. A fourth test compares those two directly on the same layer,
 which is the thing the per-backend assertions cannot catch. The native Ossie
 backend is bound to the same runtime contract in
-`tests/ossie/test_conformance.py`.
+`tests/ossie/test_conformance.py`, and the SLayer layer to both runtime contracts
+in `tests/slayer_vendor/test_reader.py`, the catalog one against
+`REFERENCE_LAYER` seeded as SLayer model files.
 
 ## The asymmetry at a glance
-| | Local (`--local`) | Hosted (`--api`) | Native Ossie (`vendor: ossie`) |
-|---|---|---|---|
-| `execution` reported | `dex` | `vendor` | `dex` |
-| Renders the SQL | dex, via MetricFlow `explain()` | dbt Cloud | nothing to render: the format defines no query runtime |
-| Executes the SQL | dex, through the active connector | dbt Cloud, server-side | nothing executes: `query` and `values` refuse |
-| Needs a local dbt project | yes | no | no, and it never reads one |
-| Cost surfaced before spend | yes, the full handshake | no: cost guard unavailable, warns on every result | not applicable: reading the layer spends nothing |
-| Ceiling enforced by dex | yes (`maximum_bytes_billed` / timeout) | no: the dbt Cloud environment's own limits | not applicable: nothing runs |
-| `--confirm` required | yes, on billed connectors | no (nothing dex can gate) | no: the catalog is free on every connector |
-| PII gate | `.dex/` cache flags on the resolved physical column, name heuristic as the floor | layer metadata, fetched per metric and unioned, plus a name heuristic | `.dex/` cache flags on the directly linked column, name heuristic where a field carries none |
-| When only the floor ran | disclosed on the result, naming the unprofiled relations | disclosed on the result, naming the dimensions the layer said nothing about | disclosed per field, naming which of the four no-column cases applies |
-| Namespace mismatch | refused before spend, against the connection's own inventory | dbt Cloud resolves its own relations | a source dex cannot address as one whole relation is opaque and links nothing |
-| Credentials | the connector's, never in context | a dbt Cloud service token, never in context | the connector's, and only where a later command touches the warehouse |
-| Host-supplied credential | `ConnectionSource` (the connector's) | `SemanticSource` (the service token) | none: the layer is files in this repository, and supplying one is refused by name |
-| Entity labels on `list` | yes, from the compiled manifest | no: the API's `Entity` type has none, declared in `unavailable` | no entities at all, declared in `unavailable` |
-| Semantic model metadata on `list` | label, description, `model_ref`, default time dimension | name only: the API's `SemanticModel` type carries nothing else | name, label, description and `relation`; no `model_ref` and no default time dimension |
-| Physical relation on a semantic model | yes, from `node_relation` | no: declared in `unavailable`, so a hosted catalog cannot say which table a metric reads | yes, where the dataset source is one relation this connector can address |
-| Physical column on an element | yes, on dimensions, entity declarations and measures | yes, from the API's `expr`, on all three | on a dimension only, and only for an unquoted bare identifier |
-| A measure's column | resolved from the expression the author wrote, so a plain `count` carries its column | resolved from the expression dbt compiled, so a plain `count` is a `CASE WHEN` and carries none | no measures at all, declared in `unavailable` |
-| `dimension_scope` | `queryable_paths` with the `[semantic]` extra, `declarations` without it (declared, with a note) | `queryable_paths`: one row per groupable token, join-resolved | `declarations`, always: the format states no join graph to resolve through |
-| Join graph resolved | by MetricFlow, where the `[semantic]` extra is installed | by the API, always | not resolved: joins are explicit relationships rather than a graph a planner walks |
-| `--grain` validated against | the grains the project declares for the metric | the grains the layer reports for the metric | not applicable: `query` refuses, and the format carries no grain vocabulary |
-| `values` renders with | MetricFlow's own distinct-values query, executed here under the full handshake | `createDimensionValuesQuery`, executed by dbt Cloud | refused: no distinct-values API. Profile the relation the dimension names instead |
-| `values` on a joined dimension | escalated to a metric that reaches it, and said so | escalated the same way, for the same refusal | refused for the same reason |
-| Catalog completeness | the layer as the project declares it | reached metric by metric, so an element no metric draws on is absent | every configured document in full, whether or not a metric reads it |
-| Where `list` reads from | the project seam, so a non-dbt format needs no new parser | the dbt Cloud GraphQL API, one round trip | the configured documents in this repository, through the semantic-source seam |
-| Extra | `[semantic]` (query); none for `list` | `[semantic-api]` | `[ossie]`; `[sql]` for expression syntax |
-| Held to the conformance contract | yes, in both resolver states | yes, against a transport with the API's own asymmetries | yes, plus the four semantic-source contracts |
+| | Local (`--local`) | Hosted (`--api`) | Native Ossie (`vendor: ossie`) | SLayer (`vendor: slayer`) | Cube (`vendor: cube`) | Databricks Metric Views (`vendor: databricks`) | Snowflake Semantic Views (`vendor: snowflake`) | Snowflake account (`vendor: snowflake`, `deployment: snowflake_account`) | Databricks workspace (`vendor: databricks`, `deployment: databricks_workspace`) | Cube executes (`vendor: cube`, `--api`; the `cube_cloud` default) |
+|---|---|---|---|---|---|---|---|---| --- | --- |
+| `execution` reported | `dex` | `vendor` | `dex` | `dex` | `dex` | `dex` | `dex` | `dex` | `dex` | `vendor` |
+| Renders the SQL | dex, via MetricFlow `explain()` | dbt Cloud | nothing to render: the format defines no query runtime | SLayer, as a dry run over the model files dex validated, in the connector's dialect | a Cube server, over `/v1/sql`, which plans without executing; Dex holds every named member to its `/v1/meta` first | dex, from the catalog, as `SELECT ... MEASURE(...) FROM <deployed view> GROUP BY ALL`; the deployed view is found by its file's stem, and every member it relies on is first held to the repository's file, read back with Unity Catalog's `tables.get` | dex, from the catalog, as a `SEMANTIC_VIEW(...)` clause over the deployed view; every member it relies on is first held to the repository's file, read back with `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW` | dex, from the catalog read off the account, as a `SEMANTIC_VIEW(...)` clause over that view; held to nothing, since the deployed definition is the only one, and every result says so | dex, from the catalog read off Unity Catalog, as `SELECT ... MEASURE(...) FROM <view> GROUP BY ALL`; held to nothing, since the deployed definition is the only one, and every result says so | the Cube server, inside `/v1/load`; dex sees no SQL |
+| Executes the SQL | dex, through the active connector | dbt Cloud, server-side | nothing executes: `query` and `values` refuse | dex, through the active connector | dex, through the active connector, in a UTC session | dex, through the Databricks connector, under `STATEMENT_TIMEOUT` (any other connector is refused by name) | dex, through the Snowflake connector (any other connector is refused by name) | dex, through the Snowflake connector (any other connector is refused by name) | dex, through the Databricks connector, under `STATEMENT_TIMEOUT` (any other connector is refused by name) | the Cube server (Core or Cloud), under its own warehouse connection |
+| Needs a local dbt project | yes | no | no, and it never reads one | no, and it never reads one | no, and it never reads one | no, and it never reads one | no, and it never reads one | no, and it never reads one | no, and it never reads one | no, and it never reads one |
+| Cost guard ([`cost-controls.md`](cost-controls.md)) | the full handshake, ceiling enforced by dex | unavailable: dbt Cloud's own limits, warned on every result | not applicable: reading the layer spends nothing | the full handshake, ceiling enforced by dex | the full handshake, ceiling enforced by dex | applies to `query` and `values`, priced from the base tables the request reaches (Databricks keeps no size for a Metric View); `list` spends nothing, and `list --deployed` and the deployed read are Unity Catalog REST reads that wake no warehouse | applies to `query` and `values`, priced from the base tables the rendered members reach (Snowflake keeps no bytes for a semantic view); `list` spends nothing, and `list --deployed` and the deployed read are warehouse-free metadata reads, served by cloud services | applies to `query` and `values` exactly as under `local`, priced from the base tables; `list` and the read-back are warehouse-free metadata reads, served by cloud services | applies to `query` and `values` exactly as under `local`, priced from the base tables; `list` and the read-back are Unity Catalog REST reads that wake no warehouse | unavailable: Cube has no API that prices a query, warned on every result |
+| PII gate | `.dex/` cache flags on the resolved physical column, name heuristic as the floor | layer metadata, fetched per metric and unioned, plus a name heuristic | `.dex/` cache flags on the directly linked column, name heuristic where a field carries none | `.dex/` cache flags on the column behind each grouped and filtered dimension, joined filter columns included, name heuristic as the floor | `.dex/` cache flags on the column behind each grouped and filtered member, view members through their cube's column, name heuristic as the floor | `.dex/` cache flags on the column behind each field, joined fields through the joined table's column, and the columns a value-returning measure (`MAX`, `ANY_VALUE`, ...) reads, name heuristic as the floor; `values` gates before the connector check | `.dex/` cache flags on the column behind each dimension and fact, a computed one through the base columns behind its members, and the inputs of a metric returning one of its values (`MAX`, `ANY_VALUE`, ...), name heuristic as the floor | as under `local`, through the lineage of the read-back; it runs after the free read-back, since a token resolves only against the account's definitions | as under `local`, through the lineage of the read-back; it runs after the free read-back, since a token resolves only against the deployed definitions | the model's own `meta: {pii: true}`, then `.dex/` cache flags on the column the repository's files resolve the member to, name heuristic as the floor |
+| When only the floor ran | disclosed on the result, naming the unprofiled relations | disclosed on the result, naming the dimensions the layer said nothing about | disclosed per field, naming which of the four no-column cases applies | disclosed on the result, naming the unprofiled relations | disclosed on the result, naming the unprofiled relations | disclosed on the result, naming the base tables with no profile | disclosed on the result, naming the base tables with no profile | disclosed on the result, naming the base tables with no profile | disclosed on the result, naming the base tables with no profile | disclosed on the result, naming the members only the heuristic screened |
+| Namespace mismatch | refused before spend, against the connection's own inventory | dbt Cloud resolves its own relations | a source dex cannot address as one whole relation is opaque and links nothing | refused before spend, against the connection's own inventory, naming the model's `sql_table` | refused before spend, against the connection's own inventory; a relation no cube in the repository sits on is refused first | a source that is not one fully qualified relation for the connector links nothing, with a note | a `base_table` that is not one fully qualified relation for the connector links nothing, with a note | a base table outside the source allowlist (or `--scope`) is refused before spend; a view name held in two allowlisted scopes is refused, naming both | a base table outside the source allowlist (or `--scope`) is refused before spend; a view name held in two allowlisted scopes is refused, naming both | Cube resolves its own relations; on a Core the model is first held to the repository's files |
+| Credentials | the connector's, never in context | a dbt Cloud service token, never in context | the connector's, and only where a later command touches the warehouse | the connector's, never in context; SLayer reads none | the connector's, never in context and never handed to Cube; a JWT minted per request from `CUBEJS_API_SECRET`, never in context | none for `list`; `query`, `values` and `list --deployed` use the Databricks connector's own discovery | none for `list`; `query`, `values` and `list --deployed` use the Snowflake connector's own discovery | the Snowflake connector's own discovery, for `list` too; never in context | the Databricks connector's own discovery, for `list` too; never in context | none of the warehouse's: Cube holds them. A Core takes a JWT minted from `CUBEJS_API_SECRET`; Cube Cloud takes `CUBE_API_TOKEN`; never in context |
+| Host-supplied credential | `ConnectionSource` (the connector's) | `SemanticSource` (the service token) | none: the layer is files in this repository, and supplying one is refused by name | `ConnectionSource` (the connector's); a `SemanticSource` is refused by name, since the layer is files in this repository | none: the layer is files in this repository; a `SemanticSource` is refused by name | none: the layer is files in this repository; a `SemanticSource` is refused by name | none: the layer is files in this repository; a `SemanticSource` is refused by name | `ConnectionSource` (the connector's); a `SemanticSource` is refused by name | `ConnectionSource` (the connector's); a `SemanticSource` is refused by name | `SemanticSource` (the Cube Cloud token) under `cube_cloud`; refused on a Core |
+| Entity labels on `list` | yes, from the compiled manifest | no: the API's `Entity` type has none, declared in `unavailable` | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` | no: an entity is a table's primary key, which has no label, declared in `unavailable` | no: declared in `unavailable` | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` |
+| Entity descriptions on `list` | no: not authorable from a dbt project (see above), so the field is structurally absent here | a description at most, never a label: the API supplies one where it has one | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` | no: declared in `unavailable` | no: declared in `unavailable` | no entities at all, declared in `unavailable` | no entities at all, declared in `unavailable` |
+| Semantic model metadata on `list` | label, description, `model_ref`, default time dimension | name only: the API's `SemanticModel` type carries nothing else | name, label, description and `relation`; no `model_ref` and no default time dimension | name, description, `relation` and default time dimension; no label, `model_ref` or primary entity | name, label (`title`), description, `relation` and default time dimension (a cube's only time dimension); no `model_ref` or primary entity | name (the file's stem), description (`comment`) and `relation`; no label, `model_ref`, default time dimension or primary entity | name (`view.table`), description, `relation` and primary entity; no label, `model_ref` or default time dimension | name (`view.table`), description, `relation` and primary entity, as read back | name (the Unity Catalog name), description (`comment`) and `relation`, as read back | on a Core, the files' (as `vendor: cube`); on Cube Cloud, name, label (`title`), description and default time dimension from `/v1/meta` |
+| Physical relation on a semantic model | yes, from `node_relation` | no: declared in `unavailable`, so a hosted catalog cannot say which table a metric reads | yes, where the dataset source is one relation this connector can address | yes, where `sql_table` is fully qualified for the connector | yes, from `sql_table`, or a `sql` that is a plain projection of one table; never on a view | yes, from a fully qualified `source`, or a query that is a plain projection of one table | yes, from `base_table`, or a `definition` query that is a plain projection of one table | yes, from the read-back's `base_table` | yes, from the read-back's `source` | on a Core, the files'; on Cube Cloud no: `/v1/meta` carries no `sql_table`, declared in `unavailable` |
+| Physical column on an element | yes, on dimensions, entity declarations and measures | yes, from the API's `expr`, on all three | on a dimension only, and only for an unquoted bare identifier | on a dimension only; none for an expression or a quoted identifier | on dimensions and measures, traced through `{references}` and a `sql` cube's projection; none for an expression or a quoted identifier | on dimensions and measures over the view's own source, traced through `source.` and earlier fields; a joined field's column reaches the PII gate only | on dimensions, facts and measures over the table's own base table, followed through the members they read; none for a computed one | as under `local`, over the read-back | as under `local`, over the read-back | on a Core, the files'; on Cube Cloud no, declared in `unavailable` |
+| A measure's column | resolved from the expression the author wrote, so a plain `count` carries its column | resolved from the expression dbt compiled, so a plain `count` is a `CASE WHEN` and carries none | no measures at all, declared in `unavailable` | no measures at all, declared in `unavailable` | resolved from the authored `sql`, so `sum` over `{CUBE}.amount` carries `amount`, and a `count` with no `sql` carries none | resolved from the authored `expr`, so `SUM(amount)` carries `amount` and `COUNT(1)` carries none | resolved from the authored `expr`, followed through the fact it aggregates, so `SUM(orders.amount)` carries `amount` | as under `local`, over the read-back's `expr` | as under `local`, over the read-back's `expr` | on a Core, the files'; on Cube Cloud none, and no `expr`, declared in `unavailable` |
+| `dimension_scope` | `queryable_paths` with the `[semantic]` extra, `declarations` without it (declared, with a note) | `queryable_paths`: one row per groupable token, join-resolved | `declarations`, always: the format states no join graph to resolve through | `declarations`, always: a metric groups by its own model's columns | `declarations`, always: a metric groups by its cube's dimensions and those its joins reach | `declarations`, always: a metric groups by its own view's fields | `declarations`, always: a metric groups by its own table's dimensions and those its relationships reach many-to-one | `declarations`, always | `declarations`, always | `declarations`, always |
+| Join graph resolved | by MetricFlow, where the `[semantic]` extra is installed | by the API, always | not resolved: joins are explicit relationships rather than a graph a planner walks | by SLayer at render time, for a filter's dotted columns only; a group-by stays on the root model | walked in declared direction for a metric's groupable list; planned by the Cube server at render time | not walked: a view is a star from its source, and a join to another view's source is that view | walked many-to-one for a metric's groupable list; ASOF and range relationships are carried, not walked | walked many-to-one, as under `local` | not walked, as under `local` | planned by the Cube server; on Cube Cloud a metric's groupable list walks the joins `/v1/meta` declares |
+| `--grain` validated against | the grains the project declares for the metric | the grains the layer reports for the metric | not applicable: `query` refuses, and the format carries no grain vocabulary | SLayer's built-in grains, applied to the model's `default_time_dimension` | each time dimension's built-in and custom granularities, applied to the time dimension the query groups by | no `metric_time`, so a bare `--grain` is refused; a grain is written on a field formatted `date` or `date_time` (`orders.order_date__month`) and rendered as `DATE_TRUNC` | no `metric_time`, so a bare `--grain` is refused; a grain is written on a temporal dimension (`orders.order_date__month`) and rendered as `DATE_TRUNC` | as under `local` | as under `local` | each time dimension's built-in and custom granularities |
+| `values` renders with | MetricFlow's own distinct-values query, executed here under the full handshake | `createDimensionValuesQuery`, executed by dbt Cloud | refused: no distinct-values API. Profile the relation the dimension names instead | SLayer's dimension-only query, no measure, executed here under the full handshake | Cube's dimension-only query over `/v1/sql`, executed here under the full handshake | a fields-only `SELECT ... GROUP BY ALL` over the deployed view, executed here under the full handshake | a `DIMENSIONS`-only `SEMANTIC_VIEW(...)` clause, executed here under the full handshake | a `DIMENSIONS`-only `SEMANTIC_VIEW(...)` clause, executed here under the full handshake | a fields-only `SELECT ... GROUP BY ALL` over the deployed view, executed here under the full handshake | Cube's dimension-only query over `/v1/load`, executed by Cube |
+| `values` on a joined dimension | escalated to a metric that reaches it, and said so | escalated the same way, for the same refusal | refused for the same reason | not applicable: a dimension is a column of its own model; `--metric` scopes it to a metric's model | Cube plans the join from the dimension's cube; `--metric` adds that measure and names it in `scoped_to` | answered directly, since a joined field is a field of the view; `--metric` adds that measure and names it in `scoped_to` | answered directly, since the clause joins it; `--metric` adds that metric and names it in `scoped_to` | answered directly, as under `local` | answered directly, as under `local` | as under the render path: Cube plans it; `--metric` adds that measure |
+| Catalog completeness | the layer as the project declares it | reached metric by metric, so an element no metric draws on is absent | every configured document in full, whether or not a metric reads it | every configured model file in full, with a refused file named in `notes` | every configured plain-YAML file in full; compiled-only files and elements named in `compiled_only` | every configured file in full, with a refused view or element named in `notes` | every configured file in full, with a refused view or element named in `notes` | every semantic view the allowlist's scopes hold, each with per-view `coverage` (`full`, `limited`, `refused`); a refused view is not in the catalog and is named | every Metric View the allowlist's scopes hold, each with per-view `coverage` (`full`, `limited`, `refused`); a refused view is not in the catalog and is named | on a Core, the files'; on Cube Cloud what the deployment exposes, compiled JS, Jinja and `extends` included, primary keys and `public: false` members not |
+| Where `list` reads from | the project seam, so a non-dbt format needs no new parser | the dbt Cloud GraphQL API, one round trip | the configured documents in this repository, through the semantic-source seam | the configured model files in this repository, through the semantic-source seam | the configured model files in this repository, through the semantic-source seam | the configured Metric View files in this repository, through the semantic-source seam; with `--deployed`, the views deployed from them, with per-view `coverage` | the configured Semantic View files in this repository, through the semantic-source seam; with `--deployed`, the views deployed from them, with per-view `coverage` | the account: `SHOW SEMANTIC VIEWS` per allowlisted scope, then `SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW` per view; a configured file describing a view is named on it, never compared | Unity Catalog: `tables.list` per allowlisted scope, then `tables.get` per view; a configured file describing a view is named on it, never compared | on a Core, the configured files; on Cube Cloud, `/v1/meta?extended`, one round trip, said on every result not to be checked against the files |
+| Extra | `[semantic]` (query); none for `list` | `[semantic-api]` | `[ossie]`; `[sql]` for expression syntax | `[slayer]`, pinned to one SLayer release | `[cube]` (the dialect engine; no Cube package), plus `[semantic-api]` to query | `[metric-views]` (the dialect engine; no Databricks package) | `[semantic-views]` (the dialect engine; no Snowflake package) | `[semantic-views]` plus `[snowflake]` | `[metric-views]` plus `[databricks]` | `[cube]` plus `[semantic-api]` |
+| Held to the conformance contract | yes, in both resolver states | yes, against a transport with the API's own asymmetries | yes, plus the four semantic-source contracts | yes, both runtime contracts, against a SLayer rendering of the reference layer | yes, both runtime contracts and the four semantic-source contracts, against a Cube rendering of the reference layer | yes, both runtime contracts and the four semantic-source contracts, against a Metric View rendering of the reference layer | yes, both runtime contracts and the four semantic-source contracts, against a Semantic View rendering of the reference layer | yes, the backend contract over a seeded account read, and the factory contract for a source with no file | yes, the backend contract over a seeded Unity Catalog read, and the factory contract for a source with no file | yes, the backend contract on both deployments and the catalog contract on Cube Cloud, against a Cube rendering of the reference layer |
+
+## Population prose in local catalogs
+
+Ossie, SLayer and Cube catalogs, and the local dbt catalog
+(`explore semantic list --local`, read from `target/semantic_manifest.json`),
+omit Dex-generated population sentences in every result mode, including sentences
+in existing files and compiled artifacts, with no rebuild. Catalog reads are
+connectionless and cannot establish that population values are safe. The authored
+description prefix is preserved when the generated suffix matches its structured
+`dex.population` metadata. A stale or malformed suffix causes the description to
+be withheld with a value-free note. This happens before catalog search. Files and
+drift fingerprints are unchanged. Use `explore profile|map --use-project` for the
+structured population, screened by the declaration withholding policy. A
+description with no `dex.population` metadata is never edited, even when it says
+`Population:`. The hosted dbt Cloud catalog is not covered.
+
+A Databricks Metric View has no metadata key to hold `dex.population`, so its
+catalog keeps a view `comment` up to the first `Population: ` it holds and
+withholds the rest, with a note, whatever wrote it. A derived or annotated view
+carries its population only there. A Snowflake Semantic View has no metadata key
+either, so its catalog does the same with a logical table's `description` (#1292):
+a derived or annotated table carries its population only as that description's
+last sentence.

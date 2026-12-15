@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
 
@@ -10,114 +8,381 @@ permissions:
   contents: read
 
 jobs:
+  # The test groups, read from packages/dex-core/tests/ci_groups.py rather than
+  # listed here, so a group added there cannot be missing from the matrix below.
+  test-groups:
+    runs-on: ubuntu-latest
+    # Two parts, one job each: GitHub expands a job's matrix to at most 256
+    # entries, and every group runs on four Pythons.
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+      orchestration: ${{ steps.groups.outputs.orchestration }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: groups
+        run: |
+          echo "groups=$(python3 scripts/check_test_groups.py matrix --part engine)" >> "$GITHUB_OUTPUT"
+          echo "orchestration=$(python3 scripts/check_test_groups.py matrix --part orchestration)" >> "$GITHUB_OUTPUT"
+
   # Tier 1: engine correctness + the safety-critical assertions. Deterministic,
-  # fast, free (DuckDB is the test engine). The always-on release gate.
-  tests:
+  # fast, free (DuckDB is the test engine). Split into parallel groups by test
+  # file (tests/ci_groups.py); the `tests` job below is the merge gate, and it
+  # proves the groups ran the whole suite between them.
+  test:
+    name: test (${{ matrix.python-version }}, ${{ matrix.group }})
+    needs: test-groups
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        group: ${{ fromJSON(needs.test-groups.outputs.groups) }}
     defaults:
       run:
         working-directory: packages/dex-core
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      # The cloud extras are included so their unit tests and safety families
-      # run here (they are offline against fake clients, but they importorskip
-      # on the client libraries; without the extras they would silently skip).
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + dev extras)
-        run: uv sync --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra dev --python ${{ matrix.python-version }}
-      - name: Tier-1 unit tests
-        run: uv run pytest -q
+          # Never the runner's system Python. The sync below names it too, and
+          # the packaging tests pin their isolated wheel installs to whatever
+          # interpreter runs the suite, so every step tests this version.
+          python-version: ${{ matrix.python-version }}
+      # Every optional capability, not only the connectors: [all] brings each
+      # connector client and dbt adapter, MetricFlow, SLayer, Ossie, clustering
+      # and the hosted backend's client, and dev adds the test tooling. Tests
+      # that need an extra importorskip on it, so a sync without one would read
+      # as green while skipping exactly what breaks first on a new Python (#795:
+      # dbt and Mashumaro on 3.14). With everything installed, the only skips
+      # left are live integration tests and capabilities a backend declares it
+      # lacks. That the pinned SLayer's sqlglot floor still overlaps the [sql]
+      # ceiling is held by the packaging tests, which resolve [all] fresh from
+      # the declared ranges rather than from the lock.
+      # --locked: a lock that no longer matches pyproject.toml fails here
+      # rather than being silently re-resolved into something nobody reviewed.
+      - name: Sync (all + dev extras)
+        run: uv sync --locked --extra all --extra dev --python ${{ matrix.python-version }}
+      - name: Interpreter and stack under test
+        run: uv run --no-sync python -c "import sys, dbt.version, duckdb, sqlglot, certifi; print(sys.version); print('dbt-core', dbt.version.__version__, 'duckdb', duckdb.__version__, 'sqlglot', sqlglot.__version__, 'certifi', certifi.__version__)"
+      # The report lists what this group collected, selected and ran, for the
+      # `tests` gate to check against every other group's.
+      # The orchestration fixture (tests/orchestration/, #1719) runs only where
+      # this is set: real Dagster (from [all]) and real dbt over the demo
+      # warehouse, keyless and offline. It runs in its own groups of
+      # tests/ci_groups.py, on every pull request and every Python, and with
+      # the variable set a missing Dagster or dbt fails rather than skips.
+      - name: Tier-1 unit tests (${{ matrix.group }})
+        env:
+          DEX_TEST_ORCHESTRATION: "1"
+        run: >-
+          uv run --no-sync pytest -q --durations=15
+          --ci-group ${{ matrix.group }}
+          --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
+          --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
+          # JSON proves coverage; JUnit records every test's duration so a slow
+          # file can be identified without another profiling run.
+          path: |
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  # The orchestration fixture's groups (tests/orchestration/), the same step
+  # as `test` in a job of their own, since one matrix holds at most 256 jobs.
+  # Their reports join the engine's under ci-group-*, and the `tests` gate
+  # checks the two parts together as one suite.
+  test-orchestration:
+    name: test (${{ matrix.python-version }}, ${{ matrix.group }})
+    needs: test-groups
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        group: ${{ fromJSON(needs.test-groups.outputs.orchestration) }}
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          # Never the runner's system Python. The sync below names it too, and
+          # the packaging tests pin their isolated wheel installs to whatever
+          # interpreter runs the suite, so every step tests this version.
+          python-version: ${{ matrix.python-version }}
+      # Every optional capability, not only the connectors: [all] brings each
+      # connector client and dbt adapter, MetricFlow, SLayer, Ossie, clustering
+      # and the hosted backend's client, and dev adds the test tooling. Tests
+      # that need an extra importorskip on it, so a sync without one would read
+      # as green while skipping exactly what breaks first on a new Python (#795:
+      # dbt and Mashumaro on 3.14). With everything installed, the only skips
+      # left are live integration tests and capabilities a backend declares it
+      # lacks. That the pinned SLayer's sqlglot floor still overlaps the [sql]
+      # ceiling is held by the packaging tests, which resolve [all] fresh from
+      # the declared ranges rather than from the lock.
+      # --locked: a lock that no longer matches pyproject.toml fails here
+      # rather than being silently re-resolved into something nobody reviewed.
+      - name: Sync (all + dev extras)
+        run: uv sync --locked --extra all --extra dev --python ${{ matrix.python-version }}
+      - name: Interpreter and stack under test
+        run: uv run --no-sync python -c "import sys, dbt.version, duckdb, sqlglot, certifi; print(sys.version); print('dbt-core', dbt.version.__version__, 'duckdb', duckdb.__version__, 'sqlglot', sqlglot.__version__, 'certifi', certifi.__version__)"
+      # The report lists what this group collected, selected and ran, for the
+      # `tests` gate to check against every other group's.
+      # The orchestration fixture (tests/orchestration/, #1719) runs only where
+      # this is set: real Dagster (from [all]) and real dbt over the demo
+      # warehouse, keyless and offline. It runs in its own groups of
+      # tests/ci_groups.py, on every pull request and every Python, and with
+      # the variable set a missing Dagster or dbt fails rather than skips.
+      - name: Tier-1 unit tests (${{ matrix.group }})
+        env:
+          DEX_TEST_ORCHESTRATION: "1"
+        run: >-
+          uv run --no-sync pytest -q --durations=15
+          --ci-group ${{ matrix.group }}
+          --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
+          --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
+          # JSON proves coverage; JUnit records every test's duration so a slow
+          # file can be identified without another profiling run.
+          path: |
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  # The merge gate for the test groups: green only when every group passed and,
+  # between them, they ran every test a single `pytest` would have, once each.
+  # Splitting the suite is the one way a test could stop running with nothing
+  # failing, so this is checked from what the groups report rather than trusted
+  # from how they were cut. always() so a failed or cancelled group fails this
+  # rather than skipping it, since a skipped check reads as passing.
+  tests:
+    needs: [test, test-orchestration]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ci-group-*
+          path: ci-group-reports
+      - name: Every group ran, and together they ran the whole suite
+        run: python3 scripts/check_test_groups.py verify ci-group-reports
+      - name: Every group passed
+        if: needs.test.result != 'success' || needs.test-orchestration.result != 'success'
+        run: |
+          echo "test groups finished with: ${{ needs.test.result }}, orchestration: ${{ needs.test-orchestration.result }}"
+          exit 1
+
+  # The tests that run `git`, on the git Ubuntu 24.04 packages (#1579). Every
+  # other job uses the hosted runner's git, which is newer than what most Linux
+  # installs ship, and the two can differ in exactly the flags Dex uses: on
+  # 2.43.0, `git log --diff-filter=d` listed no commit that added the file, and
+  # three diagnose tests failed there while CI was green (#1574). Offline and
+  # quick, so it runs on every pull request. These tests also run in the groups
+  # above; this job repeats them on the older git.
+  packaged-git:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      # Before checkout, so actions/checkout clones with this git rather than
+      # falling back to a tarball with no history.
+      - name: Install git from apt
+        working-directory: /
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The workspace belongs to the runner's user, not the container's root, and
+      # git refuses to read a repository someone else owns. hatch-vcs reads the
+      # version from it during the sync.
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (duckdb + dev extras)
+        run: uv sync --locked --extra duckdb --extra dev --python 3.14
+      - name: The git under test
+        run: git --version
+      # Every test file that calls git, directly or through snapshot_series,
+      # commit_history or downstream_impact.
+      - name: Tests that run git
+        run: >-
+          uv run --no-sync pytest -q
+          tests/maintain/test_diagnose.py
+          tests/maintain/test_diagnosis.py
+          tests/maintain/test_commit_order.py
+          tests/transform/test_downstream_impact.py
+          tests/test_manifest_paths.py
 
   # The safety spine is broken out as its own gate so a regression on a
   # safety-critical assertion is unmistakable in the checks list. Strict: an
   # unexpected pass (a placeholder going green early) is fine; a real
   # failure blocks the merge regardless of any benchmark score.
+  # The interpreter is selected explicitly, never inherited from the runner's
+  # system Python (ubuntu-latest moved to 3.14 underneath a stack that could not
+  # import there). 3.14 is the newest supported, so it is where a regression is
+  # likeliest; the tests job also runs this file on every supported version.
   safety:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: packages/dex-core
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + dev extras)
-        run: uv sync --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra dev
+          python-version: "3.14"
+      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + trino + dev extras)
+        run: uv sync --locked --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra trino --extra dev
       - name: Safety-critical assertions
         run: uv run pytest -q tests/test_safety_spine.py
 
-  # The query firewall matches sqlglot expression classes by name at module scope,
-  # so a sqlglot major that renames one breaks every install that resolves it. The
-  # declared dependency is therefore capped, and this job is how the cap stays
-  # honest: it installs the newest sqlglot over the cap and re-runs the suite
-  # against it, so a breaking release surfaces here on the next push instead of on
-  # a user's machine after we raise the ceiling blind.
-  #
-  # Deliberately a mirror of the `tests` job rather than a narrower selection: the
-  # firewall is not the only dialect-dependent code (relationship probes and drift
-  # checks transpile per connector), and this job is only informative if a red run
-  # means "the new sqlglot broke something" rather than "the canary environment was
-  # missing something". Two safety-spine tests import boto3 and httpx unguarded and
-  # get them transitively from the [redshift] and [databricks] extras, so a narrower
-  # sync fails for reasons that have nothing to do with sqlglot. Packaging tests are
-  # excluded because they resolve sqlglot inside isolated installs from the declared
-  # cap, so they would report on the capped version and not the one under test.
-  #
-  # Advisory by design (continue-on-error): it reports on code we do not control,
-  # so a red canary is a signal to investigate upstream, never a reason to block a
-  # merge of unrelated work. The `tests` and `safety` jobs remain the real gates.
-  sqlglot-canary:
+  # The eval groups, read from evals/tests/eval_groups.py rather than listed
+  # here, so a group added there cannot be missing from the matrix below.
+  eval-groups:
     runs-on: ubuntu-latest
-    continue-on-error: true
-    defaults:
-      run:
-        working-directory: packages/dex-core
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + dev extras)
-        run: uv sync --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra dev
-      # A direct install into the synced environment, which is what lets it ignore
-      # the ceiling the project declares. `uv sync` would resolve back to the cap.
-      - name: Install the newest sqlglot over the declared ceiling
-        run: uv pip install --upgrade sqlglot
-      # --no-sync so the test run cannot quietly restore the capped version and
-      # report a green canary that tested nothing, which would be worse than having
-      # no canary at all. The version is echoed in the same step for that reason:
-      # the log has to show which sqlglot actually ran.
-      - name: Suite against the newest sqlglot
-        run: |
-          uv run --no-sync python -c "import sqlglot; print('testing sqlglot', sqlglot.__version__)"
-          uv run --no-sync pytest -q -m "not packaging"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: groups
+        run: echo "groups=$(python3 scripts/check_test_groups.py matrix --suite evals)" >> "$GITHUB_OUTPUT"
 
-  # `explore diagram` emits Mermaid and dex never renders it, so nothing in
-  # pyproject.toml pins the syntax dialect it has to stay compatible with: the
-  # contract is with a parser living in whatever tool a reader opens the diagram
-  # in. This runs the renderer's own output through the real mermaid package,
-  # which is the only way to hold that contract from here, and it is why there is
-  # no Python mermaid dependency (every candidate is either a string builder that
-  # replaces nothing, or a renderer that would POST the schema to a third-party
-  # host). Advisory like sqlglot-canary and for the same reason: it tracks a
-  # moving upstream, so a Mermaid release breaking our dialect should be loud
-  # without blocking a merge that changed nothing.
-  mermaid-syntax:
+  # The Tier-2 eval harness's tests: the scoring core (triggering, output-quality,
+  # uplift math) with fake backends, and the metadata-quality eval (#492), whose
+  # every task's reference answer is scored and built with dbt. No agent, no model
+  # in the loop and no spend; the live Claude-driven evals run on release, not
+  # here. The dbt builds take minutes, so the tests are split into parallel groups
+  # (evals/tests/eval_groups.py), test by test since almost all of the time is
+  # one file, and the `evals` job below is the merge gate.
+  # Run in the engine's environment, which the metadata eval needs (DuckDB, PyYAML
+  # and dbt through the [duckdb] extra), so nothing skips for a missing extra.
+  # Pinned to 3.13: on the runner's default 3.14, dbt's parse fails importing
+  # pydantic.v1, so every reference answer would fail the build gate on the
+  # interpreter rather than on the declaration under test.
+  eval:
+    name: eval (${{ matrix.group }})
+    needs: eval-groups
     runs-on: ubuntu-latest
-    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.eval-groups.outputs.groups) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - uses: actions/setup-node@v4
+      # The report lists what this group collected, selected, ran and skipped,
+      # for the `evals` gate to check against every other group's.
+      - name: Eval tests (${{ matrix.group }})
+        run: >-
+          uv run --python 3.13 --project packages/dex-core --locked --extra duckdb
+          --with pytest pytest evals/tests -q --durations=10
+          --eval-group ${{ matrix.group }}
+          --eval-group-report "$RUNNER_TEMP/eval-group-${{ matrix.group }}.json"
+          --junitxml "$RUNNER_TEMP/eval-group-${{ matrix.group }}.xml"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-group-${{ matrix.group }}
+          # JSON proves coverage; JUnit records every test's duration so the
+          # groups can be rebalanced without another profiling run.
+          path: |
+            ${{ runner.temp }}/eval-group-${{ matrix.group }}.json
+            ${{ runner.temp }}/eval-group-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  # The merge gate for the eval groups: green only when every group passed and,
+  # between them, they ran every eval once each with none skipped. always() so a
+  # failed or cancelled group fails this rather than skipping it, since a skipped
+  # check reads as passing.
+  evals:
+    needs: eval
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      # The harness is stdlib only, so it also has to work with nothing but
+      # pytest; the tests needing an extra skip here and run in the groups above.
+      - name: Eval scoring core with no install
+        run: uvx pytest evals -q
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: eval-group-*
+          path: eval-group-reports
+      - name: Every group ran, and together they ran every eval
+        run: python3 scripts/check_test_groups.py verify eval-group-reports --suite evals
+      - name: Every group passed
+        if: needs.eval.result != 'success'
+        run: |
+          echo "eval groups finished with: ${{ needs.eval.result }}"
+          exit 1
+
+  # The checks on shipped prose and emitted syntax, in one job: the em-dash check
+  # (blocking) and the Mermaid syntax canary (advisory). Kept apart from
+  # `safety`, which stays a job of its own so a safety regression is
+  # unmistakable in the checks list.
+  docs-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # On brand for Exmergo (easter egg): all shipped prose is em-dash free. That
+      # includes the documentation site's own pages and its config, where the site
+      # name and description live; the rest of the repo's JSON is fixtures and eval
+      # data, so only docs/ JSON is scanned. The pages the site build generates (the
+      # CLI reference, the changelog) are checked by the build itself.
+      - name: Repo prose must be em-dash clean
+        run: |
+          git ls-files '*.md' '*.mdc' '*.mdx' '*.txt' 'docs/*.json' \
+            | xargs python scripts/check_no_em_dashes.py
+      # `explore diagram` emits Mermaid and dex never renders it, so nothing in
+      # pyproject.toml pins the syntax dialect it has to stay compatible with: the
+      # contract is with a parser living in whatever tool a reader opens the
+      # diagram in. These steps run the renderer's own output through the real
+      # mermaid package, which is the only way to hold that contract from here,
+      # and it is why there is no Python mermaid dependency (every candidate is
+      # either a string builder that replaces nothing, or a renderer that would
+      # POST the schema to a third-party host). Advisory (continue-on-error on
+      # each step) like upstream-deps-canaries.yml and for the same reason: it
+      # tracks a moving upstream, so a Mermaid release breaking our dialect should
+      # be loud without blocking a merge that changed nothing. It stays per pull
+      # request, unlike that weekly canary, because the corpus it parses is our
+      # own renderer's output, which a pull request can change.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        continue-on-error: true
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        continue-on-error: true
         with:
           node-version: "22"
       # Installed outside the repo, and the checker is copied in beside it,
@@ -128,6 +393,7 @@ jobs:
       # should not be able to fail this, and moving the major should be a
       # deliberate act taken on this job's evidence.
       - name: Install the Mermaid parser outside the repo
+        continue-on-error: true
         run: |
           mkdir -p "$RUNNER_TEMP/mermaid-canary"
           cd "$RUNNER_TEMP/mermaid-canary"
@@ -136,37 +402,12 @@ jobs:
       # Generated from the renderer rather than committed, so the corpus cannot
       # drift from what dex actually emits. The dump self-checks that it still
       # covers every cardinality glyph the policy can produce.
-      - name: Render the fixture corpus
+      - name: Render the Mermaid fixture corpus
+        continue-on-error: true
         run: uv run --project packages/dex-core python scripts/dump_mermaid_fixtures.py "$RUNNER_TEMP/mermaid-fixtures"
       - name: Parse every fixture with the real Mermaid parser
+        continue-on-error: true
         run: |
           cd "$RUNNER_TEMP/mermaid-canary"
           node -e "console.log('testing mermaid', require('mermaid/package.json').version)"
           node check_mermaid_syntax.mjs "$RUNNER_TEMP/mermaid-fixtures"
-
-  # The Tier-2 eval harness scoring core (triggering, output-quality, uplift math),
-  # exercised with fake backends: deterministic, free, no model in the loop. The
-  # live Claude-driven evals run on release, not here. Stdlib only, so uvx supplies
-  # pytest and the harness needs no install.
-  evals:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Eval scoring-core tests
-        run: uvx pytest evals -q
-
-  # On brand for Exmergo (easter egg): all shipped prose is em-dash free.
-  em-dashes:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Repo prose must be em-dash clean
-        run: |
-          git ls-files '*.md' '*.mdc' '*.txt' \
-            | xargs python scripts/check_no_em_dashes.py

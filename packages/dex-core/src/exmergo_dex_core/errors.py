@@ -32,6 +32,9 @@ redundant.
 
 from __future__ import annotations
 
+from enum import Enum
+from typing import Any
+
 
 class DexError(Exception):
     """Base for every refusal dex raises deliberately.
@@ -62,6 +65,24 @@ class RequestError(DexError, ValueError):
     numeric. A host seeing this can usually surface the message to whoever made
     the request, because the message names what to pass instead.
     """
+
+
+class UndeclaredPopulationChangeError(RequestError):
+    """`transform apply` refused a plan whose population changes no assumption
+    records (#1230).
+
+    ``changes`` lists each one (``model``, ``kind``, ``columns``, ``reason``),
+    so a host can name what to record or undo; ``plan_id`` is the plan refused.
+    Settled by an assumption naming the column, or by applying with
+    ``accept_population_change``, which is recorded on the plan.
+    """
+
+    def __init__(
+        self, message: str, changes: list[dict[str, Any]], plan_id: str
+    ) -> None:
+        super().__init__(message)
+        self.changes = changes
+        self.plan_id = plan_id
 
 
 class PrerequisiteError(DexError):
@@ -113,8 +134,31 @@ class ConnectorError(DexError):
     """
 
 
+class StatementStage(str, Enum):
+    """Where in a statement's life the warehouse refused it.
+
+    ``plan`` is a refusal before anything ran: the warehouse would not plan the
+    statement (on BigQuery, the dry run or the job insert answered 400), so
+    nothing ran and nothing was billed, and the same bytes will be refused again.
+    ``run`` is a refusal of a statement that planned and ran: it may have billed,
+    and the failure can depend on the data or on resources rather than on the SQL.
+
+    A code rather than prose because a host branches on it: an agent loop rewrites
+    a statement after ``plan`` and has a different decision to make after
+    ``run``. Only an adapter that can tell its two doors apart sets one (BigQuery
+    and ClickHouse today), so an unset stage means the adapter did not say, never
+    either value.
+    It lives here, beside :class:`WarehouseQueryError`, for the reason that class
+    does: the envelope reads it from the tier of imports that works on an install
+    with no connector extra at all.
+    """
+
+    PLAN = "plan"
+    RUN = "run"
+
+
 class WarehouseQueryError(DexError):
-    """A statement dex built ran against the warehouse and the server refused it.
+    """A statement dex built reached the warehouse and the server refused it.
 
     Neither a refusal dex made nor a bug in dex: the guards cleared the
     statement, the connection was open, and the server answered with an error.
@@ -130,16 +174,28 @@ class WarehouseQueryError(DexError):
     ``detail`` is the server's own words, which is the whole diagnostic value:
     the adapter trims them to one line and caps their length before they get
     here, because a driver will happily append the statement, a caret diagram,
-    or its entire error payload. They can still quote the fragment of a value
-    that offended the server (``Invalid digit, Value 'p'``), the same way an
-    agent SQL failure's message already does; that is a diagnostic the server
-    volunteered, not a profile of the column, and suppressing it is what made
-    this class of failure undiagnosable in the first place.
+    or its entire error payload. A conversion, parse or range failure quotes the
+    value that offended the server (``Invalid digit, Value 'p'``), and that value
+    came from a row, so the adapter masks it
+    (``Invalid digit, Value <value withheld>``) and keeps every other word: what
+    failed and what type was expected stay diagnosable, and the row's value
+    never reaches an envelope (#1070, :mod:`~exmergo_dex_core.value_mask`).
 
     The adapter knows the server's words but not what the statement was for;
     only the caller that built it knows which object it was reading. So the
     object is attached afterwards, by :meth:`naming`, rather than threaded
     down through every adapter's execution seam.
+
+    ``stage`` is the other way round: only the adapter knows which door the
+    refusal came through, so it is set where the exception is raised and every
+    later rebuild carries it (see :class:`StatementStage`). The message text is
+    the same whichever door it was, so nothing a host already matches moves.
+
+    ``authored_by`` tells statements dex built (profiling, probes, rendered
+    semantic SQL) from statements the caller authored (``explore query``). When
+    set to ``"caller"``, the message says "the warehouse refused the statement"
+    rather than "a statement dex built", so an agent is not led to believe dex was
+    the author of its own SQL.
 
     It lives here rather than beside the code that raises it, which is this
     module's usual rule, because six adapters raise this one class (there is no
@@ -148,25 +204,61 @@ class WarehouseQueryError(DexError):
     connector extra at all.
     """
 
-    def __init__(self, detail: str, *, reading: str | None = None):
+    def __init__(
+        self,
+        detail: str,
+        *,
+        reading: str | None = None,
+        stage: StatementStage | None = None,
+        authored_by: str = "dex",
+    ):
         self.detail = detail
         self.reading = reading
+        self.stage = stage
+        self.authored_by = authored_by
         super().__init__(self._message())
 
     def _message(self) -> str:
         about = f" while reading {self.reading}" if self.reading else ""
+        if self.authored_by == "caller":
+            return f"the warehouse refused the statement{about}: {self.detail}"
         return f"the warehouse refused a statement dex built{about}: {self.detail}"
 
     def naming(self, identifier: str) -> WarehouseQueryError:
         """This failure with the object it was reading named.
 
         The first name wins: the innermost caller that knows one is the most
-        specific, so an outer handler re-naming it cannot make it vaguer.
+        specific, so an outer handler re-naming it cannot make it vaguer. The
+        stage is carried across, because the rebuilt exception is the one that
+        reaches the envelope and the adapter is not there to set it again.
         """
 
         if self.reading is not None:
             return self
-        return WarehouseQueryError(self.detail, reading=identifier)
+        return WarehouseQueryError(
+            self.detail,
+            reading=identifier,
+            stage=self.stage,
+            authored_by=self.authored_by,
+        )
+
+    def caller_authored(self) -> WarehouseQueryError:
+        """This failure marked as coming from caller-authored SQL.
+
+        Statements dex builds (profiling, semantic queries, probes) say "dex built";
+        a statement the agent or caller wrote with `explore query` says only "the
+        warehouse refused the statement", so the agent is not pointed at dex as the
+        author of its own SQL.
+        """
+
+        if self.authored_by == "caller":
+            return self
+        return WarehouseQueryError(
+            self.detail,
+            reading=self.reading,
+            stage=self.stage,
+            authored_by="caller",
+        )
 
 
 class NoConnectorSelectedError(ConfigurationError):

@@ -4,12 +4,14 @@ connector never falls through to a default."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 import yaml
 
 from exmergo_dex_core.cli import main
+from exmergo_dex_core.transform.validate import find_inlined_secret
 
 CONNECTORS = ("duckdb", "snowflake", "bigquery", "databricks", "postgres")
 
@@ -23,6 +25,23 @@ def _run(argv: list[str], capsys) -> tuple[int, dict]:
 
 def _init_argv(repo: Path, *extra: str, name: str = "analytics") -> list[str]:
     return ["--repo-root", str(repo), "transform", "init", name, *extra]
+
+
+@pytest.fixture(autouse=True)
+def init_profiles_pass_the_secret_guard(tmp_path: Path):
+    """Every profiles.yml init writes passes the plan-time inlined-secret guard.
+
+    The guard also reads the current file on every later profiles_yml edit, so a
+    profile init renders that the guard refuses would refuse every edit in that
+    project. This covers each connector's key names and env_var defaults
+    (key-pair `private_key_path`, Trino `jwt_token`, the `''` defaults) in one
+    place rather than one assertion per test.
+    """
+
+    yield
+    for profile in tmp_path.rglob("profiles.yml"):
+        content = profile.read_text(encoding="utf-8")
+        assert find_inlined_secret(content) is None, profile
 
 
 @pytest.fixture(autouse=True)
@@ -86,15 +105,166 @@ def test_init_bootstraps_a_project_end_to_end(
     assert config["connector"] == "duckdb"
     assert config["dbt_project_dir"] == "analytics"
     assert config["dbt_target"] == "dev"
-    assert config["duckdb"]["path"] == str(duckdb_file)
+    # The fixture's warehouse sits inside the repo, so init commits it
+    # repo-relative rather than leaking the author's absolute path (#642).
+    assert config["duckdb"]["path"] == "warehouse.duckdb"
 
     profiles = yaml.safe_load((project / "profiles.yml").read_text(encoding="utf-8"))
     assert profiles["analytics"]["target"] == "dev"
     assert set(profiles["analytics"]["outputs"]) == {"dev"}
+    # Project-relative, because dbt resolves profile paths against its cwd.
     assert profiles["analytics"]["outputs"]["dev"] == {
         "type": "duckdb",
-        "path": str(duckdb_file),
+        "path": "../warehouse.duckdb",
     }
+
+
+# --- portable warehouse paths: nothing absolute leaks into committed files ----
+
+
+def test_init_writes_no_absolute_path_for_an_in_repo_warehouse(tmp_path: Path, capsys):
+    """The issue #642 repro, verbatim: a relative ``--path`` must not come back
+    as an absolute one, in either committed file."""
+
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "duckdb", "--path", "warehouse/x.duckdb"),
+        capsys,
+    )
+    assert rc == 0, envelope
+    project = tmp_path / "analytics"
+
+    config_text = (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
+    profiles_text = (project / "profiles.yml").read_text(encoding="utf-8")
+    # Neither committed file may carry the author's absolute path.
+    assert str(tmp_path) not in config_text
+    assert str(tmp_path) not in profiles_text
+
+    config = yaml.safe_load(config_text)
+    assert config["duckdb"]["path"] == "warehouse/x.duckdb"
+    profiles = yaml.safe_load(profiles_text)
+    assert profiles["analytics"]["outputs"]["dev"] == {
+        "type": "duckdb",
+        "path": "../warehouse/x.duckdb",
+    }
+    # The envelope reports which form was chosen, so a caller never has to
+    # open the files to find out.
+    assert envelope["data"]["warehouse_path"] == "warehouse/x.duckdb"
+
+
+def test_init_preserves_comments_and_unread_keys_in_an_existing_config(
+    tmp_path: Path, capsys
+):
+    """Issue #555: ``transform init`` must not rewrite an existing config through
+    a full YAML dump. Comments, unread keys, and an explicit ``null`` seed have
+    to survive; only the keys init itself sets may change."""
+
+    dex = tmp_path / ".dex"
+    dex.mkdir()
+    (dex / "config.yml").write_text(
+        "# Settings for this repo; the comments carry the reasoning.\n"
+        "connector: duckdb\n"
+        "duckdb:\n"
+        "  path: warehouse.duckdb   # the shared dev copy\n"
+        "cluster:\n"
+        "  sample_seed: null        # a fresh draw per run, on purpose\n"
+        "unknown_future_key: keep_me\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "warehouse.duckdb").write_bytes(b"")
+
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "duckdb", "--path", "warehouse.duckdb"),
+        capsys,
+    )
+    assert rc == 0, envelope
+
+    text = (dex / "config.yml").read_text(encoding="utf-8")
+    assert "Settings for this repo" in text
+    assert "the shared dev copy" in text
+    assert "a fresh draw per run" in text
+    assert "sample_seed: null" in text
+    assert "unknown_future_key: keep_me" in text
+    assert "cluster: {}" not in text
+
+    config = yaml.safe_load(text)
+    assert config["connector"] == "duckdb"
+    assert config["dbt_project_dir"] == "analytics"
+    assert config["dbt_target"] == "dev"
+    assert config["duckdb"]["path"] == "warehouse.duckdb"
+    assert config["cluster"]["sample_seed"] is None
+    assert config["unknown_future_key"] == "keep_me"
+    assert str(tmp_path) not in text
+
+
+def test_init_keeps_an_absolute_path_for_a_warehouse_outside_the_repo(
+    tmp_path: Path, capsys
+):
+    """A warehouse outside the repo cannot be named relatively and still
+    resolve, so it stays absolute in both files."""
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "elsewhere" / "wh.duckdb"
+    rc, envelope = _run(
+        _init_argv(repo, "--connector", "duckdb", "--path", str(outside)),
+        capsys,
+    )
+    assert rc == 0, envelope
+
+    config = yaml.safe_load((repo / ".dex" / "config.yml").read_text(encoding="utf-8"))
+    assert config["duckdb"]["path"] == str(outside)
+    profiles = yaml.safe_load(
+        (repo / "analytics" / "profiles.yml").read_text(encoding="utf-8")
+    )
+    assert profiles["analytics"]["outputs"]["dev"]["path"] == str(outside)
+    assert envelope["data"]["warehouse_path"] == str(outside)
+
+
+def test_init_passes_the_dev_target_check_with_relative_paths(tmp_path: Path, capsys):
+    """`transform build --target dev` runs the dev-target check right after
+    init: the config path resolves against the repo root, the profile path
+    against the project dir, and the two must land on the same file."""
+
+    warehouse = tmp_path / "warehouse" / "x.duckdb"
+    warehouse.parent.mkdir(parents=True)
+    # Existence is all the namespace check looks at; nothing opens the file.
+    warehouse.write_bytes(b"")
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "duckdb", "--path", "warehouse/x.duckdb"),
+        capsys,
+    )
+    assert rc == 0, envelope
+
+    from exmergo_dex_core.config import load_config
+    from exmergo_dex_core.transform import dev_target
+
+    config = load_config(tmp_path)
+    assert config.connector == "duckdb"
+    # No store or connection, exactly how a free/local build wires it up.
+    warnings = dev_target.check(
+        tmp_path / "analytics", "dev", config, tmp_path, store=None, connection=None
+    )
+    assert warnings == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="mode bits are synthetic on Windows")
+def test_init_writes_profiles_owner_only(duckdb_file: Path, tmp_path: Path, capsys):
+    """The profile init renders holds no secret, but it is where a user later
+    pastes one, so it starts 0600 rather than whatever the umask gives. The rest
+    of the scaffold keeps the umask's mode."""
+
+    previous = os.umask(0o022)
+    try:
+        rc, envelope = _run(
+            _init_argv(tmp_path, "--connector", "duckdb", "--path", str(duckdb_file)),
+            capsys,
+        )
+    finally:
+        os.umask(previous)
+    assert rc == 0, envelope
+    project = tmp_path / "analytics"
+    assert (project / "profiles.yml").stat().st_mode & 0o777 == 0o600
+    assert (project / "dbt_project.yml").stat().st_mode & 0o777 == 0o644
 
 
 @pytest.mark.live_open_adapter
@@ -458,11 +628,31 @@ def test_init_postgres_bootstraps_a_project(tmp_path: Path, capsys, monkeypatch)
     # ~/.pgpass and peer auth still work at dbt runtime.
     assert "hunter2" not in rendered
     assert "env_var" in output["password"] and "PGPASSWORD" in output["password"]
+    # One identity, no note.
+    assert "notes" not in envelope["data"]
     # The dev schema choice is persisted for cmd_map's replica folding.
     config = yaml.safe_load(
         (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
     )
-    assert config["postgres"]["dev_schema"] == "dbt_dev"
+    assert config["postgres"]["dev"] == "dbt_dev"
+
+
+def test_init_postgres_renders_the_committed_build_identity(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """A committed postgres.user is the build identity, even where discovery
+    (DATABASE_URL) found dex a read-only role (#904)."""
+
+    pytest.importorskip("psycopg")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://dex_ro@db.example.com:5439/shop")
+    _seed_postgres_config(tmp_path, user="dbt_dev")
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "postgres"), capsys)
+    assert rc == 0, envelope
+    profile = yaml.safe_load(
+        (tmp_path / "analytics" / "profiles.yml").read_text(encoding="utf-8")
+    )
+    assert profile["analytics"]["outputs"]["dev"]["user"] == "dbt_dev"
+    assert "dex_ro" in envelope["data"]["notes"][0]
 
 
 def test_init_postgres_refuses_dev_schema_source_collision(
@@ -540,7 +730,24 @@ def test_init_redshift_bootstraps_a_password_profile(
     config = yaml.safe_load(
         (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
     )
-    assert config["redshift"]["dev_schema"] == "dbt_dev"
+    assert config["redshift"]["dev"] == "dbt_dev"
+
+
+def test_init_redshift_renders_the_committed_build_identity(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """Same split as Postgres (#904)."""
+
+    pytest.importorskip("redshift_connector")
+    monkeypatch.setenv("REDSHIFT_HOST", "wg.example.com")
+    monkeypatch.setenv("REDSHIFT_DATABASE", "shop")
+    monkeypatch.setenv("REDSHIFT_USER", "dex_ro")
+    _seed_redshift_config(tmp_path, user="dbt_dev")
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "redshift"), capsys)
+    assert rc == 0, envelope
+    rendered = (tmp_path / "analytics" / "profiles.yml").read_text(encoding="utf-8")
+    assert "user: dbt_dev" in rendered
+    assert "dex_ro" in envelope["data"]["notes"][0]
 
 
 def test_init_redshift_refuses_dev_schema_source_collision(
@@ -602,7 +809,145 @@ def test_init_bigquery_bootstraps_a_project(tmp_path: Path, capsys):
     )
     assert config["connector"] == "bigquery"
     assert config["bigquery"]["project"] == "test-proj"
-    assert config["bigquery"]["dev_dataset"] == "dbt_dev"
+    assert config["bigquery"]["dev"] == "dbt_dev"
+
+
+def _no_ambient_bigquery(monkeypatch) -> None:
+    """Pin the project resolution chain off the developer's machine: no gcloud
+    env vars and no Application Default Credentials (#1101)."""
+
+    from exmergo_dex_core import connect
+
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+
+    def no_adc():
+        raise connect.CredentialDiscoveryError("no ADC")
+
+    monkeypatch.setattr(connect, "_default_credentials", no_adc)
+
+
+def _connection_project(repo: Path) -> str | None:
+    """What a later command would attribute this repo's connection to."""
+
+    from exmergo_dex_core.engine import DexEngine
+
+    engine = DexEngine.from_repo(repo)
+    try:
+        return engine.connection_provenance().target.get("project")
+    finally:
+        engine.close()
+
+
+def test_init_bigquery_honors_an_explicit_project_on_a_fresh_root(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """A fresh root with no config and no ADC initializes when --project names
+    the target, and the profile, config and attribution all choose it."""
+
+    _no_ambient_bigquery(monkeypatch)
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "bigquery", "--project", "example-project"),
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert envelope["data"]["connector"] == "bigquery"
+    assert _connection_project(tmp_path) == "example-project"
+
+    profiles = yaml.safe_load(
+        (tmp_path / "analytics" / "profiles.yml").read_text(encoding="utf-8")
+    )
+    dev = profiles["analytics"]["outputs"]["dev"]
+    assert dev["type"] == "bigquery"
+    assert dev["project"] == "example-project"
+    assert dev["dataset"] == "dbt_dev"
+
+    config = yaml.safe_load(
+        (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
+    )
+    assert config["bigquery"]["project"] == "example-project"
+    assert config["bigquery"]["dev"] == "dbt_dev"
+
+
+def test_init_bigquery_explicit_project_beats_the_configured_one(
+    tmp_path: Path, capsys, monkeypatch
+):
+    _no_ambient_bigquery(monkeypatch)
+    _seed_bigquery_config(tmp_path, project="configured-project")
+    rc, envelope = _run(
+        _init_argv(
+            tmp_path, "--connector", "bigquery", "--project", "explicit-project"
+        ),
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert _connection_project(tmp_path) == "explicit-project"
+
+    profiles = yaml.safe_load(
+        (tmp_path / "analytics" / "profiles.yml").read_text(encoding="utf-8")
+    )
+    assert profiles["analytics"]["outputs"]["dev"]["project"] == "explicit-project"
+
+    config = yaml.safe_load(
+        (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
+    )
+    assert config["bigquery"]["project"] == "explicit-project"
+
+
+def test_init_refuses_an_explicit_project_on_a_non_bigquery_connector(
+    tmp_path: Path, capsys
+):
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "duckdb", "--project", "example-project"),
+        capsys,
+    )
+    assert rc == 1
+    assert "--project" in envelope["errors"][0]
+    assert "duckdb" in envelope["errors"][0]
+    assert not (tmp_path / "analytics").exists()
+
+
+@pytest.mark.parametrize(
+    "project",
+    ["", "   ", "my project", "proj/ect", "example.com:my-project:extra"],
+)
+def test_init_refuses_a_malformed_explicit_project(tmp_path: Path, capsys, project):
+    """``--project`` is a stated value, not an absent flag: a blank or
+    malformed id must fail rather than fall back to the configured or
+    discovered project, or reach the rendered profile."""
+
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "bigquery", "--project", project),
+        capsys,
+    )
+    assert rc == 1
+    assert "--project" in envelope["errors"][0]
+    assert not (tmp_path / "analytics").exists()
+
+
+def test_init_bigquery_accepts_a_domain_scoped_project(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """The legacy ``example.com:my-project`` form is still a valid explicit
+    project."""
+
+    _no_ambient_bigquery(monkeypatch)
+    rc, envelope = _run(
+        _init_argv(
+            tmp_path,
+            "--connector",
+            "bigquery",
+            "--project",
+            "example.com:my-project",
+        ),
+        capsys,
+    )
+    assert rc == 0, envelope
+    profiles = yaml.safe_load(
+        (tmp_path / "analytics" / "profiles.yml").read_text(encoding="utf-8")
+    )
+    dev = profiles["analytics"]["outputs"]["dev"]
+    assert dev["project"] == "example.com:my-project"
 
 
 def test_init_bigquery_without_a_project_errors_actionably(
@@ -1103,7 +1448,7 @@ def test_init_clickhouse_bootstraps_a_two_part_namespace_profile(
     config = yaml.safe_load(
         (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
     )
-    assert config["clickhouse"]["dev_database"] == "dbt_dev"
+    assert config["clickhouse"]["dev"] == "dbt_dev"
 
 
 def test_init_clickhouse_renders_a_cap_the_build_can_tighten(
@@ -1162,3 +1507,151 @@ def test_init_clickhouse_refuses_dev_database_source_collision(
     assert rc == 1
     assert "dev_database" in envelope["errors"][0]
     assert "clickhouse.databases" in envelope["errors"][0]
+
+
+def _seed_trino_config(repo: Path, **target) -> None:
+    (repo / ".dex").mkdir(parents=True, exist_ok=True)
+    (repo / ".dex" / "config.yml").write_text(
+        yaml.safe_dump({"trino": target}), encoding="utf-8"
+    )
+
+
+def _trino_env(monkeypatch, **env) -> None:
+    for var in (
+        "TRINO_URL",
+        "TRINO_HOST",
+        "TRINO_USER",
+        "TRINO_PASSWORD",
+        "TRINO_JWT_TOKEN",
+        "TRINO_HTTP_SCHEME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+def _trino_output(repo: Path) -> tuple[str, dict]:
+    rendered = (repo / "analytics" / "profiles.yml").read_text(encoding="utf-8")
+    return rendered, yaml.safe_load(rendered)["analytics"]["outputs"]["dev"]
+
+
+def test_init_trino_renders_a_dev_only_profile_in_the_dev_catalog(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """dbt-trino's `database` is the Trino catalog, and dbt never creates one,
+    so the dev catalog is the committed one and the dev schema defaults."""
+
+    pytest.importorskip("trino")
+    _trino_env(monkeypatch, TRINO_URL="http://dex_ro@trino.internal:8080/memory/app")
+    _seed_trino_config(tmp_path, dev_catalog="lake", catalogs=["memory.app"])
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "trino"), capsys)
+    assert rc == 0, envelope
+    assert envelope["data"]["connector"] == "trino"
+
+    _rendered, output = _trino_output(tmp_path)
+    assert output["type"] == "trino"
+    assert output["method"] == "none"
+    assert output["host"] == "trino.internal"
+    assert output["port"] == 8080
+    assert output["http_scheme"] == "http"
+    assert output["database"] == "lake"
+    assert output["schema"] == "dbt_dev"
+    assert output["threads"] == 1
+    # The writing identity is separable from the reading one without editing
+    # the file: TRINO_USER, defaulting to the discovered user.
+    assert output["user"] == "{{ env_var('TRINO_USER', 'dex_ro') }}"
+
+    config = yaml.safe_load(
+        (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
+    )
+    assert config["trino"]["dev_schema"] == "dbt_dev"
+
+
+@pytest.mark.parametrize(
+    ("env", "method", "key", "secret"),
+    [
+        ({"TRINO_PASSWORD": "hunter2-never-rendered"}, "ldap", "password", "hunter2"),
+        ({"TRINO_JWT_TOKEN": "eyJ-never-rendered"}, "jwt", "jwt_token", "eyJ"),
+    ],
+)
+def test_init_trino_renders_the_discovered_method_with_no_secret(
+    tmp_path: Path, capsys, monkeypatch, env, method, key, secret
+):
+    pytest.importorskip("trino")
+    _trino_env(monkeypatch, **env)
+    _seed_trino_config(tmp_path, host="trino.internal", user="dbt", dev_catalog="lake")
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "trino"), capsys)
+    assert rc == 0, envelope
+
+    rendered, output = _trino_output(tmp_path)
+    assert output["method"] == method
+    assert output["http_scheme"] == "https"
+    # dbt-trino turns certificate checking off when cert is unset, for the very
+    # identity whose credential this profile sends.
+    assert output["cert"] is True
+    assert output["port"] == 443
+    assert secret not in rendered
+    assert "env_var(" in output[key]
+
+
+def test_init_trino_renders_a_cap_the_build_can_tighten(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """The references have to survive the yaml round trip intact: an f-string
+    collapses the closing `}}` to one brace, which renders a profile that
+    parses, applies, and caps nothing. The defaults are real caps: on Trino
+    '0s' fails every statement rather than meaning unlimited."""
+
+    pytest.importorskip("trino")
+    from exmergo_dex_core.transform import init
+
+    _trino_env(monkeypatch, TRINO_URL="http://dex_ro@trino.internal:8080")
+    _seed_trino_config(tmp_path, dev_catalog="lake")
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "trino"), capsys)
+    assert rc == 0, envelope
+
+    _rendered, output = _trino_output(tmp_path)
+    properties = output["session_properties"]
+    assert properties == init.trino_session_properties()
+    assert properties["query_max_run_time"] == (
+        "{{ env_var('" + init.TRINO_QUERY_MAX_RUN_TIME_ENV + "', '300s') }}"
+    )
+    assert properties["query_max_scan_physical_bytes"].endswith("', '100GB') }}")
+
+
+def test_init_trino_needs_a_dev_catalog(tmp_path: Path, capsys, monkeypatch):
+    pytest.importorskip("trino")
+    _trino_env(monkeypatch, TRINO_URL="http://dex_ro@trino.internal:8080")
+    _seed_trino_config(tmp_path)
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "trino"), capsys)
+    assert rc == 1
+    assert "trino.dev" in envelope["errors"][0]
+
+
+def test_init_trino_refuses_a_dev_target_that_is_a_source(
+    tmp_path: Path, capsys, monkeypatch
+):
+    pytest.importorskip("trino")
+    _trino_env(monkeypatch, TRINO_URL="http://dex_ro@trino.internal:8080")
+    _seed_trino_config(
+        tmp_path, dev_catalog="lake", dev_schema="app", catalogs=["lake.app"]
+    )
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "trino"), capsys)
+    assert rc == 1
+    assert "trino.catalogs" in envelope["errors"][0]
+
+
+def test_init_trino_refuses_galaxy_before_rendering(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """A profile for a deployment dex refuses would hand dbt a target the guard
+    can never see, so nothing is written."""
+
+    _trino_env(
+        monkeypatch, TRINO_URL="https://me:pw@acme.trino.galaxy.starburst.io:443"
+    )
+    _seed_trino_config(tmp_path, deployment="galaxy", dev_catalog="lake")
+    rc, envelope = _run(_init_argv(tmp_path, "--connector", "trino"), capsys)
+    assert rc == 1
+    assert "Starburst Galaxy" in envelope["errors"][0]
+    assert not (tmp_path / "analytics").exists()

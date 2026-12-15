@@ -49,9 +49,10 @@ class SemanticLayer(Protocol):
     """The behavior required from a semantic layer and its runtime.
 
     A layer is the semantic system of record, whether it is a local dbt
-    artifact, dbt Cloud, or native Ossie documents.  ``backend`` was the old
-    name for this seam; it hid that all three implementations own discovery as
-    well as execution.
+    artifact, dbt Cloud, native Ossie documents, SLayer model files, Cube
+    model files, or Databricks Metric View files.
+    ``backend`` was the old name for this seam; it hid that every
+    implementation owns discovery as well as execution.
     """
 
     descriptor: BackendDescriptor
@@ -63,6 +64,18 @@ class SemanticLayer(Protocol):
     def values(self, dimension: str, metrics: list[str]) -> Any: ...
 
     def filter_refs(self, clauses: list[str]) -> list[str] | None: ...
+
+    def time_axis_refs(self, metrics: list[str]) -> list[str] | None:
+        """The dimension tokens this layer's time token buckets for ``metrics``.
+
+        A time grouping (MetricFlow's ``metric_time``, SLayer's ``--grain``)
+        projects the time dimension of each measure the metrics read, without
+        the caller naming it, so the PII gate screens these tokens as it screens
+        a grouped dimension. None is this backend's stated position that it
+        cannot resolve them, which leaves the time token on the name heuristic
+        and the result disclosing that it did.
+        """
+        ...
 
     def declared_relationships(self) -> list[Any]:
         """Native full-pair declarations, or an empty list when unavailable."""
@@ -78,6 +91,15 @@ class SemanticLayer(Protocol):
         sole declaration channel for its repository, such as native Ossie
         documents, which are never a transformation project and so have no
         other route to grain detection.
+        """
+        ...
+
+    def declared_models(self) -> tuple[dict[str, Any], list[str]]:
+        """Declarations this layer states itself, by model, and notes (#977).
+
+        Empty on the same terms as :meth:`declared_keys`. The notes say what the
+        layer's metadata held that could not be read, since that metadata is
+        untrusted text and a malformed block must never raise.
         """
         ...
 
@@ -145,9 +167,31 @@ def values_gap(backend: Any) -> str:
     )
 
 
+# Which deployment an execution override selects, for the vendors where the two
+# are one axis: dbt's local artifact is the only thing dex can execute, and dbt
+# Cloud the only thing that executes for itself.
 _EXECUTION_DEPLOYMENTS: dict[str, dict[str, str]] = {
     "dbt": {EXECUTION_DEX: "local", EXECUTION_VENDOR: "dbt_cloud"},
     "ossie": {EXECUTION_DEX: "local"},
+    "slayer": {EXECUTION_DEX: "local"},
+    "databricks": {EXECUTION_DEX: "local"},
+    "snowflake": {EXECUTION_DEX: "local"},
+}
+
+# The vendors whose deployment (where the layer runs) and execution (who runs
+# the SQL) are independent axes, and the executions each offers in this release.
+# Every Cube deployment serves the same REST API, so `--local` and `--api` choose
+# who executes and leave the configured deployment alone: Cube renders over
+# `/v1/sql` and dex executes, or Cube executes over `/v1/load` (#914).
+_INDEPENDENT_EXECUTIONS: dict[str, tuple[str, ...]] = {
+    "cube": (EXECUTION_DEX, EXECUTION_VENDOR),
+}
+
+# Who executes on each such deployment when neither flag is given: dex on a Cube
+# Core the user runs, Cube on Cube Cloud, as dbt Cloud executes for itself.
+_DEFAULT_EXECUTIONS: dict[tuple[str, str], str] = {
+    ("cube", "local"): EXECUTION_DEX,
+    ("cube", "cube_cloud"): EXECUTION_VENDOR,
 }
 
 
@@ -171,6 +215,57 @@ def _local_ossie(engine: Any) -> SemanticLayer:
     return LocalOssieLayer.from_engine(engine)
 
 
+def _local_slayer(engine: Any) -> SemanticLayer:
+    from .slayer import LocalSlayerLayer
+
+    return LocalSlayerLayer.from_engine(engine)
+
+
+def _local_cube(engine: Any) -> SemanticLayer:
+    from .cube import LocalCubeLayer
+
+    return LocalCubeLayer.from_engine(engine)
+
+
+def _cube_cloud_render(engine: Any) -> SemanticLayer:
+    from .cube import LocalCubeLayer
+
+    return LocalCubeLayer.from_engine(engine, deployment="cube_cloud")
+
+
+def _cube_vendor(deployment: str) -> Callable[[Any], SemanticLayer]:
+    def build(engine: Any) -> SemanticLayer:
+        from .cube_vendor import CubeVendorLayer
+
+        return CubeVendorLayer.from_engine(engine, deployment=deployment)
+
+    return build
+
+
+def _local_metric_views(engine: Any) -> SemanticLayer:
+    from .metric_views import LocalMetricViewLayer
+
+    return LocalMetricViewLayer.from_engine(engine)
+
+
+def _workspace_metric_views(engine: Any) -> SemanticLayer:
+    from .metric_views_workspace import WorkspaceMetricViewLayer
+
+    return WorkspaceMetricViewLayer.from_engine(engine)
+
+
+def _local_semantic_views(engine: Any) -> SemanticLayer:
+    from .semantic_views import LocalSemanticViewLayer
+
+    return LocalSemanticViewLayer.from_engine(engine)
+
+
+def _account_semantic_views(engine: Any) -> SemanticLayer:
+    from .semantic_views_account import AccountSemanticViewLayer
+
+    return AccountSemanticViewLayer.from_engine(engine)
+
+
 # Which backend answers for a resolved (vendor, deployment) pair. A table rather
 # than a chain of conditions, so a vendor is a row here and nowhere else, and so
 # a deployment that resolved is a deployment that gets used: the previous shape
@@ -184,6 +279,20 @@ _BACKENDS: dict[tuple[str, str], Callable[[Any], SemanticLayer]] = {
     ("dbt", "local"): _local_metricflow,
     ("dbt", "dbt_cloud"): _hosted_dbt_cloud,
     ("ossie", "local"): _local_ossie,
+    ("slayer", "local"): _local_slayer,
+    ("cube", "local"): _local_cube,
+    ("databricks", "local"): _local_metric_views,
+    ("databricks", "databricks_workspace"): _workspace_metric_views,
+    ("snowflake", "local"): _local_semantic_views,
+    ("snowflake", "snowflake_account"): _account_semantic_views,
+}
+
+# The vendors whose deployment and execution are independent, keyed by all three.
+_EXECUTION_BACKENDS: dict[tuple[str, str, str], Callable[[Any], SemanticLayer]] = {
+    ("cube", "local", EXECUTION_DEX): _local_cube,
+    ("cube", "local", EXECUTION_VENDOR): _cube_vendor("local"),
+    ("cube", "cube_cloud", EXECUTION_DEX): _cube_cloud_render,
+    ("cube", "cube_cloud", EXECUTION_VENDOR): _cube_vendor("cube_cloud"),
 }
 
 # Deployments dex executes itself, so a hosted semantic source (a dbt Cloud
@@ -202,6 +311,43 @@ _SOURCE_REFUSALS: dict[tuple[str, str], str] = {
         "meaning for native Apache Ossie documents, which are files in this "
         "repository. Drop the source, or select a hosted dbt semantic layer "
         "with semantic.vendor: dbt and semantic.deployment: dbt_cloud"
+    ),
+    ("slayer", "local"): (
+        "a semantic source supplies a hosted dbt Cloud token and has no "
+        "meaning for SLayer model files, which are files in this repository. "
+        "Drop the source, or select a hosted dbt semantic layer with "
+        "semantic.vendor: dbt and semantic.deployment: dbt_cloud"
+    ),
+    ("cube", "local"): (
+        "a semantic source supplies a hosted token and has no meaning for a Cube "
+        "Core, which verifies tokens dex mints from CUBEJS_API_SECRET. Drop the "
+        "source, or set semantic.deployment: cube_cloud to send it to Cube Cloud"
+    ),
+    ("databricks", "local"): (
+        "a semantic source supplies a hosted dbt Cloud token and has no "
+        "meaning for Databricks Metric View files, which are files in this "
+        "repository. Drop the source, or select a hosted dbt semantic layer with "
+        "semantic.vendor: dbt and semantic.deployment: dbt_cloud"
+    ),
+    ("databricks", "databricks_workspace"): (
+        "a semantic source supplies a hosted dbt Cloud token and has no "
+        "meaning for Databricks Metric Views read from Unity Catalog, which are "
+        "read through this engine's own Databricks connection and credential. "
+        "Drop the source, or select a hosted dbt semantic layer with "
+        "semantic.vendor: dbt and semantic.deployment: dbt_cloud"
+    ),
+    ("snowflake", "local"): (
+        "a semantic source supplies a hosted dbt Cloud token and has no "
+        "meaning for Snowflake Semantic View files, which are files in this "
+        "repository. Drop the source, or select a hosted dbt semantic layer with "
+        "semantic.vendor: dbt and semantic.deployment: dbt_cloud"
+    ),
+    ("snowflake", "snowflake_account"): (
+        "a semantic source supplies a hosted dbt Cloud token and has no "
+        "meaning for Snowflake Semantic Views read from the account, which are "
+        "read through this engine's own Snowflake connection and credential. "
+        "Drop the source, or select a hosted dbt semantic layer with "
+        "semantic.vendor: dbt and semantic.deployment: dbt_cloud"
     ),
 }
 
@@ -224,6 +370,31 @@ def resolve_semantic_layer(
             f"{', '.join(sorted(SEMANTIC_DEPLOYMENTS))}"
         )
 
+    configured = getattr(semantic, "deployment", None) or getattr(
+        semantic, "backend", None
+    )
+    if vendor in _INDEPENDENT_EXECUTIONS:
+        deployment = canonical_semantic_deployment(configured or "local")
+        if api or local:
+            execution = EXECUTION_VENDOR if api else EXECUTION_DEX
+        else:
+            execution = _DEFAULT_EXECUTIONS.get((vendor, deployment), EXECUTION_DEX)
+        if execution not in _INDEPENDENT_EXECUTIONS[vendor]:
+            raise SemanticBackendError(
+                f"semantic vendor '{vendor}' has no "
+                f"{'hosted' if api else 'local'} execution in this release"
+            )
+        build = _EXECUTION_BACKENDS.get((vendor, deployment, execution))
+        if build is None:
+            raise SemanticBackendError(
+                f"vendor '{vendor}' has no deployment '{deployment}'; use one of "
+                f"{', '.join(SEMANTIC_DEPLOYMENTS[vendor])} (or pass --local / --api)"
+            )
+        if getattr(engine, "semantic_source", None) is not None:
+            refusal = _SOURCE_REFUSALS.get((vendor, deployment))
+            if refusal is not None:
+                raise SemanticBackendError(refusal)
+        return build(engine)
     if api or local:
         execution = EXECUTION_VENDOR if api else EXECUTION_DEX
         try:
@@ -234,12 +405,18 @@ def resolve_semantic_layer(
                 f"{'hosted' if api else 'local'} execution override"
             ) from exc
     else:
-        configured = getattr(semantic, "deployment", None) or getattr(
-            semantic, "backend", None
-        )
         deployment = canonical_semantic_deployment(configured or "local")
 
     build = _BACKENDS.get((vendor, deployment))
+    if build is None and deployment in SEMANTIC_DEPLOYMENTS[vendor]:
+        # A deployment the vendor has, with no runtime dex can drive yet. Said
+        # as that, rather than as a deployment that does not exist, which would
+        # send the reader to change a setting that is already right.
+        raise SemanticBackendError(
+            f"dex has no `explore semantic` backend for semantic vendor "
+            f"'{vendor}' yet; the {vendor} layer is configured, and this command "
+            "cannot read it"
+        )
     if build is None:
         raise SemanticBackendError(
             f"vendor '{vendor}' has no deployment '{deployment}'; use one of "
@@ -250,6 +427,35 @@ def resolve_semantic_layer(
         if refusal is not None:
             raise SemanticBackendError(refusal)
     return build(engine)
+
+
+def resolve_hosted_semantic_layer(engine: Any) -> SemanticLayer:
+    """The layer ``--use-hosted-semantic-layer`` reads: the configured
+    deployment where it is not the repository's own (dbt Cloud, Snowflake's
+    account, #1357, or Databricks' Unity Catalog, #1364), else the vendor's
+    hosted execution override (``--api``).
+
+    Read off the configured deployment rather than a vendor name, so a deployment
+    whose catalog is the account folds in what it read there instead of being
+    sent to an override the vendor does not have.
+    """
+
+    from ...config import canonical_semantic_deployment
+
+    semantic = getattr(engine.config, "semantic", None)
+    configured = canonical_semantic_deployment(
+        getattr(semantic, "deployment", None)
+        or getattr(semantic, "backend", None)
+        or "local"
+    )
+    if configured != "local":
+        return resolve_semantic_layer(engine)
+    # A vendor whose local deployment already reads its repository's files has
+    # no hosted catalog to fold in: Cube's `--api` on a Core is the same files.
+    vendor = (getattr(semantic, "vendor", None) or "dbt").strip().lower()
+    if vendor in _INDEPENDENT_EXECUTIONS:
+        return resolve_semantic_layer(engine)
+    return resolve_semantic_layer(engine, api=True)
 
 
 # RETRO: Compatibility names retained for callers that imported the first version of

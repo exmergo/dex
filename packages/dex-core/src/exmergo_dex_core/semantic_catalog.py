@@ -284,6 +284,26 @@ class MetricInfo:
     vendor_params: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class CompiledOnly:
+    """A definition the layer holds that only the vendor's compiler can read.
+
+    Some formats are only effective once compiled: a Cube YAML file is rendered
+    as Jinja first, a JS model needs Node, and ``extends`` is resolved by the
+    compiler. dex reads none of that statically, and translating a guess out of
+    it would be a catalog claiming definitions nobody reviewed in that shape. So
+    such a definition is named here instead, as part of the layer whose contents
+    this catalog does not carry, and never as an absent one.
+
+    ``element`` is the cube or view within the file where only that element is
+    compiled-only (``extends``), and ``None`` where the whole file is.
+    """
+
+    file: str
+    reason: str
+    element: str | None = None
+
+
 @dataclass
 class SemanticCatalogView:
     """A semantic layer as a read catalog, from whatever holds it.
@@ -300,10 +320,28 @@ class SemanticCatalogView:
     profiled column, which makes that resolution the project format's job rather
     than something a query backend re-derives. A token whose reference is a
     computed expression is absent rather than guessed, because guessing a column
-    out of an expression makes the gate over-claim.
+    out of an expression makes the gate over-claim. The relation may be partially
+    qualified where the format names one only partially (a SLayer ``sql_table``
+    such as ``main.orders``): the gate resolves it against the cache by suffix,
+    so it belongs here even where the catalog's own ``relation`` stays empty.
+
+    ``computed_columns`` is the other half of that resolution, for the tokens
+    ``physical_columns`` leaves out: ``token -> (relation, expression)`` for an
+    element defined as an expression over its model's columns. It is never
+    serialized either. The gate parses the expression and screens the columns it
+    reads, because a computed dimension over a flagged column with a neutral name
+    (``upper(email)`` named ``contact_key``) would otherwise pass on that name,
+    and refuses one it cannot parse. It is not a column guessed out of an
+    expression: the gate screens every column the expression reads and reports
+    them as what was read, never as the column behind the element.
 
     ``notes`` is how a format says what it could not supply, the way
     ``ProjectDefinitions.notes`` and ``SemanticLayer.notes`` do.
+
+    ``compiled_only`` names the definitions the layer holds that the reader
+    cannot translate without the vendor's compiler (see :class:`CompiledOnly`).
+    Serialized only when non-empty, and survives every narrowing, because it is
+    a statement about the layer rather than about the elements in view.
     """
 
     semantic_models: list[SemanticModelInfo] = field(default_factory=list)
@@ -314,6 +352,8 @@ class SemanticCatalogView:
     dimension_scope: str = DIMENSIONS_PER_DECLARATION
     notes: list[str] = field(default_factory=list)
     physical_columns: dict[str, tuple[str, str]] = field(default_factory=dict)
+    computed_columns: dict[str, tuple[str, str]] = field(default_factory=dict)
+    compiled_only: list[CompiledOnly] = field(default_factory=list)
 
     def narrowed_to(self, metrics: list[str]) -> tuple[SemanticCatalogView, list[str]]:
         """This catalog narrowed to the metrics named, as ``(catalog, unknown)``.
@@ -341,12 +381,15 @@ class SemanticCatalogView:
         unknown = [name for name in wanted if name not in by_name]
         kept_metrics = [by_name[name] for name in wanted if name in by_name]
 
-        kept_measures = {
-            name for m in kept_metrics for name in (m.input_measures or [])
-        }
         kept_models = {name for m in kept_metrics for name in (m.semantic_models or [])}
         kept_dimensions = {name for m in kept_metrics for name in m.dimensions}
-        measures = [m for m in self.measures if m.name in kept_measures]
+        read = {
+            id(found)
+            for metric in kept_metrics
+            for name in (metric.input_measures or ())
+            if (found := self.measure_for(metric, name)) is not None
+        }
+        measures = [m for m in self.measures if id(m) in read]
         dimensions = [d for d in self.dimensions if d.name in kept_dimensions]
         kept_models.update(m.semantic_model for m in measures if m.semantic_model)
         kept_models.update(d.semantic_model for d in dimensions if d.semantic_model)
@@ -368,6 +411,25 @@ class SemanticCatalogView:
             ),
             unknown,
         )
+
+    def measure_for(self, metric: MetricInfo, name: str) -> MeasureInfo | None:
+        """The measure ``name`` that ``metric`` reads, or None.
+
+        A measure name is unique across a MetricFlow layer, and only within its
+        semantic model in a format that scopes measures to their model (two Cube
+        cubes can each declare ``count``). So a name that more than one model
+        declares resolves through the semantic models the metric names, and is
+        None where that still leaves more than one: picking one would read the
+        other model's measure as this metric's.
+        """
+
+        if name not in (metric.input_measures or ()):
+            return None
+        found = [m for m in self.measures if m.name == name]
+        if len(found) > 1:
+            owners = set(metric.semantic_models or ())
+            found = [m for m in found if m.semantic_model in owners]
+        return found[0] if len(found) == 1 else None
 
     def matching(self, terms: list[str]) -> tuple[SemanticCatalogView, list[str]]:
         """This catalog narrowed to what the search terms touch, as
@@ -399,7 +461,10 @@ class SemanticCatalogView:
 
         Matching is case-insensitive substring over each element's name, label and
         description, plus a metric's own groupable tokens, so searching a
-        dimension token finds the metrics that can be grouped by it.
+        dimension token finds the metrics that can be grouped by it, and the
+        ``synonyms`` a layer declares for a dimension or a metric (a Databricks
+        Metric View's, carried in ``vendor_params``), which exist for exactly this:
+        finding an element by a word other than its name.
         """
 
         wanted = list(
@@ -410,6 +475,10 @@ class SemanticCatalogView:
 
         def hits(term: str, *values: Any) -> bool:
             return any(term in str(value).lower() for value in values if value)
+
+        def synonyms(element: Any) -> list[str]:
+            listed = (getattr(element, "vendor_params", None) or {}).get("synonyms")
+            return [str(s) for s in listed] if isinstance(listed, list) else []
 
         matched: set[str] = set()
         unmatched: list[str] = []
@@ -422,6 +491,7 @@ class SemanticCatalogView:
                     metric.label,
                     metric.description,
                     *metric.dimensions,
+                    *synonyms(metric),
                 ):
                     found.add(metric.name)
             # An element other than a metric is matched for the metrics that
@@ -457,6 +527,7 @@ class SemanticCatalogView:
                     dimension.definition,
                     dimension.label,
                     dimension.description,
+                    *synonyms(dimension),
                 )
             }
             for metric in self.metrics:
@@ -698,3 +769,65 @@ def qualified_dimension(entity: str | None, name: str) -> str:
     """
 
     return f"{entity}__{name}" if entity else name
+
+
+def time_axis_tokens(view: SemanticCatalogView, metrics: list[str]) -> list[str] | None:
+    """The dimension tokens a time grouping on these metrics actually buckets.
+
+    A layer's time token (MetricFlow's ``metric_time``, or a SLayer ``--grain``)
+    is one name over many columns: it resolves per measure to that measure's agg
+    time dimension, on the measure's own semantic model. So a query grouped by it
+    projects those columns as surely as one grouped by their own tokens, and this
+    is those tokens, the same ones a caller would name to group by the same
+    columns, so the PII gate can screen them as it screens a grouped dimension.
+
+    Read through ``input_measures`` where the layer reports them. A layer that
+    declares no measures (SLayer) states the axis on the metric, over the one
+    semantic model it is queried from, and that is read instead.
+
+    None where any part of the answer is unknown (a metric, measure, model or
+    declaration the view cannot place), never a partial list: a ratio whose one
+    side resolves would otherwise read as fully screened. A None leaves the time
+    token on the name heuristic, and the result says so.
+    """
+
+    by_metric = {metric.name: metric for metric in view.metrics}
+    by_model = {model.name: model for model in view.semantic_models}
+
+    def declaration(model_name: str | None, definition: str | None) -> str | None:
+        model = by_model.get(model_name or "")
+        if model is None or not definition:
+            return None
+        own = qualified_dimension(model.primary_entity, definition)
+        candidates = [
+            row.name
+            for row in view.dimensions
+            if row.semantic_model == model.name and row.definition == definition
+        ]
+        if own in candidates:
+            return own
+        return candidates[0] if candidates else None
+
+    tokens: list[str] = []
+    for name in metrics:
+        metric = by_metric.get(name)
+        if metric is None:
+            return None
+        if metric.input_measures:
+            axes = []
+            for measure_name in metric.input_measures:
+                measure = view.measure_for(metric, measure_name)
+                if measure is None:
+                    return None
+                axes.append((measure.semantic_model, measure.agg_time_dimension))
+        elif metric.time_axis and len(metric.semantic_models or ()) == 1:
+            owner = (metric.semantic_models or [None])[0]
+            axes = [(owner, axis) for axis in metric.time_axis]
+        else:
+            return None
+        for model_name, definition in axes:
+            token = declaration(model_name, definition)
+            if token is None:
+                return None
+            tokens.append(token)
+    return list(dict.fromkeys(tokens)) or None

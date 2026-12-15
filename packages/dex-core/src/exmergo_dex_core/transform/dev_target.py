@@ -31,15 +31,16 @@ legitimate thing to have, and dex proposes rather than imposes.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from ..config import CONFIG_FILE, DexConfig
+from ..connect import _profile_scalar
 from ..dbt_project import (
-    MANIFEST_PATH,
     PROFILES_FILE,
     duckdb_target_path,
     target_auth_method,
@@ -47,6 +48,9 @@ from ..dbt_project import (
     target_role,
 )
 from ..dbt_project import load as load_project
+from ..dbt_project import (
+    manifest_file as compiled_manifest_file,
+)
 from ..errors import DexError
 from ..storage import DEX_DIR, ExploreStore
 
@@ -82,12 +86,17 @@ _DRIFT_FIELDS: dict[str, tuple[tuple[str, str, str], ...]] = {
     # dbt-clickhouse has no `database` key: its `schema` is the ClickHouse
     # database, which is the same two-part-namespace fact the adapter encodes.
     "clickhouse": (("dev_database", "clickhouse.dev_database", "schema"),),
+    # dbt-trino's `database` is the Trino catalog.
+    "trino": (
+        ("dev_catalog", "trino.dev_catalog", "database"),
+        ("dev_schema", "trino.dev_schema", "schema"),
+    ),
     "duckdb": (("path", "duckdb.path", "path"),),
 }
 
 # Connectors whose identifiers are case-insensitive, so DBT_DEV and dbt_dev are
 # the same namespace and must not be reported as drift.
-_CASE_FOLDING = {"snowflake"}
+_CASE_FOLDING = {"snowflake", "trino"}
 
 
 def _resolve_declared_path(declared: str, base_dir: Path) -> Path:
@@ -110,6 +119,7 @@ def check(
     *,
     store: ExploreStore | None = None,
     connection: ConnectionSource | None = None,
+    env: dict | os._Environ | None = None,
 ) -> list[str]:
     """Refuse a dev target that has drifted or does not exist. Returns warnings.
 
@@ -124,10 +134,30 @@ def check(
     than running it.
     """
 
+    from ..connect import assert_deployment_supported, mirror_view
+    from ..errors import ConfigurationError
+
+    if config.connector == "motherduck" and config.motherduck is not None:
+        # The dev target of a MotherDuck project is its local mirror, read
+        # through the DuckDB connector (#822). A caller that has not switched
+        # yet (setup, which preflights before any command runs) is held to the
+        # same view, so a correct profile is never refused as a connector
+        # mismatch.
+        config = mirror_view(config)
+    try:
+        # First, and here as well as at connect: a build whose pricing
+        # connection fails degrades to a note and runs dbt anyway, so this is
+        # the last point a refused deployment can be stopped before dbt spends.
+        assert_deployment_supported(config.connector, config)
+    except ConfigurationError as exc:
+        raise DevTargetError(str(exc)) from exc
     project = Path(project_dir)
     profile = target_identifiers(project, target)
-    _assert_no_drift(project, target, config, profile, repo_root)
+    drift_warnings = _assert_no_drift(
+        project, target, config, profile, repo_root, env=env
+    )
     return [
+        *drift_warnings,
         *_assert_build_cap_reachable(project, target, config),
         *_assert_namespace_exists(
             project,
@@ -138,37 +168,46 @@ def check(
     ]
 
 
+def missing_cap_references(project: Path, target: str, connector: str) -> list[str]:
+    """The build-cap variables ``target``'s profile block fails to reference.
+
+    On a connector whose cap rides the profile (ClickHouse ``custom_settings``,
+    Trino ``session_properties``), ``transform build`` fills ``env_var``
+    references from the confirmed budget. A hand-written profile without them is
+    valid and builds fine; what it cannot do is be capped. Empty when every
+    reference is there, and for a connector whose cap does not ride the profile
+    at all (see ``init.BUILD_CAP_REFERENCES``).
+    """
+
+    from .init import BUILD_CAP_REFERENCES
+
+    entry = BUILD_CAP_REFERENCES.get(connector)
+    if entry is None:
+        return []
+    key, names = entry
+    block = _raw_target_key(project, target, key)
+    rendered = " ".join(str(v) for v in block.values()) if block else ""
+    return [name for name in names if name not in rendered]
+
+
 def _assert_build_cap_reachable(
     project: Path, target: str, config: DexConfig
 ) -> list[str]:
     """Warn when dex cannot tighten the build's server-side cap.
-
-    On ClickHouse the cap rides the profile's ``custom_settings`` through two
-    ``env_var`` references that ``transform build`` fills from the confirmed
-    budget. A hand-written profile without them is perfectly valid and builds
-    fine; what it cannot do is be capped, so the confirmed budget bounds the
-    estimate and nothing bounds a statement that outruns it.
 
     A warning, never a refusal, matching this module's posture: dex does not
     own the profile. But it has to be said out loud, because the alternative is
     a build that reports it was capped when it was not.
     """
 
-    if config.connector != "clickhouse":
-        return []
-    from .init import CH_MAX_BYTES_TO_READ_ENV, CH_MAX_EXECUTION_TIME_ENV
-
-    settings = _raw_target_key(project, target, "custom_settings")
-    rendered = " ".join(str(v) for v in settings.values()) if settings else ""
-    missing = [
-        name
-        for name in (CH_MAX_EXECUTION_TIME_ENV, CH_MAX_BYTES_TO_READ_ENV)
-        if name not in rendered
-    ]
+    missing = missing_cap_references(project, target, config.connector)
     if not missing:
         return []
+    from .init import BUILD_CAP_REFERENCES
+
+    key = BUILD_CAP_REFERENCES[config.connector][0]
     return [
-        "this profile's custom_settings do not reference "
+        f"this profile's {key} do not reference "
         f"{' or '.join(missing)}, so `transform build` cannot wind the "
         "confirmed budget down into a server-side cap for this connector. The "
         "budget still bounds the estimate; nothing bounds a statement that "
@@ -210,45 +249,141 @@ def _raw_target_key(project: Path, target: str, key: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _check_dev_drift(
+    connector: str,
+    target_config: Any,
+    profile: dict[str, str],
+    target: str,
+    env: dict | os._Environ,
+    warnings: list[str],
+) -> list[str]:
+    """Check dev namespace drift when ``<connector>.dev`` was configured (#1541)."""
+    if "dev" not in target_config.model_fields_set or not target_config.dev:
+        return []
+    fold = connector in _CASE_FOLDING
+
+    def resolve(key: str) -> str | None:
+        raw = profile.get(key)
+        if raw is None:
+            return None
+        if "{{" in str(raw):
+            resolved = _profile_scalar(raw, env)
+            if resolved is None:
+                warnings.append(
+                    f"could not resolve {PROFILES_FILE} target '{target}' "
+                    f"{key} template: {raw}; skipping dev-target drift check "
+                    "for this field"
+                )
+                return None
+            return resolved
+        return str(raw)
+
+    divergent: list[str] = []
+
+    def check_match(profile_key: str, want: str) -> None:
+        got = resolve(profile_key)
+        if got is None:
+            return
+        if (want.upper() == got.upper()) if fold else (want == got):
+            return
+        divergent.append(
+            f"  {connector}.dev: {target_config.dev}\n"
+            f"  {PROFILES_FILE} {target}.{profile_key}: {got}"
+        )
+
+    if connector == "bigquery":
+        if "." in target_config.dev:
+            proj, ds = target_config.dev.split(".", 1)
+            check_match("project", proj)
+            check_match("dataset", ds)
+        else:
+            check_match("dataset", target_config.dev)
+    elif connector in ("snowflake", "databricks"):
+        first, second = target_config.dev.split(".", 1)
+        check_match("database" if connector == "snowflake" else "catalog", first)
+        check_match("schema", second)
+    elif connector == "trino":
+        first, second = target_config.dev.split(".", 1)
+        check_match("database", first)
+        check_match("schema", second)
+    elif connector in ("postgres", "redshift", "clickhouse"):
+        check_match("schema", target_config.dev)
+
+    return divergent
+
+
 def _assert_no_drift(
     project: Path,
     target: str,
     config: DexConfig,
     profile: dict[str, str],
     repo_root: Path | str,
-) -> None:
+    env: dict | os._Environ | None = None,
+) -> list[str]:
     if not profile:
-        return
+        return []
+    if env is None:
+        env = os.environ
     config_rel = f"{DEX_DIR}/{CONFIG_FILE}"
     profile_rel = _relative(project / PROFILES_FILE, repo_root)
 
+    _refuse_motherduck_output(profile, target, profile_rel, env)
     profile_type = profile.get("type")
-    if profile_type and profile_type != config.connector:
-        raise DevTargetError(
-            f"{config_rel} and {profile_rel} disagree about the connector: "
-            f"config.yml says connector: {config.connector}, {PROFILES_FILE} "
-            f"target '{target}' says type: {profile_type}; edit one to match the "
-            "other (dex never rewrites a profile you may have hand-edited)"
-        )
+    if profile_type:
+        profile_type_resolved = _profile_scalar(profile_type, env) or profile_type
+        if profile_type_resolved != config.connector:
+            raise DevTargetError(
+                f"{config_rel} and {profile_rel} disagree about the connector: "
+                f"config.yml says connector: {config.connector}, {PROFILES_FILE} "
+                f"target '{target}' says type: {profile_type}; edit one to match the "
+                "other (dex never rewrites a profile you may have hand-edited)"
+            )
 
     target_config = getattr(config, config.connector, None)
     if target_config is None:
-        return
+        return []
     fold = config.connector in _CASE_FOLDING
     divergent = []
+    warnings: list[str] = []
+    from ..config import DEV_ALIASES
+
     # Config paths resolve against the repo root (committed target); profile
     # paths resolve against the dbt project dir (dbt's cwd).
     config_base = Path(repo_root)
     profile_base = project
+    alias_fields = set(DEV_ALIASES.get(config.connector, ()))
+    has_alias = any(a in target_config.model_fields_set for a in alias_fields)
+    has_explicit_dev = "dev" in target_config.model_fields_set and not has_alias
+    if has_explicit_dev:
+        divergent.extend(
+            _check_dev_drift(
+                config.connector, target_config, profile, target, env, warnings
+            )
+        )
     for attribute, config_key, profile_key in _DRIFT_FIELDS.get(config.connector, ()):
+        if has_explicit_dev and attribute in alias_fields:
+            continue
         # An unset config field was never a claim about the dev target, so it
         # cannot have drifted away from one.
         if attribute not in target_config.model_fields_set:
             continue
         want = getattr(target_config, attribute, None)
-        got = profile.get(profile_key)
-        if want is None or got is None:
+        raw_got = profile.get(profile_key)
+        if want is None or raw_got is None:
             continue
+        if "{{" in str(raw_got):
+            resolved = _profile_scalar(raw_got, env)
+            if resolved is None:
+                warnings.append(
+                    f"could not resolve {PROFILES_FILE} target '{target}' "
+                    f"{profile_key} template: {raw_got}; "
+                    "skipping dev-target drift check for this field"
+                )
+                continue
+            got = resolved
+        else:
+            got = str(raw_got)
+
         if config.connector == "duckdb" and attribute == "path":
             want_resolved = _resolve_declared_path(str(want), config_base)
             got_resolved = _resolve_declared_path(str(got), profile_base)
@@ -265,6 +400,7 @@ def _assert_no_drift(
         divergent.append(
             f"  {config_key}: {want}\n  {PROFILES_FILE} {target}.{profile_key}: {got}"
         )
+    divergent.extend(_mirror_schema_drift(config, profile, target, repo_root, env))
     if divergent:
         raise DevTargetError(
             f"{config_rel} and {profile_rel} disagree about the dev target:\n"
@@ -272,6 +408,74 @@ def _assert_no_drift(
             + "\nedit one to match the other, then re-run (dex never rewrites a "
             "profile you may have hand-edited)"
         )
+    return warnings
+
+
+def _refuse_motherduck_output(
+    profile: dict[str, str],
+    target: str,
+    profile_rel: str,
+    env: dict | os._Environ,
+) -> None:
+    """dbt has no route to MotherDuck (#822): a profile output whose path is an
+    ``md:`` or ``motherduck:`` target is refused by name, whatever the target is
+    called. dbt-duckdb would open it writable and unpriced, and Dex withholds
+    the token from dbt, so the extension would fall back to a browser login."""
+
+    raw = profile.get("path")
+    if raw is None:
+        return
+    path = (_profile_scalar(raw, env) or str(raw)) if "{{" in str(raw) else str(raw)
+    if path.strip().lower().startswith(("md:", "motherduck:")):
+        raise DevTargetError(
+            f"{profile_rel} target '{target}' names MotherDuck as its path, and "
+            "dbt never builds on MotherDuck through Dex: a build there is "
+            "unpriced and writable. Point the output at the local mirror "
+            "(`type: duckdb`, `path:` the file `dex mirror` writes, "
+            "motherduck.mirror.path) and build into that"
+        )
+
+
+def _is_mirror(config: DexConfig, repo_root: Path | str) -> bool:
+    """Whether this config is the mirror view of a MotherDuck project: the
+    DuckDB connector on the file `dex mirror` writes."""
+
+    if config.connector != "duckdb" or config.duckdb is None:
+        return False
+    if config.motherduck is None:
+        return False
+    base = Path(repo_root)
+    return _resolve_declared_path(config.duckdb.path, base) == _resolve_declared_path(
+        config.motherduck.mirror_relative, base
+    )
+
+
+def _mirror_schema_drift(
+    config: DexConfig,
+    profile: dict[str, str],
+    target: str,
+    repo_root: Path | str,
+    env: dict | os._Environ,
+) -> list[str]:
+    """On a mirror, the profile's schema has to be ``motherduck.dev``. A build
+    into another schema lands in ``main`` or in a copied source schema, where
+    the next refresh replaces it and `--target dev` reads something else."""
+
+    if not _is_mirror(config, repo_root):
+        return []
+    want = config.motherduck.dev if config.motherduck else None
+    if not want:
+        return []
+    raw = profile.get("schema")
+    got = (
+        (_profile_scalar(raw, env) if raw is not None and "{{" in str(raw) else raw)
+        if raw is not None
+        else "main"
+    )
+    if got is None or str(got).lower() == want.lower():
+        return []
+    shown = got if raw is not None else "unset (main)"
+    return [f"  motherduck.dev: {want}\n  {PROFILES_FILE} {target}.schema: {shown}"]
 
 
 def _assert_namespace_exists(
@@ -294,7 +498,7 @@ def _assert_namespace_exists(
     """
 
     if config.connector == "duckdb":
-        return _duckdb_namespace(project, target)
+        return _duckdb_namespace(project, target, config)
     if config.connector == "snowflake":
         return _snowflake_namespace(project, config, open_probe)
     if config.connector == "databricks":
@@ -307,6 +511,8 @@ def _assert_namespace_exists(
         return _redshift_namespace(project, target, config, open_probe)
     if config.connector == "clickhouse":
         return _clickhouse_namespace(project, target, config, open_probe)
+    if config.connector == "trino":
+        return _trino_namespace(project, config, open_probe)
     return []
 
 
@@ -370,7 +576,67 @@ def preflight_opener(
     return open_probe
 
 
-def _duckdb_namespace(project: Path, target: str) -> list[str]:
+def seed_relation_columns(
+    project: Path,
+    target: str,
+    repo_root: Path | str,
+    config: DexConfig,
+    connection: ConnectionSource | None = None,
+) -> Callable[[list[str]], dict[str, list[tuple[str, str]]]] | None:
+    """A reader of relations' columns, as ``(name, type)``, in the DuckDB file
+    the dev target writes, or ``None`` when that file does not exist yet.
+
+    It backs the build's seed check, which compares each seed's CSV header and
+    declared ``column_types`` with the table dbt would reload it into. A missing
+    file holds no seed table, so there is nothing to compare and no reason to ask
+    dbt anything. The file is
+    the one the profile names, which a project may keep beside ``profiles.yml``
+    rather than in the run directory. Each read opens it read-only and closes it
+    before returning, because DuckDB lets one process write a file and dbt is
+    about to be that process. A failure raises, and the build reports it as a
+    warning rather than letting the check go quiet. DuckDB only: on a billed
+    connector the refresh the check leads to would spend outside what the build
+    settles.
+    """
+
+    from ..cache import match_identifier
+    from ..connect import open_adapter
+    from ..dbt_project import strip_relation_quoting
+
+    database = duckdb_target_path(project, target)
+    if database is None or not database.is_file():
+        return None
+
+    def read(relations: list[str]) -> dict[str, list[tuple[str, str]]]:
+        """Read dev relation names and types through the guarded DuckDB adapter."""
+
+        columns: dict[str, list[tuple[str, str]]] = {}
+        adapter = open_adapter(
+            connector="duckdb",
+            path=str(database),
+            repo_root=repo_root,
+            config=config,
+            connection=connection,
+        )
+        try:
+            live = [meta.identifier for meta in adapter.list_objects()]
+            for relation in relations:
+                matched = match_identifier(strip_relation_quoting(relation), live)
+                if len(matched) == 1:
+                    _meta, found = adapter.table_metadata(matched[0])
+                    columns[relation] = [
+                        (column.name, column.data_type) for column in found
+                    ]
+        finally:
+            adapter.close()
+        return columns
+
+    return read
+
+
+def _duckdb_namespace(
+    project: Path, target: str, config: DexConfig | None = None
+) -> list[str]:
     """A duckdb target whose file does not exist yet is legitimate when the
     project builds everything from models, but a project reading from ``sources:``
     would get a fresh empty database and then fail every source relation with a
@@ -380,6 +646,18 @@ def _duckdb_namespace(project: Path, target: str) -> list[str]:
     db_path = duckdb_target_path(project, target)
     if db_path is None or db_path.exists():
         return []
+    mirror = config.motherduck if config is not None else None
+    if mirror is not None and db_path.name == f"{mirror.database}.duckdb":
+        # The dev target of a MotherDuck project is the mirror (#822). dbt
+        # would create an empty file here, which `dex mirror` then refuses to
+        # replace as one it does not own, so this is a refusal with or without
+        # sources.
+        raise DevTargetError(
+            f"the dev target database {db_path} does not exist: it is the local "
+            f"mirror of MotherDuck database '{mirror.database}', which `dex "
+            "mirror` writes. Run `dex mirror` to see what the copy costs, then "
+            "`dex mirror --confirm`, and build again"
+        )
     if _declares_sources(project):
         raise DevTargetError(
             f"the dev target database {db_path} does not exist and the project "
@@ -613,6 +891,76 @@ def _clickhouse_namespace(
     )
 
 
+def _trino_namespace(
+    project: Path,
+    config: DexConfig,
+    open_probe: Callable[[str], tuple[object | None, str | None]],
+) -> list[str]:
+    """Free: one coordinator metadata read, no scan.
+
+    Trino lands with Snowflake and Databricks: dbt-trino creates the dev schema
+    but never the catalog, and a catalog can only take writes if its connector
+    can, so a catalog that is missing, or one of the read-only kinds (tpch,
+    tpcds, jmx, system, faker), is refused before dbt runs. A memory or
+    blackhole catalog is writable and passes with a warning that the build will
+    not last. Whether the dbt identity may write is not asked: Trino
+    authorization is pluggable and exposes no grant table, so that answer comes
+    from dbt.
+    """
+
+    tr = config.trino
+    if tr is None or not tr.dev_catalog:
+        return []
+
+    from .init import DEFAULT_TRINO_DEV_SCHEMA
+
+    namespace = f"{tr.dev_catalog}.{tr.dev_schema or DEFAULT_TRINO_DEV_SCHEMA}"
+    adapter, note = open_probe("trino")
+    if adapter is None:
+        return [note]
+    try:
+        missing = adapter.missing_dev_namespaces(namespace, role="")
+        warnings = adapter.table_notes(f"{namespace}.*")
+    except Exception as exc:
+        raise DevTargetError(str(exc)) from exc
+    finally:
+        adapter.close()
+
+    if missing:
+        if _confirmed_out_of_scope(project, "trino", "database", tr.dev_catalog):
+            return []
+        raise DevTargetError(
+            f"trino {missing[0]} cannot hold the dev build; point trino.dev_catalog "
+            "in .dex/config.yml (and the profile's database) at a writable catalog"
+        )
+    return list(warnings)
+
+
+def _identity_refusal(
+    connector: str,
+    noun: str,
+    committed: str | None,
+    role: str,
+    problem: str,
+    dev_schema: str,
+) -> str | None:
+    """The refusal that leads with the committed build identity, or None when
+    the config records no identity other than the profile's: granting CREATE
+    to the role dex reads with would widen dex's own access (#904)."""
+
+    if not committed or committed == role:
+        return None
+    return (
+        f"{connector} {noun} {role} is missing {problem}; but {connector}.user in "
+        f".dex/config.yml commits {committed} as the build identity, and this "
+        f"profile does not name it. Point the profile's user at {committed} "
+        f"(re-run `transform init`, or edit profiles.yml), or grant the {noun} "
+        "it does name with:\n"
+        f"  GRANT USAGE, CREATE ON SCHEMA {dev_schema} TO {role};\n"
+        "(dbt builds every model in that schema)"
+    )
+
+
 def _postgres_namespace(
     project: Path,
     target: str,
@@ -670,6 +1018,11 @@ def _postgres_namespace(
             "build otherwise dies on a bare permission error), or point "
             "postgres.dev_schema at a schema the role can write"
         )
+    refusal = _identity_refusal(
+        "postgres", "role", pg.user, role, problem, pg.dev_schema
+    )
+    if refusal is not None:
+        raise DevTargetError(refusal)
     raise DevTargetError(
         f"postgres role {role} is missing {problem}; grant it with:\n"
         f"  GRANT USAGE, CREATE ON SCHEMA {pg.dev_schema} TO {role};\n"
@@ -735,6 +1088,11 @@ def _redshift_namespace(
             "build otherwise dies on a bare permission error), or point "
             "redshift.dev_schema at a schema the user can write"
         )
+    refusal = _identity_refusal(
+        "redshift", "user", rs.user, role, problem, rs.dev_schema
+    )
+    if refusal is not None:
+        raise DevTargetError(refusal)
     raise DevTargetError(
         f"redshift user {role} is missing {problem}; grant it with:\n"
         f"  GRANT USAGE, CREATE ON SCHEMA {rs.dev_schema} TO {role};\n"
@@ -814,6 +1172,16 @@ def content_check(
             (f"{block.dev_catalog}.{schema}", (block.dev_catalog, schema))
             for schema in schemas
         )
+    elif connector == "trino" and block.dev_catalog:
+        from .init import DEFAULT_TRINO_DEV_SCHEMA
+
+        schemas = [block.dev_schema or DEFAULT_TRINO_DEV_SCHEMA]
+        if layered:
+            schemas.extend(layer_names)
+        probes.extend(
+            (f"{block.dev_catalog}.{schema}", (f"{block.dev_catalog}.{schema}",))
+            for schema in schemas
+        )
     elif connector == "clickhouse" and block.dev_database:
         databases = [block.dev_database]
         if layered:
@@ -888,7 +1256,7 @@ def _manifest_namespaces(project: Path, field: str) -> set[str] | None:
     check, the same as before this existed (issue #110).
     """
 
-    manifest_file = project / MANIFEST_PATH
+    manifest_file = compiled_manifest_file(project)
     if not manifest_file.is_file():
         return None
     try:

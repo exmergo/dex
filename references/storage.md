@@ -61,13 +61,18 @@ at runtime. Passing an explore-only store to a transform command refuses with a
 message naming the tier and the missing members, rather than failing on a missing
 attribute several frames down.
 
-Three capabilities sit alongside the tiers rather than inside them, and all are
+Five capabilities sit alongside the tiers rather than inside them, and all are
 optional: `SpendLock`, so the cumulative spend ceiling binds when two commands
-overlap; `SpendHistory`, so an over-ceiling refusal can say how far this
-connector's past estimates ran from what they actually billed; and the
-construction contract, so your backend can be named in configuration. A backend
-is a complete backend without any of them, and the first is one every concurrent
-host wants.
+overlap; `CacheLock`, so one command's cache write never reverts another's;
+`SpendHistory`, so an over-ceiling refusal can say how far this connector's past
+estimates ran from what they actually billed; `MutationRecords`
+(`save_mutation_record`, `load_mutation_records`), so the latest `transform test
+--mutate` result per model survives for `maintain coverage` to read back, one
+current record per model keyed by its manifest `unique_id`, handed back as saved
+(without it, `--mutate` records nothing and coverage says every model's strength
+is missing); and the construction contract, so
+your backend can be named in configuration. A backend is a complete backend
+without any of them, and the two locks are ones every concurrent host wants.
 
 ## Writing one
 
@@ -79,6 +84,10 @@ from exmergo_dex_core.storage import Document, spend_total
 
 
 class MyStore:
+    # How far the spend lock reaches: none, process, host or shared. A plain
+    # string is enough; see "How far the spend lock reaches" below.
+    lock_scope = "none"
+
     def __init__(self, tenant: str):
         self.tenant = tenant
 
@@ -93,8 +102,9 @@ class MyStore:
         return self.locator(Document.CACHE)
 
     def spend_since(self, cutoff_iso, *, field="billed_bytes", connector=None):
-        return spend_total(self._entries("spend"), cutoff_iso,
-                           field=field, connector=connector)
+        return spend_total(
+            self._entries("spend"), cutoff_iso, field=field, connector=connector
+        )
 
     def locator(self, document: Document) -> str:
         return f"mystore://{self.tenant}/{document.value}"
@@ -116,9 +126,10 @@ identically, which is a property you want in a guard.
 
 ## Serializing the spend admission
 
-One optional capability, and the only place in this seam where skipping something
-costs correctness rather than convenience. If your backend can be reached by more
-than one command at a time, implement it.
+One optional capability, and one of the two places in this seam where skipping
+something costs correctness rather than convenience (the other is
+[serializing cache writes](#serializing-cache-writes)). If your backend can be
+reached by more than one command at a time, implement it.
 
 ```python
 from contextlib import contextmanager
@@ -153,6 +164,14 @@ Raise the builtin `TimeoutError` when `timeout` elapses; dex turns it into a
 named refusal carrying the cost. The builtin is what the protocol asks for so
 your backend needs no import from dex to satisfy it.
 
+**The holder's own reads and writes must still work inside it.** The gate calls
+`spend_since` and `append_spend_log` on the same store while it holds the lock.
+A lock that is a database transaction on one connection (SQLite's `BEGIN
+IMMEDIATE`, a row lock) will block those calls if they go through a second
+connection, so route the holder's operations through the lock's own connection
+while it is held. `SqliteStore` does exactly that, and the day's spend the gate
+reads and the reservation it books then commit together.
+
 **Without it your backend still works.** dex books the headroom regardless, which
 narrows the race from the duration of a warehouse query to the microseconds
 around the ledger read, and every billed command carries a warning that the
@@ -164,6 +183,86 @@ skip the lock on anything serving concurrent requests.
 `SpendLockContract` in the conformance suite is the executable version of all of
 the above.
 
+## How far the spend lock reaches
+
+Every store declares one more thing, as a `lock_scope` class attribute: how far
+its spend lock reaches. It is the one property of a lock the gate cannot observe
+from inside a command, and the cumulative ceiling binds within that reach and no
+further: two commands outside it can each be admitted against the same headroom.
+
+| `lock_scope` | Reaches | Declared by |
+|---|---|---|
+| `none` | nothing: there is no spend lock, so the ceiling is advisory and every billed command warns so | a store with no `spend_lock` |
+| `process` | the threads of one process | `MemoryStore` (a `threading.RLock`) |
+| `host` | every process on one machine opening the same files | `FilesystemStore` (a file lock beside the ledger), `SqliteStore` (`BEGIN IMMEDIATE` on the one file) |
+| `shared` | every process on every host reaching the backend | none of the shipped stores; a backend whose lock a database server holds |
+
+The value is a `LockScope` (`from exmergo_dex_core.storage import LockScope`) or
+its plain string, so a backend needs no import from dex to declare it. A network
+filesystem gives `host` and no more: its file locking is not something dex relies
+on.
+
+**What the ceiling is for decides how far it needs to reach.**
+`budget.session_ceiling` is an agent-session guard: it stops a loop of commands
+from spending past a day's limit. An agent session's commands share one `.dex/`
+on one machine, and so does an orchestrator the agent runs in development, whose
+default launcher starts every run as a process on that machine from the same
+checkout. `host` covers both, so what dex runs inside such a run (its checks and
+probes, which go through the cost gate) counts against the same cumulative
+ceiling as the session that started it. A `dbt build` the orchestrator runs
+directly does not pass through dex's gate and is not in the ledger. A production deployment has
+no session to bound: there the per-command ceiling (`budget.ceiling`, which dex
+hands the warehouse with every statement it runs, as `maximum_bytes_billed` or a
+statement timeout, so it holds in each worker with no shared state) and a
+schedule priced on the plan before anyone approves it are what bound the spend.
+A `dbt build` the orchestrator runs is not a dex statement: it is capped only by
+whatever the project's profile sets, which may be nothing, and `transform
+preflight` reports whether a cap binds.
+
+**Reading it back.** `lock_scope_of(store)` returns the declared `LockScope`, or
+`None` when the reach is unknown: no declaration, a value that is not a scope, or
+a reach beyond `none` claimed with no `spend_lock` behind it. `connect test`
+reports it as `data.lock_scope`, beside the day's spend, so the report that says
+what the budget looks like also says how far it holds.
+
+**The conformance suite requires it.** Every tier's contract fails a store that
+declares nothing, one that has a lock and declares `none`, and one that claims a
+reach with no lock. A backend that passed before the declaration existed fails
+until it adds the one line. Set `expected_lock_scope` on your conformance subclass
+to hold it to the value you mean as well. Proving a reach beyond one process is a
+backend's own job: the suite exercises threads, so the shipped file-backed stores
+carry cross-process assertions of their own in dex's suite, including a
+calibration twin that hides the lock and watches two processes both get admitted.
+
+## Serializing cache writes
+
+The second lock, for the cache document rather than the ledger:
+
+```python
+class MyStore:
+    @contextmanager
+    def cache_lock(self, *, timeout: float = 30.0):
+        with self._cache_lock_for(self.tenant, timeout=timeout):
+            yield
+```
+
+**What dex does with it.** Every command that writes the cache re-reads it inside
+one `cache_lock`, folds its own profiles into what it finds, keeps any stored
+profile newer than the copy it carried, and saves before releasing. Without that,
+a command that loaded the cache when it started and saved when it finished would
+overwrite every profile another command wrote in between, a PII flag a refresh had
+just raised included. It is held across a load, an in-memory merge and a save,
+never across a warehouse query.
+
+**The same properties as the spend lock.** It excludes, it is re-entrant for one
+holder, it raises the builtin `TimeoutError`, and it is scoped to this store's
+cache. It must also never contend with `spend_lock`: a holder can take one inside
+the other. The filesystem and SQLite backends hold it on `.dex/cache.lock`, apart
+from `.dex/spend.lock`.
+
+**Without it your backend still works.** dex still re-reads the cache before it
+merges, which narrows the window to the merge itself without closing it.
+
 ## Reading the ledger back
 
 A second optional capability, and a gentler one: skipping it costs a sentence,
@@ -172,8 +271,11 @@ not correctness.
 ```python
 class MyStore:
     def spend_entries(self, *, connector=None, limit=500):
-        entries = [e for e in self._entries("spend")
-                   if connector is None or e.get("connector") == connector]
+        entries = [
+            e
+            for e in self._entries("spend")
+            if connector is None or e.get("connector") == connector
+        ]
         return entries[-limit:]
 ```
 
@@ -358,37 +460,19 @@ principals. A host that splits stores for some other reason, one per repo root
 say, has split the budget too and will not be told.
 
 **The ledger read-then-write has to be atomic for the cumulative ceiling to
-bind**, and `SpendLock` below is how a backend provides it. The cost gate reads
-`spend_since`, decides whether the command fits under `budget.session_ceiling`,
-and appends, and two commands running that sequence at once read the same total
-and both decide yes. Implement the lock and dex serializes the sequence through
-it. Without one dex still books the headroom, which narrows the window from the
-length of a warehouse query to the microseconds around the read, and warns on
-every billed command that the ceiling is advisory on this backend.
+bind**, and `SpendLock` is how a backend provides it. See
+[Serializing the spend admission](#serializing-the-spend-admission) above, which
+states the obligation and what dex does for a backend that provides no lock.
 
-**Entries are stored, not interpreted.** Each carries an `entry` kind
-(`reservation`, `settlement`, `release`) and a `reservation_id` tying the three
-together, because the ceiling has to hold headroom for a command that has been
-admitted and has not finished paying. A release carries a **negative**
-magnitude, and that is the one thing to know here: a backend that clamps or
-filters on sign would leak held headroom for the rest of the UTC day. Sum what
-you are given.
-
-**Every entry has the same keys**, with `null` where one does not apply, because
-the ledger is an artifact other tooling reads and an absent key there is a claim
-of its own. So a reservation and a release carry `estimate`, `job_id` and
-`statement_sha256` as nulls, and a `transform build` settlement carries a null
-`reservation_id` rather than omitting it, which is how it says it settled outside
-any gate. A backend needs to know none of this, and that is the point: store the
-dict you were handed, whole, and the shape stays whatever dex wrote. A backend
-that drops keys it does not recognize breaks a reader joining settlements to
-reservations, and one that projects the entry onto columns of its own diverges
-the first time a key is added.
-
-`estimate` is the whole-command preflight figure the command was admitted on, so
-the ledger holds both halves of every "estimated this, billed that" pair rather
-than only the half a budget is measured against. `SpendHistory` is what reads it
-back.
+**Entries are stored, not interpreted.** A backend stores the dict it was
+handed, whole, and three properties of that dict are the whole obligation: a
+release carries a **negative** magnitude, so clamping or filtering on sign leaks
+held headroom for the rest of the UTC day; every entry carries the same keys with
+`null` where one does not apply, so dropping unrecognized keys breaks a reader
+joining settlements to reservations; and projecting the entry onto columns of
+your own diverges the first time dex adds a key. Sum what you are given. What
+each key holds, and what the three kinds mean to a reader, is in
+[`cost-controls.md`](cost-controls.md).
 
 Two properties follow, and neither required a change to any backend written
 before reservations existed:
@@ -507,6 +591,11 @@ same way. It checks the three properties from
 [Reading the ledger back](#reading-the-ledger-back): entries come back
 uninterpreted, oldest first, and `limit` caps the most recent entries *after* the
 connector filter rather than before it.
+
+**If your backend implements `save_mutation_record`**, mix in
+`MutationRecordsContract`. It checks that a record round-trips with every key,
+that a second save replaces only that model's record, that two versions of a
+model are two records, and that two keys share nothing.
 
 ## Which calls need nothing on the filesystem
 

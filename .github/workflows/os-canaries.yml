@@ -1,0 +1,182 @@
+name: OS canaries (Windows, macOS)
+
+# A weekly run of the tier-1 unit tests on Windows (#487, part 4). Windows is
+# not a claimed platform, so this is not a required check and does not run per
+# pull request: the suite takes over an hour on a hosted Windows runner, and a
+# Windows leg on every pull request would be the slowest job in CI and
+# would add Windows-only flakiness (file locking on temp directories, DuckDB
+# file handles, subprocess differences) as a merge blocker. A weekly run still
+# catches the class of regression #264 and #487 were (a platform separator in
+# a path the engine prints, a test that assumes POSIX) within days, instead of
+# waiting for the next Windows user to report it.
+#
+# The sync is the one `ci.yml`'s `tests` job uses, every connector extra
+# included, so a test that would `importorskip` for want of a client library
+# runs here the same as it does there. One Python version rather than that
+# job's matrix: this run exists to catch platform defects, which do not vary
+# by interpreter, and four Windows runs a week would quadruple the cost of
+# finding each one once. That version is the newest supported, 3.14, because
+# compiled dependencies are where a platform and a new interpreter meet: a
+# missing Windows wheel for 3.14 is a defect only this run can see (#795).
+#
+# The macos job is the same run on macOS, for the same reason: CI's Linux jobs
+# say nothing about the macOS wheels a contributor's or user's install resolves.
+
+on:
+  schedule:
+    # Mondays at 06:40 UTC (off the hour to avoid GitHub's cron congestion).
+    - cron: "40 6 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  # The groups ci.yml splits the suite into (tests/ci_groups.py), read the same
+  # way so a group cannot be missing here. One job per group and system: the
+  # whole suite in one job outgrew its bound (Windows ran past ninety minutes on
+  # 2026-11-23, macOS took eighty), and a hung group now fails alone instead of
+  # hiding every result behind a cancelled job. Each system's gate below proves
+  # its groups still ran the whole suite between them.
+  test-groups:
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: groups
+        run: echo "groups=$(python3 scripts/check_test_groups.py matrix)" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: windows (${{ matrix.group }})
+    needs: test-groups
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.test-groups.outputs.groups) }}
+    # A group is cut to about three minutes of tests on Linux; a hosted Windows
+    # runner is several times slower, so a bound well above that, which still
+    # fails a hung test long before the six-hour default.
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      # Git for Windows defaults to core.autocrlf=true, and actions/checkout
+      # does not override it, so a plain checkout rewrites every text file
+      # with CRLF. Three tests hash the bundled Ossie schema's bytes and the
+      # loader records that hash as provenance, so a CRLF checkout reads as
+      # "the bundled schema moved" (its sha256 becomes 70aec8d9... instead of
+      # the recorded 2cf11e3c...). The wheel ships LF, so the job checks out
+      # what the wheel ships. Before checkout, because that is when the
+      # conversion happens.
+      - name: Check out with the bytes the repository holds
+        run: git config --global core.autocrlf false
+        working-directory: ${{ github.workspace }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + trino + dev extras)
+        run: uv sync --locked --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra trino --extra dev --python 3.14
+      - name: Tier-1 unit tests (${{ matrix.group }})
+        run: >-
+          uv run --no-sync pytest -q
+          --ci-group ${{ matrix.group }}
+          --ci-group-report "${{ runner.temp }}/os-canary-windows-${{ matrix.group }}.json"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: os-canary-windows-${{ matrix.group }}
+          path: ${{ runner.temp }}/os-canary-windows-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    name: macos (${{ matrix.group }})
+    needs: test-groups
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.test-groups.outputs.groups) }}
+    timeout-minutes: 45
+    env:
+      # A version request alone can select the runner's Homebrew Python. Its
+      # OpenSSL 4 build has no ssl.PROTOCOL_TLSv1, which Snowflake 4.8.0's
+      # vendored urllib3 still references at import. Use uv's managed build
+      # throughout setup, sync, tests and their isolated packaging subprocesses.
+      # Track the upstream fix as SNOW-4232077; see CONTRIBUTING.md.
+      UV_MANAGED_PYTHON: "true"
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (every optional capability + dev extras)
+        run: uv sync --locked --extra all --extra dev --python 3.14
+      - name: Interpreter and TLS stack under test
+        run: |
+          uv run --no-sync python - <<'PY'
+          import importlib.metadata
+          import ssl
+          import sys
+
+          print("Python:", sys.version, flush=True)
+          print("Executable:", sys.executable, flush=True)
+          print("Base executable:", sys._base_executable, flush=True)
+          print("OpenSSL:", ssl.OPENSSL_VERSION, flush=True)
+          print("PROTOCOL_TLSv1 present:", hasattr(ssl, "PROTOCOL_TLSv1"), flush=True)
+          print("snowflake-connector-python:", importlib.metadata.version("snowflake-connector-python"), flush=True)
+          import snowflake.connector
+
+          print("Snowflake connector import: OK", flush=True)
+          PY
+      - name: Tier-1 unit tests (${{ matrix.group }})
+        run: >-
+          uv run --no-sync pytest -q
+          --ci-group ${{ matrix.group }}
+          --ci-group-report "${{ runner.temp }}/os-canary-macos-${{ matrix.group }}.json"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: os-canary-macos-${{ matrix.group }}
+          path: ${{ runner.temp }}/os-canary-macos-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
+
+  # Per system, the check ci.yml's `tests` gate makes: every group reported,
+  # and together they ran every test a single `pytest` would have, once each.
+  # Separate per system because the reports are keyed by Python version, which
+  # both systems share. always() so a failed or cancelled group fails the gate
+  # rather than skipping it.
+  gate:
+    name: ${{ matrix.os }} (whole suite)
+    needs: [windows, macos]
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows, macos]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: os-canary-${{ matrix.os }}-*
+          path: os-canary-reports
+      - name: Every group ran, and together they ran the whole suite
+        run: python3 scripts/check_test_groups.py verify os-canary-reports
+      - name: Every group passed
+        if: needs[matrix.os].result != 'success'
+        run: |
+          echo "${{ matrix.os }} groups finished with: ${{ needs[matrix.os].result }}"
+          exit 1

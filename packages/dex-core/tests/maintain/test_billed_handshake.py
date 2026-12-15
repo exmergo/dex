@@ -33,7 +33,8 @@ MB = 1024 * 1024
 def _aggregate_response(sql: str, *, distinct: int = 100) -> list[dict]:
     """Return the aggregate aliases a real profile query asks the fake for."""
 
-    row = {"d_0": distinct}
+    # `kd_0` is the same key's count read from a batched probe (#275).
+    row = {"d_0": distinct, "kd_0": distinct}
     if "n_total" in sql:
         row["n_total"] = 100
         for index in range(32):
@@ -83,7 +84,7 @@ def route_adapter(monkeypatch):
     confirm/budget settings off the engine the way connect.py would off config."""
 
     def install(fake_client, record=None):
-        def opener(self, command=None, *, budget=None, confirmed=None):
+        def opener(self, command=None, *, budget=None, confirmed=None, **kwargs):
             return _adapter(
                 fake_client,
                 confirmed=self.confirmed if confirmed is None else confirmed,
@@ -194,10 +195,12 @@ def test_unconfirmed_grain_returns_the_dry_run_estimate(
     envelope = _dispatch(tmp_path, "grain")
     assert envelope.status.value == "needs_confirmation"
     assert envelope.cost.paradigm is Paradigm.BYTES_SCANNED
-    # The aggregate null-fraction scan is reserved in the same paid half as
-    # the distinct-count check (one scan plus its profile safety reserves).
-    assert envelope.cost.estimate == 50 * MB
-    assert envelope.data["per_table_bytes"] == {"test-proj.shop.customers": 50 * MB}
+    # The null-fraction survey and the distinct-count check are one statement
+    # over the table (#275), so the quote is one per-query floor. It used to be
+    # two floors plus a profile's escalation reserve, which this survey never
+    # escalates into.
+    assert envelope.cost.estimate == 10 * MB
+    assert envelope.data["per_table_bytes"] == {"test-proj.shop.customers": 10 * MB}
     assert "--confirm" in envelope.data["hint"]
     assert all(c.dry_run for c in fake_bq_client.query_calls)
 
@@ -216,10 +219,11 @@ def test_confirmed_grain_scans_within_budget_and_ledgers(
     assert finding["code"] == "key_lost_uniqueness"
     assert finding["data"]["distinct_count"] == 90
     assert finding["data"]["row_count"] == 100
-    assert envelope.data["spend"]["bytes_billed"] == 10_000
-    assert [e["billed_bytes"] for e in entries] == [5_000, 5_000]
+    # One statement settles both the key and the null-fraction scan (#275).
+    assert envelope.data["spend"]["bytes_billed"] == 5_000
+    assert [e["billed_bytes"] for e in entries] == [5_000]
     # The command estimate and the adapter's per-statement charge are free
-    # dry-runs; the key and null-fraction scans both execute after confirmation.
+    # dry-runs; the combined scan executes after confirmation.
     dry_runs = [call.dry_run for call in fake_bq_client.query_calls]
     assert any(not dry_run for dry_run in dry_runs)
     assert any(dry_run for dry_run in dry_runs)
@@ -264,8 +268,8 @@ def test_unconfirmed_check_answers_and_offers(fake_bq_client, route_adapter, tmp
 
     offer = envelope.data["offer"]
     # The offer prices the aggregate null-fraction scan alongside the
-    # distinct-count check: one paid half, both scans.
-    assert offer["estimated_bytes"] == 50 * MB
+    # distinct-count check: one paid half, both scans, one statement (#275).
+    assert offer["estimated_bytes"] == 10 * MB
     # What did not run has to be nameable, now that the status no longer says so.
     assert offer["axes"] == ["grain"]
     assert envelope.data["axes_run"] == ["schema", "volume"]
@@ -336,17 +340,18 @@ def _seed_two_keyed_tables(tmp_path: Path) -> None:
 def test_check_fanout_estimate_reflects_per_query_floor(
     fake_bq_client, route_adapter, tmp_path
 ):
-    """A fan-out check over two tables estimates the per-query floors and the
-    null-fraction profile reserves, not the few KB of raw scan; confirming with
-    exactly that budget then runs without the per-statement floor rejecting a
-    statement (the reject-ladder the estimate used to cause)."""
+    """A fan-out check over two tables estimates the per-query floors, not the
+    few KB of raw scan; confirming with exactly that budget then runs without
+    the per-statement floor rejecting a statement (the reject-ladder the
+    estimate used to cause). Each table's probes are one statement (#275), so
+    the floor is paid once per table rather than once per probe."""
 
     _seed_two_keyed_tables(tmp_path)
     route_adapter(fake_bq_client)
 
     unconfirmed = _dispatch(tmp_path, "check")
     assert unconfirmed.status.value == "ok"
-    assert unconfirmed.data["offer"]["estimated_bytes"] == 90 * MB
+    assert unconfirmed.data["offer"]["estimated_bytes"] == 20 * MB
 
     fake_bq_client.row_resolver = _aggregate_response
     route_adapter(fake_bq_client)
@@ -536,6 +541,40 @@ def _client_with_a_view(fake_bq_client):
     return fake_bq_client
 
 
+def _row_and_probe_resolver(row_count: int):
+    """A ``row_resolver`` answering every query shape a confirmed `maintain
+    verify` run can now issue (#228, #849, #857): the row-count aggregate this
+    suite already exercised, the join coverage probe and NULL count alongside
+    it, the grain heuristic's aggregate scan (which rides COUNT(*) along, so its row
+    carries ``n_total`` plus one non-null and one distinct count per column),
+    and the exact-distinct escalation that follows a near-unique aggregate.
+    Reports the join healthy (zero orphans) so it never adds a finding these
+    tests are not about."""
+
+    def resolve(sql: str):
+        if "nonnull_fk_0" in sql:
+            return [{"nonnull_fk_0": 100, "orphans_0": 0}]
+        if "dex_cov_rows_0" in sql:
+            return [
+                {
+                    "dex_cov_rows_0": 100,
+                    "dex_cov_eligible_0": 100,
+                    "dex_cov_matched_0": 100,
+                    "dex_cov_keys_0": 10,
+                    "dex_cov_matched_keys_0": 10,
+                }
+            ]
+        if "dex_nn_0" in sql:
+            return [{"dex_rows": row_count, "dex_nn_0": row_count}]
+        if "n_total" in sql:
+            return [{"n_total": row_count, "nn_0": row_count, "nd_0": row_count}]
+        if "COUNT(DISTINCT" in sql:
+            return [{"d_0": row_count}]
+        return [{"dex_rows_0": row_count}]
+
+    return resolve
+
+
 def test_unconfirmed_verify_answers_and_offers_the_counts(
     fake_bq_client, route_adapter, tmp_path, monkeypatch
 ):
@@ -548,7 +587,11 @@ def test_unconfirmed_verify_answers_and_offers_the_counts(
     envelope = _dispatch(tmp_path, "verify")
     assert envelope.status == "ok", envelope.model_dump()
     offer = envelope.data["offer"]
-    assert offer["axes"] == ["row_population"]
+    # The model's own compiled SQL joins customers to events (#228), so a
+    # confirmed run would price that overlap probe too, alongside the row
+    # count BigQuery keeps no metadata for; the combined handshake prices
+    # both axes in one ask rather than the second one discarding the first.
+    assert offer["axes"] == ["row_population", "join_contract"]
     assert offer["estimated_bytes"] > 0
     assert any("row population was not judged" in w for w in envelope.warnings)
     # What this run cost, beside what the offer would cost: the free half spent
@@ -569,7 +612,7 @@ def test_confirmed_verify_counts_what_the_catalog_does_not_keep(
 
     _seed_verify_project(tmp_path, monkeypatch)
     client = _client_with_a_view(fake_bq_client)
-    client.row_resolver = lambda sql: [{"dex_rows_0": 42}]
+    client.row_resolver = _row_and_probe_resolver(42)
     route_adapter(client)
 
     envelope = _dispatch(tmp_path, "verify", confirm=True, budget=100 * MB)
@@ -594,7 +637,7 @@ def test_the_counting_statement_is_one_aggregate_only_query(
 
     _seed_verify_project(tmp_path, monkeypatch)
     client = _client_with_a_view(fake_bq_client)
-    client.row_resolver = lambda sql: [{"dex_rows_0": 42}]
+    client.row_resolver = _row_and_probe_resolver(42)
     route_adapter(client)
 
     _dispatch(tmp_path, "verify", confirm=True, budget=100 * MB)

@@ -20,6 +20,13 @@ verdict that is ``incomplete`` unless every reason to doubt it has been ruled
 out. A completeness claim that is not complete is worse than no claim: it is the
 one thing a caller would act on without checking.
 
+**Which graph answers what.** This index answers for a plan not yet applied: it
+reads the files as they stand, or as a plan would leave them, with no compile. The
+dbt manifest answers for what runs. A plan that depends on both runs the check in
+:mod:`.graph_check`, which compares this index's edges with the manifest's
+``depends_on`` or an orchestrator's graph file and reports each edge on one side
+only (#1714).
+
 Read-only and repo-only. Nothing here opens a connection, and it stays inside the
 zero-extra install: ``sqlglot`` is reached lazily for column resolution and its
 absence becomes a stated limit rather than a refusal.
@@ -27,7 +34,9 @@ absence becomes a stated limit rather than a refusal.
 
 from __future__ import annotations
 
+import ast
 import csv
+import logging
 from collections import defaultdict, deque
 from io import StringIO
 from pathlib import Path
@@ -36,11 +45,14 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import yaml
 from pydantic import BaseModel, Field
 
+from . import model_versions as mv
 from .dbt_project import (
     DbtProjectView,
     JinjaCall,
+    _project_vars,
     jinja_calls,
     jinja_regions,
+    mask_yaml_comments,
     metric_inputs,
     node_files,
     node_name,
@@ -117,6 +129,18 @@ class Reference(BaseModel):
     #: answered from this, so a column documented in a shared `schema.yml` is
     #: placed in the model it documents rather than in a node called "schema".
     owner: str | None = None
+    #: The package or project a two-argument `ref('x', 'm')` names first. dbt
+    #: looks for `m` only there, and another dbt project (a dbt Mesh dependency)
+    #: is invisible to this index, so a caller concluding that a name does not
+    #: exist has to know it was qualified. Recorded only when it is a literal.
+    qualifier: str | None = None
+    #: The versions of a versioned model this occurrence belongs to, as labels
+    #: (`dim_teams.v2`), where dex can tell (#1126). A version's file belongs to
+    #: its own version, a `ref('dim_teams')` to the version it resolves to, and a
+    #: column entry under the model's top-level `columns:` to every version that
+    #: inherits it through `include`. ``None`` where no versioned model is
+    #: involved.
+    versions: list[str] | None = None
 
 
 class ReferenceIndex:
@@ -135,6 +159,11 @@ class ReferenceIndex:
     def __init__(self, view: DbtProjectView, *, scan_packages: bool = True) -> None:
         self.view = view
         self.limits: list[str] = []
+        #: Python models whose text dex could not read. ``dbt.ref`` reaches a
+        #: model, seed, or snapshot, and ``dbt.source`` reaches a source, so
+        #: those queries name the file as a limit. A var query did not miss a
+        #: read by skipping the file.
+        self._python_unread: list[str] = []
         self._by_name: dict[tuple[str, str], list[Reference]] = defaultdict(list)
         self._indeterminate: list[Reference] = []
         self._model_refs: dict[str, set[str]] = defaultdict(set)
@@ -144,6 +173,36 @@ class ReferenceIndex:
         #: out: the graph accessors answer questions about the project a caller
         #: can edit, and a packaged model is not one.
         self._node_kinds: dict[str, str] = {}
+        #: Names dbt resolves that no file dex edits defines: a Python model, the
+        #: base name a versioned model declares in YAML, a snapshot declared in
+        #: YAML. Kept out of `_by_name`, which every other query answers from,
+        #: because those queries are about editable sites: a rename cannot move a
+        #: `.py` file, and a removal guard keyed by kind must keep matching.
+        self._declared: dict[tuple[str, str], list[Reference]] = defaultdict(list)
+        #: Files and packages the scan could not read at all. Grounding uses
+        #: this list to explain why it cannot rule out a missing definition;
+        #: references and rewrites treat skipped YAML as an incomplete index.
+        self.unread: list[str] = []
+        #: Files whose SQL the column scan could not parse once its Jinja was
+        #: blanked. Each also stands in ``limits`` for every existing reader.
+        #: It bounds column references only: a ``var()``, ``ref()`` or macro
+        #: call is found by the Jinja scan, which read these files (#1172).
+        self.column_unread: list[str] = []
+        #: This project's versioned models by base name, and what joins a
+        #: version to the rest of the graph (#1126). No file is named after a
+        #: versioned model's base name, so `ref('dim_teams')` reaches a node
+        #: only through the version it resolves to: `dim_teams_v2.sql` for the
+        #: latest one, or the version a `v=` pins.
+        self.versions: dict[str, mv.VersionedModel] = {}
+        #: Version label -> the node (file stem) that builds it.
+        self._version_stems: dict[str, str] = {}
+        #: Version file -> its label.
+        self._version_files: dict[str, str] = {}
+        #: Node -> the version labels its `ref()` calls resolve to.
+        self._version_refs: dict[str, set[str]] = defaultdict(set)
+        #: Versioned base name -> each `path:line` whose `ref()` pins a version
+        #: with an expression dex cannot read (`v=var('x')`).
+        self._unread_pins: dict[str, list[str]] = defaultdict(list)
 
         self._scan(view, package=None)
         if scan_packages:
@@ -165,11 +224,13 @@ class ReferenceIndex:
         kinds = [kind for kind in KINDS if self._by_name.get((kind, name))]
         if kinds or not self._is_qualified(name):
             return kinds
+        if self._version_label_hits(name) is not None:
+            return ["model"]
         # A dotted name is a source (`raw.orders`) as often as it is a qualified
         # column (`stg_orders.order_id`). The name as written wins; the column
         # reading is the fallback, so `raw.orders` is never answered as a column
         # called `orders` that happens to exist somewhere else.
-        column = name.split(".", 1)[1]
+        column = self.split_column(name)[1]
         return ["column"] if self._by_name.get(("column", column)) else []
 
     def references_to(self, name: str, kind: str) -> tuple[list[Reference], list[str]]:
@@ -184,7 +245,13 @@ class ReferenceIndex:
         """
 
         if kind != "column":
-            return list(self._by_name.get((kind, name), [])), []
+            hits = list(self._by_name.get((kind, name), []))
+            limits = self._python_query_limits(kind)
+            label = self._version_label_hits(name) if kind == "model" else None
+            if label is not None:
+                hits, extra = label
+                limits = [*limits, *extra]
+            return hits, limits
 
         query_limits = (
             [
@@ -198,26 +265,204 @@ class ReferenceIndex:
         if not self._is_qualified(name):
             return list(self._by_name.get(("column", name), [])), query_limits
 
-        model, _, column = name.partition(".")
+        model, column = self.split_column(name)
         hits = list(self._by_name.get(("column", column), []))
-        if not self._by_name.get(("model", model)) and model not in self._model_refs:
+        selection = self.version_selection(model)
+        if selection is not None:
+            versioned, labels = selection
+            if not labels:
+                return hits, [
+                    *query_limits,
+                    f"'{versioned.base}' has no version '{model.partition('.')[2]}' "
+                    f"(its versions are {', '.join(versioned.labels)}), so "
+                    f"'{name}' was matched by column name alone",
+                ]
+            roots = self.version_nodes(labels)
+        elif not self._by_name.get(("model", model)) and model not in self._model_refs:
             return hits, [
                 *query_limits,
                 f"'{model}' is not a model in this project, so '{name}' was "
                 "matched by column name alone",
             ]
+        else:
+            roots = {model}
+        attributed, reached = self._attribute(hits, roots)
+        return attributed, [*query_limits, *self.version_pin_limits(reached)]
 
-        lineage = self.descendants_of(model)
-        return [
-            hit.model_copy(
-                update={
-                    "note": "lineage_resolved"
-                    if (hit.owner or node_name(hit.path)) in lineage
-                    else "same_name_elsewhere"
-                }
+    def _version_label_hits(
+        self, name: str
+    ) -> tuple[list[Reference], list[str]] | None:
+        """Where a version label (``dim_teams.v2``) is used as a model: the file
+        that builds it and the ``ref()`` calls that resolve to it. ``None`` where
+        ``name`` labels no version this project declares."""
+
+        base, v = mv.split_label(name)
+        model = mv.lookup(self.versions, base) if v is not None else None
+        found = model.version(v) if model is not None and v is not None else None
+        if model is None or found is None:
+            return None
+        hits = [
+            reference
+            for reference in self._by_name.get(("model", model.base), [])
+            if reference.versions == [found.label]
+        ]
+        for node in self.version_nodes([found.label]):
+            hits.extend(
+                reference
+                for reference in self._by_name.get(("model", node), [])
+                if reference.form == "definition"
             )
-            for hit in hits
-        ], query_limits
+        return hits, self.version_pin_limits({found.label})
+
+    def version_pin_limits(self, labels: set[str]) -> list[str]:
+        """A limit for each ``ref()`` that pins a version of a model these
+        versions belong to with an expression dex cannot read: it may read any
+        of them, so no answer about one version is complete."""
+
+        bases = sorted({mv.split_label(label)[0] for label in labels})
+        return [
+            f"{where}: a `ref()` to '{base}' pins its version with an expression "
+            "dex cannot read, so dex cannot tell which version it reads"
+            for base in bases
+            for where in self._unread_pins.get(base, [])
+        ]
+
+    def _attribute(
+        self, hits: list[Reference], roots: set[str]
+    ) -> tuple[list[Reference], set[str]]:
+        """Each column hit marked in or out of the lineage of ``roots``, and with
+        the versions it reaches the column through; and the versions in that
+        lineage.
+
+        A hit in a YAML entry of a versioned model is placed by the versions the
+        entry applies to, since the file it sits in builds none of them. Any
+        other hit is placed by the node it belongs to, and attributed to each
+        version in the lineage whose own lineage reaches that node.
+        """
+
+        lineage = self.column_lineage(roots)
+        reached = {
+            label: self.column_lineage({stem})
+            for label, stem in self._version_stems.items()
+            if stem in lineage
+        }
+        out = []
+        for hit in hits:
+            if hit.versions is not None and hit.form != "select_column":
+                attributed = [label for label in hit.versions if label in reached]
+                inside = bool(attributed)
+            else:
+                owner = hit.owner or node_name(hit.path)
+                inside = owner in lineage
+                attributed = sorted(
+                    label for label, nodes in reached.items() if owner in nodes
+                )
+            update: dict[str, Any] = {
+                "note": "lineage_resolved" if inside else "same_name_elsewhere"
+            }
+            if attributed:
+                update["versions"] = attributed
+            out.append(hit.model_copy(update=update))
+        return out, set(reached)
+
+    def split_column(self, name: str) -> tuple[str, str]:
+        """``model.column`` as ``(model, column)``, reading ``dim_teams.v2.x`` as
+        version ``dim_teams.v2``'s column ``x`` where ``dim_teams`` is versioned.
+        """
+
+        first, _, rest = name.partition(".")
+        model = mv.lookup(self.versions, first)
+        if model is not None:
+            # Longest first, so `dim_teams.v1.5.x` is version 1.5's column.
+            for label in sorted(model.labels, key=len, reverse=True):
+                written = f"{first}.{label.partition('.')[2]}."
+                if name.startswith(written):
+                    return written[:-1], name[len(written) :]
+        label, dot, column = rest.partition(".")
+        if (
+            dot
+            and model is not None
+            and mv.split_label(f"{first}.{label}")[1] is not None
+        ):
+            return f"{first}.{label}", column
+        return first, rest
+
+    def version_selection(
+        self, node: str
+    ) -> tuple[mv.VersionedModel, list[str]] | None:
+        """The versioned model ``node`` names and the versions it selects.
+
+        A base name (``dim_teams``) selects every version and a label
+        (``dim_teams.v2``) that one, as ``--select`` does; an unknown version
+        selects none. ``None`` where ``node`` names no versioned model, including
+        a version's own file stem, which is an ordinary node of the graph.
+        """
+
+        base, v = mv.split_label(node)
+        model = mv.lookup(self.versions, base)
+        if model is None:
+            return None
+        if v is None:
+            return model, model.labels
+        found = model.version(v)
+        return model, [found.label] if found else []
+
+    def version_nodes(self, labels: list[str]) -> set[str]:
+        """The nodes (file stems) that build these versions."""
+
+        return {
+            self._version_stems[label]
+            for label in labels
+            if label in self._version_stems
+        }
+
+    def column_lineage(self, nodes: set[str]) -> set[str]:
+        """``nodes`` and everything that reads them, transitively, across versions.
+
+        :meth:`descendants_of`, with each version joined to the models whose
+        ``ref()`` resolves to it (#1126): ``ref('dim_teams')`` reads the latest
+        version and ``ref('dim_teams', v=1)`` the first, while the base name
+        itself is no node. Without versioned models the two are the same walk.
+        """
+
+        consumers: dict[str, set[str]] = defaultdict(set)
+        for consumer, labels in self._version_refs.items():
+            for label in labels:
+                consumers[label].add(consumer)
+        labels_of: dict[str, set[str]] = defaultdict(set)
+        for label, stem in self._version_stems.items():
+            labels_of[stem].add(label)
+
+        reached = set(nodes)
+        pending = deque(reached)
+        while pending:
+            current = pending.popleft()
+            found: set[str] = set()
+            if current not in self.versions:
+                found.update(
+                    candidate
+                    for candidate, refs in self._model_refs.items()
+                    if current in refs
+                )
+            for label in labels_of.get(current, ()):
+                found.update(consumers.get(label, ()))
+            for candidate in found - reached:
+                reached.add(candidate)
+                pending.append(candidate)
+        return reached
+
+    def versions_named(self, name: str, kind: str) -> list[str] | None:
+        """The versions a ``model`` or qualified ``column`` query selects, or
+        ``None`` where it names no versioned model."""
+
+        if kind == "column":
+            if not self._is_qualified(name):
+                return None
+            name = self.split_column(name)[0]
+        elif kind != "model":
+            return None
+        selection = self.version_selection(name)
+        return selection[1] if selection is not None else None
 
     def references_from(
         self, paths: set[str] | frozenset[str]
@@ -259,6 +504,42 @@ class ReferenceIndex:
         """
 
         return [ref for ref in self._indeterminate if ref.kind == kind]
+
+    def readers_of(self, relation: str, *, packages: bool = False) -> list[str]:
+        """Files in this project that read ``relation`` through ``ref()`` or
+        ``source()``, sorted. ``packages`` also counts the files of installed
+        packages, where the index scanned them, for a lineage question that
+        crosses into a package (#1155).
+
+        ``relation`` is matched the way a model's SQL is rendered for reading:
+        by the last argument, so ``orders`` is read by ``ref('orders')``,
+        ``ref('pkg', 'orders')`` and ``source('raw', 'orders')`` alike. An
+        unresolved call is not here; :meth:`indeterminate_for` has it.
+        """
+
+        wanted = relation.lower()
+        paths = set()
+        for (kind, name), references in self._by_name.items():
+            if kind == "source":
+                if name.rsplit(".", 1)[-1].lower() != wanted:
+                    continue
+            elif name.lower() != wanted:
+                continue
+            paths.update(
+                reference.path
+                for reference in references
+                if reference.form in ("ref_call", "source_call")
+                and (
+                    reference.package is None
+                    # A package file reads for the project only where the
+                    # project does not shadow the model it defines.
+                    or (
+                        packages
+                        and not self._project_defines(node_name(reference.path))
+                    )
+                )
+            )
+        return sorted(paths)
 
     def parents_of(self, node: str) -> set[str]:
         """What ``node`` reads directly, as resolved ``ref()`` targets."""
@@ -306,6 +587,63 @@ class ReferenceIndex:
                     pending.append(parent)
         return reached
 
+    def node_reads(self) -> list[Reference]:
+        """Every resolved ``ref()`` and ``source()`` call in this project's own
+        files (SQL, Python and YAML alike), in scan order. The graph check
+        (:mod:`.graph_check`) reads its edges from here; a reference dex could
+        not resolve is in :meth:`indeterminate_for`."""
+
+        return [
+            reference
+            for references in self._by_name.values()
+            for reference in references
+            if reference.package is None
+            and reference.form
+            in (
+                "ref_call",
+                "source_call",
+                "python_ref",
+                "python_source",
+                "yaml_snapshot_relation",
+            )
+        ]
+
+    def project_node_kinds(self) -> dict[str, str]:
+        """Each node file this project holds, by node name (its stem): ``model``,
+        ``seed`` or ``snapshot``. Python models are not here (dex does not read
+        them as files it edits); :meth:`python_models` has them."""
+
+        return dict(self._node_kinds)
+
+    def python_models(self) -> dict[str, str]:
+        """This project's Python models: node name -> file path."""
+
+        return {
+            name: reference.path
+            for (kind, name), references in self._declared.items()
+            if kind == "model"
+            for reference in references
+            if reference.form == "python_model" and reference.package is None
+        }
+
+    def version_label_of_file(self, path: str) -> str | None:
+        """The version label a model file builds (``dim_teams.v2``), or ``None``
+        for a file that builds no version."""
+
+        return self._version_files.get(path)
+
+    def unread_version_pins(self) -> dict[str, list[str]]:
+        """Versioned base name -> each ``path:line`` whose ``ref()`` pins a
+        version with an expression dex cannot read."""
+
+        return {base: list(where) for base, where in self._unread_pins.items()}
+
+    @property
+    def python_unread(self) -> list[str]:
+        """Python models whose ``ref()`` and ``source()`` calls were not read."""
+
+        return list(self._python_unread)
+
     def node_kind(self, node: str) -> str | None:
         """What this project builds ``node`` as, or ``None`` if it does not.
 
@@ -315,6 +653,84 @@ class ReferenceIndex:
         """
 
         return self._node_kinds.get(node)
+
+    def _add_edge(self, path: str, target: str, *, package: str | None) -> None:
+        """Record that the node ``path`` defines reads ``target`` through ``ref()``.
+
+        A package model the project shadows with its own of the same name is
+        not the node dbt builds (#1155): its edges would otherwise merge into
+        the project's node, which is keyed by the same name, and claim lineage
+        the project's SQL never states. The project is scanned first, so its
+        nodes are known by the time a package's are read.
+        """
+
+        source = node_name(path)
+        if source == target:
+            return
+        if package is not None and self._project_defines(source):
+            return
+        self._model_refs[source].add(target)
+
+    def _project_defines(self, name: str) -> bool:
+        """Whether this project, rather than an installed package, defines the
+        node ``name``: a model, seed or snapshot file, or a Python model, a
+        versioned model's base name or a snapshot declared in YAML (#1155).
+
+        A package model of that name is then shadowed, so it is no node dbt
+        builds, and nothing it reads or ``ref()``s is the project's lineage.
+        """
+
+        if name in self._node_kinds:
+            return True
+        return any(
+            reference.package is None
+            for kind in ("model", "seed", "snapshot")
+            for reference in self._declared.get((kind, name), ())
+        )
+
+    def defined_nodes(self) -> list[str]:
+        """Every model, seed and snapshot name the project or an installed
+        package defines, sorted. A package node the project shadows is one
+        name, as it is one node dbt builds."""
+
+        names = set(self._node_kinds)
+        for kind, name in list(self._by_name) + list(self._declared):
+            if kind in ("model", "seed", "snapshot") and self.declarations_of(
+                name, (kind,)
+            ):
+                names.add(name)
+        return sorted(names)
+
+    def package_node_kind(self, node: str) -> tuple[str, str] | None:
+        """``(kind, package)`` for a node only an installed package defines.
+
+        The counterpart of :meth:`node_kind` for a lineage question (#1155): a
+        packaged model is no node dex edits, but it is one the project reads, so
+        its ``ref()`` edges are walked the same way. ``None`` where the project
+        defines the name itself (its override wins, a Python model or a versioned
+        base name included) or nothing does, and always when the index was built
+        without scanning packages.
+        """
+
+        if self._project_defines(node):
+            return None
+        for kind in ("model", "seed", "snapshot"):
+            for reference in self.definitions_of(node, kind):
+                if reference.package is not None:
+                    return kind, reference.package
+        return None
+
+    def package_file_of(self, node: str) -> str | None:
+        """The file an installed package defines ``node`` in, relative to the
+        project, or ``None``."""
+
+        found = self.package_node_kind(node)
+        if found is None:
+            return None
+        for reference in self.definitions_of(node, found[0]):
+            if reference.package == found[1]:
+                return reference.path
+        return None
 
     def definitions_of(self, name: str, kind: str) -> list[Reference]:
         """Every place ``name`` is *defined* as ``kind``, project and packages.
@@ -328,6 +744,29 @@ class ReferenceIndex:
             for reference in self._by_name.get((kind, name), [])
             if reference.form in ("definition", "project_yml_var")
         ]
+
+    def declarations_of(self, name: str, kinds: tuple[str, ...]) -> list[Reference]:
+        """Every place dbt would find ``name`` declared as any of ``kinds``.
+
+        Wider than :meth:`definitions_of`, which answers for the files a rename or
+        a removal edits. This also counts what dbt resolves and dex does not edit:
+        a Python model, a versioned model's base name, a snapshot declared in
+        YAML, and the measures, dimensions and entities a semantic model declares.
+        It answers "does this name exist", and keeping it a separate query is what
+        lets that answer widen without moving what ``transform references``
+        reports or what the rename guards match.
+        """
+
+        found: list[Reference] = []
+        for kind in kinds:
+            found.extend(self.definitions_of(name, kind))
+            found.extend(self._declared.get((kind, name), []))
+            found.extend(
+                reference
+                for reference in self._by_name.get((kind, name), [])
+                if reference.form in ("semantic_definition", "semantic_entity_ref")
+            )
+        return found
 
     @staticmethod
     def _is_qualified(name: str) -> bool:
@@ -345,9 +784,25 @@ class ReferenceIndex:
         self, view: DbtProjectView, *, package: str | None, prefix: str = ""
     ) -> None:
         nodes = node_files(view)
-        node_kinds = {node_name(path): self._node_kind(view, path) for path in nodes}
+        file_node_kinds = {
+            node_name(path): self._node_kind(view, path) for path in nodes
+        }
         if package is None:
-            self._node_kinds = dict(node_kinds)
+            self._node_kinds = dict(file_node_kinds)
+            self.versions = mv.version_map(
+                {raw: source.content for raw, source in view.files.items()},
+                view.model_paths,
+            )
+            for model in self.versions.values():
+                for item in model.versions:
+                    if item.file is not None and item.stem is not None:
+                        self._version_stems[item.label] = item.stem
+                        self._version_files[item.file] = item.label
+        documents = yaml_documents(view)
+        node_kinds = {
+            **self._declared_node_kinds(documents),
+            **file_node_kinds,
+        }
         for raw_path, source in sorted(view.files.items()):
             path = f"{prefix}{raw_path}"
             family = path_family(Path(view.root), raw_path, view)
@@ -366,13 +821,181 @@ class ReferenceIndex:
                 self._scan_sql(source.content, path, node_kinds, package=package)
             elif family == "seed" and path.endswith(".csv"):
                 self._scan_seed_header(source.content, path, package=package)
-        self._scan_yaml(view, node_kinds, package=package, prefix=prefix)
+            elif path.endswith((".yml", ".yaml")):
+                self._scan_yaml_calls(source.content, path, package=package)
+        # The loader reads SQL only, so a Python model's name usually comes
+        # from the file on disk. `dbt.ref` and `dbt.source` in that file are
+        # reads of other nodes and are indexed here. The model itself stays a
+        # declaration, because dex does not edit `.py`.
+        #
+        # Rename/remove guards overlay edits into ``view.files``, including
+        # Python paths they deleted or rewrote. When the view carries any
+        # ``.py`` entry, that set is authoritative so an in-memory plan is not
+        # contradicted by the on-disk file the plan has not applied yet.
+        root = Path(view.root)
+        overlay_python = sorted(path for path in view.files if path.endswith(".py"))
+        if overlay_python:
+            for raw_path in overlay_python:
+                self._scan_python_model_content(
+                    view.files[raw_path].content,
+                    path=f"{prefix}{raw_path}",
+                    package=package,
+                    node_kinds=node_kinds,
+                )
+        else:
+            for model_path in view.model_paths:
+                for python in sorted((root / model_path).rglob("*.py")):
+                    self._scan_python_model(
+                        python,
+                        root=root,
+                        prefix=prefix,
+                        package=package,
+                        node_kinds=node_kinds,
+                    )
+        self._scan_yaml(
+            view, node_kinds, documents=documents, package=package, prefix=prefix
+        )
         self._scan_project_vars(view, package=package, prefix=prefix)
+
+    def _python_query_limits(self, kind: str) -> list[str]:
+        if kind not in ("model", "source", "seed", "snapshot"):
+            return []
+        return list(self._python_unread)
+
+    def _scan_python_model(
+        self,
+        python: Path,
+        *,
+        root: Path,
+        prefix: str,
+        package: str | None,
+        node_kinds: dict[str, str],
+    ) -> None:
+        path = f"{prefix}{python.relative_to(root).as_posix()}"
+        try:
+            content = python.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            self._declared[("model", python.stem)].append(
+                Reference(
+                    path=path,
+                    line=1,
+                    form="python_model",
+                    kind="model",
+                    name=python.stem,
+                    package=package,
+                )
+            )
+            self._python_unread.append(
+                f"{path}: the Python model could not be read, so its ref() and "
+                "source() calls were not read"
+            )
+            return
+        self._scan_python_model_content(
+            content, path=path, package=package, node_kinds=node_kinds
+        )
+
+    def _scan_python_model_content(
+        self,
+        content: str,
+        *,
+        path: str,
+        package: str | None,
+        node_kinds: dict[str, str],
+    ) -> None:
+        stem = node_name(path)
+        self._declared[("model", stem)].append(
+            Reference(
+                path=path,
+                line=1,
+                form="python_model",
+                kind="model",
+                name=stem,
+                package=package,
+            )
+        )
+        calls = _python_relation_calls(content)
+        if calls is None:
+            self._python_unread.append(
+                f"{path}: the Python model could not be parsed, so its ref() and "
+                "source() calls were not read"
+            )
+            return
+        for callee, line, args, version in calls:
+            self._record_python_relation(
+                callee, line, args, path, node_kinds, package=package, version=version
+            )
+
+    def _record_python_relation(
+        self,
+        callee: str,
+        line: int,
+        args: tuple[str | None, ...],
+        path: str,
+        node_kinds: dict[str, str],
+        *,
+        package: str | None,
+        version: str | None = None,
+    ) -> None:
+        """One ``dbt.ref`` or ``dbt.source`` call, recorded like a jinja call.
+
+        The last argument names the relation, which is the same rule
+        ``_record_call`` uses for ``ref('pkg', 'model')``. An argument that is
+        not a string literal leaves the call unresolved rather than dropped.
+        """
+
+        if callee == "ref":
+            target = args[-1] if args else None
+            self._record(
+                Reference(
+                    path=path,
+                    line=line,
+                    form="python_ref",
+                    kind=node_kinds.get(target or "", "model"),
+                    name=target,
+                    resolution=RESOLVED if target else INDETERMINATE,
+                    package=package,
+                    qualifier=args[0] if target and len(args) > 1 else None,
+                    versions=self._ref_versions(
+                        path, line, target, version, package=package
+                    ),
+                )
+            )
+            if target:
+                self._add_edge(path, target, package=package)
+            return
+        resolved = len(args) >= 2 and None not in args[-2:]
+        self._record(
+            Reference(
+                path=path,
+                line=line,
+                form="python_source",
+                kind="source",
+                name=f"{args[-2]}.{args[-1]}" if resolved else None,
+                resolution=RESOLVED if resolved else INDETERMINATE,
+                package=package,
+            )
+        )
 
     @staticmethod
     def _node_kind(view: DbtProjectView, path: str) -> str:
         family = path_family(Path(view.root), path, view)
         return family if family in ("seed", "snapshot") else "model"
+
+    @staticmethod
+    def _declared_node_kinds(
+        documents: list[tuple[dict[str, Any], str]],
+    ) -> dict[str, str]:
+        kinds: dict[str, str] = {}
+        for parsed, _raw_path in documents:
+            for key, kind, marker in (
+                ("models", "model", "versions"),
+                ("snapshots", "snapshot", "relation"),
+            ):
+                for entry in _dicts(parsed.get(key)):
+                    name = entry.get("name")
+                    if isinstance(name, str) and entry.get(marker):
+                        kinds.setdefault(name, kind)
+        return kinds
 
     def _scan_sql(
         self,
@@ -382,7 +1005,7 @@ class ReferenceIndex:
         *,
         package: str | None,
     ) -> None:
-        regions, _masked = jinja_regions(content)
+        regions, masked = jinja_regions(content)
         defined: set[int] = set()
         for region in regions:
             keyword = region.body.strip().lstrip("-").strip().split("(")[0].split()
@@ -409,7 +1032,7 @@ class ReferenceIndex:
         for call in (c for region in regions for c in region.calls):
             if id(call) in defined:
                 continue
-            self._record_call(call, path, node_kinds, package=package)
+            self._record_call(call, path, node_kinds, package=package, text=masked)
 
         self._scan_columns(content, path, package=package)
 
@@ -420,6 +1043,7 @@ class ReferenceIndex:
         node_kinds: dict[str, str],
         *,
         package: str | None,
+        text: str = "",
     ) -> None:
         if call.callee == "config":
             return
@@ -438,10 +1062,18 @@ class ReferenceIndex:
                     name=target,
                     resolution=RESOLVED if target else INDETERMINATE,
                     package=package,
+                    qualifier=call.args[0] if target and len(call.args) > 1 else None,
+                    versions=self._ref_versions(
+                        path,
+                        call.line,
+                        target,
+                        _written_version(text, call),
+                        package=package,
+                    ),
                 )
             )
-            if target and node_name(path) != target:
-                self._model_refs[node_name(path)].add(target)
+            if target:
+                self._add_edge(path, target, package=package)
             return
         if call.callee == "source":
             resolved = len(call.args) >= 2 and None not in call.args[-2:]
@@ -491,6 +1123,36 @@ class ReferenceIndex:
             self._macro_args.extend(
                 (path, call.line, arg, node_name(path)) for arg in call.args if arg
             )
+
+    def _ref_versions(
+        self,
+        path: str,
+        line: int,
+        target: str | None,
+        version: str | None,
+        *,
+        package: str | None,
+    ) -> list[str] | None:
+        """The version a ``ref()`` to a versioned model resolves to, recorded as
+        an edge from the node ``path`` builds to that version (#1126).
+
+        A version pinned by an expression is no edge to any version, and it is
+        not the latest either: it is recorded so every question about that
+        model's versions names it as a limit.
+        """
+
+        if package is not None or not target:
+            return None
+        if version == mv.UNREAD_VERSION:
+            model = mv.lookup(self.versions, target)
+            if model is not None:
+                self._unread_pins[model.base].append(f"{path}:{line}")
+            return None
+        label = mv.ref_target(target, version, self.versions)
+        if label is None:
+            return None
+        self._version_refs[node_name(path)].add(label)
+        return [label]
 
     def _resolve_macro_args(self) -> None:
         """Literal macro arguments that name a column the project declares.
@@ -558,16 +1220,45 @@ class ReferenceIndex:
             return
 
         blanked = blank_jinja(content)
+        # sqlglot logs a warning for each statement it falls back to parsing as
+        # a bare command (an installed package's grant or user-creation macro,
+        # say), and that warning would reach stderr once per file scanned.
+        # A statement it cannot read is already accounted for below.
+        quiet = logging.getLogger("sqlglot")
+        level = quiet.level
+        quiet.setLevel(logging.ERROR)
         try:
-            parsed = sqlglot.parse_one(blanked)
+            statements = [tree for tree in sqlglot.parse(blanked) if tree is not None]
         except Exception:
-            self.limits.append(f"{path}: dex could not parse the SQL for columns")
+            self.limits.append(column_parse_limit(path))
+            self.column_unread.append(path)
             return
-        if parsed is None:
+        finally:
+            quiet.setLevel(level)
+        if not statements:
+            return
+        if any(
+            isinstance(node, exp.Command) for tree in statements for node in tree.walk()
+        ):
+            # sqlglot read a statement it does not know as an opaque command,
+            # so the columns inside it are invisible: a limit, not an answer.
+            # Every statement is checked, since a file can hold several.
+            self.limits.append(column_parse_limit(path))
+            self.column_unread.append(path)
             return
 
-        columns = {column.name for column in parsed.find_all(exp.Column) if column.name}
-        columns |= {alias.alias for alias in parsed.find_all(exp.Alias) if alias.alias}
+        columns = {
+            column.name
+            for tree in statements
+            for column in tree.find_all(exp.Column)
+            if column.name
+        }
+        columns |= {
+            alias.alias
+            for tree in statements
+            for alias in tree.find_all(exp.Alias)
+            if alias.alias
+        }
         columns.discard(JINJA_PLACEHOLDER)
         if not columns:
             return
@@ -575,6 +1266,7 @@ class ReferenceIndex:
             tokens = sqlglot.tokenize(blanked)
         except Exception:
             return
+        version = self._version_files.get(path) if package is None else None
         for token in tokens:
             if token.text in columns:
                 self._record(
@@ -586,6 +1278,7 @@ class ReferenceIndex:
                         name=token.text,
                         package=package,
                         owner=node_name(path),
+                        versions=[version] if version else None,
                     )
                 )
 
@@ -619,10 +1312,12 @@ class ReferenceIndex:
         view: DbtProjectView,
         node_kinds: dict[str, str],
         *,
+        documents: list[tuple[dict[str, Any], str]] | None = None,
         package: str | None,
         prefix: str = "",
     ) -> None:
-        for parsed, raw_path in yaml_documents(view):
+        documents = documents if documents is not None else yaml_documents(view)
+        for parsed, raw_path in documents:
             path = f"{prefix}{raw_path}"
             source = view.files[raw_path].content
             lines = _ScalarLines(source, self.limits, path)
@@ -631,15 +1326,124 @@ class ReferenceIndex:
             for entry in _dicts(parsed.get("seeds")) + _dicts(parsed.get("snapshots")):
                 self._scan_model_entry(entry, path, lines, node_kinds, package=package)
             for source_entry in _dicts(parsed.get("sources")):
-                self._scan_source_entry(source_entry, path, lines, package=package)
+                self._scan_source_entry(
+                    source_entry, path, lines, node_kinds, package=package
+                )
+            # A versioned model is `ref()`-ed by its base name, which no file is
+            # named after (they are `<name>_v<n>.sql` unless `defined_in` says
+            # otherwise), and a snapshot can be declared in YAML with no SQL at
+            # all. In both the YAML entry is the declaration; the key that makes
+            # it one is what separates it from a properties-only entry.
+            for key, kind, marker in (
+                ("models", "model", "versions"),
+                ("snapshots", "snapshot", "relation"),
+            ):
+                for entry in _dicts(parsed.get(key)):
+                    name = entry.get("name")
+                    if isinstance(name, str) and entry.get(marker):
+                        self._declared[(kind, name)].append(
+                            Reference(
+                                path=path,
+                                line=lines.peek(name),
+                                form=f"yaml_{kind}_declaration",
+                                kind=kind,
+                                name=name,
+                                package=package,
+                            )
+                        )
+                        if marker == "relation":
+                            self._record_snapshot_relation(
+                                entry, path, lines, node_kinds, package=package
+                            )
+        parsed_paths = {raw_path for _parsed, raw_path in documents}
+        for raw_path in sorted(view.files):
+            if raw_path in parsed_paths or not raw_path.endswith((".yml", ".yaml")):
+                continue
+            try:
+                yaml.safe_load(view.files[raw_path].content)
+            except yaml.YAMLError:
+                self.unread.append(f"{prefix}{raw_path}")
 
         for kind, entry, raw_path in semantic_yaml_entries(view):
             path = f"{prefix}{raw_path}"
             lines = _ScalarLines(view.files[raw_path].content, self.limits, path)
             if kind == "semantic_model":
-                self._scan_semantic_model(entry, path, lines, package=package)
+                self._scan_semantic_model(
+                    entry, path, lines, node_kinds, package=package
+                )
             else:
                 self._scan_metric(entry, path, lines, package=package)
+
+    def _record_snapshot_relation(
+        self,
+        entry: dict[str, Any],
+        path: str,
+        lines: _ScalarLines,
+        node_kinds: dict[str, str],
+        *,
+        package: str | None,
+    ) -> None:
+        """A dbt 1.9 snapshot's ``relation:`` as a source, model, seed, or snapshot.
+
+        The key is also what makes the YAML entry a declaration. Recording only
+        that declaration drops the relation the snapshot is built from, so a
+        query for the source or relation it names never sees this file.
+        """
+
+        relation = entry.get("relation")
+        target = _relation_from(relation)
+        owner = entry.get("name") if isinstance(entry.get("name"), str) else None
+        if target is None:
+            if isinstance(relation, str):
+                expression = relation if "{{" in relation else "{{ " + relation + " }}"
+                for call in jinja_calls(expression):
+                    if call.callee not in ("ref", "source"):
+                        continue
+                    self._record(
+                        Reference(
+                            path=path,
+                            line=lines.peek(relation),
+                            form="yaml_snapshot_relation",
+                            kind="source" if call.callee == "source" else "model",
+                            resolution=INDETERMINATE,
+                            package=package,
+                            note="snapshot relation could not be resolved statically",
+                            owner=owner,
+                        )
+                    )
+            return
+        self._record(
+            Reference(
+                path=path,
+                line=lines.peek(relation if isinstance(relation, str) else None),
+                form="yaml_snapshot_relation",
+                kind="source" if "." in target else node_kinds.get(target, "model"),
+                name=target,
+                package=package,
+                owner=owner,
+                versions=self._snapshot_relation_versions(relation, target, package),
+            )
+        )
+
+    def _snapshot_relation_versions(
+        self, relation: Any, target: str, package: str | None
+    ) -> list[str] | None:
+        """The version a YAML snapshot's ``relation: ref(...)`` reads: the one
+        its ``v=`` pins, else the latest. ``None`` where the target is not a
+        versioned model of this project, or the pin names no version it has."""
+
+        if package is not None or not isinstance(relation, str):
+            return None
+        if mv.lookup(self.versions, target) is None:
+            return None
+        expression = relation if "{{" in relation else "{{ " + relation + " }}"
+        call = next((c for c in jinja_calls(expression) if c.callee == "ref"), None)
+        version = _written_version(expression, call) if call is not None else None
+        if version == mv.UNREAD_VERSION:
+            return None
+        label = mv.ref_target(target, version, self.versions)
+        # An empty list: the pin names a version the model does not have.
+        return [label] if label else []
 
     def _scan_model_entry(
         self,
@@ -662,19 +1466,114 @@ class ReferenceIndex:
                     package=package,
                 )
             )
+            if mv.version_items(entry):
+                self._scan_versioned_entry(
+                    entry, name, path, lines, node_kinds, package=package
+                )
+                return
         self._scan_columns_block(
             entry,
             path,
             lines,
+            node_kinds,
             package=package,
             owner=name if isinstance(name, str) else None,
         )
+
+    def _scan_versioned_entry(
+        self,
+        entry: dict[str, Any],
+        name: str,
+        path: str,
+        lines: _ScalarLines,
+        node_kinds: dict[str, str],
+        *,
+        package: str | None,
+    ) -> None:
+        """The columns of a versioned model's entry, each placed in its versions.
+
+        dbt builds each version's columns from the top-level ``columns:`` its
+        ``include``/``exclude`` admits plus its own entries under ``versions:``
+        (#1126). A top-level entry belongs to every version that inherits it, a
+        version's own entry and tests to that version, and a name in an
+        ``include`` or ``exclude`` list to the versions the top-level entry of
+        that name reaches, since that is what it selects. Every occurrence keeps
+        ``owner`` as the base name, which is what the YAML entry is called.
+        """
+
+        def record(column: str, form: str, versions: list[str]) -> None:
+            self._record(
+                Reference(
+                    path=path,
+                    line=lines.take(column),
+                    form=form,
+                    kind="column",
+                    name=column,
+                    package=package,
+                    owner=name,
+                    versions=versions,
+                )
+            )
+
+        def columns(block: list[dict[str, Any]], versions: Any) -> None:
+            for column in block:
+                column_name = column.get("name")
+                if not isinstance(column_name, str):
+                    continue
+                reached = versions(column_name)
+                record(column_name, "yaml_column", reached)
+                for test in _tests_of(column):
+                    self._scan_test(
+                        test,
+                        path,
+                        lines,
+                        node_kinds,
+                        package=package,
+                        owner=name,
+                        versions=reached,
+                    )
+
+        columns(_dicts(entry.get("columns")), lambda c: mv.column_versions(entry, c))
+        shared = mv.versions_inheriting_tests(entry)
+        for test in _tests_of(entry):
+            self._scan_test(
+                test,
+                path,
+                lines,
+                node_kinds,
+                package=package,
+                owner=name,
+                versions=shared,
+            )
+        for label, item in mv.version_items(entry):
+            include, exclude, _position = mv.include_exclude(item)
+            for form, listed in (
+                ("yaml_version_include", include if isinstance(include, list) else []),
+                ("yaml_version_exclude", exclude),
+            ):
+                for column_name in listed:
+                    if isinstance(column_name, str):
+                        record(
+                            column_name, form, mv.column_versions(entry, column_name)
+                        )
+            columns(mv.own_columns(item), lambda _c, label=label: [label])
+            for test in _tests_of(item):
+                self._scan_test(
+                    test,
+                    path,
+                    lines,
+                    node_kinds,
+                    package=package,
+                    owner=name,
+                    versions=[label],
+                )
 
     def _scan_source_entry(
         self,
         entry: dict[str, Any],
         path: str,
         lines: _ScalarLines,
+        node_kinds: dict[str, str],
         *,
         package: str | None,
     ) -> None:
@@ -696,6 +1595,7 @@ class ReferenceIndex:
                 table,
                 path,
                 lines,
+                node_kinds,
                 package=package,
                 owner=f"{source_name}.{table_name}"
                 if isinstance(source_name, str) and isinstance(table_name, str)
@@ -707,6 +1607,7 @@ class ReferenceIndex:
         entry: dict[str, Any],
         path: str,
         lines: _ScalarLines,
+        node_kinds: dict[str, str],
         *,
         package: str | None,
         owner: str | None = None,
@@ -727,18 +1628,22 @@ class ReferenceIndex:
                 )
             )
             for test in _tests_of(column):
-                self._scan_test(test, path, lines, package=package, owner=owner)
+                self._scan_test(
+                    test, path, lines, node_kinds, package=package, owner=owner
+                )
         for test in _tests_of(entry):
-            self._scan_test(test, path, lines, package=package, owner=owner)
+            self._scan_test(test, path, lines, node_kinds, package=package, owner=owner)
 
     def _scan_test(
         self,
         test: Any,
         path: str,
         lines: _ScalarLines,
+        node_kinds: dict[str, str],
         *,
         package: str | None,
         owner: str | None = None,
+        versions: list[str] | None = None,
     ) -> None:
         """One declared test: the generic test it invokes and the names it passes.
 
@@ -787,7 +1692,9 @@ class ReferenceIndex:
                                 path=path,
                                 line=lines.peek(str(value)),
                                 form="yaml_relationship_to",
-                                kind="source" if "." in target else "model",
+                                kind="source"
+                                if "." in target
+                                else node_kinds.get(target, "model"),
                                 name=target,
                                 package=package,
                             )
@@ -803,6 +1710,7 @@ class ReferenceIndex:
                             name=column,
                             package=package,
                             owner=owner,
+                            versions=versions,
                         )
                     )
 
@@ -811,19 +1719,33 @@ class ReferenceIndex:
         entry: dict[str, Any],
         path: str,
         lines: _ScalarLines,
+        node_kinds: dict[str, str],
         *,
         package: str | None,
     ) -> None:
         target = _relation_from(entry.get("model"))
+        versions = None
+        if target is not None and "." not in target and package is None:
+            version = mv.written_ref_version(str(entry.get("model")))
+            label = mv.ref_target(target, version, self.versions)
+            versions = [label] if label else None
+            model = mv.lookup(self.versions, target)
+            if version == mv.UNREAD_VERSION and model is not None:
+                # A semantic model is no node, so its `ref()` is no edge; an
+                # unread pin is still one, and every version question names it.
+                self._unread_pins[model.base].append(
+                    f"{path}:{lines.peek(str(entry.get('model')))}"
+                )
         if target is not None:
             self._record(
                 Reference(
                     path=path,
                     line=lines.peek(str(entry.get("model"))),
                     form="semantic_model_ref",
-                    kind="source" if "." in target else "model",
+                    kind="source" if "." in target else node_kinds.get(target, "model"),
                     name=target,
                     package=package,
+                    versions=versions,
                 )
             )
         for role, form in (
@@ -864,6 +1786,7 @@ class ReferenceIndex:
                         package=package,
                         owner=target,
                         note=None if column else f"computed expr on '{name}'",
+                        versions=versions,
                     )
                 )
 
@@ -945,6 +1868,31 @@ class ReferenceIndex:
                 )
             )
 
+    def _scan_yaml_calls(self, content: str, path: str, *, package: str | None) -> None:
+        """Index jinja var() calls written in YAML configuration.
+
+        A static var() call in supported YAML scalar expressions is indexed with
+        its exact file and line under form "var_call"; an unreadable or dynamic
+        call is recorded as indeterminate so completeness claims stay honest.
+        YAML comments are excluded from discovery.
+        """
+
+        masked = mask_yaml_comments(content)
+        for call in jinja_calls(masked):
+            if call.callee == "var":
+                target = call.args[0] if call.args else None
+                self._record(
+                    Reference(
+                        path=path,
+                        line=call.line,
+                        form="var_call",
+                        kind="var",
+                        name=target,
+                        resolution=RESOLVED if target else INDETERMINATE,
+                        package=package,
+                    )
+                )
+
     def _scan_packages(self) -> None:
         """Index each installed package as the project it is.
 
@@ -958,26 +1906,35 @@ class ReferenceIndex:
         declared = any(
             (root / name).is_file() for name in ("packages.yml", "dependencies.yml")
         )
-        packages_dir = root / "dbt_packages"
-        if declared and not packages_dir.is_dir():
+        from .transform.build import packages_dir as resolve_packages_dir
+
+        install_root = resolve_packages_dir(root)
+        try:
+            install_rel = install_root.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            # Absolute / outside-project install path: keep a stable label.
+            install_rel = install_root.name or "dbt_packages"
+        if declared and not install_root.is_dir():
             self.limits.append(
                 "packages are declared but not installed, so package contents "
                 "were not scanned; run `transform deps` first"
             )
             return
-        if not packages_dir.is_dir():
+        if not install_root.is_dir():
             return
-        for entry in sorted(packages_dir.iterdir()):
+        for entry in sorted(install_root.iterdir()):
             if not (entry / "dbt_project.yml").is_file():
                 continue
+            prefix = f"{install_rel}/{entry.name}/"
             try:
                 self._scan(
                     load_project(entry),
                     package=entry.name,
-                    prefix=f"dbt_packages/{entry.name}/",
+                    prefix=prefix,
                 )
             except Exception:
                 self.limits.append(f"package '{entry.name}' could not be read")
+                self.unread.append(prefix)
 
 
 class _ScalarLines:
@@ -1052,6 +2009,12 @@ class _ScalarLines:
 JINJA_PLACEHOLDER = "_dx"
 
 
+def column_parse_limit(path: str) -> str:
+    """The limit a file whose SQL the column scan could not parse stands under."""
+
+    return f"{path}: dex could not parse the SQL for columns"
+
+
 def blank_jinja(content: str) -> str:
     """``content`` with every jinja region blanked, offsets and newlines intact.
 
@@ -1095,6 +2058,84 @@ def _dicts(value: Any) -> list[dict[str, Any]]:
     return [item for item in (value or []) if isinstance(item, dict)]
 
 
+def _python_relation_calls(
+    content: str,
+) -> list[tuple[str, int, tuple[str | None, ...], str | None]] | None:
+    """``dbt.ref`` and ``dbt.source`` calls in one Python model.
+
+    Each positional argument is the string literal dex read, or ``None`` when
+    the argument is anything else. On ``dbt.ref``, ``v`` and ``version`` are
+    dbt's version selector: the model name stays the positional argument, and a
+    literal version is returned beside the arguments. Any other keyword,
+    including ``**kwargs``, leaves the call unresolved. ``None`` for the whole
+    list means the file did not parse, which is a different fact from a file
+    that parses and names nothing.
+    """
+
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return None
+    found: list[tuple[int, int, str, tuple[str | None, ...], str | None]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "dbt"
+            and func.attr in ("ref", "source")
+        ):
+            continue
+        versioned_ref = func.attr == "ref" and all(
+            keyword.arg in {"v", "version"} for keyword in node.keywords
+        )
+        version = None
+        if node.keywords and not versioned_ref:
+            args: tuple[str | None, ...] = (None,)
+        else:
+            args = tuple(
+                arg.value
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                else None
+                for arg in node.args
+            )
+            # Both `v` and `version` on one call is left unread: dbt lets
+            # `version` win, and dex does not reproduce that.
+            version = next(
+                (
+                    mv.version_text(keyword.value.value)
+                    if isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, (str, int, float))
+                    and not isinstance(keyword.value.value, bool)
+                    and len(node.keywords) == 1
+                    else mv.UNREAD_VERSION
+                    for keyword in node.keywords
+                ),
+                None,
+            )
+        found.append((node.lineno, node.col_offset, func.attr, args, version))
+    found.sort(key=lambda call: (call[0], call[1]))
+    return [
+        (callee, line, args, version) for line, _col, callee, args, version in found
+    ]
+
+
+def _written_version(text: str, call: JinjaCall) -> str | None:
+    """The version a jinja ``ref()`` call pins with ``v=`` or ``version=``.
+
+    Keyword arguments are not among a call's ``args``, so the call is read as
+    written, from its name to its closing parenthesis.
+    """
+
+    if call.callee != "ref" or call.callee_span is None or not text:
+        return None
+    start = call.callee_span[0]
+    close = text.find(")", start)
+    return mv.written_ref_version(text[start : close + 1 if close != -1 else None])
+
+
 def _relation_from(value: Any) -> str | None:
     """A ``ref()`` / ``source()`` string as a referable name.
 
@@ -1129,6 +2170,31 @@ def _column_names(key: str, value: Any) -> list[str]:
     if isinstance(value, list):
         return [item for item in value if isinstance(item, str)]
     return []
+
+
+def project_vars(view: DbtProjectView) -> dict[str, Any]:
+    """Static ``vars:`` declared in ``dbt_project.yml`` for ``view``.
+
+    Uses the mapping :func:`~..dbt_project.load` already parsed when present,
+    falling back to ``view.files['dbt_project.yml']`` only for hand-built views.
+    """
+
+    if view.vars:
+        return dict(view.vars)
+    source = view.files.get("dbt_project.yml")
+    if source is None:
+        return {}
+    try:
+        parsed = yaml.safe_load(source.content)
+    except yaml.YAMLError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    project_name = parsed.get("name")
+    return _project_vars(
+        parsed,
+        project_name if isinstance(project_name, str) else view.project_name,
+    )
 
 
 def _var_names(parsed: dict[str, Any]) -> list[str]:
@@ -1194,6 +2260,11 @@ def find_references(
 
     index = index or ReferenceIndex(view)
     limits = list(index.limits)
+    limits.extend(
+        f"{path}: YAML could not be parsed"
+        for path in index.unread
+        if path.endswith((".yml", ".yaml"))
+    )
     notes: list[str] = []
     targets: list[dict[str, Any]] = []
     indeterminate: list[Reference] = []
@@ -1209,12 +2280,14 @@ def find_references(
             limits.extend(query_limits)
             indeterminate.extend(index.indeterminate_for(one_kind))
             kept, elided_files, elided_hits, budget = _cap(hits, budget, full)
+            versions = index.versions_named(name, one_kind)
             targets.append(
                 {
                     "name": name,
                     "kind": one_kind,
                     "found": bool(hits),
                     "scope": _scope_of(name, one_kind),
+                    **({"versions": versions} if versions is not None else {}),
                     "occurrence_count": len(hits),
                     "files": kept,
                 }
@@ -1300,6 +2373,11 @@ def _cap(
                         "form": occurrence.form,
                         "resolution": occurrence.resolution,
                         "note": occurrence.note,
+                        **(
+                            {"versions": occurrence.versions}
+                            if occurrence.versions
+                            else {}
+                        ),
                     }
                     for occurrence in take
                 ],
@@ -1343,12 +2421,18 @@ def run(
     *,
     kind: str | None = None,
     full: bool = False,
+    usage: bool = False,
 ) -> ReferencesResult:
     """``transform references``: where each of ``names`` is used.
 
     Repo-only and free on every connector. It reads the project's files, opens no
     connection, and needs no dialect engine, which is why the CLI routes it ahead
     of the gate the rest of the authoring surface passes through.
+
+    ``usage`` also reports *how* each qualified column is used: the other
+    models' filters, ``CASE`` conditions and aggregations over it, grouped and
+    counted, which is the precedent ``transform plan`` drafts (#494). It reads
+    the exploration cache, when there is one, only to expand a ``select *``.
     """
 
     if kind is not None and kind not in KINDS:
@@ -1357,9 +2441,13 @@ def run(
             f"Use one of: {', '.join(KINDS)}; or omit --kind to report every "
             "kind each name is used as"
         )
-    report = find_references(
-        load_project(engine.project_dir()), names, kind=kind, full=full
-    )
+    if usage:
+        _check_usage_request(names, kind)
+    view = load_project(engine.project_dir())
+    index = ReferenceIndex(view)
+    report = find_references(view, names, kind=kind, full=full, index=index)
+    if usage:
+        _add_usage(engine, view, index, names, report, full=full)
     return ReferencesResult(
         completeness=report.completeness,
         limits=report.limits,
@@ -1372,12 +2460,88 @@ def run(
     )
 
 
+def _check_usage_request(names: list[str], kind: str | None) -> None:
+    if kind not in (None, "column"):
+        raise RequestError(
+            "--usage reports how a column is used, so it takes no other --kind; "
+            "drop --kind, or pass --kind column"
+        )
+    bare = [name for name in names if "." not in name]
+    if bare:
+        raise RequestError(
+            f"--usage needs the relation each column belongs to, and "
+            f"{', '.join(repr(n) for n in bare)} names none: write it as "
+            "model.column (or source_table.column), since a column of the same "
+            "name on another relation is a different column"
+        )
+
+
+def _add_usage(
+    engine: DexEngine,
+    view: DbtProjectView,
+    index: ReferenceIndex,
+    names: list[str],
+    report: ReferenceReport,
+    *,
+    full: bool,
+) -> None:
+    """Attach each qualified column's precedent to its target, and fold the
+    limits of that reading into the report's completeness."""
+
+    from .cache import mask_overridden
+    from .config import pii_override_paths
+    from .storage import CacheUnreadableError, readable_cache
+    from .transform.precedent import usage_of
+
+    limits = list(report.limits)
+    dialect = None
+    connector = engine.connector or engine.config.connector
+    if connector:
+        from .adapters import get_dialect
+
+        dialect = get_dialect(connector)
+    try:
+        cache = readable_cache(engine.store)
+    except CacheUnreadableError:
+        cache = None
+    if cache is not None:
+        cache = mask_overridden(cache, pii_override_paths(engine.config.pii_overrides))
+
+    files = {path: source.content for path, source in view.files.items()}
+    for name in names:
+        relation, _, column = name.rpartition(".")
+        relation = relation.rsplit(".", 1)[-1]
+        found = usage_of(
+            [(relation, column)],
+            files,
+            view.model_paths,
+            cache,
+            dialect=dialect,
+            vars=view.vars,
+            index=index,
+            full=full,
+        )[(relation, column.lower())]
+        limits.extend(found.pop("limits"))
+        found.pop("completeness")
+        target = next(t for t in report.targets if t["name"] == name)
+        target["usage"] = found
+    if dialect is None and any(t["usage"]["readers"] for t in report.targets):
+        limits.append(
+            "no connector is configured, so model SQL was read in sqlglot's "
+            "default dialect"
+        )
+    limits = list(dict.fromkeys(limits))
+    report.limits = limits
+    report.completeness = "complete" if not limits else "incomplete"
+
+
 def cmd_references(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     result = run(
         engine,
         list(args.names),
         kind=getattr(args, "kind", None),
         full=getattr(args, "full", False),
+        usage=getattr(args, "usage", False),
     )
     hints = (
         {"next": 'propose the edits with `transform plan "<intent>"`'}

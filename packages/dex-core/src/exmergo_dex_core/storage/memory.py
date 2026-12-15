@@ -17,6 +17,7 @@ Two properties are load-bearing:
 
 from __future__ import annotations
 
+import copy
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from ..cache import DexCache
 from ..errors import ConfigurationError
-from .base import Document, StoreContext, spend_total
+from .base import Document, LockScope, StoreContext, spend_total
 
 if TYPE_CHECKING:
     from ..maintain.drift import DriftReport
@@ -40,7 +41,13 @@ class MemoryStore:
     backend round-trips through JSON, so a caller cannot reach back into a
     document it already saved; holding live references here would diverge from
     that in ways that only show up as a confusing aliasing bug much later.
+
+    Its spend lock is a ``threading.RLock`` on the instance, so it excludes
+    threads of this process and nothing else (``lock_scope: process``).
     """
+
+    #: How far :meth:`spend_lock` reaches (see :class:`~.base.LockScope`).
+    lock_scope = LockScope.PROCESS
 
     def __init__(self) -> None:
         self._cache: DexCache | None = None
@@ -49,7 +56,10 @@ class MemoryStore:
         self._plans: dict[str, TransformPlan] = {}
         self._queries: list[dict] = []
         self._spend: list[dict] = []
+        self._mutations: dict[str, dict] = {}
+        self._mutations_lock = threading.Lock()
         self._spend_lock = threading.RLock()
+        self._cache_lock = threading.RLock()
 
     @classmethod
     def from_context(cls, context: StoreContext) -> MemoryStore:
@@ -150,6 +160,18 @@ class MemoryStore:
         with self._spend_lock:
             yield
 
+    @contextmanager
+    def cache_lock(self, *, timeout: float = 30.0) -> Iterator[None]:
+        """Serialize a cache read-merge-write across threads sharing this instance.
+
+        ``timeout`` is accepted and not enforced, for the reason
+        :meth:`spend_lock` gives: the section spans a cache read, a merge and a
+        write, with no warehouse call inside it.
+        """
+
+        with self._cache_lock:
+            yield
+
     # --- plans ----------------------------------------------------------------
 
     def save_plan(self, plan: TransformPlan) -> str:
@@ -183,6 +205,21 @@ class MemoryStore:
         ]
         latest = max(candidates, key=lambda p: p.created_at, default=None)
         return latest.model_copy(deep=True) if latest is not None else None
+
+    # --- mutation records (#1281) ----------------------------------------------
+
+    def save_mutation_record(self, record: dict) -> str:
+        model_id = str(record["model_id"])
+        saved = copy.deepcopy(record)
+        with self._mutations_lock:
+            self._mutations[model_id] = saved
+        return f"memory:mutations/{model_id}"
+
+    def load_mutation_records(self) -> dict[str, dict]:
+        # Copied under the lock: a save from another thread mid-copy would
+        # otherwise change the dict while it is iterated.
+        with self._mutations_lock:
+            return copy.deepcopy(self._mutations)
 
     # --- locators -------------------------------------------------------------
 

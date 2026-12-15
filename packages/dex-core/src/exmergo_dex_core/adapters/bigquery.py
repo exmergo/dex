@@ -17,13 +17,19 @@ simply calls no mutating client API, and the docs recommend read-only roles
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from ..config import BigQueryTarget
 from ..envelope import EstimateQuality, Paradigm
-from ..errors import ConnectorError, PrerequisiteError
+from ..errors import (
+    ConnectorError,
+    PrerequisiteError,
+    StatementStage,
+    WarehouseQueryError,
+)
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
 from .base import (
@@ -32,9 +38,12 @@ from .base import (
     ColumnMeta,
     ObjectMeta,
     QueryResult,
+    TableProbe,
     ValueDomainSample,
     affordable_combinations,
     blame,
+    dev_target_entries,
+    distinct_combination_parts,
     distinct_combination_sql,
     is_blob_type,
     is_integer_type,
@@ -43,8 +52,8 @@ from .base import (
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_continuity_sql,
@@ -52,6 +61,7 @@ from .base import (
     type_contradiction_aggregate_kwargs,
     type_contradiction_expressions,
     warehouse_refusal,
+    with_dev_target,
 )
 
 PARADIGM = "bytes_scanned"
@@ -77,6 +87,10 @@ _MIN_BILLED_BYTES = 10 * 1024 * 1024
 # margin, so the retry below asks for precisely what BigQuery says it needs,
 # whatever the underlying rounding rule turns out to be.
 _BYTES_BILLED_REQUIRED_RE = re.compile(r"(\d+) or higher required")
+_API_ERROR_PREFIX_RE = re.compile(
+    r"^(?:\d{3}\s+)*(?:[A-Z]+\s+https?://\S+:\s*)?",
+    re.IGNORECASE,
+)
 
 # Field types whose values are nested or non-scalar: no approx-distinct, no
 # min/max, and non-null counting via COUNTIF (COUNT DISTINCT is invalid on
@@ -172,6 +186,11 @@ class BigQueryAdapter:
     # A dry run is what the job will bill, not a model of it, so this is the
     # one connector whose estimate is exact.
     estimate_quality = EstimateQuality.EXACT
+    # Exact, except where a predicate's bound is computed by a subquery: a dry
+    # run prunes partitions only on constant predicates, and the job prunes on
+    # the subquery's result when it runs. An incremental model's watermark is
+    # that shape, so `transform build` marks its line an upper bound (#323).
+    prunes_dynamic_bounds_at_run_time = True
 
     def __init__(
         self,
@@ -210,16 +229,8 @@ class BigQueryAdapter:
         self._client = client or bigquery.Client(
             project=project, credentials=credentials
         )
-        # get_table results are cached per command so the estimate pass and the
-        # confirmed profiling pass do not re-fetch (each fetch is a free API
-        # call, but table facts also back the notes and sampling decisions).
-        self._tables: dict[str, Any] = {}
-        # Row counts learned from a profiling aggregate, which is the only place
-        # a count exists for an object kind BigQuery keeps no metadata count for.
-        # Per command, like `_tables`, and it supersedes the metadata rather than
-        # merging with it: the aggregate counted, the metadata guessed or lied.
-        self._exact_rows: dict[str, int] = {}
-        self._resolved_datasets: list[str] | None = None
+        self._dev_target: tuple[str, ...] | None = None
+        self.forget_metadata()
         self._notes: dict[str, list[str]] = {}
         # What the last profile estimate was made of, so the handshake and the
         # over-ceiling refusal can attribute the number they quote. Per command,
@@ -255,6 +266,47 @@ class BigQueryAdapter:
 
     # --- introspection (free API metadata; no queries, no billing) ------------
 
+    def forget_metadata(self) -> None:
+        """Drop everything this command has fetched, because the warehouse changed.
+
+        Table facts are cached per command, which holds while the warehouse
+        holds still. A build is the one command where it does not: dbt writes
+        between the pricing pass and the verification that judges its output,
+        so a dataset that did not exist, or a table's row count, is stale by
+        then. The client, the notes, and the estimate composition survive: they
+        describe this command, not the warehouse.
+        """
+
+        # get_table results are cached per command so the estimate pass and the
+        # confirmed profiling pass do not re-fetch (each fetch is a free API
+        # call, but table facts also back the notes and sampling decisions).
+        self._tables: dict[str, Any] = {}
+        # Row counts learned from a profiling aggregate, which is the only place
+        # a count exists for an object kind BigQuery keeps no metadata count for.
+        # Per command, like `_tables`, and it supersedes the metadata rather than
+        # merging with it: the aggregate counted, the metadata guessed or lied.
+        self._exact_rows: dict[str, int] = {}
+        self._resolved_datasets: list[str] | None = None
+
+    def read_dev_target(self, scope: str | Sequence[str] | None) -> None:
+        """Also read ``dev_dataset``, the dataset this command's build writes into,
+        or stop reading it with ``None``. A bare name qualifies against
+        ``self.project``, as allowlist entries do.
+
+        Kept apart from ``target.datasets`` because it is not a source the user
+        committed: it is dex reading its own output for one command, and it may
+        not exist yet (see :func:`~exmergo_dex_core.adapters.base.with_dev_target`).
+        A change forgets what was fetched, since the scope that produced it has
+        changed.
+        """
+
+        token = dev_target_entries(
+            scope, lambda entry: entry if "." in entry else f"{self.project}.{entry}"
+        )
+        if token != self._dev_target:
+            self._dev_target = token
+            self.forget_metadata()
+
     def list_objects(self, *, include_views: bool = True) -> list[ObjectMeta]:
         objects: list[ObjectMeta] = []
         for qualified in self._dataset_ids():
@@ -280,6 +332,31 @@ class BigQueryAdapter:
             for index, field in enumerate(table.schema)
         ]
         return self._object_meta(table, object_type), columns
+
+    def column_schema(self, identifier: str) -> list[dict]:
+        """One table's column tree as dbt-bigquery reads it: name, type, mode and
+        nested fields, nothing else (#1154).
+
+        ``table_metadata`` renders a RECORD as a bare ``STRUCT``, which is right
+        for profiling but not for a dbt macro: dbt-bigquery builds its columns
+        from the whole ``SchemaField`` tree, so ``data_type`` reads
+        ``STRUCT<...>`` and a cast built from it is valid SQL. Planning hands this
+        tree to dbt's own ``BigQueryColumn`` so a macro sees what it would see on
+        a real build. Free metadata (the same cached ``get_table``); descriptions
+        and policy tags are left out, since a macro never needs them.
+        """
+
+        def spec(field: Any) -> dict:
+            """One field and its sub-fields, keeping only what dbt reads."""
+
+            return {
+                "name": field.name,
+                "type": field.field_type,
+                "mode": field.mode or "NULLABLE",
+                "fields": [spec(sub) for sub in (field.fields or ())],
+            }
+
+        return [spec(field) for field in self._get_table(identifier).schema]
 
     def _object_meta(self, table: Any, object_type: str) -> ObjectMeta:
         identifier = f"{table.project}.{table.dataset_id}.{table.table_id}"
@@ -361,16 +438,39 @@ class BigQueryAdapter:
             self._resolved_datasets = self._resolve_datasets()
         return self._resolved_datasets
 
+    def in_scope(self, namespace: str) -> bool:
+        """Whether a dotted namespace lies inside this BigQuery scope (#984)."""
+        qualified = namespace.strip().lower()
+        if "." not in qualified:
+            qualified = f"{self.project.lower()}.{qualified}"
+        project, _, _dataset = qualified.partition(".")
+        if not self.target.datasets:
+            return project == self.project.lower()
+        return qualified in {d.lower() for d in self._dataset_ids()}
+
     def _resolve_datasets(self) -> list[str]:
         if not self.target.datasets:
             datasets = self._request(
                 lambda: list(self._client.list_datasets(self.project))
             )
-            return sorted(f"{self.project}.{item.dataset_id}" for item in datasets)
-        with blame(self._scope_origin, BigQueryConnectionError):
-            return sorted(
-                {self._resolve_dataset(entry) for entry in self.target.datasets}
-            )
+            scopes = sorted(f"{self.project}.{item.dataset_id}" for item in datasets)
+        else:
+            with blame(self._scope_origin, BigQueryConnectionError):
+                scopes = sorted(
+                    {self._resolve_dataset(entry) for entry in self.target.datasets}
+                )
+
+        # The same proof `_resolve_dataset` uses, with NotFound meaning "dbt has
+        # not created it yet" rather than a refusal. A dev dataset in another
+        # project is the case the empty-allowlist listing above cannot cover.
+        def exists(qualified: str) -> bool:
+            try:
+                self._request(lambda: self._client.get_dataset(qualified))
+            except self._api_exceptions.NotFound:
+                return False
+            return True
+
+        return with_dev_target(scopes, self._dev_target, exists)
 
     def _resolve_dataset(self, entry: str) -> str:
         """One scope entry, qualified and proven to exist.
@@ -478,6 +578,57 @@ class BigQueryAdapter:
             )
         return table
 
+    def partitioning(self, identifier: str) -> dict[str, Any]:
+        """How one table is partitioned and clustered, from ``tables.get``:
+        free metadata, never a row (#1723).
+
+        ``status`` is ``read``, or ``missing`` where BigQuery has no such table.
+        ``partition_kind`` is ``column`` (time or integer-range partitioning on
+        ``partitioned_on``), ``ingestion_time`` (``_PARTITIONTIME``) or ``None``;
+        ``clustered_on`` lists the clustering columns in order. Any other
+        failure is the caller's to read as an unreadable catalog.
+        """
+
+        try:
+            table = self._get_table(identifier)
+        except self._api_exceptions.NotFound:
+            return {"status": "missing"}
+        time_partitioning = getattr(table, "time_partitioning", None)
+        range_partitioning = getattr(table, "range_partitioning", None)
+        kind: str | None = None
+        on: str | None = None
+        if time_partitioning is not None:
+            field = getattr(time_partitioning, "field", None)
+            kind, on = ("column", field) if field else ("ingestion_time", None)
+        elif range_partitioning is not None:
+            kind, on = "column", getattr(range_partitioning, "field", None)
+        clustering = getattr(table, "clustering_fields", None) or ()
+        return {
+            "status": "read",
+            "partition_kind": kind,
+            "partitioned_on": on,
+            "clustered_on": tuple(str(c) for c in clustering),
+        }
+
+    def last_modified(self, identifier: str) -> datetime | None:
+        """When the table's data last changed, from ``tables.get``'s
+        ``modified``: free metadata, never a row (#1729). ``LookupError`` where
+        BigQuery has no such table; ``None`` where it keeps no time for its
+        data: a logical view's ``modified`` is the view's own definition, and an
+        external table's data lives outside BigQuery, so neither moves when rows
+        land."""
+
+        try:
+            table = self._get_table(identifier)
+        except self._api_exceptions.NotFound:
+            raise LookupError(identifier) from None
+        if str(getattr(table, "table_type", "TABLE") or "TABLE").upper() != "TABLE":
+            return None
+        modified = getattr(table, "modified", None)
+        if not isinstance(modified, datetime):
+            return None
+        return modified if modified.tzinfo else modified.replace(tzinfo=UTC)
+
     def _note(self, identifier: str, note: str) -> None:
         notes = self._notes.setdefault(identifier, [])
         if note not in notes:
@@ -527,15 +678,24 @@ class BigQueryAdapter:
             try:
                 _job, iterator = self._execute(sql)
                 rows = list(iterator)
-            except self._api_exceptions.BadRequest as exc:
+            except (self._api_exceptions.BadRequest, WarehouseQueryError) as exc:
                 # An unqueryable shape discovered only at query time (for
                 # example an external table whose source is unreadable):
                 # degrade to metadata-only rather than failing the profile.
+                # The note names BigQuery's structured reason and never its
+                # message: notes are cached and copied into `explore map`, and
+                # a server message can quote the value it failed on (#591).
+                refused = self._refused_before_running(exc)
+                if refused is None:
+                    raise
+                reason = _bad_request_reason(refused)
                 self._note(
                     identifier,
-                    f"aggregate profiling failed and was skipped: {exc.message}"
-                    if hasattr(exc, "message")
-                    else "aggregate profiling failed and was skipped",
+                    "aggregate profiling failed and was skipped (BigQuery "
+                    f"refused the batch: {reason})"
+                    if reason
+                    else "aggregate profiling failed and was skipped (BigQuery "
+                    "refused the batch)",
                 )
                 results.extend(self._empty_aggregate(col) for col in batch)
                 continue
@@ -559,14 +719,9 @@ class BigQueryAdapter:
         return bool(getattr(table, "require_partition_filter", False))
 
     def _sample_percent(self, identifier: str) -> float | None:
-        threshold = self.target.max_full_profile_bytes
-        if threshold is None:
+        percent = self._sampled_percent(identifier)
+        if percent is None:
             return None
-        table = self._get_table(identifier)
-        num_bytes = getattr(table, "num_bytes", None)
-        if not num_bytes or num_bytes <= threshold:
-            return None
-        percent = max(round(100.0 * threshold / num_bytes, 2), 0.01)
         self._note(
             identifier,
             f"profiled from a ~{percent}% block sample (table exceeds "
@@ -574,6 +729,20 @@ class BigQueryAdapter:
             "approximate and uniqueness is not judged",
         )
         return percent
+
+    def _sampled_percent(self, identifier: str) -> float | None:
+        """The block-sample percentage a profile of ``identifier`` would read,
+        or ``None`` for a full scan. Pure: :meth:`_sample_percent` is the one
+        that notes the sampling, because only a scan that samples should say so."""
+
+        threshold = self.target.max_full_profile_bytes
+        if threshold is None:
+            return None
+        table = self._get_table(identifier)
+        num_bytes = getattr(table, "num_bytes", None)
+        if not num_bytes or num_bytes <= threshold:
+            return None
+        return max(round(100.0 * threshold / num_bytes, 2), 0.01)
 
     @staticmethod
     def _empty_aggregate(col: ColumnMeta) -> ColumnAggregate:
@@ -597,6 +766,7 @@ class BigQueryAdapter:
         temporal_req: set[str],
         *,
         sample_percent: float | None = None,
+        extra_parts: list[str] | None = None,
     ) -> tuple[
         str, list[tuple[int, ColumnMeta, bool, bool, bool, bool, bool, bool, bool]]
     ]:
@@ -682,6 +852,9 @@ class BigQueryAdapter:
                     wants_temporal,
                 )
             )
+        # Further aggregates over the same scan, for a caller folding its own
+        # probes into this statement (`table_probe`); aliased by that caller.
+        select_parts.extend(extra_parts or [])
         # Interpolated parts are quoted identifiers and fixed aggregate
         # keywords, never values; the result is guarded as a read-only SELECT.
         sql = f"SELECT {', '.join(select_parts)} FROM {source}"  # noqa: S608
@@ -735,9 +908,7 @@ class BigQueryAdapter:
                     is_unique=is_unique,
                     min_value=row[f"mn_{i}"] if wants_min_max else None,
                     max_value=row[f"mx_{i}"] if wants_min_max else None,
-                    upper_vocab_fraction=shape_stat_value(row, f"su_{i}", wants_shape),
-                    person_shape_fraction=shape_stat_value(row, f"sp_{i}", wants_shape),
-                    avg_token_count=shape_stat_value(row, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(row, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(row, i, wants_type),
                     **key_shape_aggregate_kwargs(row, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(row, i, wants_temporal),
@@ -748,10 +919,15 @@ class BigQueryAdapter:
     def exact_distinct_counts(
         self, identifier: str, columns: list[str]
     ) -> dict[str, int]:
-        """Exact COUNT(DISTINCT) for near-unique columns, spent only within the
+        """Exact count(distinct) for near-unique columns, spent only within the
         already-confirmed budget: when the remaining budget cannot cover the
         extra scan, return nothing and let uniqueness verdicts stay
         approximate. A metered adapter never self-escalates past its ceiling.
+
+        Columns BigQuery cannot count distinctly (nested and complex types:
+        record/struct, json, geography, range, interval, array) are skipped:
+        maintain verify and maintain drift send key columns here directly,
+        and one BigQuery cannot group would fail the whole statement.
 
         Charged at the floored bytes, not the raw dry-run number: this is one
         billed query like any other, so it bills (and must be budgeted
@@ -760,15 +936,24 @@ class BigQueryAdapter:
 
         if self._unqueryable(identifier) or not columns:
             return {}
+        _meta, table_columns = self.table_metadata(identifier)
+        types = {col.name: col.data_type for col in table_columns}
+        countable = [
+            name
+            for name in columns
+            if name not in types or not self._is_nested(types[name])
+        ]
+        if not countable:
+            return {}
         select_parts = [
             f"COUNT(DISTINCT {_quote_ident(name)}) AS d_{i}"
-            for i, name in enumerate(columns)
+            for i, name in enumerate(countable)
         ]
         sql = assert_select_only(
             f"SELECT {', '.join(select_parts)} FROM {self._quote(identifier)}",  # noqa: S608
             dialect=self.dialect,
         )
-        floored = max(self._dry_run(sql), float(_MIN_BILLED_BYTES))
+        floored = max(self._typed_dry_run(sql), float(_MIN_BILLED_BYTES))
         if not self.cost_gate.try_charge(floored):
             self._note(
                 identifier,
@@ -778,7 +963,7 @@ class BigQueryAdapter:
             return {}
         _job, iterator = self._run(sql, floored)
         rows = list(iterator)
-        return {name: int(rows[0][f"d_{i}"]) for i, name in enumerate(columns)}
+        return {name: int(rows[0][f"d_{i}"]) for i, name in enumerate(countable)}
 
     def distinct_combination_counts(
         self, identifier: str, combinations: list[list[str]]
@@ -790,6 +975,10 @@ class BigQueryAdapter:
         up the grain wholesale. A metered adapter never self-escalates past its
         ceiling.
 
+        Combinations containing columns BigQuery cannot group or distinct
+        (nested and complex types: record/struct, json, geography, range,
+        interval, array) are skipped before pricing.
+
         Charged at the floored bytes, not the raw dry-run number: this is one
         billed query like any other, so it bills (and must be budgeted
         against) at least the per-query minimum (issue #107). That floor is
@@ -799,6 +988,17 @@ class BigQueryAdapter:
 
         if self._unqueryable(identifier) or not combinations:
             return {}
+        _meta, table_columns = self.table_metadata(identifier)
+        types = {col.name: col.data_type for col in table_columns}
+        valid_combos = [
+            combo
+            for combo in combinations
+            if not any(
+                types.get(name) and self._is_nested(types[name]) for name in combo
+            )
+        ]
+        if not valid_combos:
+            return {}
         priced: dict[int, tuple[str, float]] = {}
 
         def price(prefix: list[list[str]]) -> float:
@@ -806,12 +1006,12 @@ class BigQueryAdapter:
                 distinct_combination_sql(self._quote(identifier), prefix, _quote_ident),
                 dialect=self.dialect,
             )
-            floored = max(self._dry_run(statement), float(_MIN_BILLED_BYTES))
+            floored = max(self._typed_dry_run(statement), float(_MIN_BILLED_BYTES))
             priced[len(prefix)] = (statement, floored)
             return floored
 
         probed, note = affordable_combinations(
-            combinations,
+            valid_combos,
             price,
             self.cost_gate.try_charge,
             floor=float(_MIN_BILLED_BYTES),
@@ -825,6 +1025,163 @@ class BigQueryAdapter:
         rows = list(iterator)
         return {tuple(combo): int(rows[0][f"d_{i}"]) for i, combo in enumerate(probed)}
 
+    def table_probe_sql(
+        self,
+        identifier: str,
+        *,
+        distinct: list[str],
+        combinations: list[list[str]],
+        null_columns: list[ColumnMeta],
+    ) -> str | None:
+        """The one statement :meth:`table_probe` runs, for pricing it.
+
+        ``None`` where one statement cannot stand in for the separate probes: a
+        table that requires a partition filter (every probe skips it), or a null
+        survey over a table large enough to be block-sampled, since the survey
+        would read the sample and the distinct counts must read every row.
+        """
+
+        if self._unqueryable(identifier):
+            return None
+        if null_columns and self._sampled_percent(identifier) is not None:
+            return None
+        _meta, table_columns = self.table_metadata(identifier)
+        types = {col.name: col.data_type for col in table_columns}
+        filtered_distinct = [
+            name
+            for name in distinct
+            if name not in types or not self._is_nested(types[name])
+        ]
+        filtered_combos = [
+            combo
+            for combo in combinations
+            if not any(
+                types.get(name) and self._is_nested(types[name]) for name in combo
+            )
+        ]
+        if not (filtered_distinct or filtered_combos or null_columns):
+            return None
+        sql, _plan = self._table_probe_statement(
+            identifier, filtered_distinct, filtered_combos, null_columns
+        )
+        return sql
+
+    def table_probe(
+        self,
+        identifier: str,
+        *,
+        distinct: list[str],
+        combinations: list[list[str]],
+        null_columns: list[ColumnMeta],
+    ) -> TableProbe | None:
+        """:meth:`exact_distinct_counts`, :meth:`distinct_combination_counts`
+        and an unsampled :meth:`column_aggregates` null survey over one table,
+        as one billed statement (#275).
+
+        BigQuery bills its minimum per statement and per table a statement
+        references, so the separate probes paid it once each on the same
+        table, and on the small tables a drift sweep mostly reads that minimum
+        is nearly the whole bill. One statement referencing the table pays it
+        once and scans no column the separate probes would not have.
+
+        ``None`` hands every probe back to the caller to issue separately, as
+        before, which keeps their own degradation: a statement BigQuery will
+        not plan, and a remaining budget that cannot cover the combined scan,
+        both fall back, where each probe skips, narrows or refuses on its own
+        terms and leaves its own note.
+
+        Unlike :meth:`column_aggregates` this records no exact row count: the
+        caller re-reads each table's metadata after its probes, and what it
+        reads there must be what it read when the probes were separate.
+        """
+
+        _meta, table_columns = self.table_metadata(identifier)
+        types = {col.name: col.data_type for col in table_columns}
+        filtered_distinct = [
+            name
+            for name in distinct
+            if name not in types or not self._is_nested(types[name])
+        ]
+        filtered_combos = [
+            combo
+            for combo in combinations
+            if not any(
+                types.get(name) and self._is_nested(types[name]) for name in combo
+            )
+        ]
+        if (
+            self.table_probe_sql(
+                identifier,
+                distinct=filtered_distinct,
+                combinations=filtered_combos,
+                null_columns=null_columns,
+            )
+            is None
+        ):
+            return None
+        sql, plan = self._table_probe_statement(
+            identifier, filtered_distinct, filtered_combos, null_columns
+        )
+        try:
+            floored = max(self._dry_run(sql), float(_MIN_BILLED_BYTES))
+        # Either class hands back to the separate probes, whose own dry runs
+        # then meet the same refusal typed as the plan door (issue #1000).
+        except (self._api_exceptions.BadRequest, self._api_exceptions.NotFound):
+            return None
+        if not self.cost_gate.try_charge(floored):
+            return None
+        _job, iterator = self._run(sql, floored)
+        rows = list(iterator)
+        row = rows[0]
+        return TableProbe(
+            distinct={
+                name: int(row[f"kd_{i}"]) for i, name in enumerate(filtered_distinct)
+            },
+            combinations={
+                tuple(combo): int(row[f"cd_{i}"])
+                for i, combo in enumerate(filtered_combos)
+            },
+            aggregates=(
+                self._read_aggregates(row, plan, sampled=False)
+                if null_columns
+                else None
+            ),
+        )
+
+    def _table_probe_statement(
+        self,
+        identifier: str,
+        distinct: list[str],
+        combinations: list[list[str]],
+        null_columns: list[ColumnMeta],
+    ) -> tuple[
+        str, list[tuple[int, ColumnMeta, bool, bool, bool, bool, bool, bool, bool]]
+    ]:
+        # The exact distincts ride the null survey's own aggregate, so a key
+        # column is read once; each combination is a scalar subquery over the
+        # one-row result, the shape `distinct_combination_sql` already uses.
+        aggregate, plan = self._build_aggregate_sql(
+            identifier,
+            null_columns,
+            set(),
+            set(),
+            set(),
+            set(),
+            set(),
+            extra_parts=[
+                f"COUNT(DISTINCT {_quote_ident(name)}) AS kd_{i}"
+                for i, name in enumerate(distinct)
+            ],
+        )
+        parts = [
+            "a.*",
+            *distinct_combination_parts(
+                self._quote(identifier), combinations, _quote_ident, alias="cd"
+            ),
+        ]
+        sql = f"SELECT {', '.join(parts)} FROM ({aggregate}) AS a"  # noqa: S608
+        return assert_select_only(sql, dialect=self.dialect), plan
+
     def value_domain_counts(
         self, identifier: str, columns: list[str], *, limit: int
     ) -> dict[str, ValueDomainSample]:
@@ -833,15 +1190,27 @@ class BigQueryAdapter:
         the extra scan, return nothing and report no value domain. A metered
         adapter never self-escalates past its ceiling.
 
+        Columns BigQuery cannot group or distinct (nested and complex types:
+        record/struct, json, geography, range, interval, array) are skipped.
+
         Charged at the floored bytes, not the raw dry-run number: this is one
         billed query like any other, so it bills (and must be budgeted
         against) at least the per-query minimum (issue #107)."""
 
         if self._unqueryable(identifier) or not columns:
             return {}
+        _meta, table_columns = self.table_metadata(identifier)
+        types = {col.name: col.data_type for col in table_columns}
+        countable = [
+            name
+            for name in columns
+            if name not in types or not self._is_nested(types[name])
+        ]
+        if not countable:
+            return {}
         table = self._quote(identifier)
         parts = []
-        for i, name in enumerate(columns):
+        for i, name in enumerate(countable):
             qcol = _quote_ident(name)
             parts.append(
                 "(SELECT ARRAY_AGG(STRUCT(v AS v, c AS c) ORDER BY c DESC, v "  # noqa: S608
@@ -853,7 +1222,7 @@ class BigQueryAdapter:
                 f"WHERE {qcol} IS NOT NULL)) AS n_{i}"
             )
         sql = assert_select_only(f"SELECT {', '.join(parts)}", dialect=self.dialect)
-        floored = max(self._dry_run(sql), float(_MIN_BILLED_BYTES))
+        floored = max(self._typed_dry_run(sql), float(_MIN_BILLED_BYTES))
         if not self.cost_gate.try_charge(floored):
             self._note(
                 identifier,
@@ -868,7 +1237,7 @@ class BigQueryAdapter:
                 values=[(entry["v"], entry["c"]) for entry in rows[0][f"d_{i}"]],
                 total_distinct=int(rows[0][f"n_{i}"]),
             )
-            for i, name in enumerate(columns)
+            for i, name in enumerate(countable)
         }
 
     # --- estimation (free dry-runs; feeds the confirm handshake) --------------
@@ -1010,13 +1379,32 @@ class BigQueryAdapter:
             reserved += 1  # distinct_combination_counts
         return reserved
 
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724):
+        free, since ``tables.get`` reads no row and bills nothing, as
+        :meth:`partitioning` reads it."""
+
+        return 0.0
+
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): the summed bytes, each
+        table raised to the 10 MB minimum BigQuery bills per table a query
+        references. An upper bound: BigQuery bills only the columns a statement
+        reads. What a generated test costs per production run, priced from the
+        production tables' catalog sizes; nothing this command bills (a startup,
+        wake or uptime charge) is added, since the run it prices is not dex's."""
+
+        return float(sum(max(int(b), _MIN_BILLED_BYTES) for b in byte_sizes))
+
     def query_estimate(self, sql: str) -> float:
         """The dry-run byte estimate for one firewall-approved query, floored to
         what BigQuery will actually bill (the per-referenced-table minimum), so
         the estimate the agent budgets against is not decorative on small data."""
 
         checked = assert_select_only(sql, dialect=self.dialect)
-        return max(self._dry_run(checked), self._min_billed_floor(checked))
+        return max(self._typed_dry_run(checked), self._min_billed_floor(checked))
 
     def describe_estimate(
         self, estimate: float, per_table: dict[str, float] | None = None
@@ -1093,7 +1481,19 @@ class BigQueryAdapter:
     def _referenced_table_count(self, sql: str) -> int:
         """Distinct physical tables a query reads, for the billing floor. A parse
         failure falls back to one table (the estimate only ever floors upward, so
-        under-counting is the safe direction to be wrong)."""
+        under-counting is the safe direction to be wrong).
+
+        A reference to a CTE parses as a table too, and BigQuery bills nothing
+        for it: one physical table read through five CTEs floors at 10 MB, not
+        60 (#508). So every CTE the statement defines, at any depth, is excluded
+        by its bare name. A reference that carries a dataset or a project is a
+        physical table whatever it is called, and a physical table that shares
+        a bare name with a CTE is shadowed by the CTE inside the statement
+        anyway. A statement that reads no physical table at all (literal rows,
+        or CTEs over them) still floors at one, as before: the estimate is
+        meant to err upward, and a statement BigQuery may bill nothing for
+        costs nothing to over-price by one floor.
+        """
 
         try:
             import sqlglot
@@ -1102,13 +1502,33 @@ class BigQueryAdapter:
             parsed = sqlglot.parse_one(sql, read=self.dialect)
         except Exception:
             return 1
+        ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(sqlglot_exp.CTE)}
         tables = {
             ".".join(part for part in (t.catalog, t.db, t.name) if part)
             for t in parsed.find_all(sqlglot_exp.Table)
+            if t.catalog or t.db or t.name.lower() not in ctes
         }
         return max(len(tables), 1)
 
     # --- execution (the single billed door) -----------------------------------
+
+    def describe_query(self, sql: str) -> list[ColumnMeta]:
+        """Output columns of one SELECT, from the free dry run's own schema."""
+
+        checked = assert_select_only(sql, dialect=self.dialect)
+        job_config = self._bq.QueryJobConfig(dry_run=True, use_query_cache=False)
+        job = self._client.query(
+            checked, job_config=job_config, location=self.target.location
+        )
+        return [
+            ColumnMeta(
+                name=field.name,
+                data_type=self._render_type(field),
+                nullable=(field.mode or "NULLABLE") != "REQUIRED",
+                ordinal=ordinal,
+            )
+            for ordinal, field in enumerate(job.schema or [])
+        ]
 
     def run_query(
         self,
@@ -1117,12 +1537,24 @@ class BigQueryAdapter:
         max_rows: int,
         timeout_seconds: float,
     ) -> QueryResult:
-        """Execute one firewall-approved SELECT, bounded in rows, wall time,
+        """execute one firewall-approved select, bounded in rows, wall time,
         and billed bytes (client preflight plus server-side cap)."""
 
-        _job, iterator = self._execute(
-            sql, timeout_seconds=timeout_seconds, max_results=max_rows + 1
-        )
+        try:
+            _job, iterator = self._execute(
+                sql, timeout_seconds=timeout_seconds, max_results=max_rows + 1
+            )
+        except (self._api_exceptions.BadRequest, self._api_exceptions.NotFound) as exc:
+            # bigquery refused the statement before running it, at the dry run
+            # inside `_execute`; `_run` types admission and execution itself
+            # (issues #1000, #1209). this is the same verdict a step earlier,
+            # typed the same way, so a host reads `execution_failure` and
+            # bigquery's own words rather than `internal` (issue #480). it is
+            # the plan door: nothing ran, so the statement itself has to
+            # change, and the stage says so without the text (issue #524).
+            raise warehouse_refusal(
+                _api_error_message(exc), stage=StatementStage.PLAN
+            ) from exc
         rows = list(iterator)
         schema = list(iterator.schema)
         return QueryResult(
@@ -1157,13 +1589,13 @@ class BigQueryAdapter:
         max_results: int | None = None,
         _retried: bool = False,
     ) -> tuple[Any, Any]:
-        """The single billed door past the gate: run with the server-side byte
+        """the single billed door past the gate: run with the server-side byte
         cap, wait for completion (bounded when a timeout is given), account the
         actual billed bytes, and return (job, row iterator).
 
         ``dry_run_estimate`` is what :meth:`_execute` already charged for this
         exact statement; a bytes-billed refusal below widens the charge by the
-        gap between that estimate and what BigQuery says it actually needed,
+        gap between that estimate and what bigquery says it actually needed,
         rather than charging the full requirement a second time on top of it.
         """
 
@@ -1173,9 +1605,36 @@ class BigQueryAdapter:
             use_query_cache=True,
             labels={"app": "dex"},
         )
-        job = self._client.query(
-            sql, job_config=job_config, location=self.target.location
-        )
+        try:
+            job = self._client.query(
+                sql, job_config=job_config, location=self.target.location
+            )
+        # The insert is a synchronous `jobs.insert` POST, and the client raises
+        # whatever that POST answers from `query()` itself, before any job
+        # exists. A bytes-billed refusal is checked first, as it is at
+        # `result()` below: it is a budget verdict on a statement BigQuery would
+        # have run, and takes the same widen-and-retry rather than reading as
+        # the plan door. Every other `BadRequest` or `NotFound` here is BigQuery
+        # refusing the statement before it created a job, so nothing ran and
+        # nothing billed: the plan door, typed the way `run_query` already typed
+        # it for its own caller, now for every caller of this door (issue #1000).
+        except self._api_exceptions.GoogleAPICallError as exc:
+            if _is_bytes_billed(exc):
+                return self._widen_and_retry(
+                    exc,
+                    sql,
+                    dry_run_estimate,
+                    timeout_seconds=timeout_seconds,
+                    max_results=max_results,
+                    retried=_retried,
+                )
+            if isinstance(
+                exc, (self._api_exceptions.BadRequest, self._api_exceptions.NotFound)
+            ):
+                raise warehouse_refusal(
+                    _api_error_message(exc), stage=StatementStage.PLAN
+                ) from exc
+            raise
         try:
             iterator = job.result(timeout=timeout_seconds, max_results=max_results)
         # Keyed on the condition rather than on one class. BigQuery reports the
@@ -1184,43 +1643,33 @@ class BigQueryAdapter:
         # view, where the referenced tables are only expanded server-side, takes
         # the second path). Catching only the 400 left the widen-and-retry below
         # unreachable for exactly the queries whose cost is hardest to predict.
+        # Admission can answer at the insert above as well as here, since
+        # `result()` can insert the job again when it retries one that failed.
         except self._api_exceptions.GoogleAPICallError as exc:
-            if "bytes billed" in str(exc) or "bytesBilledLimitExceeded" in str(exc):
-                required = _parse_bytes_billed_required(str(exc))
-                if required is not None and not _retried:
-                    # No dry run predicts BigQuery's own execution-time
-                    # rounding of bytes billed (issue #320), so the estimate
-                    # this command already charged for the statement can be
-                    # a genuine underestimate even though nothing was wrong
-                    # with it at dry-run time. BigQuery's own refusal names
-                    # exactly what it needed; widen the charge by the gap and
-                    # retry once with that as the new cap. Raises the same
-                    # OverCeilingError/ConfirmationRequiredError this would
-                    # raise anyway if the confirmed ceiling itself can't
-                    # cover the real requirement, so a genuine over-budget
-                    # query still refuses, correctly, on the real number.
-                    self.cost_gate.charge(required - dry_run_estimate)
-                    return self._run(
-                        sql,
-                        required,
-                        timeout_seconds=timeout_seconds,
-                        max_results=max_results,
-                        _retried=True,
-                    )
-                raise OverCeilingError(
-                    "the query would bill more than the remaining budget "
-                    "(server-side maximum_bytes_billed); raise --budget or "
-                    "narrow the query"
+            if _is_bytes_billed(exc):
+                return self._widen_and_retry(
+                    exc,
+                    sql,
+                    dry_run_estimate,
+                    timeout_seconds=timeout_seconds,
+                    max_results=max_results,
+                    retried=_retried,
+                )
+            # every other badrequest (or notfound) is bigquery refusing the
+            # statement itself (an invalid query, a type it will not coerce, or
+            # a referenced relation that does not exist). typed, so the envelope
+            # carries `execution_failure` and bigquery's own words rather than
+            # the `internal` an untyped api exception falls through to. anything
+            # else in the family is a transport or server fault rather than a
+            # verdict on the statement, and is left to propagate exactly as it
+            # did before. the job was created, so this is the run door: it may
+            # have billed, and it can fail on the data (issue #1209).
+            if isinstance(
+                exc, (self._api_exceptions.BadRequest, self._api_exceptions.NotFound)
+            ):
+                raise warehouse_refusal(
+                    _api_error_message(exc), stage=StatementStage.RUN
                 ) from exc
-            # Every other BadRequest is BigQuery refusing the statement itself
-            # (an invalid query, a type it will not coerce). Typed, so the
-            # envelope carries `execution_failure` and BigQuery's own words
-            # rather than the `internal` an untyped API exception falls
-            # through to. Anything else in the family is a transport or server
-            # fault rather than a verdict on the statement, and is left to
-            # propagate exactly as it did before.
-            if isinstance(exc, self._api_exceptions.BadRequest):
-                raise warehouse_refusal(str(exc)) from exc
             raise
         except TimeoutError as exc:
             # concurrent.futures.TimeoutError is the builtin on Python 3.11+.
@@ -1236,12 +1685,105 @@ class BigQueryAdapter:
         )
         return job, iterator
 
+    def _widen_and_retry(
+        self,
+        exc: Exception,
+        sql: str,
+        dry_run_estimate: float,
+        *,
+        timeout_seconds: float | None,
+        max_results: int | None,
+        retried: bool,
+    ) -> tuple[Any, Any]:
+        """:meth:`_run`'s answer to a bytes-billed refusal, at either door."""
+
+        required = _parse_bytes_billed_required(str(exc))
+        if required is not None and not retried:
+            # No dry run predicts BigQuery's own execution-time
+            # rounding of bytes billed (issue #320), so the estimate
+            # this command already charged for the statement can be
+            # a genuine underestimate even though nothing was wrong
+            # with it at dry-run time. BigQuery's own refusal names
+            # exactly what it needed; widen the charge by the gap and
+            # retry once with that as the new cap. Raises the same
+            # OverCeilingError/ConfirmationRequiredError this would
+            # raise anyway if the confirmed ceiling itself can't
+            # cover the real requirement, so a genuine over-budget
+            # query still refuses, correctly, on the real number.
+            self.cost_gate.charge(required - dry_run_estimate)
+            return self._run(
+                sql,
+                required,
+                timeout_seconds=timeout_seconds,
+                max_results=max_results,
+                _retried=True,
+            )
+        raise OverCeilingError(
+            "the query would bill more than the remaining budget "
+            "(server-side maximum_bytes_billed); raise --budget or "
+            "narrow the query"
+        ) from exc
+
     def _dry_run(self, sql: str) -> float:
         job_config = self._bq.QueryJobConfig(dry_run=True, use_query_cache=False)
         job = self._client.query(
             sql, job_config=job_config, location=self.target.location
         )
         return float(getattr(job, "total_bytes_processed", 0) or 0)
+
+    def _typed_dry_run(self, sql: str) -> float:
+        """dry run for a statement whose caller has no degrade for a refusal:
+        a host's own statement, and the statistics probes'
+        (``exact_distinct_counts``, ``distinct_combination_counts``,
+        ``value_domain_counts``; issue #1000).
+
+        a statement bigquery will not plan fails here first, on the free call,
+        and the real client raises ``badrequest`` (or ``notfound`` on an
+        unbuilt dev relation) from ``query()`` itself. typed the way ``_run``
+        types the refusal it meets at the job insert and at execution, so the
+        envelope carries ``execution_failure`` and bigquery's own words rather
+        than the ``internal`` an untyped api exception falls through to, which
+        a host reads as a crash and retries (issues #480, #1209).
+
+        ``_dry_run`` stays untyped on purpose: the profile's own aggregate
+        statements cross it through ``_execute`` and the scan estimate, and
+        ``table_probe`` crosses it to price its combined statement, and those
+        callers degrade on a refusal rather than failing: the profile to
+        metadata on a ``badrequest``, ``table_probe`` to the separate probes on
+        a ``badrequest`` or a ``notfound``.
+
+        a refusal here is the plan door by definition, since a dry run runs
+        nothing, so it carries :attr:`statementstage.plan` (issue #524).
+        """
+
+        try:
+            return self._dry_run(sql)
+        except (self._api_exceptions.BadRequest, self._api_exceptions.NotFound) as exc:
+            raise warehouse_refusal(
+                _api_error_message(exc), stage=StatementStage.PLAN
+            ) from exc
+
+    def _refused_before_running(self, exc: Exception) -> Exception | None:
+        """The ``badrequest`` a statement was refused with before it ran, or
+        ``None``.
+
+        bare from :meth:`_dry_run`; typed by :meth:`_run` when it came from the
+        job insert (issue #1000), so a caller that degrades on a statement
+        bigquery would not plan reads the same refusals through either door as
+        it did before the insert was typed. a refusal at execution, and a
+        ``notfound`` at the insert, are not this, as they were not before.
+        """
+
+        if isinstance(exc, self._api_exceptions.BadRequest):
+            return exc
+        cause = exc.__cause__
+        if (
+            isinstance(exc, WarehouseQueryError)
+            and exc.stage is StatementStage.PLAN
+            and isinstance(cause, self._api_exceptions.BadRequest)
+        ):
+            return cause
+        return None
 
     def _request(self, operation: Callable[[], Any]) -> Any:
         try:
@@ -1281,6 +1823,14 @@ def _quote_ident(name: str) -> str:
     return f"`{escaped}`"
 
 
+def _is_bytes_billed(exc: Exception) -> bool:
+    """Whether an api error is BigQuery's bytes-billed refusal, read from the
+    condition rather than the class, which varies with the door it came
+    through."""
+
+    return "bytes billed" in str(exc) or "bytesBilledLimitExceeded" in str(exc)
+
+
 def _parse_bytes_billed_required(message: str) -> float | None:
     """The byte count BigQuery's own bytes-billed refusal names as required,
     or ``None`` if the message doesn't have the expected shape (a future
@@ -1288,3 +1838,33 @@ def _parse_bytes_billed_required(message: str) -> float | None:
 
     match = _BYTES_BILLED_REQUIRED_RE.search(message)
     return float(match.group(1)) if match else None
+
+
+def _bad_request_reason(exc: Exception) -> str | None:
+    """BigQuery's own code for a refusal (``invalidQuery``, ``accessDenied``),
+    read from the structured errors the client attaches, or None.
+
+    A code from a fixed vocabulary, so unlike the message it can never quote a
+    value; anything that does not look like one is dropped rather than echoed.
+    """
+
+    for error in getattr(exc, "errors", None) or []:
+        reason = error.get("reason") if isinstance(error, dict) else None
+        if isinstance(reason, str) and reason.isidentifier():
+            return reason
+    return None
+
+
+def _api_error_message(exc: Exception) -> str:
+    """clean error message from a google api call.
+
+    extracts the structured error message from ``exc.errors`` when present,
+    or strips the http status code and request url prefix from the first
+    line of ``str(exc)`` (issue #1209).
+    """
+
+    for error in getattr(exc, "errors", None) or []:
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])
+    first = next((ln.strip() for ln in str(exc).splitlines() if ln.strip()), "")
+    return _API_ERROR_PREFIX_RE.sub("", first)

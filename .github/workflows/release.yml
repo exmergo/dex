@@ -1,10 +1,19 @@
 name: Release
 
-# A semver tag drives the whole chain: a test gate, a coupling check, build, then
-# PyPI publish via Trusted Publishing (OIDC, no stored tokens) and the anti-squat
-# dex-core stub. The wrapper pins are bumped before tagging (scripts/
-# prepare_release.sh), so this workflow never writes back; it only verifies the
-# tagged commit is self-consistent before it publishes.
+# A semver tag drives the whole chain: a coupling check, build, then PyPI
+# publish via Trusted Publishing (OIDC, no stored tokens) and the anti-squat
+# name stubs, then the documentation site. The wrapper pins and the changelog
+# are written before tagging (scripts/prepare_release.sh), so this workflow never
+# writes back to this repository; it verifies the tagged commit is
+# self-consistent before it publishes. Its one write outside PyPI is the Dex
+# section of the documentation site, committed to exmergo/docs after publish.
+#
+# There is no test gate here. A tag points at a commit on main, every commit on
+# main arrived through a pull request, and ci.yml's `tests` and `safety` jobs
+# gate that pull request; re-running the same suite on the same commit at tag
+# time would pay twice for an answer that cannot differ. The orchestration
+# fixture is part of that suite: it runs in ci.yml's groups on every pull
+# request, so it needs no gate of its own here.
 on:
   push:
     tags: ["v*.*.*"]
@@ -13,35 +22,20 @@ permissions:
   contents: read
 
 jobs:
-  gate:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: packages/dex-core
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      # The cloud extras stay in the gate: their safety families importorskip
-      # on the client libraries, and a release gate that silently skips
-      # safety-critical assertions is a hole, not a speedup.
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + dev extras)
-        run: uv sync --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra dev
-      - name: Tier-1 + safety-critical gate
-        run: uv run pytest -q
-      # A safety-assertion regression blocks the release regardless of pass-rate;
-      # representative Tier-2 agent evals run here once they are wired into CI.
-
   # Read-only guard, run before publishing: the wrapper pins are bumped before
   # the tag (scripts/prepare_release.sh), so the tagged commit must already pin
-  # the version this tag will publish. If it does not, the tag was cut without
+  # the version this tag will publish and carry its CHANGELOG.md section, which
+  # the same script writes. If it does not, the tag was cut without
   # running the prepare script, and shipping it would couple the plugin to the
   # wrong engine version (especially once the public catalog pins this tag), so
-  # we fail before anything reaches PyPI. No writes, so branch protection is moot.
+  # we fail before anything reaches PyPI. It also re-runs the script on the tagged
+  # commit and fails on any difference, which is what proves the script ran. The
+  # re-run writes only to this job's checkout, so branch protection is moot.
   verify-coupling:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Wrapper pins must match the tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Wrapper pins and the changelog must match the tag
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           fail=0
@@ -53,14 +47,69 @@ jobs:
               fail=1
             fi
           done
+          if ! grep -qxF "fallback_version = \"${VERSION}\"" packages/dex-core/pyproject.toml; then
+            echo "packages/dex-core/pyproject.toml fallback_version is not ${VERSION}:"
+            grep -n "fallback_version" packages/dex-core/pyproject.toml || true
+            fail=1
+          fi
+          if ! grep -qF "## [${VERSION}] - " CHANGELOG.md; then
+            echo "CHANGELOG.md has no ${VERSION} section."
+            fail=1
+          fi
           if [ "$fail" = "1" ]; then
             echo "Run scripts/prepare_release.sh ${VERSION}, commit, and re-tag."
             exit 1
           fi
-          echo "All wrapper pins match ${VERSION}."
+          echo "All wrapper pins match ${VERSION}, and CHANGELOG.md has its section."
+      # The checks above name the commonest misses. This one is the whole
+      # contract: the script is idempotent for a version it already prepared
+      # (test_changelog.py holds it so), so re-running it on the tagged commit
+      # changes nothing exactly when the tag is what the script wrote. That covers
+      # every file it owns, including the manifests and the claude/ folder the
+      # Claude directory reads, without a list here that falls behind the script.
+      # The changelog section exists by now, so towncrier is never invoked.
+      - name: The tagged commit is exactly what prepare_release.sh writes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PLUGIN_VERSION="$(jq -r .version .claude-plugin/plugin.json)"
+          scripts/prepare_release.sh "${VERSION}" "${PLUGIN_VERSION}" >/dev/null
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "The tag differs from what prepare_release.sh ${VERSION} ${PLUGIN_VERSION} writes:"
+            git status --short
+            git --no-pager diff
+            echo "Run it, commit the result (git add claude && git commit -a), and re-tag."
+            exit 1
+          fi
+          echo "The tagged commit is what prepare_release.sh ${VERSION} ${PLUGIN_VERSION} writes."
+      # A stable tag ships the same version to every agent. A prerelease maps to
+      # a different semver spelling (0.1.0a1 is 0.1.0-alpha.1), so only stable
+      # tags are held to equality; the step above already holds the manifests to
+      # one another and to claude/.
+      - name: A stable tag's plugin manifests carry its version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          case "${VERSION}" in
+            *[!0-9.]*)
+              echo "${VERSION} is a prerelease; manifest equality is not required."
+              exit 0
+              ;;
+          esac
+          fail=0
+          for manifest in .claude-plugin/plugin.json .codex-plugin/plugin.json plugin.json gemini-extension.json claude/.claude-plugin/plugin.json; do
+            found="$(jq -r .version "${manifest}")"
+            if [ "${found}" != "${VERSION}" ]; then
+              echo "${manifest} is at ${found}, not ${VERSION}."
+              fail=1
+            fi
+          done
+          if [ "$fail" = "1" ]; then
+            echo "Run scripts/prepare_release.sh ${VERSION} ${VERSION}, commit, and re-tag."
+            exit 1
+          fi
+          echo "Every plugin manifest is at ${VERSION}."
 
   publish:
-    needs: [gate, verify-coupling]
+    needs: verify-coupling
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -73,12 +122,12 @@ jobs:
       run:
         working-directory: packages/dex-core
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # hatch-vcs derives the version from the tag; it needs full history
           # and the tags, which the default shallow checkout omits.
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Build sdist + wheel
         run: uv build
       - name: Assert built version matches the tag
@@ -96,39 +145,98 @@ jobs:
         run: uv publish
       # Optionally emit PEP 740 / Sigstore attestations for provenance.
 
-  # Anti-squat: claim and hold the short name `dex-core`, which redirects users to
-  # exmergo-dex-core. This is a one-time reservation, so it must be idempotent
-  # across releases. `uv publish --check-url` does NOT achieve that: it skips a
-  # file only when the remote copy is byte-identical, and a rebuilt static-version
-  # (0.0.0) stub wheel is not reproducible, so its hash differs from the copy
-  # published on the first release and uv errors ("Local file and index file do
-  # not match") instead of skipping. So we gate on whether the project already
-  # exists on PyPI and no-op if it does. Needs its own PyPI Trusted Publisher for
-  # the `dex-core` project, with a DISTINCT environment (pypi-stub): PyPI rejects
-  # two pending publishers that share an identical owner/repo/workflow/environment,
-  # so the engine job uses `pypi` and this one uses `pypi-stub`.
-  reserve-dex-core:
+  # The documentation site, published from the tag only after PyPI accepted the
+  # release, so the docs always describe what `pip install` gives you. Build,
+  # validation and the commit to exmergo/docs live in docs-site.yml.
+  #
+  # Started as a run of its own (workflow_dispatch) rather than called as a
+  # reusable workflow: its deploy job reads the docs publisher app's key from
+  # the docs-site environment, and a reusable-workflow call does not receive
+  # that environment's secrets (the v1.14.1 release published nothing for that
+  # reason, while the same job dispatched by hand did). A dispatch made with
+  # GITHUB_TOKEN is one of the events GitHub does start a run for. Pre-releases
+  # and backports are not dispatched: they never replace the newest docs.
+  docs-site:
     needs: publish
     runs-on: ubuntu-latest
-    environment: pypi-stub
+    permissions:
+      actions: write  # to start the Docs site workflow, and nothing else
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # every tag, to tell the newest final release
+      - name: Start the Docs site workflow for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          newest=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::notice::${TAG} is a pre-release; the docs are not published."
+            exit 0
+          fi
+          if [ "$TAG" != "$newest" ]; then
+            echo "::notice::${TAG} is not the newest release (${newest}); a backport never replaces newer docs."
+            exit 0
+          fi
+          gh workflow run docs-site.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f ref="$TAG"
+          echo "Started Docs site for ${TAG}; follow it under Actions > Docs site."
+
+  # Anti-squat: claim and hold names people would guess for the engine, each a
+  # placeholder that redirects users to exmergo-dex-core. This is a one-time
+  # reservation per name, so it must be idempotent across releases.
+  # `uv publish --check-url` does NOT achieve that: it skips a file only when the
+  # remote copy is byte-identical, and a rebuilt static-version (0.0.0) stub wheel
+  # is not reproducible, so its hash differs from the copy published on the first
+  # release and uv errors ("Local file and index file do not match") instead of
+  # skipping.
+  # So we gate on whether the project already exists on PyPI and no-op if it does.
+  #
+  # Each name needs its own PyPI Trusted Publisher with its own environment, never
+  # one shared with another job. PyPI rejects two pending publishers with an
+  # identical owner/repo/workflow/environment, and when minting a token it matches
+  # a pending publisher before a live one, so a pending publisher on a shared
+  # environment would be claimed by whichever job mints first. One environment per
+  # project also keeps each minted token scoped to that one project. Adding a name
+  # means a stub package under packages/, a matrix entry, and a pending publisher
+  # on PyPI for that project and environment.
+  reserve-names:
+    needs: publish
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: dex-core
+            path: packages/dex-core-stub
+            environment: pypi-stub
+          - project: exmergo-dex
+            path: packages/exmergo-dex-stub
+            environment: pypi-stub-exmergo-dex
+    name: reserve ${{ matrix.project }}
+    environment: ${{ matrix.environment }}
     permissions:
       contents: read  # see the publish job: job-level permissions replace, not merge.
       id-token: write
     defaults:
       run:
-        working-directory: packages/dex-core-stub
+        working-directory: ${{ matrix.path }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Reserve dex-core on PyPI (once; no-op if the name already exists)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Reserve the name on PyPI (once; no-op if it already exists)
+        env:
+          PROJECT: ${{ matrix.project }}
         run: |
           # Publish only on a definite 404 (name not yet reserved). On 200 the
           # name is already held, so skip. On any other response (network/5xx)
           # skip too, rather than risk the non-idempotent publish path above.
-          code=$(curl -s -o /dev/null -w '%{http_code}' https://pypi.org/pypi/dex-core/json)
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/${PROJECT}/json")
           case "$code" in
-            200) echo "dex-core is already reserved on PyPI; nothing to do."; exit 0 ;;
-            404) echo "dex-core not found on PyPI; building and publishing the stub." ;;
+            200) echo "${PROJECT} is already reserved on PyPI; nothing to do."; exit 0 ;;
+            404) echo "${PROJECT} not found on PyPI; building and publishing the stub." ;;
             *)   echo "Unexpected HTTP ${code} from PyPI; skipping to avoid a bad publish."; exit 0 ;;
           esac
           uv build

@@ -31,6 +31,8 @@ something to take on trust.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,9 +40,19 @@ import sqlglot
 import yaml
 from sqlglot import expressions as exp
 
+from .. import model_versions as mv
 from ..dbt_project import jinja_regions, metric_inputs, physical_column
 from ..errors import DexError
+from ..guards.pii_meta import entry_meta, says_pii
 from ..references import blank_jinja
+from ..yaml_items import dump_items
+from ..yaml_spans import (
+    before_trailing_blanks,
+    block_end,
+    indent_of,
+    sequence_item_span,
+)
+from .claims import CLAIM_KEY, without_claim
 
 
 class RewriteError(DexError):
@@ -141,14 +153,73 @@ def _projects_star(select: exp.Select) -> bool:
     )
 
 
-def output_columns(content: str, path: str) -> set[str] | None:
+def _passes_through(select: exp.Select) -> bool:
+    """Whether ``select`` is a bare ``select * from <one relation>``.
+
+    A filter, an ordering, a limit or a ``distinct`` changes which rows reach the
+    output and not which columns, so the list beneath is still the model's list.
+    A join or a lateral adds the other side's columns to the star, and a grouping
+    makes the star something else, so following any of those would put an edit
+    in a list the output does not simply mirror.
+    """
+
+    if len(select.expressions) != 1 or not isinstance(select.expressions[0], exp.Star):
+        return False
+    from_ = select.args.get("from_") or select.args.get("from")
+    if from_ is None or not isinstance(from_.this, exp.Table):
+        return False
+    return not any(
+        select.args.get(key) for key in ("joins", "laterals", "group", "having")
+    )
+
+
+def _projecting_select(
+    parsed: exp.Expression, select: exp.Select, through_ctes: bool
+) -> tuple[exp.Select, str | None]:
+    """The SELECT that names the model's columns, and the CTE it is the body of.
+
+    Without ``through_ctes`` that is the outermost SELECT and no CTE, which is
+    what every caller saw before the option existed. With it, a final
+    ``select * from renamed`` is followed into ``renamed``, and on through any
+    chain of bare stars, to the first list that names columns: the shape the dbt
+    scaffold writes, and the one where a column is added or removed by a person.
+    A star over something that is not one of this query's CTEs (a ``source()``,
+    a table) stops the walk where it is, so the caller still sees a star.
+    """
+
+    if not through_ctes:
+        return select, None
+    with_ = parsed.args.get("with_") or parsed.args.get("with")
+    ctes = {
+        cte.alias.lower(): cte.this
+        for cte in (with_.expressions if with_ is not None else [])
+        if isinstance(cte, exp.CTE) and isinstance(cte.this, exp.Select)
+    }
+    current, name, seen = select, None, set()
+    while _passes_through(current):
+        from_ = current.args.get("from_") or current.args.get("from")
+        table = from_.this
+        target = table.name.lower()
+        if table.args.get("db") or target not in ctes or target in seen:
+            break
+        seen.add(target)
+        current, name = ctes[target], target
+    return current, name
+
+
+def output_columns(
+    content: str, path: str, *, through_ctes: bool = False
+) -> set[str] | None:
     """The lowercased output column names, or ``None`` where a star hides them.
 
     ``None`` is *unknown*, never *empty*. A caller proving an ancestor has the
     inputs a derivation needs cannot treat a star as proof of anything.
+    ``through_ctes`` reads the list a trailing ``select * from <cte>`` mirrors
+    (see :func:`_projecting_select`) rather than the star itself.
     """
 
-    _blanked, _parsed, select = _parse_model(content, path)
+    _blanked, parsed, outer = _parse_model(content, path)
+    select, _cte = _projecting_select(parsed, outer, through_ctes)
     if _projects_star(select):
         return None
     names = set()
@@ -227,7 +298,12 @@ def _verify_rename(before: str, after: str, path: str, old: str, new: str) -> No
 
 
 def project_column_in_sql(
-    content: str, path: str, expression: str, alias: str
+    content: str,
+    path: str,
+    expression: str,
+    alias: str,
+    *,
+    through_ctes: bool = False,
 ) -> SqlRewrite:
     """Add one projection to a model's outermost SELECT.
 
@@ -237,21 +313,32 @@ def project_column_in_sql(
     A model projecting a star is returned untouched: it already carries the
     column, and adding it explicitly would shadow the star's copy with a second
     one of the same name.
+
+    ``through_ctes`` adds to the list a trailing ``select * from <cte>`` mirrors
+    instead (see :func:`_projecting_select`). It also counts a bare column as
+    already there when any projection reads it, however it is spelled or
+    aliased: ``cast(x as ...) as x`` and ``x as x_label`` both mean a person
+    already brought the column in, and a second copy beside theirs would be a
+    duplicate, not a fix.
     """
 
-    blanked, _parsed, select = _parse_model(content, path)
+    blanked, parsed, outer = _parse_model(content, path)
+    select, cte = _projecting_select(parsed, outer, through_ctes)
     if _projects_star(select):
         return SqlRewrite(content=content, changed=0, star=True)
-    if alias.lower() in (output_columns(content, path) or set()):
+    projected = {(p.alias_or_name or "").lower() for p in select.expressions}
+    if alias.lower() in projected:
+        return SqlRewrite(content=content, changed=0)
+    if through_ctes and expression == alias and _reads(select.expressions, alias):
         return SqlRewrite(content=content, changed=0)
     _refuse_ungrouped(select, path, expression, alias)
 
-    insert_at = _projection_end(blanked, path)
+    insert_at = _projection_end(blanked, path, cte)
     projection = expression if expression == alias else f"{expression} as {alias}"
     indent = _indent_before(content, insert_at)
     rewritten = splice(content, [(insert_at, insert_at, f",\n{indent}{projection}")])
 
-    now = output_columns(rewritten, path)
+    now = output_columns(rewritten, path, through_ctes=through_ctes)
     if now is None or alias.lower() not in now:
         raise RewriteError(
             f"{path}: adding '{alias}' did not produce a column called that, so "
@@ -292,7 +379,9 @@ def _refuse_ungrouped(
     )
 
 
-def _projection_spans(blanked: str, path: str) -> list[tuple[int, int]]:
+def _projection_spans(
+    blanked: str, path: str, cte: str | None = None
+) -> list[tuple[int, int]]:
     """The span of each projection in the outermost SELECT, in source order.
 
     Read off the token stream rather than the parse tree because a projection is
@@ -304,12 +393,18 @@ def _projection_spans(blanked: str, path: str) -> list[tuple[int, int]]:
     subquery's out of this: only the top-level pair bounds the list, and only a
     top-level comma separates it. Positionally aligned with
     ``select.expressions``, since both are in source order.
+
+    ``cte`` reads the list inside that CTE's body instead, measured the same way
+    from inside its parentheses. Token offsets are offsets into the whole file,
+    so the spans need no translating either way.
     """
 
     try:
         tokens = sqlglot.tokenize(blanked)
     except Exception as exc:
         raise RewriteError(f"{path}: dex could not read this model's SQL") from exc
+    if cte is not None:
+        tokens = _cte_body(tokens, cte, path)
 
     depth = 0
     inside: list[Any] = []
@@ -347,10 +442,47 @@ def _projection_spans(blanked: str, path: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _projection_end(blanked: str, path: str) -> int:
-    """The offset just past the last projection of the outermost SELECT."""
+def _cte_body(tokens: list[Any], cte: str, path: str) -> list[Any]:
+    """The tokens between the parentheses of ``<cte> as ( ... )``.
 
-    spans = _projection_spans(blanked, path)
+    Matched at the depth a ``with`` list sits at, so a subquery aliased the same
+    way inside some other CTE is never mistaken for it.
+    """
+
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.token_type is sqlglot.TokenType.L_PAREN:
+            depth += 1
+        elif token.token_type is sqlglot.TokenType.R_PAREN:
+            depth -= 1
+        elif (
+            depth == 0
+            and token.text.strip('"`').lower() == cte
+            and index + 2 < len(tokens)
+            and tokens[index + 1].token_type is sqlglot.TokenType.ALIAS
+            and tokens[index + 2].token_type is sqlglot.TokenType.L_PAREN
+        ):
+            inner, level = [], 0
+            for candidate in tokens[index + 3 :]:
+                if candidate.token_type is sqlglot.TokenType.L_PAREN:
+                    level += 1
+                elif candidate.token_type is sqlglot.TokenType.R_PAREN:
+                    if level == 0:
+                        return inner
+                    level -= 1
+                inner.append(candidate)
+            break
+    raise RewriteError(
+        f"{path}: dex could not find the body of the '{cte}' CTE, so it will not "
+        "change its column list"
+    )
+
+
+def _projection_end(blanked: str, path: str, cte: str | None = None) -> int:
+    """The offset just past the last projection of the outermost SELECT, or of
+    ``cte``'s SELECT when one is named."""
+
+    spans = _projection_spans(blanked, path, cte)
     if not spans:
         raise RewriteError(
             f"{path}: this model projects no columns, so dex has nothing to add to"
@@ -358,7 +490,9 @@ def _projection_end(blanked: str, path: str) -> int:
     return spans[-1][1]
 
 
-def unproject_column_in_sql(content: str, path: str, column: str) -> SqlRewrite:
+def unproject_column_in_sql(
+    content: str, path: str, column: str, *, through_ctes: bool = False
+) -> SqlRewrite:
     """Remove one projection from a model's outermost SELECT.
 
     The comma that separated it goes with it, chosen from whichever side exists
@@ -367,24 +501,47 @@ def unproject_column_in_sql(content: str, path: str, column: str) -> SqlRewrite:
     A model projecting a star is left alone and says so: the column is not named
     there, and dex will not rewrite a star into an explicit list to exclude one
     column, because that would freeze every other column at today's shape.
+
+    ``through_ctes`` removes it from the list a trailing ``select * from <cte>``
+    mirrors instead (see :func:`_projecting_select`), and is the mode for a
+    column that is *gone upstream* rather than one being retired by choice. Only
+    a projection that is the column itself goes, ``status`` or
+    ``cast(paid_at as timestamp(6)) as paid_at``: every column it reads is this
+    one and it keeps the name. Any other read of the column anywhere in the model
+    (``status as order_status``, ``md5(status)``, a ``where`` on it) is refused
+    with what it is, because what that logic should become without its input is
+    a decision about the model, and deleting it would be making it.
     """
 
-    blanked, _parsed, select = _parse_model(content, path)
+    blanked, parsed, outer = _parse_model(content, path)
+    select, cte = _projecting_select(parsed, outer, through_ctes)
     if _projects_star(select):
+        if through_ctes:
+            # A star the walk could not see past (one over a join) still leaves
+            # every list beneath it naming the column, so a read anywhere is
+            # refused here exactly as it is below.
+            _refuse_hand_written_reads(select, parsed, [], column, blanked, path)
         return SqlRewrite(content=content, changed=0, star=True)
 
-    spans = _projection_spans(blanked, path)
+    spans = _projection_spans(blanked, path, cte)
     if len(spans) != len(select.expressions):
         raise RewriteError(
             f"{path}: dex read {len(spans)} column(s) in this model where its "
             f"parser read {len(select.expressions)}, so it will not edit the "
             "list. Make this edit by hand"
         )
+    target = column.lower()
     matched = [
         index
         for index, projection in enumerate(select.expressions)
-        if (projection.alias_or_name or "").lower() == column.lower()
+        if (projection.alias_or_name or "").lower() == target
     ]
+    if through_ctes:
+        _refuse_hand_written_reads(select, parsed, matched, column, blanked, path)
+        if matched and not _reads([select.expressions[matched[0]]], target):
+            # `'n/a' as status` keeps its name and reads nothing upstream, so the
+            # column going away upstream does not touch it.
+            matched = []
     if not matched:
         return SqlRewrite(content=content, changed=0)
     if len(spans) == 1:
@@ -413,7 +570,7 @@ def unproject_column_in_sql(content: str, path: str, column: str) -> SqlRewrite:
             edits.append((comma, comma + 1, ""))
     rewritten = splice(content, edits)
 
-    now = output_columns(rewritten, path)
+    now = output_columns(rewritten, path, through_ctes=through_ctes)
     if now is None or column.lower() in now:
         raise RewriteError(
             f"{path}: removing '{column}' left it still projected, so nothing "
@@ -421,6 +578,85 @@ def unproject_column_in_sql(content: str, path: str, column: str) -> SqlRewrite:
             "please report it"
         )
     return SqlRewrite(content=rewritten, changed=1)
+
+
+def _refuse_hand_written_reads(
+    select: exp.Select,
+    parsed: exp.Expression,
+    matched: list[int],
+    column: str,
+    blanked: str,
+    path: str,
+) -> None:
+    """Refuse a removal that would take, or leave broken, logic a person wrote.
+
+    The one projection that may go is the column itself under its own name; every
+    other read of it is named in the refusal so the reader knows what to look at.
+    """
+
+    target = column.lower()
+    own = select.expressions[matched[0]] if matched else None
+    if own is not None and _reads([own], target) and not _only_reads(own, target):
+        raise RewriteError(
+            f"{path}: '{column}' is projected from an expression that also reads "
+            "other columns, so dex removed nothing: what it becomes without "
+            f"'{column}' is a decision about the model. Change it by hand or with "
+            "`transform plan`"
+        )
+    owned = (
+        {id(node) for node in own.find_all(exp.Column)} if own is not None else set()
+    )
+    elsewhere = [
+        node
+        for node in parsed.find_all(exp.Column)
+        if node.name.lower() == target and id(node) not in owned
+    ]
+    if elsewhere:
+        raise RewriteError(
+            f"{path}: '{column}' is read by hand-written logic in this model "
+            f"({_where_read(elsewhere[0], blanked)}), so dex removed nothing: what "
+            "that logic becomes without the column is a decision about the model. "
+            "Change it by hand or with `transform plan`"
+        )
+
+
+def _reads(projections: list[exp.Expression], column: str) -> bool:
+    """Whether any of ``projections`` reads ``column``, under any alias."""
+
+    target = column.lower()
+    return any(
+        node.name.lower() == target
+        for projection in projections
+        for node in projection.find_all(exp.Column)
+    )
+
+
+def _only_reads(projection: exp.Expression, column: str) -> bool:
+    """Whether every column ``projection`` reads is ``column``, and it reads one."""
+
+    names = {node.name.lower() for node in projection.find_all(exp.Column)}
+    return names == {column}
+
+
+def _where_read(node: exp.Expression, blanked: str) -> str:
+    """A short, honest label for where ``node`` sits: the projection it is part
+    of, by output name, or the clause that holds it."""
+
+    current: Any = node
+    while current.parent is not None:
+        parent = current.parent
+        if isinstance(parent, exp.Select):
+            slot = next(
+                (key for key, value in parent.args.items() if value is current), None
+            )
+            if any(e is current for e in parent.expressions):
+                name = current.alias_or_name
+                return f"in the projection '{name}'" if name else "in a projection"
+            return f"in a {slot.rstrip('_')} clause" if slot else "in the query"
+        if isinstance(parent, (exp.Where, exp.Group, exp.Having, exp.Join)):
+            return f"in a {parent.key} clause"
+        current = parent
+    return "in the query"
 
 
 def _own_lines(content: str, start: int, end: int) -> tuple[int, int] | None:
@@ -470,9 +706,17 @@ class YamlName:
     kind: str
     span: tuple[int, int]
     owner: str | None = None
+    #: Inside a versioned model's entry, the versions this name applies to, as
+    #: :attr:`~..references.Reference.versions` has them (#1126).
+    versions: list[str] | None = None
+    #: The version whose ``versions:`` item this is written under, or ``None``
+    #: at the model's top level.
+    version: str | None = None
 
 
-def yaml_names(content: str) -> list[YamlName]:
+def yaml_names(
+    content: str, versioned: Mapping[str, mv.VersionedModel] | None = None
+) -> list[YamlName]:
     """Every structural position in one YAML file that names something.
 
     A structural walk, not a text scan, which is the point: a column's
@@ -480,6 +724,10 @@ def yaml_names(content: str) -> list[YamlName]:
     rewritten, while a name buried in a test's arguments must be. Mirrors what
     :class:`~..references.ReferenceIndex` reads, so the two cannot drift into
     disagreeing about what a file declares.
+
+    ``versioned`` is the project's versioned models, which places a semantic
+    model's columns in the version its ``ref()`` resolves to. A model's own
+    versions are read from its entry and need nothing passed.
     """
 
     try:
@@ -500,7 +748,7 @@ def yaml_names(content: str) -> list[YamlName]:
                 _walk_source_entry(entry, found)
         elif key == "semantic_models":
             for entry in _sequence(node):
-                _walk_semantic_model(entry, found)
+                _walk_semantic_model(entry, found, versioned or {})
         elif key == "metrics":
             for entry in _sequence(node):
                 _walk_metric(entry, found)
@@ -517,6 +765,18 @@ def yaml_names(content: str) -> list[YamlName]:
 def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
     fields = dict(_mapping(entry))
     owner = _scalar_value(fields.get("name"))
+    parsed = _construct(entry)
+    if owner and isinstance(parsed, dict) and mv.version_items(parsed):
+        found.append(
+            YamlName(
+                name=owner,
+                form="yaml_model_entry",
+                kind="model",
+                span=_span(fields["name"]),
+            )
+        )
+        _walk_versioned_entry(parsed, fields, found, owner)
+        return
     if "name" in fields:
         found.append(
             YamlName(
@@ -526,6 +786,21 @@ def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
                 span=_span(fields["name"]),
             )
         )
+    # dbt 1.9 YAML snapshots name their parent through ``relation:``. Mirror
+    # references._record_snapshot_relation so rename rewrites the call the same
+    # way it rewrites a relationship test's ``to:``.
+    if "relation" in fields:
+        relation_node = fields["relation"]
+        target = _relation_target(_scalar_value(relation_node))
+        if target is not None:
+            found.append(
+                YamlName(
+                    name=target,
+                    form="yaml_snapshot_relation",
+                    kind="source" if "." in target else "model",
+                    span=_relation_span(relation_node),
+                )
+            )
     _walk_columns(fields, found, owner)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
@@ -552,25 +827,111 @@ def _walk_source_entry(entry: Any, found: list[YamlName]) -> None:
 
 
 def _walk_columns(
-    fields: dict[str, Any], found: list[YamlName], owner: str | None
+    fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str | None,
+    versions: Any = None,
+    version: str | None = None,
 ) -> None:
     for column in _sequence(fields.get("columns")):
         column_fields = dict(_mapping(column))
         name_node = column_fields.get("name")
         if name_node is None:
             continue
+        name = _scalar_value(name_node) or ""
+        reached = versions(name) if versions is not None else None
         found.append(
             YamlName(
-                name=_scalar_value(name_node) or "",
+                name=name,
                 form="yaml_column",
                 kind="column",
                 span=_span(name_node),
                 owner=owner,
+                versions=reached,
+                version=version,
             )
         )
         for key in ("tests", "data_tests"):
             for test in _sequence(column_fields.get(key)):
-                _walk_test(test, found, owner)
+                _walk_test(test, found, owner, reached, version)
+
+
+def _walk_versioned_entry(
+    parsed: dict[str, Any], fields: dict[str, Any], found: list[YamlName], owner: str
+) -> None:
+    """A versioned model's columns, each placed in the versions it applies to.
+
+    Mirrors ``ReferenceIndex._scan_versioned_entry``: a top-level column entry
+    applies to every version that inherits it, a version's own entries and tests
+    to that version, and a name in an ``include`` or ``exclude`` list to the
+    versions the top-level entry of that name reaches (#1126).
+    """
+
+    _walk_columns(fields, found, owner, lambda c: mv.column_versions(parsed, c))
+    shared = mv.versions_inheriting_tests(parsed)
+    for key in ("tests", "data_tests"):
+        for test in _sequence(fields.get(key)):
+            _walk_test(test, found, owner, shared)
+    for item in _sequence(fields.get("versions")):
+        label = _version_label(owner, item)
+        if label is None:
+            continue
+        item_fields = dict(_mapping(item))
+        element = _include_element(item_fields.get("columns"))
+        for key, form in (
+            ("include", "yaml_version_include"),
+            ("exclude", "yaml_version_exclude"),
+        ):
+            listed = dict(_mapping(element)).get(key) if element is not None else None
+            found.extend(
+                YamlName(
+                    name=node.value,
+                    form=form,
+                    kind="column",
+                    span=_span(node),
+                    owner=owner,
+                    versions=mv.column_versions(parsed, node.value),
+                    version=label,
+                )
+                for node in _sequence(listed)
+                if isinstance(node, yaml.ScalarNode)
+            )
+        _walk_columns(item_fields, found, owner, lambda _c, lb=label: [lb], label)
+        for key in ("tests", "data_tests"):
+            for test in _sequence(item_fields.get(key)):
+                _walk_test(test, found, owner, [label], label)
+
+
+def _construct(node: Any) -> Any:
+    """The Python value of one composed node, as ``yaml.safe_load`` reads it."""
+
+    if node is None:
+        return None
+    loader = yaml.SafeLoader("")
+    try:
+        return loader.construct_document(node)
+    except yaml.YAMLError:
+        return None
+    finally:
+        loader.dispose()
+
+
+def _version_label(base: str, item: Any) -> str | None:
+    """``base.v<v>`` for one ``versions:`` item node, or ``None``."""
+
+    parsed = _construct(item)
+    if not isinstance(parsed, dict) or "v" not in parsed:
+        return None
+    return f"{base}.v{mv.version_text(parsed['v'])}"
+
+
+def _include_element(columns: Any) -> Any:
+    """The ``include``/``exclude`` element of a version's ``columns:``."""
+
+    return next(
+        (node for node in _sequence(columns) if "include" in dict(_mapping(node))),
+        None,
+    )
 
 
 #: Test argument keys whose value names a column. The same set
@@ -579,7 +940,13 @@ def _walk_columns(
 _COLUMN_ARG_KEYS = ("field", "column_name", "combination_of_columns", "compare_columns")
 
 
-def _walk_test(test: Any, found: list[YamlName], owner: str | None) -> None:
+def _walk_test(
+    test: Any,
+    found: list[YamlName],
+    owner: str | None,
+    versions: list[str] | None = None,
+    version: str | None = None,
+) -> None:
     if isinstance(test, yaml.ScalarNode):
         found.append(
             YamlName(
@@ -614,18 +981,30 @@ def _walk_test(test: Any, found: list[YamlName], owner: str | None) -> None:
                         kind="column",
                         span=_span(node),
                         owner=owner,
+                        versions=versions,
+                        version=version,
                     )
                     for node in carried
                     if isinstance(node, yaml.ScalarNode)
                 )
 
 
-def _walk_semantic_model(entry: Any, found: list[YamlName]) -> None:
+def _walk_semantic_model(
+    entry: Any, found: list[YamlName], versioned: Mapping[str, mv.VersionedModel]
+) -> None:
     fields = dict(_mapping(entry))
     model_node = fields.get("model")
     owner = None
+    versions = None
     if model_node is not None:
         owner = _relation_target(_scalar_value(model_node))
+        if owner is not None and "." not in owner:
+            label = mv.ref_target(
+                owner,
+                mv.written_ref_version(_scalar_value(model_node) or ""),
+                versioned,
+            )
+            versions = [label] if label else None
         if owner is not None:
             found.append(
                 YamlName(
@@ -663,6 +1042,7 @@ def _walk_semantic_model(entry: Any, found: list[YamlName]) -> None:
                         kind="column",
                         span=_span(expr_node),
                         owner=owner,
+                        versions=versions,
                     )
                 )
 
@@ -793,15 +1173,23 @@ class YamlBlock:
     kind: str
     span: tuple[int, int]
     owner: str | None = None
+    #: As on :class:`YamlName`: the versions a column entry of a versioned
+    #: model applies to, and the version it is written under.
+    versions: list[str] | None = None
+    version: str | None = None
 
 
-def yaml_blocks(content: str) -> list[YamlBlock]:
+def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
     """Every removable declaration in one YAML file, with its full span.
 
     The set a removal needs, and no more: a model, seed or snapshot entry, a
     column entry, a source table entry, a semantic definition, a metric, and a
     declared var. Anything else is either not removable on its own or is reached
     by removing one of these.
+
+    ``versions`` also returns the column entries a versioned model's versions
+    write under ``versions:`` (#1126), which only a caller that reads
+    :attr:`YamlBlock.version` can tell from the model's top-level columns.
     """
 
     try:
@@ -826,7 +1214,23 @@ def yaml_blocks(content: str) -> list[YamlBlock]:
                             _entry_span(content, entry),
                         )
                     )
-                found.extend(_column_blocks(content, fields, name))
+                parsed = _construct(entry)
+                if not (name and isinstance(parsed, dict) and mv.version_items(parsed)):
+                    found.extend(_column_blocks(content, fields, name))
+                    continue
+                for block in _column_blocks(content, fields, name):
+                    block.versions = mv.column_versions(parsed, block.name)
+                    found.append(block)
+                if not versions:
+                    continue
+                for item in _sequence(fields.get("versions")):
+                    label = _version_label(name, item)
+                    if label is None:
+                        continue
+                    for block in _column_blocks(content, dict(_mapping(item)), name):
+                        block.versions = [label]
+                        block.version = label
+                        found.append(block)
         elif key == "sources":
             for entry in _sequence(node):
                 fields = dict(_mapping(entry))
@@ -886,6 +1290,254 @@ def _column_blocks(
     return blocks
 
 
+def stop_inheriting_column(
+    content: str, base: str, label: str, column: str, new: str | None
+) -> list[tuple[int, int, str]]:
+    """Splices that stop version ``label`` inheriting the top-level ``column``.
+
+    For a change to one version of a column every version shares through
+    ``include`` (#1126): the top-level entry stays for the others, and this
+    version drops it from its ``include`` list, or adds it to its ``exclude``
+    list, or gains an ``include: all`` element excluding it. With ``new`` the
+    version also declares its own entry, a copy of the top-level one under the
+    new name, so the rename carries its description, tests and meta.
+
+    Only block-style YAML is edited. A flow-style entry shares its lines with
+    what is not being changed, so it is refused rather than rewritten.
+    """
+
+    where = f"'{label}' in the YAML entry of '{base}'"
+    try:
+        root = yaml.compose(content)
+    except yaml.YAMLError as exc:
+        raise RewriteError(f"{where}: the YAML did not parse") from exc
+    entry = _model_entry(root, base)
+    if entry is None:
+        raise RewriteError(f"{where}: dex could not find the entry")
+    fields = dict(_mapping(entry))
+    item = next(
+        (
+            node
+            for node in _sequence(fields.get("versions"))
+            if _version_label(base, node) == label
+        ),
+        None,
+    )
+    top = next(
+        (
+            node
+            for node in _sequence(fields.get("columns"))
+            if _scalar_value(dict(_mapping(node)).get("name")) == column
+        ),
+        None,
+    )
+    if item is None or top is None:
+        raise RewriteError(f"{where}: dex could not find the version or the column")
+    for node in (entry, fields.get("versions"), item, fields.get("columns")):
+        if getattr(node, "flow_style", False):
+            raise RewriteError(
+                f"{where} is written in flow style, and dex only splices "
+                "block-style YAML. Make this edit by hand"
+            )
+    own = None
+    if new is not None:
+        copied = _construct(top)
+        own = {"name": new, **{k: v for k, v in copied.items() if k != "name"}}
+
+    edits: list[tuple[int, int, str]] = []
+    item_fields = dict(_mapping(item))
+    columns = item_fields.get("columns")
+    if columns is None:
+        line_start = content.rfind("\n", 0, item.start_mark.index) + 1
+        end = before_trailing_blanks(
+            content, block_end(content, line_start, indent_of(content, line_start))
+        )
+        block = {"columns": [{"include": "all", "exclude": [column]}]}
+        if own is not None:
+            block["columns"].append(own)
+        edits.append((end, end, dump_items(block, item.start_mark.column)))
+        return _merged(content, edits)
+    if (
+        not isinstance(columns, yaml.SequenceNode)
+        or columns.flow_style
+        or not columns.value
+    ):
+        raise RewriteError(
+            f"{where}: its `columns:` is not a block-style list, and dex only "
+            "splices block-style YAML. Make this edit by hand"
+        )
+    dash = _dash_indent(content, columns.value[0], where)
+    element = _include_element(columns)
+    if element is None:
+        first = content.rfind("\n", 0, columns.value[0].start_mark.index) + 1
+        edits.append(
+            (first, first, dump_items([{"include": "all", "exclude": [column]}], dash))
+        )
+    else:
+        edits.extend(_exclude_from(content, element, column, where))
+    if own is not None:
+        last = columns.value[-1]
+        line_start = content.rfind("\n", 0, last.start_mark.index) + 1
+        end = before_trailing_blanks(content, block_end(content, line_start, dash))
+        edits.append((end, end, dump_items([own], dash)))
+    return _merged(content, edits)
+
+
+#: The reference form of a name in a version's ``include`` or ``exclude`` list.
+_LIST_FORMS = {"include": "yaml_version_include", "exclude": "yaml_version_exclude"}
+
+
+def version_list_removals(
+    content: str, base: str, column: str
+) -> list[tuple[str, tuple[int, int, str]]]:
+    """``(form, splice)`` taking ``column`` out of every version's ``include``
+    and ``exclude`` lists, for a removal of the top-level entry they name."""
+
+    try:
+        root = yaml.compose(content)
+    except yaml.YAMLError:
+        return []
+    entry = _model_entry(root, base)
+    if entry is None:
+        return []
+    out = []
+    for item in _sequence(dict(_mapping(entry)).get("versions")):
+        element = _include_element(dict(_mapping(item)).get("columns"))
+        if element is None:
+            continue
+        for key, value in element.value:
+            if _scalar_value(key) not in _LIST_FORMS or not isinstance(
+                value, yaml.SequenceNode
+            ):
+                continue
+            target = next((n for n in value.value if _scalar_value(n) == column), None)
+            if target is not None:
+                out.append(
+                    (
+                        _LIST_FORMS[key.value],
+                        _list_item_removal(content, key, value, target, base),
+                    )
+                )
+    return out
+
+
+def _model_entry(root: Any, base: str) -> Any:
+    """The ``models:`` entry named ``base`` in a composed document, or ``None``."""
+
+    for key, node in _mapping(root):
+        if key != "models":
+            continue
+        for entry in _sequence(node):
+            if _scalar_value(dict(_mapping(entry)).get("name")) == base:
+                return entry
+    return None
+
+
+def _dash_indent(content: str, item: Any, where: str) -> int:
+    """The column of the dash that opens a block-sequence item."""
+
+    span = sequence_item_span(content, item.start_mark.index)
+    if span is None:
+        raise RewriteError(
+            f"{where}: a list item shares its line with another, and dex only "
+            "splices one item per line. Make this edit by hand"
+        )
+    return indent_of(content, span[0])
+
+
+def _exclude_from(
+    content: str, element: Any, column: str, where: str
+) -> list[tuple[int, int, str]]:
+    """Splices that make one ``include``/``exclude`` element drop ``column``."""
+
+    if element.flow_style:
+        raise RewriteError(
+            f"{where}: its `include` element is written in flow style, and dex "
+            "only splices block-style YAML. Make this edit by hand"
+        )
+    pairs = {_scalar_value(key): (key, value) for key, value in element.value}
+    include_key, include = pairs["include"]
+    if isinstance(include, yaml.SequenceNode):
+        target = next((n for n in include.value if _scalar_value(n) == column), None)
+        if target is None:
+            return []
+        return [_list_item_removal(content, include_key, include, target, where)]
+    if "exclude" not in pairs:
+        line_start = content.rfind("\n", 0, element.start_mark.index) + 1
+        end = before_trailing_blanks(
+            content, block_end(content, line_start, indent_of(content, line_start))
+        )
+        return [
+            (end, end, dump_items({"exclude": [column]}, element.start_mark.column))
+        ]
+    _key, exclude = pairs["exclude"]
+    if not isinstance(exclude, yaml.SequenceNode):
+        raise RewriteError(
+            f"{where}: its `exclude` is not a list. Make this edit by hand"
+        )
+    if exclude.flow_style:
+        close = exclude.end_mark.index - 1
+        if content[close] != "]":
+            raise RewriteError(f"{where}: dex could not read its `exclude` list")
+        return [(close, close, (", " if exclude.value else "") + column)]
+    last = exclude.value[-1]
+    line_start = content.rfind("\n", 0, last.start_mark.index) + 1
+    indent = indent_of(content, line_start)
+    end = before_trailing_blanks(content, block_end(content, line_start, indent))
+    return [(end, end, dump_items([column], indent))]
+
+
+def _list_item_removal(
+    content: str, key: Any, sequence: Any, item: Any, where: str
+) -> tuple[int, int, str]:
+    """The splice taking one scalar out of a list, leaving ``[]`` for the last."""
+
+    kept = [node for node in sequence.value if node is not item]
+    if sequence.flow_style:
+        text = ", ".join(
+            content[node.start_mark.index : node.end_mark.index] for node in kept
+        )
+        return (sequence.start_mark.index, sequence.end_mark.index, f"[{text}]")
+    span = sequence_item_span(content, item.start_mark.index)
+    if span is None:
+        raise RewriteError(
+            f"{where}: a list item shares its line with another, and dex only "
+            "splices one item per line. Make this edit by hand"
+        )
+    end = before_trailing_blanks(content, span[1])
+    if kept:
+        return (span[0], end, "")
+    newline = "\n" if content[end - 1 : end] == "\n" else ""
+    return (key.end_mark.index, end, ": []" + newline)
+
+
+def _merged(
+    content: str, edits: list[tuple[int, int, str]]
+) -> list[tuple[int, int, str]]:
+    """Insertions at one offset folded into one, in the order they were made.
+
+    ``splice`` applies equal offsets right to left, which would put the second
+    insertion ahead of the first. An inserted line is given the line break it
+    needs where it lands at the end of a file that has none.
+    """
+
+    out: list[tuple[int, int, str]] = []
+    inserted: dict[int, int] = {}
+    for start, end, text in edits:
+        if start != end:
+            out.append((start, end, text))
+            continue
+        if start in inserted:
+            position = inserted[start]
+            out[position] = (start, end, out[position][2] + text)
+            continue
+        if text.endswith("\n") and start and content[start - 1] != "\n":
+            text = "\n" + text
+        inserted[start] = len(out)
+        out.append((start, end, text))
+    return out
+
+
 def column_anchor(content: str, model: str) -> tuple[int, str] | None:
     """Where a new column entry goes under ``model``, and the indent to write it at.
 
@@ -894,7 +1546,7 @@ def column_anchor(content: str, model: str) -> tuple[int, str] | None:
     precedent to read and no contract to keep current, so it answers ``None``
     rather than inventing one.
 
-    The offset is backed up over trailing blank lines: :func:`_block_end` walks
+    The offset is backed up over trailing blank lines: :func:`block_end` walks
     past them to find the next line with content, so the raw span end sits *after*
     the separator a human put before the next key, and an insertion there lands the
     new column on the far side of the gap.
@@ -919,10 +1571,11 @@ def column_anchor(content: str, model: str) -> tuple[int, str] | None:
 class ColumnTests:
     """One column's declared tests, and the spans needed to change the list.
 
-    ``spans`` carries only the *scalar* items. A test written as a mapping
+    ``spans`` carries the *scalar* items and a mapping that is exactly the
+    unsampled test dex renders. Any other test written as a mapping
     (``- accepted_values: {...}``) is counted in ``values`` under its single key
     and carries no span, so it is never rewritten and never removed: dex changes
-    the tests it can name and leaves configured ones alone.
+    the tests it wrote and leaves configured ones alone.
     """
 
     key: str | None
@@ -934,6 +1587,9 @@ class ColumnTests:
     entry_span: tuple[int, int]
     bullet_indent: str
     flow: bool
+    #: The column is marked as personal data, so a test dex adds to it keeps no
+    #: stored failures (#1463).
+    personal: bool = False
 
 
 def column_tests(content: str, model: str, column: str) -> ColumnTests | None:
@@ -965,6 +1621,7 @@ def column_tests(content: str, model: str, column: str) -> ColumnTests | None:
     bullet_indent = line[: len(line) - len(line.lstrip(" "))]
 
     node = _column_node(root, model, column)
+    personal = node is not None and says_pii(entry_meta(_construct(node)))
     for key in ("tests", "data_tests"):
         listed = dict(_mapping(node, spans=True)) if node is not None else {}
         found = next((v for k, v in listed.items() if k[0] == key), None)
@@ -983,6 +1640,10 @@ def column_tests(content: str, model: str, column: str) -> ColumnTests | None:
                 named = [name for name, _body in _mapping(item)]
                 values.append(named[0] if named else "")
                 items.append((item.start_mark.index, item.end_mark.index))
+                # The unsampled test dex rendered is dex's to move; any other
+                # mapping is someone's configuration and stays hands-off.
+                if named and is_unsampled_render(_construct(item), named[0]):
+                    spans[named[0]] = items[-1]
         return ColumnTests(
             key=key,
             values=values,
@@ -993,6 +1654,7 @@ def column_tests(content: str, model: str, column: str) -> ColumnTests | None:
             entry_span=entry_span,
             bullet_indent=bullet_indent,
             flow=bool(getattr(found, "flow_style", False)),
+            personal=personal,
         )
     return ColumnTests(
         key=None,
@@ -1004,23 +1666,106 @@ def column_tests(content: str, model: str, column: str) -> ColumnTests | None:
         entry_span=entry_span,
         bullet_indent=bullet_indent,
         flow=False,
+        personal=personal,
     )
+
+
+NO_STORED_FAILURES: dict[str, Any] = {
+    "store_failures": False,
+    "store_failures_as": "ephemeral",
+}
+"""The config a test on a personal-data column carries (#1463). dbt applies
+``store_failures_as`` after the configs merge and lets it override
+``store_failures`` at every level, so a project's ``+store_failures_as: table``
+would store the failures despite ``store_failures: false``; the test's own
+``ephemeral`` is the more specific setting and wins. ``store_failures: false``
+stays for a dbt that predates ``store_failures_as``."""
+
+
+def _unsampled(
+    name: str, *, claim: str | None = None, personal: bool = False, **body: Any
+) -> dict[str, Any]:
+    """A rendered test that tells Elementary to keep no sample of its failing rows.
+
+    A failing ``not_null``, ``unique`` or ``relationships`` test returns key
+    values, and Elementary's test materialization copies up to
+    ``test_sample_row_count`` of them into ``test_result_rows``. Its
+    ``disable_test_samples`` meta flag turns that off for this test (from package
+    0.20.0) and does nothing where Elementary is not installed. It sits under
+    ``config``: Elementary reads either spelling, and dbt 1.12 warns on a test's
+    top-level ``meta`` (``PropertyMovedToConfigDeprecation``).
+
+    ``claim`` is the id of the declared fact the test checks (#1448), written
+    beside the flag as ``config.meta.dex.claim``. A test that checks no declared
+    fact (one the scaffold or ``maintain reconcile`` adds) carries none.
+
+    ``personal`` is for a column marked as personal data (#1463): the test also
+    carries :data:`NO_STORED_FAILURES`. The built-ins stay dbt's own, which
+    every tool reads by name, so a failure still returns the failing values. A
+    test's own ``store_failures`` beats the project's and dbt's
+    ``--store-failures`` flag, but not a ``store_failures_as`` set anywhere,
+    which dbt applies last; the test's own ``store_failures_as: ephemeral`` is
+    the most specific of those, so none of the values is copied into an audit
+    table.
+    """
+
+    meta: dict[str, Any] = {"disable_test_samples": True}
+    if claim is not None:
+        meta["dex"] = {CLAIM_KEY: claim}
+    config: dict[str, Any] = dict(NO_STORED_FAILURES) if personal else {}
+    return {name: {**body, "config": {**config, "meta": meta}}}
+
+
+def generated_spec(
+    name: str,
+    *,
+    cadence: str,
+    claim: str,
+    arguments: Mapping[str, Any] | None = None,
+    test_name: str | None = None,
+) -> dict[str, Any]:
+    """A generated test as a declaration renders it (#1449).
+
+    The built-ins' shape (:func:`_unsampled`: the sampling flag and the claim)
+    plus the kind's cadence as a dbt tag, under ``config`` where dbt reads a
+    test's tags, so ``dbt build --select tag:dex_scheduled`` selects it. The
+    generic test's arguments go under ``arguments:``, dbt's spelling from 1.10.
+    ``test_name`` is the dbt test ``name``, where the kind names its tests
+    rather than letting dbt build a name from the arguments (#1458).
+    """
+
+    [(_, rendered)] = _unsampled(name, claim=claim).items()
+    body: dict[str, Any] = {"name": test_name} if test_name else {}
+    if arguments:
+        body["arguments"] = dict(arguments)
+    return {name: {**body, "config": {"tags": [cadence], **rendered["config"]}}}
+
+
+def is_unsampled_render(test: Any, name: str) -> bool:
+    """Whether a parsed test entry is exactly the test Dex renders as ``name``,
+    with or without a claim id, and with or without the config that stores no
+    failures a column marked as personal data adds (#1463): the shape Dex may
+    move, remove or claim."""
+
+    unclaimed = without_claim(test)
+    return unclaimed in (_unsampled(name), _unsampled(name, personal=True))
 
 
 def prevailing_test_key(content: str) -> str:
     """Whether this file spells its tests ``tests`` or ``data_tests``.
 
     dbt accepts both and a file that already chose one should not gain the other.
-    Decided by which spelling more column entries use; with no precedent, ``tests``,
-    which is what dex's own scaffold writes.
+    Decided by which spelling more entries use. With no precedent, or a tie,
+    ``data_tests``: it is dbt's current key, ``tests`` is a silent alias for it,
+    and it is what dex's own scaffold writes. Only a column with no test list
+    takes this answer; a list that exists keeps its own key.
     """
 
     counts = {
-        "tests": content.count("tests:"),
-        "data_tests": content.count("data_tests:"),
+        key: len(re.findall(rf"(?<![\w-]){key}:", content))
+        for key in ("tests", "data_tests")
     }
-    counts["tests"] -= counts["data_tests"]
-    return "data_tests" if counts["data_tests"] > counts["tests"] else "tests"
+    return "tests" if counts["tests"] > counts["data_tests"] else "data_tests"
 
 
 def column_tests_span(
@@ -1059,13 +1804,17 @@ def column_tests_span(
                 return (current.items[index - 1][1], span[1], "")
             return (span[0], current.items[index + 1][0], "")
         start = content.rfind("\n", 0, span[0]) + 1
-        return (start, _block_end(content, start, _indent_of(content, start)), "")
+        end = block_end(content, start, indent_of(content, start))
+        return (start, before_trailing_blanks(content, end), "")
 
     name = added[0]
+    # Every test dex adds carries the unsampled flag a declaration renders.
+    spec = _unsampled(name, personal=current.personal)
+    flow = yaml.safe_dump(spec, default_flow_style=True).strip()
     if current.key is None:
         field_indent = current.bullet_indent + "  "
         at = before_trailing_blanks(content, current.entry_span[1])
-        return (at, at, f"{field_indent}{key}: [{name}]\n")
+        return (at, at, f"{field_indent}{key}: [{flow}]\n")
     if current.value_span is None:
         return None
     if current.flow:
@@ -1075,12 +1824,12 @@ def column_tests_span(
                 f"the test list for a column is not closed at {end}; dex would "
                 "have produced a file it could not predict, so nothing was changed"
             )
-        return (end - 1, end - 1, f", {name}" if current.values else name)
+        return (end - 1, end - 1, f", {flow}" if current.values else flow)
     last = max(current.items, key=lambda span: span[1])
     start = content.rfind("\n", 0, last[0]) + 1
-    item_indent = content[start : start + _indent_of(content, start)]
-    at = _block_end(content, start, _indent_of(content, start))
-    return (at, at, f"{item_indent}- {name}\n")
+    indent = indent_of(content, start)
+    at = block_end(content, start, indent)
+    return (at, at, dump_items([spec], indent))
 
 
 def _column_node(root: Any, model: str, column: str) -> Any:
@@ -1096,28 +1845,6 @@ def _column_node(root: Any, model: str, column: str) -> Any:
                 if _scalar_value(candidate_fields.get("name")) == column:
                     return candidate
     return None
-
-
-def _indent_of(content: str, line_start: int) -> int:
-    rest = content[line_start:]
-    return len(rest) - len(rest.lstrip(" "))
-
-
-def before_trailing_blanks(content: str, end: int) -> int:
-    """``end`` backed up over the blank lines a block span swept up.
-
-    :func:`_block_end` walks past blank lines looking for the next line with
-    content, so an entry's span reaches past the separator a human wrote after it.
-    An insertion at the raw end lands on the far side of that gap, and a removal
-    eats it.
-    """
-
-    while end > 0 and content[end - 1] == "\n":
-        line_start = content.rfind("\n", 0, end - 1) + 1
-        if content[line_start : end - 1].strip():
-            break
-        end = line_start
-    return end
 
 
 def _entry_span(content: str, node: Any) -> tuple[int, int]:
@@ -1136,38 +1863,44 @@ def _entry_span(content: str, node: Any) -> tuple[int, int]:
     start = node.start_mark.index
     line_start = content.rfind("\n", 0, start) + 1
     indent = len(content[line_start:]) - len(content[line_start:].lstrip(" "))
-    return (line_start, _block_end(content, line_start, indent))
+    return (line_start, block_end(content, line_start, indent))
 
 
 def _pair_span(content: str, key_span: tuple[int, int], _value: Any) -> tuple[int, int]:
-    """A mapping entry's span, by the same indentation rule as a sequence item."""
+    """A mapping entry's span, by the same indentation rule as a sequence item.
+
+    A block sequence value may be written indentless, its dashes at the key's
+    own column (PyYAML's ``safe_dump`` default). Those items belong to the pair,
+    so the span runs on over every dash line at the key's column, and over the
+    comments at that column between two of them (#1495). A key
+    sharing its line with a bullet is measured from the bullet's column, where
+    a dash line is the next item of the outer list, so it is left as it was.
+    """
 
     line_start = content.rfind("\n", 0, key_span[0]) + 1
     indent = len(content[line_start:]) - len(content[line_start:].lstrip(" "))
-    return (line_start, _block_end(content, line_start, indent))
-
-
-def _block_end(content: str, line_start: int, indent: int) -> int:
-    """Where the block starting at ``line_start`` with ``indent`` stops.
-
-    The first following line that carries content at ``indent`` or shallower.
-    Blank lines belong to whatever comes next, so a removal does not eat the
-    separator a human put between two entries.
-    """
-
-    position = content.find("\n", line_start)
-    while position >= 0:
-        line_begin = position + 1
-        if line_begin >= len(content):
-            return len(content)
-        line_end = content.find("\n", line_begin)
-        line = content[line_begin : len(content) if line_end < 0 else line_end]
-        if line.strip():
-            depth = len(line) - len(line.lstrip(" "))
-            if depth <= indent:
-                return line_begin
-        position = line_end
-    return len(content)
+    end = block_end(content, line_start, indent)
+    if key_span[0] - line_start != indent:
+        return (line_start, end)
+    while True:
+        # Comments and blank lines at the key's column between two items belong
+        # to the list; after its last item they are left to what follows.
+        at = end
+        while at < len(content):
+            newline = content.find("\n", at)
+            line = content[at : len(content) if newline < 0 else newline]
+            if line.strip() and not (
+                indent_of(content, at) == indent and line.lstrip(" ").startswith("#")
+            ):
+                break
+            at += len(line) + 1
+        if not (
+            at < len(content)
+            and indent_of(content, at) == indent
+            and re.match(r"-(\s|$)", content[at + indent :])
+        ):
+            return (line_start, end)
+        end = block_end(content, at, indent)
 
 
 def narrow_quotes(content: str, span: tuple[int, int]) -> tuple[int, int]:

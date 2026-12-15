@@ -5,6 +5,11 @@ name: Integration
 # job is the documented exception: a service-scoped read-only API key and two
 # database credentials live only in a main-protected environment and rotate
 # through scripts/setup_clickhouse_cloud_ci.sh.
+# Every stored credential reaches only what reads it, never a whole job: a key
+# is written to an owner-only file by one step and read by the one command that
+# needs it (scripts/clickhouse_cloud/secrets.sh for the Cloud API key), and a
+# password rides on the env of the single step whose tests use it. Anything
+# else a job runs (uv, pytest's plugins, dbt, the engine) never inherits them.
 # Deliberately NOT a merge or release gate: ci.yml stays deterministic and
 # fork-runnable; this workflow answers "does the connector still work against
 # the real service" on main and on a schedule. Each suite reads shared/public
@@ -40,11 +45,39 @@ name: Integration
 #   scripts/setup_postgres_dev.sh applies locally): free, keyless, and
 #   fork-runnable by construction, kept here for pattern parity with the other
 #   connectors rather than as a cost decision.
+#   Elementary: no setup. The fixture's two files run in the
+#   elementary_postgres and elementary_duckdb jobs, installing the package from
+#   the dbt package hub; neither needs an account.
 #   ClickHouse: the exhaustive suite remains a free, keyless, fork-runnable
 #   container started by scripts/setup_clickhouse_dev.sh. A separate narrow
 #   ClickHouse Cloud job uses the protected clickhouse-cloud-integration
 #   environment, refuses on the UTC-day CHC threshold before any SQL connection
 #   wakes the service, and shares the same parameterized data fixture.
+#   Cube: the `cube` job needs no setup: render-only Cube Core containers (dex
+#   executes, #913) and executing ones (`--api`, #914) started by
+#   scripts/setup_cube_dev.sh, over the Postgres service container and an
+#   in-memory DuckDB. The render-only path also runs over ClickHouse and Trino
+#   (#1410): the job starts its own keyless containers with the scripts the
+#   `clickhouse` and `trino` jobs use. A separate narrow `cube_cloud` job asks a
+#   Cube Cloud deployment serving the same model
+#   (scripts/setup_cube_cloud_ci.sh) under the
+#   protected cube-cloud-integration environment, with a one-hour token minted
+#   per run from the deployment's API secret; the deployment's warehouse is an
+#   in-memory DuckDB it builds itself, so it reaches nothing.
+#   MotherDuck: scripts/setup_motherduck_ci.sh (a read-scaling token as the
+#   secret DEX_TEST_MOTHERDUCK_TOKEN and the database to read as the variable
+#   DEX_TEST_MOTHERDUCK_DATABASE, both on the protected motherduck-integration
+#   environment, then the repository variable DEX_MOTHERDUCK_CI set to "true"
+#   to switch the job on). The token is read-only on MotherDuck's side, and a
+#   run bills a few compute-seconds.
+#   Trino: no setup for the exhaustive suite. It runs against a container pair
+#   started by scripts/setup_trino_dev.sh (Trino plus the Postgres database its
+#   keyless Iceberg catalog keeps table pointers in): free, keyless, and
+#   fork-runnable, Iceberg included. A separate narrow trino_iceberg job reads
+#   the Glue and S3 Iceberg catalog under the protected
+#   trino-iceberg-integration environment, through an IAM role that trusts only
+#   that environment's OIDC tokens and may write only the dbt dev database
+#   (scripts/setup_trino_iceberg_ci.sh; a budget alert is the backstop).
 on:
   push:
     branches: [main]
@@ -52,6 +85,18 @@ on:
       - "packages/dex-core/**"
       - "scripts/clickhouse*"
       - "scripts/clickhouse_cloud/**"
+      - "scripts/setup_*_dev.sh"
+      - "scripts/setup_clickhouse_cloud_ci.sh"
+      - "scripts/postgres_seed.sql"
+      - "scripts/check_container_hardening.sh"
+      - "scripts/check_no_skips.py"
+      - "scripts/trino*"
+      - "scripts/trino/**"
+      - "scripts/cube/**"
+      - "scripts/cube_cloud/**"
+      - "scripts/setup_cube_cloud_ci.sh"
+      - "scripts/setup_trino_iceberg_ci.sh"
+      - "scripts/setup_motherduck_ci.sh"
       - ".github/workflows/integration.yml"
   schedule:
     - cron: "17 5 * * 1"
@@ -66,13 +111,49 @@ concurrency:
   group: cloud-integration
   cancel-in-progress: false
 
+# Every job selects its interpreter explicitly rather than inheriting the
+# runner's system Python, which moved under this workflow once already. 3.14 is
+# the newest supported: the unit matrix covers 3.11 to 3.14 offline, and these
+# live jobs run once, on the version most likely to differ, rather than
+# multiplying cloud spend across four (#795).
+#
+# A job is held to four minutes. The ones whose suite takes longer run as a
+# matrix of groups (packages/dex-core/tests/integration_groups.py, which says
+# how a cut has to respect shared fixtures and the scratch scope a live
+# warehouse's groups share), each group printing its slowest tests. Every group
+# reports what it collected and selected, before any credential is minted where
+# the job mints one, and the `integration-groups` job below proves a job's
+# groups ran its whole suite between them, once each, as ci.yml does for the
+# unit tests.
 jobs:
+  # The split jobs' groups, read from tests/integration_groups.py rather than
+  # listed here, so a group added there cannot be missing from a matrix below.
+  groups:
+    runs-on: ubuntu-latest
+    outputs:
+      elementary_duckdb: ${{ steps.groups.outputs.elementary_duckdb }}
+      elementary_postgres: ${{ steps.groups.outputs.elementary_postgres }}
+      bigquery: ${{ steps.groups.outputs.bigquery }}
+      snowflake: ${{ steps.groups.outputs.snowflake }}
+      databricks: ${{ steps.groups.outputs.databricks }}
+      redshift: ${{ steps.groups.outputs.redshift }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: groups
+        run: python3 scripts/check_test_groups.py matrix --suite integration >> "$GITHUB_OUTPUT"
+
   bigquery:
     # Forks have a different repository name, so they skip here; a fork can run
     # the same suite against its own GCP project via the DEX_TEST_BQ_* env.
     if: github.repository == 'exmergo/dex'
+    name: bigquery (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.bigquery) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     # The environment carries the GCP variables and, via its deployment branch
     # policy (main only), refuses this job to a workflow modified on a branch
     # before the auth step can run. Same posture as the release workflow's
@@ -89,26 +170,58 @@ jobs:
       DEX_TEST_BQ_DATASET: dex_ci
       DEX_TEST_BQ_MAX_BYTES: "104857600" # 100 MB per query
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      # [slayer] runs the governed SLayer query smoke (test_slayer_query.py),
+      # which skips itself without it.
+      - name: Sync (bigquery + duckdb + slayer + dev extras)
+        run: uv sync --extra bigquery --extra duckdb --extra slayer --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m bigquery -q --collect-only
+          --integration-group bigquery/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-bigquery-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-bigquery-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-bigquery-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
       # Exports Application Default Credentials (credential file plus
       # GOOGLE_APPLICATION_CREDENTIALS/GOOGLE_CLOUD_PROJECT), which is exactly
       # the discovery path the engine uses: no CI special-casing anywhere.
-      - uses: google-github-actions/auth@v3
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_INTEGRATION_SA }}
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Sync (bigquery + duckdb + dev extras)
-        run: uv sync --extra bigquery --extra duckdb --extra dev
+      # Every new client re-fetches a GitHub OIDC token for federation, so a
+      # timeout at GitHub's token endpoint fails whichever test was mid-auth
+      # (runs 40327780740, 40328565107). Rerun only that failure, once; any
+      # other failure, or the same one twice, still fails the job.
       - name: Live BigQuery integration suite
-        run: uv run pytest tests/integration -q -m bigquery
+        run: >-
+          uv run --with pytest-rerunfailures==16.7
+          pytest tests/integration -m bigquery -q --durations=15
+          --integration-group bigquery/${{ matrix.group }}
+          --reruns 1 --only-rerun "Unable to retrieve Identity Pool subject token"
 
   snowflake:
     if: github.repository == 'exmergo/dex'
+    name: snowflake (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.snowflake) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     # The environment carries the Snowflake variables and, via its deployment
     # branch policy (main only), refuses this job to a workflow modified on a
     # branch before the token is minted. The Snowflake-side pin mirrors it:
@@ -125,33 +238,61 @@ jobs:
       DEX_TEST_SNOWFLAKE_DATABASE: DEX_CI
       DEX_TEST_SNOWFLAKE_WAREHOUSE: DEX_CI_WH
       DEX_TEST_SNOWFLAKE_MAX_SECONDS: "60"
+      # The role test_snowflake_semantic_views.py deploys its fixture views
+      # with (scripts/setup_snowflake_ci.sh), apart from DEX_CI_ROLE, which
+      # dex runs as. A role name, not a credential.
+      DEX_TEST_SNOWFLAKE_SV_DEPLOYER_ROLE: DEX_CI_SV_DEPLOYER
       SNOWFLAKE_ACCOUNT: ${{ vars.DEX_TEST_SNOWFLAKE_ACCOUNT }}
       SNOWFLAKE_USER: ${{ vars.DEX_TEST_SNOWFLAKE_USER }}
       SNOWFLAKE_AUTHENTICATOR: WORKLOAD_IDENTITY
       SNOWFLAKE_WORKLOAD_IDENTITY_PROVIDER: OIDC
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      # [slayer] runs the governed SLayer query smoke (test_slayer_query.py),
+      # and [semantic-views] the Semantic View suite
+      # (test_snowflake_semantic_views.py); each skips itself without its extra.
+      - name: Sync (snowflake + duckdb + slayer + semantic-views + dev extras)
+        run: uv sync --extra snowflake --extra duckdb --extra slayer --extra semantic-views --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m snowflake -q --collect-only
+          --integration-group snowflake/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-snowflake-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-snowflake-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-snowflake-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
       # Mint the GitHub OIDC token Snowflake validates (audience pinned to
       # what the service user's OIDC_AUDIENCE_LIST expects) and hand it to the
       # connector through the same SNOWFLAKE_* discovery path the engine uses
-      # everywhere: no CI special-casing.
+      # everywhere: no CI special-casing. Only the keyless groups mint it; the
+      # transform groups run on the key pair below and never hold this token.
       - name: Mint GitHub OIDC token for Snowflake
-        uses: actions/github-script@v7
+        if: matrix.group != 'parity' && matrix.group != 'transform'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const token = await core.getIDToken('snowflakecomputing.com')
             core.setSecret(token)
             core.exportVariable('SNOWFLAKE_TOKEN', token)
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Sync (snowflake + duckdb + dev extras)
-        run: uv sync --extra snowflake --extra duckdb --extra dev
-      # Keyless: connect, explore, and the transform tests' own skip guard all
-      # run on the workload identity above. The transform tests skip themselves
-      # here (dbt cannot authenticate that way) and run in the next step.
+      # Keyless: connect, explore, SLayer and the Semantic Views run on the
+      # workload identity above. The transform suite (dbt cannot authenticate
+      # that way) is the `parity` and `transform` groups, on the steps below.
       - name: Live Snowflake integration suite
-        run: uv run pytest tests/integration -q -m snowflake
+        if: matrix.group != 'parity' && matrix.group != 'transform'
+        run: >-
+          uv run pytest tests/integration -m snowflake -q --durations=15
+          --integration-group snowflake/${{ matrix.group }}
       # The one step that cannot be keyless. dbt-snowflake's profile has no
       # workload-identity provider field, so `transform init` refuses to render
       # a WIF profile and these tests need a durable credential: a key pair on
@@ -159,36 +300,57 @@ jobs:
       # blast radius is unchanged (read the samples, write the transient
       # scratch database) and DEX_CI itself stays keyless. The secret is
       # readable only by this environment, whose deployments are pinned to
-      # main, so a pull request cannot reach it. Emptying SNOWFLAKE_TOKEN and
-      # the WIF provider is what makes discovery pick the key pair rather than
-      # the token the job already minted.
+      # main, so a pull request cannot reach it.
+      # The PEM is materialized by a step of its own so the step that runs
+      # pytest never holds it: a child can read its parent's initial
+      # environment from /proc, so unsetting it for the child alone would not
+      # be enough. The test step gets only the file's path, and the file is
+      # owner-only because dex refuses a key file other accounts can read.
+      - name: Materialize the dbt key pair for the transform suite
+        if: matrix.group == 'parity' || matrix.group == 'transform'
+        env:
+          SNOWFLAKE_DBT_USER: ${{ vars.DEX_TEST_SNOWFLAKE_DBT_USER }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.DEX_TEST_SNOWFLAKE_PRIVATE_KEY }}
+        run: |
+          # Without these the suite reads Snowflake as "not configured" and
+          # skips itself green, which is the one failure mode the transform
+          # step exists to prevent. Refuse instead: the credential comes from
+          # the setup script, so a missing one means it has not been re-run.
+          if [ -z "$SNOWFLAKE_DBT_USER" ] || [ -z "$SNOWFLAKE_PRIVATE_KEY" ]; then
+            echo "::error::DEX_TEST_SNOWFLAKE_DBT_USER or DEX_TEST_SNOWFLAKE_PRIVATE_KEY is missing from the snowflake-integration environment; re-run scripts/setup_snowflake_ci.sh"
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/snowflake_ci_dbt_key.p8"
+          printf '%s' "$SNOWFLAKE_PRIVATE_KEY" > "$RUNNER_TEMP/snowflake_ci_dbt_key.p8"
+      # Emptying SNOWFLAKE_TOKEN and the WIF provider is what makes discovery
+      # pick the key pair rather than the token the job already minted.
       - name: Live Snowflake transform suite (dbt, key pair)
+        if: matrix.group == 'parity' || matrix.group == 'transform'
         env:
           SNOWFLAKE_USER: ${{ vars.DEX_TEST_SNOWFLAKE_DBT_USER }}
           SNOWFLAKE_AUTHENTICATOR: SNOWFLAKE_JWT
           SNOWFLAKE_WORKLOAD_IDENTITY_PROVIDER: ""
           SNOWFLAKE_TOKEN: ""
-          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.DEX_TEST_SNOWFLAKE_PRIVATE_KEY }}
-        run: |
-          # Without these the suite reads Snowflake as "not configured" and
-          # skips itself green, which is the one failure mode this step exists
-          # to prevent. Refuse instead: the credential comes from the setup
-          # script, so a missing one means it has not been re-run.
-          if [ -z "$SNOWFLAKE_USER" ] || [ -z "$SNOWFLAKE_PRIVATE_KEY" ]; then
-            echo "::error::DEX_TEST_SNOWFLAKE_DBT_USER or DEX_TEST_SNOWFLAKE_PRIVATE_KEY is missing from the snowflake-integration environment; re-run scripts/setup_snowflake_ci.sh"
-            exit 1
-          fi
-          key="${RUNNER_TEMP}/snowflake_ci_dbt_key.p8"
-          install -m 600 /dev/null "$key"
-          printf '%s' "$SNOWFLAKE_PRIVATE_KEY" > "$key"
-          trap 'rm -f "$key"' EXIT
-          SNOWFLAKE_PRIVATE_KEY_FILE="$key" \
-            uv run pytest tests/integration/test_snowflake_transform.py -q -m snowflake
+          SNOWFLAKE_PRIVATE_KEY_FILE: ${{ runner.temp }}/snowflake_ci_dbt_key.p8
+        run: >-
+          uv run pytest tests/integration -m snowflake -q --durations=15
+          --integration-group snowflake/${{ matrix.group }}
+      - name: Remove the dbt key pair
+        if: always()
+        run: rm -f "$RUNNER_TEMP/snowflake_ci_dbt_key.p8"
 
   databricks:
     if: github.repository == 'exmergo/dex'
+    name: databricks (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.databricks) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Above the four-minute target for a warehouse cold start: every statement
+    # stays capped by STATEMENT_TIMEOUT.
+    timeout-minutes: 10
     # The environment carries the Databricks variables and, via its deployment
     # branch policy (main only), refuses this job to a workflow modified on a
     # branch before the token is minted. The Databricks-side pin mirrors it:
@@ -203,17 +365,45 @@ jobs:
         working-directory: packages/dex-core
     env:
       DATABRICKS_HOST: ${{ vars.DEX_TEST_DATABRICKS_HOST }}
+      # The exchanged token expires during longer suites. Explicitly select
+      # the SDK's renewable GitHub provider over its default PAT preference,
+      # including when dbt constructs Config(host=..., token=...).
+      DATABRICKS_AUTH_TYPE: github-oidc
+      DATABRICKS_CLIENT_ID: ${{ vars.DEX_TEST_DATABRICKS_CLIENT_ID }}
+      # setup_databricks_ci.sh pins the federation policy to this audience.
+      DATABRICKS_TOKEN_AUDIENCE: ${{ vars.DEX_TEST_DATABRICKS_HOST }}
       DEX_TEST_DATABRICKS_WAREHOUSE: ${{ vars.DEX_TEST_DATABRICKS_WAREHOUSE }}
       DEX_TEST_DATABRICKS_CATALOG: ${{ vars.DEX_TEST_DATABRICKS_CATALOG }}
       DEX_TEST_DATABRICKS_MAX_SECONDS: "60"
     steps:
-      - uses: actions/checkout@v4
-      # Exchange the GitHub OIDC token for a Databricks OAuth token through
-      # the service principal's federation policy, then hand it to the engine
-      # and dbt through the same DATABRICKS_TOKEN discovery path a PAT would
-      # use: no CI special-casing anywhere downstream.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (databricks + duckdb + dev extras)
+        run: uv sync --extra databricks --extra duckdb --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m databricks -q --collect-only
+          --integration-group databricks/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-databricks-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-databricks-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-databricks-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
+      # dbt needs a token to select its SDK-backed token branch instead of an
+      # interactive browser flow. Keep this bootstrap exchange; the explicit
+      # github-oidc auth type above makes both clients acquire fresh tokens
+      # through the SDK rather than keep sending this short-lived token.
       - name: Exchange GitHub OIDC token for a Databricks token
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const githubToken = await core.getIDToken(process.env.DATABRICKS_HOST)
@@ -235,18 +425,29 @@ jobs:
             const token = (await response.json()).access_token
             core.setSecret(token)
             core.exportVariable('DATABRICKS_TOKEN', token)
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Sync (databricks + duckdb + dev extras)
-        run: uv sync --extra databricks --extra duckdb --extra dev
+      # Each SDK Config re-fetches a GitHub OIDC token (github-oidc above), so
+      # a timeout at GitHub's token endpoint fails whichever test was mid-auth.
+      # Inside Config() the engine sees only that no credential resolved, so
+      # that message is rerun too. Once, and only these (see the bigquery job).
       - name: Live Databricks integration suite
-        run: uv run pytest tests/integration -q -m databricks
+        run: >-
+          uv run --with pytest-rerunfailures==16.7
+          pytest tests/integration -m databricks -q --durations=15
+          --integration-group databricks/${{ matrix.group }}
+          --reruns 1
+          --only-rerun "Cannot get GitHub OIDC token"
+          --only-rerun "environment variables are set but no credential resolved"
 
   redshift:
     if: github.repository == 'exmergo/dex'
+    name: redshift (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.redshift) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     # The environment carries the AWS variables and, via its deployment branch
     # policy (main only), refuses this job to a workflow modified on a branch
     # before the role is assumed. The AWS-side pin mirrors it: the role's
@@ -264,41 +465,82 @@ jobs:
       DEX_TEST_REDSHIFT_DATABASE: ${{ vars.DEX_TEST_REDSHIFT_DATABASE }}
       DEX_TEST_REDSHIFT_HOST: ${{ vars.DEX_TEST_REDSHIFT_HOST }}
       DEX_TEST_REDSHIFT_MAX_SECONDS: "60"
-      # The transform suite's password path only; the engine itself stays
-      # keyless (IAM temporary credentials through the assumed role). The
-      # secret is readable only by this environment, whose deployments are
-      # pinned to main, so a pull request cannot reach it.
-      DEX_TEST_REDSHIFT_DEV_PASSWORD: ${{ secrets.DEX_TEST_REDSHIFT_DEV_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      # [slayer] runs the governed SLayer query smoke (test_slayer_query.py),
+      # which skips itself without it.
+      - name: Sync (redshift + duckdb + slayer + dev extras)
+        run: uv sync --extra redshift --extra duckdb --extra slayer --extra dev
+      # What this group collects and selects, taken before any credential
+      # exists in the job: nothing third-party runs after one is minted, the
+      # upload included (test_ci_hardening.py).
+      - name: Group report (collect only)
+        run: >-
+          uv run pytest tests/integration -m redshift -q --collect-only
+          --integration-group redshift/${{ matrix.group }}
+          --integration-group-report "$RUNNER_TEMP/integration-group-redshift-${{ matrix.group }}.json"
+      - name: Upload the group report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-redshift-${{ matrix.group }}
+          path: ${{ runner.temp }}/integration-group-redshift-${{ matrix.group }}.json
+          if-no-files-found: error
+          retention-days: 3
       # Assume the OIDC-trusted role, exporting AWS_* credentials into the
       # default chain, which is exactly the discovery path the engine uses:
       # no CI special-casing anywhere.
       - name: Assume the Redshift integration role via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.DEX_TEST_REDSHIFT_ROLE_ARN }}
           aws-region: ${{ vars.DEX_TEST_REDSHIFT_REGION }}
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Sync (redshift + duckdb + dev extras)
-        run: uv sync --extra redshift --extra duckdb --extra dev
       - name: Live Redshift integration suite
-        run: uv run pytest tests/integration -q -m redshift
+        if: matrix.group != 'parity' && matrix.group != 'transform'
+        run: >-
+          uv run pytest tests/integration -m redshift -q --durations=15
+          --integration-group redshift/${{ matrix.group }}
+      # The dbt_dev password is the transform suite's alone; the engine itself
+      # stays keyless (IAM temporary credentials through the assumed role). So
+      # it rides on this step and no other. The secret is readable only by this
+      # environment, whose deployments are pinned to main, so a pull request
+      # cannot reach it.
+      - name: Live Redshift transform suite (dbt, dbt_dev password)
+        if: matrix.group == 'parity' || matrix.group == 'transform'
+        env:
+          DEX_TEST_REDSHIFT_DEV_PASSWORD: ${{ secrets.DEX_TEST_REDSHIFT_DEV_PASSWORD }}
+        run: |
+          # Without it the transform tests skip themselves green; refuse.
+          if [ -z "$DEX_TEST_REDSHIFT_DEV_PASSWORD" ]; then
+            echo "::error::DEX_TEST_REDSHIFT_DEV_PASSWORD is missing from the redshift-integration environment; re-run scripts/setup_redshift_ci.sh"
+            exit 1
+          fi
+          uv run pytest tests/integration -m redshift -q --durations=15 \
+            --integration-group "redshift/${{ matrix.group }}"
 
   postgres:
     # No repository gate and no environment: the target is a job-local service
     # container, so there is nothing to authenticate against and nothing a
     # fork could spend.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The Elementary fixture on Postgres is the elementary_postgres job below.
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: packages/dex-core
+    # Same image digest as scripts/setup_postgres_dev.sh; bump both together.
+    # Hardened like that container, with one difference: the entrypoint starts
+    # as root here and needs SETUID and SETGID, the only capabilities added
+    # back, to drop to the postgres user (it ignores its own failed chmods, and
+    # the data directory the image ships is already postgres's). Once it has
+    # dropped, the server holds no capabilities at all. The first step below
+    # refuses the job if any of this is missing.
     services:
       postgres:
-        image: postgres:16
+        image: postgres@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d # 16
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -308,11 +550,23 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          --cap-drop ALL
+          --cap-add SETUID
+          --cap-add SETGID
+          --security-opt no-new-privileges:true
+          --pids-limit 256
+          --memory 1g
     env:
       DEX_TEST_PG_DSN: postgresql://dex_ro:dex_ro@localhost:5432/dex_dogfood
       DEX_TEST_PG_DEV_PASSWORD: dbt_dev
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refuse an unhardened service container
+        working-directory: .
+        run: >-
+          scripts/check_container_hardening.sh "${{ job.services.postgres.id }}"
+          sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+          SETUID SETGID
       # The same seed the local dogfood container uses; psql ships on
       # ubuntu-latest runners.
       - name: Seed the service container
@@ -323,13 +577,369 @@ jobs:
             -c "CREATE DATABASE dex_dogfood"
           PGPASSWORD=postgres psql -h localhost -U postgres -d dex_dogfood \
             -v ON_ERROR_STOP=1 -f scripts/postgres_seed.sql
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          python-version: "3.14"
+      - name: Sync (postgres + duckdb + slayer + dev extras)
+        run: uv sync --extra postgres --extra duckdb --extra slayer --extra dev
+      - name: Live Postgres integration suite
+        run: >-
+          uv run pytest tests/integration -q -m postgres --durations=15
+          --ignore=tests/integration/test_postgres_elementary.py
+
+  elementary_postgres:
+    # The Elementary fixture at the matrix's Postgres slots (POSTGRES_VERSIONS
+    # in tests/transform/elementary_fixture.py; how a release is added is in
+    # CONTRIBUTING.md, "The release matrix"), over the postgres job's service
+    # container. Its file took 12 to 13 minutes as one step (2026-12-06), so
+    # it runs in groups, cut by release so each group installs the package
+    # only at the releases it reads. Like postgres, no repository gate.
+    name: elementary_postgres (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.elementary_postgres) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    # The postgres job's service container, digest and hardening included.
+    services:
+      postgres:
+        image: postgres@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d # 16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --cap-drop ALL
+          --cap-add SETUID
+          --cap-add SETGID
+          --security-opt no-new-privileges:true
+          --pids-limit 256
+          --memory 1g
+    env:
+      DEX_TEST_PG_DSN: postgresql://dex_ro:dex_ro@localhost:5432/dex_dogfood
+      DEX_TEST_PG_DEV_PASSWORD: dbt_dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refuse an unhardened service container
+        working-directory: .
+        run: >-
+          scripts/check_container_hardening.sh "${{ job.services.postgres.id }}"
+          sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+          SETUID SETGID
+      - name: Seed the service container
+        working-directory: .
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS dex_dogfood WITH (FORCE)" \
+            -c "CREATE DATABASE dex_dogfood"
+          PGPASSWORD=postgres psql -h localhost -U postgres -d dex_dogfood \
+            -v ON_ERROR_STOP=1 -f scripts/postgres_seed.sql
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.14"
       - name: Sync (postgres + duckdb + dev extras)
         run: uv sync --extra postgres --extra duckdb --extra dev
-      - name: Live Postgres integration suite
-        run: uv run pytest tests/integration -q -m postgres
+      # DEX_TEST_ELEMENTARY rides on this step rather than the job, so the
+      # general suite above never runs the file a second time. The file skips
+      # itself without the variable, and pytest counts a skip as a pass, so
+      # check_no_skips.py fails the step on any skip rather than letting a
+      # dropped variable read as green.
+      - name: Elementary fixture on Postgres
+        env:
+          DEX_TEST_ELEMENTARY: "1"
+        run: |
+          uv run pytest tests/integration/test_postgres_elementary.py -m postgres -q \
+            --durations=15 \
+            --integration-group "elementary_postgres/${{ matrix.group }}" \
+            --integration-group-report "$RUNNER_TEMP/integration-group-elementary_postgres-${{ matrix.group }}.json" \
+            --junitxml "$RUNNER_TEMP/elementary-postgres-${{ matrix.group }}.xml"
+          uv run python ../../scripts/check_no_skips.py "$RUNNER_TEMP/elementary-postgres-${{ matrix.group }}.xml"
+      # The JSON proves coverage; the JUnit keeps every case's duration, so the
+      # groups can be rebalanced without another profiling run.
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-elementary_postgres-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/integration-group-elementary_postgres-${{ matrix.group }}.json
+            ${{ runner.temp }}/elementary-postgres-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  elementary_duckdb:
+    # The Elementary fixture's own file, on local DuckDB at the releases that
+    # carry DuckDB macros. It needs no service and no account, only the dbt
+    # package hub, so like postgres it has no repository gate. It is here
+    # rather than in ci.yml because installing the package needs the network,
+    # and pull requests stay deterministic (#1380). The file's cases took 22 to
+    # 28 minutes as one step on main (2026-12-06), so it runs in groups.
+    name: elementary_duckdb (${{ matrix.group }})
+    needs: groups
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.elementary_duckdb) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (duckdb + dev extras)
+        run: uv sync --extra duckdb --extra dev
+      # As on Postgres: the file skips itself without the variable, so any skip
+      # fails the step.
+      - name: Elementary fixture on DuckDB
+        env:
+          DEX_TEST_ELEMENTARY: "1"
+        run: |
+          uv run pytest tests/transform/test_elementary_fixture.py -q --durations=15 \
+            --integration-group "elementary_duckdb/${{ matrix.group }}" \
+            --integration-group-report "$RUNNER_TEMP/integration-group-elementary_duckdb-${{ matrix.group }}.json" \
+            --junitxml "$RUNNER_TEMP/elementary-duckdb-${{ matrix.group }}.xml"
+          uv run python ../../scripts/check_no_skips.py "$RUNNER_TEMP/elementary-duckdb-${{ matrix.group }}.xml"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-group-elementary_duckdb-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/integration-group-elementary_duckdb-${{ matrix.group }}.json
+            ${{ runner.temp }}/elementary-duckdb-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  # The split jobs' gate: red unless every group passed and, between them, each
+  # job's groups ran its whole suite, once each. Splitting a suite is the one way
+  # a test could stop running with nothing failing, so this is checked from what
+  # the groups report rather than trusted from how they were cut. always() so a
+  # failed or cancelled group fails this rather than skipping it; a live job a
+  # fork skips owes no report.
+  integration-groups:
+    needs:
+      # `groups` too: were it to fail, every split job would be skipped and
+      # nothing below would have a report to miss.
+      - groups
+      - elementary_duckdb
+      - elementary_postgres
+      - bigquery
+      - snowflake
+      - databricks
+      - redshift
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: integration-group-*
+          path: integration-group-reports
+      - name: Every group ran, and together each job's groups ran its whole suite
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/check_test_groups.py verify integration-group-reports --suite integration
+      - name: Every group passed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "split jobs finished with: ${{ join(needs.*.result, ', ') }}"
+          exit 1
+
+  cube:
+    # No repository gate and no environment: a governed Cube query (#913) is
+    # rendered by Cube Core and executed by dex, and both the renderer and the
+    # warehouse are containers this job starts. The render containers know the
+    # warehouse's type and hold no credential for it, so every number they
+    # answer was executed by dex. The executing containers (`--api`, #914) run
+    # the same questions themselves, over the Postgres service as its read-only
+    # role and an in-memory DuckDB built from scripts/cube/shop.sql. Their API
+    # secret is random per run and stays in a file. ClickHouse and Trino (#1410)
+    # are rendered for and executed by dex only, over seeded containers this job
+    # starts with the `clickhouse` and `trino` jobs' own scripts, which is what
+    # the longer timeout is for.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    # The postgres job's service container, digest and hardening included.
+    services:
+      postgres:
+        image: postgres@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d # 16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --cap-drop ALL
+          --cap-add SETUID
+          --cap-add SETGID
+          --security-opt no-new-privileges:true
+          --pids-limit 256
+          --memory 1g
+    env:
+      DEX_TEST_PG_DSN: postgresql://dex_ro:dex_ro@localhost:5432/dex_dogfood
+      DEX_TEST_CH_DSN: clickhouse://dex_ro:dex_ro@127.0.0.1:8124/app
+      DEX_TEST_TRINO_URL: http://dex_ro@127.0.0.1:8085
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refuse an unhardened service container
+        working-directory: .
+        run: >-
+          scripts/check_container_hardening.sh "${{ job.services.postgres.id }}"
+          sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+          SETUID SETGID
+      - name: Seed the service container
+        working-directory: .
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS dex_dogfood WITH (FORCE)" \
+            -c "CREATE DATABASE dex_dogfood"
+          PGPASSWORD=postgres psql -h localhost -U postgres -d dex_dogfood \
+            -v ON_ERROR_STOP=1 -f scripts/postgres_seed.sql
+      - name: Start render-only and executing Cube Core for DuckDB and Postgres
+        working-directory: .
+        run: |
+          scripts/setup_cube_dev.sh --db duckdb
+          scripts/setup_cube_dev.sh --db postgres
+          scripts/setup_cube_dev.sh --execute --db duckdb
+          scripts/setup_cube_dev.sh --execute --db postgres
+      # dex names every Trino relation with its catalog, so the Trino renderer
+      # serves a copy of the model with each table under the seeded `memory`
+      # catalog; the test makes the same copy.
+      - name: Start ClickHouse and Trino, and a render-only Cube Core for each
+        working-directory: .
+        run: |
+          scripts/setup_clickhouse_dev.sh
+          scripts/setup_trino_dev.sh
+          cp -r scripts/cube/model "$RUNNER_TEMP/cube-trino-model"
+          sed -i 's/sql_table: app\./sql_table: memory.app./' \
+            "$RUNNER_TEMP"/cube-trino-model/cubes/*.yml
+          scripts/setup_cube_dev.sh --db clickhouse
+          scripts/setup_cube_dev.sh --db trino --model "$RUNNER_TEMP/cube-trino-model"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (postgres + duckdb + clickhouse + trino + cube + semantic-api + dev extras)
+        run: >-
+          uv sync --extra postgres --extra duckdb --extra clickhouse --extra trino
+          --extra cube --extra semantic-api --extra dev
+      # The secret and the URLs come from the file the setup script wrote, read
+      # in the one step whose tests use them.
+      - name: Live Cube integration suite
+        run: |
+          source ~/.cache/dex-dogfood/cube.env
+          uv run pytest tests/integration -q -m cube
+
+  cube_cloud:
+    # A Cube Cloud deployment (#914) serving scripts/cube/model over an
+    # in-memory DuckDB it builds from scripts/cube/shop.sql, asked both ways:
+    # Cube Cloud executes (`--api`), and Cube Cloud renders for dex to execute
+    # (`--local`) on a DuckDB file built from the same statements. The protected
+    # environment carries the deployment's URL and its API secret; a one-hour
+    # token is minted from the secret in the one step whose tests use it.
+    if: github.repository == 'exmergo/dex'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: cube-cloud-integration
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    env:
+      DEX_TEST_CUBE_CLOUD_URL: ${{ vars.DEX_TEST_CUBE_CLOUD_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the protected Cloud configuration
+        run: |
+          test -n "$DEX_TEST_CUBE_CLOUD_URL" || {
+            echo "::error::DEX_TEST_CUBE_CLOUD_URL is missing; run scripts/setup_cube_cloud_ci.sh"
+            exit 1
+          }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (duckdb + cube + semantic-api + dev extras)
+        run: uv sync --extra duckdb --extra cube --extra semantic-api --extra dev
+      - name: Narrow Cube Cloud integration suite
+        env:
+          CUBE_CLOUD_API_SECRET: ${{ secrets.CUBE_CLOUD_API_SECRET }}
+        run: |
+          # Without it the suite skips itself green; refuse instead.
+          if [ -z "$CUBE_CLOUD_API_SECRET" ]; then
+            echo "::error::CUBE_CLOUD_API_SECRET is missing from the cube-cloud-integration environment; re-run scripts/setup_cube_cloud_ci.sh"
+            exit 1
+          fi
+          CUBE_API_TOKEN="$(python3 ../../scripts/cube_cloud/mint_token.py)"
+          echo "::add-mask::$CUBE_API_TOKEN"
+          unset CUBE_CLOUD_API_SECRET
+          export CUBE_API_TOKEN
+          uv run pytest tests/integration/test_cube_cloud.py -q --tb=line -m cube_cloud
+
+  motherduck:
+    # Live MotherDuck (#822, #1793) with a read-scaling token on a pulse
+    # instance: the catalog, a priced profile and query settled in the ledger, a
+    # refused write, and a mirror created and refreshed. A run bills a few
+    # compute-seconds. Off until the repository variable DEX_MOTHERDUCK_CI is
+    # "true", so the job stays out of the way before the protected environment
+    # and its token exist; once it is on, a missing token fails the job rather
+    # than letting the suite skip itself green.
+    if: github.repository == 'exmergo/dex' && vars.DEX_MOTHERDUCK_CI == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: motherduck-integration
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    env:
+      DEX_TEST_MOTHERDUCK_DATABASE: ${{ vars.DEX_TEST_MOTHERDUCK_DATABASE }}
+      # An unset variable arrives as an empty string; keep the suite on main.
+      DEX_TEST_MOTHERDUCK_SCHEMA: ${{ vars.DEX_TEST_MOTHERDUCK_SCHEMA || 'main' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the protected MotherDuck configuration
+        run: |
+          test -n "$DEX_TEST_MOTHERDUCK_DATABASE" || {
+            echo "::error::DEX_TEST_MOTHERDUCK_DATABASE is missing from the motherduck-integration environment; run scripts/setup_motherduck_ci.sh"
+            exit 1
+          }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (motherduck + dev extras)
+        run: uv sync --extra motherduck --extra dev
+      - name: Live MotherDuck integration suite
+        env:
+          DEX_TEST_MOTHERDUCK_TOKEN: ${{ secrets.DEX_TEST_MOTHERDUCK_TOKEN }}
+        run: |
+          # Without it the suite skips itself green; refuse instead.
+          if [ -z "$DEX_TEST_MOTHERDUCK_TOKEN" ]; then
+            echo "::error::DEX_TEST_MOTHERDUCK_TOKEN is missing from the motherduck-integration environment; re-run scripts/setup_motherduck_ci.sh"
+            exit 1
+          fi
+          uv run pytest tests/integration -q --tb=line -m motherduck
 
   clickhouse:
     # No repository gate and no environment: the target is a container this job
@@ -341,10 +951,10 @@ jobs:
       run:
         working-directory: packages/dex-core
     env:
-      DEX_TEST_CH_DSN: clickhouse://dex_ro:dex_ro@localhost:8124/app
+      DEX_TEST_CH_DSN: clickhouse://dex_ro:dex_ro@127.0.0.1:8124/app
       DEX_TEST_CH_DEV_PASSWORD: dbt_dev
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Not a `services:` container. The seed is multi-statement and the HTTP
       # interface refuses multi-statement bodies, so it has to go through
       # clickhouse-client inside the container, which means the job needs a
@@ -353,13 +963,97 @@ jobs:
       - name: Start and seed ClickHouse
         working-directory: .
         run: scripts/setup_clickhouse_dev.sh
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          python-version: "3.14"
       - name: Sync (clickhouse + duckdb + dev extras)
         run: uv sync --extra clickhouse --extra duckdb --extra dev
       - name: Live ClickHouse integration suite
         run: uv run pytest tests/integration -q -m clickhouse
+
+  trino:
+    # No repository gate and no environment: the targets are containers this
+    # job starts, so there is nothing to authenticate against and nothing a
+    # fork could spend. The Iceberg catalog is keyless too (Parquet on the
+    # Trino container's file system, table pointers in a Postgres sidecar), so
+    # this one job covers the lakehouse path as well.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    env:
+      DEX_TEST_TRINO_URL: http://dex_ro@127.0.0.1:8085
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Not a `services:` container, for the ClickHouse job's reason: the seed
+      # goes through the trino CLI inside the container, so the job needs a
+      # container it can `docker exec` by name, and the pair has to share a
+      # network. Calling the dogfood script keeps the seeding path single.
+      - name: Start and seed Trino
+        working-directory: .
+        run: scripts/setup_trino_dev.sh
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (trino + duckdb + dev extras)
+        run: uv sync --extra trino --extra duckdb --extra dev
+      - name: Live Trino integration suite
+        run: uv run pytest tests/integration -q -m trino
+
+  trino_iceberg:
+    # The narrow Glue and S3 suite. The same container pair as the job above,
+    # with the Glue catalog attached under a short-lived session from the OIDC
+    # role scripts/setup_trino_iceberg_ci.sh provisions: no key is stored, and
+    # the role can read the sources and write only the dbt dev database.
+    if: github.repository == 'exmergo/dex'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Restricted to main by the environment's deployment branch policy, so a
+    # branch cannot assume the role.
+    environment: trino-iceberg-integration
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    env:
+      DEX_TEST_TRINO_URL: http://dex_ro@127.0.0.1:8085
+      DEX_TEST_TRINO_GLUE_SCHEMA: ${{ vars.DEX_TEST_TRINO_GLUE_SCHEMA }}
+    steps:
+      # Fails rather than skips: a missing variable means the environment was
+      # never provisioned, and a green skip would hide that.
+      - name: Require the provisioned environment
+        working-directory: .
+        env:
+          ROLE_ARN: ${{ vars.DEX_TEST_TRINO_ROLE_ARN }}
+          REGION: ${{ vars.DEX_TEST_TRINO_REGION }}
+        run: |
+          for name in ROLE_ARN REGION DEX_TEST_TRINO_GLUE_SCHEMA; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set; run scripts/setup_trino_iceberg_ci.sh"
+              exit 1
+            fi
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (trino + duckdb + dev extras)
+        run: uv sync --extra trino --extra duckdb --extra dev
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.DEX_TEST_TRINO_ROLE_ARN }}
+          aws-region: ${{ vars.DEX_TEST_TRINO_REGION }}
+      - name: Start and seed Trino with the Glue catalog
+        working-directory: .
+        run: scripts/setup_trino_dev.sh --aws
+      - name: Live Trino Glue Iceberg suite
+        run: uv run pytest tests/integration -q -m trino_iceberg
 
   clickhouse_cloud:
     if: github.repository == 'exmergo/dex'
@@ -379,12 +1073,12 @@ jobs:
       DEX_TEST_CH_CLOUD_COMPUTE_UNIT_PRICE_USD: ${{ vars.DEX_TEST_CH_CLOUD_COMPUTE_UNIT_PRICE_USD }}
       DEX_TEST_CH_CLOUD_MAX_SECONDS: ${{ vars.DEX_TEST_CH_CLOUD_MAX_SECONDS }}
       DEX_TEST_CH_CLOUD_MAX_DAILY_CHC: ${{ vars.DEX_TEST_CH_CLOUD_MAX_DAILY_CHC }}
-      DEX_TEST_CH_CLOUD_DSN: ${{ secrets.DEX_TEST_CH_CLOUD_DSN }}
-      DEX_TEST_CH_CLOUD_DEV_PASSWORD: ${{ secrets.DEX_TEST_CH_CLOUD_DEV_PASSWORD }}
-      DEX_TEST_CH_CLOUD_API_KEY: ${{ secrets.DEX_TEST_CH_CLOUD_API_KEY }}
-      DEX_TEST_CH_CLOUD_API_SECRET: ${{ secrets.DEX_TEST_CH_CLOUD_API_SECRET }}
+      # Where the scoped API key's two files live (scripts/clickhouse_cloud/
+      # secrets.sh reads them). tmpfs, so the bytes never reach the runner's
+      # disk. A path, not a secret: the values themselves are in no job env.
+      DEX_SECRETS_DIR: /dev/shm/dex-secrets
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the protected Cloud configuration
         run: |
           for name in \
@@ -392,28 +1086,75 @@ jobs:
             DEX_TEST_CH_CLOUD_HOST DEX_TEST_CH_CLOUD_PORT \
             DEX_TEST_CH_CLOUD_DATABASE DEX_TEST_CH_CLOUD_DEV_DATABASE \
             DEX_TEST_CH_CLOUD_COMPUTE_UNIT_PRICE_USD \
-            DEX_TEST_CH_CLOUD_MAX_SECONDS DEX_TEST_CH_CLOUD_MAX_DAILY_CHC \
-            DEX_TEST_CH_CLOUD_DSN DEX_TEST_CH_CLOUD_DEV_PASSWORD \
-            DEX_TEST_CH_CLOUD_API_KEY DEX_TEST_CH_CLOUD_API_SECRET; do
+            DEX_TEST_CH_CLOUD_MAX_SECONDS DEX_TEST_CH_CLOUD_MAX_DAILY_CHC; do
             test -n "${!name}" || { echo "$name is missing" >&2; exit 1; }
           done
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - name: Sync (clickhouse + duckdb + dev extras)
+        run: uv sync --extra clickhouse --extra duckdb --extra dev
+      # The only step whose environment holds the Cloud API key. It writes the
+      # key and secret to owner-only files; from here on, preflight.sh hands
+      # them to its two clickhousectl calls and the Cloud test to its one, and
+      # nothing else in the job (uv, pytest, dbt, the engine) ever has them.
+      - name: Materialize the Cloud API key for the commands that read it
+        env:
+          API_KEY: ${{ secrets.DEX_TEST_CH_CLOUD_API_KEY }}
+          API_SECRET: ${{ secrets.DEX_TEST_CH_CLOUD_API_SECRET }}
+        run: |
+          if [ -z "$API_KEY" ] || [ -z "$API_SECRET" ]; then
+            echo "::error::DEX_TEST_CH_CLOUD_API_KEY or DEX_TEST_CH_CLOUD_API_SECRET is missing from the clickhouse-cloud-integration environment; re-run scripts/setup_clickhouse_cloud_ci.sh"
+            exit 1
+          fi
+          install -d -m 700 "$DEX_SECRETS_DIR"
+          (
+            umask 077
+            printf '%s' "$API_KEY" > "$DEX_SECRETS_DIR/clickhouse_api_key"
+            printf '%s' "$API_SECRET" > "$DEX_SECRETS_DIR/clickhouse_api_secret"
+          )
+          chmod 400 "$DEX_SECRETS_DIR/clickhouse_api_key" "$DEX_SECRETS_DIR/clickhouse_api_secret"
       - name: Install clickhousectl
         working-directory: .
+        env:
+          CLICKHOUSECTL_VERSION: v0.4.2
+          # sha256 of the bare linux-musl x86_64 binary, read from the GitHub
+          # release's own asset digest:
+          #   gh release view ${CLICKHOUSECTL_VERSION} -R ClickHouse/clickhousectl \
+          #     --json assets --jq '.assets[] | select(.name ==
+          #     "clickhousectl-x86_64-unknown-linux-musl") | .digest'
+          # Re-read it from the release when bumping the version; do not take
+          # it from anywhere else.
+          CLICKHOUSECTL_SHA256: 70f4cd93fd159198ba8bd093c2aa32743479513b1789d80cdff8e844c8861c5b
         run: |
-          curl -fsSL https://clickhouse.com/cli | sh
+          asset="clickhousectl-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/ClickHouse/clickhousectl/releases/download/${CLICKHOUSECTL_VERSION}/$asset"
+          echo "${CLICKHOUSECTL_SHA256}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          install -D -m 0755 "$RUNNER_TEMP/$asset" "$HOME/.local/bin/clickhousectl"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Usage preflight before any SQL connection
         id: preflight
         working-directory: .
         run: scripts/clickhouse_cloud/preflight.sh
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Sync (clickhouse + duckdb + dev extras)
-        run: uv sync --extra clickhouse --extra duckdb --extra dev
+      # The two database credentials are the suite's alone, so they ride on this
+      # step and no other.
       - name: Narrow ClickHouse Cloud integration suite
-        run: uv run pytest tests/integration/test_clickhouse_cloud.py -q --tb=line -m clickhouse_cloud
+        env:
+          DEX_TEST_CH_CLOUD_DSN: ${{ secrets.DEX_TEST_CH_CLOUD_DSN }}
+          DEX_TEST_CH_CLOUD_DEV_PASSWORD: ${{ secrets.DEX_TEST_CH_CLOUD_DEV_PASSWORD }}
+        run: |
+          # Without them the suite skips itself green; refuse instead.
+          if [ -z "$DEX_TEST_CH_CLOUD_DSN" ] || [ -z "$DEX_TEST_CH_CLOUD_DEV_PASSWORD" ]; then
+            echo "::error::DEX_TEST_CH_CLOUD_DSN or DEX_TEST_CH_CLOUD_DEV_PASSWORD is missing from the clickhouse-cloud-integration environment; re-run scripts/setup_clickhouse_cloud_ci.sh"
+            exit 1
+          fi
+          uv run pytest tests/integration/test_clickhouse_cloud.py -q --tb=line -m clickhouse_cloud
       - name: Provisional post-run usage report
         if: always() && steps.preflight.outcome != 'skipped'
         working-directory: .
         run: scripts/clickhouse_cloud/preflight.sh --report-only
+      - name: Remove the Cloud API key files
+        if: always()
+        run: rm -rf "$DEX_SECRETS_DIR"

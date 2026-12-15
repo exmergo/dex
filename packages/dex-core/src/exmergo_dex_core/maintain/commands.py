@@ -28,15 +28,20 @@ instead and degrades to proposal-only when a format declines it.
 from __future__ import annotations
 
 import argparse
+import contextlib
+from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ValidationError
 
-from .. import command_args
+from .. import command_args, model_scope
 from .. import envelope as env
 from ..adapters.base import name_list
 from ..config import pii_override_paths
+from ..engine_version import state_version_warning
 from ..errors import (
     DexError,
     PrerequisiteError,
@@ -46,12 +51,20 @@ from ..errors import (
 )
 from ..guards import dialect as dialect_guard
 from ..guards.dialect import DialectDependencyError
+from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
-from ..storage import Document, FilesystemStore, MaintainStore, readable_cache
+from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_cache
+from . import declared_facts as facts_mod
 from . import drift as drift_mod
+from . import foreign_keys as fk_mod
+from . import orchestration_contract
+from . import package_relations as package_mod
 from . import snapshot as snapshot_mod
+from . import stale_profiles as stale_mod
 from . import verify as verify_mod
+from .coverage_schedule import schedule_not_read
 from .results import (
+    CoverageResult,
     DriftResult,
     LayerFingerprint,
     ReconcileResult,
@@ -63,7 +76,13 @@ if TYPE_CHECKING:
     from ..adapters.project import ExploreProject, MaintainProject
     from ..dbt_project import ProjectDefinitions
     from ..engine import DexEngine
+    from .reconcile import Proposal
     from .snapshot import SemanticLayer, TransformLayer
+
+
+def _maintain_store(engine: DexEngine) -> MaintainStore:
+    return cast(MaintainStore, engine.store)
+
 
 _SNAPSHOT_HINT = (
     "re-run `maintain snapshot` after each known-good build so drift is measured "
@@ -202,9 +221,111 @@ def _semantic_layer(
         source = engine.semantic_catalog_source()
         if isinstance(source, SemanticSnapshotSource):
             return source.semantic_layer()
+        # Declined, and the configured vendor is still the one semantic layer:
+        # falling through to the project would fingerprint the MetricFlow layer
+        # the vendor replaced, and report its drift as this one's.
+        return None
     if project is None:
         return None
     return project.semantic_layer()
+
+
+def _vendor_semantic_layer(engine: DexEngine) -> SemanticLayer | None:
+    """The configured semantic vendor's own fingerprint, for the grain axis.
+
+    Only where the vendor is its own semantic source: a dbt layer's keys reach
+    the grain axis through the project's declarations, and its fingerprint
+    captures neither keys nor join arity, so reading it here would cost a pass
+    over the model tree for nothing. Never raises: the grain axis runs on its
+    measured half without a semantic layer, as it always has.
+    """
+
+    from ..config import SEMANTIC_SOURCE_FACTORIES
+
+    vendor = (getattr(engine.config.semantic, "vendor", None) or "dbt").lower()
+    if vendor not in SEMANTIC_SOURCE_FACTORIES or engine.repo_root is None:
+        return None
+    try:
+        return _semantic_layer(engine, None)
+    except (DexError, ValidationError, OSError, ValueError):
+        return None
+
+
+def _native_declared_models(engine: DexEngine) -> tuple[dict[str, Any], list[str]]:
+    """The configured semantic vendor's declared models, the `dex` metadata
+    `explore profile --use-project` reads (#1346), and what that metadata held
+    that could not be read. Empty for dbt's own layer, whose declarations come
+    from the manifest. Never raises, like :func:`_vendor_semantic_layer`.
+    """
+
+    from ..config import SEMANTIC_SOURCE_FACTORIES
+
+    vendor = (getattr(engine.config.semantic, "vendor", None) or "dbt").lower()
+    if vendor not in SEMANTIC_SOURCE_FACTORIES or engine.repo_root is None:
+        return {}, []
+    try:
+        from ..explore.semantic import resolve_semantic_layer
+
+        return resolve_semantic_layer(engine, local=True).declared_models()
+    except (DexError, ValidationError, OSError, ValueError):
+        return {}, []
+
+
+def _semantic_schema_source(engine: DexEngine):
+    """The configured semantic source, where it holds its declarations to the
+    warehouse schema itself (``SemanticSchemaSource``), else ``None``.
+
+    Also returns why it could not be built, because a source the vendor names
+    and the environment cannot build is a gap in the schema axis that has to be
+    said rather than left to read as "nothing declared drifted".
+    """
+
+    from ..config import SEMANTIC_SOURCE_FACTORIES
+    from ..semantic_source import SemanticSchemaSource
+
+    vendor = (getattr(engine.config.semantic, "vendor", None) or "dbt").lower()
+    if vendor not in SEMANTIC_SOURCE_FACTORIES or engine.repo_root is None:
+        return None, None
+    try:
+        source = engine.semantic_catalog_source()
+    except (DexError, ValidationError) as exc:
+        return None, (
+            f"the {vendor} semantic layer's declarations were not compared to "
+            f"the warehouse schema: {exc}"
+        )
+    return (source if isinstance(source, SemanticSchemaSource) else None), None
+
+
+def _native_semantic_vendor(engine: DexEngine) -> bool:
+    """Whether a native semantic vendor (not dbt) owns the layer, so a repository
+    with no transformation project is a semantic-only repository rather than a
+    misconfigured one."""
+
+    from ..config import SEMANTIC_SOURCE_FACTORIES
+
+    vendor = (getattr(engine.config.semantic, "vendor", None) or "dbt").lower()
+    return vendor in SEMANTIC_SOURCE_FACTORIES
+
+
+def _declared_schema_drift(
+    engine: DexEngine,
+    current: list,
+    snap: snapshot_mod.Snapshot,
+    scope: set[str] | None,
+) -> tuple[list[drift_mod.DriftFinding], list[str]]:
+    """Schema-axis findings a semantic vendor computes for its own declarations.
+
+    Free: the vendor reads the metadata the axis already captured and opens
+    nothing of its own. Scoped like the warehouse half, by identifier.
+    """
+
+    source, why_not = _semantic_schema_source(engine)
+    if source is None:
+        return [], [why_not] if why_not else []
+    findings, notes = source.declared_schema_drift(current, snap.warehouse.datasets)
+    if scope is not None:
+        findings = [f for f in findings if f.identifier in scope]
+    return findings, notes
 
 
 def _composed_definitions(
@@ -426,18 +547,132 @@ def _stored_drift(store: MaintainStore) -> drift_mod.DriftReport | None:
         return None
 
 
+def _check_pinned_profiles(
+    engine: DexEngine,
+    warehouse: snapshot_mod.WarehouseBaseline,
+    connector: str | None,
+) -> stale_mod.ProfileCheck:
+    """Replace or refresh each cached profile that no longer describes its relation.
+
+    Both reads are free: table metadata (the call the schema axis makes) and the
+    dbt runs on disk. Either can be missing, and then that half is reported
+    ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
+    """
+
+    check = stale_mod.ProfileCheck()
+    adapter = None
+    if stale_mod.metadata_read_billed(engine, connector):
+        # Pinning a cache opened no connection before, and a Serverless
+        # workgroup wakes and bills for its catalog: never spent unasked.
+        check.schema_reason = "metadata_read_billed"
+    else:
+        try:
+            adapter = engine._adapter("maintain snapshot")
+        except Exception:  # no connection leaves the check unchecked
+            check.schema_reason = "connection_unavailable"
+        else:
+            check.schema_status = "checked"
+
+    builds: dict[str, str] | None = None
+    try:
+        project = engine.maintain_project()
+    except (ProjectError, RepoRootRequiredError, ValidationError):
+        project = None
+    if project is None:
+        check.builds_reason = "no_project"
+    elif project.name != "dbt":
+        check.builds_reason = "not_dbt"
+    else:
+        try:
+            project_dir = Path(engine.project_dir())
+        except (ProjectError, RepoRootRequiredError):
+            check.builds_reason = "no_project"
+        else:
+            builds, check.builds_reason, check.unattributed_builds = (
+                stale_mod.last_builds(project_dir, connector)
+            )
+            if builds is not None:
+                check.builds_status = "checked"
+                check.built_relations = len(builds)
+
+    warehouse.datasets = stale_mod.check_pinned(
+        warehouse.datasets,
+        adapter=adapter,
+        builds=builds,
+        connector=connector,
+        check=check,
+    )
+    if any(entry.reason == "schema_changed" for entry in check.stale):
+        warehouse.relationships = stale_mod.prune_relationships(
+            warehouse.relationships, warehouse.datasets
+        )
+    return check
+
+
+def _without_mirror_dev(engine: DexEngine, cache: Any) -> tuple[Any, int]:
+    """The cache without what dbt built into a MotherDuck mirror's dev schema
+    (#822), and how many relations that held back.
+
+    Under ``connector: motherduck`` a live read and a mirror-served one share
+    one cache, and ``--target dev`` profiles the models dbt built in the
+    mirror. Those exist nowhere on MotherDuck, so a baseline that pinned them
+    would have the next live ``maintain check`` report each as a dropped table.
+    A dev schema the source allowlist names is a source like any other.
+    """
+
+    target = getattr(engine.config, "motherduck", None)
+    if target is None or not target.dev:
+        return cache, 0
+    live = (engine.connector or engine.config.connector) == "motherduck"
+    if not live and getattr(engine, "_mirror_of", None) is None:
+        return cache, 0
+    dev = target.dev.lower()
+    sources = {schema.lower() for schema in target.schemas}
+    if dev in sources:
+        return cache, 0
+
+    def built(identifier: str) -> bool:
+        parts = identifier.lower().split(".")
+        if len(parts) < 2:
+            return False
+        schema = parts[-2]
+        if schema in sources:
+            return False
+        return schema == dev or schema.startswith(dev + "_")
+
+    dropped = {d.identifier for d in cache.datasets if built(d.identifier)}
+    if not dropped:
+        return cache, 0
+    return (
+        cache.model_copy(
+            update={
+                "datasets": [d for d in cache.datasets if d.identifier not in dropped],
+                "relationships": [
+                    r
+                    for r in cache.relationships
+                    if r.from_dataset not in dropped and r.to_dataset not in dropped
+                ],
+            }
+        ),
+        len(dropped),
+    )
+
+
 def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
     Prefers the exploration cache, which carries the grain and cardinality
-    signals metadata alone cannot see; falls back to a metadata-only capture
+    signals metadata alone cannot see, after checking each cached profile against
+    the relation's free metadata and its last build (#1518); falls back to a
+    metadata-only capture
     (free on every connector, so no handshake) and says so, because a
     metadata-only baseline silently disarms two of the four axes.
     """
 
-    store = engine.store
+    store = _maintain_store(engine)
     config = engine.config
     warnings: list[str] = []
+    profile_check: stale_mod.ProfileCheck | None = None
 
     if project_only:
         previous = _require_baseline(store)
@@ -457,7 +692,11 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         cache = readable_cache(store)
         requested = engine.connector or config.connector
         usable = cache is not None and bool(cache.datasets)
-        if usable and cache.provenance.connector not in (None, requested):
+        if (
+            usable
+            and cache is not None
+            and cache.provenance.connector not in (None, requested)
+        ):
             warnings.append(
                 "the exploration cache was mapped on "
                 f"'{cache.provenance.connector}' but "
@@ -466,11 +705,24 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             )
             usable = False
 
-        if usable:
+        if usable and cache is not None:
+            cache, held_back = _without_mirror_dev(engine, cache)
+            if held_back:
+                warnings.append(
+                    f"{held_back} relation(s) dbt built into the local mirror's "
+                    "dev schema were left out of the baseline: they are this "
+                    "project's own models, not source tables, and they are not "
+                    "on MotherDuck"
+                )
             warehouse = snapshot_mod.warehouse_from_cache(cache)
             connector = cache.provenance.connector or requested
             warehouse_from = "cache"
             cache_updated_at = cache.provenance.updated_at
+            # A profile the cache kept after a build changed its relation is not
+            # the relation the next check will read (#1518): ask, for free,
+            # whether each one still matches before pinning it.
+            profile_check = _check_pinned_profiles(engine, warehouse, connector)
+            warnings.extend(profile_check.warnings())
         else:
             # No cache to pin: capture directly. Metadata is free on every
             # connector, so this path needs no confirm handshake.
@@ -500,9 +752,13 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         warehouse=warehouse,
         warehouse_from=warehouse_from,
         cache_updated_at=cache_updated_at,
-        warehouse_carried_forward=project_only,
         transform_layer=transform_layer,
         semantic_layer=semantic_layer,
+        orchestration_layer=(
+            snapshot_mod.orchestration_layer(config, engine.repo_root)
+            if engine.repo_root is not None
+            else None
+        ),
     )
     # Said at the moment of pinning, not only at detection: this is the command a
     # host wires to "accept current state", and a thin or aging cache makes that
@@ -525,11 +781,18 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         column_detail_count=len(warehouse.datasets)
         - len(warehouse.without_column_detail()),
         cache_updated_at=cache_updated_at,
+        warehouse_carried_forward=project_only,
+        profile_check=profile_check.data() if profile_check is not None else None,
         transform_layer=(
             LayerFingerprint(
                 file_count=len(transform_layer.files),
                 model_count=len(transform_layer.models),
                 source_count=len(transform_layer.sources),
+                declared_model_count=(
+                    len(transform_layer.declarations)
+                    if transform_layer.declarations is not None
+                    else None
+                ),
             )
             if transform_layer is not None
             else None
@@ -538,6 +801,11 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             LayerFingerprint(
                 semantic_model_count=len(semantic_layer.semantic_models),
                 metric_count=len(semantic_layer.metrics),
+                declared_model_count=(
+                    len(semantic_layer.declarations)
+                    if semantic_layer.declarations is not None
+                    else None
+                ),
             )
             if semantic_layer is not None
             else None
@@ -575,7 +843,12 @@ def cmd_snapshot(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     )
 
 
-def schema_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def schema_drift(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """Source columns and tables added, dropped, retyped, or renamed.
 
     Unlike ``volume_drift``, this loads the live project (degrading quietly,
@@ -585,7 +858,7 @@ def schema_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRe
     ``_detect_free_axis``.
     """
 
-    store = engine.store
+    store = _maintain_store(engine)
     snap = _require_baseline(store)
 
     warnings: list[str] = []
@@ -602,28 +875,57 @@ def schema_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRe
 
     scope_names = list(objects or [])
     scope = _resolve_scope(scope_names, current, snap)
-    findings = drift_mod.schema_drift(current, snap, scope, current_transform)
+    # The Elementary package's relations, out of both sides before anything
+    # compares them (#1613); `checked` is the baseline less them.
+    left = package_mod.leave_out(
+        engine,
+        [d.identifier for d in current],
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    current = left.datasets(current)
+    checked = left.snapshot(snap)
+    findings = drift_mod.schema_drift(current, checked, scope, current_transform)
+    declared, declared_notes = _declared_schema_drift(engine, current, checked, scope)
+    findings.extend(declared)
+    warnings.extend(declared_notes)
+    # A dataset only one side covers is a block of table_added or table_dropped
+    # findings that says nothing about the warehouse moving (#543): named here,
+    # beside the findings it accounts for, so the report carries both.
+    warnings.extend(drift_mod.scope_mismatch_warnings(current, checked, scope))
+    warnings.extend(
+        drift_mod.built_relation_warnings(current, checked, scope, current_transform)
+    )
     # Not scoped by `objects`: a model's identifier is its project name, not a
     # warehouse identifier, and `scope` above is resolved against the latter.
-    findings.extend(drift_mod.transform_drift(current_transform, snap))
-    drift_mod.annotate_impacts(findings, snap)
+    findings.extend(drift_mod.transform_drift(current_transform, checked))
+    findings = left.findings(findings)
+    drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
-    by_axis = _record_axes(store, snap, connector, {"schema": (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {"schema": (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
-        snap,
+        checked,
         store,
         warnings=warnings
-        + _column_detail_warnings(snap)
-        + _baseline_warnings(store, snap, engine.config.profile_freshness_hours)
+        + _column_detail_warnings(checked)
+        + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + _layer_notes(snap.transform_layer, current_transform),
     )
     result.cost = cost
-    return result
+    return _left_out(result, left, "maintain schema")
 
 
-def volume_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def volume_drift(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """A row count that collapsed, a table that emptied, a load that half-failed."""
 
     return _detect_free_axis(
@@ -632,18 +934,36 @@ def volume_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRe
         drift_mod.volume_drift,
         objects,
         noter=drift_mod.uncomparable_volume,
+        include_elementary=include_elementary,
     )
 
 
 def cmd_schema(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(schema_drift(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        schema_drift(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
 def cmd_volume(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(volume_drift(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        volume_drift(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
-def grain_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def grain_drift(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """A key that lost uniqueness, a changed row-per-entity cardinality, fanout.
 
     This axis scans (exact distinct counts, overlap probes), so on a billed
@@ -651,7 +971,7 @@ def grain_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRes
     exactly the statements it would run. Free connectors run immediately.
     """
 
-    store = engine.store
+    store = _maintain_store(engine)
     snap = _require_baseline(store)
     scope_names = list(objects or [])
 
@@ -664,16 +984,31 @@ def grain_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRes
         if scope_names
         else None
     )
+    # Out of the baseline before the plan surveys it (#1613), so nothing is
+    # described, priced or scanned on the package's relations.
+    left = package_mod.leave_out(
+        engine,
+        [] if include_elementary or scope else adapter_identifiers(adapter),
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    checked = left.snapshot(snap)
     project, _ = _read_project(engine)
     composed_definitions = _composed_definitions(engine, project)
-    plan = drift_mod.grain_plan(adapter, snap, scope, composed_definitions)
-    if (
-        plan.key_checks
-        or plan.fanout_pairs
-        or plan.composite_checks
-        or plan.declared_composite_checks
-    ):
-        estimate, per_table = drift_mod.grain_estimate(adapter, plan)
+    plan = drift_mod.grain_plan(
+        adapter,
+        checked,
+        scope,
+        composed_definitions,
+        semantic=_vendor_semantic_layer(engine),
+        excluded=left.lowered,
+    )
+    # One statement per table where the adapter can take it (#275), surveyed
+    # once so the handshake prices exactly what the run below executes.
+    batched = drift_mod.batched_probes(adapter, plan)
+    if plan.scans():
+        estimate, per_table = drift_mod.grain_estimate(adapter, plan, batched)
         command_args.billed_handshake(
             "maintain grain", adapter, estimate, per_table=per_table
         )
@@ -682,169 +1017,806 @@ def grain_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftRes
         plan,
         timeout_seconds=engine.config.query.timeout_seconds,
         min_rows=engine.config.maintain.grain_min_rows,
+        probes=drift_mod.run_batched_probes(adapter, batched),
     )
-    noted = {dataset.identifier for dataset, _keys, _rows in plan.key_checks} | {
-        dataset.identifier
-        for dataset, _combos, _rows in plan.composite_checks
-        + plan.declared_composite_checks
-    }
+    noted = (
+        {dataset.identifier for dataset, _keys, _rows in plan.key_checks}
+        | {
+            dataset.identifier
+            for dataset, _combos, _rows in plan.composite_checks
+            + plan.declared_composite_checks
+        }
+        | {check.identifier for check in plan.join_cardinality_checks or []}
+    )
     notes_by_identifier = _adapter_notes_by_identifier(adapter, sorted(noted))
     _qualify_uniqueness_findings(findings, notes_by_identifier)
     notes = _flatten_adapter_notes(notes_by_identifier)
 
-    drift_mod.annotate_impacts(findings, snap)
+    findings = left.findings(findings)
+    drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
-    by_axis = _record_axes(store, snap, connector, {"grain": (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {"grain": (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
-        snap,
+        checked,
         store,
-        warnings=_grain_baseline_warnings(snap)
-        + _column_detail_warnings(snap)
-        + _baseline_warnings(store, snap, engine.config.profile_freshness_hours)
+        warnings=_grain_baseline_warnings(checked)
+        + _column_detail_warnings(checked)
+        + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + plan.notes
         + notes,
     )
-    return command_args.stamp_spend(result, adapter)
+    return command_args.stamp_spend(_left_out(result, left, "maintain grain"), adapter)
 
 
 def cmd_grain(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(grain_drift(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        grain_drift(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
-def verify(engine: DexEngine, objects: list[str] | None = None) -> VerifyResult:
+def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
+    """Four handshakes, ``(row_ask, join_ask, facts_ask, fk_ask)``, sharing one
+    cached decision for the paid scans `maintain verify` can run: row
+    population's row counts, join contract's overlap probe (#228), the
+    declared-fact checks (#496), and a project format's declared foreign keys
+    (#1197).
+
+    ``VerifyResult.pending_offer`` holds exactly one offer. Without this,
+    whichever axis asked last would silently discard the others' price the
+    moment more than one is deferred on a metered connector: the caller would
+    see one offer that named only one axis's cost, understating what
+    confirming would actually spend.
+
+    One closure per axis, not one shared between all callers: each axis calls
+    its handshake as ``ask(estimate, count)`` -- the same shape, but meaning a
+    different axis's numbers each time. One shared closure receiving every
+    call has no way to tell which axis is on the line; trusting a later call's
+    own arguments as "the other axis's real numbers" while *also* pricing that
+    axis again double-counted it (#228's own review).
+
+    `verify()` calls the axes in this order: row population, join contract,
+    declared facts, foreign keys. Whichever asks first prices every axis after
+    it lazily (``join_cost``, ``facts_cost``, ``fk_cost``: zero-argument
+    callables) and caches the combined decision, which every later ask reads
+    rather than asking again. An axis before it never asked at all, which only
+    happens when it had nothing to scan -- a real, legitimate zero
+    contribution, not a number this needs to compute a second time.
+    """
+
+    order = ("row_population", "join_contract", "declared_facts", fk_mod.CLASS)
+    keys = {
+        "row_population": "(row counts)",
+        "join_contract": "(join overlap probes)",
+        "declared_facts": "(declared facts)",
+        fk_mod.CLASS: "(foreign key probes)",
+    }
+
+    def nothing() -> tuple[float, int]:
+        return 0.0, 0
+
+    lazy = {
+        "join_contract": join_cost,
+        "declared_facts": facts_cost if facts_cost is not None else nothing,
+        fk_mod.CLASS: fk_cost if fk_cost is not None else nothing,
+    }
+    cache: dict[str, object] = {}
+
+    def _resolve(numbers: dict[str, tuple[float, int]]):
+        if "offer" in cache:
+            return cache["offer"]
+        wanted = [axis for axis in order if numbers.get(axis, (0.0, 0))[1]]
+        if not wanted:
+            cache["offer"] = None
+            return None
+        per_table = {keys[axis]: numbers[axis][0] for axis in wanted}
+        row_count = numbers.get("row_population", (0.0, 0))[1]
+        join_count = numbers.get("join_contract", (0.0, 0))[1]
+        facts_count = numbers.get("declared_facts", (0.0, 0))[1]
+        bought = f"{row_count} row count(s) and {join_count} join coverage statement(s)"
+        judged = "row loss, fanout, and a broken or sparse join"
+        if facts_count:
+            bought = (
+                f"{row_count} row count(s), {join_count} join coverage statement(s) "
+                f"and {facts_count} declared-fact check(s)"
+            )
+            judged = (
+                "row loss, fanout, a broken or sparse join, and a contradicted "
+                "declaration"
+            )
+        final = "the build-status, no-relation, column-contract and grain findings"
+        fk_count = numbers.get(fk_mod.CLASS, (0.0, 0))[1]
+        if fk_count:
+            # Only a project format with no dbt artifacts measures its foreign
+            # keys, so only the axes that ran are named (#1197).
+            final = "the free findings"
+            parts = [
+                f"{count} {label}"
+                for count, label in (
+                    (row_count, "row count(s)"),
+                    (join_count, "join coverage statement(s)"),
+                    (facts_count, "declared-fact check(s)"),
+                    (fk_count, "foreign key coverage statement(s)"),
+                )
+                if count
+            ]
+            bought = (
+                f"{', '.join(parts[:-1])} and {parts[-1]}"
+                if len(parts) > 1
+                else parts[0]
+            )
+            judged = (
+                f"{judged}, and a declared foreign key with values its parent lacks"
+                if len(parts) > 1
+                else "a declared foreign key with values its parent lacks"
+            )
+        offer = command_args.confirmation_request(
+            "maintain verify",
+            adapter,
+            sum(numbers[axis][0] for axis in wanted),
+            per_table=per_table,
+            axes=wanted,
+            notes=[
+                f"{final} in this envelope are final; the estimate buys {bought}, "
+                f"which is what {judged} are judged from"
+            ],
+        )
+        cache["offer"] = offer
+        return offer
+
+    def asker(axis: str):
+        def ask(estimate: float, count: int):
+            if "offer" in cache:
+                return cache["offer"]
+            numbers = {axis: (estimate, count)}
+            for later in order[order.index(axis) + 1 :]:
+                numbers[later] = lazy[later]()
+            return _resolve(numbers)
+
+        return ask
+
+    return (
+        asker("row_population"),
+        asker("join_contract"),
+        asker("declared_facts"),
+        asker(fk_mod.CLASS),
+    )
+
+
+def _dev_relations(model_relations: Mapping[str, str], project_dir: Any) -> list[str]:
+    """Every relation the project builds for the dev target: its models, and
+    the manifest's seeds and snapshots, which a declared parent may name too
+    (#1155)."""
+
+    relations = list(model_relations.values())
+    if project_dir is not None:
+        from ..transform.verify import _manifest_relations
+
+        with contextlib.suppress(OSError, ValueError):
+            relations.extend(_manifest_relations(Path(project_dir)))
+    return relations
+
+
+#: The finding classes a caller may select with ``classes`` (#1728). ``grain``
+#: there is the declared grain, counted with the declared facts.
+SELECTABLE_CLASSES = frozenset(
+    {
+        "no_relation",
+        "column_contract",
+        "row_population",
+        "join_contract",
+        "grain",
+        *facts_mod.CLASSES,
+    }
+)
+
+
+def verify(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    target: str | None = None,
+    classes: frozenset[str] | None = None,
+    evidence: dict[str, Any] | None = None,
+    decline_paid: bool = False,
+    classes_by_model: Mapping[str, frozenset[str]] | None = None,
+) -> VerifyResult:
     """Is the project correct right now, with no baseline required (#224).
 
-    Three finding classes. Build-status gaps (#225) read the compiled manifest
-    and the last run's ``run_results.json`` (failed nodes, nodes skipped by a
-    failed parent), plus models the project declares that have no relation in
-    the warehouse. Column contract (#230) compares a built relation's actual
-    columns against what its schema.yml declares, both directions, plus a type
-    check where a type is declared. Row population (#226) reads each model's
+    Six finding classes. Build-status gaps (#225) read the compiled manifest
+    and, for each node, the latest dated run that attempted it (failed nodes,
+    nodes skipped by a failed parent, each naming its run, #1524), plus
+    models the project declares that have no relation in the warehouse.
+    Column contract (#230) compares a built relation's actual columns against
+    what its schema.yml declares, both directions, plus a type check where a
+    type is declared. Row population (#226) reads each model's
     compiled SQL for the relation it is built from and compares the two row
     counts, reporting a model that lost rows with nothing in its SQL to
-    account for it, or one that fanned out on a join.
+    account for it, or one that fanned out on a join. Grain (#229) checks that
+    a model's intended grain -- the grain its declaration states, a declared
+    unique test, a semantic model's declared primary entity, or (absent all of
+    them) a free naming guess -- still holds one row per key in the built
+    relation. Join contract (#228) reads every equality join a model's compiled
+    SQL writes and measures the real value overlap on each, reporting a join
+    whose keys find almost nothing on the other side, or fewer but still
+    materially many. Declared facts (#496) hold each declaration's unit,
+    additivity and population to the built relation
+    (:mod:`~.declared_facts`). A project format with no dbt artifacts also has
+    each declared foreign key measured against its parent (#1197,
+    :mod:`~.foreign_keys`), since it has no `relationships` test result for
+    build status to read.
 
     Free wherever the answer is free, which is most of it: the manifest read
-    touches no connection, the relation check, the column contract, and the
-    row counts all read cheap object metadata, and on a connector with no cost
-    gate the row counts are made exact because doing so bills nothing. Only
-    the row counts a warehouse keeps no metadata for cost anything, and those
-    are offered rather than taken: the envelope returns its free findings as
-    the complete answer they are, with the scan priced beside them, exactly as
-    `maintain check` and `maintain semantic` do.
+    touches no connection, the relation check, the column contract, and grain
+    all read cheap object metadata or bounded distinct counts, and on a
+    connector with no cost gate the row counts are made exact because doing
+    so bills nothing. The row counts a warehouse keeps no metadata for, and
+    the join contract's own overlap probe, are the two things that cost
+    anything, and both are offered rather than taken, combined into one
+    priced ask when both need one (see `_combined_scan_handshake`): the
+    envelope returns its free findings as the complete answer they are, with
+    the scan priced beside them, exactly as `maintain check` and `maintain
+    semantic` do.
 
-    A project that does not compile is reported first and suppresses every
+    A dbt project that does not compile is reported first and suppresses every
     other check here, since a finding computed from a manifest a broken
     project could not have produced honestly is not a finding at all
-    (#172's inertness requirement, #225's third acceptance bullet).
+    (#172's inertness requirement, #225's third acceptance bullet). Other
+    project formats still serve the checks whose inputs are part of the project
+    seam: missing relations and grain. Checks that specifically read dbt's
+    ``target/`` artifacts are suppressed by name rather than preventing those
+    portable checks from running.
+
+    ``target`` is dev-target only (#715): passing ``target='dev'`` reads the dev
+    namespace for the length of the command, judging models built into dev
+    without editing the source allowlist. Prod-looking targets are refused.
+
+    ``classes``, ``evidence`` and ``decline_paid`` are for a library caller
+    holding one claim per check (the Dagster asset checks, #1728), never the
+    CLI. ``classes`` runs only the named classes (:data:`SELECTABLE_CLASSES`),
+    skipping the compile check and build status, since that caller reads a
+    manifest a dbt run just wrote; the rest are named in ``suppressed`` as
+    ``not_selected``. ``evidence`` is filled with what each selected class
+    measured, so a claim with no finding is a pass only where it was measured.
+    ``decline_paid`` declines every count that would be paid for, as an offer
+    nobody takes, so only free counts are read. ``classes_by_model`` narrows
+    the declared facts each model is measured for (lowered labels), so a
+    batch of claims prices only the statements its claims need.
     """
 
     from pathlib import Path
 
-    suppressed: dict[str, str] = {}
-    try:
-        project_dir = Path(engine.project_dir())
-    except (ProjectError, RepoRootRequiredError) as exc:
-        return VerifyResult(
-            suppressed={
-                "build_status": str(exc),
-                "no_relation": str(exc),
-                "column_contract": str(exc),
-                "compile": str(exc),
-            },
-            warnings=[f"maintain verify needs a dbt project: {exc}"],
-        )
+    if classes is not None:
+        unknown = set(classes) - SELECTABLE_CLASSES
+        if unknown:
+            raise ValueError(f"unknown verify classes: {sorted(unknown)}")
 
-    findings: list = []
-    compile_finding, compile_notes = verify_mod.compile_check(project_dir)
-    if compile_finding is not None:
-        findings.append(compile_finding)
-        reason = "the project does not compile"
-        result = VerifyResult(
-            findings=drift_mod.rank_findings(findings),
+    def selected(name: str) -> bool:
+        return classes is None or name in classes
+
+    found: dict[str, Any] = evidence if evidence is not None else {}
+    reads_dev_target = False
+    effective_target = target
+    if target is not None:
+        from ..transform.build import assert_dev_target
+
+        assert_dev_target(
+            target,
+            engine.config.dbt_target,
+            prod=getattr(engine.config, "dbt_prod_target", None),
+        )
+        reads_dev_target = True
+
+    manifest_target: str | None = None
+    judged_namespace: str | None = None
+    build_status_runs: dict | None = None
+
+    project, project_reason = _read_project(engine)
+    if project is None:
+        reason = project_reason or "no readable project format found"
+        return VerifyResult(
             suppressed={
                 "build_status": reason,
                 "no_relation": reason,
                 "row_population": reason,
                 "column_contract": reason,
+                "grain": reason,
+                "join_contract": reason,
+                **dict.fromkeys(facts_mod.CLASSES, reason),
+                "compile": reason,
+                **dict.fromkeys(orchestration_contract.CLASSES, reason),
             },
-            warnings=[
-                "build-status, no-relation, row-population and column-contract "
-                "findings suppressed: the project does not compile, so its "
-                "manifest cannot be trusted"
-            ],
+            warnings=[f"maintain verify could not read the project format: {reason}"],
+            target=effective_target,
         )
-        return result
 
-    warnings = list(compile_notes)
-    build_findings, build_notes = verify_mod.build_status_findings(project_dir)
-    findings.extend(build_findings)
-    warnings.extend(build_notes)
-    if build_notes:
-        suppressed["build_status"] = build_notes[0]
+    definitions = project.definitions()
+    suppressed: dict[str, str] = {}
+    findings: list = []
+    notes: list[str] = []
+    warnings = list(definitions.notes)
+    project_dir: Path | None = None
+    artifact_reason: str | None = None
+    # dbt judges a declared foreign key itself, as a `relationships` test that
+    # build-status reads; any other format has no such result to read (#1197).
+    judges_foreign_keys = project.name != "dbt"
+    if project.name == "dbt":
+        try:
+            project_dir = Path(engine.project_dir())
+        except (ProjectError, RepoRootRequiredError) as exc:
+            artifact_reason = f"dbt target/ artifacts are unavailable: {exc}"
+    else:
+        artifact_reason = (
+            f"the '{project.name}' project format does not provide dbt target/ "
+            "artifacts"
+        )
 
-    definitions = engine.project_format().definitions()
+    if artifact_reason is not None:
+        for finding_class in (
+            "compile",
+            "build_status",
+            "row_population",
+            "column_contract",
+            "join_contract",
+            *facts_mod.CLASSES,
+        ):
+            suppressed[finding_class] = artifact_reason
+        seam_checks = (
+            "no-relation, grain and declared-foreign-key"
+            if judges_foreign_keys
+            else "no-relation and grain"
+        )
+        warnings.append(
+            f"maintain verify ran {seam_checks} through the project "
+            f"format seam; dbt target-dependent checks were suppressed: "
+            f"{artifact_reason}"
+        )
+    if project_dir is not None and classes is not None:
+        manifest_target = verify_mod.read_manifest_target(project_dir)
+        for finding_class in ("compile", "build_status"):
+            suppressed[finding_class] = "not_selected"
+    elif project_dir is not None:
+        manifest_target = verify_mod.read_manifest_target(project_dir)
+        compile_finding, compile_notes = verify_mod.compile_check(project_dir)
+        if compile_finding is not None:
+            findings.append(compile_finding)
+            reason = "the project does not compile"
+            result = VerifyResult(
+                findings=drift_mod.rank_findings(findings),
+                suppressed={
+                    "build_status": reason,
+                    "no_relation": reason,
+                    "row_population": reason,
+                    "column_contract": reason,
+                    "grain": reason,
+                    "join_contract": reason,
+                    **dict.fromkeys(facts_mod.CLASSES, reason),
+                    **dict.fromkeys(orchestration_contract.CLASSES, reason),
+                },
+                warnings=[
+                    "build-status, no-relation, row-population, column-contract, "
+                    "grain and join-contract findings suppressed: the project "
+                    "does not compile, so its manifest cannot be trusted"
+                ],
+                target=effective_target,
+                manifest_target=manifest_target,
+            )
+            return result
+
+        warnings.extend(compile_notes)
+        node_results = verify_mod.node_results(
+            project_dir, artifact_policy=engine.config.transform.artifacts
+        )
+        if node_results.found:
+            build_status_runs = node_results.summary()
+        build_findings, build_notes = verify_mod.build_status_findings(
+            project_dir, results=node_results
+        )
+        findings.extend(build_findings)
+        warnings.extend(build_notes)
+        missing = [n for n in build_notes if "no dbt run results found" in n]
+        if missing:
+            suppressed["build_status"] = missing[0]
+
+    # A scope may be spelled as separate arguments, comma-separated, or as one
+    # quoted argument with the names separated by spaces: `a b`, `"a b"` and
+    # `a,b` all name the same models (#1243).
     wanted = (
-        {
-            name.strip().lower()
-            for raw in objects
-            for name in raw.split(",")
-            if name.strip()
-        }
-        if objects
-        else None
+        {name.lower() for name in model_scope.model_names(objects)} if objects else None
     )
     cost = None
     adapter = None
     offer = None
+    join_coverage: list[dict] | None = None
+    parent_population: list[dict] | None = None
+    temporal_contracts: list[dict] | None = None
+    freshness: list[dict] | None = None
+    grain_coverage: list[dict] | None = None
+    foreign_key_coverage: list[dict] | None = None
+    fk_offer: ConfirmationRequest | None = None
     if not definitions.present:
-        suppressed["no_relation"] = "no dbt project found"
-        suppressed["row_population"] = "no dbt project found"
-        suppressed["column_contract"] = "no dbt project found"
+        reason = "the project format returned no readable project declarations"
+        suppressed["no_relation"] = reason
+        suppressed["grain"] = reason
+        if judges_foreign_keys:
+            suppressed[fk_mod.CLASS] = reason
+        if project_dir is not None:
+            suppressed["row_population"] = reason
+            suppressed["column_contract"] = reason
+            suppressed["join_contract"] = reason
+            suppressed.update(dict.fromkeys(facts_mod.CLASSES, reason))
     else:
-        model_relations = {
-            name: relation
-            for name, relation in definitions.model_relations.items()
-            if "." not in name
-        }
+        model_relations = dict(definitions.model_relations)
+        if wanted:
+            # A bare model name selects every version of it, the way dbt's own
+            # `--select dim_customers` does; `dim_customers.v2` selects one
+            # (node ids, #1710).
+            ids = NodeIds.from_definitions(definitions)
+            wanted |= {
+                label.lower()
+                for name in list(wanted)
+                for label in ids.for_selection(name).labels
+            }
+            # A version's file stem (`dim_customers_v2`, or a `defined_in`
+            # stem) selects the version that file builds, as in `transform
+            # declare` (#895).
+            if project_dir is not None:
+                wanted |= _version_stems(project_dir, wanted)
         try:
-            adapter = engine._adapter("maintain verify")
+            if reads_dev_target:
+                adapter = engine._adapter("maintain verify", reads_dev_target=True)
+                # The namespaces dbt derives from the dev namespace (a package's
+                # `+schema`) hold this target's own output too (#1155).
+                from .. import connect as _connect
+
+                derived = _connect.widen_dev_reads(
+                    adapter,
+                    engine.config,
+                    _dev_relations(model_relations, project_dir),
+                )
+                if derived:
+                    notes.append(
+                        "also read the namespace(s) dbt derived from the dev "
+                        f"namespace for this project's models: {', '.join(derived)}"
+                    )
+            else:
+                adapter = engine._adapter("maintain verify")
         except DexError as exc:
             suppressed["no_relation"] = f"warehouse unreachable: {exc}"
-            suppressed["row_population"] = f"warehouse unreachable: {exc}"
-            suppressed["column_contract"] = f"warehouse unreachable: {exc}"
+            suppressed["grain"] = f"warehouse unreachable: {exc}"
+            if judges_foreign_keys:
+                suppressed[fk_mod.CLASS] = f"warehouse unreachable: {exc}"
+            if project_dir is not None:
+                suppressed["row_population"] = f"warehouse unreachable: {exc}"
+                suppressed["column_contract"] = f"warehouse unreachable: {exc}"
+                suppressed["join_contract"] = f"warehouse unreachable: {exc}"
+                suppressed.update(
+                    dict.fromkeys(facts_mod.CLASSES, f"warehouse unreachable: {exc}")
+                )
         else:
             cost = command_args.preflight_cost(adapter)
             live = adapter.list_objects()
             already = {f.identifier for f in findings if f.identifier}
-            findings.extend(
-                verify_mod.missing_relation_findings(
-                    model_relations, [o.identifier for o in live], already
+            from .. import connect
+
+            dev_scope = (
+                connect.dev_target_scope(
+                    adapter.name, getattr(engine.config, adapter.name, None)
                 )
+                if adapter is not None
+                else None
             )
-            column_findings, column_warnings, column_reason = _column_contract(
-                project_dir, adapter, model_relations, live, scope=wanted
+            live_namespaces = sorted(
+                {o.identifier.rsplit(".", 1)[0] for o in live if "." in o.identifier}
             )
-            findings.extend(column_findings)
-            warnings.extend(column_warnings)
-            if column_reason is not None:
-                suppressed["column_contract"] = column_reason
-            row_findings, row_warnings, row_reason, offer = _row_population(
-                engine, adapter, project_dir, live
+            if reads_dev_target:
+                judged_namespace = dev_scope or (
+                    ", ".join(live_namespaces) if live_namespaces else "dev"
+                )
+            else:
+                adapter_target = getattr(adapter, "target", None)
+                target_schemas = getattr(adapter_target, "schemas", None)
+                judged_namespace = (
+                    ", ".join(live_namespaces)
+                    if live_namespaces
+                    else (
+                        ", ".join(target_schemas)
+                        if target_schemas is not None
+                        else None
+                    )
+                ) or None
+
+            found["live"] = [o.identifier for o in live]
+            found["model_relations"] = dict(model_relations)
+            relation_findings, relation_notes = (
+                verify_mod.missing_relation_findings(
+                    model_relations,
+                    [o.identifier for o in live],
+                    already,
+                    dev_scope=dev_scope,
+                    judged_namespace=judged_namespace,
+                    manifest_target=manifest_target,
+                    reads_dev_target=reads_dev_target,
+                )
+                if selected("no_relation")
+                else ([], [])
             )
-            findings.extend(row_findings)
-            warnings.extend(row_warnings)
-            if row_reason is not None:
-                suppressed["row_population"] = row_reason
+            if not selected("no_relation"):
+                suppressed["no_relation"] = "not_selected"
+            findings.extend(relation_findings)
+            notes.extend(relation_notes)
+            if (
+                not reads_dev_target
+                and model_relations
+                and not relation_findings
+                and relation_notes
+            ):
+                target_hint = "maintain verify --target dev"
+                ns_desc = f" ({judged_namespace})" if judged_namespace else ""
+                dev_desc = dev_scope or "dev"
+                suppressed["no_relation"] = (
+                    f"manifest relations resolve into the dev namespace ({dev_desc}), "
+                    f"which is outside the judged namespace{ns_desc}; "
+                    f"re-run with `{target_hint}` to verify dev models"
+                )
+                warnings.append(
+                    f"maintain verify judged namespace '{judged_namespace or 'prod'}'; "
+                    "all models resolve into the dev namespace, re-run with "
+                    f"`{target_hint}`"
+                )
+            # A declared grain is counted with the other declared facts, in the
+            # one priced statement per relation; the grain axis keeps every
+            # other source, and the models no compiled manifest could carry.
+            facts_plan, facts_plan_notes = (
+                facts_mod.plan(project_dir, scope=wanted)
+                if project_dir is not None
+                else ([], [])
+            )
+            proven_grains: dict[str, dict] = {}
+            grain_coverage = []
+            spine_or_generated = (
+                verify_mod.spine_or_generated_models(project_dir, adapter.dialect)
+                if project_dir is not None
+                else set()
+            )
+            # A caller selecting classes takes the declared grain alone, counted
+            # with the declared facts; the grain axis's other sources (a test,
+            # an entity, the naming guess) are not claims it holds.
+            grain_findings, grain_warnings, grain_reason = (
+                _grain_contract(
+                    adapter,
+                    definitions,
+                    model_relations,
+                    live,
+                    scope=wanted,
+                    counted_elsewhere={m.model for m in facts_plan if m.grain},
+                    proven=proven_grains,
+                    records=grain_coverage,
+                    spine_or_generated=spine_or_generated,
+                )
+                if classes is None
+                else ([], [], None)
+            )
+            findings.extend(grain_findings)
+            warnings.extend(grain_warnings)
+            if grain_reason is not None:
+                suppressed["grain"] = grain_reason
+
+            if judges_foreign_keys:
+                fk_plan = fk_mod.plan(
+                    definitions,
+                    adapter,
+                    [o.identifier for o in live],
+                    scope=wanted,
+                )
+                if not fk_plan.declared:
+                    suppressed[fk_mod.CLASS] = (
+                        "the project format declares no foreign key"
+                        + (" in scope" if wanted else "")
+                    )
+                else:
+                    # The only paid axis such a format runs, asked through the
+                    # same combined handshake as the rest so one offer names it.
+                    fk_ask = _combined_scan_handshake(
+                        adapter,
+                        lambda: (0.0, 0),
+                        fk_cost=lambda: fk_mod.cost(adapter, fk_plan),
+                    )[3]
+                    keys = fk_mod.coverage(
+                        adapter,
+                        fk_plan,
+                        timeout_seconds=engine.config.query.timeout_seconds,
+                        handshake=fk_ask,
+                    )
+                    findings.extend(keys.findings)
+                    warnings.extend(keys.notes)
+                    foreign_key_coverage = keys.records
+                    fk_offer = keys.offer
+
+            if project_dir is not None:
+                if selected("column_contract"):
+                    column_findings, column_warnings, column_reason = _column_contract(
+                        project_dir,
+                        adapter,
+                        model_relations,
+                        live,
+                        scope=wanted,
+                        evidence=found,
+                    )
+                    findings.extend(column_findings)
+                    warnings.extend(column_warnings)
+                    if column_reason is not None:
+                        suppressed["column_contract"] = column_reason
+                else:
+                    suppressed["column_contract"] = "not_selected"
+
+                facts_selected = classes is None or bool(
+                    set(classes) & {"grain", *facts_mod.CLASSES}
+                )
+                if not facts_selected:
+                    facts_plan = []
+                elif classes is not None:
+                    facts_plan = [
+                        _only_selected(
+                            m,
+                            (classes_by_model or {}).get(m.model.lower(), classes),
+                        )
+                        for m in facts_plan
+                    ]
+                prepared = facts_mod.prepare(
+                    adapter,
+                    facts_plan,
+                    [o.identifier for o in live],
+                    check_grain=selected("grain"),
+                    tested_grain=True,
+                    pii_overrides=pii_override_paths(engine.config.pii_overrides),
+                )
+                row_ask, join_ask, facts_ask, _fk_ask = _combined_scan_handshake(
+                    adapter,
+                    (
+                        lambda: verify_mod.join_contract_cost(
+                            project_dir,
+                            adapter,
+                            model_relations,
+                            [o.identifier for o in live],
+                            scope=wanted,
+                        )
+                    )
+                    if selected("join_contract")
+                    else (lambda: (0.0, 0)),
+                    lambda: facts_mod.cost(adapter, prepared),
+                )
+                if decline_paid and engine.paradigm not in (
+                    None,
+                    env.Paradigm.FREE_LOCAL,
+                ):
+                    # An offer nobody takes: every count that would be paid
+                    # for is deferred, and only the free ones are read. A
+                    # connector that bills nothing has nothing to decline.
+                    row_ask = join_ask = facts_ask = _declined
+                if selected("row_population"):
+                    row_findings, row_warnings, row_notes, row_reason, offer = (
+                        _row_population(
+                            engine,
+                            adapter,
+                            project_dir,
+                            live,
+                            scope=wanted,
+                            handshake=row_ask,
+                            evidence=found,
+                        )
+                    )
+                    findings.extend(row_findings)
+                    notes.extend(row_notes)
+                    warnings.extend(row_warnings)
+                    if row_reason is not None:
+                        suppressed["row_population"] = row_reason
+                else:
+                    suppressed["row_population"] = "not_selected"
+                join_offer = None
+                if selected("join_contract"):
+                    join = _join_contract(
+                        engine,
+                        project_dir,
+                        adapter,
+                        model_relations,
+                        live,
+                        scope=wanted,
+                        handshake=join_ask,
+                    )
+                    findings.extend(join.findings)
+                    warnings.extend(join.notes)
+                    join_coverage = join.records
+                    join_offer = join.offer
+                    if not join.records:
+                        suppressed["join_contract"] = (
+                            join.notes[0]
+                            if join.notes
+                            else "no model in scope writes an equality join"
+                        )
+                else:
+                    suppressed["join_contract"] = "not_selected"
+                facts = facts_mod.findings(
+                    adapter,
+                    prepared,
+                    timeout_seconds=engine.config.query.timeout_seconds,
+                    handshake=facts_ask,
+                    pii_overrides=pii_override_paths(engine.config.pii_overrides),
+                    min_rows=engine.config.maintain.grain_min_rows,
+                )
+                found["facts_measured"] = set(facts.measured)
+                found["facts_empty"] = set(facts.empty)
+                findings.extend(facts.findings)
+                warnings.extend(facts_plan_notes + facts.notes)
+                parent_population = facts.parent_coverage
+                temporal_contracts = facts.temporal_contracts
+                freshness = facts.freshness
+                grain_coverage.extend(facts.grain_coverage)
+                # Every grain is judged by now, so a fan-out on a model whose
+                # declared grain held is ranked as the expansion it is (#841).
+                findings = verify_mod.damp_fanout(
+                    findings, {**proven_grains, **facts.proven_grains}
+                )
+                # No manifest is the more specific reason than "nothing declared".
+                for finding_class, reason in facts.suppressed.items():
+                    suppressed[finding_class] = (
+                        "not_selected"
+                        if classes is not None and finding_class not in classes
+                        else facts_plan_notes[0]
+                        if facts_plan_notes
+                        else reason
+                    )
+                # Every axis asks through the same shared cache, so a non-None
+                # offer from any names them all; take whichever answered.
+                offer = offer or join_offer or facts.offer
+            offer = offer or fk_offer
 
     if wanted:
         findings = [f for f in findings if (f.identifier or "").lower() in wanted]
 
+    if wanted and join_coverage is not None:
+        join_coverage = [r for r in join_coverage if r["model"].lower() in wanted]
+    if grain_coverage is not None:
+        grain_coverage = _complete_grain_coverage(
+            definitions, grain_coverage, scope=wanted
+        )
+    # Whether the project runs when it says (#1737): the schedule against the
+    # graph and declarations, and the code location's load, which a sweep of
+    # chosen models or classes does not run.
+    if classes is not None:
+        suppressed.update(dict.fromkeys(orchestration_contract.CLASSES, "not_selected"))
+    else:
+        contract = orchestration_contract.check(engine, load=not wanted)
+        findings.extend(
+            f
+            for f in contract.findings
+            if not wanted
+            or f.code == "orchestration_unloadable"
+            or (f.identifier or "").lower() in wanted
+        )
+        suppressed.update(contract.suppressed)
+        warnings.extend(contract.warnings)
     result = VerifyResult(
         findings=drift_mod.rank_findings(findings),
         suppressed=suppressed,
+        notes=notes,
         warnings=warnings,
+        target=effective_target,
+        judged_namespace=judged_namespace,
+        manifest_target=manifest_target,
+        join_coverage=join_coverage,
+        parent_population=parent_population,
+        temporal_contracts=temporal_contracts,
+        freshness=freshness,
+        grain_coverage=grain_coverage,
+        foreign_key_coverage=foreign_key_coverage,
+        build_status_runs=build_status_runs,
     )
     if cost is not None:
         result.cost = cost
@@ -856,15 +1828,51 @@ def verify(engine: DexEngine, objects: list[str] | None = None) -> VerifyResult:
     return result if adapter is None else command_args.stamp_spend(result, adapter)
 
 
-def _column_contract(project_dir, adapter, model_relations, live, *, scope=None):
+def _only_selected(model: Any, chosen: frozenset[str]) -> Any:
+    """``model`` with each declared-fact class not in ``chosen`` emptied. A
+    parent population keeps the population filters, since they decide which
+    parent keys are eligible, even where no filter claim was chosen (#1728)."""
+
+    unselected: dict[str, Any] = {
+        attribute: empty
+        for finding_class, attribute, empty in _FACT_FIELDS
+        if finding_class not in chosen
+        and not (finding_class == "population" and "parent_population" in chosen)
+    }
+    return replace(model, **unselected)
+
+
+def _declined(_estimate: float, _count: int) -> object:
+    """A handshake that declines: every paid count it is asked about is
+    deferred behind an offer nobody takes (#1728)."""
+
+    return _DECLINED
+
+
+#: The offer :func:`_declined` returns; never shown, never confirmed.
+_DECLINED = object()
+
+#: Each declared-fact class a :class:`~.declared_facts.DeclaredModel` carries,
+#: its attribute, and what leaves the class unselected (#1728).
+_FACT_FIELDS = (
+    ("unit", "units", ()),
+    ("additivity", "additive", ()),
+    ("population", "filters", ()),
+    ("parent_population", "parent", None),
+    ("temporal", "history", None),
+    ("freshness", "freshness", ()),
+)
+
+
+def _column_contract(
+    project_dir, adapter, model_relations, live, *, scope=None, evidence=None
+):
     """The column-contract half of `maintain verify`, end to end (#230).
 
     No cost decision in it at all, unlike row population beside it: both
     sides are metadata (the compiled manifest's own declared columns, and
     ``adapter.table_metadata``'s schema lookup), so there is nothing to
-    price and nothing to offer. Returns ``(findings, notes, suppressed_
-    reason)``, the same shape :func:`_row_population` returns minus the
-    offer it has no use for.
+    price and nothing to offer. Returns ``(findings, notes, suppressed_reason)``.
 
     ``scope`` is the same lowered object-name set `verify()` filters its
     findings down to afterward. Passed through here too so a scoped call
@@ -874,9 +1882,8 @@ def _column_contract(project_dir, adapter, model_relations, live, *, scope=None)
     running and then being discarded by that later filter.
     """
 
-    declared_by_model, undeclared, plan_notes = verify_mod.column_contract_plan(
-        project_dir, scope=scope
-    )
+    plan = verify_mod.column_contract_plan(project_dir, scope=scope)
+    declared_by_model, undeclared, plan_notes = plan
     if not declared_by_model and not undeclared:
         reason = (
             plan_notes[0]
@@ -885,31 +1892,202 @@ def _column_contract(project_dir, adapter, model_relations, live, *, scope=None)
         )
         return [], plan_notes, reason
 
-    findings, finding_notes = verify_mod.column_contract_findings(
+    check = verify_mod.column_contract_check(
         adapter,
         declared_by_model,
         model_relations,
         [o.identifier for o in live],
         undeclared,
+        package_entries=getattr(plan, "package_entries", None),
     )
-    return findings, plan_notes + finding_notes, None
+    if evidence is not None:
+        evidence["columns_checked"] = set(check.checked)
+        evidence["columns_unchecked"] = dict(check.unchecked)
+    return check.findings, plan_notes + check.notes, None
 
 
-def _row_population(engine: DexEngine, adapter, project_dir, live):
+def _grain_contract(
+    adapter,
+    definitions,
+    model_relations,
+    live,
+    *,
+    scope=None,
+    counted_elsewhere: set[str] | None = None,
+    proven: dict[str, dict] | None = None,
+    records: list[dict] | None = None,
+    spine_or_generated: set[str] | None = None,
+):
+    """The grain half of `maintain verify`, end to end (#229).
+
+    No cost decision of its own, unlike row population beside it: a declared
+    grain's exact check and the naming heuristic's escalation are both
+    bounded-and-deliberate by the adapter's own contract (see
+    ``verify.py``'s module docstring), not a scan this command doses out with
+    a handshake the way row population's ``COUNT(*)`` is. Always attempts
+    every selected model, declared or not, so there is no "nothing to check"
+    reason to report the way column contract has for a project with no
+    ``columns:`` blocks at all -- a model's grain is either declared,
+    guessable by name, or reported unknown, and all three are `grain_
+    findings`'s own job to sort out.
+
+    ``counted_elsewhere`` names the models whose declared grain the declared-
+    fact statement counts (#496). The declaration still ranks first in
+    :func:`~.verify.grain_plan`, so those models take no other source here and
+    are left out entirely, rather than falling through to the naming guess.
+    """
+
+    counted_elsewhere = counted_elsewhere or set()
+    scoped_models = {
+        name
+        for name in model_relations
+        if (scope is None or name.lower() in scope) and name not in counted_elsewhere
+    }
+    declared = {
+        model: candidates
+        for model, candidates in verify_mod.grain_plan(definitions, scope=scope).items()
+        if model not in counted_elsewhere
+    }
+    findings, notes = verify_mod.grain_findings(
+        adapter,
+        declared,
+        model_relations,
+        [o.identifier for o in live],
+        scoped_models,
+        proven=proven,
+        records=records,
+        spine_or_generated=spine_or_generated,
+    )
+    return findings, notes, None
+
+
+def _complete_grain_coverage(
+    definitions, records: list[dict], *, scope: set[str] | None = None
+) -> list[dict]:
+    """``grain_coverage`` as the result carries it (#1223): the records the
+    grain axis and the declared-fact statement wrote, a ``not_planned`` record
+    for each declared key the priority rule left out, and an ``unchecked``
+    record (``not_measured``) for any planned key neither path reached, so no
+    declared key is ever absent. Sorted by model, then source rank."""
+
+    declared = verify_mod.declared_grain_candidates(definitions, scope=scope)
+    planned = verify_mod.grain_plan(definitions, scope=scope)
+    seen = {
+        (r["model"], r["source"], tuple(c.lower() for c in r["columns"]))
+        for r in records
+    }
+    complete = list(records)
+    for model, candidates in planned.items():
+        for candidate in candidates:
+            marker = (
+                model,
+                candidate.source,
+                tuple(c.lower() for c in candidate.columns),
+            )
+            if marker not in seen:
+                complete.append(
+                    verify_mod.grain_record(
+                        model, candidate, "unchecked", "not_measured"
+                    )
+                )
+    complete.extend(verify_mod.not_planned_grain_records(declared, planned))
+    if scope:
+        complete = [r for r in complete if r["model"].lower() in scope]
+    return verify_mod.sort_grain_records(complete)
+
+
+def _join_contract(
+    engine: DexEngine,
+    project_dir,
+    adapter,
+    model_relations,
+    live,
+    *,
+    scope=None,
+    handshake=None,
+) -> verify_mod.JoinContractResult:
+    """The join-contract half of `maintain verify`, end to end (#228).
+
+    Has a cost decision, unlike column contract or grain beside it: the
+    overlap probe is a real warehouse scan, priced and offered the same way
+    row population's row counts are, not bounded-and-deliberate by an
+    adapter contract the way grain's distinct counts are. ``handshake`` is
+    how `verify()` folds this axis's price into the one combined ask it
+    makes together with row population, so a metered connector sees one
+    priced offer naming both rather than the second one silently discarding
+    the first in ``VerifyResult.pending_offer``.
+    """
+
+    plan = verify_mod.plan_join_contract(project_dir, adapter.dialect, scope=scope)
+    return verify_mod.join_coverage(
+        adapter,
+        plan,
+        model_relations,
+        [o.identifier for o in live],
+        timeout_seconds=engine.config.query.timeout_seconds,
+        handshake=handshake,
+        baseline=null_baseline(engine),
+    )
+
+
+def null_baseline(engine: DexEngine) -> dict[str, tuple[str | None, dict]] | None:
+    """Each cached profile's per-column NULL fractions, keyed by identifier: the
+    comparable baseline a column the join supplies is judged newly NULL against
+    (#857). ``None`` when there is no readable cache, which leaves such a column
+    listed on its join's record rather than reported."""
+
+    try:
+        cache = engine.store.load_cache()
+    except Exception:  # an unreadable cache is no baseline
+        return None
+    if cache is None:
+        return None
+    return {
+        dataset.identifier: (
+            dataset.profiled_at,
+            {c.name.lower(): c.null_fraction for c in dataset.columns},
+        )
+        for dataset in cache.datasets
+        if dataset.profiled_at and dataset.columns
+    }
+
+
+def _row_population(
+    engine: DexEngine,
+    adapter,
+    project_dir,
+    live,
+    *,
+    scope: set[str] | None = None,
+    handshake=None,
+    evidence: dict[str, Any] | None = None,
+):
     """The row-loss and fanout half of `maintain verify`, end to end.
 
     Split out because it is the only part of the command with a cost decision
     in it, and because its inert cases are its own: an install with no dialect
     engine, a project never compiled, a model whose driving parent cannot be
-    identified. Returns ``(findings, warnings, suppressed_reason, offer)``.
+    identified. Returns ``(findings, warnings, notes, suppressed_reason, offer)``.
+
+    ``handshake`` is passed straight through to :func:`~..maintain.verify.
+    relation_counts`; the default (``None``) is that function's own
+    standalone ask, unchanged from before #228. A caller pricing more than
+    this one axis (see `verify()`'s combined handshake with join contract)
+    supplies its own instead.
     """
 
     try:
         dialect_guard.ensure_available()
     except DialectDependencyError as exc:
-        return [], [], str(exc), None
+        return [], [], [], str(exc), None
 
-    checks, plan_notes = verify_mod.row_population_plan(project_dir, adapter.dialect)
+    skipped: dict[str, str] = {}
+    checks, plan_notes, informational = verify_mod.row_population_plan(
+        project_dir, adapter.dialect, scope=scope, skipped=skipped
+    )
+    if evidence is not None:
+        evidence["rows_skipped"] = dict(skipped)
+    warning_notes = [note for note in plan_notes if note not in informational]
     if not checks:
         # The plan's own first note is the reason where it has one (no compiled
         # manifest, every model skipped): it is more specific than anything this
@@ -919,11 +2097,15 @@ def _row_population(engine: DexEngine, adapter, project_dir, live):
             if plan_notes
             else "no compiled model could be lined up against a driving parent"
         )
-        return [], plan_notes, reason, None
+        return [], warning_notes, informational, reason, None
 
     wanted = sorted({relation for check in checks for relation in check.relations})
     measured = verify_mod.relation_counts(
-        adapter, wanted, live, timeout_seconds=engine.config.query.timeout_seconds
+        adapter,
+        wanted,
+        live,
+        timeout_seconds=engine.config.query.timeout_seconds,
+        handshake=handshake,
     )
     findings, finding_notes = verify_mod.row_population_findings(
         checks,
@@ -932,12 +2114,404 @@ def _row_population(engine: DexEngine, adapter, project_dir, live):
         measured.absent,
         measured.deferred,
     )
-    notes = plan_notes + measured.notes + finding_notes
-    return findings, notes, None, measured.offer
+    if evidence is not None:
+        evidence["rows_status"] = verify_mod.row_population_status(
+            checks, measured.counts, measured.absent, measured.deferred
+        )
+    warnings = warning_notes + measured.notes + finding_notes
+    return findings, warnings, informational, None, measured.offer
 
 
 def cmd_verify(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return to_envelope(verify(engine, getattr(args, "objects", None)))
+    return to_envelope(
+        verify(
+            engine,
+            getattr(args, "objects", None),
+            target=getattr(args, "target", None),
+        )
+    )
+
+
+def coverage(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    full: bool = False,
+    mutate: bool = False,
+    max_models: int | None = None,
+    target: str | None = None,
+) -> CoverageResult:
+    """Which project resources the dbt tests reach, from the manifest alone (#1280).
+
+    Free and connectionless on every connector: the manifest comes from a
+    ``dbt parse`` of a throwaway copy of the project (the same parse ``maintain
+    verify`` runs as its compile check), which opens no warehouse connection
+    and writes nothing into the project, so the inventory describes the tree
+    as it stands rather than whatever ``target/manifest.json`` a past run left.
+    A project that does not parse is reported first and suppresses the
+    inventory, as on ``maintain verify``. Where dbt cannot parse at all (dbt or
+    ``profiles.yml`` missing, a declared package not installed), the newest
+    manifest on disk is read instead and a warning dates it.
+
+    ``objects`` is the selector ``maintain verify`` takes: names, repeated,
+    comma- or space-separated, matching models (and their versions), sources
+    (``source.table``), snapshots and seeds. ``full`` lifts every list cap.
+    Reports, never gates: low coverage is not an error in this release.
+
+    ``mutate`` refreshes the strength of the stale and missing models (#1284):
+    ``transform test --mutate`` for each, at most ``max_models`` (25, never more)
+    per run, on the dev ``target``, behind one cost handshake. It is the one
+    path here that opens a connection; without it nothing does.
+    """
+
+    import json
+
+    from ..transform.artifact_runtime import readable_artifact_dir
+    from ..transform.build import missing_packages, shadow_parse
+    from . import coverage as coverage_mod
+
+    project, project_reason = _read_project(engine)
+    if project is not None and project.name != "dbt":
+        project_reason = (
+            f"the '{project.name}' project format declares no dbt tests to inventory"
+        )
+        project = None
+    if mutate and _values_free(engine):
+        from ..values_free import ValuesFreeCode, ValuesFreeError
+
+        # `--mutate` runs `transform test --mutate`, which was never reviewed
+        # for the mode; plain coverage was, and stays allowed.
+        raise ValuesFreeError(
+            ValuesFreeCode.COMMAND_NOT_VALUES_FREE,
+            command="maintain coverage --mutate",
+        )
+    if mutate and max_models is not None:
+        from .coverage_refresh import REFRESH_CAP
+
+        if max_models > REFRESH_CAP:
+            raise ValueError(
+                f"--max-models {max_models} is above the ceiling of {REFRESH_CAP}; "
+                "every model is a mutation run of its own, so the ceiling is what "
+                "keeps one refresh's cost and time predictable. Lower it, and run "
+                "the command again for the next batch"
+            )
+    if project is None:
+        reason = project_reason or "no readable project format found"
+        return CoverageResult(
+            suppressed={"inventory": reason},
+            warnings=[f"maintain coverage could not read the project: {reason}"],
+            schedule=schedule_not_read(reason),
+        )
+    try:
+        project_dir = Path(engine.project_dir())
+    except (ProjectError, RepoRootRequiredError) as exc:
+        reason = f"the dbt project could not be located: {exc}"
+        return CoverageResult(
+            suppressed={"inventory": reason},
+            warnings=[f"maintain coverage could not read the project: {reason}"],
+            schedule=schedule_not_read(reason),
+        )
+
+    warnings: list[str] = []
+    manifest: dict[str, Any] | None = None
+    origin: dict[str, Any] | None = None
+    parse_skipped: str | None = None
+    missing = missing_packages(project_dir)
+    if missing:
+        names = ", ".join(sorted(package.describe() for package in missing))
+        parse_skipped = (
+            f"declared package(s) not installed ({names}); run `dex transform "
+            "deps` to install them"
+        )
+    else:
+        parsed = shadow_parse(project_dir, [], keep_manifest=True)
+        if parsed["available"] and not parsed["success"]:
+            finding, _ = verify_mod.compile_failure(parsed)
+            if finding is not None and _values_free(engine):
+                # dbt's parse error can quote the YAML it failed on, test
+                # arguments included, so the mode keeps the code alone.
+                finding = finding.model_copy(
+                    update={
+                        "detail": "dbt could not parse the project (its message "
+                        "is withheld in values-free mode)",
+                        "data": {},
+                    }
+                )
+            reason = "the project does not compile"
+            return CoverageResult(
+                findings=[finding] if finding is not None else [],
+                suppressed={"inventory": reason},
+                warnings=[
+                    "maintain coverage reported no inventory: the project does "
+                    "not compile, so its manifest cannot be trusted"
+                ],
+                schedule=schedule_not_read(reason),
+            )
+        if parsed["available"]:
+            manifest = parsed.get("manifest")
+            if manifest is None:
+                parse_skipped = "dbt parsed the project but wrote no readable manifest"
+            else:
+                origin = {"source": "parsed"}
+        else:
+            parse_skipped = str(parsed["reason"])
+
+    if manifest is None:
+        path = readable_artifact_dir(project_dir) / "manifest.json"
+        loaded = None
+        if path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            reason = (
+                f"dex could not parse the project ({parse_skipped}) and found no "
+                "manifest.json on disk to read instead"
+            )
+            return CoverageResult(
+                suppressed={"inventory": reason},
+                warnings=[f"maintain coverage reported no inventory: {reason}"],
+                schedule=schedule_not_read(reason),
+            )
+        manifest = loaded
+        generated = (manifest.get("metadata") or {}).get("generated_at")
+        origin = {"source": "artifact"}
+        if generated:
+            origin["generated_at"] = generated
+        warnings.append(
+            f"maintain coverage read the manifest on disk"
+            f"{f' generated at {generated}' if generated else ''}, not a fresh "
+            f"parse ({parse_skipped}): tests added or removed since then are "
+            "not reflected"
+        )
+
+    from . import coverage_declarations, coverage_runs
+
+    notes: list[str] = []
+    # Last run status (#1285): files only. A manifest read from disk is the
+    # one the run wrote, so its tests are attributed against it all the same.
+    run = coverage_runs.last_run(project_dir, manifest)
+    notes.extend(run.notes)
+    warnings.extend(run.warnings)
+    # Recorded mutation results (#1284), from the store: no connection.
+    loader = getattr(engine.store, "load_mutation_records", None)
+    records: dict[str, dict[str, Any]] | None = None
+    if loader is None:
+        notes.append(
+            "no model carries a strength: the configured store keeps no "
+            "mutation records, so `transform test --mutate` results are not "
+            "kept between commands"
+        )
+    else:
+        try:
+            records = loader()
+        except Exception as exc:  # scratch state: a bad read costs the section
+            records = None
+            warnings.append(
+                f"recorded mutation results could not be read "
+                f"({type(exc).__name__}), so no model carries a strength"
+            )
+
+    # What singular tests read (#1282): their Jinja rendered statically, and a
+    # test only a compile can render read from the newest compiled manifest on
+    # disk where it holds that test unchanged. Files only, no connection.
+    referenced, singular_block = _singular_reads(engine, project_dir, manifest, full)
+    selector = model_scope.model_names(objects) if objects else None
+    inventory = coverage_mod.inventory(
+        manifest,
+        selector=selector,
+        full=full,
+        statuses=run.statuses,
+        records=records,
+        referenced=referenced,
+    )
+    refresh: dict[str, Any] | None = None
+    spend = None
+    cost = None
+    if mutate:
+        from . import coverage_refresh
+
+        if records is None or loader is None:
+            raise ValueError(
+                "maintain coverage --mutate has nowhere to keep what it measures: "
+                "the configured store keeps no mutation records"
+            )
+        if origin is not None and origin.get("source") == "artifact":
+            raise ValueError(
+                "maintain coverage --mutate needs a fresh parse of the project, "
+                f"and dex could not parse it ({parse_skipped}); fix that first"
+            )
+        candidates = coverage_refresh.candidates(inventory)
+        refresh, refresh_warnings, spend, cost = coverage_refresh.refresh(
+            engine,
+            manifest,
+            candidates,
+            selector=selector,
+            limit=max_models,
+            target=target,
+        )
+        warnings.extend(refresh_warnings)
+        if refresh["ran"]:
+            # Read again, so each section shows what this run measured.
+            try:
+                records = loader()
+            except Exception as exc:  # scratch state, as above
+                warnings.append(
+                    f"recorded mutation results could not be read back "
+                    f"({type(exc).__name__}) after the refresh"
+                )
+            else:
+                inventory = coverage_mod.inventory(
+                    manifest,
+                    selector=selector,
+                    full=full,
+                    statuses=run.statuses,
+                    records=records,
+                    referenced=referenced,
+                )
+    if records is not None:
+        notes.append(
+            "strength is the recorded `transform test --mutate` score: it counts "
+            "only the defects Dex plants, describes the run at recorded_at, and "
+            "a stale one no longer describes the model's SQL or its tests. "
+            "Re-run `transform test --mutate <model>` to refresh one"
+        )
+    selected_models = {
+        uid for uid in coverage_mod.selected_ids(inventory) if uid.startswith("model.")
+    }
+    native_models, native_notes = _native_declared_models(engine)
+    semantic = _vendor_semantic_layer(engine)
+    vendor = (getattr(engine.config.semantic, "vendor", None) or "dbt").lower()
+    if vendor != "dbt" and semantic is None and not native_models:
+        native_notes.append(
+            f"the {vendor} semantic layer could not be read, so its declarations "
+            "are not listed; `maintain semantic` names what failed"
+        )
+    if semantic is not None:
+        native_notes.extend(semantic.notes)
+    declared = coverage_declarations.declarations(
+        manifest,
+        selected=selected_models,
+        values_free=_values_free(engine),
+        full=full,
+        semantic=semantic,
+        native_models=native_models,
+        selector=selector,
+    )
+    notes.extend(native_notes)
+    elided = dict(inventory.elided)
+    elided["declared_facts"] = declared["elided"]
+    # Which models the schedule reaches (#1755): the repository alone.
+    from .coverage_schedule import schedule_section
+
+    schedule, scheduled, schedule_elided, schedule_notes = schedule_section(
+        engine,
+        (label for label, _name, _tested in inventory.models.values()),
+        scoped=selector is not None,
+        full=full,
+    )
+    summary = inventory.summary
+    if scheduled is not None and summary is not None:
+        summary = {**summary, "models": {**summary["models"], "scheduled": scheduled}}
+    elided["schedule"] = schedule_elided
+    notes.extend(schedule_notes)
+    return CoverageResult(
+        summary=summary,
+        scope=inventory.scope,
+        sections=inventory.sections,
+        schedule=schedule,
+        declarations={
+            "summary": declared["summary"],
+            "facts": declared["facts"],
+            "stale_claims": declared["stale_claims"],
+        },
+        last_run=run.run,
+        excluded=inventory.excluded,
+        elided=elided,
+        manifest=origin,
+        refresh=refresh,
+        singular_tests=singular_block,
+        spend=spend,
+        **({"cost": cost} if cost is not None else {}),
+        notes=[*inventory.notes, *notes, *declared["notes"]],
+        warnings=[*warnings, *inventory.warnings],
+    )
+
+
+def _singular_reads(
+    engine: DexEngine, project_dir: Path, manifest: dict[str, Any], full: bool
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The ``referenced`` tier's reads, or ``(None, None)`` where none ran."""
+
+    import json
+
+    from ..transform.artifact_runtime import readable_artifact_dir
+    from .coverage_singular import singular_reads
+
+    dialect = None
+    with contextlib.suppress(Exception):
+        from ..adapters import get_dialect
+
+        dialect = get_dialect(engine.connector or engine.config.connector)
+    artifact = None
+    path = readable_artifact_dir(project_dir) / "manifest.json"
+    if path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded is not manifest:
+                artifact = loaded
+    try:
+        return singular_reads(manifest, artifact=artifact, dialect=dialect, full=full)
+    except Exception:  # a reader failure costs this tier, never the inventory
+        return None, None
+
+
+def _values_free(engine: DexEngine) -> bool:
+    from ..values_free import ResultMode
+
+    return getattr(engine, "result_mode", None) is ResultMode.VALUES_FREE
+
+
+def cmd_coverage(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    try:
+        result = coverage(
+            engine,
+            getattr(args, "objects", None),
+            full=bool(getattr(args, "full", False)),
+            mutate=bool(getattr(args, "mutate", False)),
+            max_models=getattr(args, "max_models", None),
+            target=getattr(args, "target", None),
+        )
+    except ValueError as exc:
+        return env.error_for(exc)
+    return to_envelope(result)
+
+
+def cmd_incidents(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    from . import incident_sources
+
+    try:
+        result = incident_sources.incidents(
+            engine,
+            getattr(args, "objects", None),
+            invocations=getattr(args, "invocations", None),
+        )
+    except ValueError as exc:
+        return env.error_for(exc)
+    return to_envelope(result)
+
+
+def cmd_diagnose(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    from . import diagnose
+
+    try:
+        result = diagnose.diagnose(
+            engine,
+            getattr(args, "objects", None),
+            invocations=getattr(args, "invocations", None),
+        )
+    except ValueError as exc:
+        return env.error_for(exc)
+    return to_envelope(result)
 
 
 def semantic_drift(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
@@ -950,7 +2524,7 @@ def semantic_drift(engine: DexEngine, objects: list[str] | None = None) -> Drift
     scan rather than throwing away work that cost nothing but is real.
     """
 
-    store = engine.store
+    store = _maintain_store(engine)
     snap = _require_baseline(store)
     current_transform, current_semantic, no_project = _read_layers(engine)
     if no_project is not None:
@@ -977,6 +2551,11 @@ def semantic_drift(engine: DexEngine, objects: list[str] | None = None) -> Drift
         ),
         scope_names,
     )
+    declared, declaration_status, declaration_warnings = _declaration_drift(
+        current_transform, current_semantic, snap, scope_names
+    )
+    free_findings.extend(declared)
+    warnings.extend(declaration_warnings)
     checks = drift_mod.cardinality_plan(
         current_semantic, snap, _semantic_names(scope_names) if scope_names else None
     )
@@ -1015,9 +2594,11 @@ def semantic_drift(engine: DexEngine, objects: list[str] | None = None) -> Drift
         # The free half is complete and real, so it returns as the answer it is,
         # with the scanning half offered on top rather than gating it.
         result = _drift_result(by_axis, snap, store, warnings=warnings)
+        result.declaration_drift = declaration_status
         result.pending_offer = offer
         return result
     result = _drift_result(by_axis, snap, store, warnings=warnings)
+    result.declaration_drift = declaration_status
     return command_args.stamp_spend(result, adapter)
 
 
@@ -1025,7 +2606,12 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     return _drift_envelope(semantic_drift(engine, getattr(args, "objects", None)))
 
 
-def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
+def check(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    include_elementary: bool = False,
+) -> DriftResult:
     """The everyday sweep across every axis.
 
     Two-phase by construction: the free axes (schema, volume, semantic
@@ -1043,22 +2629,28 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     Unscoped, the paid grain/cardinality estimate covers everything the
     baseline knows about; a narrowed run prices and bills only the scoped
     subset, not just the reported findings.
+
+    The Elementary package's relations are left out of the schema, volume and
+    grain axes unless ``include_elementary`` (#1613): taken out of both sides
+    before anything compares, plans or prices them, and named under
+    ``excluded``. The semantic axis reads the full warehouse, since it checks
+    the project's definitions rather than the package's tables.
     """
 
-    store = engine.store
+    store = _maintain_store(engine)
     snap = _require_baseline(store)
     config = engine.config
     scope_names = list(objects or [])
 
-    warnings = _grain_baseline_warnings(snap) + _column_detail_warnings(snap)
+    layer_warnings: list[str] = []
     current_transform, current_semantic, no_project = _read_layers(engine)
     project_available = no_project is None
     if no_project is not None:
-        warnings.append(f"semantic axis skipped (no project: {no_project})")
+        layer_warnings.append(f"semantic axis skipped (no project: {no_project})")
     # All four layers: `check` sweeps every axis, so both the baseline's limits
     # and the current read's bound what it reports. Added before the two returns
     # so the confirmation path carries them as well.
-    warnings.extend(
+    layer_warnings.extend(
         _layer_notes(
             snap.transform_layer,
             snap.semantic_layer,
@@ -1072,15 +2664,44 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     current_datasets = snapshot_mod.warehouse_from_metadata(adapter).datasets
     scope = _resolve_scope(scope_names, current_datasets, snap) if scope_names else None
     names = _semantic_names(scope_names) if scope_names else None
+    # The warehouse axes read both sides less the Elementary package's
+    # relations (#1613); the semantic axis below keeps the full warehouse.
+    left = package_mod.leave_out(
+        engine,
+        [d.identifier for d in current_datasets],
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    checked_datasets = left.datasets(current_datasets)
+    checked = left.snapshot(snap)
+    warnings = _grain_baseline_warnings(checked) + _column_detail_warnings(checked)
+    warnings.extend(layer_warnings)
 
     schema_findings = drift_mod.schema_drift(
-        current_datasets, snap, scope, current_transform
+        checked_datasets, checked, scope, current_transform
+    )
+    declared, declared_notes = _declared_schema_drift(
+        engine, checked_datasets, checked, scope
+    )
+    schema_findings.extend(declared)
+    warnings.extend(declared_notes)
+    # Same as in schema_drift() (#543): a dataset only one side covers is named
+    # beside the block of findings it accounts for.
+    warnings.extend(drift_mod.scope_mismatch_warnings(checked_datasets, checked, scope))
+    warnings.extend(
+        drift_mod.built_relation_warnings(
+            checked_datasets, checked, scope, current_transform
+        )
     )
     # Not scoped by `objects`, same reason as in schema_drift(): a model's
     # identifier is its project name, not a warehouse identifier.
-    schema_findings.extend(drift_mod.transform_drift(current_transform, snap))
-    volume_findings = drift_mod.volume_drift(current_datasets, snap, scope)
-    warnings.extend(drift_mod.uncomparable_volume(current_datasets, snap, scope))
+    schema_findings.extend(drift_mod.transform_drift(current_transform, checked))
+    schema_findings = left.findings(schema_findings)
+    volume_findings = left.findings(
+        drift_mod.volume_drift(checked_datasets, checked, scope)
+    )
+    warnings.extend(drift_mod.uncomparable_volume(checked_datasets, checked, scope))
     semantic_findings = (
         _semantic_scope(
             drift_mod.semantic_free_drift(
@@ -1091,36 +2712,50 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
         if project_available
         else []
     )
+    if project_available:
+        declared, declaration_status, declaration_warnings = _declaration_drift(
+            current_transform, current_semantic, snap, scope_names
+        )
+        semantic_findings.extend(declared)
+        warnings.extend(declaration_warnings)
+    else:
+        declaration_status = {
+            "checked": False,
+            "reason": f"the semantic axis was skipped (no project: {no_project})",
+        }
 
     # Rebuilt rather than carried over from `_read_layers`: that one asks for the
     # baseline tier, and a format narrower than it still declares a grain worth
     # re-verifying here.
     project, _ = _read_project(engine)
     composed_definitions = _composed_definitions(engine, project)
-    plan = drift_mod.grain_plan(adapter, snap, scope, composed_definitions)
+    plan = drift_mod.grain_plan(
+        adapter,
+        checked,
+        scope,
+        composed_definitions,
+        semantic=current_semantic,
+        excluded=left.lowered,
+    )
     # Added before both returns, so a declared grain the survey could not reach
     # is reported whether the scans run or stop at the handshake.
     warnings.extend(plan.notes)
     checks = drift_mod.cardinality_plan(current_semantic, snap, names)
-    scans_needed = bool(
-        plan.key_checks
-        or plan.fanout_pairs
-        or plan.composite_checks
-        or plan.declared_composite_checks
-        or checks
-    )
+    scans_needed = plan.scans() or bool(checks)
+    # The grain probes and the dimension-cardinality counts share each table's
+    # one statement where the adapter can take it (#275), so they share one map
+    # for the estimate and the run alike.
+    batched = drift_mod.batched_probes(adapter, plan, checks)
     offer: ConfirmationRequest | None = None
     if scans_needed and command_args.cost_gate(adapter) is not None:
-        grain_total, grain_per = drift_mod.grain_estimate(adapter, plan)
-        card_total, card_per = drift_mod.cardinality_estimate(adapter, checks)
+        grain_total, grain_per = drift_mod.grain_estimate(adapter, plan, batched)
+        card_total, card_per = drift_mod.cardinality_estimate(adapter, checks, batched)
         per_table = dict(grain_per)
         for identifier, estimate in card_per.items():
             per_table[identifier] = per_table.get(identifier, 0.0) + estimate
         # Only the axes with work planned, so the offer names what the estimate
         # actually buys rather than the pair it usually covers.
-        grain_planned = bool(
-            plan.key_checks or plan.fanout_pairs or plan.composite_checks
-        )
+        grain_planned = plan.scans()
         offered_axes = [
             axis
             for axis, planned in (
@@ -1142,38 +2777,62 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
             ],
         )
 
+    # The orchestration layer (#1736): free, so on both paths.
+    from .orchestration_drift import orchestration_drift
+
+    orchestration = orchestration_drift(engine, snap)
+    if orchestration is not None:
+        warnings.extend(orchestration.warnings)
+
     # Identical warnings on both paths: what bounds the settled answer bounds the
     # free one too, and the unconfirmed call is the one a session opens with.
     warnings = warnings + _baseline_warnings(
-        store, snap, engine.config.profile_freshness_hours
+        store, checked, engine.config.profile_freshness_hours
     )
 
     if offer is not None:
-        drift_mod.annotate_impacts(schema_findings + volume_findings, snap)
+        drift_mod.annotate_impacts(schema_findings + volume_findings, checked)
         by_axis = {
             "schema": drift_mod.rank_findings(schema_findings),
             "volume": drift_mod.rank_findings(volume_findings),
         }
         if project_available:
             by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+        if orchestration is not None:
+            by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
         axis_results = _record_axes(
-            store, snap, connector, {a: (f, scope_names) for a, f in by_axis.items()}
+            store,
+            snap,
+            connector,
+            {a: (f, scope_names) for a, f in by_axis.items()},
+            left=left,
         )
-        result = _drift_result(axis_results, snap, store, warnings=warnings)
+        result = _drift_result(axis_results, checked, store, warnings=warnings)
+        result.declaration_drift = declaration_status
         result.pending_offer = offer
-        return result
+        return _left_out(result, left, "maintain check")
 
-    grain_findings = drift_mod.grain_drift(
-        adapter,
-        plan,
-        timeout_seconds=config.query.timeout_seconds,
-        min_rows=config.maintain.grain_min_rows,
+    probes = drift_mod.run_batched_probes(adapter, batched)
+    planned_notes = len(plan.notes)
+    grain_findings = left.findings(
+        drift_mod.grain_drift(
+            adapter,
+            plan,
+            timeout_seconds=config.query.timeout_seconds,
+            min_rows=config.maintain.grain_min_rows,
+            probes=probes,
+        )
     )
+    # What the run itself could not judge, said after the plan's own notes.
+    warnings.extend(plan.notes[planned_notes:])
     semantic_findings = semantic_findings + _semantic_scope(
-        drift_mod.cardinality_drift(adapter, checks, current_semantic), scope_names
+        drift_mod.cardinality_drift(adapter, checks, current_semantic, probes),
+        scope_names,
     )
 
-    drift_mod.annotate_impacts(schema_findings + volume_findings + grain_findings, snap)
+    drift_mod.annotate_impacts(
+        schema_findings + volume_findings + grain_findings, checked
+    )
     by_axis = {
         "schema": drift_mod.rank_findings(schema_findings),
         "volume": drift_mod.rank_findings(volume_findings),
@@ -1181,15 +2840,28 @@ def check(engine: DexEngine, objects: list[str] | None = None) -> DriftResult:
     }
     if project_available:
         by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+    if orchestration is not None:
+        by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
     axis_results = _record_axes(
-        store, snap, connector, {a: (f, scope_names) for a, f in by_axis.items()}
+        store,
+        snap,
+        connector,
+        {a: (f, scope_names) for a, f in by_axis.items()},
+        left=left,
     )
-    result = _drift_result(axis_results, snap, store, warnings=warnings)
-    return command_args.stamp_spend(result, adapter)
+    result = _drift_result(axis_results, checked, store, warnings=warnings)
+    result.declaration_drift = declaration_status
+    return command_args.stamp_spend(_left_out(result, left, "maintain check"), adapter)
 
 
 def cmd_check(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
-    return _drift_envelope(check(engine, getattr(args, "objects", None)))
+    return _drift_envelope(
+        check(
+            engine,
+            getattr(args, "objects", None),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
 
 
 def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileResult:
@@ -1216,7 +2888,7 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     from ..transform import plans as plans_mod
     from . import reconcile as reconcile_mod
 
-    store = engine.store
+    store = _maintain_store(engine)
     snap = _require_baseline(store)
     report = _stored_drift(store)
     if report is None:
@@ -1241,8 +2913,17 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             for finding in result.findings
         ]
     )
+    # The orchestration layer's findings take their own route (#1736): its
+    # stale entries re-derived into a plan of their own, hand edits advisory.
+    orchestration_findings = [f for f in findings if f.axis == "orchestration"]
+    findings = [f for f in findings if f.axis != "orchestration"]
     if not findings:
-        return ReconcileResult(warnings=warnings)
+        result = ReconcileResult(warnings=warnings)
+        if orchestration_findings:
+            _reconcile_orchestration(
+                engine, snap, orchestration_findings, drift_class, result
+            )
+        return result
 
     # One construction for the whole command, reused for the write tier and the
     # declarations below. Three separate reads is three loads of the same
@@ -1251,6 +2932,10 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     project, no_project = _read_project(engine)
     editable = project if isinstance(project, EditableProject) else None
     view = None
+    # A semantic vendor answers for the schema findings it produced itself,
+    # because only it knows how to take a column out of its own document and
+    # what else goes with it. Everything else takes the project's route.
+    semantic_source, _ = _semantic_schema_source(engine)
     if no_project is not None:
         # Its own sentence rather than the write-tier one below: a format that
         # could not be built declined nothing, and telling someone their format
@@ -1292,7 +2977,22 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         try:
             view = editable.load()
         except (ProjectError, ValueError) as exc:
-            raise ProjectError(f"reconcile edits a project: {exc}") from exc
+            # A repository whose only layer is a semantic one (#912) still has
+            # that layer's own findings to reconcile, through its own route;
+            # only the project's half has nowhere to land.
+            # A semantic vendor with no project beside it is that repository's
+            # one layer: its findings on the other axes (a contradicted key on
+            # grain, say) are advisory there too, never a refusal (#1259). That
+            # holds for a native vendor whose source has no schema channel as
+            # well: the layer is still the repository's one layer, and its
+            # findings still have nowhere to land but a person's edit.
+            if semantic_source is None and not _native_semantic_vendor(engine):
+                raise ProjectError(f"reconcile edits a project: {exc}") from exc
+            warnings.append(
+                f"no transformation project to edit ({exc}), so every proposal "
+                "for it below is advisory; the semantic layer's own findings are "
+                "planned through its own route"
+            )
 
     # Hoisted rather than inlined into the call: this load can now refuse, and a
     # refusal raised from inside an argument list reads as though `build` did it.
@@ -1307,6 +3007,12 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     # Ossie already covers via a declared composite is not suggested as if
     # nothing declared it.
     definitions = _composed_definitions(engine, project)
+    semantic_findings = [
+        f
+        for f in findings
+        if semantic_source is not None and semantic_source.handles_finding(f)
+    ]
+    findings = [f for f in findings if f not in semantic_findings]
     proposals, edits, build_warnings = reconcile_mod.build(
         findings,
         snap,
@@ -1340,7 +3046,7 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             edits,
             project_dir=view.root,
             repo_root=repo_root,
-            store=store,
+            store=cast(Store, store),
             # The format that placed these edits also validates them. Passing it
             # is what keeps the two halves of the check on the same project: the
             # surface each path must land in, and the file each edit is pinned
@@ -1351,7 +3057,661 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         result.diffs = diffs
         result.warnings.extend(plan_warnings)
         result.plan_id = plan.plan_id
+        for p in result.proposals:
+            if p.kind == "mechanical":
+                p.plan_id = plan.plan_id
+    if semantic_findings:
+        _reconcile_semantic(
+            engine, semantic_source, semantic_findings, drift_class, result
+        )
+    if orchestration_findings:
+        _reconcile_orchestration(
+            engine, snap, orchestration_findings, drift_class, result
+        )
     return result
+
+
+def _reconcile_orchestration(
+    engine: DexEngine,
+    snap: snapshot_mod.Snapshot,
+    findings: list[drift_mod.DriftFinding],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> None:
+    """The schedule's stale entries re-derived as a plan of their own (#1736).
+
+    The derivation is read again rather than taken from the report, since a
+    plan is pinned to the file as it is now; it is free (the catalog's
+    partitioning is metadata). Only the entries Dex wrote move: every hand
+    edit is kept as written and proposed as advisory, as is a ``defs.yaml``
+    change, which the derivation does not write.
+    """
+
+    from ..transform.commands import _make_plan
+    from ..transform.plans import EditKind, EditOp, PlanEdit
+    from .orchestration_drift import orchestration_drift
+    from .reconcile import Proposal
+
+    proposals: list[Proposal] = []
+    for finding in findings:
+        if finding.code == "orchestration_stale":
+            action = (
+                f"re-derive the schedule entry for {finding.identifier} from the "
+                "declarations and the catalog"
+            )
+        elif finding.code == "schedule_hand_edited":
+            action = (
+                f"the entry for {finding.identifier} was edited by hand and is kept: "
+                "review it against its derivation; to hand it back to Dex, write "
+                "it as its derivation gives it (the finding names the fields that "
+                "differ), never remove it, which reads as a hand removal"
+            )
+        elif finding.code == "deadline_at_risk" and finding.data.get("proposed_lead"):
+            action = (
+                f"give model {finding.identifier}'s deadline its own lead, "
+                f"{finding.data['proposed_lead']}, so its trigger moves earlier"
+            )
+        elif finding.code == "deadline_at_risk":
+            action = (
+                f"model {finding.identifier}'s deadline cannot be met by moving its "
+                f"trigger: revisit "
+                f"{finding.data.get('declaration') or 'its freshness.deadline'}, "
+                "or make its run faster"
+            )
+        elif finding.code == "deadline_unchecked":
+            action = (
+                f"hold model {finding.identifier}'s deadline to its runs once "
+                "Dagster's run history can be read and holds five or more of them"
+            )
+        else:
+            action = f"review {finding.identifier}, which changed since the snapshot"
+        proposals.append(
+            Proposal(
+                axis=finding.axis,
+                kind="advisory",
+                finding_code=finding.code,
+                identifier=finding.identifier,
+                action=action,
+                finding=finding,
+            )
+        )
+    lead_plan = _reconcile_leads(engine, proposals, drift_class, result)
+    stale = [p for p in proposals if p.finding_code == "orchestration_stale"]
+    drift = orchestration_drift(engine, snap) if stale else None
+    comparison = drift.comparison if drift is not None else None
+    if lead_plan is not None and stale:
+        # The lead plan derives the whole schedule again, and a second plan on
+        # the same file would conflict with it. It reads what Dex wrote from
+        # the plans alone, where this comparison may also read the snapshot,
+        # so a stale entry is linked to it only where it writes that entry as
+        # the comparison re-derives it.
+        repaired = _repaired_by(engine, lead_plan, comparison)
+        for proposal in stale:
+            if proposal.identifier in repaired:
+                proposal.kind = "mechanical"
+                proposal.plan_id = lead_plan
+                proposal.paths = [comparison.path]  # type: ignore[union-attr]
+            else:
+                result.warnings.append(
+                    f"the schedule entry for {proposal.identifier} is stale, and "
+                    f"the deadline-lead plan {lead_plan} edits the schedule too "
+                    "without re-deriving it: apply that plan, then re-run "
+                    "`maintain reconcile orchestration`"
+                )
+        stale = []
+    if stale and (comparison is None or not comparison.stale):
+        result.warnings.append(
+            "the schedule's stale entries were not re-derived: the schedule now "
+            "matches its derivation, or could not be compared; re-run `maintain "
+            "check`"
+        )
+    elif stale and comparison is not None and comparison.text is None:
+        result.warnings.append(
+            f"{comparison.path}: the stale entries were not re-derived, since "
+            f"{comparison.unwritten}"
+        )
+    elif stale and comparison is not None and comparison.text is not None:
+        intent = (
+            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
+        )
+        edit = PlanEdit(
+            path=comparison.path,
+            kind=EditKind.ORCHESTRATION_YML,
+            op=EditOp.UPSERT,
+            new_content=comparison.text,
+        )
+        try:
+            planned = _make_plan(engine, intent, [], orchestration=[edit])
+        except (DexError, ValueError) as exc:
+            result.warnings.append(
+                f"the re-derived schedule was refused, so no plan is stored: {exc}"
+            )
+        else:
+            if planned.plan_id is not None:
+                _pin_compared(engine, planned.plan_id, comparison, result)
+            result.orchestration_plan_id = planned.plan_id
+            result.diffs = [*result.diffs, *planned.diffs]
+            result.warnings.extend(planned.warnings)
+            if planned.plan_id is not None:
+                # What Dex wrote, for the next plan and the next check.
+                try:
+                    store = engine.require_full_store("recording the derived schedule")
+                    stored = store.load_plan(planned.plan_id)
+                    stored.orchestration = {
+                        "schedule": comparison.path,
+                        "derived": comparison.derived,
+                    }
+                    store.save_plan(stored)
+                except Exception as exc:  # the plan stands; its record does not
+                    result.warnings.append(
+                        f"plan {planned.plan_id} was stored, but the derivation it "
+                        f"writes was not recorded on it ({type(exc).__name__}): once "
+                        "applied, the next check compares the schedule against the "
+                        "derivation before it and reads the re-derived entries as "
+                        "hand edits; re-plan the schedule with `transform plan` to "
+                        "record it"
+                    )
+                still = {row["name"] for row in comparison.stale}
+                for proposal in stale:
+                    if proposal.identifier in still:
+                        proposal.kind = "mechanical"
+                        proposal.paths = [comparison.path]
+                        proposal.plan_id = planned.plan_id
+    result.proposals = _mechanical_first([*result.proposals, *proposals])
+
+
+def _pin_compared(
+    engine: DexEngine, plan_id: str, comparison: Any, result: ReconcileResult
+) -> None:
+    """Pin the stored plan's schedule edit to the bytes the comparison read.
+
+    The plan reads the file again when it is stored, and pins what it finds:
+    a file edited between the two reads would be overwritten with a splice of
+    the older bytes. Pinned to the comparison's, apply refuses it instead.
+    """
+
+    try:
+        store = engine.require_full_store("pinning the re-derived schedule")
+        stored = store.load_plan(plan_id)
+        for at, edit in enumerate(stored.edits):
+            if edit.path == comparison.path:
+                if edit.old_content_hash != comparison.sha256:
+                    result.warnings.append(
+                        f"{comparison.path} changed while the reconcile read it: "
+                        f"plan {plan_id} is pinned to the file as compared, so "
+                        "applying it conflicts; re-run `maintain reconcile "
+                        "orchestration`"
+                    )
+                    stored.edits[at] = edit.model_copy(
+                        update={"old_content_hash": comparison.sha256}
+                    )
+                    store.save_plan(stored)
+                return
+    except Exception as exc:  # the plan stands; say it was not pinned
+        result.warnings.append(
+            f"plan {plan_id} could not be pinned to the schedule as compared "
+            f"({type(exc).__name__}); review its diff before applying it"
+        )
+
+
+def _repaired_by(engine: DexEngine, plan_id: str, comparison: Any) -> set[str]:
+    """The stale entries plan ``plan_id`` writes as ``comparison`` re-derives
+    them: their text alike in both files, or absent from both."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+    from ..transform.orchestration_schedule_plan import entry_hash
+
+    if comparison is None or comparison.text is None:
+        return set()
+    try:
+        stored = engine.require_full_store("reading the deadline-lead plan")
+        plan = stored.load_plan(plan_id)
+        written = next(
+            (e.new_content for e in plan.edits if e.path == comparison.path), None
+        )
+        if written is None:
+            return set()
+        planned = {(e.kind, e.name): e.text for e in load_schedule(written).entries}
+        wanted = {
+            (e.kind, e.name): e.text for e in load_schedule(comparison.text).entries
+        }
+    except (DexError, ScheduleFileError, OSError, ValueError):
+        return set()
+    repaired: set[str] = set()
+    for row in comparison.stale:
+        identity = (row["kind"], row["name"])
+        mine, theirs = planned.get(identity), wanted.get(identity)
+        if (mine is None and theirs is None) or (
+            mine is not None
+            and theirs is not None
+            and entry_hash(mine) == entry_hash(theirs)
+        ):
+            repaired.add(row["name"])
+    return repaired
+
+
+def _deadline_cron_of(declared: Any) -> tuple[str, str] | None:
+    """A column declaration's deadline as the derivation writes it: its
+    ``deadline_cron`` and zone, or ``None`` where it declares none that reads."""
+
+    from .. import orchestration_derivation as od
+    from ..semantic_declarations import Freshness
+
+    raw = (declared or {}).get("freshness") if isinstance(declared, Mapping) else None
+    try:
+        freshness = Freshness.model_validate(raw)
+    except Exception:  # an unreadable declaration matches no measured deadline
+        return None
+    if freshness.deadline is None or freshness.timezone is None:
+        return None
+    hour, minute = (int(p) for p in freshness.deadline.split(":"))
+    days = None if not freshness.days else {od._CRON_DAY[day] for day in freshness.days}
+    return f"{minute} {hour} * * {od._days_field(days)}", freshness.timezone
+
+
+def _lead_columns(
+    columns: list[str], stated: Mapping[str, Any], deadline_cron: Any, tz: Any
+) -> list[str]:
+    """Of the columns declaring a deadline, the ones whose deadline is the one
+    the schedule entry measured: the same time of day, zone and days. A single
+    column is held to it too: a deadline declared again since the check names
+    another, and a lead for the old one would be planned on the new one."""
+
+    return [
+        column
+        for column in columns
+        if _deadline_cron_of(stated.get(column)) == (str(deadline_cron), str(tz))
+    ]
+
+
+def _reconcile_leads(
+    engine: DexEngine,
+    proposals: list[Any],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> str | None:
+    """Each proposed lead (#1734) as the deadline's own ``lead``, declared on
+    the model's column through ``transform plan``, which derives the schedule
+    again in the same plan. Never applied; returns the plan's id."""
+
+    from ..semantic_declarations import ColumnDeclaration
+    from ..transform import commands as transform_commands
+    from ..transform.drafting import read_declared
+    from .orchestration_drift import deadline_columns
+
+    wanted = [
+        p
+        for p in proposals
+        if p.finding_code == "deadline_at_risk"
+        and p.finding is not None
+        and p.finding.data.get("proposed_lead")
+    ]
+    if not wanted:
+        return None
+    from ..dbt_project import load as load_project
+    from ..transform.declarations import post_change_files
+
+    try:
+        files = post_change_files(load_project(engine.project_dir()), [])
+    except Exception as exc:  # a project that does not read: nothing to declare on
+        result.warnings.append(
+            f"the proposed deadline leads were not planned: the project does not "
+            f"read ({type(exc).__name__})"
+        )
+        return None
+    declarations: list[dict[str, Any]] = []
+    planned: list[Any] = []
+    for proposal in wanted:
+        data = proposal.finding.data
+        model = proposal.identifier
+        stated = read_declared(files, model).get("columns") or {}
+        declaring = deadline_columns(engine, model)
+        columns = _lead_columns(
+            declaring, stated, data.get("deadline_cron"), data.get("tz")
+        )
+        if len(columns) != 1:
+            changed = len(declaring) == 1 and not columns
+            result.warnings.append(
+                f"model {model}: "
+                + (
+                    "its deadline was declared again since the runs were measured "
+                    "against the schedule entry, so no lead is proposed for it; "
+                    "re-run `maintain check`"
+                    if changed
+                    else "no one column declares the deadline its schedule entry "
+                    "holds, so no lead is proposed for it"
+                )
+            )
+            continue
+        column = columns[0]
+        declared = dict(stated.get(column) or {})
+        declared = {
+            k: v for k, v in declared.items() if k in ColumnDeclaration.model_fields
+        }
+        declared["freshness"] = {
+            **dict(declared.get("freshness") or {}),
+            "lead": data["proposed_lead"],
+        }
+        declarations.append({"model": model, "columns": {column: declared}})
+        planned.append(proposal)
+    if not declarations:
+        return None
+    intent = (
+        f"maintain reconcile {drift_class}: deadline leads"
+        if drift_class
+        else "maintain reconcile: deadline leads"
+    )
+    try:
+        plan = transform_commands.plan(engine, intent, declarations=declarations)
+    except (DexError, ValueError) as exc:
+        result.warnings.append(
+            f"the proposed deadline leads were refused, so no plan is stored: {exc}"
+        )
+        return None
+    result.warnings.extend(plan.warnings)
+    if plan.plan_id is None:
+        return None
+    paths = sorted({str(d["path"]) for d in plan.diffs})
+    # Plans are applied one at a time, each pinned to the files as they were:
+    # two editing one file conflict, so the lead plan is offered only where
+    # the project's own reconcile plan leaves its files alone.
+    taken = sorted(
+        {str(d["path"]) for d in result.diffs if result.plan_id is not None}
+        & set(paths)
+    )
+    if taken:
+        result.warnings.append(
+            f"the deadline-lead plan {plan.plan_id} edits "
+            + ", ".join(taken)
+            + f", which plan {result.plan_id} edits too, so it is not offered: "
+            f"apply {result.plan_id}, then re-run `maintain reconcile "
+            "orchestration` to plan the leads again"
+        )
+        return None
+    result.deadline_plan_id = plan.plan_id
+    result.diffs = [*result.diffs, *plan.diffs]
+    # A lead moves the trigger only where the plan re-derives the entry: one
+    # edited by hand stands, and the declaration alone moves nothing.
+    entries = {
+        str(row.get("model")): row
+        for row in ((plan.orchestration or {}).get("entries") or [])
+        if row.get("model") is not None
+    }
+    for proposal in planned:
+        row = entries.get(proposal.identifier) or {}
+        moved = row.get("status") in ("changed", "added") and row.get(
+            "cron"
+        ) != proposal.finding.data.get("cron")
+        if not moved:
+            why = (
+                "its schedule entry was edited by hand and stands"
+                if row.get("status") == "hand_edit_stands"
+                else "the plan does not move its trigger"
+            )
+            proposal.action += (
+                f"; plan {plan.plan_id} declares the lead, but {why}: write the "
+                "entry's cron by hand, or hand the entry back to Dex"
+            )
+            continue
+        proposal.kind = "mechanical"
+        proposal.plan_id = plan.plan_id
+        proposal.paths = paths
+    return plan.plan_id
+
+
+def _reconcile_semantic(
+    engine: DexEngine,
+    source,
+    findings: list[drift_mod.DriftFinding],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> None:
+    """The vendor's own proposals, its edits planned through its authoring route.
+
+    A plan of its own beside the project's, because the two land in different
+    trees and validate by different rules: a native semantic plan is validated
+    by the vendor's own model before it is stored, exactly as one authored with
+    `semantic <vendor> update` would be. A set the vendor refuses stores
+    nothing, and every proposal behind it becomes the advisory it then is.
+    """
+
+    from ..transform import native_semantic
+
+    try:
+        proposals, edits, warnings = source.schema_reconcile(findings)
+    except (DexError, OSError, ValueError) as exc:
+        result.warnings.append(
+            f"the semantic layer's own schema findings were not reconciled: {exc}"
+        )
+        return
+    result.warnings.extend(warnings)
+    if edits:
+        vendor = native_semantic.configured_vendor(engine)
+        intent = (
+            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
+        )
+        try:
+            planned = native_semantic.semantic_native(
+                engine, vendor, intent, edits, mode="update"
+            )
+        except (DexError, ValueError) as exc:
+            result.warnings.append(
+                f"the {vendor} edits reconcile proposed were refused by the "
+                f"layer's own validation, so no semantic plan is stored: {exc}"
+            )
+            for proposal in proposals:
+                if proposal.kind == "mechanical":
+                    proposal.kind = "advisory"
+                    proposal.paths = []
+        else:
+            result.diffs = [*result.diffs, *planned.diffs]
+            # The plan re-reads the layer, so its notes repeat what the report
+            # already carried; each is said once.
+            result.warnings.extend(
+                w
+                for w in dict.fromkeys([*planned.warnings, *planned.notes])
+                if w not in result.warnings
+            )
+            result.semantic_plan_id = planned.plan_id
+            for proposal in proposals:
+                if proposal.kind == "mechanical":
+                    proposal.plan_id = planned.plan_id
+            _link_covered_advisories(
+                result.proposals, proposals, planned.plan_id, vendor
+            )
+    result.proposals = _mechanical_first([*result.proposals, *proposals])
+
+
+def _link_covered_advisories(
+    advisory_proposals: list[Proposal],
+    semantic_proposals: list[Proposal],
+    plan_id: str,
+    vendor: str,
+) -> None:
+    """Link semantic-axis advisories covered by a validated native semantic plan.
+
+    When the layer's authoring route accepts and validates edits that remove a
+    broken element or relationship, any advisory proposal describing that same
+    dependency is linked to the plan rather than left reading as an independent
+    manual action. Uncovered advisories, including those held back by guards or
+    refused plans, keep their original advice.
+    """
+
+    mechanical_proposals = [p for p in semantic_proposals if p.kind == "mechanical"]
+    if not mechanical_proposals:
+        return
+
+    removed_members: set[tuple[str, str]] = set()
+    removed_relationships: set[tuple[str, str]] = set()
+    file_for_member: dict[tuple[str, str], str] = {}
+    file_for_rel: dict[tuple[str, str], str] = {}
+
+    for p in mechanical_proposals:
+        f = getattr(p, "finding", None)
+        model_file = (
+            p.paths[0]
+            if p.paths
+            else (
+                f.data.get("model_file")
+                if f is not None and isinstance(f.data, dict)
+                else None
+            )
+        )
+        model_name = (
+            (f.data.get("semantic_model") or "").lower()
+            if f is not None and isinstance(f.data, dict)
+            else ""
+        )
+        removal = (
+            f.data.get("removal")
+            if f is not None and isinstance(f.data, dict)
+            else None
+        )
+        if not isinstance(removal, dict):
+            continue
+
+        for m in removal.get("members") or []:
+            if isinstance(m, dict):
+                tbl = (m.get("table") or model_name).lower()
+                mem_name = (m.get("name") or "").lower()
+                if mem_name:
+                    if tbl:
+                        removed_members.add((tbl, mem_name))
+                        if model_file:
+                            file_for_member[(tbl, mem_name)] = model_file
+                    if model_name:
+                        removed_members.add((model_name, mem_name))
+                        if model_file:
+                            file_for_member[(model_name, mem_name)] = model_file
+                    if model_name and tbl and model_name != tbl:
+                        qualified = f"{model_name}.{tbl}"
+                        removed_members.add((qualified, mem_name))
+                        if model_file:
+                            file_for_member[(qualified, mem_name)] = model_file
+                    if not tbl and not model_name:
+                        removed_members.add(("", mem_name))
+                        if model_file:
+                            file_for_member[("", mem_name)] = model_file
+
+        for rel in removal.get("relationships") or []:
+            if isinstance(rel, str):
+                rel_lower = rel.lower()
+                if model_name:
+                    removed_relationships.add((model_name, rel_lower))
+                    if model_file:
+                        file_for_rel[(model_name, rel_lower)] = model_file
+                else:
+                    removed_relationships.add(("", rel_lower))
+                    if model_file:
+                        file_for_rel[("", rel_lower)] = model_file
+
+        for field in removal.get("fields") or []:
+            if isinstance(field, str):
+                f_lower = field.lower()
+                if model_name:
+                    removed_members.add((model_name, f_lower))
+                    if model_file:
+                        file_for_member[(model_name, f_lower)] = model_file
+                else:
+                    removed_members.add(("", f_lower))
+                    if model_file:
+                        file_for_member[("", f_lower)] = model_file
+
+        for meas in removal.get("measures") or []:
+            if isinstance(meas, str):
+                m_lower = meas.lower()
+                if model_name:
+                    removed_members.add((model_name, m_lower))
+                    if model_file:
+                        file_for_member[(model_name, m_lower)] = model_file
+                else:
+                    removed_members.add(("", m_lower))
+                    if model_file:
+                        file_for_member[("", m_lower)] = model_file
+
+        for dim in removal.get("dimensions") or []:
+            if isinstance(dim, str):
+                d_lower = dim.lower()
+                if model_name:
+                    removed_members.add((model_name, d_lower))
+                    if model_file:
+                        file_for_member[(model_name, d_lower)] = model_file
+                else:
+                    removed_members.add(("", d_lower))
+                    if model_file:
+                        file_for_member[("", d_lower)] = model_file
+
+        for join in removal.get("joins") or []:
+            if isinstance(join, str):
+                j_lower = join.lower()
+                if model_name:
+                    removed_relationships.add((model_name, j_lower))
+                    if model_file:
+                        file_for_rel[(model_name, j_lower)] = model_file
+                else:
+                    removed_relationships.add(("", j_lower))
+                    if model_file:
+                        file_for_rel[("", j_lower)] = model_file
+
+    for proposal in advisory_proposals:
+        if proposal.kind != "advisory" or proposal.axis != "semantic":
+            continue
+        f = getattr(proposal, "finding", None)
+        if f is None or not isinstance(f.data, dict):
+            continue
+
+        matched_file: str | None = None
+        if f.code == "dangling_reference":
+            if f.data.get("role") == "key":
+                continue
+            sm = (f.data.get("semantic_model") or "").lower()
+            name = (f.data.get("name") or "").lower()
+            metric = (f.data.get("metric") or "").lower()
+            sm_cands = [sm, sm.rsplit(".", 1)[-1]] if sm else [""]
+            candidates = [name, name.rsplit(".", 1)[-1]] if name else []
+            for s in sm_cands:
+                for cand in candidates:
+                    if (s, cand) in removed_members:
+                        matched_file = file_for_member.get((s, cand))
+                        break
+                if matched_file is not None:
+                    break
+            if matched_file is None and metric:
+                metric_cands = [metric, metric.rsplit(".", 1)[-1]]
+                for s in sm_cands:
+                    for cand in metric_cands:
+                        if (s, cand) in removed_members:
+                            matched_file = file_for_member.get((s, cand))
+                            break
+                    if matched_file is not None:
+                        break
+        elif f.code == "broken_relationship":
+            sm = (f.data.get("semantic_model") or "").lower()
+            rel = (f.data.get("relationship") or "").lower()
+            sm_cands = [sm, sm.rsplit(".", 1)[-1]] if sm else [""]
+            rel_cands = [rel, rel.rsplit(".", 1)[-1]] if rel else []
+            for s in sm_cands:
+                for cand in rel_cands:
+                    if (s, cand) in removed_relationships:
+                        matched_file = file_for_rel.get((s, cand))
+                        break
+                if matched_file is not None:
+                    break
+
+        if matched_file is not None:
+            proposal.plan_id = plan_id
+            if matched_file not in proposal.paths:
+                proposal.paths.append(matched_file)
+            proposal.action = (
+                f"covered by the {vendor} semantic plan ({plan_id}); "
+                f"apply with `transform apply {plan_id}`"
+            )
+
+
+def _mechanical_first(proposals):
+    """Mechanical first, so what has a diff behind it reads before what does not."""
+
+    return sorted(proposals, key=lambda p: p.kind != "mechanical")
 
 
 def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -1363,9 +3723,20 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     if not result.proposals:
         scope = f" for the '{drift_class}' axis" if drift_class else ""
         return to_envelope(result, hints={"hint": f"no drift{scope} to reconcile"})
-    if result.plan_id is not None:
+    plan_ids = [
+        p
+        for p in (
+            result.plan_id,
+            result.semantic_plan_id,
+            result.orchestration_plan_id,
+            result.deadline_plan_id,
+        )
+        if p
+    ]
+    if plan_ids:
+        applies = " and ".join(f"`transform apply {p}`" for p in plan_ids)
         hint = (
-            f"review the diffs, then apply with `transform apply {result.plan_id}` "
+            f"review the diffs, then apply with {applies} "
             "(human edits since detection surface as a conflict, never a silent "
             "overwrite)"
         )
@@ -1378,7 +3749,13 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
 
 
 def _detect_free_axis(
-    engine: DexEngine, axis: str, detector, objects: list[str] | None, noter=None
+    engine: DexEngine,
+    axis: str,
+    detector,
+    objects: list[str] | None,
+    noter=None,
+    *,
+    include_elementary: bool = False,
 ) -> DriftResult:
     """One metadata-only detector: free on every connector, so no handshake.
     The cost stamp still reflects the connector's paradigm for the caller.
@@ -1388,7 +3765,7 @@ def _detect_free_axis(
     one that checked and found nothing, and the two mean opposite things.
     """
 
-    store = engine.store
+    store = _maintain_store(engine)
     snap = _require_baseline(store)
 
     adapter = engine._adapter(f"maintain {axis}")
@@ -1398,19 +3775,50 @@ def _detect_free_axis(
 
     scope_names = list(objects or [])
     scope = _resolve_scope(scope_names, current, snap)
-    findings = detector(current, snap, scope)
-    drift_mod.annotate_impacts(findings, snap)
+    left = package_mod.leave_out(
+        engine,
+        [d.identifier for d in current],
+        snap,
+        scope=scope,
+        include=include_elementary,
+    )
+    current = left.datasets(current)
+    checked = left.snapshot(snap)
+    findings = left.findings(detector(current, checked, scope))
+    drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
-    by_axis = _record_axes(store, snap, connector, {axis: (ranked, scope_names)})
+    by_axis = _record_axes(
+        store, snap, connector, {axis: (ranked, scope_names)}, left=left
+    )
     result = _drift_result(
         by_axis,
-        snap,
+        checked,
         store,
-        warnings=_baseline_warnings(store, snap, engine.config.profile_freshness_hours)
-        + (noter(current, snap, scope) if noter is not None else []),
+        warnings=_baseline_warnings(
+            store, checked, engine.config.profile_freshness_hours
+        )
+        + (noter(current, checked, scope) if noter is not None else []),
     )
     result.cost = cost
+    return _left_out(result, left, f"maintain {axis}")
+
+
+def adapter_identifiers(adapter) -> list[str]:
+    """Every identifier the connection lists, for the Elementary recogniser."""
+
+    return [meta.identifier for meta in adapter.list_objects()]
+
+
+def _left_out(
+    result: DriftResult, left: package_mod.LeftOut, command: str
+) -> DriftResult:
+    """``result`` carrying what the warehouse axes left out (#1613): always the
+    ``excluded`` block, and the note where something was."""
+
+    result.excluded = left.excluded()
+    if left:
+        result.notes.append(left.note(command))
     return result
 
 
@@ -1445,15 +3853,27 @@ def _resolve_scope(
     return drift_mod.resolve_scope(scope_names, identifiers)
 
 
+#: The axes that read the warehouse's relations, and so leave the Elementary
+#: package's out (#1613); the semantic axis reads the project's definitions.
+_WAREHOUSE_AXES = frozenset({"schema", "volume", "grain"})
+
+
 def _record_axes(
     store: MaintainStore,
     snap: snapshot_mod.Snapshot,
     connector: str | None,
     results: dict[str, tuple[list[drift_mod.DriftFinding], list[str]]],
+    *,
+    left: package_mod.LeftOut = package_mod.NOTHING,
 ) -> dict[str, drift_mod.AxisResult]:
     """Merge this run's axes into the stored drift report. Axes merge across runs so
     a focused detector refreshes only itself, but never across baselines:
-    findings measured against an older snapshot are dropped wholesale."""
+    findings measured against an older snapshot are dropped wholesale.
+
+    ``left`` is what this run left out of the warehouse axes (#1613). A warehouse
+    axis it did not run keeps its findings, less those on a left-out relation, so
+    an axis an earlier ``--include-elementary`` run recorded does not hand
+    ``reconcile`` the package's findings after a run that left them out."""
 
     report = _stored_drift(store)
     if report is None or report.snapshot_created_at != snap.created_at:
@@ -1467,6 +3887,11 @@ def _record_axes(
             run_at=run_at, scope=scope_names or None, findings=findings
         )
         report.axes[axis] = current[axis]
+    if left:
+        for axis in _WAREHOUSE_AXES - set(results):
+            kept = report.axes.get(axis)
+            if kept is not None:
+                kept.findings = left.findings(kept.findings)
     store.save_drift(report)
     return current
 
@@ -1643,6 +4068,138 @@ def _final_note(note: str) -> bool:
     return "FINAL" in note and "MergeTree" in note
 
 
+def _version_stems(project_dir: Path, wanted: set[str]) -> set[str]:
+    """The labels of the versions whose file stems ``wanted`` names."""
+
+    from ..dbt_project import DbtProjectError
+    from ..dbt_project import load as load_project
+    from ..model_versions import label_for_stem, version_map
+
+    try:
+        view = load_project(project_dir)
+    except DbtProjectError:
+        return set()
+    vmap = version_map(
+        {path: source.content for path, source in view.files.items()},
+        view.model_paths,
+    )
+    return {
+        label.lower()
+        for name in wanted
+        if (label := label_for_stem(name, vmap)) is not None
+    }
+
+
+def _declaration_drift(
+    current_transform: TransformLayer | None,
+    current_semantic: SemanticLayer | None,
+    snap: snapshot_mod.Snapshot,
+    scope_names: list[str],
+) -> tuple[list[drift_mod.DriftFinding], dict[str, object], list[str]]:
+    """The declaration focus of the semantic axis (#497): its findings, whether
+    it ran, and the warning that says so when it did not.
+
+    Free on every connector: both sides are read from the repository and the
+    snapshot. The status rides the envelope as ``data.declaration_drift``
+    whether or not it ran, because an empty ``findings`` from a baseline that
+    never recorded declarations is not a clean bill, and a caller must be able
+    to tell the two apart without parsing a warning. The warning is left out
+    where there is no transformation project on either side, since there is
+    nothing there that could have been declared.
+
+    A native semantic layer's declarations (#995) are judged beside the
+    project's. With no transformation project on either side, the status is the
+    layer's own, with its ``vendor``. With both, the status is the project's,
+    the layer's rides under ``semantic_layer``, and ``checked`` is true only when
+    both were compared, so neither half reads clean on the other's account.
+    """
+
+    findings = _semantic_scope(
+        drift_mod.declaration_drift(current_transform, snap, current_semantic),
+        scope_names,
+    )
+    status, warnings = _transform_declaration_status(current_transform, snap)
+    native = _native_declaration_status(current_semantic, snap)
+    if native is None:
+        return findings, status, warnings
+    if snap.transform_layer is None and current_transform is None:
+        status, warnings = native, []
+    else:
+        status["semantic_layer"] = native
+        if not native["checked"] and status["checked"]:
+            status["checked"] = False
+            status["reason"] = native["reason"]
+    if not native["checked"]:
+        warnings.append(
+            "declaration drift was not checked for the semantic layer: "
+            f"{native['reason']}"
+            if "semantic_layer" in status
+            else f"declaration drift was not checked: {native['reason']}"
+        )
+    return findings, status, warnings
+
+
+def _transform_declaration_status(
+    current_transform: TransformLayer | None, snap: snapshot_mod.Snapshot
+) -> tuple[dict[str, object], list[str]]:
+    """Whether the transformation project's declarations were compared."""
+
+    checked, reason = drift_mod.declaration_drift_status(current_transform, snap)
+    baseline = snap.transform_layer
+    status: dict[str, object] = {"checked": checked}
+    if checked:
+        if baseline is None or current_transform is None:
+            return status, []
+        status["baseline_declared_models"] = len(baseline.declarations or {})
+        status["declared_models"] = len(current_transform.declarations or {})
+        rekeyed = drift_mod.rekeyed_versioned_declarations(current_transform, snap)
+        if not rekeyed:
+            return status, []
+        status["unchecked_models"] = rekeyed
+        status["unchecked_reason"] = "baseline_predates_versions"
+        return status, [
+            "declaration drift was not checked for "
+            + ", ".join(rekeyed)
+            + ": the baseline keyed each versioned model's declaration by its "
+            "bare name, and declarations are now read per version "
+            "(`<model>.v<N>`); re-run `maintain snapshot --project-only` to "
+            "baseline them per version"
+        ]
+    status["reason"] = reason
+    if baseline is None and current_transform is None:
+        return status, []
+    return status, [f"declaration drift was not checked: {reason}"]
+
+
+def _native_declaration_status(
+    current_semantic: SemanticLayer | None, snap: snapshot_mod.Snapshot
+) -> dict[str, object] | None:
+    """Whether a native semantic layer's declarations were compared, or
+    ``None`` where no native layer holds any on either side."""
+
+    native = drift_mod.native_declaration_drift_status(current_semantic, snap)
+    if native is None:
+        return None
+    checked, reason = native
+    baseline = snap.semantic_layer
+    vendor = (current_semantic.vendor if current_semantic is not None else None) or (
+        baseline.vendor if baseline is not None else None
+    )
+    status: dict[str, object] = {"checked": checked}
+    if vendor:
+        status["vendor"] = vendor
+    if not checked:
+        status["reason"] = reason
+        return status
+    status["baseline_declared_models"] = len(
+        (baseline.declarations if baseline is not None else None) or {}
+    )
+    status["declared_models"] = len(
+        (current_semantic.declarations if current_semantic is not None else None) or {}
+    )
+    return status
+
+
 def _semantic_names(scope_names: list[str]) -> set[str]:
     """Split/lower repeatable, comma-joinable scope arguments into name tokens.
 
@@ -1722,4 +4279,17 @@ def _baseline_warnings(
     warnings.extend(
         _cache_age_warnings(snap, freshness_hours, datetime.now(UTC)),
     )
+    # A baseline pinned by another release was measured by that release's
+    # profiler and fingerprinted by its project reader, so some of what this run
+    # reports as drift may be the engine changing rather than the warehouse
+    # (#731). Not a refusal: the baseline still parses, and the operator decides
+    # whether the current state is the one to re-pin.
+    version_warning = state_version_warning(
+        "the drift baseline",
+        snap.tool_version,
+        "drift reported against it may reflect the engine change as well as the "
+        "warehouse; re-run `maintain snapshot` once the current state is known-good",
+    )
+    if version_warning:
+        warnings.append(version_warning)
     return warnings

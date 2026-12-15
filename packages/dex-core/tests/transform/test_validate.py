@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import yaml
 
 from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 from exmergo_dex_core.transform.validate import (
@@ -42,6 +43,55 @@ def test_find_inlined_secret_walks_nested_outputs():
         "      token: raw-token-value\n"
     )
     assert find_inlined_secret(content) == "token"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{{ env_var("PW") }} still-a-password',
+        'password {{ env_var("X") }}',
+        '{{ env_var("PW") }}{{ env_var("X") }}',
+        "{{ env_var('U') }}hunter2",
+        # A non-empty default is a committed literal that becomes the live
+        # credential whenever the variable is unset.
+        "{{ env_var('UNUSED', 'hunter2') }}",
+        "{{ env_var('PW') | default('hunter2') }}",
+        "{{ env_var('PW') ~ 'x' }}",
+        "{{ env_var('PW') or 'hunter2' }}",
+        "{{ env_var('PW') if false else 'hunter2' }}",
+    ],
+)
+def test_find_inlined_secret_refuses_a_literal_beside_an_env_var(value):
+    content = yaml.safe_dump({"p": {"outputs": {"dev": {"password": value}}}})
+    assert find_inlined_secret(content) == "password"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{{ env_var("PW") }}',
+        "{{ env_var('PW', '') }}",
+        '  {{env_var("PW")}}  ',
+        "{{ env_var('PW') | as_text }}",
+    ],
+)
+def test_find_inlined_secret_allows_exactly_one_env_var_reference(value):
+    content = yaml.safe_dump({"p": {"outputs": {"dev": {"password": value}}}})
+    assert find_inlined_secret(content) is None
+
+
+@pytest.mark.parametrize(
+    "key", ["db_password", "admin_pass", "password_v2", "jwt_token", "api_key"]
+)
+def test_find_inlined_secret_reads_a_credential_name_inside_a_longer_key(key):
+    assert find_inlined_secret(f"o:\n  {key}: hunter2\n") == key
+
+
+@pytest.mark.parametrize(
+    "key", ["private_key_path", "keyfile", "token_uri", "passthrough", "bypass_cache"]
+)
+def test_find_inlined_secret_leaves_locators_and_lookalikes_alone(key):
+    assert find_inlined_secret(f"o:\n  {key}: /some/where\n") is None
 
 
 def test_validate_project_yml_requires_a_name():
@@ -128,6 +178,62 @@ def test_validate_model_sql_drops_jinja_config_header(header: str, gap: str):
 
 
 @pytest.mark.parametrize(
+    "header",
+    [
+        "{{ config(materialized='view') }}",
+        "{{- config(materialized='view') -}}",
+        "{{ config(materialized='view', post_hook=\"select (1)\") }}",
+        "{{ config(tags=['a', 'b'], materialized='view') }}",
+    ],
+    ids=["plain", "whitespace-control", "parens-in-string", "list-argument"],
+)
+def test_validate_model_sql_drops_inline_config_header_on_same_line(header: str):
+    """#1003: Inline config() headers followed by SQL on the same line pass
+    validation.
+    """
+    sql = f"{header} select a from source\n"  # noqa: S608
+    assert validate_edit(_model_sql(sql)) == []
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "/* leading comment */ ",
+        "-- line comment\n",
+        "{# jinja comment #} ",
+    ],
+    ids=["block-comment", "line-comment", "jinja-comment"],
+)
+def test_validate_model_sql_drops_inline_config_with_leading_comments(prefix: str):
+    """#1003: Inline config() with preceding comments passes validation."""
+    sql = f"{prefix}{{{{ config(materialized='view') }}}} select 1 as id\n"
+    assert validate_edit(_model_sql(sql)) == []
+
+
+def test_validate_model_sql_drops_multiple_leading_config_headers():
+    """#1003: Multiple leading config() headers pass validation."""
+    sql = "{{ config(materialized='view') }} {{ config(tags=['a']) }} select 1 as id\n"
+    assert validate_edit(_model_sql(sql)) == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "{{ config(materialized='view') }} drop table accounts;",
+        "{{ config(materialized='view') }} select 1 as a; select 2 as b;",
+        "{{ generate_model() }} select 1 as id",
+    ],
+    ids=["ddl", "multi-statement", "non-config-jinja-prefix"],
+)
+def test_validate_model_sql_refuses_invalid_sql_following_config(sql: str):
+    """#1003: Non-SELECT, multi-statement, or unparseable SQL after config()
+    still refuses.
+    """
+    with pytest.raises(EditValidationError):
+        validate_edit(_model_sql(sql))
+
+
+@pytest.mark.parametrize(
     "comment",
     [
         "-- SELECT is only mentioned in this comment",
@@ -149,3 +255,17 @@ def test_validate_model_sql_warns_when_model_is_entirely_jinja():
     assert validate_edit(_model_sql("{{ generate_model() }}\n")) == [
         "model.sql: model is entirely jinja; SELECT-only check skipped"
     ]
+
+
+def test_invalid_yaml_preserves_path_line_and_column():
+    edit = PlanEdit(
+        path="models/staging/schema.yml",
+        new_content="version: 2\ndescription: Collected signal: more\n",
+        kind=EditKind.SCHEMA_YML,
+    )
+    with pytest.raises(EditValidationError) as exc:
+        validate_edit(edit)
+
+    message = str(exc.value)
+    assert "models/staging/schema.yml: invalid YAML:" in message
+    assert "line 2, column 30" in message
