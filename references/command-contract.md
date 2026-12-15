@@ -1300,7 +1300,9 @@ throwaway copy of the tree it leaves before it is stored (a plan whose every
 edit already matches the tree stores nothing and loads nothing, so its
 result says nothing of the code location): a location that does not load
 refuses the plan, carrying the component's own reason where the component
-refused, naming the file and line with the message withheld where a team's
+refused (Dex's message for the refusal's code, with only identifier-shaped
+parameters filled in, since team code in the same process can print the
+component's line), naming the file and line with the message withheld where a team's
 own file failed, and saying so where `dg` could not start; the
 `[dagster]` extra missing refuses it naming the extra and `--no-parse`, and
 each edge the component's graph and the derivation's disagree on is listed

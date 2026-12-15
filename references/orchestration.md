@@ -734,13 +734,23 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   load read the earlier text, and the plan would pin the later one. The gap
   between the plan's first read and the copy is older than this check.
 - **A load that fails** refuses the plan. Where the component refused, the
-  refusal carries the component's own message (`DexComponentError`), never
-  Dagster's stack trace. Where something else failed (a Python error in a
-  team's own defs file, a `defs.yaml` Dagster refuses), the refusal names the
-  file and the line, and the exception's type or that Dagster's component-file
-  check refused it, and withholds the message, which comes from the team's
-  files and may hold anything. Only the component's own exception line, by its
-  fully qualified class, is read as the component's reason. A location with no Dagster project (no
+  refusal carries the component's own message, never Dagster's stack trace.
+  The component reports a refusal by a stable code: its `DexComponentError`
+  reads `[dex:<code> <key>=<value> ...] <message>`, and the plan shows the
+  message Dex holds for that code, filling in only parameters shaped like
+  identifiers (a target, a model, a line, an attribute path) and showing any
+  other as `<withheld>`. Nothing after the bracket is read. Team code runs in
+  the same `dg` process and can print a line that looks like the component's,
+  so it can at most pick one of Dex's messages, never write one. Free text the
+  component adds for a person reading the exception itself (Dagster's own
+  words on a freshness policy, for example) is said to be withheld. Where
+  something else failed (a Python error in a team's own defs file, a
+  `defs.yaml` Dagster refuses), and where the line names no code Dex defines,
+  the refusal names the file and the line, and the exception's type or that
+  Dagster's component-file check refused it, and withholds the message, which
+  comes from the team's files and may hold anything. Only the component's own
+  exception line, by its fully qualified class, is read as the component's
+  reason. A location with no Dagster project (no
   `pyproject.toml` with `[tool.dg]`, no `dg.toml`) is refused by name. Without
   the `[dagster]` extra the plan is refused, naming the extra and `--no-parse`.
 - **A load that succeeds** leaves the graph the Dex component wrote. It is
