@@ -20,7 +20,7 @@ own loader before it is stored:
    link and nothing written into it reaches anything outside it. Apply writes
    through a link, so an edit is written at every copied path that names the
    edited file (a file link, a folder link, the file itself), and a delete
-   that would leave a link inside the repository naming nothing is refused,
+   that would leave a file link the copy holds naming nothing is refused,
    naming the link (#1839). A top folder that is itself a link out of the
    repository is refused.
 2. **The load.** ``dg check defs --use-active-venv`` in the copy's code
@@ -310,6 +310,13 @@ class _Copier:
         #: The copies made from a file link, which a delete of the file the
         #: link names would leave pointing at nothing.
         self.linked: set[Path] = set()
+        #: Each file link's copy, by the link's own directory entry (its
+        #: folder resolved, its last part not followed): the copies of one
+        #: link reached through folder links share it.
+        self.link_entries: dict[Path, Path] = {}
+        #: Copies a delete of the plan removed, which a later edit's fan-out
+        #: never recreates (apply's unlinked path stays gone).
+        self.gone: set[Path] = set()
         #: Folders dbt writes artifacts into, left out so no manifest an earlier
         #: run wrote reaches the copy: the target path as Dex reads it (an
         #: environment override included), and each folder a manifest of this
@@ -368,7 +375,16 @@ class _Copier:
                 rest = real.relative_to(folder)
                 if not any(_skipped(part) for part in rest.parts):
                     found.add(copied / rest)
-        return found
+        return found - self.gone
+
+    def copies_of_link(self, entry: Path) -> set[Path]:
+        """Every copy of the file link whose directory entry is ``entry``."""
+
+        return {
+            copied
+            for copied, named in self.link_entries.items()
+            if named == entry and copied not in self.gone
+        }
 
     def _copy_link(self, link: Path, target: Path, seen: frozenset[Path]) -> None:
         """A link as what it points at, where that is inside the repository;
@@ -395,6 +411,9 @@ class _Copier:
             shutil.copy2(pointed, target)
             self.files.setdefault(pointed, []).append(target)
             self.linked.add(target)
+            entry = _entry(link)
+            if entry is not None:
+                self.link_entries[target] = entry
 
 
 def _outer_folders(folders: Iterable[str]) -> list[str]:
@@ -427,6 +446,16 @@ def _refuse_linked_folder(repo: Path, folder: str) -> None:
             )
 
 
+def _entry(path: Path) -> Path | None:
+    """``path``'s directory entry: its folder resolved, its last part not
+    followed, so two spellings of one link (one through a folder link) agree."""
+
+    try:
+        return path.parent.resolve() / path.name
+    except (OSError, RuntimeError):
+        return None
+
+
 def _real_target(repo: Path, relative: str) -> Path | None:
     """The file apply's write to ``relative`` (repository-relative) lands
     in, links followed, or ``None`` where it leaves the repository or enters
@@ -449,36 +478,42 @@ def _overlay(
     root: Path,
     relative: str,
     content: str | None,
-    touched: set[str],
+    deleted: set[Path],
 ) -> None:
     """One edit into the copy as apply leaves it. ``relative`` is the edited
-    path from the repository's root; ``touched`` is every path the plan
-    edits, from the same root.
+    path from the repository's root; ``deleted`` is the directory entry of
+    every path the plan deletes.
 
-    An upsert is written at the edited path and at every copied path naming
-    the same file, since apply writes through a link. A delete of a link
-    removes that link alone, as apply unlinks it; a delete of a file removes
-    each copy of it, and is refused where a link inside the repository the
-    plan leaves alone would be left naming nothing, which the copy cannot
-    hold."""
+    An upsert is written at the edited path and at every copied path still
+    naming the same file, since apply writes through a link. A delete of a
+    link removes that link, wherever the copy holds it, as apply unlinks it.
+    A delete of a file removes each copy of it, and is refused where a file
+    link the copy holds, and the plan does not delete, would be left naming
+    nothing, which the copy cannot hold. A path a delete removed is never
+    written again by a later edit's fan-out."""
 
+    # The copy holds no link, so its paths are compared as spelt under root.
+    edited = root / relative
+    if content is None and _is_link(repo / relative):
+        entry = _entry(repo / relative)
+        removed = copier.copies_of_link(entry) if entry is not None else set()
+        for alias in sorted(removed | {edited}):
+            _write_into(root, alias.relative_to(root).as_posix(), None)
+        copier.gone |= removed | {edited}
+        return
     real = _real_target(repo, relative)
     aliases = copier.aliases(real) if real is not None else set()
-    if content is None and _is_link(repo / relative):
-        aliases = set()
-    if content is None and aliases:
+    if content is None:
         dangling = sorted(
-            named
-            for named in (
-                a.relative_to(root).as_posix() for a in aliases & copier.linked
-            )
-            if named not in touched
+            alias.relative_to(root).as_posix()
+            for alias in aliases & copier.linked
+            if copier.link_entries.get(alias) not in deleted
         )
         if dangling:
             raise PlanError(
                 f"deleting '{relative}' would leave "
                 + ("a link" if len(dangling) == 1 else "links")
-                + " in the repository naming nothing ("
+                + " naming nothing ("
                 + ", ".join(dangling)
                 + "), which the copy the load reads cannot hold; delete or "
                 "repoint "
@@ -486,10 +521,10 @@ def _overlay(
                 + " in the same plan"
             )
     _write_into(root, relative, content)
-    for alias in sorted(aliases):
-        named = alias.relative_to(root).as_posix()
-        if named != relative and not (content is None and named in touched):
-            _write_into(root, named, content)
+    for alias in sorted(aliases - {edited}):
+        _write_into(root, alias.relative_to(root).as_posix(), content)
+    if content is None:
+        copier.gone |= aliases | {edited}
 
 
 def _write_into(root: Path, relative: str, content: str | None) -> None:
@@ -569,11 +604,17 @@ def post_plan_copy(
         ] + [
             (PurePosixPath(edit.path).as_posix(), edit) for edit in orchestration_edits
         ]
-        touched = {relative for relative, _ in placed}
+        deleted = {
+            entry
+            for relative, edit in placed
+            if edit.op is EditOp.DELETE
+            for entry in (_entry(repo / relative),)
+            if entry is not None
+        }
         for relative, edit in placed:
             content = None if edit.op is EditOp.DELETE else edit.new_content
             try:
-                _overlay(copier, repo, root, relative, content, touched)
+                _overlay(copier, repo, root, relative, content, deleted)
             except OSError as error:
                 raise PlanError(
                     f"'{edit.path}' could not be written into the copy the "

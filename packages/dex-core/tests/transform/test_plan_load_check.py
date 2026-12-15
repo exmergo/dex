@@ -1851,6 +1851,61 @@ def test_deleting_a_file_under_a_linked_folder_removes_it_from_every_copy(tmp_pa
         assert (models / "own" / "y.sql").is_file()
 
 
+@pytest.mark.parametrize("delete_first", [True, False])
+def test_a_link_the_plan_deletes_is_not_rewritten_by_an_edit_to_its_target(
+    tmp_path, delete_first
+):
+    """Apply unlinks ``alias.sql`` and writes ``base.sql``, in either order:
+    the copy never holds ``alias.sql`` again, and ``other.sql`` still gets
+    the new SQL."""
+
+    root = _linked_models(tmp_path)
+    edits = [_model_edit("alias", None), _model_edit("base", "select 2\n")]
+    if not delete_first:
+        edits.reverse()
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {
+            "base.sql": "select 2\n",
+            "lone.sql": "select 1\n",
+            "other.sql": "select 2\n",
+        }
+
+
+def _link_under_linked_folder(tmp_path: Path) -> Path:
+    """``models/common/alias.sql`` links to ``models/common/base.sql``, and
+    ``models/shared`` links to ``models/common``: the copy holds the one link
+    at two paths."""
+
+    root = tmp_path / "repo"
+    common = root / "dbt" / "models" / "common"
+    common.mkdir(parents=True)
+    (common / "base.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    _link(common / "alias.sql", common / "base.sql")
+    _link_folder(root / "dbt" / "models" / "shared", common)
+    return root
+
+
+def test_deleting_a_link_and_its_target_through_a_folder_link_is_accepted(tmp_path):
+    root = _link_under_linked_folder(tmp_path)
+    edits = [_model_edit("common/alias", None), _model_edit("common/base", None)]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {}
+
+
+def test_deleting_the_target_alone_names_the_link_at_every_path(tmp_path):
+    root = _link_under_linked_folder(tmp_path)
+    edits = [_model_edit("common/base", None)]
+    with (
+        pytest.raises(PlanError) as raised,
+        olc.post_plan_copy(root, root / "dbt", ORCH, edits, []),
+    ):
+        pass
+    assert "dbt/models/common/alias.sql, dbt/models/shared/alias.sql" in str(
+        raised.value
+    )
+
+
 def test_a_plan_deleting_a_linked_model_is_refused_and_not_stored(
     tmp_path, monkeypatch, load
 ):

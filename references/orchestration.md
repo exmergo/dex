@@ -693,11 +693,14 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   written into it reaches outside it. Apply writes through a link, so an
   edit is written at every path in the copy that names the edited file: the
   file itself, each link to it, and the same place under each folder link
-  above it (a new file included). A delete of a link removes that link alone;
-  a delete of a file removes it wherever the copy holds it, and is refused
-  where a link inside the repository the plan leaves alone would be left
+  above it (a new file included). A delete of a link removes that link
+  wherever the copy holds it; a delete of a file removes it wherever the copy
+  holds it, and is refused where a file link the copy holds (one in the dbt
+  project or the code location) that the plan does not delete would be left
   naming nothing, naming each such link, since the copy holds no link to
-  leave dangling: delete or repoint it in the same plan. Files keep their mode, so an
+  leave dangling: delete or repoint it in the same plan. A link elsewhere in
+  the repository is not checked. A path a delete removed stays removed when
+  a later edit of the plan writes the file it named. Files keep their mode, so an
   executable helper stays executable. A dbt project or code location folder
   that is itself a link out of the repository is refused. Where the dbt
   project is the repository's root, the copy is the whole repository less
