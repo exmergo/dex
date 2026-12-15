@@ -1900,9 +1900,14 @@ def test_a_file_deleted_then_rewritten_through_a_folder_link_is_back_everywhere(
             assert (models / folder / "x.sql").read_text("utf-8") == "select 2\n"
 
 
-def test_a_file_deleted_through_a_folder_link_is_gone_everywhere(tmp_path):
+def test_a_file_rewritten_then_deleted_through_a_folder_link_is_gone_everywhere(
+    tmp_path,
+):
+    """The reverse order: apply writes ``shared/x.sql`` then deletes
+    ``common/x.sql``, the same file, so neither path holds it."""
+
     root = _linked_folder(tmp_path)
-    edits = [_model_edit("own/y", "select 2\n"), _model_edit("common/x", None)]
+    edits = [_model_edit("shared/x", "select 2\n"), _model_edit("common/x", None)]
     with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
         models = copy.dbt_dir / "models"
         for folder in ("common", "shared"):
