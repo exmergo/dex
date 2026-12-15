@@ -9,6 +9,7 @@ Where a size cannot be read the test's estimate is unknown, with the reason.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ from exmergo_dex_core import generated_tests as gt
 from exmergo_dex_core.adapters.base import ObjectMeta
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.config import DexConfig
+from exmergo_dex_core.connect import resolve_redshift_connection
 from exmergo_dex_core.envelope import Paradigm
 from exmergo_dex_core.transform import test_cost
 from exmergo_dex_core.transform.declarations import GeneratedRow
@@ -848,16 +850,23 @@ def test_a_serverless_endpoint_is_told_apart_before_connecting(tmp_path, target)
     assert row["cost"]["reason"] == test_cost.METADATA_READ_BILLED
 
 
-def test_a_provisioned_endpoint_is_read(tmp_path):
+def test_a_provisioned_endpoint_is_read(tmp_path, monkeypatch):
+    monkeypatch.delenv("REDSHIFT_HOST", raising=False)
     adapter = _Adapter({"proj.analytics.fct_orders": (1, 4, "table")})
     report = {"tests": [row := _row()]}
+    engine = _engine(
+        "redshift",
+        prod="analytics",
+        host="c.abc.us-east-1.redshift.amazonaws.com",
+        dbname="d",
+    )
+    # The fake adapter can also estimate a cost when no endpoint resolves.
+    _, _, compute = resolve_redshift_connection(
+        engine.config.redshift, os.environ, tmp_path
+    )
+    assert compute and compute["kind"] == "provisioned"
     test_cost.price(
-        _engine(
-            "redshift",
-            prod="analytics",
-            host="c.abc.us-east-1.redshift.amazonaws.com",
-            dbname="d",
-        ),
+        engine,
         report,
         view=_view(tmp_path, _node("fct_orders")),
         adapter_factory=lambda: adapter,
