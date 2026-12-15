@@ -18,6 +18,7 @@ import yaml
 from exmergo_dex_core import DexEngine
 from exmergo_dex_core.maintain import coverage_schedule as cs
 from exmergo_dex_core.orchestration_schedule import load_schedule
+from exmergo_dex_core.results import to_envelope
 
 from ..transform.schedule_helpers import (
     ROME,
@@ -170,6 +171,20 @@ def test_an_ephemeral_model_leaves_the_denominator(
     assert any("not_assets" in note for note in notes)
 
 
+def test_full_lists_every_model_left_out_of_the_denominator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch)
+    labels = ["stg_orders", "fct_orders", "pkg_a", "pkg_b"]
+    monkeypatch.setattr(cs, "MODEL_CAP", 1)
+
+    section, _ratio, _elided, _notes = _section(root, labels)
+    assert section["not_assets"] == {"count": 2, "models": ["pkg_a"]}
+
+    section, _ratio, _elided, _notes = _section(root, labels, full=True)
+    assert section["not_assets"] == {"count": 2, "models": ["pkg_a", "pkg_b"]}
+
+
 def test_a_scoped_selection_counts_only_its_models(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -288,6 +303,8 @@ def test_the_coverage_command_carries_the_section(
     assert scheduled["complete"] is False
     assert result.elided is not None
     assert result.elided["schedule"] == 0
+    envelope = to_envelope(result)
+    assert envelope.data["schedule"] == result.schedule
 
 
 def test_the_coverage_command_says_why_with_orchestration_off(
@@ -307,3 +324,25 @@ def test_the_coverage_command_says_why_with_orchestration_off(
     assert result.schedule["reason_code"] == "orchestration_unconfigured"
     assert result.summary is not None
     assert "scheduled" not in result.summary["models"]
+
+
+def test_coverage_that_stops_before_its_inventory_says_the_schedule_was_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch)
+    # A declared package that is not installed, and no manifest on disk to
+    # read instead: coverage stops before it has an inventory.
+    (root / "analytics" / "packages.yml").write_text(
+        "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.3.0\n",
+        encoding="utf-8",
+    )
+    with DexEngine.from_repo(str(root)) as engine:
+        result = engine.coverage()
+
+    assert "inventory" in result.suppressed, result.suppressed
+    assert result.schedule is not None
+    assert result.schedule["status"] == "not_read"
+    assert result.schedule["reason_code"] == "no_inventory"
+    assert result.schedule["reason"] == result.suppressed["inventory"]
+    assert result.summary is None
+    assert to_envelope(result).data["schedule"]["status"] == "not_read"

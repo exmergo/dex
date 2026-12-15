@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..engine import DexEngine
 
-__all__ = ["MODEL_CAP", "OF", "schedule_section"]
+__all__ = ["MODEL_CAP", "OF", "schedule_not_read", "schedule_section"]
 
 #: Model records listed without ``--full``; orphans come first, so the cap
 #: never hides one behind a scheduled model.
@@ -44,6 +44,13 @@ OF = (
     "enabled project models the schedule can name (ephemeral, package and "
     "disabled models excluded)"
 )
+
+
+def schedule_not_read(reason: str) -> dict[str, Any]:
+    """The section where coverage stopped before it had an inventory to hold
+    the schedule against: ``not_read`` with the same reason, and no ratio."""
+
+    return {"status": "not_read", "reason_code": "no_inventory", "reason": reason}
 
 
 def schedule_section(
@@ -129,7 +136,10 @@ def schedule_section(
         "schedule": path,
         "orphans": len(orphaned),
         "by_trigger": by_trigger,
-        "not_assets": {"count": len(not_assets), "models": not_assets[:MODEL_CAP]},
+        "not_assets": {
+            "count": len(not_assets),
+            "models": not_assets if full else not_assets[:MODEL_CAP],
+        },
         "models": records,
     }
     notes: list[str] = []

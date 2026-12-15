@@ -708,7 +708,8 @@ one coverage number.
   the ratio. Where the file was not read, `status` is `not_read` with a
   `reason_code` (`orchestration_unconfigured`, `no_dbt_project`,
   `no_schedule_file`, `schedule_unreadable`, `schedule_does_not_load`,
-  `graph_unreadable`) and no ratio is given: never a project with nothing to
+  `graph_unreadable`, or `no_inventory` where coverage stopped before its
+  inventory) and no ratio is given: never a project with nothing to
   schedule.
 - **Refresh (`--mutate`).** Runs `transform test --mutate` for each `stale` and
   `missing` model, then reports the sections as they now stand. Models run in

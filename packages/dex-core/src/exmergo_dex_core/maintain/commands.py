@@ -62,6 +62,7 @@ from . import package_relations as package_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
 from . import verify as verify_mod
+from .coverage_schedule import schedule_not_read
 from .results import (
     CoverageResult,
     DriftResult,
@@ -2199,6 +2200,7 @@ def coverage(
         return CoverageResult(
             suppressed={"inventory": reason},
             warnings=[f"maintain coverage could not read the project: {reason}"],
+            schedule=schedule_not_read(reason),
         )
     try:
         project_dir = Path(engine.project_dir())
@@ -2207,6 +2209,7 @@ def coverage(
         return CoverageResult(
             suppressed={"inventory": reason},
             warnings=[f"maintain coverage could not read the project: {reason}"],
+            schedule=schedule_not_read(reason),
         )
 
     warnings: list[str] = []
@@ -2242,6 +2245,7 @@ def coverage(
                     "maintain coverage reported no inventory: the project does "
                     "not compile, so its manifest cannot be trusted"
                 ],
+                schedule=schedule_not_read(reason),
             )
         if parsed["available"]:
             manifest = parsed.get("manifest")
@@ -2266,6 +2270,7 @@ def coverage(
             return CoverageResult(
                 suppressed={"inventory": reason},
                 warnings=[f"maintain coverage reported no inventory: {reason}"],
+                schedule=schedule_not_read(reason),
             )
         manifest = loaded
         generated = (manifest.get("metadata") or {}).get("generated_at")

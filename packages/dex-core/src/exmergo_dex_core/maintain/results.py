@@ -320,6 +320,8 @@ class CoverageResult(Result):
             payload["declarations"] = self.declarations
         if self.singular_tests is not None:
             payload["singular_tests"] = self.singular_tests
+        if self.schedule is not None:
+            payload["schedule"] = self.schedule
         if self.excluded is not None:
             payload["excluded"] = self.excluded
         if self.elided is not None:
