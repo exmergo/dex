@@ -677,8 +677,12 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      the component's dev_build mode on the dev target, in its own
                                      process on an ephemeral instance, and materializes the models
                                      the plan edits and those whose schedule entry it adds or
-                                     changes, narrowed by --select (a --select naming none of them is
-                                     refused). data.completion.orchestration then holds the mode
+                                     changes, narrowed by --select (a --select naming none of them, or
+                                     given where none is in the dev manifest or the early dbt ls
+                                     fails, is refused before any dbt step; the price, the setup and
+                                     the build run on an exact selector of the narrowed nodes; a
+                                     selection that changed by the build is refused).
+                                     data.completion.orchestration then holds the mode
                                      (dev_build, read from each materialization's dex/load_mode), the
                                      run's state, counts, and one record per model (built, skipped,
                                      failed, not_run, not_an_asset, disagrees; the checks passed and

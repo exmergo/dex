@@ -1351,6 +1351,16 @@ has no `dev_build` mode), holds a plain `dagster_dbt.DbtProjectComponent`
 (which runs dbt on its own target) or holds no Dex component. The cost
 preflight then prices the run exactly as it prices a dbt build, with the same
 handshake: an estimate over the ceiling is refused before Dagster is imported.
+The price covers the nodes the run materializes and nothing else: the build's
+own dbt steps (the pricing compile, a stale seed's reload, the compile
+`guards.approved_functions` asks for, and the build) run on an exact selector
+of the narrowed selection (each node pinned by its package, fully qualified
+name and file), never on `--select` as given, so an expensive node `--select`
+names outside the plan neither raises the estimate nor gets set up. Where the
+narrowed selection is empty (no `--select`, and no plan model in the dev
+target's manifest), those steps select nothing, so no model is priced; a
+connector's fixed overhead (a stopped warehouse's resume, a per-query minimum)
+can still be quoted.
 
 **The selection.** The models the plan edits (each model file it writes, by
 its label, `dim_customers.v2` for a version), with each model whose
@@ -1359,15 +1369,28 @@ what it applies (trigger, cron, zone, freshness, probe), with the schedule as
 it stood before the plan: what `transform apply` recorded, else the file on
 disk (an unapplied plan) or git's `HEAD` blob, where either hashes to the
 plan's preimage; where none reads, every model entry the plan's schedule holds
-counts, and a note says so. That set is narrowed to what `dbt ls` lists on the
-dev target for `--select` (the project's own default selection without it),
-read before the build runs any dbt step (deps, a stale seed's reload, the
-compile `guards.approved_functions` asks for). A `--select` that leaves nothing
-of it is refused there, with nothing built, never built as everything; a
-model of the plan outside `--select`, or a node `--select` names outside the
-plan, is left out and said. A plan whose model the dev target's manifest lacks
-(an unapplied plan) selects nothing of it, and says so; the build reads the
-working tree, as every build does.
+counts, and a note says so. What `transform apply` recorded is read only where
+it hashes to the plan's preimage: a hand edit made before a confirmed apply,
+which may already have made one of the plan's changes, is not read as the
+schedule before the plan, and a note says so. That set is narrowed to what
+`dbt ls` lists on the dev target for `--select` (the project's own default
+selection without it), read before the build runs any dbt step (deps, a stale
+seed's reload, the compile `guards.approved_functions` asks for). A `--select`
+that leaves nothing of it is refused there, with nothing built, never built as
+everything, and so is one where none of the plan's models is in the dev
+target's manifest (an unapplied plan). Where that early `dbt ls` cannot run or
+fails and `--select` was given, the build is refused there too, before deps,
+a seed's reload or the compile run: packages declared and not installed are
+named with `transform deps`, and anything else with dbt's first error. A model
+of the plan outside `--select`, or a node `--select` names outside the plan,
+is left out and said. With no `--select`, a plan whose model the dev target's
+manifest lacks selects nothing of it, and says so, and a failed early listing
+leaves the selection to the build's own; the build reads the working tree, as
+every build does. Right before the Dagster load the build lists again, with
+`--select` as given: a selection that changed since the first listing (a tag
+or a path edited in between, or a selected model moved to another file) is
+refused, with nothing materialized, since the
+price and the setup were for the earlier one.
 
 **The load.** Dex parses the project on the dev target into the build's
 artifact directory (the `dbt ls` above), then constructs the code location in
