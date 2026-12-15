@@ -808,8 +808,8 @@ a field, flag, or macro you need is not described here.
   production price of observing sources, with each `unknown` said as unknown.
   A refused load names the file and the line or the component's code: fix that
   and plan again.
-- Build an orchestration plan with `transform build --target dev --verify
-  --for-plan <plan-id>`. It runs through Dagster in `dev_build` mode, and
+- Build an orchestration plan with
+  `transform build --target dev --verify --for-plan <plan-id>`. It runs through Dagster in `dev_build` mode, and
   `data.completion.orchestration` says what Dagster built. `orchestration_not_built`
   or `orchestration_disagrees` under `unverified` is not done.
 - `orchestration.vendor`, `orchestration.instance.url` and `transform

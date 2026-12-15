@@ -18,8 +18,8 @@ or builds on the dev target.
 3. **Read `data.orchestration`** on the plan (below), then relay the entry, the
    divergences and the probe price.
 4. **Apply** with `transform apply <plan-id>`.
-5. **Build on dev through Dagster.** Run `transform build --target dev --verify
-   --for-plan <plan-id>`, then read `data.completion.orchestration`.
+5. **Build on dev through Dagster.** Run
+   `transform build --target dev --verify --for-plan <plan-id>`, then read `data.completion.orchestration`.
 6. **When it breaks**, run `maintain incidents` (Dagster is a source once
    `orchestration.instance.url` is set), `maintain diagnose`, and `maintain
    verify` (the orchestration contract). Their schedule repairs come back here as
