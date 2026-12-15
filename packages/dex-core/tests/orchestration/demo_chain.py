@@ -1,0 +1,1047 @@
+"""The end-to-end chain on ``dex demo`` (#1744), shared by the modules that run it.
+
+One function per step, in the order the chain runs them, and the pieces each
+step reads:
+
+- :func:`network_guard`: a ``sitecustomize`` every Python process the chain
+  starts imports, which records and refuses any socket that is not loopback and
+  any name lookup that is not of an address or ``localhost``. The same guard is
+  installed in the test's own process. With it the environment sets the closed
+  loopback proxy the plan's load check uses, so dagster-dbt's ``dbt --version``
+  reaches no package index, and turns Dagster's and dbt's telemetry off.
+- :func:`demo`: ``dex demo`` with its seeded failing builds left out, the
+  vendor set, the mart's deadline and the derived ``dex_schedule.yml`` removed,
+  and the batch the loader delivered twice set aside.
+- :func:`declare`, :func:`apply` and :func:`build`: steps 1 to 3, through the
+  engine.
+- :class:`Schedule`: step 4's pieces on one Dagster instance kept on disk: the
+  automation conditions evaluated at fixed times and the runs they request, the
+  observation sensor, the scheduled-checks job and the diagnosis sensor.
+- :func:`load_twice`: step 5, the batch delivered again.
+- :func:`read_incidents`: step 7, the instance served and read by ``maintain``.
+- :func:`partitioned_plan` and :func:`one_clock`: step 8's model and its range.
+
+Every "ran" a test asserts is read from what Dagster, dbt or the warehouse did:
+the warehouse's relations, dbt's ``run_results.json``, Dagster's
+materializations, observations and check evaluations. Nothing here imports
+Dagster at module level, so the folder collects without the ``[dagster]``
+extra.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from exmergo_dex_core import DexEngine
+from exmergo_dex_core.cli import main
+from exmergo_dex_core.config import load_config
+from exmergo_dex_core.demo import commands as demo_commands
+from exmergo_dex_core.demo import elementary as seeded
+from exmergo_dex_core.demo.orchestration import DAGSTER_HOME_DIR, PACKAGE
+from exmergo_dex_core.demo.project import (
+    MART_DEADLINE,
+    MART_DEADLINE_COLUMN,
+    MART_MODEL,
+    MART_TIMEZONE,
+    PROJECT_DIR,
+)
+from exmergo_dex_core.transform.commands import BuildFailedError
+from exmergo_dex_core.transform.orchestration_load_check import (
+    CLOSED_PROXY,
+    LOOPBACK,
+)
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+from .fixture import OrchestrationFixture
+from .harness import Materialization, _result, load_definitions
+
+#: The demo's loader table that holds the batch delivered twice, and its model.
+ORDER_ITEMS = "main.order_items"
+STAGED = "stg_order_items"
+#: The dbt test the double load fails.
+UNIQUE = "unique_stg_order_items_order_item_id"
+#: The source the schedule observes.
+SHIPMENTS = "main.shipments"
+#: The models the demo builds.
+MODELS = (
+    "metricflow_time_spine",
+    STAGED,
+    "stg_orders",
+    "stg_shipments",
+    MART_MODEL,
+)
+#: The relation the demo's Dagster runs build into.
+DEPLOY_SCHEMA = "prod"
+#: The schema Dex's dev target builds into on the demo.
+DEV_SCHEMA = "main"
+
+#: Step 1's declarations: the mart's deadline, and a grain on the staged order
+#: items so a Dex check catches a double load.
+DEADLINE = {
+    "model": MART_MODEL,
+    "columns": {
+        MART_DEADLINE_COLUMN: {
+            "role": "time",
+            "freshness": {
+                "deadline": MART_DEADLINE,
+                "timezone": MART_TIMEZONE,
+                "basis": "capture",
+            },
+        }
+    },
+}
+GRAIN = {"model": STAGED, "grain": ["order_item_id"]}
+
+#: Step 8's model: incremental over ``stg_shipments``, with a ``unique_key``
+#: and one flat watermark comparison, as a ``partitions`` declaration needs.
+PARTITIONED_MODEL = "fct_shipments_daily"
+PARTITIONED_SQL = (
+    "{{ config(materialized='incremental', unique_key='shipment_id', "
+    "incremental_strategy='delete+insert') }}\n"
+    "select shipment_id, carrier, parcels, shipped_at, loaded_at\n"
+    "from {{ ref('stg_shipments') }}\n"
+    "{% if is_incremental() %}\n"
+    "where loaded_at > (select max(loaded_at) from {{ this }})\n"
+    "{% endif %}\n"
+)
+
+#: The macro a partitioned run reads its models' relations through (#1740).
+RELATIONS_MACRO = "dex_relations_exist"
+
+#: The process pins a deployment load sets (#1720).
+PINNED = ("DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP")
+
+
+# --- the network guard ----------------------------------------------------------------
+
+#: Where the guard writes, named to every process through the environment.
+GUARD_LOG_ENV = "DEX_TEST_NETWORK_LOG"
+GUARD_STARTED_ENV = "DEX_TEST_NETWORK_STARTED"
+
+#: The guard, as every Python process imports it. It reads where to write at
+#: each attempt, so a child given another log writes there.
+GUARD_SOURCE = """\
+import ipaddress as _ipaddress
+import json as _json
+import os as _os
+import socket as _socket
+import sys as _sys
+
+
+def _dex_note(kind, host, port):
+    path = _os.environ.get("DEX_TEST_NETWORK_LOG")
+    if path:
+        argv = [str(a) for a in (getattr(_sys, "argv", None) or [])][:3]
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(_json.dumps({"kind": kind, "host": str(host), "port": port,
+                                   "pid": _os.getpid(), "argv": argv}) + "\\n")
+
+
+def _dex_loopback(host):
+    if host is None:
+        return True
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    text = str(host).split("%")[0].strip("[]")
+    if text.lower() in ("", "localhost"):
+        return True
+    try:
+        return _ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _dex_address(host):
+    try:
+        _ipaddress.ip_address(str(host).split("%")[0].strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _dex_split(address):
+    if isinstance(address, tuple) and address:
+        return address[0], (address[1] if len(address) > 1 else None)
+    return None, None
+
+
+_dex_connect = _socket.socket.connect
+_dex_connect_ex = _socket.socket.connect_ex
+_dex_sendto = _socket.socket.sendto
+_dex_getaddrinfo = _socket.getaddrinfo
+
+
+def _dex_guarded_connect(self, address):
+    host, port = _dex_split(address)
+    if not _dex_loopback(host):
+        _dex_note("connect", host, port)
+        raise OSError("network refused by the test guard")
+    return _dex_connect(self, address)
+
+
+def _dex_guarded_connect_ex(self, address):
+    host, port = _dex_split(address)
+    if not _dex_loopback(host):
+        _dex_note("connect", host, port)
+        return 13
+    return _dex_connect_ex(self, address)
+
+
+def _dex_guarded_sendto(self, data, *rest):
+    host, port = _dex_split(rest[-1]) if rest else (None, None)
+    if not _dex_loopback(host):
+        _dex_note("sendto", host, port)
+        raise OSError("network refused by the test guard")
+    return _dex_sendto(self, data, *rest)
+
+
+def _dex_guarded_getaddrinfo(host, *rest, **kwargs):
+    if host is not None and not _dex_loopback(host) and not _dex_address(host):
+        _dex_note("lookup", host, rest[0] if rest else kwargs.get("port"))
+        raise _socket.gaierror(
+            _socket.EAI_NONAME, "name lookup refused by the test guard"
+        )
+    return _dex_getaddrinfo(host, *rest, **kwargs)
+
+
+_dex_started = _os.environ.get("DEX_TEST_NETWORK_STARTED")
+if _dex_started:
+    with open(_dex_started, "a", encoding="utf-8") as _out:
+        _out.write(str(_os.getpid()) + "\\n")
+_socket.socket.connect = _dex_guarded_connect
+_socket.socket.connect_ex = _dex_guarded_connect_ex
+_socket.socket.sendto = _dex_guarded_sendto
+_socket.getaddrinfo = _dex_guarded_getaddrinfo
+"""
+
+
+@dataclass
+class Guard:
+    """Where the guard records attempts and the processes it started in."""
+
+    folder: Path
+    log: Path
+    started: Path
+
+    def attempts(self) -> list[dict[str, Any]]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text("utf-8").splitlines()]
+
+    def processes(self) -> list[str]:
+        if not self.started.exists():
+            return []
+        return self.started.read_text("utf-8").split()
+
+
+@contextlib.contextmanager
+def network_guard(folder: Path) -> Iterator[Guard]:
+    """The guard on this process and every Python process it starts, the closed
+    proxy, and telemetry off, for the ``with`` block; all put back after it."""
+
+    folder.mkdir(parents=True, exist_ok=True)
+    guard = Guard(folder, folder / "attempts.jsonl", folder / "started.txt")
+    (folder / "sitecustomize.py").write_text(GUARD_SOURCE, encoding="utf-8")
+    existing = os.environ.get("PYTHONPATH")
+    saved = (
+        socket.socket.connect,
+        socket.socket.connect_ex,
+        socket.socket.sendto,
+        socket.getaddrinfo,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(GUARD_LOG_ENV, str(guard.log))
+        patch.setenv(GUARD_STARTED_ENV, str(guard.started))
+        patch.setenv(
+            "PYTHONPATH",
+            os.pathsep.join([str(folder), *([existing] if existing else [])]),
+        )
+        # The load check's own closed proxy (#1724): a proxy-aware client is
+        # sent to a loopback port nothing listens on, and loopback is not.
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            patch.setenv(name, CLOSED_PROXY)
+            patch.setenv(name.lower(), CLOSED_PROXY)
+        patch.setenv("grpc_proxy", CLOSED_PROXY)
+        for name in ("NO_PROXY", "no_proxy", "no_grpc_proxy"):
+            patch.setenv(name, LOOPBACK)
+        patch.setenv("DO_NOT_TRACK", "1")
+        patch.setenv("DBT_SEND_ANONYMOUS_USAGE_STATS", "False")
+        exec(compile(GUARD_SOURCE, str(folder / "sitecustomize.py"), "exec"), {})  # noqa: S102
+        try:
+            yield guard
+        finally:
+            (
+                socket.socket.connect,
+                socket.socket.connect_ex,
+                socket.socket.sendto,
+                socket.getaddrinfo,
+            ) = saved
+
+
+#: A child that tries the network twice: a connection to a documentation
+#: address (TEST-NET-1, never routed) and a lookup of the index ``dbt
+#: --version`` asks.
+CONTROL_SOURCE = """\
+import socket
+for attempt in (
+    lambda: socket.create_connection(("192.0.2.1", 53), timeout=2),
+    lambda: socket.getaddrinfo("pypi.org", 443),
+):
+    try:
+        attempt()
+        print("reached")
+    except OSError as error:
+        print("refused: " + str(error))
+"""
+
+
+def control(guard: Guard, folder: Path) -> tuple[subprocess.CompletedProcess, list]:
+    """The guard's positive control: a planted child that tries the network,
+    run with its own log so the chain's stays the chain's."""
+
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "planted_child.py"
+    script.write_text(CONTROL_SOURCE, encoding="utf-8")
+    log = folder / "control.jsonl"
+    done = subprocess.run(  # noqa: S603 - this interpreter, a script it wrote
+        [sys.executable, str(script)],
+        env={**os.environ, GUARD_LOG_ENV: str(log)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    attempts = (
+        [json.loads(line) for line in log.read_text("utf-8").splitlines()]
+        if log.exists()
+        else []
+    )
+    return done, attempts
+
+
+# --- the base: dex demo, with what the chain sets up ---------------------------------
+
+
+@dataclass(frozen=True)
+class Demo:
+    """A demo set up for the chain, named as the harness reads a fixture."""
+
+    fixture: OrchestrationFixture
+
+    @property
+    def root(self) -> Path:
+        return self.fixture.root
+
+    @property
+    def dbt_dir(self) -> Path:
+        return self.fixture.dbt_dir
+
+    @property
+    def orchestration_dir(self) -> Path:
+        return self.fixture.orchestration_dir
+
+    @property
+    def schedule(self) -> Path:
+        return self.fixture.schedule
+
+    @property
+    def home(self) -> Path:
+        return self.root / DAGSTER_HOME_DIR
+
+    @property
+    def defs_yaml(self) -> Path:
+        return (
+            self.orchestration_dir
+            / "src"
+            / PACKAGE
+            / "defs"
+            / "analytics"
+            / "defs.yaml"
+        )
+
+    def fresh(self) -> Demo:
+        """The same demo with its config read again."""
+
+        config = load_config(self.root)
+        assert config is not None
+        return Demo(replace_config(self.fixture, config))
+
+
+def replace_config(fixture: OrchestrationFixture, config: Any) -> OrchestrationFixture:
+    return OrchestrationFixture(
+        root=fixture.root, variant=fixture.variant, config=config
+    )
+
+
+def demo(root: Path) -> Demo:
+    """``dex demo`` in ``root``, set up for the chain.
+
+    - Its seeded builds keep only the passing ones, as
+      ``tests/demo/test_project.py`` does for its clean case, so no incident is
+      open before the chain runs one.
+    - ``orchestration.vendor: dagster``, which the demo leaves unset.
+    - The mart's deadline and the derived ``dex_schedule.yml`` removed, so step
+      1's declaration is a change and the plan writes the schedule afresh.
+    - The batch the loader delivered twice set aside.
+    - Shipments landed now. The demo dates its shipments back from the newest
+      seeded build, so with the failing builds left out they end two weeks
+      ago, and the freshness test step 3's build runs on ``stg_shipments``
+      (twelve hours on ``shipped_at``) would fail and skip the mart.
+    """
+
+    root.mkdir(parents=True, exist_ok=True)
+    kept = tuple(run for run in seeded._SCHEDULE if run[2] != "fail")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            demo_commands, "seeded_runs", lambda at: seeded.seeded_runs(at, kept)
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = main(["--repo-root", str(root), "demo"])
+    assert code == 0, out.getvalue()
+    edit_config(root, {"vendor": "dagster"})
+    _strip_deadline(root / PROJECT_DIR)
+    config = load_config(root)
+    assert config is not None
+    made = Demo(OrchestrationFixture(root=root, variant="demo", config=config))
+    made.schedule.unlink()
+    set_aside(made)
+    land(made)
+    return made
+
+
+def edit_config(root: Path, orchestration: Mapping[str, Any]) -> None:
+    """Merge ``orchestration`` into ``.dex/config.yml``'s ``orchestration``."""
+
+    path = root / ".dex" / "config.yml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document.setdefault("orchestration", {}).update(orchestration)
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+def _strip_deadline(dbt_dir: Path) -> None:
+    path = dbt_dir / "models" / "marts" / f"{MART_MODEL}.yml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    (model,) = document["models"]
+    stripped = 0
+    for column in model["columns"]:
+        dex = ((column.get("config") or {}).get("meta") or {}).get("dex") or {}
+        if dex.pop("freshness", None) is not None:
+            stripped += 1
+    assert stripped == 1, "the demo's mart declares no deadline to strip"
+    path.write_text(
+        "version: 2\n\n"
+        + yaml.safe_dump({"models": document["models"]}, sort_keys=False),
+        encoding="utf-8",
+    )
+
+
+def mart_declares_a_deadline(made: Demo) -> bool:
+    path = made.dbt_dir / "models" / "marts" / f"{MART_MODEL}.yml"
+    return "deadline" in path.read_text(encoding="utf-8")
+
+
+def break_location(made: Demo) -> None:
+    """A code location that does not load: ``project`` misspelled in the
+    demo's ``defs.yaml``, the plant upstream's demo test uses."""
+
+    document = yaml.safe_load(made.defs_yaml.read_text(encoding="utf-8"))
+    document["attributes"]["projet"] = document["attributes"].pop("project")
+    made.defs_yaml.write_text(
+        yaml.safe_dump(document, sort_keys=False), encoding="utf-8"
+    )
+
+
+# --- the loader ---------------------------------------------------------------------
+
+
+def execute(made: Demo, *sql: str) -> None:
+    import duckdb
+
+    with duckdb.connect(str(made.fixture.warehouse)) as connection:
+        for statement in sql:
+            connection.execute(statement)
+
+
+def query(made: Demo, sql: str) -> list[tuple[Any, ...]]:
+    import duckdb
+
+    with duckdb.connect(str(made.fixture.warehouse), read_only=True) as connection:
+        return connection.execute(sql).fetchall()
+
+
+def set_aside(made: Demo) -> None:
+    """Set the batch delivered twice aside, so ``order_item_id`` is unique."""
+
+    execute(
+        made,
+        f"create table main._twice as select * from {ORDER_ITEMS} "  # noqa: S608
+        "qualify row_number() over "
+        "(partition by order_item_id order by order_item_id) > 1",
+        f"create or replace table {ORDER_ITEMS} as select * from {ORDER_ITEMS} "  # noqa: S608
+        "qualify row_number() over "
+        "(partition by order_item_id order by order_item_id) = 1",
+    )
+
+
+def load_twice(made: Demo) -> int:
+    """Step 5: the loader delivers the batch again. Returns the rows it added."""
+
+    execute(made, f"insert into {ORDER_ITEMS} by name select * from main._twice")  # noqa: S608
+    ((rows,),) = query(made, "select count(*) from main._twice")
+    return int(rows)
+
+
+def duplicated_keys(made: Demo) -> int:
+    ((count,),) = query(
+        made,
+        f"select count(*) - count(distinct order_item_id) from {ORDER_ITEMS}",  # noqa: S608
+    )
+    return int(count)
+
+
+def land(made: Demo, rows: int = 2) -> None:
+    """New shipments from the loader, captured now: what the observation
+    sensor reads as the source's data arriving."""
+
+    stamp = datetime.now(UTC).replace(tzinfo=None, microsecond=0).isoformat(sep=" ")
+    for n in range(rows):
+        execute(
+            made,
+            f"insert into {SHIPMENTS} (shipment_id, carrier, parcels, shipped_at, "  # noqa: S608
+            f"loaded_at) values ('landed-{time.time_ns()}-{n}', 'north', 1, "
+            f"timestamp '{stamp}', timestamp '{stamp}')",
+        )
+
+
+def relations(made: Demo) -> dict[tuple[str, str], str]:
+    """Every relation in the warehouse, by schema and name, with its type."""
+
+    rows = query(
+        made,
+        "select table_schema, table_name, table_type from information_schema.tables",
+    )
+    return {(str(s), str(n)): str(t) for s, n, t in rows}
+
+
+# --- steps 1 to 3: plan, apply, build through Dagster ---------------------------------
+
+
+def declare(made: Demo, declarations: Sequence[Mapping[str, Any]]) -> Any:
+    """Steps 1 and 2: the declarations planned with the load check on
+    (``no_parse=False``, which every build-through helper turns off)."""
+
+    with DexEngine.from_repo(str(made.root)) as engine:
+        return engine.plan(
+            "declare the mart's deadline and the order items' grain",
+            declarations=list(declarations),
+            no_parse=False,
+        )
+
+
+def stored_plans(made: Demo) -> list[str]:
+    with DexEngine.from_repo(str(made.root)) as engine:
+        return [plan.plan_id for plan in engine.plans().plans]
+
+
+def apply(made: Demo, plan_id: str) -> Any:
+    with DexEngine.from_repo(str(made.root)) as engine:
+        return engine.apply(plan_id)
+
+
+def build(made: Demo, plan_id: str) -> tuple[Any, float]:
+    """Step 3: the dev build of the plan, through Dagster, and when it began.
+    A failed build's result is returned, not raised."""
+
+    began = time.time()
+    with DexEngine.from_repo(str(made.root)) as engine:
+        try:
+            result = engine.build(target="dev", verify=True, for_plan=plan_id)
+        except BuildFailedError as failed:
+            result = failed.result
+    return result, began
+
+
+def run_results_since(made: Demo, began: float) -> list[dict[str, Any]]:
+    """Each ``run_results.json`` dbt wrote under the dbt project since
+    ``began``: what dbt says it was asked to do, and each node's status."""
+
+    found = []
+    for path in made.dbt_dir.rglob("run_results.json"):
+        if path.stat().st_mtime < began:
+            continue
+        document = json.loads(path.read_text(encoding="utf-8"))
+        found.append(
+            {
+                "path": path,
+                "args": document.get("args") or {},
+                "results": {
+                    str(r.get("unique_id")): str(r.get("status"))
+                    for r in document.get("results") or []
+                },
+            }
+        )
+    return found
+
+
+def definitions(made: Demo, *, refresh: bool = True) -> Any:
+    """The demo's definitions, loaded as ``dg dev`` loads them, with what a
+    deployment load pins for its process put back."""
+
+    from dagster_dbt.dbt_manifest import read_manifest_path
+
+    # dagster-dbt caches a manifest by its path for the life of the process,
+    # and the defs state is kept at one path: without this a second load in
+    # one process reads the manifest the first load parsed. `dg dev` loads a
+    # code location in a process of its own.
+    read_manifest_path.cache_clear()
+    before = {name: os.environ.get(name) for name in PINNED}
+    try:
+        return load_definitions(made.fixture, refresh=refresh)
+    finally:
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+# --- step 4: the schedule on one instance ---------------------------------------------
+
+#: Dagster's telemetry off in the instance's own file.
+DAGSTER_YAML = "telemetry:\n  enabled: false\n"
+
+
+def instance_home(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "dagster.yaml").write_text(DAGSTER_YAML, encoding="utf-8")
+    return folder
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """One evaluation of the automation conditions, at a fixed time, and the
+    run it requested, if any."""
+
+    at: datetime
+    requested: tuple[str, ...]
+    run: Materialization | None = None
+
+
+@dataclass
+class Schedule:
+    """Step 4's pieces, each driven as upstream's tests drive it, on one
+    instance: Dagster's daemon is not run, and the ``ScheduleDefinition`` is
+    not ticked."""
+
+    definitions: Any
+    instance: Any
+    automation_cursor: Any = None
+    observe_cursor: str | None = None
+    diagnose_cursor: str | None = None
+
+    def _tick(self, prefix: str, cursor: str | None) -> Any:
+        import dagster as dg
+
+        (sensor,) = (
+            s for s in self.definitions.sensors or () if s.name.startswith(prefix)
+        )
+        result = sensor(
+            dg.build_sensor_context(
+                instance=self.instance, definitions=self.definitions, cursor=cursor
+            )
+        )
+        for event in result.asset_events or ():
+            self.instance.report_runless_asset_event(event)
+        return result
+
+    def observe(self) -> Any:
+        """A tick of the observation sensor, its events stored as the daemon
+        stores them."""
+
+        result = self._tick("dex_observe", self.observe_cursor)
+        self.observe_cursor = result.cursor
+        return result
+
+    def diagnose(self) -> Any:
+        """A tick of the diagnosis sensor, its events stored."""
+
+        result = self._tick("dex_diagnose", self.diagnose_cursor)
+        self.diagnose_cursor = result.cursor
+        return result
+
+    def evaluate(self, at: datetime) -> Evaluation:
+        """The automation conditions evaluated at ``at``, and the run they
+        requested executed on the instance, as the daemon launches it."""
+
+        import dagster as dg
+
+        result = dg.evaluate_automation_conditions(
+            defs=self.definitions,
+            instance=self.instance,
+            evaluation_time=at,
+            cursor=self.automation_cursor,
+        )
+        self.automation_cursor = result.cursor
+        requested = tuple(
+            sorted(
+                key.to_user_string()
+                for key in self.definitions.resolve_all_asset_keys()
+                if result.get_num_requested(key)
+            )
+        )
+        return Evaluation(at=at, requested=requested, run=self.run(requested))
+
+    def run(self, select: Sequence[str]) -> Materialization | None:
+        import dagster as dg
+
+        if not select:
+            return None
+        job = self.definitions.resolve_implicit_global_asset_job_def()
+        return _result(
+            job.execute_in_process(
+                instance=self.instance,
+                asset_selection=[dg.AssetKey.from_user_string(name) for name in select],
+                raise_on_error=False,
+            )
+        )
+
+    def scheduled_checks(self) -> Materialization:
+        """The job the schedule file's ``jobs:`` entry names, by ``run_job``."""
+
+        (name,) = (
+            j.name
+            for j in self.definitions.jobs or ()
+            if j.name.startswith("dex_scheduled_checks")
+        )
+        job = self.definitions.resolve_job_def(name)
+        return _result(
+            job.execute_in_process(instance=self.instance, raise_on_error=False)
+        )
+
+    def stored(self, key: str, metadata: str) -> list[dict[str, Any]]:
+        """The ``metadata`` entries the instance holds on ``key``'s observations."""
+
+        import dagster as dg
+
+        records = self.instance.fetch_observations(
+            dg.AssetKey.from_user_string(key), limit=50
+        ).records
+        return [
+            _value(r.asset_observation.metadata[metadata])
+            for r in records
+            if metadata in r.asset_observation.metadata
+        ]
+
+
+def _value(entry: Any) -> Any:
+    return entry.data if hasattr(entry, "data") else getattr(entry, "value", entry)
+
+
+def entries(result: Any, key: str) -> list[dict[str, Any]]:
+    """The entries one sensor tick wrote under ``key``."""
+
+    return [
+        _value(event.metadata[key])
+        for event in result.asset_events or ()
+        if key in event.metadata
+    ]
+
+
+def day(n: int, hour: int, minute: int = 0) -> datetime:
+    """A fixed evaluation time: day ``n`` of the chain's January, in UTC. The
+    mart's cron is 05:00 in Rome (04:00 UTC in January) and the other models'
+    05:00 UTC, so 03:00 is before every tick and 05:30 after them."""
+
+    return datetime(2026, 1, 5 + n, hour, minute, tzinfo=UTC)
+
+
+# --- step 7: the instance served, read by maintain ------------------------------------
+
+
+@contextlib.contextmanager
+def full_mode() -> Iterator[None]:
+    """The engine in full mode for the ``with`` block, whatever a deployment
+    load pinned, and the pins put back after it."""
+
+    before = {name: os.environ.get(name) for name in PINNED}
+    for name in PINNED:
+        os.environ.pop(name, None)
+    try:
+        yield
+    finally:
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def read_incidents(made: Demo, url: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``maintain incidents`` and ``maintain diagnose`` through the engine,
+    with ``orchestration.instance.url`` naming the served instance."""
+
+    from exmergo_dex_core.results import to_envelope
+
+    edit_config(made.root, {"instance": {"url": url}})
+    with full_mode(), DexEngine.from_repo(str(made.root)) as engine:
+        incidents = to_envelope(engine.incidents()).data
+        diagnosed = to_envelope(engine.diagnose()).data
+    return incidents, diagnosed
+
+
+# --- the chain, steps 1 to 7 ----------------------------------------------------------
+
+
+@dataclass
+class Story:
+    """What each step did, read once by the tests of a module."""
+
+    made: Demo
+    guard: Guard
+    control: tuple[subprocess.CompletedProcess, list[dict[str, Any]]]
+    double_load: bool
+    plan: Any = None
+    build: Any = None
+    build_began: float = 0.0
+    dev_before: dict[tuple[str, str], str] = field(default_factory=dict)
+    dev_after: dict[tuple[str, str], str] = field(default_factory=dict)
+    definitions: Any = None
+    telemetry_enabled: bool | None = None
+    baseline: Any = None
+    landed: Any = None
+    evaluations: dict[str, Evaluation] = field(default_factory=dict)
+    jobs: dict[str, Materialization] = field(default_factory=dict)
+    ticks: dict[str, Any] = field(default_factory=dict)
+    stored_diagnoses: list[dict[str, Any]] = field(default_factory=list)
+    added_rows: int = 0
+    duplicated: dict[str, int] = field(default_factory=dict)
+    url: str | None = None
+    incidents: dict[str, Any] = field(default_factory=dict)
+    diagnosed: dict[str, Any] = field(default_factory=dict)
+    seconds: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def clean(self) -> Materialization:
+        """The run that built the order items before the batch came again."""
+
+        run = self.evaluations["day 0, after the ticks"].run
+        assert run is not None
+        return run
+
+    @property
+    def second(self) -> Materialization:
+        """The next day's run of the order items: with the batch loaded twice,
+        or, in the clean-batch case, still clean."""
+
+        run = self.evaluations["day 1, after the ticks"].run
+        assert run is not None
+        return run
+
+
+@contextlib.contextmanager
+def _timed(story: Story, step: str) -> Iterator[None]:
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        story.seconds[step] = round(time.monotonic() - began, 1)
+
+
+def chain(folder: Path, guard: Guard, *, double_load: bool) -> Story:
+    """Steps 1 to 7 on a fresh demo, under ``guard``. With ``double_load``
+    false the batch is never delivered again: the clean-batch case."""
+
+    from .harness import persistent_instance, serve_instance
+
+    control_run = control(guard, folder / "control")
+    made = demo(folder / "demo")
+    story = Story(made=made, guard=guard, control=control_run, double_load=double_load)
+    with _timed(story, "plan with the load check"):
+        story.plan = declare(made, [DEADLINE, GRAIN])
+    with _timed(story, "apply"):
+        apply(made, story.plan.plan_id)
+    story.dev_before = relations(made)
+    with _timed(story, "build on dev through Dagster"):
+        story.build, story.build_began = build(made, story.plan.plan_id)
+    story.dev_after = relations(made)
+    with _timed(story, "load the definitions"):
+        story.definitions = definitions(made)
+    home = instance_home(folder / "dagster_home")
+    with _timed(story, "run the schedule"), persistent_instance(home) as instance:
+        story.telemetry_enabled = instance.telemetry_enabled
+        schedule = Schedule(story.definitions, instance)
+        story.baseline = schedule.observe()
+        before, after = day(0, 3), day(0, 5, 30)
+        story.evaluations["day 0, before the ticks"] = schedule.evaluate(before)
+        story.evaluations["day 0, after the ticks"] = schedule.evaluate(after)
+        land(made)
+        story.landed = schedule.observe()
+        story.evaluations["day 0, the rows landed"] = schedule.evaluate(day(0, 5, 45))
+        story.evaluations["day 0, the parent built"] = schedule.evaluate(day(0, 6))
+        story.jobs["clean"] = schedule.scheduled_checks()
+        story.ticks["clean"] = schedule.diagnose()
+        story.duplicated["clean"] = duplicated_keys(made)
+        if double_load:
+            story.added_rows = load_twice(made)
+        story.duplicated["second"] = duplicated_keys(made)
+        story.evaluations["day 1, before the ticks"] = schedule.evaluate(day(1, 3))
+        story.evaluations["day 1, after the ticks"] = schedule.evaluate(day(1, 5, 30))
+        story.jobs["second"] = schedule.scheduled_checks()
+        story.ticks["second"] = schedule.diagnose()
+        story.stored_diagnoses = schedule.stored(STAGED, "dex_diagnosis")
+    with _timed(story, "serve and read"), serve_instance(home) as served:
+        story.url = served.url
+        story.incidents, story.diagnosed = read_incidents(made, served.url)
+    return story
+
+
+# --- step 8: a partitioned model of its own -------------------------------------------
+
+#: How close to a UTC midnight step 8's clock is not read: a run that crosses
+#: it sees one more daily partition than the range read before it (#1913).
+MIDNIGHT_MARGIN = timedelta(minutes=20)
+#: How far back step 8's partitions start: past the demo's oldest shipment.
+PARTITION_DAYS = 42
+
+
+def one_clock(margin: timedelta = MIDNIGHT_MARGIN) -> datetime:
+    """The one clock reading step 8's start, range and week are taken from.
+    Read clear of a UTC midnight: within ``margin`` of the next one, it waits
+    until it has passed, so every run that follows starts on the same day."""
+
+    now = datetime.now(UTC)
+    midnight = datetime.combine(
+        now.date() + timedelta(days=1), datetime.min.time(), UTC
+    )
+    if midnight - now < margin:
+        time.sleep((midnight - now).total_seconds() + 5)
+        now = datetime.now(UTC)
+    return now
+
+
+def partitioned_plan(made: Demo, start: str) -> Any:
+    """Step 8's plan: the model, and its declaration with ``partitions``,
+    stored with the load check on."""
+
+    edit = PlanEdit(
+        path=f"models/marts/{PARTITIONED_MODEL}.sql",
+        new_content=PARTITIONED_SQL,
+        kind=EditKind.MODEL_SQL,
+    )
+    declaration = {
+        "model": PARTITIONED_MODEL,
+        "description": "One row per shipment, added a day at a time.",
+        "grain": ["shipment_id"],
+        "columns": {"shipment_id": {"role": "key"}, "loaded_at": {"role": "time"}},
+        "partitions": {"grain": "day", "start": start},
+    }
+    with DexEngine.from_repo(str(made.root)) as engine:
+        return engine.plan(
+            "a partitioned model of shipments",
+            edits=[edit],
+            declarations=[declaration],
+            no_parse=False,
+        )
+
+
+@dataclass
+class PartitionedRun:
+    """One partitioned run, read from Dagster, dbt and the warehouse."""
+
+    first: str
+    last: str
+    result: Any
+    started: list[list[str]]
+    dbt_args: list[dict[str, Any]]
+    relation: str | None
+    rows: int | None
+
+
+@dataclass
+class Partitioned:
+    """Step 8: the plan, the range read from one clock, and the runs."""
+
+    now: datetime
+    start: str
+    plan: Any
+    macro: Any
+    keys: list[str]
+    definitions: Any
+
+    @property
+    def week(self) -> tuple[str, str]:
+        return self.keys[-7], self.keys[-1]
+
+
+def partitioned(made: Demo) -> Partitioned:
+    """Step 8's plan applied and its definitions loaded, with the range and
+    the week read from one clock.
+
+    A plan that writes a model's SQL withholds the ``dex_relations_exist``
+    macro a partitioned run reads its relations through, and its warning names
+    the route: apply it, then ``transform macro dex_relations_exist`` in a plan
+    of its own (#1740). That second plan is applied here too."""
+
+    from .partition_runs import assets_def
+
+    now = one_clock()
+    start = (now.date() - timedelta(days=PARTITION_DAYS)).isoformat()
+    plan = partitioned_plan(made, start)
+    apply(made, plan.plan_id)
+    with DexEngine.from_repo(str(made.root)) as engine:
+        macro = engine.macro(RELATIONS_MACRO)
+    apply(made, macro.plan_id)
+    loaded = definitions(made)
+    definition = assets_def(loaded, PARTITIONED_MODEL).partitions_def
+    keys = list(definition.get_partition_keys(current_time=now))
+    return Partitioned(
+        now=now, start=start, plan=plan, macro=macro, keys=keys, definitions=loaded
+    )
+
+
+def run_partitions(
+    made: Demo, step: Partitioned, first: str, last: str, *, full_refresh: bool | None
+) -> PartitionedRun:
+    """One run of the model over ``first`` to ``last``, every dbt command line
+    it started recorded."""
+
+    from .harness import run_results
+    from .partition_runs import dbt_args_since, record_invocations, run
+
+    before = run_results(made.root)
+    with pytest.MonkeyPatch.context() as patch:
+        started = record_invocations(patch)
+        result = run(
+            step.definitions, PARTITIONED_MODEL, first, last, full_refresh=full_refresh
+        )
+    relation = relations(made).get((DEPLOY_SCHEMA, PARTITIONED_MODEL))
+    rows = None
+    if relation is not None:
+        ((rows,),) = query(
+            made,
+            f"select count(*) from {DEPLOY_SCHEMA}.{PARTITIONED_MODEL}",  # noqa: S608
+        )
+    return PartitionedRun(
+        first=first,
+        last=last,
+        result=result,
+        started=started,
+        dbt_args=dbt_args_since(made.fixture, before),
+        relation=relation,
+        rows=rows,
+    )
