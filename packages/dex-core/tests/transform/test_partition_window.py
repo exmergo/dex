@@ -1851,6 +1851,17 @@ def test_replay_inputs_cover_a_recorded_yaml_only_partitions(tmp_path: Path):
 
     found = _replay_inputs(inputs)
     assert found["fct_events"]["partitioned"] is True
+    # An installed package's model of the same name is not the one declared.
+    manifest = _yaml_manifest()
+    node = manifest["nodes"].pop("model.ev.fct_events")
+    manifest["nodes"]["model.pkg.fct_events"] = {
+        **node,
+        "unique_id": "model.pkg.fct_events",
+        "package_name": "pkg",
+        "original_file_path": "models/pkg_fct_events.sql",
+    }
+    manifest["metadata"] = {"project_name": "ev"}
+    assert _replay_inputs({**inputs, "manifest": manifest}) is None
     assert found["fct_events"]["tests"] == []
     assert _replay_inputs({**inputs, "partitions_changed": []}) is None
 

@@ -9044,6 +9044,7 @@ def _incremental_replay_inputs(
         return None
     refresh = result.summary.get("full_refresh") or {}
     refreshed = set(refresh.get("models") or []) if refresh.get("requested") else set()
+    root_project = (manifest.get("metadata") or {}).get("project_name")
     found: dict[str, dict[str, Any]] = {}
     for unique_id, node in (manifest.get("nodes") or {}).items():
         if not isinstance(node, dict) or node.get("resource_type") != "model":
@@ -9052,7 +9053,10 @@ def _incremental_replay_inputs(
             continue
         path = posix(node.get("original_file_path"))
         label = manifest_node_label(unique_id, node)
-        names = {label, str(node.get("name") or "")}
+        # A YAML change names this project's models: an installed package's
+        # model of the same name is not the one it declared (#1903).
+        own = not root_project or node.get("package_name") in (None, root_project)
+        names = {label, str(node.get("name") or "")} if own else set()
         if not path or not (
             names & partitioned
             or any(
