@@ -474,6 +474,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "orchestration-first-full-refresh-inputs-c": _cut(
         _FIRST_INPUTS, "test_each_group_judges_the_range_on_its_own_definition"
     ),
+    "orchestration-first-full-refresh-inputs-d": _cut(
+        _FIRST_INPUTS, "test_a_model_built_under_the_builds_own_profile_is_read_there"
+    ),
     # Replaying a partition with the window rewrite (#1739): each test builds
     # its own variant and opens with the model's whole-range first full refresh
     # (#1740), so the file is cut by test (166s for one replay alone on a

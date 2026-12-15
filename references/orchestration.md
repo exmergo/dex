@@ -1028,7 +1028,10 @@ builds:
   metadata only, at the database, schema and alias the manifest resolved for
   the model (a custom `generate_schema_name` included), with the adapter's own
   case and quoting rules, the call dbt's own materialization reads the
-  relation by. It passes the `--vars` the run's `dbt build` passes, so a var a
+  relation by. It passes the `--vars`, `--profile`, `--target` and
+  `--profiles-dir` the run's `dbt build` passes (the last of each, as dbt reads
+  them), so it reads the connection and schema the build writes to (a
+  component's `cli_args: [build, --profile, other]` included) and a var a
   project's `generate_schema_name` reads resolves as the build's does, and it
   runs at info log level whatever `DBT_LOG_LEVEL` or `DBT_QUIET` the
   deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST

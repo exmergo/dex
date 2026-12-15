@@ -1091,8 +1091,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 )
 
         def build_args(run_context: dg.AssetExecutionContext) -> list[str]:
-            # The run's own dbt arguments, whose --vars the relation read
-            # passes (#1740), resolved as the run resolves them.
+            # The run's own dbt arguments, whose --vars, --profile, --target
+            # and --profiles-dir the relation read passes (#1740), resolved
+            # as the run resolves them.
             with _set_resolution_context(res_ctx):
                 return self.get_cli_args(run_context)
 

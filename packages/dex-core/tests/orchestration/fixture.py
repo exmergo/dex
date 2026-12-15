@@ -47,6 +47,7 @@ It needs no network and no credentials, by construction:
 | ``partitioned_macro_raises`` | ``partitioned``, the project's macro raising |
 | ``partitioned_macro_chatty`` | ``partitioned``, the project's macro, chatty |
 | ``partitioned_two_groups`` | ``partitioned``, plus an hourly partitioned model |
+| ``partitioned_profile`` | ``partitioned``, built under another profile |
 | ``partitioned_window`` | ``partitioned``, the window rewrite, ``delete+insert`` |
 | ``partitioned_window_append`` | ``partitioned_window`` under ``append`` |
 | ``verified`` | ``scheduled``, plus what Dex verify's checks judge, and the job |
@@ -949,6 +950,32 @@ def _partitioned_pooled(dbt: Files, orchestration: Files) -> None:
     orchestration[path] = _dump(document)
 
 
+#: The ``partitioned_profile`` variant's second profile and its schema (#1740):
+#: the component builds with ``cli_args: [build, --profile, other]``.
+OTHER_PROFILE = "other"
+OTHER_SCHEMA = "other_marts"
+
+
+def _partitioned_profile(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, built under a second profile its ``cli_args`` name,
+    which writes every model into a schema of its own (#1740)."""
+
+    import copy
+
+    _partitioned(dbt, orchestration)
+    profiles = yaml.safe_load(dbt["profiles.yml"])
+    (profile,) = profiles.values()
+    other = copy.deepcopy(profile)
+    for output in other["outputs"].values():
+        output["schema"] = OTHER_SCHEMA
+    profiles[OTHER_PROFILE] = other
+    dbt["profiles.yml"] = _dump(profiles)
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["cli_args"] = ["build", "--profile", OTHER_PROFILE]
+    orchestration[path] = _dump(document)
+
+
 def _partitioned_window(dbt: Files, orchestration: Files) -> None:
     """``partitioned``, with the partition window written into
     ``fct_shipments``' branch by the rewrite a ``partitions`` declaration
@@ -1117,6 +1144,11 @@ VARIANTS: tuple[Variant, ...] = (
         "partitioned_two_groups",
         "partitioned, plus a second model in hourly partitions",
         _partitioned_two_groups,
+    ),
+    Variant(
+        "partitioned_profile",
+        "partitioned, built under a second profile the component's cli_args name",
+        _partitioned_profile,
     ),
     Variant(
         "partitioned_window",

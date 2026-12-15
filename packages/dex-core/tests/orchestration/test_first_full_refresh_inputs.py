@@ -14,6 +14,8 @@ and the warehouse did.
   another case is read as dbt reads it.
 - **Two groups.** An hourly group beside the daily one judges a run's range
   against its own definition.
+- **The build's own profile.** A component building under another profile
+  (``cli_args: [build, --profile, other]``) has the relation read there too.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ from .fixture import (
     CUSTOM_SCHEMA,
     HOURLY_MODEL,
     INCREMENTAL_MODEL,
+    OTHER_PROFILE,
+    OTHER_SCHEMA,
     requires_orchestration,
 )
 from .harness import load_definitions, materialize, row_count
@@ -263,3 +267,30 @@ def test_each_group_judges_the_range_on_its_own_definition(
     day = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
     assert not day.success
     assert "never built" in failure(day)
+
+
+# --- the build's own profile ---------------------------------------------------------
+
+
+def test_a_model_built_under_the_builds_own_profile_is_read_there(
+    loaded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture, definitions = loaded("partitioned_profile")
+    started = record_invocations(monkeypatch)
+    first, last = whole_range(definitions, INCREMENTAL_MODEL)
+
+    refreshed = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    assert refreshed.success, failure(refreshed)
+    # The first full refresh wrote the model under the build's profile only.
+    assert relation_exists(fixture, OTHER_SCHEMA, INCREMENTAL_MODEL)
+    assert not relation_exists(fixture, "main", INCREMENTAL_MODEL)
+
+    started.clear()
+    one = run(definitions, INCREMENTAL_MODEL, last, last)
+    # Read under that profile, the model is built: one partition proceeds.
+    assert one.success, failure(one)
+    assert materialized(one, INCREMENTAL_MODEL) == [last]
+    (read,) = relation_reads(started)
+    assert read[read.index("--profile") + 1] == OTHER_PROFILE
+    (build,) = builds(started)
+    assert "--full-refresh" not in build

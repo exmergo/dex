@@ -420,7 +420,7 @@ def test_the_read_passes_the_builds_vars_and_reads_at_info() -> None:
         full_refresh=False,
         manifest=MANIFEST,
         dbt=dbt,
-        build_vars=["--vars", '{"region": "emea"}'],
+        build_flags=["--vars", '{"region": "emea"}'],
     )
     (call,) = dbt.calls
     assert call[call.index("--vars") + 1] == '{"region": "emea"}'
@@ -429,14 +429,98 @@ def test_the_read_passes_the_builds_vars_and_reads_at_info() -> None:
 
 
 def test_the_builds_last_vars_are_the_ones_passed() -> None:
-    from exmergo_dex_core.dagster.ejected import vars_args
+    from exmergo_dex_core.dagster.ejected import read_args
 
-    assert vars_args(["build", "--vars", "{a: 1}", "--vars", "{b: 2}"]) == [
+    assert read_args(["build", "--vars", "{a: 1}", "--vars", "{b: 2}"]) == [
         "--vars",
         "{b: 2}",
     ]
-    assert vars_args(["build", "--vars={c: 3}"]) == ["--vars", "{c: 3}"]
-    assert vars_args(["build"]) == []
+    assert read_args(["build", "--vars={c: 3}"]) == ["--vars", "{c: 3}"]
+    assert read_args(["build"]) == []
+
+
+def test_the_read_takes_the_builds_connection_flags_and_nothing_build_only() -> None:
+    from exmergo_dex_core.dagster.ejected import read_args
+
+    args = [
+        "build",
+        "--select",
+        "fct_events",
+        "--full-refresh",
+        "--profile",
+        "other",
+        "-t",
+        "dev",
+        "--target=prod",
+        "--profiles-dir",
+        "/etc/dbt",
+        "--vars",
+        "{a: 1}",
+    ]
+    assert read_args(args) == [
+        "--vars",
+        "{a: 1}",
+        "--profile",
+        "other",
+        "--target",
+        "prod",
+        "--profiles-dir",
+        "/etc/dbt",
+    ]
+
+
+@dataclass
+class _DbtByTarget:
+    """dbt whose model exists only in the targets ``built_in``: each
+    ``run-operation`` answers for the ``--target`` it was passed."""
+
+    built_in: frozenset[str]
+    calls: list[list[str]] = field(default_factory=list)
+
+    def cli(self, args, raise_on_error=True):
+        assert raise_on_error is False
+        self.calls.append(list(args))
+        flags = _read_flags(args)
+        target = flags.get("--target", "the profile's default")
+        return _Invocation([_answer({MODEL: target in self.built_in})], True)
+
+
+def _read_flags(args) -> dict[str, str]:
+    from exmergo_dex_core.dagster.ejected import read_args
+
+    found = read_args(list(args))
+    return dict(zip(found[::2], found[1::2], strict=True))
+
+
+def test_a_model_built_only_in_the_builds_target_reads_as_built() -> None:
+    from exmergo_dex_core.dagster.ejected import read_args
+
+    dbt = _DbtByTarget(built_in=frozenset({"prod"}))
+    check_first_build(
+        _context(("2026-03-05", "2026-03-05")),
+        GROUP,
+        full_refresh=False,
+        manifest=MANIFEST,
+        dbt=dbt,
+        build_flags=read_args(["build", "--target", "prod"]),
+    )
+    (call,) = dbt.calls
+    assert call[call.index("--target") + 1] == "prod"
+
+
+def test_a_model_absent_from_the_builds_target_reads_as_never_built() -> None:
+    from exmergo_dex_core.dagster.ejected import read_args
+
+    dbt = _DbtByTarget(built_in=frozenset())
+    with pytest.raises(PartitionedRunRefusedError, match="never built"):
+        check_first_build(
+            _context(("2026-03-05", "2026-03-05")),
+            GROUP,
+            full_refresh=False,
+            manifest=MANIFEST,
+            dbt=dbt,
+            build_flags=read_args(["build", "--target", "prod"]),
+        )
 
 
 def test_a_never_built_version_is_named_by_its_label() -> None:

@@ -977,17 +977,37 @@ def model_label(manifest: Mapping[str, Any], unique_id: str) -> str:
     return f"{name}.v{version}" if version is not None else str(name)
 
 
-def vars_args(args: list[str]) -> list[str]:
-    """The last `--vars` dbt arguments pass, the one dbt reads, as
-    `["--vars", <text>]`, or nothing."""
+#: The flags of a build's arguments the relation read passes too, so it reads
+#: where the build writes (#1740): the vars a `generate_schema_name` may read,
+#: and the profile, target and profiles folder dbt connects with.
+READ_FLAGS = ("--vars", "--profile", "--target", "--profiles-dir")
+#: dbt's short spelling of a flag in :data:`READ_FLAGS`.
+_SHORT_FLAGS = {"-t": "--target"}
 
-    for index in range(len(args) - 1, -1, -1):
-        arg = args[index]
-        if arg == "--vars" and index + 1 < len(args):
-            return ["--vars", args[index + 1]]
-        if arg.startswith("--vars="):
-            return ["--vars", arg[len("--vars=") :]]
-    return []
+
+def read_args(args: list[str]) -> list[str]:
+    """Each flag of :data:`READ_FLAGS` the dbt arguments `args` pass, at its
+    last value (the one dbt reads), as `[flag, value, ...]` in that order;
+    a flag they do not pass is left out."""
+
+    found: dict[str, str] = {}
+    index = 0
+    while index < len(args):
+        name, value = args[index], None
+        if name.startswith("--") and "=" in name:
+            name, value = name.split("=", 1)
+        name = _SHORT_FLAGS.get(name, name)
+        if name in READ_FLAGS:
+            if value is None:
+                if index + 1 >= len(args):
+                    break
+                index += 1
+                value = args[index]
+            found[name] = value
+        index += 1
+    return [
+        part for flag in READ_FLAGS if flag in found for part in (flag, found[flag])
+    ]
 
 
 def _run_config(context: Any) -> Mapping[str, Any]:
@@ -1017,7 +1037,7 @@ def check_first_build(
     full_refresh: bool,
     manifest: Mapping[str, Any],
     dbt: Any,
-    build_vars: list[str] | None = None,
+    build_flags: list[str] | None = None,
 ) -> None:
     """Refuse, before dbt builds, a partitioned run that would build history
     Dagster does not record (#1740).
@@ -1031,10 +1051,11 @@ def check_first_build(
     - the project must define :data:`RELATIONS_MACRO`, which `dbt
       run-operation` runs over the selected models: it reads whether each
       model's relation exists (`adapter.get_relation`, metadata only), with
-      the `--vars` the build passes (`build_vars`) so a var a project's
-      `generate_schema_name` reads resolves as the build's does, at info log
-      level whatever the environment sets; a failure inside it refuses the
-      run;
+      the build's own `--vars`, `--profile`, `--target` and `--profiles-dir`
+      (`build_flags`, :func:`read_args`), so it reads where the build writes
+      and a var a project's `generate_schema_name` reads resolves as the
+      build's does, at info log level whatever the environment sets; a
+      failure inside it refuses the run;
     - a model whose relation does not exist refuses a run without
       `full_refresh`, naming the flag and the whole range: dbt's first run of
       an incremental model loads its whole history, while Dagster would record
@@ -1067,7 +1088,7 @@ def check_first_build(
             RELATIONS_MACRO,
             "--args",
             json.dumps({"unique_ids": models}),
-            *(build_vars or []),
+            *(build_flags or []),
             # The answer is an info log line: read at info, whatever
             # DBT_LOG_LEVEL or DBT_QUIET the deployment sets.
             "--log-format",
@@ -1131,8 +1152,8 @@ def partitioned_dbt_assets(
 
     Each run takes :class:`PartitionedRunConfig` as its run config and passes
     :func:`check_first_build` first, which runs `dbt run-operation` through the
-    resource `dbt()` returns, with the `--vars` of the arguments
-    `build_args(context)` gives the run's `dbt build` (#1740)."""
+    resource `dbt()` returns, with the flags of :func:`read_args` among the
+    arguments `build_args(context)` gives the run's `dbt build` (#1740)."""
 
     from dagster_dbt import dbt_assets
 
@@ -1161,7 +1182,7 @@ def partitioned_dbt_assets(
             full_refresh=config.full_refresh,
             manifest=read,
             dbt=dbt(),
-            build_vars=vars_args(list(build_args(context))) if build_args else None,
+            build_flags=read_args(list(build_args(context))) if build_args else None,
         )
         yield from run(context)
 
