@@ -54,6 +54,36 @@ class IncrementalUnitTest(NamedTuple):
     unique_id: str
     name: str
     select: str
+    #: Which incremental run it pins, read from its ``overrides.vars``
+    #: (#1739): ``window`` where it sets both ``min_date`` and ``max_date``
+    #: (a partition's run), ``watermark`` where it sets neither (a run with no
+    #: partition), ``partial`` where it sets one, which is neither run.
+    kind: str = "watermark"
+
+
+#: The vars a partitioned run passes (#1738), as ``dagster/ejected.py`` names
+#: them.
+WINDOW_VARS = ("min_date", "max_date")
+
+
+def window_kind(unit: dict, inherited: Collection[str] = ()) -> str:
+    """``window``, ``watermark`` or ``partial``: which of a partitioned
+    model's incremental runs this unit test pins (#1739). A var counts as set
+    where the override gives it a value, or where the test leaves it out and
+    the project sets it (``inherited``: dbt keeps a project var a unit test does
+    not override); ``min_date: null`` passes none."""
+
+    overrides = (unit.get("overrides") or {}).get("vars") or {}
+    if not isinstance(overrides, dict):
+        overrides = {}
+    set_vars = {
+        name
+        for name in WINDOW_VARS
+        if (overrides[name] is not None if name in overrides else name in inherited)
+    }
+    if set_vars == set(WINDOW_VARS):
+        return "window"
+    return "partial" if set_vars else "watermark"
 
 
 def covers(unit: dict, node: dict) -> bool:
@@ -69,7 +99,9 @@ def covers(unit: dict, node: dict) -> bool:
     return node.get("version") is None and unit.get("model") == node.get("name")
 
 
-def incremental_unit_tests(manifest: dict, node: dict) -> list[IncrementalUnitTest]:
+def incremental_unit_tests(
+    manifest: dict, node: dict, inherited: Collection[str] = ()
+) -> list[IncrementalUnitTest]:
     """The unit tests on this model that run its ``is_incremental()`` branch.
 
     dbt runs the branch in a unit test only where the test overrides the
@@ -92,6 +124,7 @@ def incremental_unit_tests(manifest: dict, node: dict) -> list[IncrementalUnitTe
                 unique_id=unique_id,
                 name=unit["name"] if version is None else f"{unit['name']}_v{version}",
                 select=unit["name"],
+                kind=window_kind(unit, inherited),
             )
         )
     return sorted(found, key=lambda test: test.name)

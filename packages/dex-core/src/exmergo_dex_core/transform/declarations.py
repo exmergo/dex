@@ -627,6 +627,7 @@ def apply_declarations(
     monitors: Any = None,
     monitor_rows: list[dict[str, Any]] | None = None,
     monitor_domains: Any = None,
+    window_targets: list[tuple[str, str, str, str]] | None = None,
 ) -> tuple[list[PlanEdit], list[str]]:
     """Validate ``declarations`` and render them into the plan's edits.
 
@@ -642,6 +643,9 @@ def apply_declarations(
     ``monitors`` and ``monitor_rows`` are the vendor monitors' gate and rows
     (#1482; see :func:`render`); a gate that stays closed adds one warning.
     ``monitor_domains`` reads the dimension columns' domains (#1484).
+    ``window_targets`` collects ``(model, label, SQL path, time column)`` for
+    each file a declaration's own ``partitions`` governs, which
+    :mod:`.partition_window` writes the window into (#1739).
     """
 
     files = post_change_files(view, edits)
@@ -659,7 +663,14 @@ def apply_declarations(
     warnings: list[str] = []
     for declaration in declarations:
         warnings.extend(
-            _check(declaration, files, view, cache=cache, pii_overrides=pii_overrides)
+            _check(
+                declaration,
+                files,
+                view,
+                cache=cache,
+                pii_overrides=pii_overrides,
+                window_targets=window_targets,
+            )
         )
 
     flagged_tests: list[bool] = []
@@ -811,6 +822,7 @@ def _check(
     *,
     cache: Any,
     pii_overrides: Any,
+    window_targets: list[tuple[str, str, str, str]] | None = None,
 ) -> list[str]:
     model = declaration.model
     warnings: list[str] = []
@@ -919,7 +931,15 @@ def _check(
 
     partitions = declaration.partitions or _retained_partitions(files, model)
     if partitions is not None:
-        _check_partitions(declaration, partitions, files, sql_path, produced)
+        governed = _check_partitions(
+            declaration, partitions, files, sql_path, produced, cache, warnings
+        )
+        if declaration.partitions is not None and window_targets is not None:
+            # Only a partitions this declaration states is written into the
+            # SQL; one the YAML already holds is left as it is (#1739).
+            window_targets.extend(
+                (model, label, path, column) for label, path, column in governed
+            )
 
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
@@ -933,14 +953,21 @@ def _check_partitions(
     files: Mapping[str, str],
     sql_path: str,
     produced: set[str] | None,
-) -> None:
+    cache: Any = None,
+    warnings: list[str] | None = None,
+) -> list[tuple[str, str, str]]:
     """Refuse a ``partitions`` (#1738) an orchestrator could not build: on a
     model dbt does not materialize ``incremental`` (a table or a view rebuilds
     whole, so a window of partitions would replace it with that window), or
     with no ``role: time`` column to cut the window on, or with several and
     none named, or cut on a column the model does not output. Read as the plan
     leaves the files: the declaration's own ``partitions``, else the one the
-    model's YAML already states, against the roles the declaration leaves."""
+    model's YAML already states, against the roles the declaration leaves.
+    An hour grain on a column whose type is known to be a date is refused too
+    (#1739): an hour's window compared with a date selects no row. Where the
+    type cannot be read, ``warnings`` says so.
+
+    Returns ``(label, SQL path, time column)`` for each file it governs."""
 
     from .materialization import materialized
 
@@ -957,6 +984,7 @@ def _check_partitions(
                 "or drop `partitions`)"
             )
     versioned = not (len(targets) == 1 and targets[0][0] == model)
+    governed: list[tuple[str, str, str]] = []
     for label, path in targets:
         # A version's own columns replace the shared ones, so each version is
         # held to its own time roles and its own SELECT list.
@@ -965,8 +993,50 @@ def _check_partitions(
         outputs = (
             select_columns(files[path]) if versioned and path in files else produced
         )
-        _check_partition_column(
+        column = _check_partition_column(
             model, which, partitions, declaration, files, times, outputs, path
+        )
+        if getattr(partitions.grain, "value", partitions.grain) == "hour":
+            _check_hour_grain(model, which, label, path, column, files, cache, warnings)
+        governed.append((label, path, column))
+    return governed
+
+
+def _check_hour_grain(
+    model: str,
+    which: str,
+    label: str,
+    path: str,
+    column: str,
+    files: Mapping[str, str],
+    cache: Any,
+    warnings: list[str] | None,
+) -> None:
+    """Refuse hourly partitions cut on a date column (#1739): the window an
+    hour's run passes (``YYYY-MM-DD HH:MM:SS``) compared with a date reads as
+    that date, so every hour's window selects no row. Warn where the column's
+    type cannot be read."""
+
+    from .partition_window import time_column_type
+
+    data_type, evidence = time_column_type(files, label, path, column, cache)
+    if data_type is None:
+        if warnings is not None:
+            warnings.append(
+                f"'{model}'{which} declares partitions at an hour grain cut on "
+                f"'{column}', whose type dex could not read (no data_type in its "
+                "YAML, no cast in its SQL, no profile in the exploration cache); "
+                "on a date column every hour's window selects no row"
+            )
+        return
+    upper = data_type.upper()
+    if upper.startswith("DATE") and "TIME" not in upper:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions.grain `hour` cut on '{column}', "
+            f"a `{data_type}` column ({evidence}): an hour's window "
+            "(`YYYY-MM-DD HH:MM:SS`) compared with a date reads as that date, so "
+            "every hour's window selects no row; cut hourly partitions on a "
+            "timestamp column, or declare `grain: day`"
         )
 
 
@@ -979,7 +1049,7 @@ def _check_partition_column(
     times: dict[str, str],
     produced: set[str] | None,
     sql_path: str,
-) -> None:
+) -> str:
     named = partitions.column
     if named is not None:
         if named.lower() not in times:
@@ -1010,6 +1080,7 @@ def _check_partition_column(
             f"'{model}'{which} declares partitions cut on '{column}', which its "
             f"SELECT list in {sql_path} does not produce"
         )
+    return column
 
 
 def _partition_sql_paths(
