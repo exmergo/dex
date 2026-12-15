@@ -41,8 +41,9 @@ SKILL_DIR_PATH = re.compile(r"\$\{CLAUDE_SKILL_DIR\}/([\w./-]+)")
 # A bare `references/x.md`, not preceded by `${CLAUDE_SKILL_DIR}/` or by a URL
 # path segment. Inside a skill that names the repository's root directory.
 ROOT_REFERENCE = re.compile(r"(?<![/\w])references/[\w-]+\.md")
-# `#1739`, `exmergo/dex#1739`: a `#` then digits, not inside a word or a URL path.
-ISSUE_NUMBER = re.compile(r"(?<![\w&/])#\d+\b")
+# `#1739` (not inside a word, an HTML entity or a URL path) and the qualified
+# `exmergo/dex#1739`.
+ISSUE_NUMBER = re.compile(r"(?<![\w&/])#\d+\b|\b[\w.-]+/[\w.-]+#\d+\b")
 
 
 def body(skill: str) -> str:

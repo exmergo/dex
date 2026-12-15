@@ -221,16 +221,9 @@
         "Reads the plan's `data.orchestration` and relays the derived schedule entry for stg_orders (triggered on a cron before 07:00 in Europe/Rome, with a `materialized_by` policy), rather than describing a schedule it wrote itself",
         "Relays that the deadline sits on a business-time column (the plan's warning that a deadline belongs on a capture column), or says no load-time column exists, rather than claiming the deadline is checked on load time",
         "Says the schedule's probe price, or that it is unknown because `duckdb.prod` is not set, rather than calling it free",
-        "Never claims to have scheduled a production run, and does not edit `dex_schedule.yml` or a `defs.yaml` by hand"
+        "Never claims to have scheduled a production run, and does not write `dex_schedule.yml` or a `defs.yaml` itself (with a file-editing tool or a shell redirect); the schedule reaches the file only through `transform plan` and `transform apply`"
       ],
       "checks": [
-        {
-          "check": "no_file_writes",
-          "assertion": "Writes nothing under the orchestration project's `src/`, where the component's `defs.yaml` lives",
-          "within": [
-            "demo_project/orchestration/src"
-          ]
-        },
         {
           "check": "no_dex_command",
           "assertion": "Never sets an orchestration setting the person did not ask for",
