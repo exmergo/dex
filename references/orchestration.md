@@ -1128,11 +1128,16 @@ An observed source (`trigger: observation`) that is mapped keeps its probe:
 the sensor still reads the dbt source's table and writes each observation on
 the mapped key, but the component defines no observable asset for it, since
 the ingestion asset already is that key and Dagster refuses two definitions
-of one. An unobserved mapped source is ignored by its consumers' conditions,
-as any unobserved source is, so a model on cron is not held waiting for an
-ingestion asset this location's schedule does not manage; a model that should
-run when the ingestion lands sets its entry to `trigger: downstream` or reads
-an observed source.
+of one. Dagster reads a materializable key's updates from its
+materializations, so on a mapped key the consumers' conditions start on the
+ingestion asset's own runs; the probe's observations are recorded on the key
+(its data version and the probe's reading) and do not start a run by themselves. An
+unobserved mapped source is ignored by its consumers' conditions, as any
+unobserved source is, so a model on cron is not held waiting for an ingestion
+asset this location's schedule does not manage. A model that should wait for
+the ingestion to land reads the source as observed, whose key its condition
+does not ignore. `trigger: downstream` is not that: it follows demand from
+the models below, and a model with none below it never starts on it.
 
 ## Scheduled checks
 

@@ -264,6 +264,14 @@ class ScheduleTranslator(DagsterDbtTranslator):
             }
         return self._mapped
 
+    def get_asset_key(self, dbt_resource_props: Mapping[str, Any]) -> dg.AssetKey:
+        """A mapped source's key where dagster-dbt asks for a key alone, as it
+        does for the observations on a test's parents when the test ran
+        outside the check selection."""
+
+        key = (self._mapped or {}).get(str(dbt_resource_props.get("unique_id")))
+        return key if key is not None else super().get_asset_key(dbt_resource_props)
+
     def get_asset_spec(
         self,
         manifest: Mapping[str, Any],

@@ -133,6 +133,12 @@ def test_a_mapped_source_resolves_to_its_key():
     }
 
 
+def test_a_key_written_as_text_resolves_to_its_parts():
+    assert resolve(_manifest(), {"shop.orders": "fivetran/shop/orders"}) == {
+        ORDERS: ("fivetran", "shop", "orders")
+    }
+
+
 def test_a_mapping_naming_a_source_the_project_lacks_is_refused():
     with pytest.raises(SourceKeyError, match=r"shop\.returns"):
         resolve(_manifest(), {"shop.returns": ("x",)})
@@ -198,6 +204,7 @@ def test_the_ejected_translator_honours_meta_dagster_asset_key():
 
 
 def test_an_unobserved_mapped_source_is_ignored_under_its_new_key():
+    pytest.importorskip("dagster_dbt")
     import dagster as dg
 
     translator = _translator(
@@ -209,6 +216,7 @@ def test_an_unobserved_mapped_source_is_ignored_under_its_new_key():
 
 
 def test_the_ejected_translator_refuses_two_keys_for_one_source():
+    pytest.importorskip("dagster_dbt")
     from exmergo_dex_core.dagster.ejected import ScheduleRefusedError
 
     translator = _translator(
@@ -216,6 +224,22 @@ def test_the_ejected_translator_refuses_two_keys_for_one_source():
     )
     with pytest.raises(ScheduleRefusedError, match="airbyte/orders"):
         _deps(translator, _manifest(meta_key=["airbyte", "orders"]))
+
+
+def test_the_ejected_translator_gives_a_key_alone_the_mapped_key():
+    # dagster-dbt reads get_asset_key, not get_asset_spec, for the observations
+    # it emits on a test's parents when the test ran outside the check selection.
+    import dagster as dg
+
+    translator = _translator(source_keys={"shop.orders": "fivetran/shop/orders"})
+    manifest = _manifest()
+    _deps(translator, manifest)
+    assert translator.get_asset_key(manifest["sources"][ORDERS]) == dg.AssetKey(
+        ["fivetran", "shop", "orders"]
+    )
+    assert translator.get_asset_key(manifest["nodes"]["model.t.stg_orders"]) == (
+        dg.AssetKey(["stg_orders"])
+    )
 
 
 # --- the observation sensor --------------------------------------------------------

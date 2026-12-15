@@ -152,3 +152,31 @@ def test_an_observed_mapped_source_is_probed_with_no_asset_of_dexs_own(built, tm
         result = sensor(context)
     keys = {event.asset_key.to_user_string() for event in result.asset_events}
     assert keys == {SLING_SHIPMENTS}
+
+
+def test_a_key_asked_for_alone_is_the_mapped_key(built, tmp_path):
+    # dagster-dbt reads get_asset_key, never get_asset_spec, for the
+    # observations on a test's parents when the test ran outside the check
+    # selection, so the component's translator maps it there too.
+    from dagster_dbt.asset_utils import get_manifest_and_translator_from_dbt_assets
+
+    fixture = _copy(built("scheduled"), tmp_path)
+    _map(fixture, {"shop.orders": FIVETRAN_ORDERS})
+    definitions = load_definitions(fixture)
+
+    dbt_assets = [
+        a
+        for a in definitions.assets or ()
+        if any(s.key.to_user_string() == "stg_orders" for s in a.specs)
+    ]
+    manifest, translator, _project = get_manifest_and_translator_from_dbt_assets(
+        dbt_assets
+    )
+    keys = {
+        f"{props['source_name']}.{props['name']}": translator.get_asset_key(
+            props
+        ).to_user_string()
+        for props in manifest["sources"].values()
+    }
+    assert keys["shop.orders"] == FIVETRAN_ORDERS
+    assert keys["shop.shipments"] == "shop/shipments"

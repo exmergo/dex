@@ -121,11 +121,12 @@ def _meta_key(node: Mapping[str, Any]) -> tuple[str, ...] | None:
 
 
 def resolve(
-    manifest: Mapping[str, Any], mapping: Mapping[str, Sequence[str]]
+    manifest: Mapping[str, Any], mapping: Mapping[str, str | Sequence[str]]
 ) -> dict[str, tuple[str, ...]]:
     """Each mapped source's ``unique_id`` with its key. Refuses a source the
     manifest does not have, one two manifest sources answer to, and one whose
-    ``meta.dagster.asset_key`` names another key."""
+    ``meta.dagster.asset_key`` names another key. A key may be written as
+    ``parse_key`` reads it, ``a/b/c`` or a list of parts."""
 
     by_name: dict[str, list[str]] = {}
     sources = manifest.get("sources") or {}
@@ -134,7 +135,10 @@ def resolve(
         by_name.setdefault(name, []).append(unique_id)
     resolved: dict[str, tuple[str, ...]] = {}
     for name, key in sorted(mapping.items()):
-        parts = tuple(key)
+        try:
+            parts = parse_key(key, where=f"{_SETTING}.{name}")
+        except ValueError as error:
+            raise SourceKeyError(str(error)) from error
         found = by_name.get(name) or []
         if not found:
             raise SourceKeyError(

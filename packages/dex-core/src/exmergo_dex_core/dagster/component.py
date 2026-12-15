@@ -107,8 +107,9 @@ import dagster as dg
 import yaml
 from dagster.components.resolved.context import ResolutionContext
 from dagster.components.resolved.model import Resolver
-from dagster_dbt import DbtProject, DbtProjectComponent
+from dagster_dbt import DagsterDbtTranslator, DbtProject, DbtProjectComponent
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+from dagster_dbt.components.dbt_project.component import DbtProjectComponentTranslator
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
@@ -933,6 +934,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         )
 
     @cached_property
+    def translator(self) -> DagsterDbtTranslator:
+        return _SourceKeyTranslator(self, self.translation_settings)
+
+    @cached_property
     def _ownership(self) -> Ownership:
         return Ownership(group_by_folder=self.group_by_folder)
 
@@ -962,6 +967,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> dg.Definitions:
         project = self._project_manager.get_project(state_path)
         manifest = validate_manifest(project.manifest_path)
+        # Resolved here, not only where a source's spec is built, so a mapping
+        # naming a source a model-only project lacks is refused too (#1747).
+        self._mapped_sources(manifest)
         self._applied = self._apply(manifest, project)
         definitions = self._partitioned_defs(context, state_path, project, manifest)
         self._placement: Placement = placement(definitions, manifest)
@@ -1650,6 +1658,18 @@ def _pin_process_cap(cap: float | None) -> None:
     value = format_magnitude(min(_PROCESS_CAP["caps"]))
     os.environ[SESSION_CEILING_CAP_ENV] = value
     _PROCESS_CAP["wrote"] = value
+
+
+class _SourceKeyTranslator(DbtProjectComponentTranslator):
+    """The component's translator, giving a mapped source its ingestion key
+    wherever dagster-dbt asks for a key alone: the observations it emits on a
+    test's parents when the test ran outside the check selection read
+    ``get_asset_key``, which never reaches ``get_asset_spec`` (#1747)."""
+
+    def get_asset_key(self, dbt_resource_props: Mapping[str, Any]) -> dg.AssetKey:
+        mapped = getattr(self.component, "_source_keys_resolved", None) or {}
+        key = mapped.get(str(dbt_resource_props.get("unique_id")))
+        return key if key is not None else super().get_asset_key(dbt_resource_props)
 
 
 @dataclass(frozen=True)
