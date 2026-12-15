@@ -314,8 +314,8 @@ class _Copier:
         #: folder resolved, its last part not followed): the copies of one
         #: link reached through folder links share it.
         self.link_entries: dict[Path, Path] = {}
-        #: Copies a delete of the plan removed, which a later edit's fan-out
-        #: never recreates (apply's unlinked path stays gone).
+        #: Copies of the links a delete of the plan removed, which a later
+        #: edit's fan-out never recreates (apply's unlinked link stays gone).
         self.gone: set[Path] = set()
         #: Folders dbt writes artifacts into, left out so no manifest an earlier
         #: run wrote reaches the copy: the target path as Dex reads it (an
@@ -489,8 +489,9 @@ def _overlay(
     link removes that link, wherever the copy holds it, as apply unlinks it.
     A delete of a file removes each copy of it, and is refused where a file
     link the copy holds, and the plan does not delete, would be left naming
-    nothing, which the copy cannot hold. A path a delete removed is never
-    written again by a later edit's fan-out."""
+    nothing, which the copy cannot hold. A link a delete removed is never
+    written again by a later edit's fan-out; a file a delete removed comes
+    back at every path naming it when a later edit writes it."""
 
     # The copy holds no link, so its paths are compared as spelt under root.
     edited = root / relative
@@ -524,7 +525,10 @@ def _overlay(
     for alias in sorted(aliases - {edited}):
         _write_into(root, alias.relative_to(root).as_posix(), content)
     if content is None:
-        copier.gone |= aliases | {edited}
+        # Only the links stay gone: each one the plan deletes. A copy of the
+        # file itself, under a folder link, comes back when a later edit
+        # writes that file again, as apply's write recreates its one entry.
+        copier.gone |= aliases & copier.linked
 
 
 def _write_into(root: Path, relative: str, content: str | None) -> None:

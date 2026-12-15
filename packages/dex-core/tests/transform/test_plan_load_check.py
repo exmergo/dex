@@ -1886,6 +1886,29 @@ def _link_under_linked_folder(tmp_path: Path) -> Path:
     return root
 
 
+def test_a_file_deleted_then_rewritten_through_a_folder_link_is_back_everywhere(
+    tmp_path,
+):
+    """Apply's delete of ``common/x.sql`` and write of ``shared/x.sql`` leave
+    the one file holding the new SQL, at both paths."""
+
+    root = _linked_folder(tmp_path)
+    edits = [_model_edit("common/x", None), _model_edit("shared/x", "select 2\n")]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        models = copy.dbt_dir / "models"
+        for folder in ("common", "shared"):
+            assert (models / folder / "x.sql").read_text("utf-8") == "select 2\n"
+
+
+def test_a_file_deleted_through_a_folder_link_is_gone_everywhere(tmp_path):
+    root = _linked_folder(tmp_path)
+    edits = [_model_edit("own/y", "select 2\n"), _model_edit("common/x", None)]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        models = copy.dbt_dir / "models"
+        for folder in ("common", "shared"):
+            assert not (models / folder / "x.sql").exists()
+
+
 def test_deleting_a_link_and_its_target_through_a_folder_link_is_accepted(tmp_path):
     root = _link_under_linked_folder(tmp_path)
     edits = [_model_edit("common/alias", None), _model_edit("common/base", None)]
