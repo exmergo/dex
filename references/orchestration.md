@@ -894,6 +894,19 @@ location that does not load is `orchestration_unloadable`. With no
 orchestration block, `data.suppressed.orchestration` says the contract was not
 checked. See `skills/maintain/references/axes.md`.
 
+### Which models the schedule reaches
+
+`maintain coverage` answers the coverage question for the schedule (#1755),
+read the same way and as free: `data.schedule` lists each selected model with
+its own entry's `trigger`, `cron`, `tz`, `evidence` and `line`, and
+`reached_by`, the `on_cron` entries whose runs build it. A model no trigger
+reaches comes first, with a `reason` (`no_entry`, `trigger_none`,
+`no_scheduled_model_below`) and the `declaration` that would schedule it, and
+`summary.models.scheduled` is the share reached, `complete` when every model
+is. An ephemeral model builds no asset and is counted under `not_assets`,
+outside the ratio. Where the file was not read, `data.schedule` is `not_read`
+with a `reason_code`, and no ratio is given.
+
 ## The Dex dbt component
 
 `exmergo_dex_core.dagster.DexDbtProjectComponent` (the `[dagster]` extra) is
