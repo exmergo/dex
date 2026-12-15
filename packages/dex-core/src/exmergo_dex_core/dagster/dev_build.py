@@ -189,7 +189,9 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
         # Dex's own refusal, raised in Dex's code: a project file raising one
         # of Dex's error types is a project file, and its words are withheld.
         if isinstance(found, DexError) and _raised_by_dex(found):
-            return str(found)
+            # The component's refusal is read here in-process, so its message
+            # is said as it stands, without the code's bracket (#1838).
+            return getattr(found, "message", None) or str(found)
     duplicated = next((k for k in map(_duplicate_key, chain) if k), None)
     if duplicated is not None:
         return f"duplicate asset key {duplicated}"
