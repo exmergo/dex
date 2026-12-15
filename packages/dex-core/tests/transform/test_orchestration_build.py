@@ -1043,3 +1043,55 @@ def test_a_selection_unchanged_since_it_was_priced_is_built(tmp_path, monkeypatc
     assert calls == [["model.p.a"]]
     # The listing read the caller's --select, not the narrowed one argv holds.
     assert seen[0][seen[0].index("--select") + 1] == "tag:nightly"
+
+
+def _two_packages(root: Path, installed: tuple[str, ...]) -> Path:
+    project = _project(root, packages=False)
+    (project / "packages.yml").write_text(
+        "packages:\n"
+        "  - package: dbt-labs/dbt_utils\n    version: 1.3.0\n"
+        "  - package: dbt-labs/codegen\n    version: 0.13.1\n",
+        encoding="utf-8",
+    )
+    for name in installed:
+        (project / "dbt_packages" / name).mkdir(parents=True)
+        (project / "dbt_packages" / name / "dbt_project.yml").write_text(
+            f"name: {name}\nversion: '1'\n", encoding="utf-8"
+        )
+    return project
+
+
+def test_a_partial_install_is_named_as_missing_packages(tmp_path, monkeypatch):
+    from exmergo_dex_core.transform.build import MissingPackagesError
+
+    project = _two_packages(tmp_path, ("dbt_utils",))
+    _dbt_ls(monkeypatch, returncode=2, message="dbt found 2 package(s), 1 installed")
+    with pytest.raises(MissingPackagesError, match="codegen"):
+        _built(project).preselect(target="dev", select="a")
+
+
+def test_with_every_package_installed_dbts_own_error_is_named(tmp_path, monkeypatch):
+    project = _two_packages(tmp_path, ("dbt_utils", "codegen"))
+    _dbt_ls(monkeypatch, returncode=2, message="Compilation Error in model a")
+    with pytest.raises(ob.OrchestrationBuildError, match="Compilation Error"):
+        _built(project).preselect(target="dev", select="a")
+
+
+def test_a_selected_model_moved_to_another_file_is_refused(tmp_path, monkeypatch):
+    calls = _stub_dagster(monkeypatch)
+    built = _preselected(tmp_path, ("a",), ("model.p.a",))
+    listing = _listing_runner(tmp_path / "artifacts", ("model.p.a",))
+
+    def default(argv):
+        done = listing(argv)
+        from exmergo_dex_core.transform.artifact_runtime import artifact_paths
+
+        manifest = artifact_paths(str(tmp_path / "artifacts")).manifest
+        moved = json.loads(manifest.read_text(encoding="utf-8"))
+        moved["nodes"]["model.p.a"]["original_file_path"] = "models/marts/a_new.sql"
+        manifest.write_text(json.dumps(moved), encoding="utf-8")
+        return done
+
+    with pytest.raises(ob.OrchestrationBuildError, match="moved to another file: a"):
+        built._build(_build_argv(tmp_path, built.build_selector()), default, {})
+    assert calls == []

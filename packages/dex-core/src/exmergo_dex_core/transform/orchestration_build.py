@@ -635,15 +635,16 @@ class OrchestratedBuild:
 
     @staticmethod
     def _refuse_unread(project: Path, select: str, failure: str) -> None:
-        from .build import assert_packages_installed, needs_deps
+        from .build import assert_packages_installed
 
         lead = (
             f"--select {select!r} cannot be read against the plan's selection "
             "before the build, so nothing is built (no deps, no seed reload, no "
             "compile)"
         )
-        if needs_deps(project):
-            assert_packages_installed(project, unverifiable_is_fatal=False, lead=lead)
+        # Raises where any declared package is missing, a partial install
+        # included (one package of two installed); returns where none is.
+        assert_packages_installed(project, unverifiable_is_fatal=False, lead=lead)
         raise OrchestrationBuildError(
             f"{lead}: dbt ls on the dev target failed: {failure}"
         )
@@ -692,7 +693,13 @@ class OrchestratedBuild:
             )
         if self.preselected:
             fresh = self._selection(_listed(listed_run.stdout), manifest, select)
-            if set(fresh.selected) != set(self.selected):
+            moved = [
+                self.labels.get(u, u)
+                for u in fresh.selected
+                if u in self.selected
+                and fresh.selectors.get(u) != self.selectors.get(u)
+            ]
+            if set(fresh.selected) != set(self.selected) or moved:
                 # The project changed between the two listings (a tag, a
                 # path): the price and the setup were for the earlier one.
                 added = [
@@ -710,6 +717,7 @@ class OrchestratedBuild:
                     "was priced on and the build"
                     + (f"; now selected: {_count(added)}" if added else "")
                     + (f"; no longer selected: {_count(removed)}" if removed else "")
+                    + (f"; moved to another file: {_count(moved)}" if moved else "")
                     + "; nothing was built through Dagster: run the build again"
                 )
         else:

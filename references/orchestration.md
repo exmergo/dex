@@ -1336,7 +1336,9 @@ of the narrowed selection (each node pinned by its package, fully qualified
 name and file), never on `--select` as given, so an expensive node `--select`
 names outside the plan neither raises the estimate nor gets set up. Where the
 narrowed selection is empty (no `--select`, and no plan model in the dev
-target's manifest), those steps select nothing and the estimate is zero.
+target's manifest), those steps select nothing, so no model is priced; a
+connector's fixed overhead (a stopped warehouse's resume, a per-query minimum)
+can still be quoted.
 
 **The selection.** The models the plan edits (each model file it writes, by
 its label, `dim_customers.v2` for a version), with each model whose
@@ -1364,7 +1366,8 @@ manifest lacks selects nothing of it, and says so, and a failed early listing
 leaves the selection to the build's own; the build reads the working tree, as
 every build does. Right before the Dagster load the build lists again, with
 `--select` as given: a selection that changed since the first listing (a tag
-or a path edited in between) is refused, with nothing materialized, since the
+or a path edited in between, or a selected model moved to another file) is
+refused, with nothing materialized, since the
 price and the setup were for the earlier one.
 
 **The load.** Dex parses the project on the dev target into the build's
