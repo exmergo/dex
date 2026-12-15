@@ -46,7 +46,12 @@ _SETTING = "orchestration.source_keys"
 
 
 class SourceKeyError(ValueError):
-    """A mapping the component cannot apply, with the reason in its message."""
+    """A mapping the component cannot apply, with the reason in its message
+    and the mapped source's name as ``source``."""
+
+    def __init__(self, message: str, *, source: str) -> None:
+        super().__init__(message)
+        self.source = source
 
 
 def parse_key(value: Any, *, where: str) -> tuple[str, ...]:
@@ -138,18 +143,20 @@ def resolve(
         try:
             parts = parse_key(key, where=f"{_SETTING}.{name}")
         except ValueError as error:
-            raise SourceKeyError(str(error)) from error
+            raise SourceKeyError(str(error), source=name) from error
         found = by_name.get(name) or []
         if not found:
             raise SourceKeyError(
                 f"{_SETTING} maps {name}, which the dbt project does not define; "
-                "remove the entry, or correct its name"
+                "remove the entry, or correct its name",
+                source=name,
             )
         if len(found) > 1:
             raise SourceKeyError(
                 f"{_SETTING} maps {name}, which {len(found)} sources of the "
                 f"manifest are named ({', '.join(sorted(found))}); set "
-                "meta.dagster.asset_key on the one it means instead"
+                "meta.dagster.asset_key on the one it means instead",
+                source=name,
             )
         [unique_id] = found
         own = _meta_key(sources[unique_id])
@@ -158,7 +165,8 @@ def resolve(
                 f"{name} has two asset keys: meta.dagster.asset_key on the source "
                 f"names {'/'.join(own)}, and {_SETTING} names {'/'.join(parts)}; "
                 "keep the one that names the asset that loads it, and remove the "
-                "other"
+                "other",
+                source=name,
             )
         resolved[unique_id] = parts
     return resolved

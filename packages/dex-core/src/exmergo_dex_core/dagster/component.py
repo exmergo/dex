@@ -716,7 +716,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
         try:
             resolved = resolve(manifest, mapping)
         except SourceKeyError as error:
-            raise DexComponentError(str(error)) from error
+            raise DexComponentError(
+                "source_key_refused", detail=str(error), name=error.source
+            ) from error
         keys = {uid: dg.AssetKey(list(parts)) for uid, parts in resolved.items()}
         self._source_keys_resolved = keys
         return keys
