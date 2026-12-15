@@ -234,6 +234,24 @@ def propose(
     # the same gate as the monitors, or ``None`` where none is written.
     tag_name = _pii_tag(monitors, files)
 
+    def stored_monitors(
+        model: str, content: str | None
+    ) -> tuple[list[monitors_mod.Monitor], list[dict[str, Any]]]:
+        """Read only facts already on disk, without restyling an aliased entry."""
+        if monitors is None or content is None:
+            return [], []
+        stored = declarations_mod._monitor_declaration(
+            content, Declaration(model=model), monitor_domains
+        )
+        return monitors_mod.decide(
+            content,
+            stored,
+            monitors,
+            declarations_mod.model_outputs(rendered, view.model_paths, model),
+            dialect,
+            monitor_domains,
+        )
+
     for index, model in enumerate(order):
         given = by_model.get(model.lower())
         if len(outcome.proposals) >= cap and given is None:
@@ -260,26 +278,12 @@ def propose(
         path = declarations_mod.schema_path(
             rendered, model
         ) or declarations_mod._default_schema_path(sql_path or "", model)
+        stored_content = rendered.get(path) if sql_path is not None else None
+        has_facts = bool(fields or supplied_fields)
         existing_monitors: list[dict[str, Any]] = []
         try:
-            if not fields and not supplied_fields:
-                owed = []
-                if monitors is not None and sql_path is not None and path in rendered:
-                    # Reading an aliased flow entry is safe even when restyling
-                    # it to write a new monitor would break its YAML anchor.
-                    content = rendered[path]
-                    owed, existing_monitors = monitors_mod.decide(
-                        content,
-                        declarations_mod._monitor_declaration(
-                            content, declaration, monitor_domains
-                        ),
-                        monitors,
-                        declarations_mod.model_outputs(
-                            rendered, view.model_paths, model
-                        ),
-                        dialect,
-                        monitor_domains,
-                    )
+            if not has_facts:
+                owed, existing_monitors = stored_monitors(model, stored_content)
                 if (
                     not owed
                     and not _owes_generated_tests(
@@ -336,6 +340,14 @@ def propose(
         except (RewriteError, DeclarationError) as exc:
             if given is not None and isinstance(exc, DeclarationError):
                 raise
+            if has_facts:
+                # The proposed facts never landed. Report only what the stored
+                # declaration implies, just as for a model with no new facts.
+                try:
+                    _, existing_monitors = stored_monitors(model, stored_content)
+                except (RewriteError, DeclarationError):
+                    # Keep the original refusal and never expose unsafe filters.
+                    existing_monitors = []
             # A refused write did not add any of the monitors it would owe.
             for row in existing_monitors:
                 if row["status"] == monitors_mod.ADDED:

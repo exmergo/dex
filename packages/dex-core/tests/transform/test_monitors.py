@@ -2112,7 +2112,13 @@ def test_unprofiled_inputs_do_not_hide_declared_monitors(
 
 
 def _declare_stored(
-    project: Path, tmp_path: Path, capsys, content: str, *, enabled: str = "false"
+    project: Path,
+    tmp_path: Path,
+    capsys,
+    content: str,
+    *,
+    enabled: str = "false",
+    supplied: bool = False,
 ):
     _install(project, enabled=enabled)
     _repo(tmp_path)
@@ -2125,9 +2131,17 @@ def _declare_stored(
     )
     schema = marts / "fct_orders.yml"
     schema.write_text(content, encoding="utf-8")
-    result = _dex(
-        ["--repo-root", str(tmp_path), "transform", "declare", "fct_orders"], capsys
-    )
+    args = ["--repo-root", str(tmp_path), "transform", "declare", "fct_orders"]
+    if supplied:
+        edits = tmp_path / "edits.json"
+        edits.write_text(
+            json.dumps(
+                {"declarations": [{"model": "fct_orders", "description": "Orders."}]}
+            ),
+            encoding="utf-8",
+        )
+        args.extend(["--edits-file", str(edits)])
+    result = _dex(args, capsys)
     assert schema.read_text(encoding="utf-8") == content
     assert result["status"] == "ok", result["errors"]
     assert result["data"]["plan_id"] is None
@@ -2135,8 +2149,9 @@ def _declare_stored(
 
 
 @pytest.mark.parametrize("enabled", ["false", "true"])
+@pytest.mark.parametrize("supplied", [False, True])
 def test_skipped_aliased_entry_reports_monitors_without_restyling(
-    dbt_project_dir: Path, tmp_path: Path, capsys, enabled: str
+    dbt_project_dir: Path, tmp_path: Path, capsys, enabled: str, supplied: bool
 ):
     content = (
         "shared: &time {dex: {role: time}}\n"
@@ -2144,7 +2159,7 @@ def test_skipped_aliased_entry_reports_monitors_without_restyling(
         "  - {name: fct_orders, columns: [{name: ordered_at, config: {meta: *time}}]}\n"
     )
     result = _declare_stored(
-        dbt_project_dir, tmp_path, capsys, content, enabled=enabled
+        dbt_project_dir, tmp_path, capsys, content, enabled=enabled, supplied=supplied
     )
     rows = result["data"]["monitors"]["monitors"]
     assert [row["test"] for row in rows] == [VOLUME, FRESHNESS]
