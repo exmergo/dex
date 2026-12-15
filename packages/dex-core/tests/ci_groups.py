@@ -356,6 +356,14 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so",
         "test_the_run_runs_only_dbt_no_team_check_and_no_metadata_query",
     ),
+    # What a team's defs may write into the load's refusal and the CLI's
+    # stdout (#1876), not yet timed in ci.yml: kept apart so the groups above
+    # keep their figures.
+    "orchestration-build-inputs-d": _cut(
+        _INPUTS,
+        "test_a_team_file_raising_duplicate_key_text_is_withheld",
+        "test_a_defs_module_that_prints_keeps_stdout_one_json_document",
+    ),
     "orchestration-component": (_COMPONENT,),  # 120s
     "orchestration-component-b": _cut(  # 121s
         _COMPONENT,
