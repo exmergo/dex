@@ -107,8 +107,9 @@ import dagster as dg
 import yaml
 from dagster.components.resolved.context import ResolutionContext
 from dagster.components.resolved.model import Resolver
-from dagster_dbt import DbtProject, DbtProjectComponent
+from dagster_dbt import DagsterDbtTranslator, DbtProject, DbtProjectComponent
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+from dagster_dbt.components.dbt_project.component import DbtProjectComponentTranslator
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
@@ -694,9 +695,33 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> dg.AssetKey:
         """A source's key as the models' dependencies carry it: through the
         component's translator, so a ``translation`` that changes keys (a
-        ``key_prefix``) changes this one too."""
+        ``key_prefix``) changes this one too, and a mapped source's key is the
+        key of the asset that loads it (#1747)."""
 
         return self.translator.get_asset_spec(manifest, unique_id, project).key
+
+    def _mapped_sources(self, manifest: Mapping[str, Any]) -> dict[str, dg.AssetKey]:
+        """Each source ``orchestration.source_keys`` maps, by ``unique_id``, with
+        the key of the asset that loads it (#1747). Refuses a mapping naming a
+        source the manifest lacks, or disagreeing with the source's own
+        ``meta.dagster.asset_key``."""
+
+        cached = getattr(self, "_source_keys_resolved", None)
+        if cached is not None:
+            return cached
+        from ..orchestration_source_keys import SourceKeyError, resolve
+
+        config = getattr(self, "_config", None)
+        mapping = config.orchestration.source_keys if config is not None else {}
+        try:
+            resolved = resolve(manifest, mapping)
+        except SourceKeyError as error:
+            raise DexComponentError(
+                "source_key_refused", detail=str(error), name=error.source
+            ) from error
+        keys = {uid: dg.AssetKey(list(parts)) for uid, parts in resolved.items()}
+        self._source_keys_resolved = keys
+        return keys
 
     def _apply(
         self, manifest: Mapping[str, Any], project: DbtProject | None
@@ -785,8 +810,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         if unique_id in manifest.get("sources", {}):
             # No entry applies anything to a source, and the schedule's own
             # source keys are read through here (_source_key), so a source never
-            # reaches the entries.
-            return spec
+            # reaches the entries. A mapped source takes the key of the asset
+            # that loads it, exactly, with no `translation` prefix (#1747).
+            mapped = self._mapped_sources(manifest).get(unique_id)
+            return spec if mapped is None else spec.replace_attributes(key=mapped)
         found = self._applied_for(manifest, project).get(unique_id)
         if found is None:
             return spec
@@ -833,6 +860,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         )
 
     @cached_property
+    def translator(self) -> DagsterDbtTranslator:
+        return _SourceKeyTranslator(self, self.translation_settings)
+
+    @cached_property
     def _ownership(self) -> Ownership:
         return Ownership(group_by_folder=self.group_by_folder)
 
@@ -862,6 +893,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> dg.Definitions:
         project = self._project_manager.get_project(state_path)
         manifest = validate_manifest(project.manifest_path)
+        # Resolved here, not only where a source's spec is built, so a mapping
+        # naming a source a model-only project lacks is refused too (#1747).
+        self._mapped_sources(manifest)
         self._applied = self._apply(manifest, project)
         definitions = self._partitioned_defs(context, state_path, project, manifest)
         self._placement: Placement = placement(definitions, manifest)
@@ -1047,7 +1081,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
         return observation.Observer(
             engine=self._observation_engine,
             assets=observation.observed_assets(
-                [entry for entry, _ in entries], manifest, unique_ids, keys
+                [entry for entry, _ in entries],
+                manifest,
+                unique_ids,
+                keys,
+                # A mapped source's key is the ingestion asset's, which that
+                # asset defines: Dex defines none of its own there, and still
+                # probes the source (#1747).
+                external=frozenset(self._mapped_sources(manifest)),
             ),
         )
 
@@ -1532,6 +1573,18 @@ def _pin_process_cap(cap: float | None) -> None:
     value = format_magnitude(min(_PROCESS_CAP["caps"]))
     os.environ[SESSION_CEILING_CAP_ENV] = value
     _PROCESS_CAP["wrote"] = value
+
+
+class _SourceKeyTranslator(DbtProjectComponentTranslator):
+    """The component's translator, giving a mapped source its ingestion key
+    wherever dagster-dbt asks for a key alone: the observations it emits on a
+    test's parents when the test ran outside the check selection read
+    ``get_asset_key``, which never reaches ``get_asset_spec`` (#1747)."""
+
+    def get_asset_key(self, dbt_resource_props: Mapping[str, Any]) -> dg.AssetKey:
+        mapped = getattr(self.component, "_source_keys_resolved", None) or {}
+        key = mapped.get(str(dbt_resource_props.get("unique_id")))
+        return key if key is not None else super().get_asset_key(dbt_resource_props)
 
 
 @dataclass(frozen=True)

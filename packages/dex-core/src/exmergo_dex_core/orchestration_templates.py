@@ -776,6 +776,11 @@ COMPONENT_REFUSALS: dict[str, _Refusal] = {
         "project's manifest holds more than once",
         {"name": "name", "line": "line"},
     ),
+    "source_key_refused": _Refusal(
+        "orchestration.source_keys: the key mapped for source $name cannot be applied",
+        {"name": "name"},
+        withheld_detail=_DETAIL_WITHHELD,
+    ),
     "freshness_refused": _Refusal(
         f"{_SCHEDULE_FILE}: $kind $name (line $line): Dagster refuses its "
         "freshness policy",

@@ -86,6 +86,7 @@ from exmergo_dex_core.orchestration_schedule import (
     ScheduleEntry,
     ScheduleFile,
 )
+from exmergo_dex_core.orchestration_source_keys import SourceKeyError, resolve
 
 #: The run tag the commit is stamped under, which `dex maintain incidents`
 #: reads beside Dagster+'s own `dagster/git-sha`.
@@ -222,6 +223,10 @@ class ScheduleTranslator(DagsterDbtTranslator):
 
     - owners from `meta.owner`, and groups from folders with
       `group_by_folder` (:class:`Ownership`).
+    - `source_keys`: each mapped dbt source takes the key of the asset that
+      loads it (`orchestration.source_keys` when ejected), so lineage runs from
+      that asset into the dbt assets; one disagreeing with the source's own
+      `meta.dagster.asset_key` is refused.
 
     A model no entry names keeps dagster-dbt's own spec, with its owners and
     group.
@@ -233,6 +238,7 @@ class ScheduleTranslator(DagsterDbtTranslator):
         *,
         group_by_folder: bool = False,
         code_references: bool = True,
+        source_keys: Mapping[str, Any] | None = None,
     ) -> None:
         # Code references on unless turned off, as the Dex component (a dbt
         # component) has them: each names the model's file in the repository.
@@ -241,7 +247,30 @@ class ScheduleTranslator(DagsterDbtTranslator):
         )
         self.schedule = schedule
         self.ownership = Ownership(group_by_folder=group_by_folder)
+        self.source_keys = dict(source_keys or {})
         self._applied: dict[str, tuple[Any, Any]] | None = None
+        self._mapped: dict[str, dg.AssetKey] | None = None
+
+    def mapped(self, manifest: Mapping[str, Any]) -> dict[str, dg.AssetKey]:
+        """Each mapped source's key, by the source it maps."""
+
+        if self._mapped is None:
+            try:
+                resolved = resolve(manifest, self.source_keys)
+            except SourceKeyError as error:
+                raise ScheduleRefusedError(str(error)) from error
+            self._mapped = {
+                uid: dg.AssetKey(list(parts)) for uid, parts in resolved.items()
+            }
+        return self._mapped
+
+    def get_asset_key(self, dbt_resource_props: Mapping[str, Any]) -> dg.AssetKey:
+        """A mapped source's key where dagster-dbt asks for a key alone, as it
+        does for the observations on a test's parents when the test ran
+        outside the check selection."""
+
+        key = (self._mapped or {}).get(str(dbt_resource_props.get("unique_id")))
+        return key if key is not None else super().get_asset_key(dbt_resource_props)
 
     def get_asset_spec(
         self,
@@ -255,6 +284,9 @@ class ScheduleTranslator(DagsterDbtTranslator):
         ).get(unique_id)
         if props is not None:
             spec = self.ownership.apply(spec, props)
+        if unique_id in manifest.get("sources", {}):
+            key = self.mapped(manifest).get(unique_id)
+            return spec if key is None else spec.replace_attributes(key=key)
         found = self.applied(manifest, project).get(unique_id)
         if found is None:
             return spec
@@ -298,9 +330,11 @@ class ScheduleTranslator(DagsterDbtTranslator):
             unique_id = _source_id(sources, entry)
             if entry.trigger == "observation":
                 observed.add(unique_id)
+        mapped = self.mapped(manifest)
         unobserved = sorted(
             (
-                super(ScheduleTranslator, self)
+                mapped.get(unique_id)
+                or super(ScheduleTranslator, self)
                 .get_asset_spec(manifest, unique_id, project)
                 .key
                 for unique_id in manifest.get("sources", {})
