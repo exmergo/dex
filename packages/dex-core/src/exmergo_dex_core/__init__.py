@@ -69,6 +69,7 @@ _EXPORTS = {
     "CeilingRequiredError": "guards.cost_guard",
     "ClusterDependencyError": "explore.cluster",
     "ClusterError": "explore.cluster",
+    "CodeLocationLoadError": "transform.orchestration_load_check",
     "ColumnProfile": "cache",
     "ConfigEditError": "config_document",
     "ConfigurationError": "errors",
@@ -89,6 +90,7 @@ _EXPORTS = {
     "DemoDependencyError": "demo",
     "DemoError": "demo",
     "DemoPathError": "demo",
+    "DevBuildLoadError": "transform.orchestration_build",
     "DemoTargetExistsError": "demo",
     "DexCache": "cache",
     "DexConfig": "config",
@@ -96,6 +98,7 @@ _EXPORTS = {
     "DexComponentError": "orchestration_templates",
     "DexPoolError": "orchestration_templates",
     "DexError": "errors",
+    "EjectError": "transform.orchestration_eject",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
     "ElementaryLayoutError": "maintain.elementary_layouts",
@@ -123,6 +126,7 @@ _EXPORTS = {
     "NoBaselineError": "maintain.commands",
     "NoConnectorSelectedError": "errors",
     "OssieDependencyError": "ossie.loader",
+    "OrchestrationBuildError": "transform.orchestration_build",
     "OverCeilingError": "guards.cost_guard",
     "LineageSelectorError": "explore.lineage_select",
     "GraphFileError": "graph_check",
@@ -283,6 +287,12 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .transform.evidence import BuildEvidenceError
     from .transform.expected_change import ExpectationError
     from .transform.model_versions import ModelVersionError
+    from .transform.orchestration_build import (
+        DevBuildLoadError,
+        OrchestrationBuildError,
+    )
+    from .transform.orchestration_eject import EjectError
+    from .transform.orchestration_load_check import CodeLocationLoadError
     from .transform.package_repair import RepairRefusedError
     from .transform.plans import PlanError, PlanNotFoundError
     from .transform.portable import PlanDigestMismatchError, PlanDocumentError
@@ -315,6 +325,7 @@ __all__ = [
     "CeilingRequiredError",
     "ClusterDependencyError",
     "ClusterError",
+    "CodeLocationLoadError",
     "ColumnProfile",
     "ConfigEditError",
     "ConfigurationError",
@@ -335,6 +346,7 @@ __all__ = [
     "DemoError",
     "DemoPathError",
     "DemoTargetExistsError",
+    "DevBuildLoadError",
     "DexCache",
     "DexComponentError",
     "DexConfig",
@@ -344,6 +356,7 @@ __all__ = [
     "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
+    "EjectError",
     "ElementaryLayoutError",
     "ElementaryReadError",
     "ExpectationError",
@@ -372,6 +385,7 @@ __all__ = [
     "MotherDuckTokenMissingError",
     "NoBaselineError",
     "NoConnectorSelectedError",
+    "OrchestrationBuildError",
     "OssieDependencyError",
     "OverCeilingError",
     "Paradigm",

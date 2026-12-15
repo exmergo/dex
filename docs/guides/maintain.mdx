@@ -102,5 +102,22 @@ not a substitute for checking warehouse drift.
 
 </Accordion>
 
+## Check what Dagster runs
+
+With `orchestration.vendor: dagster` set, the schedule is part of what Dex checks:
+
+- `dex maintain verify` reports a deadline no trigger can meet, a model nothing
+  triggers, and a code location that does not load.
+- `dex maintain check` reports a schedule entry the declarations now derive
+  differently. With `orchestration.instance.url` naming the Dagster instance, it
+  also reports a deadline the recent runs are close to missing.
+- `dex maintain incidents` and `dex maintain diagnose` read Dagster's run
+  history as a source of test failures. Until the instance is configured, they
+  report that source as not read, never as a clean history.
+
+Repairs come back as plans, such as a re-derived schedule or a longer lead
+before a deadline. Review and apply them like any other. See
+[orchestration](/dex/reference/orchestration).
+
 See [`dex maintain`](/dex/cli/maintain) for individual drift commands and
 [cost controls](/dex/guardrails/cost-controls) for optional measurement offers.

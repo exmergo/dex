@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -63,6 +64,17 @@ def _fresh(tmp_path: Path) -> OrchestrationFixture:
     root = tmp_path / "fixture"
     root.mkdir()
     return build(root, "scheduled")
+
+
+def _dbt_pools(definitions: Any) -> set[str | None]:
+    """The pools of the dbt assets' ops; a source observation's op probes the
+    source and runs no dbt, so it joins no pool."""
+
+    return {
+        a.op.pool
+        for a in definitions.assets
+        if not a.op.name.startswith("dex_observe_")
+    }
 
 
 def _graph(fixture: OrchestrationFixture) -> dict:
@@ -151,7 +163,7 @@ def _apart(intervals: list[tuple[float, float]]) -> bool:
 def test_the_dbt_assets_join_the_connectors_pool(built):
     fixture = built("scheduled")
     definitions = load_definitions(fixture)
-    assert {a.op.pool for a in definitions.assets} == {"dex/duckdb"}
+    assert _dbt_pools(definitions) == {"dex/duckdb"}
     assert _graph(fixture)["pool"] == {
         "name": "dex/duckdb",
         "limit": 1,
@@ -164,7 +176,7 @@ def test_orchestration_pool_name_names_the_pool(built, tmp_path):
     fixture = _copy(built("scheduled"), tmp_path)
     _with_config(fixture, pool={"name": "warehouse-writers"})
     definitions = load_definitions(fixture)
-    assert {a.op.pool for a in definitions.assets} == {"warehouse-writers"}
+    assert _dbt_pools(definitions) == {"warehouse-writers"}
     graph = _graph(fixture)["pool"]
     assert (graph["name"], graph["limit"], graph["name_from"]) == (
         "warehouse-writers",
@@ -178,7 +190,7 @@ def test_an_op_pool_wins_and_is_still_held_to_one_writer(built, tmp_path):
     _with_config(fixture, pool={"name": "from-config"})
     _with_attributes(fixture, op={"pool": "from-op"})
     definitions = load_definitions(fixture)
-    assert {a.op.pool for a in definitions.assets} == {"from-op"}
+    assert _dbt_pools(definitions) == {"from-op"}
     graph = _graph(fixture)["pool"]
     assert (graph["name"], graph["limit"], graph["name_from"]) == ("from-op", 1, "op")
 
@@ -258,7 +270,7 @@ def test_one_pool_name_with_two_limits_in_one_process_is_refused():
 
     first = _process_pool("dex/test-conflict", 1)
     assert _process_pool("dex/test-conflict", 1) is first
-    with pytest.raises(DexPoolError, match="held to 1 dbt run at once"):
+    with pytest.raises(DexPoolError, match="held to a limit of 1 in this process"):
         _process_pool("dex/test-conflict", 2)
 
 

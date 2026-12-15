@@ -1165,6 +1165,14 @@ class DeclaredFactsResult:
     #: One record per declared grain this statement was to count, measured or
     #: not (#1223), in the shape :func:`~.verify.grain_record` writes.
     grain_coverage: list[dict] = field(default_factory=list)
+    #: Each (model, class, lowered column) a statement judged, a finding or
+    #: not: a declared unit, population filter or additivity whose own claim
+    #: was measured (#1728). What is not here was not measured, so a reader
+    #: holding one claim never reads its absence of findings as a pass.
+    measured: set[tuple[str, str, str]] = field(default_factory=set)
+    #: Models whose built relation held no rows when the statement ran, so
+    #: their unit and population claims had nothing to judge (#1728).
+    empty: set[str] = field(default_factory=set)
 
 
 def nothing_declared(finding_class: str, where: str) -> str:
@@ -1768,6 +1776,7 @@ def _judge_aggregate(
             )
         )
     if rows == 0:
+        result.empty.add(model)
         reason = f"{model}: the built relation has no rows"
         result.notes.append(
             f"the declared facts on {model} were not checked: the built relation "
@@ -1792,6 +1801,7 @@ def _judge_aggregate(
             )
             continue
         unit_checked = True
+        result.measured.add((model, "unit", column.lower()))
         outside = row.get(f"dex_out_{index}")
         # A percent whose every value sits within 0 to 1 is the fraction it
         # was probably computed as; a fraction outside it is arithmetic, decided
@@ -1827,6 +1837,7 @@ def _judge_aggregate(
     for index, rule, _column in probe.filters:
         present = int(row.get(f"dex_pop_{index}") or 0)
         population_checked = True
+        result.measured.add((model, "population", rule.column.lower()))
         if present == 0:
             continue
         nulls = int(row.get(f"dex_popnull_{index}") or 0)
@@ -1988,6 +1999,7 @@ def _judge_additivity(
             )
             continue
         any_verdict = True
+        result.measured.add((model, "additivity", measure.lower()))
         if not verdict:
             continue
         result.findings.append(

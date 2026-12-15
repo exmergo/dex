@@ -265,7 +265,10 @@ class Unverified(BaseModel):
     ``unattributed_high_finding`` (a high-severity finding on a model the
     plan edited that no baseline places before the plan) or
     ``downstream_population_changed`` (an unedited model below the plan's edits
-    whose rows or keys moved with nothing recording that population, #1231).
+    whose rows or keys moved with nothing recording that population, #1231),
+    or, on a build through Dagster (#1726), ``orchestration_disagrees`` (its
+    events and dbt's run results tell a model apart) or
+    ``orchestration_not_built`` (a selected model the run did not build).
     """
 
     model: str
@@ -343,7 +346,11 @@ class Obligations(BaseModel):
     #: (``satisfied``), failed (``contradicted``), or never ran (``unchecked``:
     #: ``full_refresh_only`` where the build only full-refreshed the model,
     #: ``no_incremental_test`` otherwise). A full refresh runs only the full
-    #: program, so it never answers the next incremental run (#1130).
+    #: program, so it never answers the next incremental run (#1130). A model
+    #: declaring ``partitions`` has two incremental runs, one partition's
+    #: window and the watermark, and is ``satisfied`` only where a test of each
+    #: passed; a missing kind is ``unchecked`` with ``no_window_test`` or
+    #: ``no_watermark_test`` (#1739).
     incremental_replay: list[Obligation] | None = None
     #: Each required model the plan rewrote, held to its recorded
     #: ``transform compare`` verdict: ``equivalent`` or ``as_expected`` is
@@ -419,6 +426,45 @@ class ImpactSummary(BaseModel):
     reason_code: str | None = None
 
 
+class OrchestrationModel(BaseModel):
+    """One selected model, as a build through Dagster ran it (#1726).
+
+    ``status`` is ``built`` (Dagster materialized it and the run's dbt says
+    ``success``), ``skipped``, ``failed``, ``not_run``, ``not_an_asset`` (no
+    asset stands for it, such as an ephemeral model) or ``disagrees`` (Dagster's
+    events and dbt's run results tell it apart). ``blocking_failed`` names each
+    blocking check that failed on it, by its dbt test's name.
+    """
+
+    model: str
+    status: str
+    checks_passed: int = 0
+    blocking_failed: list[str] = Field(default_factory=list)
+
+
+class OrchestrationSummary(BaseModel):
+    """What a build through Dagster did, in codes, counts and manifest names
+    (#1726): the mode it ran in (``dev_build`` as the run's materializations,
+    else its stored tag, say it; ``mixed`` or ``unproven`` where they do not),
+    the run's state (``succeeded``, ``failed``,
+    ``interrupted``, ``timed_out`` or ``not_run``), and a record per selected
+    model. ``agrees`` is false where a materialization and the run's dbt results
+    disagree about a model. ``counts`` keeps every status however many models
+    the budget leaves named."""
+
+    mode: str
+    run: str
+    selected: int = 0
+    materialized: int = 0
+    agrees: bool = True
+    counts: dict[str, int] = Field(default_factory=dict)
+    models: list[OrchestrationModel] = Field(default_factory=list)
+    #: The models a ``partitions`` entry names (#1738): ``dev_build`` builds
+    #: them unpartitioned, as plain ``dbt build`` does, so no windowed run of
+    #: theirs was exercised. Absent when none.
+    partitions_not_exercised: list[str] | None = None
+
+
 class BuildCompletion(BaseModel):
     """The bounded lead of a build payload. See the module docstring."""
 
@@ -438,6 +484,8 @@ class BuildCompletion(BaseModel):
     obligations: Obligations = Field(default_factory=Obligations)
     refactor_comparison: list[ComparisonState] | None = None
     cold: ColdSummary | None = None
+    #: A build that went through Dagster (#1726); absent on every other build.
+    orchestration: OrchestrationSummary | None = None
     details: list[str] = Field(default_factory=lambda: list(_DETAILS))
     elided: dict[str, int] = Field(default_factory=dict)
 
@@ -1025,6 +1073,7 @@ def summarize_completion(
     repair: Mapping[str, Any] | None = None,
     population_accepted: Mapping[str, Any] | None = None,
     unchecked_tests: Mapping[str, str] | None = None,
+    orchestration: Mapping[str, Any] | None = None,
     budget: int = COMPLETION_BUDGET_BYTES,
 ) -> BuildCompletion:
     """Reduce a build's evidence to the bounded block that leads its payload.
@@ -1121,9 +1170,26 @@ def summarize_completion(
     completion.obligations.repair = (
         _repair_obligations(repair, evidence, graph, verification, cold) or None
     )
+    completion.orchestration = _orchestration_summary(orchestration)
     completion.unverified = (
         _unverified(completion, comparisons, verification, evidence) or None
     )
+    if completion.orchestration is not None:
+        disagreeing = [
+            Unverified(model=m.model, reason="orchestration_disagrees")
+            for m in completion.orchestration.models
+            if m.status == "disagrees"
+        ]
+        # A selected model the run did not build leaves the change unfinished
+        # however dbt exited: a schedule-only plan's deliverables are
+        # undetermined, so this is where its models are held to it.
+        disagreeing += [
+            Unverified(model=m.model, reason="orchestration_not_built", detail=m.status)
+            for m in completion.orchestration.models
+            if m.status in _ORCHESTRATION_UNBUILT
+        ]
+        if disagreeing:
+            completion.unverified = [*(completion.unverified or []), *disagreeing]
     if completion.unverified and completion.outcome == BuildOutcome.VALIDATED.value:
         completion.outcome = BUILT_UNVERIFIED
     if prerequisites:
@@ -1134,6 +1200,52 @@ def summarize_completion(
         completion.details = [*completion.details, "data.offer"]
     _fit(completion, budget)
     return completion
+
+
+#: The order a build through Dagster lists its models in: what is not done
+#: first, so a cut to the budget keeps it (#1726).
+_ORCHESTRATION_ORDER = {
+    "disagrees": 0,
+    "failed": 1,
+    "skipped": 2,
+    "not_run": 3,
+    "not_an_asset": 4,
+    "built": 5,
+}
+
+
+#: The statuses of a selected model the run did not build.
+_ORCHESTRATION_UNBUILT = frozenset({"failed", "skipped", "not_run"})
+
+
+def _orchestration_summary(
+    record: Mapping[str, Any] | None,
+) -> OrchestrationSummary | None:
+    """The ``orchestration`` block of a build through Dagster, its models
+    ordered unfinished first, every status counted."""
+
+    if not record:
+        return None
+    models = [
+        OrchestrationModel.model_validate(m)
+        for m in record.get("models") or []
+        if isinstance(m, Mapping)
+    ]
+    models.sort(key=lambda m: (_ORCHESTRATION_ORDER.get(m.status, 0), m.model))
+    return OrchestrationSummary(
+        mode=str(record.get("mode") or ""),
+        run=str(record.get("run") or ""),
+        selected=int(record.get("selected") or 0),
+        materialized=int(record.get("materialized") or 0),
+        agrees=bool(record.get("agrees", True)),
+        counts=dict(sorted(Counter(m.status for m in models).items())),
+        models=models,
+        partitions_not_exercised=(
+            sorted(str(m) for m in record["partitions_not_exercised"])
+            if record.get("partitions_not_exercised")
+            else None
+        ),
+    )
 
 
 def _conversion_obligations(
@@ -1236,7 +1348,8 @@ def _replay_obligations(
     that overrides it to true. A failing one is ``contradicted``, even beside a
     passing one, and otherwise a passing one is ``satisfied``. With none in the
     build the obligation is ``unchecked``, and the reason says whether a full
-    refresh is what stood in for it.
+    refresh is what stood in for it. A partitioned model needs a passing test
+    of each of its two runs (:func:`_partitioned_replay`, #1739).
     """
 
     if not recorded:
@@ -1249,6 +1362,9 @@ def _replay_obligations(
         if required and not answers & required:
             continue
         ran = [statuses[uid] for uid in facts.get("tests") or () if uid in statuses]
+        if facts.get("partitioned"):
+            out.append(_partitioned_replay(model, facts, statuses))
+            continue
         # A failing test wins over a passing one: the branch is wrong for the
         # case that test pins, whatever another test shows.
         if any(status in _FAILED for status in ran):
@@ -1278,6 +1394,43 @@ def _replay_obligations(
                 )
             )
     return out
+
+
+def _partitioned_replay(
+    model: str, facts: Mapping[str, Any], statuses: Mapping[str, str]
+) -> Obligation:
+    """The replay obligation of a model declaring ``partitions`` (#1739): it
+    has two incremental runs, a partition's window and the watermark a run
+    with no partition takes, and is ``satisfied`` only where a test of each
+    passed. Any failing incremental test is ``contradicted``; a kind with no
+    passing test is ``unchecked``, naming it (``no_window_test``, then
+    ``no_watermark_test``). A test setting only one window var pins neither
+    run and satisfies neither kind."""
+
+    kinds = facts.get("kinds") or {}
+    ran = {uid: statuses[uid] for uid in facts.get("tests") or () if uid in statuses}
+    if any(status in _FAILED for status in ran.values()):
+        return Obligation(
+            model=model,
+            kind="incremental_replay",
+            status="contradicted",
+            finding="incremental_test_failed",
+        )
+    passed = {kinds.get(uid, "watermark") for uid, s in ran.items() if s in _PASSED}
+    if {"window", "watermark"} <= passed:
+        return Obligation(model=model, kind="incremental_replay", status="satisfied")
+    if not ran and facts.get("full_refreshed"):
+        reason = "full_refresh_only"
+    elif "window" not in passed:
+        reason = "no_window_test"
+    else:
+        reason = "no_watermark_test"
+    return Obligation(
+        model=model,
+        kind="incremental_replay",
+        status="unchecked",
+        reason_code=reason,
+    )
 
 
 #: A recorded comparison verdict, as the obligation it settles (#1157).
@@ -1664,6 +1817,16 @@ def _fit(completion: BuildCompletion, budget: int) -> None:
             _NAMES,
             "assurance.unchecked_tests",
         )
+    if completion.orchestration is not None:
+        # The counts stay whole; the records, unfinished first, are cut (#1726).
+        cap_list(completion.orchestration, "models", _NAMES, "orchestration.models")
+        if completion.orchestration.partitions_not_exercised is not None:
+            cap_list(
+                completion.orchestration,
+                "partitions_not_exercised",
+                _NAMES,
+                "orchestration.partitions_not_exercised",
+            )
     completion.elided = dict(elided)
     if completion.size() <= budget:
         return
@@ -1731,6 +1894,29 @@ def _fit(completion: BuildCompletion, budget: int) -> None:
         cap_list(
             completion.deliverables, "blocked", max(keep, 1), "deliverables.blocked"
         )
+        if completion.orchestration is not None:
+            cap_list(
+                completion.orchestration,
+                "models",
+                max(keep, 1),
+                "orchestration.models",
+            )
+            if completion.orchestration.partitions_not_exercised is not None:
+                cap_list(
+                    completion.orchestration,
+                    "partitions_not_exercised",
+                    keep,
+                    "orchestration.partitions_not_exercised",
+                )
+                if not completion.orchestration.partitions_not_exercised:
+                    # Every name counted under `elided`; nothing left to list.
+                    completion.orchestration.partitions_not_exercised = None
+            for model in completion.orchestration.models:
+                if len(model.blocking_failed) > max(keep, 1):
+                    elided["orchestration.blocking_failed"] += len(
+                        model.blocking_failed
+                    ) - max(keep, 1)
+                    model.blocking_failed = model.blocking_failed[: max(keep, 1)]
         if completion.refactor_comparison is not None:
             cap_list(completion, "refactor_comparison", keep, "refactor_comparison")
         if completion.cold is not None:

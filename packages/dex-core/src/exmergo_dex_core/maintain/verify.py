@@ -2226,6 +2226,7 @@ def row_population_plan(
     *,
     scope: set[str] | None = None,
     recomputed: Collection[str] = (),
+    skipped: dict[str, str] | None = None,
 ) -> tuple[list[RowPopulationCheck], list[str], list[str]]:
     """Line every buildable model up against the relation it is built from.
 
@@ -2258,12 +2259,18 @@ def row_population_plan(
     project's time spine (a `time_spine:` config, or the `metricflow_time_spine`
     name dbt required before it), or a model generated in SQL. A model that only
     joins one is unaffected.
+
+    ``skipped``, where given, is filled with each model the plan names but does
+    not compare, by label, with a reason code (#1728): ``incremental``,
+    ``microbatch``, ``not_compiled``, ``no_driving_parent``, ``generated_rows``
+    or ``anchored_parent``.
     """
 
     import sqlglot
 
     from .. import sql_shape
 
+    skip = skipped if skipped is not None else {}
     nodes = _manifest_nodes(project_dir)
     if nodes is None:
         return (
@@ -2359,20 +2366,24 @@ def row_population_plan(
                 isinstance(config, dict) and config.get("full_refresh") is False
             ):
                 incremental.append(name)
+                skip[name] = "incremental"
                 continue
             if isinstance(config, dict) and (
                 config.get("incremental_strategy") == "microbatch"
             ):
                 microbatch.append(name)
+                skip[name] = "microbatch"
                 continue
         if not (isinstance(code, str) and code.strip()):
             uncompiled.append(name)
+            skip[name] = "not_compiled"
             continue
 
         try:
             tree = sqlglot.parse_one(code, read=dialect)
         except Exception:
             unfollowable.append(f"{name} (dex could not parse its compiled SQL)")
+            skip[name] = "no_driving_parent"
             continue
         if tree is None:  # pragma: no cover - an empty parse needs empty SQL
             continue
@@ -2384,11 +2395,13 @@ def row_population_plan(
         if table is None:
             if reason == _GENERATED_SQL:
                 generated.append(name)
+                skip[name] = "generated_rows"
                 non_population.setdefault(
                     strip_relation_quoting(relation), _GENERATED_PARENT
                 )
             else:
                 unfollowable.append(f"{name} ({reason})")
+                skip[name] = "no_driving_parent"
             continue
 
         parent_relation, parent = name_of(_table_name(table))
@@ -2468,6 +2481,8 @@ def row_population_plan(
         checks = [
             check for check in checks if check.parent_relation not in non_population
         ]
+        for check in anchored:
+            skip[check.model] = "anchored_parent"
         anchored_note = "row population was not compared for " + ", ".join(
             f"{check.model} (its driving parent '{check.parent}' is "
             f"{non_population[check.parent_relation]}, which supplies anchors "
@@ -2619,6 +2634,41 @@ def row_population_findings(
             "counting it was not free)"
         )
     return findings, notes
+
+
+def row_population_status(
+    checks: list[RowPopulationCheck],
+    counts: dict[str, int],
+    absent: set[str] | None = None,
+    deferred: set[str] | None = None,
+) -> dict[str, tuple[str, str | None]]:
+    """Each check's model, by label, to whether its counts were compared (#1728).
+
+    ``measured`` where both counts were read and the parent holds rows (so
+    :func:`row_population_findings` judged it, a finding or not);
+    ``not_applicable`` with ``empty_input`` for an empty parent; otherwise
+    ``unchecked`` with ``no_relation``, ``parent_not_built``, ``scan_offered``
+    or ``no_catalog_count``. The same branches that function takes, so a model
+    it silently skipped is never read as one it compared.
+    """
+
+    out: dict[str, tuple[str, str | None]] = {}
+    absent, deferred = absent or set(), deferred or set()
+    for check in checks:
+        relation, parent_relation = check.relations
+        if relation in absent:
+            out[check.model] = ("unchecked", "no_relation")
+        elif {relation, parent_relation} & deferred:
+            out[check.model] = ("unchecked", "scan_offered")
+        elif parent_relation in absent:
+            out[check.model] = ("unchecked", "parent_not_built")
+        elif counts.get(relation) is None or counts.get(parent_relation) is None:
+            out[check.model] = ("unchecked", "no_catalog_count")
+        elif counts.get(parent_relation) == 0:
+            out[check.model] = ("not_applicable", "empty_input")
+        else:
+            out[check.model] = ("measured", None)
+    return out
 
 
 def damp_fanout(

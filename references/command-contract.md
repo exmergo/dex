@@ -98,9 +98,18 @@ dex demo [path]                   -> generate a seeded local DuckDB warehouse (t
                                      two incidents to read (#1477, #1623), and a dbt
                                      semantic layer, one
                                      semantic model keyed on the failing column, so
-                                     diagnose names what reads it (#1478);
+                                     diagnose names what reads it (#1478), and one mart
+                                     with a 07:00 Europe/Rome deadline; beside it,
+                                     demo_project/orchestration/, a Dagster project
+                                     running that dbt project with the schedule
+                                     transform plan derives, which dg dev loads and
+                                     runs offline, and demo_project/dagster_home/
+                                     (#1741), written without the [dagster] extra too;
                                      reports every artifact under data.created and
-                                     names what to run next under data.next_steps. A relative path
+                                     names what to run next under data.next_steps,
+                                     dg dev and the two settings the demo leaves
+                                     to the user (orchestration.instance.url,
+                                     orchestration.vendor) included. A relative path
                                      resolves against --repo-root and is reported
                                      relative to it; the next steps carry the same
                                      --repo-root so they run as printed. Create-only
@@ -448,7 +457,20 @@ dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applie
                                      is set aside on its own record, a flag read in a macro is
                                      attributed to the models calling it (macro_reads), and a disabled
                                      model that reads the flag is named under not_compiled (#1156;
-                                     skills/transform/references/feature-toggles.md)
+                                     skills/transform/references/feature-toggles.md).
+                                     A declaration stating partitions writes the window into the
+                                     model's one {% if is_incremental() %} branch as a nested
+                                     {% if var('min_date', none) is not none and var('max_date',
+                                     none) is not none %}, its {% else %} the branch verbatim; any
+                                     rewrite in the plan (Dex's or the payload's) is refused, naming
+                                     the model, where the fallback is not the original branch
+                                     verbatim or the full build changed, and none is offered a
+                                     compare. partitions is refused, naming why, where no window can
+                                     be written (no one flat branch, no single watermark comparison),
+                                     and where a re-run would load the window twice (append, or merge
+                                     or delete+insert with no unique_key); a model reading both vars
+                                     is accepted as written (#1739;
+                                     skills/transform/references/declarations.md)
 dex transform apply [plan-id]     -> write diffs into the dbt project (a reviewable git diff);
                                      no id means the latest unapplied plan of any kind, named in
                                      data.resolved_plan and a warnings line, and an empty id is refused
@@ -648,6 +670,30 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      what verification
                                      ran and suppressed, the declared obligations by status, and where the
                                      full evidence is, so a truncated read still has the answer.
+                                     A plan that touched orchestration (orchestration.vendor set, an
+                                     orchestration_yml edit) builds through Dagster (#1726): after
+                                     assert_dev_target, --cold-deps, a missing [dagster] extra and an
+                                     ejected, plain-dbt or component-less code location are refused
+                                     before anything is built or Dagster imported; pricing and the
+                                     handshake are a dbt build's; then Dex loads the code location in
+                                     the component's dev_build mode on the dev target, in its own
+                                     process on an ephemeral instance, and materializes the models
+                                     the plan edits and those whose schedule entry it adds or
+                                     changes, narrowed by --select (a --select naming none of them, or
+                                     given where none is in the dev manifest or the early dbt ls
+                                     fails, is refused before any dbt step; the price, the setup and
+                                     the build run on an exact selector of the narrowed nodes; a
+                                     selection that changed by the build is refused).
+                                     data.completion.orchestration then holds the mode
+                                     (dev_build, read from each materialization's dex/load_mode), the
+                                     run's state, counts, and one record per model (built, skipped,
+                                     failed, not_run, not_an_asset, disagrees; the checks passed and
+                                     the blocking checks failed); a disagreement between Dagster's
+                                     events and dbt's run results is built_unverified
+                                     (orchestration_disagrees), and a selected model the run did not
+                                     build is built_unverified too (orchestration_not_built); a team's
+                                     own asset check and include_metadata do not run. See
+                                     references/orchestration.md.
                                      With --verify and a plan carrying a toggle (#1113),
                                      data.verification.toggle judges the built relations' columns from
                                      metadata at the value this build gave the flag: every model when
@@ -659,7 +705,11 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      model the plan edited: satisfied when a unit test overriding
                                      is_incremental to true passed in this build, contradicted
                                      (incremental_test_failed) when it failed, else unchecked
-                                     (full_refresh_only, no_incremental_test) (#1130).
+                                     (full_refresh_only, no_incremental_test) (#1130). A model
+                                     declaring partitions is satisfied only where a window test
+                                     (overrides.vars sets min_date and max_date) and a watermark
+                                     test (neither) both passed, else unchecked (no_window_test,
+                                     no_watermark_test) (#1739).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
@@ -756,7 +806,10 @@ dex transform test --scaffold <m> -> plan a unit_tests: skeleton for model <m>: 
                                      named in data.window_boundaries (#1112). A model with an
                                      {% if is_incremental() %} branch gets a second test with the
                                      is_incremental override and a typed `this` fixture, with rows
-                                     before, on and after the watermark it read (data.incremental)
+                                     before, on and after the watermark it read (data.incremental).
+                                     A branch holding the partition window gets a third,
+                                     test_<model>_window, passing min_date and max_date in
+                                     overrides: vars: with rows on both edges of the window (#1739)
 dex transform test --mutate <m>   -> measure the tests <m> already has: plant standard analytics
                                      defects in its SQL one at a time, run its own tests against each,
                                      and report which defects nothing caught. Dev-target only, and
@@ -1234,7 +1287,52 @@ what each field renders into:
 `project_yml`, `profiles_yml`, `semantic_document` (optional on `semantic
 ossie define|update|plan`), or `orchestration_yml` (`dex_schedule.yml` and a
 component's `defs.yaml` under `orchestration.path`, its path written from the
-repository root; see `references/orchestration.md`). Each edit also has an `op`:
+repository root; see `references/orchestration.md`). With `orchestration.vendor`
+set, `transform plan` also derives `dex_schedule.yml` from the declarations
+whenever the plan edits the dbt project, as an `orchestration_yml` edit in the
+same plan, and reports it under `data.orchestration`: one row per entry, the
+reference it was compared with, and the entries edited by hand that stand
+(`divergences`); an entry Dagster would refuse refuses the plan naming the
+model ("Deriving the schedule" in `references/orchestration.md`). The changed
+rows come first; a model no trigger reaches is listed under `orphans`, and a
+hand-kept trigger outside its freshness window as an `outside_window`
+divergence, each with a warning; and each observed source's probe is priced
+per tick under its row's `cost` and per day under `probe_cost`, `estimated`
+or `unknown` with a reason, `complete` only where every source was priced
+("What the plan shows of the schedule it leaves" and "The probe price" in
+`references/orchestration.md`). A plan writing a schedule that holds a
+`partitions` entry also writes the shipped `dex_relations_exist` macro into the
+dbt project's macro paths, as a `macro_sql` edit in the same plan, where
+neither the project nor the plan defines a macro of that name, unless the plan
+also edits model SQL other than a partition window rewrite and is not global
+already, where it is left out with a warning naming
+`dex transform macro dex_relations_exist`, so the downstream impact check still runs; a partitioned
+Dagster run reads its models' relations through it before dbt builds, and
+refuses a never-built model's run without the `full_refresh` run config over
+the whole range ("The first full refresh" in `references/orchestration.md`,
+#1740). Such a
+plan, and one carrying an `orchestration_yml` edit, runs `dg check defs` on a
+throwaway copy of the tree it leaves before it is stored (a plan whose every
+edit already matches the tree stores nothing and loads nothing, so its
+result says nothing of the code location): a location that does not load
+refuses the plan, carrying the component's own reason where the component
+refused (Dex's message for the refusal's code, with only identifier-shaped
+parameters filled in, since team code in the same process can print the
+component's line), naming the file and line with the message withheld where a team's
+own file failed, and saying so where `dg` could not start; the
+`[dagster]` extra missing refuses it naming the extra and `--no-parse`, and
+each edge the component's graph and the derivation's disagree on is listed
+under `data.orchestration.graph_disagreements`, a `downstream` entry reached
+through one refusing the plan; a test or node where dbt's `tag:` selection and
+Dex's held-out rule disagree, as the component's graph file records it, refuses
+the plan where it is a refusable case the code location did not have
+before the plan (read from a second load of the location as it stood) and
+is a note under `data.orchestration.held_out_check` otherwise: where it
+already stands, where it is a `tagged_parent` or a `case_variant`, which
+never refuse, and where the location before the plan could not be loaded,
+when no case refuses (#1886);
+`--no-parse` runs neither ("Loading the code
+location before a plan is stored" in `references/orchestration.md`). Each edit also has an `op`:
 `upsert` (create or update, the default, carrying `content`) or `delete` (remove
 the file, no `content`). A delete is a reviewable diff pinned to the file's hash
 like any other edit, and it is guarded: the plan is refused if any surviving file
@@ -2200,7 +2298,10 @@ default, or a filter or operator after it is refused. A key naming a location
   was ready, an undeclared population change apply did not accept, or a
   high-severity finding the plan introduced (or, with no baseline, one on a
   model it edited), or an unedited model below the plan's edits whose rows or
-  keys moved with nothing recording that population (#1231). It is set on
+  keys moved with nothing recording that population (#1231), or, on a build
+  through Dagster, a model Dagster's materializations and dbt's run results
+  disagree about (`orchestration_disagrees`) or did not build
+  (`orchestration_not_built`, #1726). It is set on
   `data.outcome` and `data.completion.outcome`;
   `data.evidence.outcome` keeps `validated`, since a host recomputes that one
   from the evidence alone. `data.evidence` is where the

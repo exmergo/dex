@@ -382,6 +382,16 @@ def apply_document(
     project = Path(repo_root) / (project_dir or plan.project_dir).replace("\\", "/")
     edits: list[Edit] = [edit.as_edit() for edit in plan.edits]
 
+    if plan.edit_target == "orchestration" or any(
+        edit.kind is EditKind.ORCHESTRATION_EJECT for edit in plan.edits
+    ):
+        # An eject's surface is the files the stored plan named under the
+        # orchestration project the planning checkout read (#1751); a plan
+        # document carries no orchestration target to re-check them against.
+        raise PlanDocumentError(
+            "this plan ejects an orchestration project; apply it with `dex "
+            "transform apply <plan-id>` in the checkout that made it"
+        )
     if plan.edit_target == "semantic":
         if semantic_layer is None:
             raise PlanDocumentError(

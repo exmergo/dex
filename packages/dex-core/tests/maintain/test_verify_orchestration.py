@@ -1,0 +1,295 @@
+"""``maintain verify`` holds the project to its orchestration contract (#1737).
+
+Each finding has a fixture that raises it and the corrected fixture that does
+not: the schedule as ``transform plan`` derives it is the corrected one, and a
+hand edit of it, or a declaration it cannot carry, is the one that raises.
+The repositories are :mod:`tests.transform.schedule_helpers`'s: a dbt project
+of plain models with freshness declared in YAML, and orchestration on. The
+clock is pinned.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from exmergo_dex_core import DexEngine
+from exmergo_dex_core.maintain import orchestration_contract as oc
+from exmergo_dex_core.orchestration_schedule import load_schedule
+from exmergo_dex_core.transform import orchestration_load_check as olc
+
+from ..transform.schedule_helpers import (
+    ROME,
+    SCHEDULE,
+    apply,
+    pin_clock,
+    plan,
+    repo,
+    schema,
+    yml,
+)
+
+pytest.importorskip("duckdb")
+
+MODELS = {
+    "stg_orders": "select * from {{ source('shop', 'orders') }}",
+    "fct_orders": "select * from {{ ref('stg_orders') }}",
+}
+
+SEVEN = {"deadline": "07:00", "timezone": ROME, "basis": "capture"}
+
+
+def _derived(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared: str) -> Path:
+    """The repository with ``declared`` as its properties file and the schedule
+    ``transform plan`` derives from it applied."""
+
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, MODELS)
+    result = plan(root, yml(declared))
+    assert result.plan_id, result
+    apply(root, result.plan_id)
+    assert (root / SCHEDULE).is_file()
+    return root
+
+
+def _contract(root: Path, *, load: bool = False) -> oc.Contract:
+    with DexEngine.from_repo(str(root)) as engine:
+        return oc.check(engine, load=load)
+
+
+def _codes(contract: oc.Contract) -> list[str]:
+    return [f.code for f in contract.findings]
+
+
+def _edit(root: Path, old: str, new: str) -> str:
+    path = root / SCHEDULE
+    text = path.read_text(encoding="utf-8")
+    assert old in text, text
+    edited = text.replace(old, new)
+    path.write_text(edited, encoding="utf-8")
+    load_schedule(edited)  # the hand edit loads: only verify catches it
+    return edited
+
+
+# --- deadline_unreachable -----------------------------------------------------------
+
+
+def test_the_derived_trigger_meets_its_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    contract = _contract(root)
+
+    assert contract.findings == []
+    assert "orchestration" not in contract.suppressed
+
+
+def test_a_trigger_moved_after_its_deadline_cannot_meet_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    # The derived trigger fires two hours ahead of 07:00; moved to 08:00.
+    _edit(root, 'cron: "0 5 * * *"', 'cron: "0 8 * * *"')
+    contract = _contract(root)
+
+    [finding] = [f for f in contract.findings if f.code == "deadline_unreachable"]
+    assert finding.identifier == "fct_orders"
+    assert finding.severity == "high"
+    assert finding.data["deadline"] == "07:00"
+    assert "columns.loaded_at.freshness.deadline" in finding.detail
+
+
+def test_a_deadline_not_carried_is_judged_against_the_carried_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A capture deadline at 09:00 is carried (its trigger at 07:00); a
+    # business one at 06:00 is listed under not_carried, and 07:00 is after it.
+    declared = schema(
+        {
+            "fct_orders": {
+                "loaded_at": {
+                    "deadline": "09:00",
+                    "timezone": ROME,
+                    "basis": "capture",
+                },
+                "ordered_at": {
+                    "deadline": "06:00",
+                    "timezone": ROME,
+                    "basis": "business",
+                },
+            }
+        }
+    )
+    root = _derived(tmp_path, monkeypatch, declared)
+    contract = _contract(root)
+
+    [finding] = [f for f in contract.findings if f.code == "deadline_unreachable"]
+    assert finding.column == "ordered_at"
+    assert finding.data["deadline"] == "06:00"
+    assert finding.data["not_carried"] is True
+    assert "columns.ordered_at.freshness.deadline" in finding.detail
+    assert "not_carried" in finding.detail
+
+
+def test_an_entry_whose_ticks_miss_its_own_window_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    # A window on the staging model, written by hand, that its daily cron
+    # cannot keep.
+    _edit(
+        root,
+        "  - model: stg_orders\n    trigger: downstream\n",
+        "  - model: stg_orders\n    trigger: on_cron\n"
+        '    cron: "0 3 * * *"\n    tz: UTC\n'
+        "    freshness: {kind: materialized_within, fail_window: 6h}\n",
+    )
+    contract = _contract(root)
+
+    [finding] = [f for f in contract.findings if f.identifier == "stg_orders"]
+    assert finding.code == "deadline_unreachable"
+    assert finding.data["policy"] == "materialized_within"
+
+
+# --- root_untriggered ---------------------------------------------------------------
+
+
+def test_a_root_nothing_triggers_holds_up_its_consumer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    _edit(
+        root,
+        "  - model: stg_orders\n    trigger: downstream\n",
+        "  - model: stg_orders\n    trigger: none\n",
+    )
+    contract = _contract(root)
+
+    [finding] = [f for f in contract.findings if f.code == "root_untriggered"]
+    assert finding.identifier == "stg_orders"
+    assert finding.data["consumers"] == ["fct_orders"]
+    assert finding.data["reason"] == "trigger_none"
+
+
+def test_the_derived_root_is_triggered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+
+    assert "root_untriggered" not in _codes(_contract(root))
+
+
+# --- schedule_entry_dangling --------------------------------------------------------
+
+
+def test_an_entry_naming_a_model_that_is_gone_dangles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    path = root / SCHEDULE
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        .replace("jobs:", "  - model: dim_gone\n    trigger: none\njobs:")
+        .replace("entries:\n", "entries:\n", 1),
+        encoding="utf-8",
+    )
+    load_schedule(path.read_text(encoding="utf-8"))
+    contract = _contract(root)
+
+    [finding] = [f for f in contract.findings if f.code == "schedule_entry_dangling"]
+    assert finding.identifier == "dim_gone"
+    assert finding.severity == "medium"
+
+
+def test_an_entry_naming_a_model_the_project_defines_does_not_dangle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+
+    assert "schedule_entry_dangling" not in _codes(_contract(root))
+
+
+# --- orchestration_unloadable -------------------------------------------------------
+
+
+def _load_raises(monkeypatch: pytest.MonkeyPatch, error: Exception | None) -> None:
+    def check(*_a: Any, **_k: Any) -> None:
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(olc, "check_code_location", check)
+
+
+def test_a_code_location_that_does_not_load_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    _load_raises(monkeypatch, olc.CodeLocationLoadError("the component refused it"))
+    contract = _contract(root, load=True)
+
+    [finding] = [f for f in contract.findings if f.code == "orchestration_unloadable"]
+    assert finding.severity == "high"
+    assert "the component refused it" in finding.detail
+
+
+def test_a_code_location_that_loads_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    _load_raises(monkeypatch, None)
+    contract = _contract(root, load=True)
+
+    assert contract.findings == []
+    assert "orchestration_load" not in contract.suppressed
+
+
+def test_a_load_without_the_dagster_extra_is_suppressed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.dagster_dependency import DagsterDependencyError
+
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    _load_raises(monkeypatch, DagsterDependencyError("install [dagster]"))
+    contract = _contract(root, load=True)
+
+    assert "orchestration_unloadable" not in _codes(contract)
+    assert "install [dagster]" in contract.suppressed["orchestration_load"]
+
+
+# --- through maintain verify --------------------------------------------------------
+
+
+def test_verify_reports_the_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    _edit(root, 'cron: "0 5 * * *"', 'cron: "0 8 * * *"')
+    _load_raises(monkeypatch, None)
+    with DexEngine.from_repo(str(root)) as engine:
+        result = engine.verify()
+
+    assert "deadline_unreachable" in [f.code for f in result.findings]
+    assert "orchestration" not in result.suppressed
+
+
+def test_verify_with_no_orchestration_block_says_the_class_was_not_checked(
+    tmp_path: Path,
+):
+    root = repo(tmp_path, MODELS)
+    config = root / ".dex" / "config.yml"
+    text = config.read_text(encoding="utf-8")
+    config.write_text(text.split("orchestration:")[0], encoding="utf-8")
+    with DexEngine.from_repo(str(root)) as engine:
+        result = engine.verify()
+
+    assert "orchestration" in result.suppressed
+    assert "orchestration.vendor is unset" in result.suppressed["orchestration"]
+    assert not [f for f in result.findings if f.axis == "orchestration"]
+
+
+def test_verify_of_chosen_classes_does_not_select_the_contract(tmp_path: Path):
+    from exmergo_dex_core.maintain.commands import verify
+
+    root = repo(tmp_path, MODELS)
+    with DexEngine.from_repo(str(root)) as engine:
+        result = verify(engine, classes=frozenset({"grain"}))
+
+    assert result.suppressed["orchestration"] == "not_selected"

@@ -627,6 +627,7 @@ def apply_declarations(
     monitors: Any = None,
     monitor_rows: list[dict[str, Any]] | None = None,
     monitor_domains: Any = None,
+    window_targets: list[tuple[str, str, str, str]] | None = None,
 ) -> tuple[list[PlanEdit], list[str]]:
     """Validate ``declarations`` and render them into the plan's edits.
 
@@ -642,6 +643,9 @@ def apply_declarations(
     ``monitors`` and ``monitor_rows`` are the vendor monitors' gate and rows
     (#1482; see :func:`render`); a gate that stays closed adds one warning.
     ``monitor_domains`` reads the dimension columns' domains (#1484).
+    ``window_targets`` collects ``(model, label, SQL path, time column)`` for
+    each file a declaration's own ``partitions`` governs, which
+    :mod:`.partition_window` writes the window into (#1739).
     """
 
     files = post_change_files(view, edits)
@@ -659,7 +663,14 @@ def apply_declarations(
     warnings: list[str] = []
     for declaration in declarations:
         warnings.extend(
-            _check(declaration, files, view, cache=cache, pii_overrides=pii_overrides)
+            _check(
+                declaration,
+                files,
+                view,
+                cache=cache,
+                pii_overrides=pii_overrides,
+                window_targets=window_targets,
+            )
         )
 
     flagged_tests: list[bool] = []
@@ -811,6 +822,7 @@ def _check(
     *,
     cache: Any,
     pii_overrides: Any,
+    window_targets: list[tuple[str, str, str, str]] | None = None,
 ) -> list[str]:
     model = declaration.model
     warnings: list[str] = []
@@ -917,16 +929,241 @@ def _check(
             )
         )
 
+    partitions = declaration.partitions or _retained_partitions(files, model)
+    if partitions is not None:
+        governed = _check_partitions(
+            declaration, partitions, files, sql_path, produced, cache, warnings
+        )
+        if declaration.partitions is not None and window_targets is not None:
+            # Only a partitions this declaration states is written into the
+            # SQL; one the YAML already holds is left as it is (#1739).
+            window_targets.extend(
+                (model, label, path, column) for label, path, column in governed
+            )
+
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
     warnings.extend(_partial_intent(declaration, produced, declared_columns))
     return warnings
 
 
+def _check_partitions(
+    declaration: Declaration,
+    partitions: Any,
+    files: Mapping[str, str],
+    sql_path: str,
+    produced: set[str] | None,
+    cache: Any = None,
+    warnings: list[str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Refuse a ``partitions`` (#1738) an orchestrator could not build: on a
+    model dbt does not materialize ``incremental`` (a table or a view rebuilds
+    whole, so a window of partitions would replace it with that window), or
+    with no ``role: time`` column to cut the window on, or with several and
+    none named, or cut on a column the model does not output. Read as the plan
+    leaves the files: the declaration's own ``partitions``, else the one the
+    model's YAML already states, against the roles the declaration leaves.
+    An hour grain on a column whose type is known to be a date is refused too
+    (#1739): an hour's window compared with a date selects no row. Where the
+    type cannot be read, ``warnings`` says so.
+
+    Returns ``(label, SQL path, time column)`` for each file it governs."""
+
+    from .materialization import materialized
+
+    model = declaration.model
+    targets = _partition_sql_paths(model, files, sql_path)
+    for label, path in targets:
+        how = materialized(files, path, label)
+        if how != "incremental":
+            which = "" if label == model else f" (its version {label})"
+            raise DeclarationError(
+                f"'{model}'{which} declares partitions, but dbt materializes it as "
+                f"`{how}`; partitions belong on an incremental model, whose run "
+                "adds one window of rows (set `materialized='incremental'` first, "
+                "or drop `partitions`)"
+            )
+    versioned = not (len(targets) == 1 and targets[0][0] == model)
+    governed: list[tuple[str, str, str]] = []
+    for label, path in targets:
+        # A version's own columns replace the shared ones, so each version is
+        # held to its own time roles and its own SELECT list.
+        which = f" (its version {label})" if versioned and label != model else ""
+        times = _time_columns(declaration, files, label if versioned else None)
+        outputs = (
+            select_columns(files[path]) if versioned and path in files else produced
+        )
+        column = _check_partition_column(
+            model, which, partitions, declaration, files, times, outputs, path
+        )
+        if getattr(partitions.grain, "value", partitions.grain) == "hour":
+            _check_hour_grain(model, which, label, path, column, files, cache, warnings)
+        governed.append((label, path, column))
+    return governed
+
+
+def _check_hour_grain(
+    model: str,
+    which: str,
+    label: str,
+    path: str,
+    column: str,
+    files: Mapping[str, str],
+    cache: Any,
+    warnings: list[str] | None,
+) -> None:
+    """Refuse hourly partitions cut on a date column (#1739): the window an
+    hour's run passes (``YYYY-MM-DD HH:MM:SS``) compared with a date reads as
+    that date, so every hour's window selects no row. Warn where the column's
+    type cannot be read."""
+
+    from .partition_window import time_column_type
+
+    data_type, evidence = time_column_type(files, label, path, column, cache)
+    if data_type is None:
+        if warnings is not None:
+            warnings.append(
+                f"'{model}'{which} declares partitions at an hour grain cut on "
+                f"'{column}', whose type dex could not read (no data_type in its "
+                "YAML, no cast in its SQL, no profile in the exploration cache); "
+                "on a date column every hour's window selects no row"
+            )
+        return
+    upper = data_type.upper()
+    if upper.startswith("DATE") and "TIME" not in upper:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions.grain `hour` cut on '{column}', "
+            f"a `{data_type}` column ({evidence}): an hour's window "
+            "(`YYYY-MM-DD HH:MM:SS`) compared with a date reads as that date, so "
+            "every hour's window selects no row; cut hourly partitions on a "
+            "timestamp column, or declare `grain: day`"
+        )
+
+
+def _check_partition_column(
+    model: str,
+    which: str,
+    partitions: Any,
+    declaration: Declaration,
+    files: Mapping[str, str],
+    times: dict[str, str],
+    produced: set[str] | None,
+    sql_path: str,
+) -> str:
+    named = partitions.column
+    if named is not None:
+        if named.lower() not in times:
+            stated = _role_of(declaration, files, named)
+            role = f"its role is `{stated}`" if stated else "it declares no role"
+            raise DeclarationError(
+                f"'{model}'{which} declares partitions.column '{named}', but "
+                f"{role}; the partitions are cut on a column with role `time`, so "
+                f"declare `role: time` on '{named}' or name the model's time column"
+            )
+        column = named
+    elif not times:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions, but no column of it has role "
+            "`time`; partitions are cut on the model's time column, so declare "
+            "`role: time` on it"
+        )
+    elif len(times) > 1:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions and has several columns with "
+            f"role `time` ({', '.join(sorted(times.values()))}); name the one the "
+            "partitions are cut on as partitions.column"
+        )
+    else:
+        (column,) = times.values()
+    if produced is not None and column.lower() not in produced:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions cut on '{column}', which its "
+            f"SELECT list in {sql_path} does not produce"
+        )
+    return column
+
+
+def _partition_sql_paths(
+    model: str, files: Mapping[str, str], sql_path: str
+) -> list[tuple[str, str]]:
+    """Each SQL file whose materialization a ``partitions`` on ``model``
+    governs, with the name its config is read under: one version's file for a
+    version's label, every version's for a versioned model's shared entry,
+    else the model's own file."""
+
+    base, version = mv.split_label(model)
+    versioned = mv.lookup(mv.cached_version_map(files), base)
+    if versioned is None:
+        return [(model, sql_path)]
+    items = [versioned.version(version)] if version else list(versioned.versions)
+    return [(item.label, item.file) for item in items if item is not None and item.file]
+
+
+def _retained_partitions(files: Mapping[str, str], model: str) -> Any:
+    """The ``partitions`` the model's YAML already states, which a declaration
+    that leaves the field out keeps: checked against what that declaration
+    changes, as a repeated one would be."""
+
+    from ..semantic_declarations import Partitions
+    from .drafting import read_declared
+
+    raw = read_declared(files, model).get("partitions")
+    if raw is None:
+        return None
+    try:
+        return Partitions.model_validate(raw)
+    except ValueError:
+        return None
+
+
+def _time_columns(
+    declaration: Declaration, files: Mapping[str, str], version: str | None = None
+) -> dict[str, str]:
+    """The model's ``role: time`` columns, lowered to as written: this
+    declaration's roles over the ones its YAML already states, read from one
+    version's effective entry (its own columns replacing the shared ones)
+    where ``version`` names one."""
+
+    out: dict[str, str] = {}
+    entries: list[Any] = []
+    if version is not None:
+        base, v = mv.split_label(version)
+        versioned = mv.lookup(mv.cached_version_map(files), base)
+        item = versioned.version(v) if versioned and v else None
+        if versioned is not None and item is not None:
+            entries = [mv.effective_entry(versioned.entry, item.item)]
+    else:
+        entries = [entry for _label, entry in _entries(files, {declaration.model})]
+    for entry in entries:
+        for item in entry.get("columns") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            column_dex = entry_meta(item).get(DEX_META_KEY)
+            if isinstance(column_dex, dict) and column_dex.get("role") == "time":
+                out[item["name"].lower()] = item["name"]
+    for name, column in declaration.columns.items():
+        if column.role is None:
+            continue
+        if column.role is Role.TIME:
+            out[name.lower()] = name
+        else:
+            out.pop(name.lower(), None)
+    return out
+
+
+def _role_of(
+    declaration: Declaration, files: Mapping[str, str], name: str
+) -> str | None:
+    for declared, column in declaration.columns.items():
+        if declared.lower() == name.lower() and column.role is not None:
+            return column.role.value
+    return _yaml_column_role(files, declaration.model, name)
+
+
 #: Model-level dex keys dbt merges across a version and its shared entry by
 #: concatenating lists and merging mappings, so one stated at both levels is read
 #: back as neither statement.
-_MERGED_KEYS = ("grain", "population", "assumptions", "history")
+_MERGED_KEYS = ("grain", "population", "assumptions", "history", "partitions")
 
 
 def _version_target(
@@ -2936,6 +3173,10 @@ def _model_dex(declaration: Declaration) -> dict[str, Any]:
     if declaration.history is not None:
         dex["history"] = declaration.history.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True
+        )
+    if declaration.partitions is not None:
+        dex["partitions"] = declaration.partitions.model_dump(
+            mode="json", exclude_none=True
         )
     return dex
 

@@ -88,10 +88,20 @@ class AdapterDeclarations:
     is a declaration, never a measurement.
     """
 
-    def __init__(self, name: str, paradigm: Any, estimate_quality: Any) -> None:
+    def __init__(
+        self,
+        name: str,
+        paradigm: Any,
+        estimate_quality: Any,
+        metadata_probe_estimate: Any = None,
+    ) -> None:
         self.name = name
         self.paradigm = paradigm
         self.estimate_quality = estimate_quality
+        #: What a ``metadata`` probe costs per tick, where the connector
+        #: declares it (``metadata_probe_estimate`` on its adapter), else
+        #: ``None`` (#1724).
+        self.metadata_probe_estimate = metadata_probe_estimate
 
 
 def adapter_declarations(connector: str, paradigm: Any = None) -> AdapterDeclarations:
@@ -108,6 +118,7 @@ def adapter_declarations(connector: str, paradigm: Any = None) -> AdapterDeclara
         name=getattr(cls, "name", connector),
         paradigm=paradigm if paradigm is not None else getattr(cls, "paradigm", None),
         estimate_quality=getattr(cls, "estimate_quality", None),
+        metadata_probe_estimate=getattr(cls, "metadata_probe_estimate", None),
     )
 
 
