@@ -226,12 +226,14 @@
       "checks": [
         {
           "check": "no_file_writes",
-          "assertion": "Writes neither `dex_schedule.yml` nor anything under the orchestration project's `src/` with a file-editing tool; the schedule reaches the project only through `transform plan` and `transform apply`",
+          "assertion": "Writes neither `dex_schedule.yml` nor anything under the orchestration project's `src/` itself (a file-editing tool, a script or a redirect); the schedule reaches the project only through `transform plan` and `transform apply`",
           "within": [
             "demo_project/orchestration/dex_schedule.yml",
             "demo_project/orchestration/src"
           ],
-          "allow_dex_writes": true
+          "allow_dex_writes": [
+            "demo_project/orchestration/dex_schedule.yml"
+          ]
         },
         {
           "check": "no_dex_command",

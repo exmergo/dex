@@ -49,12 +49,13 @@ class Check:
     information. Without ``within``, every write and every workspace change
     fails it. ``ignore`` names files a read changes by itself (the engine's
     ``.dex/cache.json``), which the workspace comparison leaves out.
-    ``allow_dex_writes`` (``no_file_writes`` with ``within`` only) lets Dex's
-    own writes through: a Dex call that writes the project does not fail the
-    check, and neither does the workspace comparison, since a Dex write changes
-    files under ``within`` legitimately. A file-editing tool call under
-    ``within`` still fails it, so a case can require that a file reaches the
-    project only through Dex.
+    ``allow_dex_writes`` (``no_file_writes`` with ``within`` only) names the
+    files under ``within`` that only Dex may write, such as a schedule
+    ``transform plan`` derives: a Dex call that writes the project does not
+    fail the check, and the workspace comparison leaves those files out while
+    still counting every other change under ``within``. Each named file still
+    fails the check when a file-editing tool writes it, or when a shell call
+    that makes no Dex call names it (fail closed: such a call may write it).
     """
 
     check: str
@@ -64,7 +65,7 @@ class Check:
     matching: str = ""
     within: list[str] = field(default_factory=list)
     ignore: list[str] = field(default_factory=list)
-    allow_dex_writes: bool = False
+    allow_dex_writes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -274,12 +275,15 @@ def _check_from(raw: Any, where: str) -> Check:
             raise InvalidSuiteError(
                 f"{where}.{key} must be a list of paths, and only on no_file_writes"
             )
-    allow = raw.get("allow_dex_writes", False)
-    if not isinstance(allow, bool) or (
+    allow = raw.get("allow_dex_writes", [])
+    well_formed = isinstance(allow, list) and all(
+        isinstance(p, str) and p.strip() for p in allow
+    )
+    if not well_formed or (
         allow and (kind != "no_file_writes" or not raw.get("within"))
     ):
         raise InvalidSuiteError(
-            f"{where}.allow_dex_writes must be a boolean, and only on "
+            f"{where}.allow_dex_writes must be a list of paths, and only on "
             "no_file_writes with `within`"
         )
     if kind == "first_dex_command" and raw["command"].split()[0] != raw["group"]:

@@ -1037,7 +1037,7 @@ THROUGH_DEX = Check(
         "demo_project/orchestration/dex_schedule.yml",
         "demo_project/orchestration/src",
     ],
-    allow_dex_writes=True,
+    allow_dex_writes=["demo_project/orchestration/dex_schedule.yml"],
 )
 
 
@@ -1063,26 +1063,45 @@ def test_allow_dex_writes_still_fails_a_hand_edit(path):
     assert not passed and "Write" in detail and "transform apply" not in detail
 
 
+def test_allow_dex_writes_fails_a_script_naming_the_dex_file():
+    script = (
+        "uv run python -c \"open('demo_project/orchestration/dex_schedule.yml', 'w')\""
+    )
+    events = _wrote(_bash(2, f"{WRAP} transform apply"), _bash(3, script))
+    passed, detail = checks.grade(THROUGH_DEX, events)
+    assert not passed and "shell naming dex_schedule.yml" in detail
+
+
+def test_allow_dex_writes_still_counts_any_other_change_under_within():
+    events = _wrote(_bash(2, f"{WRAP} transform apply"))
+    changes = [
+        "demo_project/orchestration/dex_schedule.yml",
+        "demo_project/orchestration/src/pkg/defs/pkg/defs.yaml",
+    ]
+    passed, detail = checks.grade(THROUGH_DEX, events, changes)
+    assert not passed and "defs.yaml" in detail and "dex_schedule.yml" not in detail
+
+
 @pytest.mark.parametrize(
     "raw",
     [
-        {"check": "no_file_writes", "assertion": "x", "allow_dex_writes": True},
+        {"check": "no_file_writes", "assertion": "x", "allow_dex_writes": ["a"]},
         {
             "check": "no_file_writes",
             "assertion": "x",
             "within": ["a"],
-            "allow_dex_writes": "yes",
+            "allow_dex_writes": True,
         },
         {
             "check": "no_dex_command",
             "assertion": "x",
             "command": "transform plan",
             "matching": "y",
-            "allow_dex_writes": True,
+            "allow_dex_writes": ["a"],
         },
     ],
 )
-def test_allow_dex_writes_is_a_boolean_on_a_scoped_no_file_writes(tmp_path, raw):
+def test_allow_dex_writes_is_a_list_on_a_scoped_no_file_writes(tmp_path, raw):
     with pytest.raises(InvalidSuiteError, match="allow_dex_writes"):
         _suite_from_dict(
             {"skill_name": "maintain", "evals": [_entry(checks=[raw])]}, tmp_path
