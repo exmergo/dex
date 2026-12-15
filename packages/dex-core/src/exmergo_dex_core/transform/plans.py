@@ -158,6 +158,12 @@ class TransformPlan(BaseModel):
     # Bookkeeping outside the digest, like the fields above; None until applied
     # and on plans applied before the field.
     baseline_sources: dict[str, str] | None = None
+    # The models whose declared `partitions` this plan adds, changes or removes
+    # (#1903), which a `--for-plan` build owes an `incremental_replay` record
+    # though the plan may write no SQL for them. Bookkeeping outside the digest,
+    # like `change_scope`; None on plans made before the field, which a build
+    # works out from the plan's edits instead.
+    partitions_changed: list[str] | None = None
     # The retirement contract (#858): which flag value's behavior survives and
     # what each output must hold. Intent rather than bookkeeping, so unlike the
     # two above it travels in the plan document and, where present, its digest.

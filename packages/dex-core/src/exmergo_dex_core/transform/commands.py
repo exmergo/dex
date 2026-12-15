@@ -742,6 +742,7 @@ def plan(
     _attribute_rows(engine, result, edits, requested=attribute_rows)
     _contradiction_warnings(result)
     _report_change_scope(engine, result, edits)
+    _record_partitions_changes(engine, result, edits)
     _offer_refactor_comparison(engine, result, edits)
     if toggle_stated is not None:
         _check_toggle(engine, result, toggle_stated)
@@ -2227,6 +2228,47 @@ def _report_change_scope(
         store = engine.require_full_store("recording a plan's change scope")
         stored = store.load_plan(result.plan_id)
         stored.change_scope = per_model
+        store.save_plan(stored)
+
+
+def _record_partitions_changes(
+    engine: DexEngine, result: PlanResult, edits: list[PlanEdit]
+) -> None:
+    """Record on the stored plan the models whose declared ``partitions`` it
+    adds, changes or removes (#1903), read from each YAML file the plan writes
+    as it reads now and as it will. A ``--for-plan`` build gives each one an
+    ``incremental_replay`` record, though the plan may write no SQL for it.
+
+    The plan is already stored, so a defect here is a warning, never an error.
+    """
+
+    from ..dbt_project import load as load_project
+    from . import declarations as declarations_mod
+    from .partition_window import partitions_changes
+
+    if not result.plan_id or not _has_dbt_project(engine):
+        return
+    paths = [edit.path for edit in edits if edit.kind is EditKind.SCHEMA_YML]
+    changed: list[str] = []
+    if paths:
+        try:
+            view = load_project(engine.project_dir())
+            before = {path: source.content for path, source in view.files.items()}
+            after = declarations_mod.post_change_files(view, edits)
+            changed = partitions_changes(before, after, paths)
+        except Exception as exc:
+            result.warnings.append(
+                "could not read which models this plan gives or takes partitions "
+                f"({type(exc).__name__}); a build of it works them out from its "
+                "edits"
+            )
+            return
+    # A store that cannot hold it leaves the field unset, which a build reads
+    # as unrecorded and works out from the plan's edits instead.
+    with contextlib.suppress(Exception):
+        store = engine.require_full_store("recording a plan's partitions")
+        stored = store.load_plan(result.plan_id)
+        stored.partitions_changed = changed
         store.save_plan(stored)
 
 
@@ -8996,7 +9038,9 @@ def _incremental_replay_inputs(
         if getattr(edit, "kind", None) is EditKind.MODEL_SQL
         and getattr(edit, "op", None) is not EditOp.DELETE
     }
-    if not edited:
+    # A `partitions` written in YAML alone owes the replay too (#1903).
+    partitioned = set(_partitions_changed(inputs, edits))
+    if not edited and not partitioned:
         return None
     refresh = result.summary.get("full_refresh") or {}
     refreshed = set(refresh.get("models") or []) if refresh.get("requested") else set()
@@ -9007,11 +9051,16 @@ def _incremental_replay_inputs(
         if (node.get("config") or {}).get("materialized") != "incremental":
             continue
         path = posix(node.get("original_file_path"))
-        if not path or not any(
-            path == candidate or candidate.endswith("/" + path) for candidate in edited
+        label = manifest_node_label(unique_id, node)
+        names = {label, str(node.get("name") or "")}
+        if not path or not (
+            names & partitioned
+            or any(
+                path == candidate or candidate.endswith("/" + path)
+                for candidate in edited
+            )
         ):
             continue
-        label = manifest_node_label(unique_id, node)
         tests = _incremental_unit_tests(manifest, node, _project_window_vars(inputs))
         found[label] = {
             "tests": [test.unique_id for test in tests],
@@ -9024,6 +9073,58 @@ def _incremental_replay_inputs(
             found[label]["partitioned"] = True
             found[label]["kinds"] = {test.unique_id: test.kind for test in tests}
     return found or None
+
+
+def _partitions_changed(inputs: dict[str, Any], edits: list[Any]) -> list[str]:
+    """The models whose declared ``partitions`` the plan adds, changes or
+    removes (#1903): as the stored plan recorded them, else worked out from
+    the plan's YAML edits (a plan document, or a plan stored before the
+    field). Each file's state before the plan is read from git ``HEAD`` where
+    that blob hashes to the preimage the plan recorded; where one cannot be
+    read, every model the plan's YAML declares ``partitions`` on counts, so
+    the obligation reads unchecked rather than going missing."""
+
+    recorded = inputs.get("partitions_changed")
+    if recorded is not None:
+        return list(recorded)
+    yaml_edits = [
+        edit for edit in edits if getattr(edit, "kind", None) is EditKind.SCHEMA_YML
+    ]
+    project = inputs.get("project")
+    if not yaml_edits or project is None:
+        return []
+    from ..dbt_project import content_hash
+    from ..dbt_project import load as load_project
+    from .downstream_impact import _git_head
+    from .partition_window import partitions_changes
+
+    with contextlib.suppress(Exception):
+        view = load_project(Path(project))
+        files = {path: source.content for path, source in view.files.items()}
+        after = dict(files)
+        before: dict[str, str] | None = dict(files)
+        repo_root = inputs.get("repo_root")
+        for edit in yaml_edits:
+            if edit.op is EditOp.DELETE:
+                after.pop(edit.path, None)
+            elif edit.new_content is not None:
+                after[edit.path] = edit.new_content
+            if before is None:
+                continue
+            if edit.old_content_hash is None:
+                before.pop(edit.path, None)  # the plan creates the file
+                continue
+            head = (
+                _git_head(repo_root, str(inputs.get("project_dir") or "."), edit.path)
+                if repo_root is not None
+                else None
+            )
+            if head is None or content_hash(head) != edit.old_content_hash:
+                before = None
+            else:
+                before[edit.path] = head
+        return partitions_changes(before, after, [e.path for e in yaml_edits])
+    return []
 
 
 def _project_window_vars(inputs: dict[str, Any]) -> set[str]:
@@ -9073,6 +9174,8 @@ def _completion_inputs(
         "previous_run": previous_run,
         "orchestrated": orchestrated,
     }
+    with contextlib.suppress(Exception):
+        inputs["repo_root"] = Path(engine.require_repo_root("reading a plan"))
     if cold_report is not None:
         inputs["cold"] = cold_report
     if for_plan:
@@ -9089,6 +9192,8 @@ def _completion_inputs(
             inputs["population_accepted"] = getattr(
                 stored, "population_acceptance", None
             )
+            inputs["partitions_changed"] = stored.partitions_changed
+            inputs["project_dir"] = stored.project_dir
     elif for_plan_document is not None:
         inputs["source"] = "for_plan_file"
         with contextlib.suppress(Exception):
@@ -9097,6 +9202,7 @@ def _completion_inputs(
             document = verify_plan_document(for_plan_document)
             inputs["plan_id"] = document.plan_id
             inputs["edits"] = [edit.as_edit() for edit in document.edits]
+            inputs["project_dir"] = document.project_dir
     with contextlib.suppress(Exception):
         from .artifact_runtime import artifact_paths, readable_artifact_dir
 

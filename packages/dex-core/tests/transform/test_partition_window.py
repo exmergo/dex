@@ -1674,3 +1674,201 @@ def test_one_project_window_var_is_named_as_the_watermark_arm(events_repo: Path)
     (warning,) = [w for w in result.warnings if "dbt_project.yml sets" in w]
     assert "min_date only" in warning and "watermark arm" in warning
     assert "(partial)" in warning and "window arm" not in warning
+
+
+# --- a partitions written in YAML alone owes the replay (#1903) -------------------
+
+_SCHEMA = (
+    "version: 2\nmodels:\n  - name: fct_events\n{extra}    columns:\n"
+    "      - name: loaded_at\n        config:\n"
+    "          meta: {{dex: {{role: time}}}}\n"
+)
+_DECLARED_YAML = (
+    "    config:\n      meta:\n        dex:\n"
+    "          partitions: {grain: day, start: '2024-01-01'}\n"
+)
+
+
+def _schema(extra: str = "") -> str:
+    return _SCHEMA.format(extra=extra)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "changed"),
+    [
+        (_schema(), _schema(_DECLARED_YAML), ["fct_events"]),  # added
+        (
+            _schema(_DECLARED_YAML),
+            _schema(_DECLARED_YAML.replace("day", "hour")),
+            ["fct_events"],
+        ),  # changed
+        (_schema(_DECLARED_YAML), _schema(), ["fct_events"]),  # removed
+        (
+            _schema(_DECLARED_YAML),
+            _schema(
+                "    description: One row per event.\n"
+                + _DECLARED_YAML.replace(
+                    "{grain: day, start: '2024-01-01'}",
+                    "\n            start: '2024-01-01'\n            grain: day",
+                )
+            ),
+            [],
+        ),  # reflowed and described, partitions as they were
+        (_schema(), _schema("    description: One row per event.\n"), []),
+        (_schema(), "models: [unclosed", []),
+    ],
+)
+def test_partitions_changes_reads_added_changed_and_removed(before, after, changed):
+    path = "models/schema.yml"
+
+    assert pw.partitions_changes({path: before}, {path: after}, [path]) == changed
+
+
+def test_partitions_changes_names_a_version_by_its_label():
+    path = "models/schema.yml"
+    base = (
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 1\n"
+        "    versions:\n      - v: 1\n"
+    )
+    declared = base + _DECLARED_YAML.replace("    ", "        ", 1).replace(
+        "\n      ", "\n          "
+    ).replace("\n        dex", "\n            dex")
+
+    changed = pw.partitions_changes({path: base}, {path: declared}, [path])
+
+    assert "fct_events.v1" in changed
+
+
+def test_partitions_changes_with_no_before_counts_every_declared_model():
+    path = "models/schema.yml"
+    after = {path: _schema(_DECLARED_YAML)}
+
+    assert pw.partitions_changes(None, after, [path]) == ["fct_events"]
+    assert pw.partitions_changes(None, {path: _schema()}, [path]) == []
+
+
+def _stored(root: Path, plan_id: str) -> dict[str, Any]:
+    return json.loads((root / ".dex" / "plans" / f"{plan_id}.json").read_text())
+
+
+def test_a_yaml_only_partitions_plan_records_the_model(events_repo: Path):
+    # The model already reads both vars, so the declaration writes YAML alone.
+    _write_model(events_repo, _rewrite(MODEL))
+
+    result = _plan(events_repo, declarations=[_declaration()])
+
+    assert _stored_sql(events_repo, result.plan_id) is None
+    assert _stored(events_repo, result.plan_id)["partitions_changed"] == ["fct_events"]
+
+
+def test_a_yaml_edit_that_keeps_the_partitions_records_none(events_repo: Path):
+    _write_model(events_repo, _rewrite(MODEL))
+    (events_repo / "proj" / "models" / "schema.yml").write_text(
+        _schema(_DECLARED_YAML), encoding="utf-8"
+    )
+
+    result = _plan(
+        events_repo,
+        declarations=[{"model": "fct_events", "description": "One row per event."}],
+    )
+
+    assert _stored(events_repo, result.plan_id)["partitions_changed"] == []
+
+
+def _yaml_manifest(partitioned: bool = True) -> dict[str, Any]:
+    meta = {"dex": {"partitions": DAILY}} if partitioned else {}
+    node = {
+        "unique_id": "model.ev.fct_events",
+        "name": "fct_events",
+        "resource_type": "model",
+        "original_file_path": "models/fct_events.sql",
+        "config": {"materialized": "incremental", "meta": meta},
+    }
+    return {"nodes": {node["unique_id"]: node}, "unit_tests": {}}
+
+
+def _yaml_edit(content: str, preimage: str | None) -> PlanEdit:
+    from exmergo_dex_core.dbt_project import content_hash
+
+    return PlanEdit(
+        path="models/schema.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=content,
+        old_content_hash=content_hash(preimage) if preimage is not None else None,
+    )
+
+
+def _replay_inputs(inputs: dict[str, Any]) -> Any:
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.transform.commands import _incremental_replay_inputs
+
+    return _incremental_replay_inputs(SimpleNamespace(summary={}), inputs)
+
+
+def _yaml_project(tmp_path: Path, schema: str) -> Path:
+    (tmp_path / "models").mkdir(exist_ok=True)
+    (tmp_path / "dbt_project.yml").write_text(
+        'name: ev\nversion: "1.0.0"\nprofile: ev\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "models" / "fct_events.sql").write_text(
+        _rewrite(MODEL), encoding="utf-8"
+    )
+    (tmp_path / "models" / "schema.yml").write_text(schema, encoding="utf-8")
+    return tmp_path
+
+
+def test_replay_inputs_cover_a_recorded_yaml_only_partitions(tmp_path: Path):
+    edit = _yaml_edit(_schema(_DECLARED_YAML), _schema())
+    inputs = {
+        "edits": [edit],
+        "manifest": _yaml_manifest(),
+        "project": tmp_path,
+        "partitions_changed": ["fct_events"],
+    }
+
+    found = _replay_inputs(inputs)
+    assert found["fct_events"]["partitioned"] is True
+    assert found["fct_events"]["tests"] == []
+    assert _replay_inputs({**inputs, "partitions_changed": []}) is None
+
+
+def test_a_removed_partitions_reads_as_a_plain_incremental_model(tmp_path: Path):
+    inputs = {
+        "edits": [_yaml_edit(_schema(), _schema(_DECLARED_YAML))],
+        "manifest": _yaml_manifest(partitioned=False),
+        "project": tmp_path,
+        "partitions_changed": ["fct_events"],
+    }
+
+    found = _replay_inputs(inputs)
+    assert "partitioned" not in found["fct_events"]
+
+
+def test_an_unrecorded_plan_reads_the_change_from_git(tmp_path: Path):
+    import subprocess
+
+    project = _yaml_project(tmp_path, _schema(_DECLARED_YAML))
+    git = ["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True)  # noqa: S603
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)  # noqa: S603
+    described = _schema("    description: One row per event.\n" + _DECLARED_YAML)
+    (project / "models" / "schema.yml").write_text(described, encoding="utf-8")
+    base = {
+        "manifest": _yaml_manifest(),
+        "project": project,
+        "repo_root": tmp_path,
+        "project_dir": ".",
+    }
+
+    # HEAD is the preimage: the partitions were already there, so nothing owes.
+    kept = _yaml_edit(described, _schema(_DECLARED_YAML))
+    assert _replay_inputs({**base, "edits": [kept]}) is None
+    # HEAD is not the preimage: the change cannot be read, so the model counts.
+    unread = _yaml_edit(described, _schema())
+    assert "fct_events" in _replay_inputs({**base, "edits": [unread]})
+    # A file the plan creates had no partitions before it.
+    created = _yaml_edit(described, None)
+    assert "fct_events" in _replay_inputs({**base, "edits": [created]})
