@@ -31,9 +31,15 @@ from .schedule_helpers import (
     settings,
 )
 
+#: An incremental model that reads the window itself, so the plan accepts it as
+#: written and writes no SQL (#1739): these plans run with no dbt, and the
+#: window rewrite (``test_partition_window.py``) writes jinja control flow,
+#: which only a dbt compile checks.
 INCREMENTAL = (
     "{{ config(materialized='incremental', unique_key='order_id') }}\n"
     "select order_id, loaded_at, shipped_at from {{ source('shop', 'orders') }}\n"
+    'where loaded_at >= \'{{ var("min_date", "1900-01-01") }}\'\n'
+    '  and loaded_at < \'{{ var("max_date", "9999-01-01") }}\'\n'
 )
 TABLE = (
     "{{ config(materialized='table') }}\n"

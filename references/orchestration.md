@@ -963,9 +963,21 @@ partitioned and unpartitioned assets alike.
 - A component that selects with a named dbt `selector` refuses to load where
   an entry has `partitions`, since dbt takes no `exclude` beside a selector:
   write the selection as `select` and `exclude`.
-- The model's SQL decides what a window builds. Declaring `partitions` does not
-  rewrite it: a model that reads neither var runs its own incremental filter on
-  every partition.
+- The model's SQL decides what a window builds. The plan that declares
+  `partitions` writes the window into the model's one
+  `{% if is_incremental() %}` branch (#1739): a run passed both vars filters
+  `>= min_date` and `< max_date` on the time column, and a run passed none
+  takes the branch as it was written, its watermark kept as the fallback. A
+  model that already reads both vars is left as written. The rewrite, where
+  the plan refuses it, and the unit tests that pin both runs are in
+  `skills/transform/references/declarations.md` and
+  `skills/transform/references/incremental-repairs.md`.
+- A window is selected whole on every run, so a partition run again (a retry,
+  a backfill over loaded days) selects its rows again. The plan refuses the
+  rewrite where that run would add them twice: an `incremental_strategy` of
+  `append` (set, or the adapter's default) or `merge` or `delete+insert` with
+  no `unique_key`. Rows deleted upstream inside a window stay in the model,
+  since replacing by key removes nothing.
 
 **An unpartitioned child of a partitioned model** (#1740). No partition
 mapping is written: the child's dependency keeps Dagster's default, which for
@@ -1038,8 +1050,7 @@ builds:
   shows the difference. A macro edit is global to the downstream impact check, so a plan that also
   edits model SQL other than a partition window rewrite (#1739), and is not
   global already, leaves the macro out with a warning naming
-  `dex transform macro dex_relations_exist`, the plan that writes it alone. Until #1739 is
-  on the tree no edit is a window rewrite, so any model SQL edit does this. A partitioned run whose manifest holds no macro of
+  `dex transform macro dex_relations_exist`, the plan that writes it alone. A partitioned run whose manifest holds no macro of
   that name fails before any dbt, naming it, that plan, and
   `dex transform macro dex_relations_exist`, which writes it alone.
 - A run with no partition (a job of checks) and a run materializing nothing

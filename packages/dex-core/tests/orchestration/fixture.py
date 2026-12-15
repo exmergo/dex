@@ -47,6 +47,8 @@ It needs no network and no credentials, by construction:
 | ``partitioned_macro_raises`` | ``partitioned``, the project's macro raising |
 | ``partitioned_macro_chatty`` | ``partitioned``, the project's macro, chatty |
 | ``partitioned_two_groups`` | ``partitioned``, plus an hourly partitioned model |
+| ``partitioned_window`` | ``partitioned``, the window rewrite, ``delete+insert`` |
+| ``partitioned_window_append`` | ``partitioned_window`` under ``append`` |
 | ``verified`` | ``scheduled``, plus what Dex verify's checks judge, and the job |
 
 The ``scheduled`` variants load
@@ -947,6 +949,33 @@ def _partitioned_pooled(dbt: Files, orchestration: Files) -> None:
     orchestration[path] = _dump(document)
 
 
+def _partitioned_window(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with the partition window written into
+    ``fct_shipments``' branch by the rewrite a ``partitions`` declaration
+    plans (#1739), replacing rows by ``shipment_id`` with ``delete+insert``."""
+
+    from exmergo_dex_core.transform.partition_window import rewrite
+
+    _partitioned(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    keyed = dbt[path].replace(
+        "unique_key='shipment_id'",
+        "unique_key='shipment_id', incremental_strategy='delete+insert'",
+    )
+    dbt[path] = rewrite(keyed, INCREMENTAL_MODEL, "loaded_at")
+
+
+def _partitioned_window_append(dbt: Files, orchestration: Files) -> None:
+    """``partitioned_window`` under ``append``: the replay the plan refuses
+    (#1739), written by hand, so a re-run partition adds its window again."""
+
+    _partitioned_window(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    dbt[path] = dbt[path].replace(
+        "incremental_strategy='delete+insert'", "incremental_strategy='append'"
+    )
+
+
 #: The ``verified`` variant (#1728): a documented column ``stg_order_items``
 #: never builds, a model reading ``stg_orders`` whose capture time has a
 #: deadline, and the scheduled-checks job with no held-out test to run.
@@ -1088,6 +1117,16 @@ VARIANTS: tuple[Variant, ...] = (
         "partitioned_two_groups",
         "partitioned, plus a second model in hourly partitions",
         _partitioned_two_groups,
+    ),
+    Variant(
+        "partitioned_window",
+        "partitioned, with the window rewrite applied, delete+insert by key",
+        _partitioned_window,
+    ),
+    Variant(
+        "partitioned_window_append",
+        "partitioned_window under append, the replay the plan refuses",
+        _partitioned_window_append,
     ),
     Variant(
         "verified",

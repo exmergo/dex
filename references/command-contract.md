@@ -455,7 +455,20 @@ dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applie
                                      is set aside on its own record, a flag read in a macro is
                                      attributed to the models calling it (macro_reads), and a disabled
                                      model that reads the flag is named under not_compiled (#1156;
-                                     skills/transform/references/feature-toggles.md)
+                                     skills/transform/references/feature-toggles.md).
+                                     A declaration stating partitions writes the window into the
+                                     model's one {% if is_incremental() %} branch as a nested
+                                     {% if var('min_date', none) is not none and var('max_date',
+                                     none) is not none %}, its {% else %} the branch verbatim; any
+                                     rewrite in the plan (Dex's or the payload's) is refused, naming
+                                     the model, where the fallback is not the original branch
+                                     verbatim or the full build changed, and none is offered a
+                                     compare. partitions is refused, naming why, where no window can
+                                     be written (no one flat branch, no single watermark comparison),
+                                     and where a re-run would load the window twice (append, or merge
+                                     or delete+insert with no unique_key); a model reading both vars
+                                     is accepted as written (#1739;
+                                     skills/transform/references/declarations.md)
 dex transform apply [plan-id]     -> write diffs into the dbt project (a reviewable git diff);
                                      no id means the latest unapplied plan of any kind, named in
                                      data.resolved_plan and a warnings line, and an empty id is refused
@@ -686,7 +699,11 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      model the plan edited: satisfied when a unit test overriding
                                      is_incremental to true passed in this build, contradicted
                                      (incremental_test_failed) when it failed, else unchecked
-                                     (full_refresh_only, no_incremental_test) (#1130).
+                                     (full_refresh_only, no_incremental_test) (#1130). A model
+                                     declaring partitions is satisfied only where a window test
+                                     (overrides.vars sets min_date and max_date) and a watermark
+                                     test (neither) both passed, else unchecked (no_window_test,
+                                     no_watermark_test) (#1739).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
@@ -783,7 +800,10 @@ dex transform test --scaffold <m> -> plan a unit_tests: skeleton for model <m>: 
                                      named in data.window_boundaries (#1112). A model with an
                                      {% if is_incremental() %} branch gets a second test with the
                                      is_incremental override and a typed `this` fixture, with rows
-                                     before, on and after the watermark it read (data.incremental)
+                                     before, on and after the watermark it read (data.incremental).
+                                     A branch holding the partition window gets a third,
+                                     test_<model>_window, passing min_date and max_date in
+                                     overrides: vars: with rows on both edges of the window (#1739)
 dex transform test --mutate <m>   -> measure the tests <m> already has: plant standard analytics
                                      defects in its SQL one at a time, run its own tests against each,
                                      and report which defects nothing caught. Dev-target only, and
