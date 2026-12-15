@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import shlex
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,10 +30,25 @@ from ..diffs import file_diff
 from ..engine import DexEngine
 from ..results import Result, to_envelope
 from ..storage import DEX_DIR
+from ..transform.orchestration_init import released_version
 from .elementary import seeded_runs
+from .orchestration import (
+    DAGSTER_HOME_DIR,
+    INSTALL_EXTRA,
+    INSTANCE_URL,
+    ORCHESTRATION_DIR,
+    build_orchestration,
+    demo_orchestration_config,
+    dg_dev_command,
+    extra_missing,
+    write_orchestration,
+)
 from .project import (
     FAILING_TEST,
     LATE_TEST,
+    MART_DEADLINE,
+    MART_MODEL,
+    MART_TIMEZONE,
     PROJECT_DIR,
     build_project,
     history_tables,
@@ -82,18 +98,98 @@ class DemoResult(Result):
 _PII_PROBE = 'dex explore query "select email from customers"'
 
 
+def _orchestration_steps(
+    rooted: str, dg_dev: str, missing: list[str], mart: tuple[str, str]
+) -> list[dict[str, str]]:
+    """Running the dbt project under Dagster (#1741): the install, where the
+    ``[dagster]`` extra is missing, then ``dg dev``, then the setting that keeps
+    the schedule derived. ``mart`` is the cron and zone the schedule gives the
+    mart."""
+
+    cron, zone = mart
+
+    install = (
+        [
+            {
+                "command": INSTALL_EXTRA,
+                "shows": (
+                    "installs the [dagster] extra, which dg dev runs with: this "
+                    f"environment lacks {', '.join(missing)}. The orchestration "
+                    "project is written either way"
+                ),
+            }
+        ]
+        if missing
+        else []
+    )
+    return [
+        *install,
+        {
+            "command": dg_dev,
+            "shows": (
+                "the dbt project under Dagster, at http://localhost:3000, offline: "
+                "each model an asset, each test a check, and dex_schedule.yml "
+                f"applied, so {MART_MODEL} runs on {cron} in {zone}, ahead of "
+                f"its {MART_DEADLINE} {MART_TIMEZONE} deadline, and the "
+                "shipments source is observed for new rows. A run builds into "
+                "the prod schema of the same file, never where Dex's dev builds "
+                "go; more than twelve hours after the demo, the shipments' "
+                "freshness test fails and holds the mart back, the incident "
+                "the tour diagnoses. Dagster creates the sensor that runs the "
+                "schedule, default_automation_condition_sensor, stopped: turn it "
+                "on on Dagster's Automation page, or nothing runs on its cron. "
+                "Its run history stays in the demo's "
+                "dagster_home, which dex maintain incidents reads once the next "
+                "step names the instance. Typed as printed into a POSIX "
+                "shell (bash, zsh); in PowerShell, set $env:DAGSTER_HOME to "
+                "that folder first and run the rest"
+            ),
+        },
+        {
+            "command": (
+                f"dex config set orchestration.instance.url {INSTANCE_URL}{rooted}"
+            ),
+            "shows": (
+                "names the instance dg dev serves, so dex maintain incidents and "
+                "dex maintain diagnose read its run history as the dagster "
+                "source beside Elementary and dbt's run results. The demo does "
+                "not write it: once set, every incident read asks that address, "
+                "and finds it unreachable while dg dev is not running. Where "
+                "port 3000 was taken, dg dev serves on another port and says so "
+                "as it starts: put that port in the URL. Shown as "
+                "a diff; the same command with --confirm writes it"
+            ),
+        },
+        {
+            "command": f"dex config set orchestration.vendor dagster{rooted}",
+            "shows": (
+                "the other setting the demo leaves to you: with it, every transform "
+                "plan derives dex_schedule.yml again from the declarations and "
+                "loads the code location before it is stored. Without it the "
+                "schedule stays as the demo derived it. Shown as a diff; the same "
+                "command with --confirm writes it"
+            ),
+        },
+    ]
+
+
 def _next_steps(
-    flags: str, rooted: str | None = None, late: int = 0
+    flags: str,
+    rooted: str | None = None,
+    late: int = 0,
+    orchestration: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
     """The tour. Three commands that each end in a finding, plus the refusal,
-    then the incident the dbt project's last build recorded.
+    then the incident the dbt project's last build recorded, then the project
+    under Dagster.
 
     Ordered so the run builds on itself: map first because everything downstream
     reads the cache it writes, then the two findings that need no argument, then
     the refusal, which only means anything once profiling has flagged the column.
-    The incident and its diagnosis come last, and only where the dbt project was
+    The incident and its diagnosis come next, and only where the dbt project was
     written: ``rooted`` is the flag that roots a command at the config's root,
-    ``None`` where it was not.
+    ``None`` where it was not. ``orchestration`` comes last, where it was
+    written too.
     """
 
     incident = (
@@ -137,6 +233,8 @@ def _next_steps(
         if rooted is not None
         else []
     )
+    if rooted is not None and orchestration:
+        incident = [*incident, *orchestration]
     return [
         {
             "command": f"dex explore map{flags}",
@@ -177,6 +275,39 @@ def _next_steps(
         },
         *incident,
     ]
+
+
+def _orchestration_notes(missing: list[str]) -> list[str]:
+    """What the orchestration project is, and what it needs to run."""
+
+    notes = [
+        f"{ORCHESTRATION_DIR}/ is a Dagster project whose one component is "
+        f"Dex's dbt component over {PROJECT_DIR}/, with a dex_schedule.yml "
+        "derived from the declarations: "
+        f"{MART_MODEL}'s {MART_DEADLINE} {MART_TIMEZONE} deadline, and "
+        "observation of the shipments source, which has a loaded_at_field. "
+        "dg dev runs it with no network: it names the prod target of its own "
+        "profiles.yml (a schema of the same file, which names it by the absolute "
+        "path it has now: moved, edit that path), installs no package, "
+        "and keeps the build the demo seeded in target/. "
+        f"{DAGSTER_HOME_DIR}/ is its DAGSTER_HOME, where its run history "
+        "stays. .dex/config.yml names orchestration.path alone: "
+        "orchestration.instance.url, which points dex maintain incidents at "
+        "that history, and orchestration.vendor, which has later plans derive "
+        "the schedule and load the code location, are next steps for you to "
+        "set. DuckDB lets one "
+        "process write the file at a time: a run that meets the observation "
+        "probe's read fails on the file's lock and is not retried: run it "
+        "again once the probe has read"
+    ]
+    if missing:
+        notes.append(
+            "this environment lacks the [dagster] extra "
+            f"({', '.join(missing)}), so dg dev is not installed here; the "
+            "orchestration project was written anyway, and the next steps "
+            f"install the extra with {INSTALL_EXTRA}"
+        )
+    return notes
 
 
 def _create_config(config: DexConfig, path: Path, made: list[Path]) -> str:
@@ -264,7 +395,8 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     # project's artifacts record, are dated back from it, so the incident they
     # hold is still open when the tour reaches it, and the project's source
     # files are dated from the oldest of them. Every other date is anchored.
-    runs = seeded_runs(datetime.now(UTC)) if existing_root is None else ()
+    generated_at = datetime.now(UTC)
+    runs = seeded_runs(generated_at) if existing_root is None else ()
     extra = (
         shipments_table(runs) + history_tables(build_tables(), target.name, runs)
         if runs
@@ -289,11 +421,16 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     # The incident commands read the dbt project, which is found from the
     # config's root, so they name that root rather than the file.
     rooted: str | None = None
+    orchestration_steps: list[dict[str, str]] = []
+    missing: list[str] = []
     if existing_root is None:
         made_dex_dir = not config_path.parent.exists()
         # Filled by `_create_config` the moment it opens the file, not after it
         # returns, so an interrupt as it returns still finds the config to undo.
         config_made: list[Path] = []
+        # Filled by `write_project` the moment it creates the demo's directory,
+        # which is this run's alone: a later step that fails removes it whole.
+        project_made: list[Path] = []
         # BaseException, not Exception: an interrupt part way is cleaned up
         # like a failure, or the next run would refuse the warehouse it left.
         # What this leaves open: the steps between the warehouse's creation
@@ -303,21 +440,74 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         # interrupt inside it.
         try:
             project = build_project(warehouse.tables, target.name, runs)
+            # The profile Dagster runs dbt with names the file by its absolute
+            # path (`.orchestration` says why), spelled as it is now.
+            orchestration = build_orchestration(
+                target.resolve(), generated_at, released_version()
+            )
             config_text = _create_config(
                 DexConfig(
                     connector="duckdb",
                     duckdb=DuckDBTarget(path=target.name),
                     dbt_project_dir=PROJECT_DIR,
+                    orchestration=demo_orchestration_config(),
                 ),
                 config_path,
                 config_made,
             )
-            written = write_project(root, project)
+            written = write_project(root, project, project_made)
+            # Under the demo's directory, which this run created: what it
+            # writes is removed with it below if any later step fails.
+            write_orchestration(root, orchestration)
+            created.append(config_rel)
+            diffs.append(file_diff(config_rel, None, config_text))
+            prefix = named.parent
+            created.extend((prefix / path).as_posix() for path in written)
+            diffs.extend(
+                file_diff((prefix / PROJECT_DIR / path).as_posix(), None, text)
+                for path, text in project.sources
+            )
+            # Every orchestration file is hand-authored, so each is a diff too, as
+            # `transform init --orchestrator dagster` reports its own.
+            created.extend(
+                (prefix / path).as_posix() for path, _ in orchestration.files
+            )
+            diffs.extend(
+                file_diff((prefix / path).as_posix(), None, text)
+                for path, text in orchestration.files
+            )
+            # The config only resolves for commands rooted where it landed, so the
+            # tour names the file unless that is the run directory itself.
+            flags = rerun if named.parent == Path() else explicit
+            rooted = (
+                rerun
+                if named.parent == Path()
+                else f" --repo-root {shlex.quote((run_dir / named.parent).as_posix())}"
+            )
+            # `dg dev` is run from the same shell: the project as the shell names
+            # it, and DAGSTER_HOME by its absolute path, which Dagster requires.
+            base = run_dir / named.parent
+            missing = extra_missing()
+            orchestration_steps = _orchestration_steps(
+                rooted,
+                dg_dev_command(
+                    base / ORCHESTRATION_DIR,
+                    (base / DAGSTER_HOME_DIR).resolve(),
+                ),
+                missing,
+                next(
+                    (entry.cron or "", entry.tz or "")
+                    for entry in orchestration.derivation.entries
+                    if entry.identity == ("model", MART_MODEL)
+                ),
+            )
         except BaseException:
             # Nothing half-made is left for a later command to read as real,
             # and nothing this run did not make is removed: a config another
             # run wrote since the check above stays, and so does a .dex/ that
             # was there before (a cache).
+            if project_made:
+                shutil.rmtree(project_made[0], ignore_errors=True)
             if config_made:
                 config_path.unlink(missing_ok=True)
             if made_dex_dir:
@@ -325,22 +515,6 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                     config_path.parent.rmdir()
             target.unlink(missing_ok=True)
             raise
-        created.append(config_rel)
-        diffs.append(file_diff(config_rel, None, config_text))
-        prefix = named.parent
-        created.extend((prefix / path).as_posix() for path in written)
-        diffs.extend(
-            file_diff((prefix / PROJECT_DIR / path).as_posix(), None, text)
-            for path, text in project.sources
-        )
-        # The config only resolves for commands rooted where it landed, so the
-        # tour names the file unless that is the run directory itself.
-        flags = rerun if named.parent == Path() else explicit
-        rooted = (
-            rerun
-            if named.parent == Path()
-            else f" --repo-root {shlex.quote((run_dir / named.parent).as_posix())}"
-        )
     else:
         warnings.append(
             f"'{existing_root}' already has a .dex/config.yml and it was left "
@@ -366,7 +540,9 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                 for t in warehouse.tables
             ],
             created=created,
-            next_steps=_next_steps(flags, rooted, late_shipments(extra)),
+            next_steps=_next_steps(
+                flags, rooted, late_shipments(extra), orchestration_steps
+            ),
             diffs=diffs,
             warnings=warnings,
             notes=[
@@ -406,6 +582,7 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                     if rooted is not None
                     else []
                 ),
+                *(_orchestration_notes(missing) if rooted is not None else []),
             ],
         )
     )

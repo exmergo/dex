@@ -14,6 +14,7 @@ have) loads the copy in full.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -436,7 +437,7 @@ def test_the_attributes_are_checked_with_no_component_file_to_read(
     # has only the attributes Dagster hands over: those are checked too.
     from exmergo_dex_core.dagster import component
 
-    monkeypatch.setattr(component, "_component_file", lambda context: [])
+    monkeypatch.setattr(component, "_component_file", lambda context: ("defs.yaml", []))
     monkeypatch.setenv("DAGSTER_CLOUD_API_TOKEN", "not-a-real-token")
     fixture = _copy(built("scheduled"), tmp_path)
     _set_attributes(fixture, target="{{ env.DAGSTER_CLOUD_API_TOKEN }}")
@@ -525,12 +526,34 @@ def test_dexs_own_build_loads_the_dev_target_in_dev_build(built):
     assert load_mode() == DEPLOYMENT
 
 
-def test_dev_build_refuses_any_target_but_the_dev_one(built):
+def test_dev_build_sets_the_dev_target_whatever_defs_yaml_names(
+    built, tmp_path, monkeypatch
+):
+    # #1726: the deployment's target in defs.yaml is replaced, for the
+    # dev_build load only, by Dex's dev target, which the guard then checks.
     from exmergo_dex_core.dagster.component import _dev_build_load
 
     with _dev_build_load():
-        refused = _refusal(built("scheduled"))
+        definitions = load_definitions(_copy(built("scheduled"), tmp_path))
+    assert _dbt_targets_of_a_run(definitions, monkeypatch) == ["dev"]
+
+
+def test_dev_build_refuses_a_target_the_guard_refuses(built, tmp_path):
+    from exmergo_dex_core.dagster.component import DevBuild, _dev_build_load
+
+    fixture = built("scheduled")
+    request = DevBuild(
+        target="prod",
+        target_path=tmp_path,
+        profiles_dir=fixture.dbt_dir,
+        project_dir=fixture.dbt_dir,
+        dbt_executable="dbt",
+        environ={},
+    )
+    with _dev_build_load(request):
+        refused = _refusal(fixture)
     assert "a dev_build load runs on the dev target" in refused
+    assert "looks like production" in refused
 
 
 @pytest.mark.parametrize(
@@ -571,6 +594,7 @@ def _ticks(definitions, *, select: str) -> Iterator:
 
     import dagster as dg
 
+    key = dg.AssetKey.from_user_string(select)
     with dg.DagsterInstance.ephemeral() as instance:
 
         def run() -> list[int]:
@@ -581,7 +605,7 @@ def _ticks(definitions, *, select: str) -> Iterator:
                     result = dg.evaluate_automation_conditions(
                         defs=definitions,
                         instance=instance,
-                        asset_selection=dg.AssetSelection.assets(select),
+                        asset_selection=dg.AssetSelection.assets(key),
                         evaluation_time=datetime(
                             2026, 1, 5 + day, hour, minute, tzinfo=UTC
                         ),
@@ -589,7 +613,7 @@ def _ticks(definitions, *, select: str) -> Iterator:
                     )
                     cursor = result.cursor
                     if (hour, minute) == (4, 30):
-                        counts.append(result.get_num_requested(dg.AssetKey(select)))
+                        counts.append(result.get_num_requested(key))
             return counts
 
         yield instance, run
@@ -755,6 +779,7 @@ def test_a_store_names_its_secret_by_variable_and_never_reads_it(
         {"backend": "filesystem", "conninfo": "host=db password=hunter2-not-real"},
         {"backend": "filesystem", "options": {"password": "hunter2-not-real"}},
         {"backend": "filesystem", "hosts": ["postgresql://user:pw@host/db"]},
+        {"backend": "postgresql://user:pw@host/db"},
     ],
 )
 def test_a_literal_credential_in_store_is_refused_without_repeating_it(
@@ -1025,3 +1050,216 @@ def test_attributes_chained_past_the_depth_bound_are_refused_before_any_walk(
     lines.append(f"  store: {{backend: filesystem, deep: [{', '.join(anchors)}]}}")
     fixture.defs_yaml.write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert "defs.yaml nests deeper than 100 levels" in _refusal(fixture)
+
+
+# --- the final pass before merge ------------------------------------------------------
+
+
+def _dbt_targets_of_a_run(definitions, monkeypatch) -> list:
+    """The target of each dbt resource a run of ``stg_orders`` hands the
+    component, read where dbt would be called with it: beneath the
+    component's own ``execute``, which runs as it does in a deployment."""
+
+    from dagster_dbt import DbtProjectComponent
+
+    from .harness import materialize
+
+    seen: list = []
+
+    def execute(self, context, dbt):
+        seen.append(dbt.target)
+        yield from ()
+
+    monkeypatch.setattr(DbtProjectComponent, "execute", execute)
+    materialize(definitions, ["stg_orders"])
+    return seen
+
+
+def test_a_deployment_runs_dbt_on_the_target_it_checked(built, tmp_path, monkeypatch):
+    # dbt reads DBT_TARGET itself where it is passed no --target, so a run that
+    # lost the checked target would build into the dev target this names.
+    monkeypatch.setenv("DBT_TARGET", "dev")
+    fixture = _copy(built("scheduled"), tmp_path)
+    definitions = load_definitions(fixture)
+    assert _dbt_targets_of_a_run(definitions, monkeypatch) == [DEPLOY_TARGET]
+
+
+def test_dexs_own_build_runs_dbt_on_the_dev_target(built, tmp_path, monkeypatch):
+    from exmergo_dex_core.dagster.component import _dev_build_load
+
+    fixture = _copy(built("dev_target"), tmp_path)
+    with _dev_build_load():
+        definitions = load_definitions(fixture)
+    assert _dbt_targets_of_a_run(definitions, monkeypatch) == ["dev"]
+
+
+@pytest.mark.parametrize("name", ["defs.yml", "component.yaml"])
+def test_a_component_file_dagster_reads_by_another_name_is_refused_alike(
+    built, tmp_path, name
+):
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_file_key(
+        fixture,
+        "post_processing",
+        {"assets": [{"target": "*", "attributes": {"tags": {"team": "data"}}}]},
+    )
+    fixture.defs_yaml.rename(fixture.defs_yaml.with_name(name))
+    assert f"{name} holds `post_processing`" in _refusal(fixture)
+
+
+def test_a_component_file_named_defs_yml_with_its_attributes_alone_loads(
+    built, tmp_path
+):
+    fixture = _copy(built("scheduled"), tmp_path)
+    fixture.defs_yaml.rename(fixture.defs_yaml.with_name("defs.yml"))
+    assert "stg_orders" in _specs(load_definitions(fixture))
+
+
+def test_a_key_prefix_reaches_the_sources_the_trigger_ignores(built, tmp_path):
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, translation={"key_prefix": "pre"})
+    definitions = load_definitions(fixture)
+    graph = _graph(fixture)
+    assert graph["ignored_sources"] == [f"pre/{key}" for key in UNOBSERVED]
+    for asset in graph["assets"]:
+        assert set(asset["ignored_deps"]) <= set(asset["deps"]), asset["key"]
+    with _ticks(definitions, select="pre/stg_orders") as (_, run):
+        assert run() == [1, 1, 1]
+
+
+@pytest.mark.parametrize("user", ["admin", "dagster"])
+def test_a_credential_that_reads_as_a_backends_name_is_not_repeated(
+    built, tmp_path, user
+):
+    # `user:secret` reads as module:attribute, and passes the name check; with
+    # `dagster` as the user, the module even imports.
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, store={"backend": f"{user}:Hunter2notreal"})
+    refused = _refusal(fixture)
+    assert "is not one this install can select" in refused
+    assert "Hunter2notreal" not in refused
+
+
+def test_a_connection_string_as_the_repositorys_backend_is_not_repeated(
+    built, tmp_path
+):
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, store=None)
+    _with_config(fixture, cache={"backend": "postgresql://user:pw@host/db"})
+    refused = _refusal(fixture)
+    assert "is not one this install can select" in refused
+    assert "pw@host" not in refused
+
+
+@pytest.mark.parametrize("hide", [False, True])
+def test_the_component_file_is_found_in_dagsters_order(tmp_path, monkeypatch, hide):
+    from exmergo_dex_core.dagster.component import _find_component_file
+
+    if hide:
+        # A Dagster that has moved its internal lookup: the fallback reads the
+        # same file.
+        monkeypatch.setitem(sys.modules, "dagster.components.core.defs_module", None)
+    assert _find_component_file(tmp_path) is None
+    (tmp_path / "component.yaml").write_text("type: x\n", encoding="utf-8")
+    assert _find_component_file(tmp_path).name == "component.yaml"
+    (tmp_path / "defs.yml").write_text("type: x\n", encoding="utf-8")
+    assert _find_component_file(tmp_path).name == "defs.yml"
+    (tmp_path / "defs.yaml").write_text("type: x\n", encoding="utf-8")
+    assert _find_component_file(tmp_path).name == "defs.yaml"
+
+
+# owners and groups (#1752)
+
+
+def test_meta_owner_becomes_the_assets_owners(loaded):
+    _, definitions = loaded("owned")
+    specs = _specs(definitions)
+    assert list(specs["stg_orders"].owners) == ["team:finance"]
+    assert list(specs[CHILD_MODEL].owners) == ["data@example.com", "team:analytics"]
+    # Dagster's own meta.dagster.owners wins over meta.owner.
+    assert list(specs["stg_shipments"].owners) == ["team:ops"]
+    # No meta.owner, no owner.
+    assert list(specs["metricflow_time_spine"].owners) == []
+
+
+def test_an_owner_dagster_cannot_take_is_left_out_and_logged(built, caplog):
+    with caplog.at_level(logging.WARNING, logger="exmergo_dex_core.dagster.ejected"):
+        definitions = load_definitions(built("owned"))
+    assert list(_specs(definitions)["stg_order_items"].owners) == []
+    logged = [r.getMessage() for r in caplog.records]
+    assert any(
+        "model.analytics.stg_order_items" in message and "'alice'" in message
+        for message in logged
+    )
+
+
+def test_with_group_by_folder_each_model_is_grouped_by_its_folder(loaded):
+    _, definitions = loaded("owned")
+    specs = _specs(definitions)
+    assert specs["stg_orders"].group_name == "staging"
+    assert specs[CHILD_MODEL].group_name == "marts"
+    assert specs["metricflow_time_spine"].group_name == "semantic"
+    # An explicit meta.dagster.group wins over the folder.
+    assert specs["stg_shipments"].group_name == "shipping"
+
+
+@pytest.mark.parametrize(
+    ("fqn", "version", "group"),
+    [
+        # A versioned model at the top of models/: the name and the version are
+        # not folders, so no group is set.
+        (["analytics", "dim_customers", "v1"], 1, None),
+        (["analytics", "marts", "dim_customers", "v2"], 2, "marts"),
+        (["analytics", "marts", "dim_customers"], None, "marts"),
+        (["analytics", "dim_customers"], None, None),
+    ],
+)
+def test_a_version_is_never_read_as_a_folder(fqn, version, group):
+    from exmergo_dex_core.dagster.ejected import Ownership
+
+    props = {
+        "unique_id": "model.analytics.dim_customers",
+        "resource_type": "model",
+        "fqn": fqn,
+        "version": version,
+    }
+    assert Ownership(group_by_folder=True).group(props) == group
+
+
+def test_without_group_by_folder_the_groups_are_dagster_dbts(loaded):
+    _, definitions = loaded("scheduled")
+    groups = {spec.group_name for spec in _specs(definitions).values()}
+    assert groups == {"default"}
+
+
+# code references (#1754)
+
+
+def _model_files(spec) -> list[Path]:
+    """The files an asset's code references name, less the component's own
+    defs.yaml, which Dagster references on every asset a component builds."""
+
+    value = spec.metadata.get("dagster/code_references")
+    references = value.code_references if value is not None else []
+    return [
+        Path(reference.file_path).resolve()
+        for reference in references
+        if Path(reference.file_path).name != "defs.yaml"
+    ]
+
+
+def test_each_asset_references_its_model_file_in_the_repository(loaded):
+    fixture, definitions = loaded("scheduled")
+    specs = _specs(definitions)
+    for name, path in (
+        ("stg_orders", "models/staging/stg_orders.sql"),
+        (CHILD_MODEL, f"models/marts/{CHILD_MODEL}.sql"),
+    ):
+        assert _model_files(specs[name]) == [(fixture.dbt_dir / path).resolve()]
+
+
+def test_code_references_turned_off_leave_none(built, tmp_path):
+    fixture = _copy(built("scheduled"), tmp_path)
+    _set_attributes(fixture, translation_settings={"enable_code_references": False})
+    specs = _specs(load_definitions(fixture))
+    assert all(_model_files(spec) == [] for spec in specs.values())

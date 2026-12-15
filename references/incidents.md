@@ -198,6 +198,18 @@ many. With a derived schedule a gap must also exceed an hour, for the same reaso
 the staleness allowance does: builds run by hand seconds apart are not a schedule.
 A declared schedule has no floor.
 
+A schedule can also be declared as a cron and its zone (#1733), as
+`dex_schedule.yml` declares one. It is then read by its ticks rather than by a
+gap: a run fills the tick at or before its start, and a tick no run fills is a
+missed run, so runs started by hand between two ticks never stand for a
+schedule and never shrink it. The clocks changing are read as Dagster reads
+them: a local time the zone skips (a clock moved forward) fires at the first
+instant after the gap, and one it repeats fires once, at its second
+occurrence, except on a cron firing every hour, which fires on both passes. The
+two day fields combine as cron's: where either is written from `*` (`*/2`
+included), a day fires where both match, otherwise where either does. A gap
+is counted tick by tick, never capped.
+
 ### Order and commits
 
 Runs are ordered by invocation, never by clock. Each run carries its commit and
@@ -396,7 +408,9 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   exactly one test in the manifest carries it. With a graph file, a check on
   an asset it does not place (another code location's, on a shared instance)
   maps to no test, and a graph `unique_id` that names no test is passed over
-  for the attached name. Any other check is counted
+  for the attached name. A Dex verify check the graph file lists under
+  `dex_checks` is no dbt test: counted under `data.sources.dagster.dex_checks`
+  and not folded. Any other check is counted
   (`unmapped`, or `ambiguous` where several tests carry the name) and never
   guessed. Two graph files under the folder are neither read, with a warning.
 - **A status is an outcome.** `SUCCEEDED` is good; `FAILED` and
@@ -432,6 +446,29 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   A run Elementary did not record follows Elementary's window where it started
   after the window's newest run, and is otherwise left out of the fold
   (`unplaced`, with a warning).
+- **The runs are held to the declared schedule** (#1733), under
+  `data.sources.dagster.schedule`. `file` says whether `dex_schedule.yml` at
+  the root of `orchestration.path` was `read`, `absent` or `unreadable`. The
+  Dagster runs are the timeline's `orchestrator` heartbeat (`heartbeat`), whose
+  schedule is `declared` where every `on_cron` model entry of the file states
+  one cron and zone, and `derived` otherwise; `missed_runs` counts the runs its
+  gaps held, and is `unchecked` (`too_few_runs`) where fewer than two runs are
+  on it, as where Elementary's window holds every run. Each `on_cron` model entry is then held to its own cron under
+  `models`: the runs that materialized its model (the asset the graph file
+  records for the entry, else the one asset key whose last segment is the
+  model's name; where several are, every count reads `unchecked`
+  (`asset_ambiguous`)), the `ticks` from the one its oldest run fills up to the last
+  tick fifteen minutes before the read (each filled only by a run starting
+  before the next tick, past the read too), the `missed_runs` (ticks no run
+  filled) and
+  `on_time`, the share of ticks a run started within fifteen minutes of. Each
+  is a count or a share with its denominator: a history that was not read
+  (`unreachable`, `token_refused`, ...) reads `unchecked` with that reason, a
+  model with no run read `no_runs`, and none reads `0` missed runs for a
+  history nobody saw. A run naming no asset selection ran every asset of a job
+  the history does not name, so it is credited to no model: where one started
+  in the ticks counted, `missed_runs` and `on_time` are `unchecked`
+  (`job_membership_unknown`).
 
 ### `dex maintain incidents`
 
@@ -686,8 +723,60 @@ and takes each open incident to a cause, or to none.
   incident read again once the jobs are reordered, and for a late source the
   incident read again after a rebuild once the rows have landed, with a
   declared `freshness.deadline` on the event column, or a later schedule, where
-  the delay recurs (an orchestrator's schedule is not a project file). Nothing
-  here writes it.
+  the delay recurs. Nothing here writes it.
+- **A schedule repair is a plan** (#1735). Where `orchestration.vendor` is set
+  and the orchestration project holds a `dex_schedule.yml` that loads, the
+  schedule is a project file, so those two steps name the `transform plan` that
+  repairs it, its `--edits-file -` payload under the step's `edits` (one
+  `orchestration_yml` edit rewriting the one entry the repair moves, every
+  other byte of the file kept) and the entry under `entry` (`path:line`, or
+  the path for an entry the file does not hold yet):
+  - `built_before_parent`: `schedule_parent_downstream`, where the parent has
+    no entry, is triggered `none`, or runs on a cron no declaration set
+    (evidence other than `declaration`) and the child runs on a cron of its
+    own (a `downstream` child is requested by a consumer the edit could leave
+    with no cron at all). The parent's entry becomes `downstream`, keeping its
+    `partitions` and a `materialized_within` window, so the child's run
+    requests the parent and builds it first. A parent whose cron a
+    declaration set, one with a `materialized_by` deadline (which reads its
+    cron in the entry's zone, and a `downstream` entry takes none), or one
+    already `downstream` keeps its trigger: the step stays
+    `order_parent_before_child`, saying why no edit is proposed and keeping
+    the advice to order the jobs. A parent the file names by its bare name
+    while the incident names a version is not given a second entry, since
+    the component reads the bare name as the latest version. Where the edit
+    would order them but cannot be written, the step says so and why.
+  - `source_arrived_late`: `observe_late_source`, where the source has no
+    `observation` entry and the consumer is triggered `on_cron`
+    (a `downstream` one builds only where a model below it runs on a cron,
+    which diagnosis does not confirm, and a consumer triggered `none` builds
+    when someone runs it, so neither gets an edit). The entry observes it with a `scan` probe on the
+    capture column, so a run on a cron waits for the source to update after
+    its tick, and the plan prices the probe under
+    `data.orchestration.probe_cost`. A source already observed, or any source
+    while `orchestration.observation.enabled` is false (the component then
+    observes nothing), gets `schedule_after_arrival`, which names the
+    consumer's entry and the two remaining routes, a later cron or a declared
+    `freshness.deadline`, with no payload: the time is the person's to choose.
+
+  The schedule is read through the surface an `orchestration_yml` edit is
+  written through, so a file reached through a link is not read. The edit
+  carries `base_sha256`, the file it was written against, and `transform plan`
+  refuses it once the file has changed, rather than showing the change
+  reverted in its diff. With no orchestration or no schedule file the steps
+  keep the wording that names no edit; with a file that does not load or is
+  not read, an edit the splice cannot write (a flow-style entry), a file
+  holding a comment Dex did not write (read by YAML's own rules; a comment is
+  free text, and the payload repeats the whole file into the envelope), a
+  value Dex does not write (an evidence field other than the declaration
+  fields Dex names, a `not_carried` path other than a column's freshness
+  deadline or lag, a column that is not a plain name, a partition start that
+  is not a date, a job selecting other than Dex's scheduled tests, or any
+  value outside the schedule's characters or naming a credential), a model the file names only by its bare name while the
+  incident names a version, a consumer not on a cron of its own, or a file
+  whose line endings apply would change on every line, they name no edit and
+  say why. `base_sha256` is over the file's bytes, so a change of line endings
+  between diagnosis and plan is refused too.
 - **Who reads it.** Beside the cause, `semantic_readers` (#1478) names the
   semantic-layer objects that read the failing test's columns: the model and
   columns come from the test's node in the manifest (a uniqueness test's

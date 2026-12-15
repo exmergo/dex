@@ -224,6 +224,11 @@ def _project_after_edits(view: DbtProjectView, edits: list[PlanEdit]) -> DbtProj
 
     from ..dbt_project import SourceFile, content_hash
 
+    # An orchestration file is not in the dbt project (#1721): its path is read
+    # from the repository root, so a schedule at `models/dex_schedule.yml`
+    # beside a dbt project in `analytics/` would otherwise read as a properties
+    # file of that project, and a delete of it would drop that project's file.
+    edits = [edit for edit in edits if edit.kind is not EditKind.ORCHESTRATION_YML]
     deleted = {edit.path for edit in edits if edit.op is EditOp.DELETE}
     surviving: dict[str, str] = {}
     root = _Path(view.root)

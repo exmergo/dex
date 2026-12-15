@@ -274,6 +274,13 @@ class DuckDBAdapter:
 
         return 0.0
 
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724):
+        free, since nothing bills on DuckDB."""
+
+        return 0.0
+
     def table_metadata(self, identifier: str) -> tuple[ObjectMeta, list[ColumnMeta]]:
         """exact row count and column metadata for one object."""
         meta_found = self._get_object(identifier)

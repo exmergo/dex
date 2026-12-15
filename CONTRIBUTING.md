@@ -756,16 +756,13 @@ DEX_TEST_ORCHESTRATION=1 uv run pytest tests/orchestration
 Without the variable they collect as skipped with it named in the skip reason.
 With it set, a missing Dagster or dbt fails the test instead of skipping it.
 
-In CI they run in the `Orchestration` workflow
-(`.github/workflows/orchestration.yml`), with `DEX_TEST_ORCHESTRATION=1` on the
-test step and `scripts/check_no_skips.py` over its JUnit report. On a pull
-request it runs only when the change touches what the fixture exercises: the
-Dagster runtime, `transform/classify.py`, the demo, the config, the run-history
-reader (`maintain/dagster_runs.py`) and its typed readings (`readings.py`), the
-fixture itself, or the dependency pins. `tests/test_orchestration_ci.py` holds that list.
-When you add a module the fixture exercises, add it to both. The release
-workflow calls the same job unconditionally before publishing, because a path
-filter leaves commits on `main` that never ran it.
+In CI they run with the rest of the suite: `ci.yml` sets
+`DEX_TEST_ORCHESTRATION=1` on its test step, `[all]` installs Dagster, and
+`tests/ci_groups.py` cuts the fixture into its own `orchestration-*` groups, so
+it runs on every pull request and every supported Python, each group inside the
+five-minute budget. A new file under `tests/orchestration/` lands in the
+`orchestration` group until you move it; when a group becomes the long pole,
+rebalance it there. `tests/test_orchestration_ci.py` holds that arrangement.
 
 ## Agent evals (`evals/`)
 

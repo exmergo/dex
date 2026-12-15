@@ -603,17 +603,23 @@ def _seeds_to_refresh(
     return [stale[unique_id] for unique_id in sorted(stale) if unique_id in listed]
 
 
-def _exact_seed(node: dict[str, Any]) -> str:
-    """A dbt selection matching this one seed and nothing else.
+def exact_node_selector(node: Mapping[str, Any]) -> str:
+    """A dbt selection matching this one manifest node and nothing else.
 
     dbt's fqn method also matches an fqn without its package and as a prefix,
-    which reaches a same-named seed in another package or the seeds in a
+    which reaches a same-named node in another package or the nodes in a
     directory of the same name, so the package and the file name pin it.
     """
 
     fqn = [str(part) for part in node["fqn"]]
-    name = Path(node["original_file_path"]).name
+    name = Path(str(node["original_file_path"])).name
     return f"package:{fqn[0]},fqn:{'.'.join(fqn)},file:{name}"
+
+
+def _exact_seed(node: dict[str, Any]) -> str:
+    """A dbt selection matching this one seed and nothing else."""
+
+    return exact_node_selector(node)
 
 
 @contextlib.contextmanager

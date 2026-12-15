@@ -34,6 +34,31 @@ PAIRS = [
         "is version 2; this release reads version 1 only",
     ),
     (
+        "a later version with a key of its own",
+        SCHEDULE_TEXT.replace("version: 1", "version: 2", 1) + "defaults: {tz: UTC}\n",
+        SCHEDULE_TEXT,
+        "is version 2; this release reads version 1 only",
+    ),
+    (
+        "freshness on a source entry",
+        _entry(
+            "  - source: shop.shipments\n    trigger: observation\n"
+            "    probe: {rung: metadata}\n"
+            "    freshness: {kind: materialized_within, fail_window: 30s}\n"
+        ),
+        _entry(
+            "  - source: shop.shipments\n    trigger: observation\n"
+            "    probe: {rung: metadata}\n"
+        ),
+        "source shop.shipments: a source entry takes no freshness",
+    ),
+    (
+        "a tz on a source entry",
+        _entry("  - source: shop.shipments\n    trigger: none\n    tz: UTC\n"),
+        _entry("  - source: shop.shipments\n    trigger: none\n"),
+        "source shop.shipments: a source entry takes no tz",
+    ),
+    (
         "a version written as text",
         SCHEDULE_TEXT.replace("version: 1", "version: '1'", 1),
         SCHEDULE_TEXT,
@@ -198,10 +223,58 @@ PAIRS = [
         "model a: a model takes trigger on_cron or downstream or none",
     ),
     (
-        "partitions in this release",
+        "partitions with a key this version does not read",
         _entry("  - model: a\n    trigger: none\n    partitions: {kind: daily}\n"),
-        _entry("  - model: a\n    trigger: none\n    partitions: null\n"),
-        "model a: partitions are not applied in this release",
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: day, start: '2026-01-01'}\n"
+        ),
+        "model a's partitions has a key this version does not read: kind",
+    ),
+    (
+        "partitions at a grain this version does not read",
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: week, start: '2026-01-01'}\n"
+        ),
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: hour, start: '2026-01-01'}\n"
+        ),
+        "model a: partitions grain 'week' is not one this version reads",
+    ),
+    (
+        "partitions starting on no calendar day",
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: day, start: '2026-02-30'}\n"
+        ),
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: day, start: 2026-02-28}\n"
+        ),
+        "model a: partitions start '2026-02-30' is not a calendar day",
+    ),
+    (
+        "partitions starting at a time of day",
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: hour, start: '2026-01-01 05:00'}\n"
+        ),
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: hour, start: '2026-01-01'}\n"
+        ),
+        "model a: partitions start is a day, written YYYY-MM-DD",
+    ),
+    (
+        "partitions on a source entry",
+        _entry(
+            "  - source: shop.shipments\n    trigger: none\n"
+            "    partitions: {grain: day, start: '2026-01-01'}\n"
+        ),
+        _entry("  - source: shop.shipments\n    trigger: none\n"),
+        "source shop.shipments: a source entry takes no partitions",
     ),
     (
         "a scan probe with no column",
@@ -437,3 +510,50 @@ def test_a_zone_that_is_not_text_is_refused_without_formatting_it():
 def test_a_name_that_is_a_name_is_still_shown_as_written():
     message = _refused_quickly(_entry("  - model: a\n    trigger: hourly\n"))
     assert "trigger 'hourly' is not one this version reads" in message
+
+
+# --- the final pass before merge ------------------------------------------------------
+
+
+def test_a_key_a_version_1_file_does_not_read_is_still_refused():
+    with pytest.raises(ScheduleFileError, match="the file has a key this version"):
+        load_schedule(SCHEDULE_TEXT + "defaults: {tz: UTC}\n")
+
+
+def test_partitions_are_read_onto_the_entry():
+    """A model entry's ``partitions`` (#1738), its column included, and an
+    unquoted start YAML reads as a date."""
+
+    (first, second) = load_schedule(
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            "    partitions: {grain: day, start: 2026-01-01, column: loaded_at}\n"
+            "  - model: b\n    trigger: none\n"
+        )
+    ).entries
+    assert first.partitions is not None
+    assert (first.partitions.grain, first.partitions.start) == ("day", "2026-01-01")
+    assert first.partitions.column == "loaded_at"
+    assert second.partitions is None
+
+
+def test_a_quoted_column_name_is_read_as_written():
+    """A column a declaration accepts (a quoted output with a space) loads as
+    the partitions' column; a line break or an empty name does not."""
+
+    (entry,) = load_schedule(
+        _entry(
+            "  - model: a\n    trigger: none\n"
+            '    partitions: {grain: day, start: "2026-01-01", column: "event time"}\n'
+        )
+    ).entries
+    assert entry.partitions is not None and entry.partitions.column == "event time"
+    for bad in ('"a\\nb"', '" "'):
+        with pytest.raises(ScheduleFileError, match="partitions column"):
+            load_schedule(
+                _entry(
+                    "  - model: a\n    trigger: none\n"
+                    "    partitions: {grain: day, start: '2026-01-01', "
+                    f"column: {bad}}}\n"
+                )
+            )

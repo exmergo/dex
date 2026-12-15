@@ -390,6 +390,10 @@ def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reac
     bounded = True
     for edit in edits:
         kind = _kind(edit)
+        if kind == "orchestration_yml":
+            # A file of the orchestration project, not the dbt project (#1721):
+            # writing or deleting it reaches no node.
+            continue
         path = PurePosixPath(str(getattr(edit, "path", ""))).as_posix()
         if _op(edit) == "delete" or kind in ATTRIBUTION_UNBOUNDED_KINDS:
             bounded = False
