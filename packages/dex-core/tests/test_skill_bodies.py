@@ -46,7 +46,7 @@ ROOT_REFERENCE = re.compile(r"(?<![/\w])references/[\w-]+\.md")
 # or pull request URL.
 ISSUE_NUMBER = re.compile(
     r"(?<![\w&/])#\d+(?![\w-])"
-    r"|\b[\w.-]+/[\w.-]+#\d+\b"
+    r"|(?<![\w./:-])[\w-]+/[\w.-]+#\d+\b"
     r"|github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+"
 )
 
@@ -225,6 +225,25 @@ def test_every_shipped_reference_is_cited_by_the_body(skill: str):
         if f"${{CLAUDE_SKILL_DIR}}/references/{path.name}" not in text
     ]
     assert not uncited, f"skills/{skill}/SKILL.md never cites: {uncited}"
+
+
+@pytest.mark.parametrize(
+    ("text", "cites"),
+    [
+        ("(#1739)", True),
+        ("see #1739.", True),
+        ("exmergo/dex#1739", True),
+        ("https://github.com/exmergo/dex/issues/1739", True),
+        ("https://github.com/exmergo/dex/pull/1739", True),
+        ("[setup](#2-setup)", False),
+        ("[a](#dex_freshness-a-time-columns-freshness)", False),
+        ("&#39;", False),
+        ("https://example.com/docs#1739", False),
+        ("https://github.com/exmergo/dex#1739", False),
+    ],
+)
+def test_the_issue_number_pattern(text: str, cites: bool):
+    assert bool(ISSUE_NUMBER.search(text)) is cites
 
 
 @pytest.mark.parametrize("skill", SKILLS)
