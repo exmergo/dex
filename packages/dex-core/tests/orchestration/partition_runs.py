@@ -145,6 +145,16 @@ def relation_exists(fixture: OrchestrationFixture, schema: str, name: str) -> bo
     return bool(rows[0][0])
 
 
+def drop_relation(fixture: OrchestrationFixture, schema: str, name: str) -> None:
+    """Drop ``schema.name`` from the warehouse, outside any run (DuckDB holds
+    one writer, so the connection is closed before Dagster runs)."""
+
+    import duckdb
+
+    with duckdb.connect(str(fixture.warehouse)) as connection:
+        connection.execute(f"drop table if exists {schema}.{name}")
+
+
 def dbt_args_since(fixture: OrchestrationFixture, before: dict[Path, float]) -> list:
     """The ``args`` of each ``run_results.json`` dbt wrote since ``before``:
     what dbt itself says it was asked to do."""

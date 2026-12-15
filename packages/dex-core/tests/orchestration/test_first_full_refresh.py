@@ -23,6 +23,7 @@ from .harness import load_definitions, materialize, row_count, run_results
 from .partition_runs import (
     builds,
     dbt_args_since,
+    drop_relation,
     failure,
     materialized,
     partition_count,
@@ -50,10 +51,23 @@ def partitioned(built):
     return fixture, definitions
 
 
-def test_a_never_built_model_without_the_flag_fails_before_dbt(
-    partitioned, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def never_built(partitioned):
+    """The loaded ``partitioned`` variant with the model's relation absent,
+    whatever case ran before: the cases share one project, and a run that
+    builds the model would otherwise turn a never-built case into a built
+    one."""
+
     fixture, definitions = partitioned
+    drop_relation(fixture, SCHEMA, INCREMENTAL_MODEL)
+    assert not relation_exists(fixture, SCHEMA, INCREMENTAL_MODEL)
+    return fixture, definitions
+
+
+def test_a_never_built_model_without_the_flag_fails_before_dbt(
+    never_built, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture, definitions = never_built
     started = record_invocations(monkeypatch)
 
     result = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
@@ -75,11 +89,11 @@ def test_a_never_built_model_without_the_flag_fails_before_dbt(
     "where", ["one_at_the_start", "one_at_the_end", "all_but_the_latest"]
 )
 def test_the_flag_over_a_narrower_range_fails_before_dbt(
-    partitioned, monkeypatch: pytest.MonkeyPatch, where: str
+    never_built, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
     import dagster as dg
 
-    fixture, definitions = partitioned
+    fixture, definitions = never_built
     first, last = whole_range(definitions, INCREMENTAL_MODEL)
     keys = dg.DailyPartitionsDefinition(
         start_date=PARTITIONS_START, timezone="UTC"
@@ -104,9 +118,9 @@ def test_the_flag_over_a_narrower_range_fails_before_dbt(
 
 
 def test_the_flag_over_the_whole_range_full_refreshes_every_partition(
-    partitioned, monkeypatch: pytest.MonkeyPatch
+    never_built, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fixture, definitions = partitioned
+    fixture, definitions = never_built
     first, last = whole_range(definitions, INCREMENTAL_MODEL)
     started = record_invocations(monkeypatch)
     before = run_results(fixture.root)

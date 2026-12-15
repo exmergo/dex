@@ -39,11 +39,12 @@ MODEL = "model.shop.fct_events"
 OTHER = "model.shop.fct_clicks"
 DAILY = dg.DailyPartitionsDefinition(start_date="2026-01-01", timezone="UTC")
 HOURLY = dg.HourlyPartitionsDefinition(start_date="2026-12-01-00:00", timezone="UTC")
+# The macro where the plan writes it: the file named after it.
 MANIFEST = {
     "macros": {
         "macro.shop.dex_relations_exist": {
             "name": RELATIONS_MACRO,
-            "original_file_path": "macros/ops/relation_reads.sql",
+            "original_file_path": f"macros/{RELATIONS_MACRO}.sql",
         }
     }
 }
@@ -142,6 +143,15 @@ def test_two_groups_each_judge_by_their_own_definition() -> None:
 
 def test_the_macro_is_found_by_its_name_in_any_file() -> None:
     assert relations_macro_defined(MANIFEST)
+    moved = {
+        "macros": {
+            "macro.shop.dex_relations_exist": {
+                "name": RELATIONS_MACRO,
+                "original_file_path": "macros/ops/relation_reads.sql",
+            }
+        }
+    }
+    assert relations_macro_defined(moved)
     renamed = {"macros": {"macro.shop.other": {"name": "other"}}}
     assert not relations_macro_defined(renamed)
     assert not relations_macro_defined({})
