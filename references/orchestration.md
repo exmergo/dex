@@ -1033,15 +1033,18 @@ builds:
   runs at info log level whatever `DBT_LOG_LEVEL` or `DBT_QUIET` the
   deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
   <JSON object>`, holds a boolean for each model asked about and nothing else;
-  any other answer fails the run, and none of the macro's text is repeated. A
+  any other answer fails the run, and the failure message repeats none of the
+  macro's text (dagster-dbt still writes each dbt event of the read, the
+  macro's log lines included, to the step's stdout, as it does for a build). A
   missing relation without the flag fails the run before dbt builds, naming
   the flag and the whole range; with the flag over the whole range the run
   goes on; a present relation runs as before. It costs one more dbt invocation
   per partitioned run.
 - **dbt failing inside the read** (an adapter's approximate match on a relation
   written in another case, say) fails the run before dbt builds, naming the
-  `dbt run-operation` command that shows dbt's error; dbt's own words are not
-  carried into Dagster.
+  `dbt run-operation` command that shows dbt's error. dbt's own words are not
+  carried into the failure message, though the step's stdout holds them, as
+  dagster-dbt writes every dbt event there.
 - **The macro.** The plan that writes a `partitions` entry into
   `dex_schedule.yml` writes `dex_relations_exist` into the dbt project's macro
   paths where the project defines none, as a plan writes a generated test's
