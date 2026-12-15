@@ -24,11 +24,19 @@ the label :func:`~.evidence.required_nodes` gives it), with each model whose
 ``dex_schedule.yml`` entry the plan adds or changes, read against the schedule
 as it stood before the plan (recorded at apply, else the file on disk or git's
 ``HEAD`` blob that hashes to the plan's preimage; where none reads, every model
-entry the plan's schedule holds counts, and a note says so). Narrowed to what
-``dbt ls`` lists on the dev target for ``--select`` (the project's own default
-selection without it). A ``--select`` that leaves nothing of the selection is
-refused, never built as everything; one naming models outside it is narrowed,
-and said.
+entry the plan's schedule holds counts, and a note says so; a recorded schedule
+is read only where it hashes to the preimage). Narrowed to what ``dbt ls`` lists
+on the dev target for ``--select`` (the project's own default selection without
+it), read ahead of every dbt step of the build. A ``--select`` that leaves
+nothing of the selection is refused, never built as everything, and so is one
+the early listing cannot read (packages not installed, named; else dbt's first
+error); one naming models outside it is narrowed, and said.
+
+**What is priced.** The build's own dbt steps (the price, a stale seed's reload,
+the compile, the build) run with :meth:`OrchestratedBuild.build_selector`, an
+exact selector of the nodes the run materializes, never the ``--select`` as
+given. The build lists again before the Dagster load; a selection that changed
+in between is refused, since the price was for the earlier one.
 
 **The run.** :func:`OrchestratedBuild.runner` is the runner ``transform build``
 hands its engine. Every dbt command but ``build`` (deps, the seed check, the
@@ -58,12 +66,15 @@ from .plans import EditKind, EditOp
 
 __all__ = [
     "MODE",
+    "NOTHING_SELECTED",
     "DevBuildLoadError",
     "OrchestratedBuild",
     "OrchestrationBuildError",
+    "Selection",
     "completion_input",
     "prepare",
     "schedule_preimages",
+    "select_plan",
     "takes_dagster_path",
 ]
 
@@ -218,6 +229,15 @@ def schedule_changes(
         before: dict[str, tuple[Any, ...]] | None = {} if expected is None else None
         if before is None:
             text = (recorded or {}).get(edit.path)
+            if text is not None and content_hash(text) != expected:
+                # What apply read was not the plan's preimage: a hand edit came
+                # first, and may already have made one of the plan's changes.
+                notes.append(
+                    f"{edit.path}: the schedule `transform apply` recorded does not "
+                    "hash to the plan's preimage (it was edited before the apply), "
+                    "so it is not read as the schedule before the plan"
+                )
+                text = None
             if text is None and repo_root is not None:
                 # An unapplied plan: the file on disk is still the one it read.
                 on_disk = None
@@ -350,6 +370,112 @@ def _by_label(manifest: Mapping[str, Any]) -> dict[str, str]:
     return found
 
 
+#: A selection no node matches: the build's dbt steps run with it where the
+#: plan's selection is empty, so setup and the price reach nothing the run
+#: does not build.
+NOTHING_SELECTED = "fqn:__dex_selects_nothing__"
+
+
+@dataclass
+class Selection:
+    """The plan's selection, narrowed to what ``dbt ls`` listed."""
+
+    selected: list[str]
+    #: dbt's label of each planned node, by unique id.
+    labels: dict[str, str]
+    #: An exact dbt selector for each selected node, by unique id.
+    selectors: dict[str, str]
+    notes: list[str]
+
+
+def _count(names: Sequence[str]) -> str:
+    shown = ", ".join(sorted(names)[:5])
+    return shown + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+
+
+def select_plan(
+    wanted: Sequence[str],
+    listed: set[str],
+    manifest: Mapping[str, Any],
+    select: str | None,
+) -> Selection:
+    """The models ``wanted`` (labels) narrowed to ``listed`` (what ``dbt ls``
+    listed for ``select``), with their notes.
+
+    Refuses an explicit ``select`` that leaves nothing of the plan's
+    selection, whether it names none of the plan's models or none of them is
+    in the dev target's manifest: a build through Dagster never builds
+    everything, or nothing, in its place. With no ``select`` an empty
+    selection is a note.
+    """
+
+    from ..node_ids import manifest_node_label
+    from .build import exact_node_selector
+
+    by_label = _by_label(manifest)
+    wanted = list(dict.fromkeys(wanted))
+    notes: list[str] = []
+    unknown = [name for name in wanted if name not in by_label]
+    planned = [by_label[name] for name in wanted if name in by_label]
+    selected = [u for u in planned if u in listed]
+    outside = [u for u in planned if u not in listed]
+    if select and not selected:
+        if planned:
+            why = f"names none of the plan's selection ({len(planned)} model(s))"
+        elif unknown:
+            why = (
+                "cannot select the plan's models: none of them is in the dev "
+                f"target's manifest ({_count(unknown)})"
+            )
+        else:
+            why = "has no plan model to select: the plan selects no model"
+        raise OrchestrationBuildError(
+            f"--select {select!r} {why}; nothing is built, and a build through "
+            "Dagster never builds everything in its place"
+        )
+    if unknown:
+        notes.append(
+            "not in the dev target's manifest, so not selected: " + _count(unknown)
+        )
+    if outside:
+        notes.append(
+            f"{len(outside)} model(s) of the plan's selection are outside "
+            + (f"--select {select!r}" if select else "dbt's default selection")
+            + " and were not built"
+        )
+    if select:
+        beyond = len(listed - set(planned))
+        if beyond:
+            notes.append(
+                f"--select {select!r} also names {beyond} node(s) outside the "
+                "plan's selection; a build through Dagster builds the plan's "
+                "selection only"
+            )
+    nodes = manifest.get("nodes") or {}
+    selectors: dict[str, str] = {}
+    for unique_id in selected:
+        with contextlib.suppress(KeyError, TypeError, IndexError):
+            selectors[unique_id] = exact_node_selector(nodes[unique_id])
+    return Selection(
+        selected=selected,
+        # dbt's own label, as the rest of data.completion names a node: a
+        # versioned model by `name.vN`, never the bare name that also finds it.
+        labels={u: manifest_node_label(u, nodes.get(u)) for u in planned},
+        selectors=selectors,
+        notes=notes,
+    )
+
+
+def _listing_failure(done: subprocess.CompletedProcess) -> str:
+    """dbt's first error from a failed ``dbt ls``, in the words the build
+    reports a failed dbt step with."""
+
+    from .build import _collect_messages
+
+    messages = [m for m in _collect_messages(done) if m]
+    return messages[0] if messages else f"dbt ls exited {done.returncode}"
+
+
 @dataclass
 class OrchestratedBuild:
     """A build that goes through Dagster: what it selects, and what it did."""
@@ -363,9 +489,12 @@ class OrchestratedBuild:
     scheduled: list[str]
     notes: list[str] = field(default_factory=list)
     timeout: float = DEFAULT_TIMEOUT_SECONDS
-    #: Filled in by the run.
+    #: The ``--select`` the build was given, as given.
+    requested_select: str | None = None
+    #: Filled in by the selection and the run.
     selected: list[str] = field(default_factory=list)
     labels: dict[str, str] = field(default_factory=dict)
+    selectors: dict[str, str] = field(default_factory=dict)
     run: Any = None
     loaded: bool = False
     preselected: bool = False
@@ -398,79 +527,81 @@ class OrchestratedBuild:
 
         return run
 
+    def _selection(
+        self, listed: set[str], manifest: Mapping[str, Any], select: str | None
+    ) -> Selection:
+        return select_plan([*self.edited, *self.scheduled], listed, manifest, select)
+
     def select_from(
         self, listed: set[str], manifest: Mapping[str, Any], select: str | None
     ) -> None:
         """The plan's selection, narrowed to ``listed`` (what ``dbt ls``
         listed for ``--select``), with its notes; refuses a ``--select`` that
-        leaves nothing of it."""
+        leaves nothing of it (see :func:`select_plan`)."""
 
-        from ..node_ids import manifest_node_label
+        chosen = self._selection(listed, manifest, select)
+        self.notes.extend(chosen.notes)
+        self.selected = chosen.selected
+        self.labels = chosen.labels
+        self.selectors = chosen.selectors
 
-        by_label = _by_label(manifest)
-        wanted = list(dict.fromkeys([*self.edited, *self.scheduled]))
-        unknown = [name for name in wanted if name not in by_label]
-        if unknown:
-            self.notes.append(
-                "not in the dev target's manifest, so not selected: "
-                + ", ".join(sorted(unknown)[:5])
-                + (f" and {len(unknown) - 5} more" if len(unknown) > 5 else "")
-            )
-        planned = [by_label[name] for name in wanted if name in by_label]
-        selected = [u for u in planned if u in listed]
-        outside = [u for u in planned if u not in listed]
-        if select and planned and not selected:
-            raise OrchestrationBuildError(
-                f"--select {select!r} names none of the plan's selection "
-                f"({len(planned)} model(s)); nothing is built, and a build through "
-                "Dagster never builds everything in its place"
-            )
-        if outside:
-            self.notes.append(
-                f"{len(outside)} model(s) of the plan's selection are outside "
-                + (f"--select {select!r}" if select else "dbt's default selection")
-                + " and were not built"
-            )
-        if select:
-            beyond = len(listed - set(planned))
-            if beyond:
-                self.notes.append(
-                    f"--select {select!r} also names {beyond} node(s) outside the "
-                    "plan's selection; a build through Dagster builds the plan's "
-                    "selection only"
-                )
-        self.selected = selected
-        nodes = manifest.get("nodes") or {}
-        # dbt's own label, as the rest of data.completion names a node: a
-        # versioned model by `name.vN`, never the bare name that also finds it.
-        self.labels = {u: manifest_node_label(u, nodes.get(u)) for u in planned}
+    def build_selector(self) -> str | None:
+        """The ``--select`` the build's own dbt steps run with: the setup (a
+        stale seed's reload, the compile ``guards.approved_functions`` asks
+        for), the price and the build.
+
+        Exactly the nodes the run materializes, once the selection was read
+        ahead of them (:meth:`preselect`); :data:`NOTHING_SELECTED` where that
+        selection is empty. ``None`` where it was not read ahead: the build
+        then runs with ``--select`` as given, as it always has.
+        """
+
+        if not self.preselected:
+            return None
+        if not self.selected:
+            return NOTHING_SELECTED
+        if any(u not in self.selectors for u in self.selected):
+            # A node whose manifest entry pins no exact selector: the build
+            # keeps the selector as given rather than pricing a guess.
+            return None
+        return " ".join(self.selectors[u] for u in self.selected)
 
     def preselect(
         self, *, target: str, select: str | None, timeout: float = 300.0
     ) -> None:
         """The selection, read before any dbt step of the build runs: a free
-        ``dbt ls`` on the dev target into a throwaway folder. Where it cannot
-        run, the build reads the selection from its own ``dbt ls`` instead."""
+        ``dbt ls`` on the dev target into a throwaway folder.
+
+        Where it cannot be read and ``--select`` was given, the build is
+        refused here, before deps, a stale seed's reload or the compile run,
+        naming what is missing: packages not installed, else dbt's own first
+        error. With no ``--select`` the build reads the selection from its own
+        ``dbt ls`` instead, as it always has.
+        """
 
         import tempfile
 
         from .build import _child_environ, _dbt_executable, profiles_dir
 
+        self.requested_select = select
         project = Path(self.project_dir).resolve()
+        failure: str | None = None
+        manifest: Mapping[str, Any] = {}
+        done: subprocess.CompletedProcess | None = None
         with tempfile.TemporaryDirectory(prefix="dex-select-") as scratch:
-            flags = [
-                "--target",
-                target,
-                "--project-dir",
-                str(project),
-                "--profiles-dir",
-                str(profiles_dir(project).resolve()),
-                "--log-format",
-                "json",
-                "--target-path",
-                scratch,
-            ]
             try:
+                flags = [
+                    "--target",
+                    target,
+                    "--project-dir",
+                    str(project),
+                    "--profiles-dir",
+                    str(profiles_dir(project).resolve()),
+                    "--log-format",
+                    "json",
+                    "--target-path",
+                    scratch,
+                ]
                 done = subprocess.run(  # noqa: S603 - an engine-built dbt argv
                     _listing(_dbt_executable(), flags, select),
                     capture_output=True,
@@ -480,19 +611,43 @@ class OrchestratedBuild:
                     cwd=str(project),
                     env=_child_environ(),
                 )
-            except (OSError, subprocess.SubprocessError):
-                return
-            if done.returncode != 0:
-                return
-            manifest: Mapping[str, Any] = {}
-            with contextlib.suppress(OSError, ValueError):
-                manifest = json.loads(
-                    (Path(scratch) / "manifest.json").read_text(encoding="utf-8")
-                )
-        if not manifest:
+            except (OSError, subprocess.SubprocessError, DexError) as exc:
+                # No dbt, no profiles.yml: the listing cannot run at all.
+                failure = f"dbt ls could not run ({type(exc).__name__}: {exc})"
+            else:
+                if done.returncode != 0:
+                    failure = _listing_failure(done)
+                else:
+                    with contextlib.suppress(OSError, ValueError):
+                        manifest = json.loads(
+                            (Path(scratch) / "manifest.json").read_text(
+                                encoding="utf-8"
+                            )
+                        )
+                    if not manifest:
+                        failure = "dbt ls wrote no manifest to read the selection from"
+        if failure is not None or done is None:
+            if select:
+                self._refuse_unread(project, select, failure or "dbt ls did not run")
             return
         self.select_from(_listed(done.stdout), manifest, select)
         self.preselected = True
+
+    @staticmethod
+    def _refuse_unread(project: Path, select: str, failure: str) -> None:
+        from .build import assert_packages_installed
+
+        lead = (
+            f"--select {select!r} cannot be read against the plan's selection "
+            "before the build, so nothing is built (no deps, no seed reload, no "
+            "compile)"
+        )
+        # Raises where any declared package is missing, a partial install
+        # included (one package of two installed); returns where none is.
+        assert_packages_installed(project, unverifiable_is_fatal=False, lead=lead)
+        raise OrchestrationBuildError(
+            f"{lead}: dbt ls on the dev target failed: {failure}"
+        )
 
     def _build(
         self,
@@ -506,7 +661,9 @@ class OrchestratedBuild:
         artifacts = _flag(argv, "--target-path")
         profiles = _flag(argv, "--profiles-dir")
         project = _flag(argv, "--project-dir")
-        select = _flag(argv, "--select")
+        # Once the selection was read ahead, argv's `--select` is the narrowed
+        # one; the listing reads the selector as the caller gave it again.
+        select = self.requested_select if self.preselected else _flag(argv, "--select")
         if not (target and artifacts and profiles and project):
             raise OrchestrationBuildError(
                 "the build's dbt command lacks a target, a target path, a profiles "
@@ -529,12 +686,41 @@ class OrchestratedBuild:
             # The project does not parse on the dev target: the build fails as
             # a plain build fails, with dbt's own words.
             return listed_run
-        if not self.preselected:
-            manifest: Mapping[str, Any] = {}
-            with contextlib.suppress(OSError, ValueError):
-                manifest = json.loads(
-                    artifact_paths(artifacts).manifest.read_text(encoding="utf-8")
+        manifest: Mapping[str, Any] = {}
+        with contextlib.suppress(OSError, ValueError):
+            manifest = json.loads(
+                artifact_paths(artifacts).manifest.read_text(encoding="utf-8")
+            )
+        if self.preselected:
+            fresh = self._selection(_listed(listed_run.stdout), manifest, select)
+            moved = [
+                self.labels.get(u, u)
+                for u in fresh.selected
+                if u in self.selected
+                and fresh.selectors.get(u) != self.selectors.get(u)
+            ]
+            if set(fresh.selected) != set(self.selected) or moved:
+                # The project changed between the two listings (a tag, a
+                # path): the price and the setup were for the earlier one.
+                added = [
+                    fresh.labels.get(u, u)
+                    for u in fresh.selected
+                    if u not in self.selected
+                ]
+                removed = [
+                    self.labels.get(u, u)
+                    for u in self.selected
+                    if u not in fresh.selected
+                ]
+                raise OrchestrationBuildError(
+                    "the plan's selection changed between the listing the build "
+                    "was priced on and the build"
+                    + (f"; now selected: {_count(added)}" if added else "")
+                    + (f"; no longer selected: {_count(removed)}" if removed else "")
+                    + (f"; moved to another file: {_count(moved)}" if moved else "")
+                    + "; nothing was built through Dagster: run the build again"
                 )
+        else:
             self.select_from(_listed(listed_run.stdout), manifest, select)
         selected = self.selected
         clear_run_results(artifacts)
