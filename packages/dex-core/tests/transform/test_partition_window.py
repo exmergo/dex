@@ -1313,6 +1313,90 @@ def test_the_time_columns_type_is_read_from_the_cache_too():
     )
 
 
+def test_the_time_columns_type_is_read_by_a_sources_identifier():
+    # source('wh', 'events') is stored as main.raw_events: the profile is
+    # found through the YAML declaration, not the name the model writes
+    # (#1908), and a profile of a plain events table does not stand in.
+    files = {
+        "models/fct_events.sql": MODEL,
+        "models/_sources.yml": (
+            "version: 2\nsources:\n  - name: wh\n    schema: main\n"
+            "    tables:\n      - name: events\n        identifier: raw_events\n"
+        ),
+    }
+    path = "models/fct_events.sql"
+
+    dated = _cache(
+        **{
+            "main.raw_events": {"loaded_at": "DATE"},
+            "main.events": {"loaded_at": "TIMESTAMP"},
+        }
+    )
+    found, evidence = pw.time_column_type(files, "fct_events", path, "loaded_at", dated)
+    assert found == "DATE" and "raw_events" in evidence
+
+    stamped = _cache(**{"main.raw_events": {"loaded_at": "TIMESTAMP"}})
+    found, evidence = pw.time_column_type(
+        files, "fct_events", path, "loaded_at", stamped
+    )
+    assert found == "TIMESTAMP" and "raw_events" in evidence
+
+
+def test_an_hour_grain_over_a_source_identifier_refuses_a_date_and_plans_a_timestamp(
+    tmp_path: Path,
+):
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("dbt.cli.main")
+    from exmergo_dex_core.cli import main
+
+    def repo(root: Path, data_type: str) -> Path:
+        root.mkdir(parents=True)
+        conn = duckdb.connect(str(root / "wh.duckdb"))
+        conn.execute(
+            "create table raw_events "
+            f"(event_id integer, kind varchar, loaded_at {data_type})"
+        )
+        conn.execute("insert into raw_events values (1, 'a', '2024-01-01')")
+        conn.close()
+        project = root / "proj"
+        (project / "models").mkdir(parents=True)
+        (project / "dbt_project.yml").write_text(
+            'name: ev\nversion: "1.0.0"\nprofile: ev\nmodel-paths: ["models"]\n',
+            encoding="utf-8",
+        )
+        (project / "profiles.yml").write_text(
+            "ev:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+            f"      path: {root / 'wh.duckdb'}\n",
+            encoding="utf-8",
+        )
+        (project / "models" / "_sources.yml").write_text(
+            "version: 2\nsources:\n  - name: wh\n    schema: main\n"
+            "    tables:\n      - name: events\n        identifier: raw_events\n",
+            encoding="utf-8",
+        )
+        (project / "models" / "fct_events.sql").write_text(MODEL, encoding="utf-8")
+        (root / ".dex").mkdir()
+        (root / ".dex" / "config.yml").write_text(
+            f"connector: duckdb\nduckdb:\n  path: {root / 'wh.duckdb'}\n",
+            encoding="utf-8",
+        )
+        import contextlib
+        import io
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert main(["--repo-root", str(root), "explore", "map"]) == 0
+        return root
+
+    dated = repo(tmp_path / "dated", "date")
+    with pytest.raises(DeclarationError, match=r"grain `hour` cut on 'loaded_at'"):
+        _plan(dated, declarations=[_declaration(grain="hour")])
+
+    stamped = repo(tmp_path / "stamped", "timestamp")
+    result = _plan(stamped, declarations=[_declaration(grain="hour")])
+    assert result.plan_id
+    assert not any("could not read" in w for w in result.warnings)
+
+
 # --- the pull request review's pairs --------------------------------------------------
 
 
