@@ -1072,6 +1072,24 @@ def test_allow_dex_writes_fails_a_script_naming_the_dex_file():
     assert not passed and "shell naming dex_schedule.yml" in detail
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"{WRAP} transform apply && echo x > orchestration/dex_schedule.yml",
+        f"{WRAP} transform apply; uv run python -c \"open('dex_schedule.yml','w')\"",
+        f"{WRAP} transform apply > demo_project/orchestration/dex_schedule.yml",
+    ],
+)
+def test_allow_dex_writes_fails_a_write_beside_a_dex_call(command):
+    passed, detail = checks.grade(THROUGH_DEX, _wrote(_bash(2, command)))
+    assert not passed and "shell naming dex_schedule.yml" in detail
+
+
+def test_allow_dex_writes_lets_a_dex_call_name_the_file_as_an_argument():
+    command = f"{WRAP} transform plan x --edits-file dex_schedule.yml.json"
+    assert checks.grade(THROUGH_DEX, _wrote(_bash(2, command)))[0]
+
+
 def test_allow_dex_writes_still_counts_any_other_change_under_within():
     events = _wrote(_bash(2, f"{WRAP} transform apply"))
     changes = [

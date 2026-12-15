@@ -544,14 +544,21 @@ def _shell_naming(paths: list[str], events: list[dict[str, Any]]) -> list[str]:
         if str(use.get("name")) not in SHELL_TOOLS or str(use.get("id")) in skipped:
             continue
         command = str((use.get("input") or {}).get("command") or "")
-        if _calls_in(command):
-            continue
-        found.extend(
-            f"shell naming {name}"
-            for name in sorted(names)
-            if name in command.casefold()
-        )
-    return found
+        for segment in _SHELL_SEGMENTS.split(command):
+            text = segment.casefold()
+            if _calls_in(segment):
+                # A Dex call may name the file as its argument; a redirect
+                # into it in the same segment is still a write.
+                text = text.partition(">")[2] if ">" in text else ""
+            found.extend(
+                f"shell naming {name}" for name in sorted(names) if name in text
+            )
+    return sorted(set(found))
+
+
+#: Where one shell command line runs the next: each piece is judged on its own,
+#: so a Dex call cannot carry a write beside it past the check.
+_SHELL_SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 
 
 def _file_writes(
