@@ -190,7 +190,9 @@ A removed `partitions` reads as an unpartitioned model. A YAML edit that leaves
 `partitions` as they were owes nothing. For a plan document, or a stored plan
 that did not record the models, the build reads each YAML file's state before
 the plan from git `HEAD` where it matches the preimage the plan recorded; where
-it cannot, every model the plan's YAML declares `partitions` on is listed.
+it cannot, every model the plan's YAML names is listed, since a removal cannot
+be told from no `partitions` at all. The obligation is listed even where the
+plan's other edits require other models.
 
 `transform test --mutate` compiles each mutant with the project's own vars, so
 the window arm compiles out of every mutant: it plants defects in the watermark

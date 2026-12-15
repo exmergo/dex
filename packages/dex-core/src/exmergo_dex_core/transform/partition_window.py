@@ -1560,9 +1560,9 @@ def partitions_changes(
     Only the models a YAML file in ``paths`` names, on either side, are read: a
     version of a versioned model by its label (``dim_teams.v2``). The two
     declarations are compared as parsed values, so reflowing the YAML is not a
-    change. With ``before`` unknown (``None``), every such model that declares
-    ``partitions`` after is returned, so the obligation reads unchecked rather
-    than going missing. Never raises.
+    change. With ``before`` unknown (``None``), every such model is returned,
+    since a removal cannot be told from no ``partitions`` at all, so the
+    obligation reads unchecked rather than going missing. Never raises.
     """
 
     from .drafting import read_declared
@@ -1579,15 +1579,15 @@ def partitions_changes(
         except Exception:  # an unreadable side reads as none
             return None
 
-    changed = []
-    for model in sorted(names):
-        now = declared(after, model)
-        if before is None:
-            if now is not None:
-                changed.append(model)
-        elif declared(before, model) != now:
-            changed.append(model)
-    return changed
+    if before is None:
+        # Nothing to compare with: a removal reads as no partitions after, so
+        # every model the plan's YAML names counts, declared or not.
+        return sorted(names)
+    return [
+        model
+        for model in sorted(names)
+        if declared(before, model) != declared(after, model)
+    ]
 
 
 def _models_named(text: str | None) -> set[str]:
@@ -1606,8 +1606,13 @@ def _models_named(text: str | None) -> set[str]:
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
             continue
         name = entry["name"]
-        found.add(name)
-        for item in entry.get("versions") or []:
-            if isinstance(item, dict) and item.get("v") is not None:
-                found.add(f"{name}.v{item['v']}")
+        labels = {
+            f"{name}.v{item['v']}"
+            for item in entry.get("versions") or []
+            if isinstance(item, dict) and item.get("v") is not None
+        }
+        # A versioned model is read by version: each label's effective entry
+        # merges the shared one, so moving a shared `partitions` onto each
+        # version changes no version, and the bare name is never compared.
+        found.update(labels or {name})
     return found

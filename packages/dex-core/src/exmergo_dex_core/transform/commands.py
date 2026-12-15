@@ -9067,6 +9067,8 @@ def _incremental_replay_inputs(
             "full_refreshed": label in refreshed,
             "answers": sorted({label, str(node.get("name") or ""), Path(path).stem}),
         }
+        if names & partitioned:
+            found[label]["declared"] = True  # its `partitions` changed (#1903)
         if _declares_partitions(node):
             # A partitioned model has two incremental runs (#1739): one
             # partition's window, and the watermark a run with none takes.
@@ -9081,7 +9083,7 @@ def _partitions_changed(inputs: dict[str, Any], edits: list[Any]) -> list[str]:
     the plan's YAML edits (a plan document, or a plan stored before the
     field). Each file's state before the plan is read from git ``HEAD`` where
     that blob hashes to the preimage the plan recorded; where one cannot be
-    read, every model the plan's YAML declares ``partitions`` on counts, so
+    read, every model the plan's YAML names counts, so
     the obligation reads unchecked rather than going missing."""
 
     recorded = inputs.get("partitions_changed")

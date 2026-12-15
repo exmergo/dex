@@ -1736,7 +1736,27 @@ def test_partitions_changes_names_a_version_by_its_label():
 
     changed = pw.partitions_changes({path: base}, {path: declared}, [path])
 
-    assert "fct_events.v1" in changed
+    assert changed == ["fct_events.v1"]
+
+
+def test_moving_shared_partitions_onto_each_version_changes_no_version():
+    path = "models/schema.yml"
+    shared = (
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 1\n"
+        "    config:\n      meta:\n        dex:\n"
+        "          partitions: {grain: day, start: '2024-01-01'}\n"
+        "    versions:\n      - v: 1\n      - v: 2\n"
+    )
+    item = (
+        "        config:\n          meta:\n            dex:\n"
+        "              partitions: {grain: day, start: '2024-01-01'}\n"
+    )
+    moved = (
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 1\n"
+        f"    versions:\n      - v: 1\n{item}      - v: 2\n{item}"
+    )
+
+    assert pw.partitions_changes({path: shared}, {path: moved}, [path]) == []
 
 
 def test_partitions_changes_with_no_before_counts_every_declared_model():
@@ -1744,7 +1764,8 @@ def test_partitions_changes_with_no_before_counts_every_declared_model():
     after = {path: _schema(_DECLARED_YAML)}
 
     assert pw.partitions_changes(None, after, [path]) == ["fct_events"]
-    assert pw.partitions_changes(None, {path: _schema()}, [path]) == []
+    # A removal reads as no partitions after, so an unknown before counts it.
+    assert pw.partitions_changes(None, {path: _schema()}, [path]) == ["fct_events"]
 
 
 def _stored(root: Path, plan_id: str) -> dict[str, Any]:
@@ -1844,6 +1865,22 @@ def test_a_removed_partitions_reads_as_a_plain_incremental_model(tmp_path: Path)
 
     found = _replay_inputs(inputs)
     assert "partitioned" not in found["fct_events"]
+
+
+def test_a_partitions_change_owes_the_replay_beside_other_required_models():
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.transform.completion import _replay_obligations
+
+    evidence = SimpleNamespace(
+        coverage=SimpleNamespace(required=["dim_other"]), nodes=[]
+    )
+    declared = {"tests": [], "answers": ["fct_events"], "declared": True}
+    edited = {"tests": [], "answers": ["fct_events"]}
+
+    (owed,) = _replay_obligations({"fct_events": declared}, evidence)
+    assert owed.reason_code == "no_incremental_test"
+    assert _replay_obligations({"fct_events": edited}, evidence) == []
 
 
 def test_an_unrecorded_plan_reads_the_change_from_git(tmp_path: Path):
