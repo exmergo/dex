@@ -255,33 +255,48 @@ def propose(
             payload, supplied_fields = _merge(payload, given)
         else:
             supplied_fields = []
-        if not fields and not supplied_fields:
-            existing_monitors = _existing_monitor_rows(
-                model, rendered, view, monitors, dialect, monitor_domains
-            )
-            if (
-                not any(
-                    row["status"] == monitors_mod.ADDED for row in existing_monitors
-                )
-                and not _owes_generated_tests(
-                    model, rendered, view, render_tests, dialect
-                )
-                and not _owes_pii_tags(model, rendered, tag_name)
-            ):
-                # Separate a complete model from one with no measured facts.
-                candidates, _ = _absent_facts({**entry, "declared": {}}, rendered, view)
-                outcome.skipped.append(
-                    _why_nothing(model, entry, complete=bool(candidates))
-                )
-                outcome.skipped_monitor_rows.extend(existing_monitors)
-                continue
-
         declaration = Declaration.model_validate({"model": model, **payload})
         sql_path = declarations_mod.model_sql_path(rendered, view.model_paths, model)
         path = declarations_mod.schema_path(
             rendered, model
         ) or declarations_mod._default_schema_path(sql_path or "", model)
+        existing_monitors: list[dict[str, Any]] = []
         try:
+            if not fields and not supplied_fields:
+                owed = []
+                if monitors is not None and sql_path is not None and path in rendered:
+                    # Reading an aliased flow entry is safe even when restyling
+                    # it to write a new monitor would break its YAML anchor.
+                    content = rendered[path]
+                    owed, existing_monitors = monitors_mod.decide(
+                        content,
+                        declarations_mod._monitor_declaration(
+                            content, declaration, monitor_domains
+                        ),
+                        monitors,
+                        declarations_mod.model_outputs(
+                            rendered, view.model_paths, model
+                        ),
+                        dialect,
+                        monitor_domains,
+                    )
+                if (
+                    not owed
+                    and not _owes_generated_tests(
+                        model, rendered, view, render_tests, dialect
+                    )
+                    and not _owes_pii_tags(model, rendered, tag_name)
+                ):
+                    # Separate a complete model from one with no measured facts.
+                    candidates, _ = _absent_facts(
+                        {**entry, "declared": {}}, rendered, view
+                    )
+                    outcome.skipped.append(
+                        _why_nothing(model, entry, complete=bool(candidates))
+                    )
+                    outcome.skipped_monitor_rows.extend(existing_monitors)
+                    continue
+
             if given is None:
                 # A drafted fact the declaration check would refuse is a draft
                 # that does not fit this model, not a reason to refuse the batch.
@@ -321,6 +336,11 @@ def propose(
         except (RewriteError, DeclarationError) as exc:
             if given is not None and isinstance(exc, DeclarationError):
                 raise
+            # A refused write did not add any of the monitors it would owe.
+            for row in existing_monitors:
+                if row["status"] == monitors_mod.ADDED:
+                    row.update(status=monitors_mod.NOT_RENDERED, reason="not_writable")
+            outcome.skipped_monitor_rows.extend(existing_monitors)
             outcome.skipped.append(
                 {
                     "model": model,
@@ -588,38 +608,6 @@ def _owes_pii_tags(model: str, files: Mapping[str, str], tag_name: str | None) -
     return path is not None and pii_tags.owes(
         files.get(path), model, files.get("dbt_project.yml")
     )
-
-
-def _existing_monitor_rows(
-    model: str,
-    files: Mapping[str, str],
-    view: Any,
-    monitors: Any,
-    dialect: str | None = None,
-    domains: Any = None,
-) -> list[dict[str, Any]]:
-    """Read the monitor decisions already implied by the model's declaration."""
-
-    if monitors is None:
-        return []
-    sql_path = declarations_mod.model_sql_path(files, view.model_paths, model)
-    path = declarations_mod.schema_path(files, model)
-    if path is None or sql_path is None:
-        return []
-    rows: list[dict[str, Any]] = []
-    try:
-        declarations_mod.render(
-            files.get(path),
-            Declaration(model=model),
-            outputs=declarations_mod.model_outputs(files, view.model_paths, model),
-            dialect=dialect,
-            monitors=monitors,
-            monitor_rows=rows,
-            monitor_domains=domains,
-        )
-    except (RewriteError, DeclarationError):
-        return []
-    return rows
 
 
 def _merge(

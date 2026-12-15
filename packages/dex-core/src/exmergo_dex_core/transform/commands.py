@@ -1324,11 +1324,9 @@ def _monitor_domains(
             note = "the exploration cache could not be read"
     if cache is None and note is None:
         note = "there is no exploration cache yet"
+    overrides = pii_override_paths(engine.config.pii_overrides)
     if cache is not None:
-        cache = mask_overridden(
-            cache.model_copy(deep=True),
-            pii_override_paths(engine.config.pii_overrides),
-        )
+        cache = mask_overridden(cache.model_copy(deep=True), overrides)
     files = declarations_mod.post_change_files(view, edits)
     prior = {path: source.content for path, source in view.files.items()}
     created = frozenset(
@@ -1346,6 +1344,7 @@ def _monitor_domains(
         manifest=getattr(view, "manifest", None),
         created=created,
         note=note,
+        pii_overrides=overrides,
     )
 
 
