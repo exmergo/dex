@@ -42,6 +42,7 @@ import pytest
 import yaml
 
 from exmergo_dex_core.demo.project import MART_MODEL, PROJECT_DIR
+from exmergo_dex_core.transform.orchestration_load_check import CLOSED_PROXY, LOOPBACK
 
 from .demo_chain import (
     DEPLOY_SCHEMA,
@@ -128,11 +129,20 @@ def test_no_process_the_chain_started_reached_past_loopback(told: Told):
 def test_the_guard_refuses_a_planted_child_that_reaches_out(told: Told):
     """The positive control: a child started under the same environment tries
     a connection and the lookup `dbt --version` makes, and both are refused
-    and recorded."""
+    and recorded. It also shows what every child receives: the closed loopback
+    proxy, loopback exempt from it, and both telemetry settings off."""
 
     done, attempts = told.story.control
     lines = done.stdout.splitlines()
-    assert [line.split(":")[0] for line in lines] == ["refused", "refused"], lines
+    assert [line.split(":")[0] for line in lines] == ["env", "refused", "refused"], (
+        lines
+    )
+    assert json.loads(lines[0].split(":", 1)[1]) == {
+        "HTTPS_PROXY": CLOSED_PROXY,
+        "NO_PROXY": LOOPBACK,
+        "DO_NOT_TRACK": "1",
+        "DBT_SEND_ANONYMOUS_USAGE_STATS": "False",
+    }
     assert [(a["kind"], a["host"]) for a in attempts] == [
         ("connect", "192.0.2.1"),
         ("lookup", "pypi.org"),
@@ -393,8 +403,15 @@ def test_step_8_a_whole_range_full_refresh_builds_every_partition(told: Told):
 
 
 def test_step_8_a_one_week_backfill_is_one_run_and_one_dbt_build(told: Told):
+    import dagster as dg
+
+    from .partition_runs import assets_def
+
     week = told.week
     first, last = told.step.week
+    # What makes Dagster launch a backfill of the range as this one run.
+    policy = assets_def(told.step.definitions, PARTITIONED_MODEL).backfill_policy
+    assert policy == dg.BackfillPolicy.single_run()
     assert week.result.success, failure(week.result)
     assert len(relation_reads(week.started)) == 1
     (build,) = builds(week.started)

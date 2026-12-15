@@ -297,7 +297,9 @@ def network_guard(folder: Path) -> Iterator[Guard]:
 #: address (TEST-NET-1, never routed) and a lookup of the index ``dbt
 #: --version`` asks.
 CONTROL_SOURCE = """\
-import socket
+import json, os, socket
+names = ("HTTPS_PROXY", "NO_PROXY", "DO_NOT_TRACK", "DBT_SEND_ANONYMOUS_USAGE_STATS")
+print("env: " + json.dumps({name: os.environ.get(name) for name in names}))
 for attempt in (
     lambda: socket.create_connection(("192.0.2.1", 53), timeout=2),
     lambda: socket.getaddrinfo("pypi.org", 443),
