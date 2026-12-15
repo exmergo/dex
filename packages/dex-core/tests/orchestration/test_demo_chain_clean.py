@@ -35,7 +35,7 @@ def story(
 def test_no_process_the_chain_started_reached_past_loopback(story):
     told, attempts = story
     assert attempts == []
-    assert len(set(told.guard.processes())) > 1
+    assert told.guard.children(told.control[1])
 
 
 def test_step_6_with_the_batch_clean_the_checks_pass_and_no_diagnosis_is_written(story):

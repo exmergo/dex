@@ -18,10 +18,13 @@ per stage reading what that stage did:
    Dagster, and ``maintain diagnose`` names ``duplicate_load``, agreeing with the
    sensor's entry.
 8. A plan adds a partitioned model; a whole-range full refresh runs, then a
-   one-week backfill as one run and one ``dbt build``.
+   one-week backfill as one run and one ``dbt build``, on the same instance.
+   The run is the one Dagster launches for a backfill under the assets'
+   single-run policy, which the test reads on the asset; no daemon runs here.
 
-All of it under a guard that refuses any socket that is not loopback, in this
-process and every Python process it starts, with the plan load check's closed
+All of it under a guard that refuses any Python socket that is not loopback,
+and any Python name lookup that would leave the machine, in this process and
+every Python process it starts, with the plan load check's closed
 loopback proxy set and Dagster's and dbt's telemetry off. Each "ran" is read
 from what Dagster, dbt or the warehouse did. The break cases are their own
 modules: ``test_demo_chain_breaks.py`` (no deadline, a broken code location, a
@@ -75,21 +78,31 @@ class Told:
     full: PartitionedRun
     week: PartitionedRun
     attempts: list[dict[str, Any]]
-    processes: list[str]
+    children: set[str]
 
 
 @pytest.fixture(scope="module")
 def told(tmp_path_factory: pytest.TempPathFactory) -> Told:
     """The chain, steps 1 to 8, run once under the network guard."""
 
+    from .harness import persistent_instance
+
     folder = tmp_path_factory.mktemp("chain")
     with network_guard(folder / "guard") as guard:
         story = chain(folder, guard, double_load=True)
         step = partitioned(story.made)
         first, last = step.keys[0], step.keys[-1]
-        full = run_partitions(story.made, step, first, last, full_refresh=True)
-        week = run_partitions(story.made, step, *step.week, full_refresh=None)
-        return Told(story, step, full, week, guard.attempts(), guard.processes())
+        assert story.home is not None
+        # Step 8 runs on the chain's own instance, after step 7 served it.
+        with persistent_instance(story.home) as instance:
+            full = run_partitions(
+                story.made, step, first, last, full_refresh=True, instance=instance
+            )
+            week = run_partitions(
+                story.made, step, *step.week, full_refresh=None, instance=instance
+            )
+        children = guard.children(story.control[1])
+        return Told(story, step, full, week, guard.attempts(), children)
 
 
 def _checks(run: Any) -> dict[str, Any]:
@@ -122,7 +135,7 @@ def test_no_process_the_chain_started_reached_past_loopback(told: Told):
     started."""
 
     assert told.attempts == []
-    assert len(set(told.processes)) > 1
+    assert told.children
     assert told.story.telemetry_enabled is False
 
 
@@ -189,15 +202,20 @@ def test_step_2_the_plan_derives_the_deadline_and_the_location_loads(told: Told)
 
 
 def test_step_3_the_dev_build_ran_dbt_through_dagster_into_the_dev_target(told: Told):
-    from .demo_chain import run_results_since
-
     story = told.story
     orchestration = story.build.completion.orchestration
     assert orchestration is not None and orchestration.mode == "dev_build"
-    # What dbt says it ran: one build on the dev target, every node passing.
-    (ran,) = run_results_since(story.made, story.build_began)
+    # What dbt says it ran, read as soon as the build returned: one build on
+    # the dev target, every node passing.
+    (ran,) = story.build_runs
     assert ran["args"]["which"] == "build"
     assert ran["args"]["target"] == "dev"
+    # Started by the Dagster component: dbt was handed the project through the
+    # orchestration project's `project_dir` (`../dbt` from it), where Dex's
+    # own build names the dbt project directly.
+    project_dir = Path(ran["args"]["project_dir"])
+    assert "orchestration" in project_dir.parts
+    assert project_dir.resolve() == story.made.dbt_dir.resolve()
     statuses = set(ran["results"].values())
     assert statuses <= {"success", "pass"}, ran["results"]
     built = {uid.split(".")[-1] for uid in ran["results"] if uid.startswith("model.")}
@@ -251,19 +269,35 @@ def test_step_4_the_sensor_observes_a_baseline_then_the_landed_rows(told: Told):
 
 def test_step_4_every_check_class_the_demo_declares_runs(told: Told):
     clean = told.story.clean
-    # Every-run dbt tests, in the run that materializes their model.
-    assert _checks(clean)[UNIQUE].passed is True
-    # Dex's free checks after each materialization.
+    day_0 = [
+        run
+        for name, evaluation in told.story.evaluations.items()
+        if name.startswith("day 0") and (run := evaluation.run) is not None
+    ]
+    # Every-run dbt tests, in the run that materializes their model, all
+    # passing with the batch set aside.
+    tests = [c for run in day_0 for c in run.checks if c.dex_verify is None]
+    assert {c.check for c in tests} >= {UNIQUE, "unique_stg_orders_order_id"}
+    assert all(c.passed for c in tests), [c.check for c in tests if not c.passed]
+    # Dex's free checks after each materialization: every model the runs
+    # built has its relation checked, and the order items every free class.
     free = {
         (asset, kind)
-        for (asset, kind), check in _dex(clean).items()
+        for run in day_0
+        for (asset, kind), check in _dex(run).items()
         if check.dex_verify["cadence"] == "materialization"
     }
+    built = {asset for run in day_0 for asset in run.materialized}
+    assert built == set(MODELS)
+    assert {(asset, "relation") for asset in built} <= free
     assert {
         (STAGED, "relation"),
         (STAGED, "columns"),
         (STAGED, "row_population"),
     } <= free
+    assert all(
+        check.passed for (_, kind), check in _dex(clean).items() if kind == "relation"
+    )
     # Its paid checks in the scheduled-checks job, which materializes nothing.
     job = told.story.jobs["clean"]
     assert job.success and job.materialized == ()

@@ -4,8 +4,11 @@ One function per step, in the order the chain runs them, and the pieces each
 step reads:
 
 - :func:`network_guard`: a ``sitecustomize`` every Python process the chain
-  starts imports, which records and refuses any socket that is not loopback and
-  any name lookup that is not of an address or ``localhost``. The same guard is
+  starts imports, which records and refuses any Python socket that is not
+  loopback and any Python name lookup (``getaddrinfo``, ``gethostbyname``,
+  ``gethostbyname_ex``, ``gethostbyaddr``, ``getnameinfo``) that would leave
+  the machine. It sees Python's sockets, not a native library's (gRPC's C core,
+  DuckDB's extension loader). The same guard is
   installed in the test's own process. With it the environment sets the closed
   loopback proxy the plan's load check uses, so dagster-dbt's ``dbt --version``
   reaches no package index, and turns Dagster's and dbt's telemetry off.
@@ -184,6 +187,18 @@ _dex_connect = _socket.socket.connect
 _dex_connect_ex = _socket.socket.connect_ex
 _dex_sendto = _socket.socket.sendto
 _dex_getaddrinfo = _socket.getaddrinfo
+_dex_gethostbyname = _socket.gethostbyname
+_dex_gethostbyname_ex = _socket.gethostbyname_ex
+_dex_gethostbyaddr = _socket.gethostbyaddr
+_dex_getnameinfo = _socket.getnameinfo
+_dex_own = _socket.gethostname().lower()
+
+
+def _dex_local(host):
+    # Loopback, an address, or this machine's own name: no lookup leaves it.
+    if host is None or _dex_loopback(host) or _dex_address(host):
+        return True
+    return str(host).lower() == _dex_own
 
 
 def _dex_guarded_connect(self, address):
@@ -210,13 +225,41 @@ def _dex_guarded_sendto(self, data, *rest):
     return _dex_sendto(self, data, *rest)
 
 
+def _dex_refuse_lookup(host, port):
+    _dex_note("lookup", host, port)
+    raise _socket.gaierror(_socket.EAI_NONAME, "name lookup refused by the test guard")
+
+
 def _dex_guarded_getaddrinfo(host, *rest, **kwargs):
-    if host is not None and not _dex_loopback(host) and not _dex_address(host):
-        _dex_note("lookup", host, rest[0] if rest else kwargs.get("port"))
-        raise _socket.gaierror(
-            _socket.EAI_NONAME, "name lookup refused by the test guard"
-        )
+    if not _dex_local(host):
+        _dex_refuse_lookup(host, rest[0] if rest else kwargs.get("port"))
     return _dex_getaddrinfo(host, *rest, **kwargs)
+
+
+def _dex_guarded_gethostbyname(host):
+    if not _dex_local(host):
+        _dex_refuse_lookup(host, None)
+    return _dex_gethostbyname(host)
+
+
+def _dex_guarded_gethostbyname_ex(host):
+    if not _dex_local(host):
+        _dex_refuse_lookup(host, None)
+    return _dex_gethostbyname_ex(host)
+
+
+def _dex_guarded_gethostbyaddr(host):
+    # A reverse lookup of an address other than loopback asks a resolver.
+    if not (_dex_loopback(host) or str(host).lower() == _dex_own):
+        _dex_refuse_lookup(host, None)
+    return _dex_gethostbyaddr(host)
+
+
+def _dex_guarded_getnameinfo(address, flags):
+    host, port = _dex_split(address)
+    if not _dex_loopback(host):
+        _dex_refuse_lookup(host, port)
+    return _dex_getnameinfo(address, flags)
 
 
 _dex_started = _os.environ.get("DEX_TEST_NETWORK_STARTED")
@@ -227,6 +270,10 @@ _socket.socket.connect = _dex_guarded_connect
 _socket.socket.connect_ex = _dex_guarded_connect_ex
 _socket.socket.sendto = _dex_guarded_sendto
 _socket.getaddrinfo = _dex_guarded_getaddrinfo
+_socket.gethostbyname = _dex_guarded_gethostbyname
+_socket.gethostbyname_ex = _dex_guarded_gethostbyname_ex
+_socket.gethostbyaddr = _dex_guarded_gethostbyaddr
+_socket.getnameinfo = _dex_guarded_getnameinfo
 """
 
 
@@ -248,6 +295,23 @@ class Guard:
             return []
         return self.started.read_text("utf-8").split()
 
+    def children(self, control: list[dict[str, Any]]) -> set[str]:
+        """The processes the guard started in other than this one and the
+        planted control child: the ones the chain itself started."""
+
+        planted = {str(attempt["pid"]) for attempt in control}
+        return set(self.processes()) - planted - {str(os.getpid())}
+
+
+#: The name lookups the guard wraps, beside the socket methods.
+_LOOKUPS = (
+    "getaddrinfo",
+    "gethostbyname",
+    "gethostbyname_ex",
+    "gethostbyaddr",
+    "getnameinfo",
+)
+
 
 @contextlib.contextmanager
 def network_guard(folder: Path) -> Iterator[Guard]:
@@ -258,12 +322,12 @@ def network_guard(folder: Path) -> Iterator[Guard]:
     guard = Guard(folder, folder / "attempts.jsonl", folder / "started.txt")
     (folder / "sitecustomize.py").write_text(GUARD_SOURCE, encoding="utf-8")
     existing = os.environ.get("PYTHONPATH")
-    saved = (
+    saved_methods = (
         socket.socket.connect,
         socket.socket.connect_ex,
         socket.socket.sendto,
-        socket.getaddrinfo,
     )
+    saved_functions = {name: getattr(socket, name) for name in _LOOKUPS}
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv(GUARD_LOG_ENV, str(guard.log))
         patch.setenv(GUARD_STARTED_ENV, str(guard.started))
@@ -289,8 +353,9 @@ def network_guard(folder: Path) -> Iterator[Guard]:
                 socket.socket.connect,
                 socket.socket.connect_ex,
                 socket.socket.sendto,
-                socket.getaddrinfo,
-            ) = saved
+            ) = saved_methods
+            for name, function in saved_functions.items():
+                setattr(socket, name, function)
 
 
 #: A child that tries the network twice: a connection to a documentation
@@ -820,6 +885,8 @@ class Story:
     plan: Any = None
     build: Any = None
     build_began: float = 0.0
+    #: dbt's own ``run_results.json`` files the dev build wrote, read at once.
+    build_runs: list[dict[str, Any]] = field(default_factory=list)
     dev_before: dict[tuple[str, str], str] = field(default_factory=dict)
     dev_after: dict[tuple[str, str], str] = field(default_factory=dict)
     definitions: Any = None
@@ -835,7 +902,8 @@ class Story:
     url: str | None = None
     incidents: dict[str, Any] = field(default_factory=dict)
     diagnosed: dict[str, Any] = field(default_factory=dict)
-    seconds: dict[str, float] = field(default_factory=dict)
+    #: Where the one instance the chain runs on is kept.
+    home: Path | None = None
 
     @property
     def clean(self) -> Materialization:
@@ -855,15 +923,6 @@ class Story:
         return run
 
 
-@contextlib.contextmanager
-def _timed(story: Story, step: str) -> Iterator[None]:
-    began = time.monotonic()
-    try:
-        yield
-    finally:
-        story.seconds[step] = round(time.monotonic() - began, 1)
-
-
 def chain(folder: Path, guard: Guard, *, double_load: bool) -> Story:
     """Steps 1 to 7 on a fresh demo, under ``guard``. With ``double_load``
     false the batch is never delivered again: the clean-batch case."""
@@ -873,18 +932,15 @@ def chain(folder: Path, guard: Guard, *, double_load: bool) -> Story:
     control_run = control(guard, folder / "control")
     made = demo(folder / "demo")
     story = Story(made=made, guard=guard, control=control_run, double_load=double_load)
-    with _timed(story, "plan with the load check"):
-        story.plan = declare(made, [DEADLINE, GRAIN])
-    with _timed(story, "apply"):
-        apply(made, story.plan.plan_id)
+    story.plan = declare(made, [DEADLINE, GRAIN])
+    apply(made, story.plan.plan_id)
     story.dev_before = relations(made)
-    with _timed(story, "build on dev through Dagster"):
-        story.build, story.build_began = build(made, story.plan.plan_id)
+    story.build, story.build_began = build(made, story.plan.plan_id)
+    story.build_runs = run_results_since(made, story.build_began)
     story.dev_after = relations(made)
-    with _timed(story, "load the definitions"):
-        story.definitions = definitions(made)
-    home = instance_home(folder / "dagster_home")
-    with _timed(story, "run the schedule"), persistent_instance(home) as instance:
+    story.definitions = definitions(made)
+    home = story.home = instance_home(folder / "dagster_home")
+    with persistent_instance(home) as instance:
         story.telemetry_enabled = instance.telemetry_enabled
         schedule = Schedule(story.definitions, instance)
         story.baseline = schedule.observe()
@@ -906,13 +962,45 @@ def chain(folder: Path, guard: Guard, *, double_load: bool) -> Story:
         story.jobs["second"] = schedule.scheduled_checks()
         story.ticks["second"] = schedule.diagnose()
         story.stored_diagnoses = schedule.stored(STAGED, "dex_diagnosis")
-    with _timed(story, "serve and read"), serve_instance(home) as served:
+    with serve_instance(home) as served:
         story.url = served.url
         story.incidents, story.diagnosed = read_incidents(made, served.url)
     return story
 
 
 # --- step 8: a partitioned model of its own -------------------------------------------
+
+
+def _range_run(
+    definitions: Any, instance: Any, first: str, last: str, *, full_refresh: bool | None
+) -> Any:
+    """``partition_runs.run``'s one run of the range, on ``instance``."""
+
+    import dagster as dg
+    from dagster._core.storage.tags import (
+        ASSET_PARTITION_RANGE_END_TAG,
+        ASSET_PARTITION_RANGE_START_TAG,
+    )
+
+    from .partition_runs import assets_def
+
+    job = definitions.resolve_implicit_global_asset_job_def().get_subset(
+        asset_selection={dg.AssetKey.from_user_string(PARTITIONED_MODEL)}
+    )
+    config: dict[str, Any] = {}
+    if full_refresh is not None:
+        op = assets_def(definitions, PARTITIONED_MODEL).op.name
+        config = {"ops": {op: {"config": {"full_refresh": full_refresh}}}}
+    return job.execute_in_process(
+        instance=instance,
+        raise_on_error=False,
+        run_config=config,
+        tags={
+            ASSET_PARTITION_RANGE_START_TAG: first,
+            ASSET_PARTITION_RANGE_END_TAG: last,
+        },
+    )
+
 
 #: How close to a UTC midnight step 8's clock is not read: a run that crosses
 #: it sees one more daily partition than the range read before it (#1913).
@@ -924,7 +1012,12 @@ PARTITION_DAYS = 42
 def one_clock(margin: timedelta = MIDNIGHT_MARGIN) -> datetime:
     """The one clock reading step 8's start, range and week are taken from.
     Read clear of a UTC midnight: within ``margin`` of the next one, it waits
-    until it has passed, so every run that follows starts on the same day."""
+    until it has passed, so every run that follows starts on the same day.
+
+    Dagster reads the clock again when it creates each run (the whole range a
+    full refresh is held to is read at the run's start), so this holds while
+    step 8, from its plan to its last run, takes less than ``margin``: a few
+    minutes against twenty."""
 
     now = datetime.now(UTC)
     midnight = datetime.combine(
@@ -1017,10 +1110,22 @@ def partitioned(made: Demo) -> Partitioned:
 
 
 def run_partitions(
-    made: Demo, step: Partitioned, first: str, last: str, *, full_refresh: bool | None
+    made: Demo,
+    step: Partitioned,
+    first: str,
+    last: str,
+    *,
+    full_refresh: bool | None,
+    instance: Any = None,
 ) -> PartitionedRun:
-    """One run of the model over ``first`` to ``last``, every dbt command line
-    it started recorded."""
+    """One run of the model over ``first`` to ``last``, on ``instance`` where
+    one is given (else an ephemeral one), every dbt command line it started
+    recorded.
+
+    It is the one run Dagster launches for a backfill of the range under the
+    assets' single-run backfill policy, which the test reads on the asset:
+    the range tags on one ``execute_in_process``, as ``partition_runs.run``
+    starts it. No daemon launches it."""
 
     from .harness import run_results
     from .partition_runs import dbt_args_since, record_invocations, run
@@ -1028,9 +1133,18 @@ def run_partitions(
     before = run_results(made.root)
     with pytest.MonkeyPatch.context() as patch:
         started = record_invocations(patch)
-        result = run(
-            step.definitions, PARTITIONED_MODEL, first, last, full_refresh=full_refresh
-        )
+        if instance is None:
+            result = run(
+                step.definitions,
+                PARTITIONED_MODEL,
+                first,
+                last,
+                full_refresh=full_refresh,
+            )
+        else:
+            result = _range_run(
+                step.definitions, instance, first, last, full_refresh=full_refresh
+            )
     relation = relations(made).get((DEPLOY_SCHEMA, PARTITIONED_MODEL))
     rows = None
     if relation is not None:
