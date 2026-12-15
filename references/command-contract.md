@@ -1298,7 +1298,17 @@ divergence, each with a warning; and each observed source's probe is priced
 per tick under its row's `cost` and per day under `probe_cost`, `estimated`
 or `unknown` with a reason, `complete` only where every source was priced
 ("What the plan shows of the schedule it leaves" and "The probe price" in
-`references/orchestration.md`). Such a
+`references/orchestration.md`). A plan writing a schedule that holds a
+`partitions` entry also writes the shipped `dex_relations_exist` macro into the
+dbt project's macro paths, as a `macro_sql` edit in the same plan, where
+neither the project nor the plan defines a macro of that name, unless the plan
+also edits model SQL other than a partition window rewrite and is not global
+already, where it is left out with a warning naming
+`dex transform macro dex_relations_exist`, so the downstream impact check still runs; a partitioned
+Dagster run reads its models' relations through it before dbt builds, and
+refuses a never-built model's run without the `full_refresh` run config over
+the whole range ("The first full refresh" in `references/orchestration.md`,
+#1740). Such a
 plan, and one carrying an `orchestration_yml` edit, runs `dg check defs` on a
 throwaway copy of the tree it leaves before it is stored (a plan whose every
 edit already matches the tree stores nothing and loads nothing, so its

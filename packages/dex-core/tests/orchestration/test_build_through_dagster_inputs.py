@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -145,6 +146,10 @@ def receivers(built, tmp_path_factory):
     (home / "history").mkdir()
     (home / "history" / "runs.db").write_bytes(b"a run history")
 
+    # `dg check defs` imports the project and leaves bytecode beside it; clear
+    # it, so a build that wrote its own is seen.
+    for cache in list(fixture.orchestration_dir.rglob("__pycache__")):
+        shutil.rmtree(cache)
     before = {
         "home": _tree(home),
         "state": _tree(state),
@@ -207,8 +212,10 @@ def test_the_run_writes_nothing_under_dagster_home(receivers):
 def test_the_real_tree_is_left_as_the_build_found_it(receivers):
     before = receivers["before"]
     assert _tree(receivers["state"]) == before["state"]
-    # Nothing else under the orchestration project moved either.
+    # Nothing else under the orchestration project moved either, and the
+    # in-process import of its package left no bytecode beside it.
     assert _tree(receivers["fixture"].orchestration_dir) == before["orchestration"]
+    assert not list(receivers["fixture"].orchestration_dir.rglob("__pycache__"))
     assert receivers["graph"].read_bytes() == before["graph"]
     target = receivers["fixture"].root / DBT_DIR / "target"
     assert (target / "manifest.json").read_bytes() == before["manifest"]

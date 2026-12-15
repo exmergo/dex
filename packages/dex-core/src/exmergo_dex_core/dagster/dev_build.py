@@ -164,14 +164,21 @@ def _stdout_to(stream: Any) -> Iterator[None]:
 @contextlib.contextmanager
 def _importable(orchestration_dir: Path, root_module: str | None) -> Iterator[None]:
     """The project's ``src`` importable for the load, and its modules forgotten
-    after it, so a later load imports the files as they then are."""
+    after it, so a later load imports the files as they then are.
+
+    The import writes no bytecode: the project is the person's tree, and a dev
+    build writes nothing there but its artifact directory (#1742), where an
+    import would otherwise leave a ``__pycache__`` beside each module."""
 
     src = str(orchestration_dir / "src")
     before = set(sys.modules)
+    wrote_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     sys.path.insert(0, src)
     try:
         yield
     finally:
+        sys.dont_write_bytecode = wrote_bytecode
         if src in sys.path:
             sys.path.remove(src)
         root = Path(src).resolve()
