@@ -69,10 +69,14 @@ _DIGEST = re.compile(r"^[0-9a-f]{32}$")
 
 @dataclass(frozen=True)
 class ObservedAsset:
-    """One observed source: its asset key, and what its probe reads."""
+    """One observed source: its asset key, and what its probe reads.
+    ``defined`` is false where another asset defines the key (a source mapped
+    to the asset that loads it, #1747): no observable asset is defined for it,
+    and the sensor still probes it and writes its observation on that key."""
 
     key: dg.AssetKey
     source: ObservedSource
+    defined: bool = True
 
 
 @dataclass(frozen=True)
@@ -185,9 +189,11 @@ def observable_assets(observer: Observer) -> list[dg.AssetsDefinition]:
     definition (``multi_observable_source_asset``), so a caller mapping over
     the code location's asset specs finds one. Observing one by hand (the UI's
     Observe) runs the same probe, with no cursor to compare against: it reports
-    the version as it stands."""
+    the version as it stands. A source whose key another asset defines (one
+    mapped to the asset that loads it, #1747) gets none: the sensor still
+    observes it."""
 
-    return [_observable(asset, observer) for asset in observer.assets]
+    return [_observable(asset, observer) for asset in observer.assets if asset.defined]
 
 
 def _observable(asset: ObservedAsset, observer: Observer) -> dg.AssetsDefinition:
@@ -355,10 +361,13 @@ def observed_assets(
     manifest: Mapping[str, Any],
     unique_ids: Mapping[str, str],
     keys: Mapping[str, dg.AssetKey],
+    *,
+    external: frozenset[str] = frozenset(),
 ) -> tuple[ObservedAsset, ...]:
     """Each ``observation`` entry as an observed asset: its manifest source's
     relation and the probe it names. ``unique_ids`` maps an entry's label to its
-    source's ``unique_id``, ``keys`` a ``unique_id`` to its asset key."""
+    source's ``unique_id``, ``keys`` a ``unique_id`` to its asset key, and
+    ``external`` names the sources whose key another asset defines."""
 
     sources = manifest.get("sources") or {}
     built: list[ObservedAsset] = []
@@ -368,6 +377,7 @@ def observed_assets(
         probe = entry.probe
         built.append(
             ObservedAsset(
+                defined=unique_id not in external,
                 key=keys[unique_id],
                 source=ObservedSource(
                     unique_id=unique_id,

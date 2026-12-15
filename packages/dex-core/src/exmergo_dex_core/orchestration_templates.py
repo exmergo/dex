@@ -36,6 +36,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from string import Template
 from typing import Any
 
 import yaml
@@ -46,6 +47,7 @@ from .errors import DexError
 
 __all__ = [
     "ALLOWED_COMPONENT_TYPES",
+    "COMPONENT_REFUSALS",
     "DEX_COMPONENT_TYPE",
     "ENV_TEMPLATE_ATTRIBUTES",
     "MAX_EXPANDED_VALUES",
@@ -56,10 +58,15 @@ __all__ = [
     "attribute_problems",
     "component_file_problems",
     "credential_name",
+    "decode_refusal",
+    "encode_refusal",
     "expansion_problem",
     "load_documents",
+    "refusal_from_line",
+    "render_refusal",
     "store_backend_problem",
     "store_credential_problem",
+    "store_credential_refusal",
     "store_options_problem",
     "without_allowed_templates",
 ]
@@ -99,7 +106,34 @@ class DexComponentError(DexError):
 
     Defined here, with no Dagster import, so a host can catch it, and import
     it from the package root, on an install without the ``[dagster]`` extra.
+
+    Each refusal has a stable ``code`` from :data:`COMPONENT_REFUSALS` and
+    the identifiers its message names as ``params`` (#1838). ``str()`` is the
+    wire form Dagster prints, ``[dex:<code> <key>=<value> ...] <message>``:
+    the plan's load check reads only the bracket and shows Dex's own message
+    for the code (:func:`refusal_from_line`), since team code in the same
+    ``dg`` process can print any line. ``message`` is the message alone, with
+    ``detail`` (free text, such as Dagster's own words) for a reader of the
+    exception itself; the bracket never carries it.
     """
+
+    def __init__(self, code: str, *, detail: str | None = None, **params: Any) -> None:
+        if code not in COMPONENT_REFUSALS:
+            raise ValueError(f"no component refusal has the code {code!r}")
+        self.code = code
+        self.params = {k: str(v) for k, v in params.items() if v is not None}
+        self.detail = detail
+        self.message = render_refusal(code, self.params, detail=detail)
+        super().__init__(f"{encode_refusal(code, self.params)} {self.message}")
+
+    def __reduce__(self) -> Any:
+        return (_rebuild_component_error, (self.code, self.detail, self.params))
+
+
+def _rebuild_component_error(
+    code: str, detail: str | None, params: Mapping[str, str]
+) -> DexComponentError:
+    return DexComponentError(code, detail=detail, **params)
 
 
 @dataclass(frozen=True)
@@ -303,9 +337,12 @@ def load_documents(text: str) -> list[tuple[Any, TemplateProblem | None]]:
 _CONNECTION_TEXT = re.compile(r"://|\b(?:password|passwd|pwd)\s*=", re.IGNORECASE)
 
 
-def store_credential_problem(value: Any, where: str) -> str | None:
-    """Why a store's options hold a credential, without repeating it, or None:
-    nested mappings and lists included. An option ending in ``_env`` holds a
+def store_credential_refusal(
+    value: Any, where: str
+) -> tuple[str, dict[str, str]] | None:
+    """Why a store's options hold a credential, as a refusal's code and the
+    attribute path it names, without repeating the value, or None: nested
+    mappings and lists included. An option ending in ``_env`` holds a
     variable's name; any other option whose name reads as a credential's, or
     whose text reads as a connection string, is a problem. The Dex component
     refuses to load a store this finds a problem in, and a plan refuses to show
@@ -317,34 +354,28 @@ def store_credential_problem(value: Any, where: str) -> str | None:
             at = f"{where}.{name}"
             if name.endswith("_env"):
                 if not is_env_name(sub):
-                    return (
-                        f"attribute `{at}` names an environment variable, in upper "
-                        "case, digits and underscores; what is written there is "
-                        "not one, and may be a credential, so set it in the "
-                        "environment and name the variable here"
-                    )
+                    return "store_option_env_name", {"where": at}
                 continue
             if credential_name(name):
-                return (
-                    f"attribute `{at}` reads as a credential; a store's secret is "
-                    "read from the environment where it is used: name the variable "
-                    "with an option ending in _env"
-                )
-            found = store_credential_problem(sub, at)
+                return "store_option_credential", {"where": at}
+            found = store_credential_refusal(sub, at)
             if found is not None:
                 return found
     elif isinstance(value, (list, tuple)):
         for index, sub in enumerate(value):
-            found = store_credential_problem(sub, f"{where}[{index}]")
+            found = store_credential_refusal(sub, f"{where}[{index}]")
             if found is not None:
                 return found
     elif isinstance(value, str) and _CONNECTION_TEXT.search(value):
-        return (
-            f"attribute `{where}` reads as a connection string, which may carry a "
-            "credential; name the variable that holds it with an option ending in "
-            "_env"
-        )
+        return "store_option_connection_string", {"where": where}
     return None
+
+
+def store_credential_problem(value: Any, where: str) -> str | None:
+    """:func:`store_credential_refusal`'s refusal as its message, or None."""
+
+    found = store_credential_refusal(value, where)
+    return None if found is None else render_refusal(*found)
 
 
 #: A backend's name as the store resolver reads one: a shipped or registered
@@ -359,13 +390,7 @@ def store_backend_problem(backend: str) -> str | None:
 
     if _BACKEND_NAME.fullmatch(backend.strip()):
         return None
-    return (
-        "attribute `store.backend` is a backend's name (a shipped or "
-        "registered name, or module:attribute); what is written there is not "
-        "one, and may carry a credential, so it is not repeated. Set a "
-        "connection string in the environment and name the variable with an "
-        "option ending in _env"
-    )
+    return render_refusal("store_backend_not_a_name")
 
 
 def store_options_problem(document: Any) -> str | None:
@@ -523,3 +548,334 @@ def without_allowed_templates(attributes: Any, *, placeholder: str = "") -> Any:
         return value
 
     return strip(attributes, "")
+
+
+# --- refusals ------------------------------------------------------------------------
+#
+# Every refusal the Dex component raises, by a stable code (#1838). The
+# component renders its message from this table, and the plan's load check,
+# which reads the component's refusal from `dg check defs`'s output, renders
+# the same message from the code it reads there. Team code in the same `dg`
+# process can print a line that looks like the component's, so the check
+# never shows text from that line: only a code this table defines, and
+# parameters that each match their kind's pattern. A spoofed line can pick one
+# of these messages; it cannot write one.
+
+#: What a parameter that is missing, or fails its kind's pattern, reads as.
+WITHHELD = "<withheld>"
+
+#: Each parameter kind, as the full match its value must be. None holds a
+#: space, a `]`, a backslash, a quote or a path separator.
+_PARAMETER_KINDS: dict[str, re.Pattern[str]] = {
+    # A dbt target, a model, a source (`src.table`), a version label.
+    "name": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}"),
+    # An attribute path in a component file: `store.options[0].dsn`.
+    "attribute": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-\[\]]{0,199}"),
+    # A component file's name: `defs.yaml`.
+    "file": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}"),
+    "line": re.compile(r"[0-9]{1,9}"),
+    # An exception's class name.
+    "type": re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}"),
+    "backend": re.compile(r"[A-Za-z0-9_.\-]{1,96}(?::[A-Za-z_][A-Za-z0-9_.]{0,63})?"),
+    # dbt unique ids, comma-separated: `model.shop.orders.v1,model.shop.orders.v2`.
+    "ids": re.compile(r"[A-Za-z0-9_.\-]{1,200}(?:,[A-Za-z0-9_.\-]{1,200}){0,9}"),
+    "kind": re.compile(r"model|source"),
+}
+
+_ALLOWED_TEMPLATES = "{{ context.project_root }} and {{ env.DEX_* }} or {{ env.DBT_* }}"
+_SCHEDULE_FILE = "dex_schedule.yml"
+_DETAIL_WITHHELD = (
+    "; the rest of the message is withheld here: run `dg check defs` in the "
+    "code location to read it"
+)
+
+
+@dataclass(frozen=True)
+class _Refusal:
+    """One refusal: its message, with ``$name`` for each parameter, the kind of
+    each parameter, and, where the component adds free text as ``detail``, what
+    is said in its place where the detail is not shown."""
+
+    template: str
+    params: Mapping[str, str]
+    withheld_detail: str | None = None
+
+
+#: Every refusal the Dex component raises, by its code.
+COMPONENT_REFUSALS: dict[str, _Refusal] = {
+    # The template rule (`TemplateProblem.code`).
+    "block": _Refusal(
+        "attribute `$where` holds a template block or comment; this component "
+        f"allows only {_ALLOWED_TEMPLATES}",
+        {"where": "attribute"},
+    ),
+    "unclosed": _Refusal(
+        "attribute `$where` opens a template it never closes", {"where": "attribute"}
+    ),
+    "not_allowed": _Refusal(
+        "attribute `$where` holds a template this component does not allow; it "
+        f"allows only {_ALLOWED_TEMPLATES}",
+        {"where": "attribute"},
+    ),
+    "env_name": _Refusal(
+        "attribute `$where` reads an environment variable this component does "
+        "not allow: a template reads a DEX_ or DBT_ variable that is not "
+        "credential-like, and a credential is read where it is used, never "
+        "through $file",
+        {"where": "attribute", "file": "file"},
+    ),
+    "env_attribute": _Refusal(
+        "attribute `$where` reads an environment variable; a template may read "
+        "one only in $attributes, where a deployment names its own target and "
+        "paths",
+        {"where": "attribute"},
+    ),
+    "file_key": _Refusal(
+        "$file holds `$where`; the Dex component takes `type` and `attributes` "
+        "only, so nothing applies a condition, a policy or a template variable "
+        f"beside {_SCHEDULE_FILE}",
+        {"file": "file", "where": "attribute"},
+    ),
+    "alias_cycle": _Refusal(
+        "$file has a value that contains itself through a YAML alias; a "
+        "component file is a tree",
+        {"file": "file"},
+    ),
+    "too_large": _Refusal(
+        "$file expands, through YAML aliases, to more than $max_values values "
+        "in `$where`; a component file is far smaller",
+        {"file": "file", "where": "attribute"},
+    ),
+    "too_deep": _Refusal(
+        "$file nests deeper than $max_depth levels in `$where`, aliases "
+        "followed; a component file is far shallower",
+        {"file": "file", "where": "attribute"},
+    ),
+    # The store.
+    "store_not_mapping": _Refusal(
+        "attribute `store` is a mapping: {backend: <name>, <option>: ...}", {}
+    ),
+    "store_backend_unnamed": _Refusal(
+        "attribute `store` names its backend: {backend: <name>, ...}", {}
+    ),
+    "store_backend_not_a_name": _Refusal(
+        "attribute `store.backend` is a backend's name (a shipped or registered "
+        "name, or module:attribute); what is written there is not one, and may "
+        "carry a credential, so it is not repeated. Set a connection string in "
+        "the environment and name the variable with an option ending in _env",
+        {},
+    ),
+    "store_option_env_name": _Refusal(
+        "attribute `$where` names an environment variable, in upper case, "
+        "digits and underscores; what is written there is not one, and may be a "
+        "credential, so set it in the environment and name the variable here",
+        {"where": "attribute"},
+    ),
+    "store_option_credential": _Refusal(
+        "attribute `$where` reads as a credential; a store's secret is read from "
+        "the environment where it is used: name the variable with an option "
+        "ending in _env",
+        {"where": "attribute"},
+    ),
+    "store_option_connection_string": _Refusal(
+        "attribute `$where` reads as a connection string, which may carry a "
+        "credential; name the variable that holds it with an option ending in "
+        "_env",
+        {"where": "attribute"},
+    ),
+    "store_backend_unresolved": _Refusal(
+        "the store backend is not one this install can select (no shipped or "
+        "registered backend, or module:attribute that resolves, has that name; "
+        "$type); the name is not repeated, since a credential may be written "
+        "there. Check `store.backend`, or the repository's cache.backend where it "
+        "is left out",
+        {"type": "type"},
+    ),
+    "store_backend_refused": _Refusal(
+        "the store backend '$backend' refused to build ($type); its message is "
+        "withheld, since it may repeat an option. Build it with the same options "
+        "outside Dagster to read it",
+        {"backend": "backend", "type": "type"},
+    ),
+    # The project and its target.
+    "project_not_named": _Refusal(
+        "attribute `project` names the dbt project's folder in this repository "
+        "(a path, or {project_dir: ...}); a Dex component applies a schedule to "
+        "the project Dex authors",
+        {},
+    ),
+    "target_named_twice": _Refusal(
+        "the dbt target is named twice, as `target` and as `project.target`, and "
+        "they differ; name it once",
+        {},
+    ),
+    "target_unnamed": _Refusal(
+        "no dbt target is named; set `target` (a deployment usually sets "
+        "{{ env.DBT_TARGET }}), since a target left to the profile's default may "
+        "be the dev target",
+        {},
+    ),
+    "target_is_dev": _Refusal(
+        "the dbt target '$target' is the dev target Dex builds into (dbt_target: "
+        "$dev_target); a deployment loads on its own target, so it cannot write "
+        "into Dex's dev namespace. Set `target` (for example "
+        "{{ env.DBT_TARGET }}) to the deployment's target",
+        {"target": "name", "dev_target": "name"},
+    ),
+    "config_missing": _Refusal(
+        "no .dex/config.yml at or above the dbt project; the component reads the "
+        "repository's Dex configuration to know the dev target it must not "
+        "deploy to",
+        {},
+    ),
+    "schedule_unnamed": _Refusal(
+        f"attribute `schedule` names the {_SCHEDULE_FILE} this component applies",
+        {},
+    ),
+    "dev_build_other_project": _Refusal(
+        "attribute `project` names a dbt project other than the one Dex builds "
+        "(the dbt project .dex/config.yml resolves); a dev build materializes "
+        "the project Dex authors",
+        {},
+    ),
+    "dev_build_not_dev_target": _Refusal(
+        "a dev_build load runs on the dev target Dex builds into, and this "
+        "target is not it",
+        {},
+        withheld_detail=_DETAIL_WITHHELD,
+    ),
+    "unknown_load_mode": _Refusal("unknown load mode '$mode'", {"mode": "name"}),
+    # The schedule's entries.
+    "schedule_duplicate_model": _Refusal(
+        f"{_SCHEDULE_FILE}: model $first_name (line $first_line) and model $name "
+        "(line $line) name the same model ($unique_id); one entry per model",
+        {
+            "first_name": "name",
+            "first_line": "line",
+            "name": "name",
+            "line": "line",
+            "unique_id": "ids",
+        },
+    ),
+    "schedule_unknown_model": _Refusal(
+        f"{_SCHEDULE_FILE}: model $name (line $line) names a model the dbt "
+        "project's manifest does not have",
+        {"name": "name", "line": "line"},
+    ),
+    "schedule_ambiguous_model": _Refusal(
+        f"{_SCHEDULE_FILE}: model $name (line $line) names more than one model ($ids)",
+        {"name": "name", "line": "line", "ids": "ids"},
+    ),
+    "schedule_unknown_source": _Refusal(
+        f"{_SCHEDULE_FILE}: source $name (line $line) names a source the dbt "
+        "project's manifest does not have",
+        {"name": "name", "line": "line"},
+    ),
+    "schedule_ambiguous_source": _Refusal(
+        f"{_SCHEDULE_FILE}: source $name (line $line) names a source the dbt "
+        "project's manifest holds more than once",
+        {"name": "name", "line": "line"},
+    ),
+    "source_key_refused": _Refusal(
+        "orchestration.source_keys: the key mapped for source $name cannot be applied",
+        {"name": "name"},
+        withheld_detail=_DETAIL_WITHHELD,
+    ),
+    "freshness_refused": _Refusal(
+        f"{_SCHEDULE_FILE}: $kind $name (line $line): Dagster refuses its "
+        "freshness policy",
+        {"kind": "kind", "name": "name", "line": "line"},
+        withheld_detail=_DETAIL_WITHHELD,
+    ),
+}
+
+
+def _valid(kind: str, value: Any) -> bool:
+    return isinstance(value, str) and bool(_PARAMETER_KINDS[kind].fullmatch(value))
+
+
+def render_refusal(
+    code: str, params: Mapping[str, Any] | None = None, *, detail: str | None = None
+) -> str:
+    """The message for ``code``, its parameters filled in; one that is missing
+    or fails its kind's pattern reads :data:`WITHHELD`. ``detail`` is free text
+    added after it; where a refusal has detail and none is given, it says the
+    detail is withheld."""
+
+    refusal = COMPONENT_REFUSALS[code]
+    given = params or {}
+    values: dict[str, str] = {
+        "attributes": ", ".join(ENV_TEMPLATE_ATTRIBUTES),
+        "max_values": str(MAX_EXPANDED_VALUES),
+        "max_depth": str(MAX_NESTING_DEPTH),
+    }
+    for name, kind in refusal.params.items():
+        value = given.get(name)
+        if not _valid(kind, value):
+            values[name] = WITHHELD
+        elif kind == "ids":
+            values[name] = str(value).replace(",", ", ")
+        else:
+            values[name] = str(value)
+    message = Template(refusal.template).substitute(values)
+    if detail:
+        return f"{message}: {detail}"
+    return message + (refusal.withheld_detail or "")
+
+
+def encode_refusal(code: str, params: Mapping[str, Any] | None = None) -> str:
+    """The bracket the component's exception starts with:
+    ``[dex:<code> <key>=<value> ...]``, holding only the parameters ``code``
+    declares whose values match their kind."""
+
+    refusal = COMPONENT_REFUSALS[code]
+    given = params or {}
+    parts = [f"dex:{code}"]
+    for name, kind in refusal.params.items():
+        value = given.get(name)
+        if _valid(kind, value):
+            parts.append(f"{name}={value}")
+    return "[" + " ".join(parts) + "]"
+
+
+#: The longest value a parameter of any kind can take (an ``ids`` list).
+_LONGEST_VALUE = 10 * 200 + 9
+
+#: The bracket: ``[dex:<code>`` and each ``<key>=<value>``, then the ``]``
+#: that a space or the end follows (an attribute path holds ``[0]``). A value
+#: is read up to the longest any kind admits, so every parameter
+#: :func:`encode_refusal` writes is read back.
+_BRACKET = re.compile(
+    r"\[dex:([a-z_]{1,64})((?: [a-z_]{1,32}=[^\s\\'\"]{1,"
+    + str(_LONGEST_VALUE)
+    + r"})*)\](?=\s|$)"
+)
+
+
+def decode_refusal(text: str) -> tuple[str, dict[str, str]] | None:
+    """The code and parameters at the start of ``text``, where it starts with
+    a bracket naming a code :data:`COMPONENT_REFUSALS` defines; else None. A
+    parameter the code does not declare, or whose value fails its kind, is
+    left out."""
+
+    found = _BRACKET.match(text)
+    if found is None or found.group(1) not in COMPONENT_REFUSALS:
+        return None
+    code = found.group(1)
+    declared = COMPONENT_REFUSALS[code].params
+    params: dict[str, str] = {}
+    for part in found.group(2).split():
+        name, _, value = part.partition("=")
+        if name in declared and name not in params and _valid(declared[name], value):
+            params[name] = value
+    return code, params
+
+
+def refusal_from_line(text: str) -> str | None:
+    """Dex's message for the refusal ``text`` (what follows the exception's
+    name on the line Dagster printed) codes, or None where it codes none Dex
+    defines. Nothing of ``text`` but the code and identifier-shaped
+    parameters reaches the message."""
+
+    decoded = decode_refusal(text)
+    return None if decoded is None else render_refusal(*decoded)

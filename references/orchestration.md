@@ -47,6 +47,8 @@ orchestration:
   observation:
     enabled: true
     minimum_interval: 15m
+  source_keys:
+    shop.orders: fivetran/shop/orders
 ```
 
 | Key | Default | What it is |
@@ -59,6 +61,7 @@ orchestration:
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the `dex_scheduled_checks` job runs: the `dex_scheduled` tests and the monitors every materialization leaves out (see "Scheduled checks" below). The job's zone is `default_schedule.tz`. |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
+| `source_keys` | `{}` | The asset key each dbt source takes in Dagster, keyed `source_name.table`, so a model reading a source depends on the asset an ingestion tool already defines (see "Source asset keys" below). A key is `a/b/c` or a list of parts. |
 
 What each refuses, and why:
 
@@ -74,6 +77,9 @@ What each refuses, and why:
 - **A duration is the declarations' grammar**, a whole number and one of
   `s`, `m`, `h`, `d` or `w`, stored in the largest unit that divides it
   (`120m` is `2h`, and `config get` shows what was written beside it).
+- **A source key is plain parts.** Each part is letters, digits, `_` and
+  `-`, not starting with `-`, and two sources mapped to one key are refused,
+  naming both, since one asset cannot stand for two tables.
 - **`deadline_lead` is under a day.** Dagster refuses a freshness window
   longer than the smallest interval between a deadline's ticks, which is a day
   for any daily or weekday deadline, and it refuses it when the code location
@@ -734,13 +740,23 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   load read the earlier text, and the plan would pin the later one. The gap
   between the plan's first read and the copy is older than this check.
 - **A load that fails** refuses the plan. Where the component refused, the
-  refusal carries the component's own message (`DexComponentError`), never
-  Dagster's stack trace. Where something else failed (a Python error in a
-  team's own defs file, a `defs.yaml` Dagster refuses), the refusal names the
-  file and the line, and the exception's type or that Dagster's component-file
-  check refused it, and withholds the message, which comes from the team's
-  files and may hold anything. Only the component's own exception line, by its
-  fully qualified class, is read as the component's reason. A location with no Dagster project (no
+  refusal carries the component's own message, never Dagster's stack trace.
+  The component reports a refusal by a stable code: its `DexComponentError`
+  reads `[dex:<code> <key>=<value> ...] <message>`, and the plan shows the
+  message Dex holds for that code, filling in only parameters shaped like
+  identifiers (a target, a model, a line, an attribute path) and showing any
+  other as `<withheld>`. Nothing after the bracket is read. Team code runs in
+  the same `dg` process and can print a line that looks like the component's,
+  so it can at most pick one of Dex's messages, never write one. Free text the
+  component adds for a person reading the exception itself (Dagster's own
+  words on a freshness policy, for example) is said to be withheld. Where
+  something else failed (a Python error in a team's own defs file, a
+  `defs.yaml` Dagster refuses), and where the line names no code Dex defines,
+  the refusal names the file and the line, and the exception's type or that
+  Dagster's component-file check refused it, and withholds the message, which
+  comes from the team's files and may hold anything. Only the component's own
+  exception line, by its fully qualified class, is read as the component's
+  reason. A location with no Dagster project (no
   `pyproject.toml` with `[tool.dg]`, no `dg.toml`) is refused by name. Without
   the `[dagster]` extra the plan is refused, naming the extra and `--no-parse`.
 - **A load that succeeds** leaves the graph the Dex component wrote. It is
@@ -883,6 +899,19 @@ source the project no longer defines is `schedule_entry_dangling`; and a code
 location that does not load is `orchestration_unloadable`. With no
 orchestration block, `data.suppressed.orchestration` says the contract was not
 checked. See `skills/maintain/references/axes.md`.
+
+### Which models the schedule reaches
+
+`maintain coverage` answers the coverage question for the schedule (#1755),
+read the same way and as free: `data.schedule` lists each selected model with
+its own entry's `trigger`, `cron`, `tz`, `evidence` and `line`, and
+`reached_by`, the `on_cron` entries whose runs build it. A model no trigger
+reaches comes first, with a `reason` (`no_entry`, `trigger_none`,
+`no_scheduled_model_below`) and the `declaration` that would schedule it, and
+`summary.models.scheduled` is the share reached, `complete` when every model
+is. An ephemeral model builds no asset and is counted under `not_assets`,
+outside the ratio. Where the file was not read, `data.schedule` is `not_read`
+with a `reason_code`, and no ratio is given.
 
 ## The Dex dbt component
 
@@ -1182,6 +1211,49 @@ target's profile, and a macro that reads `target.name`, such as
 `.dex/config.yml` at or above the dbt project, and refuses to load without
 one.
 
+### Source asset keys
+
+dagster-dbt keys a dbt source `[source_name, table]`. An ingestion tool's
+Dagster integration (Fivetran, Airbyte, dlt, Sling) keys the table it loads
+its own way, so without a mapping the two are separate assets in one code
+location: the model depends on a source asset nothing materializes, and the
+ingestion asset has no downstream. `orchestration.source_keys` names the key
+each source takes, the one the ingestion asset already has:
+
+```yaml
+orchestration:
+  source_keys:
+    shop.orders: fivetran/shop/orders
+    shop.customers: [fivetran, shop, customers]
+```
+
+The component applies the mapped key to the source, with no `translation`
+prefix, so every model reading it depends on the ingestion asset and the
+lineage is one chain. Everything that reads a source's key reads the mapped
+one: the dependencies, the `.ignore()` over unobserved sources, the source
+observation sensor and the graph file.
+
+dagster-dbt already honours a source's own `meta.dagster.asset_key`. Where a
+source sets it and `source_keys` maps it too, the two must agree: equal keys
+load, and different ones refuse the load, naming both, rather than one
+winning silently. A mapped name the project defines no source for, and a
+name two of the manifest's sources share, refuse the load too.
+
+An observed source (`trigger: observation`) that is mapped keeps its probe:
+the sensor still reads the dbt source's table and writes each observation on
+the mapped key, but the component defines no observable asset for it, since
+the ingestion asset already is that key and Dagster refuses two definitions
+of one. Dagster reads a materializable key's updates from its
+materializations, so on a mapped key the consumers' conditions start on the
+ingestion asset's own runs; the probe's observations are recorded on the key
+(its data version and the probe's reading) and do not start a run by themselves. An
+unobserved mapped source is ignored by its consumers' conditions, as any
+unobserved source is, so a model on cron is not held waiting for an ingestion
+asset this location's schedule does not manage. A model that should wait for
+the ingestion to land reads the source as observed, whose key its condition
+does not ignore. `trigger: downstream` is not that: it follows demand from
+the models below, and a model with none below it never starts on it.
+
 ## Scheduled checks
 
 Dex tags what it generates by cadence: `dex_every_run` and `dex_scheduled` on
@@ -1421,6 +1493,16 @@ has no `dev_build` mode), holds a plain `dagster_dbt.DbtProjectComponent`
 (which runs dbt on its own target) or holds no Dex component. The cost
 preflight then prices the run exactly as it prices a dbt build, with the same
 handshake: an estimate over the ceiling is refused before Dagster is imported.
+The price covers the nodes the run materializes and nothing else: the build's
+own dbt steps (the pricing compile, a stale seed's reload, the compile
+`guards.approved_functions` asks for, and the build) run on an exact selector
+of the narrowed selection (each node pinned by its package, fully qualified
+name and file), never on `--select` as given, so an expensive node `--select`
+names outside the plan neither raises the estimate nor gets set up. Where the
+narrowed selection is empty (no `--select`, and no plan model in the dev
+target's manifest), those steps select nothing, so no model is priced; a
+connector's fixed overhead (a stopped warehouse's resume, a per-query minimum)
+can still be quoted.
 
 **The selection.** The models the plan edits (each model file it writes, by
 its label, `dim_customers.v2` for a version), with each model whose
@@ -1429,15 +1511,28 @@ what it applies (trigger, cron, zone, freshness, probe), with the schedule as
 it stood before the plan: what `transform apply` recorded, else the file on
 disk (an unapplied plan) or git's `HEAD` blob, where either hashes to the
 plan's preimage; where none reads, every model entry the plan's schedule holds
-counts, and a note says so. That set is narrowed to what `dbt ls` lists on the
-dev target for `--select` (the project's own default selection without it),
-read before the build runs any dbt step (deps, a stale seed's reload, the
-compile `guards.approved_functions` asks for). A `--select` that leaves nothing
-of it is refused there, with nothing built, never built as everything; a
-model of the plan outside `--select`, or a node `--select` names outside the
-plan, is left out and said. A plan whose model the dev target's manifest lacks
-(an unapplied plan) selects nothing of it, and says so; the build reads the
-working tree, as every build does.
+counts, and a note says so. What `transform apply` recorded is read only where
+it hashes to the plan's preimage: a hand edit made before a confirmed apply,
+which may already have made one of the plan's changes, is not read as the
+schedule before the plan, and a note says so. That set is narrowed to what
+`dbt ls` lists on the dev target for `--select` (the project's own default
+selection without it), read before the build runs any dbt step (deps, a stale
+seed's reload, the compile `guards.approved_functions` asks for). A `--select`
+that leaves nothing of it is refused there, with nothing built, never built as
+everything, and so is one where none of the plan's models is in the dev
+target's manifest (an unapplied plan). Where that early `dbt ls` cannot run or
+fails and `--select` was given, the build is refused there too, before deps,
+a seed's reload or the compile run: packages declared and not installed are
+named with `transform deps`, and anything else with dbt's first error. A model
+of the plan outside `--select`, or a node `--select` names outside the plan,
+is left out and said. With no `--select`, a plan whose model the dev target's
+manifest lacks selects nothing of it, and says so, and a failed early listing
+leaves the selection to the build's own; the build reads the working tree, as
+every build does. Right before the Dagster load the build lists again, with
+`--select` as given: a selection that changed since the first listing (a tag
+or a path edited in between, or a selected model moved to another file) is
+refused, with nothing materialized, since the
+price and the setup were for the earlier one.
 
 **The load.** Dex parses the project on the dev target into the build's
 artifact directory (the `dbt ls` above), then constructs the code location in
@@ -1628,7 +1723,8 @@ it is not observed and its consumers keep the cron the derivation named.
 `orchestration.observation.enabled: false` turns every observation off: no
 sensor and no observable asset, and every consumer ignores its sources, as it
 does an unobserved one. The graph file marks each source `observed: true` or
-`false`.
+`false`. A source `orchestration.source_keys` maps is observed on the mapped
+key and gets no observable asset of its own (see "Source asset keys").
 
 **What a tick reads.** Each observed source's probe at its rung, with
 `DexEngine.observe_codes` on the component's values-free engine:
@@ -1933,7 +2029,9 @@ loads as well as the ones the eject read (and of a load naming no target), the
 dbt each step starts. The component's `project`, `schedule`, `target`,
 `dbt_executable`, `select`, `exclude`, `selector` and `group_by_folder` are
 written as the same
-Python: `{{ context.project_root }}` as the Dagster project's root, a relative
+Python, and `orchestration.source_keys` is written into the translator as a
+literal (`data.eject.carried` lists `source_keys`), so each mapped source keeps
+its key and a meta key that disagrees still refuses the load: `{{ context.project_root }}` as the Dagster project's root, a relative
 path resolved from the component's folder, and `{{ env.NAME }}` as the variable
 read where the module loads (the whole value: `None` when unset, which the
 target refusal then names; part of a value: refused at load when unset).

@@ -677,8 +677,12 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      the component's dev_build mode on the dev target, in its own
                                      process on an ephemeral instance, and materializes the models
                                      the plan edits and those whose schedule entry it adds or
-                                     changes, narrowed by --select (a --select naming none of them is
-                                     refused). data.completion.orchestration then holds the mode
+                                     changes, narrowed by --select (a --select naming none of them, or
+                                     given where none is in the dev manifest or the early dbt ls
+                                     fails, is refused before any dbt step; the price, the setup and
+                                     the build run on an exact selector of the narrowed nodes; a
+                                     selection that changed by the build is refused).
+                                     data.completion.orchestration then holds the mode
                                      (dev_build, read from each materialization's dex/load_mode), the
                                      run's state, counts, and one record per model (built, skipped,
                                      failed, not_run, not_an_asset, disagrees; the checks passed and
@@ -1310,7 +1314,9 @@ throwaway copy of the tree it leaves before it is stored (a plan whose every
 edit already matches the tree stores nothing and loads nothing, so its
 result says nothing of the code location): a location that does not load
 refuses the plan, carrying the component's own reason where the component
-refused, naming the file and line with the message withheld where a team's
+refused (Dex's message for the refusal's code, with only identifier-shaped
+parameters filled in, since team code in the same process can print the
+component's line), naming the file and line with the message withheld where a team's
 own file failed, and saying so where `dg` could not start; the
 `[dagster]` extra missing refuses it naming the extra and `--no-parse`, and
 each edge the component's graph and the derivation's disagree on is listed

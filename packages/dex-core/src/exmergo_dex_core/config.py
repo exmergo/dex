@@ -1364,6 +1364,9 @@ class OrchestrationConfig(BaseModel):
     monitors every materialization leaves out. ``instance`` is the
     orchestrator's API and the variable its token is read from.
     ``observation`` is how often an observed source is probed.
+    ``source_keys`` maps a dbt source (``shop.orders``) to the Dagster asset
+    key of what loads it (``fivetran/shop/orders``), so lineage runs from the
+    ingestion asset into the dbt assets (#1747).
 
     The block holds no store. What dex runs inside an orchestrator run (its
     checks and probes, which go through the cost gate) spends through the
@@ -1393,6 +1396,14 @@ class OrchestrationConfig(BaseModel):
     observation: OrchestrationObservation = Field(
         default_factory=OrchestrationObservation
     )
+    source_keys: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+
+    @field_validator("source_keys", mode="before")
+    @classmethod
+    def _check_source_keys(cls, value: Any) -> dict[str, tuple[str, ...]]:
+        from .orchestration_source_keys import parse_mapping
+
+        return parse_mapping(value)
 
     @field_validator("vendor", mode="before")
     @classmethod

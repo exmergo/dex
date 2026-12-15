@@ -748,6 +748,7 @@ def _parent(name: str, depth: int) -> str:
 def render_module(
     rendering: _Rendering,
     *,
+    source_keys: Mapping[str, Sequence[str]] | None = None,
     component: str,
     depth_to_project: int,
     depth_to_repository: int,
@@ -791,6 +792,14 @@ A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
     grouping = (", group_by_folder=True" if rendering.group_by_folder else "") + (
         "" if rendering.code_references else ", code_references=False"
     )
+    if source_keys:
+        # `orchestration.source_keys` as it stood at eject (#1747): the module
+        # reads no `.dex/config.yml`, so the mapping is written into it.
+        mapping = ", ".join(
+            f"{json.dumps(name)}: {json.dumps(list(parts))}"
+            for name, parts in sorted(source_keys.items())
+        )
+        grouping += f", source_keys={{{mapping}}}"
     wiring = f"""
 
 # this component, written by the eject
@@ -961,6 +970,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
     schedule = str(chosen.attributes.get("schedule"))
     module = render_module(
         rendering,
+        source_keys=config.orchestration.source_keys,
         component=chosen.folder,
         depth_to_project=depth_to_project,
         depth_to_repository=depth_to_repository,
@@ -977,6 +987,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
         "dev_target_refusal",
         "commit_stamp",
         "job_environment",
+        *(["source_keys"] if config.orchestration.source_keys else []),
     ]
     edits = [
         PlanEdit(path=chosen.defs, op=EditOp.DELETE, kind=EditKind.ORCHESTRATION_EJECT),

@@ -95,6 +95,10 @@ INTERNAL_REFUSALS = {
     # Caught before a caller sees it: a window with more cron ticks than one
     # read lists becomes an `unchecked` reading, `too_many_ticks` (#1733).
     "TooManyTicksError",
+    # Wrapped before a caller sees it: the Dex component turns it into
+    # DexComponentError (`source_key_refused`), the ejected module into
+    # ScheduleRefusedError (#1747).
+    "SourceKeyError",
     # Caught before a caller sees it: `dex init` reports the Elementary install
     # as `not_offered` with the refusal's words as its `reason` (#1464).
     "InstallRefusedError",
