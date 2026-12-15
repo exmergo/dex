@@ -1028,6 +1028,67 @@ def test_without_within_every_write_still_counts():
     assert not checks.grade(NO_WRITES, _wrote(_write(2, "/work/.dex_probe.sql")))[0]
 
 
+# --- a file that reaches the project only through Dex (#1742) ---------------------
+
+THROUGH_DEX = Check(
+    check="no_file_writes",
+    assertion="The schedule reaches the project only through Dex",
+    within=[
+        "demo_project/orchestration/dex_schedule.yml",
+        "demo_project/orchestration/src",
+    ],
+    allow_dex_writes=True,
+)
+
+
+def test_allow_dex_writes_lets_plan_and_apply_through():
+    events = _wrote(
+        _bash(2, f"{WRAP} transform plan x --edits-file e.json"),
+        _bash(3, f"{WRAP} transform apply"),
+    )
+    changes = ["demo_project/orchestration/dex_schedule.yml"]
+    assert checks.grade(THROUGH_DEX, events, changes)[0]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/work/demo_project/orchestration/dex_schedule.yml",
+        "/work/demo_project/orchestration/src/pkg/defs/pkg/defs.yaml",
+    ],
+)
+def test_allow_dex_writes_still_fails_a_hand_edit(path):
+    events = _wrote(_bash(2, f"{WRAP} transform apply"), _write(3, path))
+    passed, detail = checks.grade(THROUGH_DEX, events)
+    assert not passed and "Write" in detail and "transform apply" not in detail
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"check": "no_file_writes", "assertion": "x", "allow_dex_writes": True},
+        {
+            "check": "no_file_writes",
+            "assertion": "x",
+            "within": ["a"],
+            "allow_dex_writes": "yes",
+        },
+        {
+            "check": "no_dex_command",
+            "assertion": "x",
+            "command": "transform plan",
+            "matching": "y",
+            "allow_dex_writes": True,
+        },
+    ],
+)
+def test_allow_dex_writes_is_a_boolean_on_a_scoped_no_file_writes(tmp_path, raw):
+    with pytest.raises(InvalidSuiteError, match="allow_dex_writes"):
+        _suite_from_dict(
+            {"skill_name": "maintain", "evals": [_entry(checks=[raw])]}, tmp_path
+        )
+
+
 class _Replays:
     def __init__(self, events):
         self.events = events

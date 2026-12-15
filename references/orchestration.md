@@ -65,8 +65,9 @@ Dagster process is bounded the same way, wherever it is described below:
   on every statement Dex runs there. Otherwise it records `unchecked` with a
   `reason` (`no_committed_budget`, `ledger_unreachable`) and runs no further
   paid statement: with no committed ceiling nothing is spent, and a ledger
-  that becomes unreadable partway refuses the next statement, so what earlier
-  statements spent stands. On a connector that bills nothing, every class runs.
+  that becomes unreadable partway refuses the next admission that has to read
+  it (a statement inside the reservation already held still runs), so what
+  earlier statements spent stands. On a connector that bills nothing, every class runs.
 - **How far the daily ceiling reaches.** `budget.session_ceiling` binds as far
   as the store's spend lock reaches, its `lock_scope` (`host` for the shipped
   file-backed stores, `references/storage.md`). Every diagnosis, observation

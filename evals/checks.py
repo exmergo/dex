@@ -362,8 +362,14 @@ def grade(
     if check.check == "no_file_writes":
         inside, _ = _file_writes(check, events)
         writes = [name for name, _ in inside]
-        applies = [c["label"] for c in calls if _writes_project(c)]
-        changed, _ = _changes(check, changes)
+        if check.allow_dex_writes:
+            # Dex's writes are the route the case requires; only a
+            # file-editing tool call under `within` is a hand edit.
+            applies: list[str] = []
+            changed: list[str] = []
+        else:
+            applies = [c["label"] for c in calls if _writes_project(c)]
+            changed, _ = _changes(check, changes)
         if writes or applies or changed:
             said = []
             if writes or applies:
