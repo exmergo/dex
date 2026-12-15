@@ -968,8 +968,10 @@ partitioned and unpartitioned assets alike.
   `{% if is_incremental() %}` branch (#1739): a run passed both vars filters
   `>= min_date` and `< max_date` on the time column, and a run passed none
   takes the branch as it was written, its watermark kept as the fallback. A
-  model that already reads both vars is left as written. The rewrite, where
-  the plan refuses it, and the unit tests that pin both runs are in
+  model that already reads both vars is left as written. Plan warnings and
+  incremental replay count inherited window vars from the global `vars:` and
+  the root project's own package block, not from dependencies' blocks. The
+  rewrite, where the plan refuses it, and the unit tests that pin both runs are in
   `skills/transform/references/declarations.md` and
   `skills/transform/references/incremental-repairs.md`.
 - A window is selected whole on every run, so a partition run again (a retry,

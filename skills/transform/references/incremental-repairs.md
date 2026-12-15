@@ -175,9 +175,11 @@ For a partitioned model `obligations.incremental_replay` reads a unit test by
 its `overrides.vars`: both window vars set is a window test, neither is a
 watermark test, and only one is neither run (a run with one var takes the
 watermark arm, but the test is not counted as either). A var the test does not
-override is the project's, as dbt reads it: where `dbt_project.yml` sets both,
-a test that says nothing runs the window arm, so the scaffold's watermark test
-states `min_date: null` and `max_date: null`. It is `satisfied` only
+override comes from the global `vars:` and the root project's own package
+block in `dbt_project.yml`, with the project's block taking precedence.
+Vars scoped to dependencies do not count. Where the effective project vars set
+both, a test that says nothing runs the window arm, so the scaffold's watermark
+test states `min_date: null` and `max_date: null`. It is `satisfied` only
 where a window test and a watermark test both passed in the build,
 `contradicted` where any incremental test failed, and otherwise `unchecked`
 with `no_window_test` or `no_watermark_test` (`full_refresh_only` where the
