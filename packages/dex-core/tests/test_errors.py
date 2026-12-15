@@ -169,6 +169,10 @@ INTERNAL_REFUSALS = {
     # Raised in the team's own Dagster process by the module `transform
     # orchestration eject` writes, when it loads, never by the engine (#1751).
     "ScheduleRefusedError",
+    # Raised in the Dagster process by a partitioned run, before dbt builds
+    # (#1740): Dagster records it as the step's failure, and the engine never
+    # raises it.
+    "PartitionedRunRefusedError",
     # `dex config set` or `unset` refusing a change that would break the file.
     # The config verbs run before any engine exists and have no DexEngine method,
     # so a host never reaches it; it is a RequestError, which a host does import.

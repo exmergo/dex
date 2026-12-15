@@ -146,6 +146,7 @@ from .ejected import (
     partition_groups,
     partitioned_dbt_assets,
     placement,
+    refresh_args,
     refuse_partitions_with_selector,
     selected_ids,
     window_vars,
@@ -611,14 +612,16 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
     def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:
         """The dbt arguments, with the held-out tests excluded from a run that
-        materializes (#1725): they run only in a ``jobs:`` entry's job; and a
+        materializes (#1725): they run only in a ``jobs:`` entry's job; a
         partitioned run's window as the vars ``min_date`` and ``max_date``
-        (#1738)."""
+        (#1738); and ``--full-refresh`` where a partitioned run's config sets
+        ``full_refresh`` (#1740)."""
 
         return with_window(
             [
                 *super().get_cli_args(context),
                 *materialization_args(context, getattr(self, "_placement", None)),
+                *refresh_args(context),
             ],
             window_vars(context),
         )
@@ -1045,6 +1048,13 @@ class DexDbtProjectComponent(DbtProjectComponent):
                     context=run_context, dbt=DbtCliResource(project)
                 )
 
+        def build_args(run_context: dg.AssetExecutionContext) -> list[str]:
+            # The run's own dbt arguments, whose --vars, --profile, --target
+            # and --profiles-dir the relation read passes (#1740), resolved
+            # as the run resolves them.
+            with _set_resolution_context(res_ctx):
+                return self.get_cli_args(run_context)
+
         op_spec = self._get_op_spec(project)
         partitioned = [
             partitioned_dbt_assets(
@@ -1055,6 +1065,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 name=op_spec.name,
                 exclude=exclude,
                 run=run,
+                # The relation check's `dbt run-operation` (#1740), on the
+                # project and target the run builds with.
+                dbt=lambda: DbtCliResource(project),
+                build_args=build_args,
                 pool=op_spec.pool,
                 # The component's own op tags, never the base assets' dbt
                 # selection tags: the group selects its own models.

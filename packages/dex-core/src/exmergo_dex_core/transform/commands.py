@@ -525,6 +525,10 @@ def plan(
     schedule = _derive_schedule(engine, edits, orchestration_edits)
     if schedule is not None and schedule.edit is not None:
         orchestration_edits = [*orchestration_edits, schedule.edit]
+    # The plan that writes a `partitions` entry writes the macro a partitioned
+    # run reads its models' relations through, where the project defines none
+    # (#1740).
+    edits = _with_relations_macro(engine, edits, orchestration_edits, declaration_notes)
 
     orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
         engine, orchestration_edits
@@ -767,6 +771,96 @@ def _derive_schedule(
     return derive_schedule(
         engine, load_project(engine.project_dir()), edits, orchestration
     )
+
+
+def _with_relations_macro(
+    engine: DexEngine,
+    edits: list[PlanEdit],
+    orchestration: list[PlanEdit],
+    warnings: list[str],
+) -> list[PlanEdit]:
+    """``edits`` plus the shipped ``dex_relations_exist`` macro (#1740), where
+    the plan writes the schedule file with a ``partitions`` entry and neither
+    the project nor the plan defines the macro. A project's own copy, however
+    it differs, is left alone, as a generated test's macro is:
+    ``transform macro dex_relations_exist`` reconciles it.
+
+    A ``macro_sql`` edit is global to the downstream impact check, so the
+    macro is withheld, with a warning in ``warnings`` naming the plan that
+    writes it, where the plan carries a model SQL edit other than a partition
+    window rewrite (:func:`_window_rewrites`), as ``pii_tags`` withholds its
+    switch, unless the plan is global already. A partitioned run then refuses,
+    naming that plan, until it is applied."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+    from .orchestration_edits import SCHEDULE_FILE, orchestration_surface
+
+    if not engine.config.orchestration.enabled or not _has_dbt_project(engine):
+        return edits
+    surface = orchestration_surface(engine.config, engine.require_repo_root("planning"))
+    if surface is None:
+        return edits
+    path = f"{surface.path}/{SCHEDULE_FILE}"
+    written = [
+        e.new_content
+        for e in orchestration
+        if e.path == path and e.op is EditOp.UPSERT and e.new_content is not None
+    ]
+    partitioned = False
+    for text in written:
+        try:
+            schedule = load_schedule(text)
+        except ScheduleFileError:
+            # A schedule the reader refuses is the plan's own refusal to make.
+            continue
+        partitioned = partitioned or any(
+            entry.partitions is not None for entry in schedule.models()
+        )
+    if not partitioned:
+        return edits
+    from ..dbt_project import load as load_project
+    from ..orchestration_schedule import RELATIONS_MACRO
+    from . import scaffold as scaffold_mod
+    from .global_edits import changes_global
+
+    view = load_project(engine.project_dir())
+    # Each definition is written only where no file dbt reads defines it, so
+    # a copy the project holds, under any file name, keeps every byte.
+    written_macro = scaffold_mod.with_shipped_test(view, edits, RELATIONS_MACRO)
+    if written_macro == edits:
+        return edits
+    windows = _window_rewrites(engine, edits)
+    others = sorted(
+        {
+            PurePosixPath(e.path).stem
+            for e in edits
+            if e.kind is EditKind.MODEL_SQL
+            and PurePosixPath(e.path).stem not in windows
+        }
+    )
+    prior = {path: source.content for path, source in view.files.items()}
+    if others and not changes_global(edits, prior):
+        warnings.append(
+            f"the macro {RELATIONS_MACRO}, which a partitioned run reads its "
+            "models' relations through, was left out of this plan, which edits "
+            f"the SQL of {', '.join(others)}: a macro edit would stop the "
+            "downstream impact check from measuring it. Apply this plan, then "
+            f"run `dex transform macro {RELATIONS_MACRO}` to add it in a plan of "
+            "its own; until then a partitioned run fails before dbt, naming that "
+            "plan"
+        )
+        return edits
+    return written_macro
+
+
+def _window_rewrites(engine: DexEngine, edits: list[PlanEdit]) -> set[str]:
+    """The models whose edit in this plan is a partition window rewrite whose
+    plan check holds the full build unchanged (#1739), read by
+    :func:`.partition_window.held_by_construction`."""
+
+    from .partition_window import held_by_construction
+
+    return set(held_by_construction(engine.project_dir(), edits))
 
 
 def _check_code_location(

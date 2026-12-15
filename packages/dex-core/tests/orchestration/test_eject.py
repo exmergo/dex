@@ -79,6 +79,14 @@ def _reference_paths(spec) -> list[str]:
     return paths
 
 
+def _config_fields(assets_def) -> list[str]:
+    """The run config fields an asset's op takes (#1740)."""
+
+    schema = assets_def.op.config_schema
+    fields = getattr(getattr(schema, "config_type", None), "fields", None) or {}
+    return sorted(fields)
+
+
 def _signature(definitions) -> dict[str, Any]:
     """What the acceptance compares: each asset's key, dependencies, condition,
     freshness policy and the rest of its spec, and each check's blocking."""
@@ -104,6 +112,8 @@ def _signature(definitions) -> dict[str, Any]:
                 # Partitioned apart, backfilled in a single run (#1738).
                 "partitions_def": assets_def.partitions_def,
                 "backfill_policy": assets_def.backfill_policy,
+                # The first full refresh's run config (#1740).
+                "run_config": _config_fields(assets_def),
             }
         for check in assets_def.check_specs:
             assets[f"{check.asset_key.to_user_string()}:{check.name}"] = {
@@ -200,6 +210,53 @@ def test_an_error_severity_test_blocks_after_the_eject_as_before(pair):
             for check in assets_def.check_specs
         }
         assert checks[DUPLICATED_KEY_TEST] is True
+
+
+def test_the_ejected_location_refuses_a_never_built_partitioned_run(
+    pair, monkeypatch: pytest.MonkeyPatch
+):
+    """The ejected module applies the first full refresh's rule (#1740), from
+    the same code as the component: a never-built partitioned model's run
+    without the flag fails before dbt builds; with the flag over the whole
+    range it builds every partition."""
+
+    from .fixture import INCREMENTAL_MODEL
+    from .partition_runs import (
+        builds,
+        failure,
+        materialized,
+        partition_count,
+        record_invocations,
+        relation_reads,
+        run,
+        whole_range,
+    )
+
+    _, _, ejected = pair("partitioned")
+    assert "full_refresh" in _config_fields(
+        next(
+            a
+            for a in ejected.assets
+            if any(k.to_user_string() == INCREMENTAL_MODEL for k in a.keys)
+        )
+    )
+    assert materialize(ejected, ["stg_shipments"]).success
+    started = record_invocations(monkeypatch)
+
+    never = run(ejected, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+
+    assert not never.success
+    assert "never built" in failure(never)
+    assert len(relation_reads(started)) == 1
+    assert builds(started) == []
+    first, last = whole_range(ejected, INCREMENTAL_MODEL)
+    full = run(ejected, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    assert full.success, failure(full)
+    (build,) = builds(started)
+    assert "--full-refresh" in build
+    assert len(materialized(full, INCREMENTAL_MODEL)) == partition_count(
+        ejected, INCREMENTAL_MODEL
+    )
 
 
 def test_the_ejected_location_materializes(pair):

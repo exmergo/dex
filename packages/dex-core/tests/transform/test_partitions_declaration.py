@@ -382,3 +382,178 @@ def test_a_version_that_does_not_output_the_column_is_refused(tmp_path, monkeypa
     root = _per_version(tmp_path, monkeypatch, v2_sql=narrowed)
     with pytest.raises(DeclarationError, match=r"fct_orders\.v2.*'loaded_at'"):
         plan(root, declarations=[{"model": "fct_orders", "partitions": DAILY}])
+
+
+# --- the relation macro a partitioned run reads (#1740) -------------------------------
+
+MACRO = "dex_relations_exist"
+
+
+def _macro_paths(result) -> list[str]:
+    return [p for p in result.paths if p.endswith(f"{MACRO}.sql")]
+
+
+def _shipped() -> str:
+    from exmergo_dex_core.transform.scaffold import macro_edit
+
+    return macro_edit(MACRO, "macros").new_content or ""
+
+
+def test_the_plan_writing_partitions_writes_the_relations_macro(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    result = plan(root, declarations=[_declaration()])
+
+    assert SCHEDULE in result.paths
+    assert f"macros/{MACRO}.sql" in result.paths
+    apply(root, result.plan_id)
+    written = root / "analytics" / "macros" / f"{MACRO}.sql"
+    assert written.read_text(encoding="utf-8") == _shipped()
+    # Written once: the next plan finds it defined.
+    again = plan(root, declarations=[{**_declaration(), "description": "Orders."}])
+    assert _macro_paths(again) == []
+
+
+def test_a_schedule_without_partitions_writes_no_relations_macro(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    result = plan(
+        root,
+        declarations=[
+            {"model": "fct_orders", "columns": {"loaded_at": {"role": "time"}}}
+        ],
+    )
+    assert SCHEDULE in result.paths
+    assert _macro_paths(result) == []
+
+
+def test_the_macro_under_another_file_name_is_not_written_again(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    folder = root / "analytics" / "macros" / "ops"
+    folder.mkdir(parents=True)
+    (folder / "relation_reads.sql").write_text(_shipped(), encoding="utf-8")
+
+    result = plan(root, declarations=[_declaration()])
+
+    assert _macro_paths(result) == []
+
+
+def test_a_project_macro_of_the_name_is_left_as_it_is(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    folder = root / "analytics" / "macros"
+    folder.mkdir(parents=True)
+    own = "{% macro dex_relations_exist(unique_ids=[]) %}{% endmacro %}\n"
+    (folder / f"{MACRO}.sql").write_text(own, encoding="utf-8")
+
+    result = plan(root, declarations=[_declaration()])
+
+    assert _macro_paths(result) == []
+    apply(root, result.plan_id)
+    assert (folder / f"{MACRO}.sql").read_text(encoding="utf-8") == own
+
+
+# --- the macro beside a model SQL edit (#1740) ----------------------------------------
+
+#: An incremental model with a watermark in its one ``is_incremental()``
+#: branch, which the plan declaring ``partitions`` rewrites into the window
+#: (#1739). The rewrite carries jinja control flow, so these plans are parsed.
+WATERMARKED = (
+    "{{ config(materialized='incremental', unique_key='order_id', "
+    "incremental_strategy='delete+insert') }}\n"
+    "select order_id, loaded_at, shipped_at from {{ source('shop', 'orders') }}\n"
+    "{% if is_incremental() %}\n"
+    "where loaded_at > (select max(loaded_at) from {{ this }})\n"
+    "{% endif %}\n"
+)
+
+
+def _parsed_plan(monkeypatch, root, *edits, **kwargs):
+    """A plan dbt parses, as a window rewrite needs: the model's control flow
+    is checked by dbt's compile. The code location the plan would load (#1724)
+    is not this fixture's: the load check, which reads nothing the macro's
+    placement does, is not run."""
+
+    pytest.importorskip("dbt.cli.main")
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.transform import commands
+
+    monkeypatch.setattr(commands, "_check_code_location", lambda *a, **k: None)
+    # dbt's compile runs on the dev target, which has to exist.
+    duckdb = pytest.importorskip("duckdb")
+    with duckdb.connect(str(root / "dev.duckdb")) as connection:
+        connection.execute("create schema if not exists shop")
+        connection.execute(
+            "create table if not exists shop.orders "
+            "(order_id integer, loaded_at timestamp, shipped_at timestamp)"
+        )
+
+    with DexEngine.from_repo(str(root)) as engine:
+        return engine.plan("schedule", edits=list(edits), **kwargs)
+
+
+def test_a_plan_editing_other_model_sql_withholds_the_macro(tmp_path, monkeypatch):
+    from .schedule_helpers import sql
+
+    root = _repo(tmp_path, monkeypatch)
+    result = plan(
+        root,
+        sql("fct_orders", INCREMENTAL + "-- touched\n"),
+        declarations=[_declaration()],
+    )
+
+    assert SCHEDULE in result.paths
+    assert _macro_paths(result) == []
+    (warning,) = [w for w in result.warnings if MACRO in w]
+    assert "fct_orders" in warning
+    assert f"dex transform macro {MACRO}" in warning
+
+
+def test_a_window_rewrite_alone_keeps_the_macro(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch, WATERMARKED)
+    result = _parsed_plan(monkeypatch, root, declarations=[_declaration()])
+
+    # The plan writes the window into the model's branch, and that edit alone
+    # is no other model SQL edit.
+    assert "models/fct_orders.sql" in result.paths
+    assert f"macros/{MACRO}.sql" in result.paths
+    assert not [w for w in result.warnings if MACRO in w]
+
+
+def test_a_window_rewrite_beside_another_sql_edit_withholds_the_macro(
+    tmp_path, monkeypatch
+):
+    from .schedule_helpers import sql
+
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"fct_orders": WATERMARKED, "dim_x": TABLE})
+    result = _parsed_plan(
+        monkeypatch,
+        root,
+        sql("dim_x", TABLE + "-- touched\n"),
+        declarations=[_declaration()],
+    )
+
+    assert "models/fct_orders.sql" in result.paths
+    assert _macro_paths(result) == []
+    (warning,) = [w for w in result.warnings if MACRO in w]
+    assert "dim_x" in warning
+    assert "fct_orders" not in warning
+
+
+def test_a_plan_already_global_keeps_the_macro(tmp_path, monkeypatch):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    from .schedule_helpers import sql
+
+    root = _repo(tmp_path, monkeypatch)
+    project = root / "analytics" / "dbt_project.yml"
+    result = plan(
+        root,
+        sql("fct_orders", INCREMENTAL + "-- touched\n"),
+        PlanEdit(
+            path="dbt_project.yml",
+            kind=EditKind.PROJECT_YML,
+            new_content=project.read_text(encoding="utf-8") + "vars: {a: 1}\n",
+        ),
+        declarations=[_declaration()],
+    )
+
+    assert f"macros/{MACRO}.sql" in result.paths
