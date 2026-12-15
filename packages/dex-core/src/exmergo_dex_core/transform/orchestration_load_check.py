@@ -1020,7 +1020,7 @@ _CASE_TEXT_NODE = {
     "case_variant": (
         "carries a tag matching a held-out tag only by case, which dbt's tag: "
         "method matches on Windows, so the tag exclude would drop it and its "
-        "tests: the component keeps one exclude selector per held-out test "
+        "tests: the component uses per-test exclude selectors where possible "
         "instead, which fails above 200 resources; remove the tag"
     ),
 }

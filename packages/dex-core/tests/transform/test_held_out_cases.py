@@ -697,7 +697,7 @@ def test_a_case_variant_node_is_noted_as_kept_with_per_test_selectors_and_fix():
     )
     (warning,) = checked.warnings
     assert checked.report["held_out_check"]["status"] == "noted"
-    assert "one exclude selector per held-out test" in warning
+    assert "per-test exclude selectors where possible" in warning
     assert "above 200 resources" in warning
     assert "remove the tag" in warning
     assert "excluded there" not in warning
