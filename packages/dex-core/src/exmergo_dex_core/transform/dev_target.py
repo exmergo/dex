@@ -506,7 +506,8 @@ def _motherduck_output_hint(config: DexConfig, target: str) -> str:
     profile that drifted from it. A profile written before then points at the
     local mirror, and init never touches an existing project, so the output is
     spelled out: by hand, or as a ``profiles_yml`` edit through ``transform
-    plan``. It names the token's variable, never a token."""
+    plan``. It names the token's variable, never a token, and states the token
+    line in words: written as ``key: value`` the envelope masks it."""
 
     md = config.motherduck
     if config.connector != "motherduck" or md is None:
@@ -517,9 +518,9 @@ def _motherduck_output_hint(config: DexConfig, target: str) -> str:
         f"    type: duckdb\n"
         f'    path: "md:{md.database}"\n'
         f"    schema: {md.dev or 'dbt_dev'}\n"
-        f"    settings:\n"
-        f"      motherduck_token: \"{{{{ env_var('MOTHERDUCK_TOKEN') }}}}\"\n"
-        "write it by hand, or as a profiles_yml edit through `transform plan`"
+        "with motherduck_token under its settings set to "
+        "`{{ env_var('MOTHERDUCK_TOKEN') }}`, quoted. Write it by hand, or as a "
+        "profiles_yml edit through `transform plan`"
     )
 
 

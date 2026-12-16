@@ -424,9 +424,14 @@ def test_a_profile_on_the_mirror_is_drift_naming_the_output_to_write(initialized
 
     with pytest.raises(DevTargetError, match="local file") as raised:
         _preflight(repo)
-    message = str(raised.value)
+    # What the envelope prints, after its masking: a `token: value` line
+    # would read `***` and lose the env_var the reader has to write.
+    from exmergo_dex_core.envelope import redact
+
+    message = redact(str(raised.value))
     assert f'path: "md:{DATABASE}"' in message
-    assert "env_var('MOTHERDUCK_TOKEN')" in message
+    assert "`{{ env_var('MOTHERDUCK_TOKEN') }}`" in message
+    assert "***" not in message
     assert "profiles_yml" in message
     assert "not-a-real-token" not in message
 
