@@ -498,6 +498,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # One cumulative story of thirteen runs and nine ticks: it cannot be cut,
     # so it runs alone (85s to 115s, and once 215s on 3.13).
     "orchestration-diagnosis": (f"{_O}test_diagnosis_sensor.py",),
+    "orchestration-channels": (f"{_O}test_hostile_channels.py",),
     "orchestration-sensors": (  # 117s
         f"{_O}test_diagnosis_sensor.py::test_the_canary_finds_every_sentinel_where_it_was_planted",
         f"{_O}test_diagnosis_sensor.py::test_a_reader_that_takes_event_messages_turns_the_canary_red",

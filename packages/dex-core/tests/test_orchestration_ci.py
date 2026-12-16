@@ -1,13 +1,8 @@
 """Where CI runs the orchestration fixture (#1719).
 
-The fixture's tests (``tests/orchestration/``) skip themselves without
-``DEX_TEST_ORCHESTRATION``. They run in ci.yml, with the rest of the suite, on
-every pull request and every Python: the variable is set on the test step,
-``[all]`` brings Dagster, and ``tests/ci_groups.py`` cuts them into their own
-groups so no job passes the five-minute budget. A separate workflow ran them
-before, path-filtered, which is why the release workflow had to run them again;
-both are gone. Each guarantee is a pair: the arrangement that breaks it, which
-the check must catch, and the one that holds it.
+CI collects the same fixture on every PR. Only the hostile-channel group
+can skip execution for unrelated paths. On a tag the channel checks block
+publishing independently of any diff.
 """
 
 from __future__ import annotations
@@ -110,9 +105,51 @@ def test_a_fixture_file_nobody_placed_still_lands_in_the_fixtures_own_group():
     assert group_of("tests/test_brand_new.py") == _groups()["CATCH_ALL"]
 
 
-def test_no_workflow_runs_the_fixture_apart_or_gates_a_release_on_it():
-    assert not (WORKFLOWS / "orchestration.yml").exists()
-    for path in WORKFLOWS.glob("*.yml"):
-        assert "orchestration.yml" not in path.read_text(encoding="utf-8"), path
-    needs = _workflow(RELEASE)["jobs"]["publish"]["needs"]
-    assert "orchestration" not in ([needs] if isinstance(needs, str) else needs)
+def test_hostile_channel_selection():
+    ci = _workflow(CI)
+    producer = ci["jobs"]["test-groups"]
+    step = next(s for s in producer["steps"] if s.get("id") == "channels")
+    assert "scripts/orchestration_channels.py" in step["run"]
+    assert "--no-renames -z HEAD^1 HEAD" in step["run"]
+    assert "steps.channels.outputs.run" in producer["outputs"]["channels"]
+    assert (
+        "needs.test-groups.outputs.channels"
+        in _test_step(ci)["env"]["DEX_TEST_CHANNELS"]
+    )
+    relevant = runpy.run_path(str(ROOT / "scripts/orchestration_channels.py"))[
+        "relevant"
+    ]
+    for path in [
+        "dagster/reader.py",
+        "dagster/sensor.py",
+        "dagster/verify_checks.py",
+        "dagster/observation.py",
+        "maintain/dagster_runs.py",
+        "maintain/verify_codes.py",
+        "transform/classify.py",
+        "orchestration_schedule.py",
+        "results.py",
+    ]:
+        assert relevant("packages/dex-core/src/exmergo_dex_core/" + path)
+    assert all(relevant("packages/dex-core/" + path) for path in _fixture_files())
+    assert not relevant("packages/dex-core/src/exmergo_dex_core/mirror/example.py")
+    assert not relevant("README.md")
+
+
+def test_tag_always_runs_the_channel_checks_before_publish():
+    jobs = _workflow(RELEASE)["jobs"]
+    assert set(jobs["publish"]["needs"]) >= {
+        "verify-coupling",
+        "orchestration-channels",
+    }
+    job = jobs["orchestration-channels"]
+    assert "if" not in job and "continue-on-error" not in job
+    (step,) = [s for s in job["steps"] if "pytest" in s.get("run", "")]
+    assert "if" not in step and "continue-on-error" not in step
+    assert step["env"][VARIABLE] == step["env"]["DEX_TEST_CHANNELS"] == "1"
+    for name in [
+        "test_hostile_channels.py",
+        "test_a_reader_that_takes_event_messages_turns_the_canary_red",
+        "test_no_observation_carries_a_value_from_the_table",
+    ]:
+        assert name in step["run"]
