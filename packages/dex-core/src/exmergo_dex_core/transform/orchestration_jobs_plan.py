@@ -35,8 +35,11 @@ job the settings give now:
 A plan that does not derive the schedule leaves the file's job as it is. One
 that writes the schedule file itself (#1724) reports a job Dex wrote that the
 settings have since moved past as ``left_behind``, with a warning naming the
-settings; a plan that touches neither the dbt project nor the schedule file
-reads neither.
+settings. Where the settings give no job (a ``scheduled_checks_cron`` naming no
+day that exists), it is not refused for a setting it does not apply: Dex's job
+reads ``not_compared``, as written with no ``settings``, and the setting's error
+is a note (#1881). A plan that touches neither the dbt project nor the schedule
+file reads neither.
 
 **The splice** keeps every other byte of the file: no ``jobs`` key, ``jobs:
 []`` (as ``transform init`` writes it) and ``jobs: null`` each gain the block;

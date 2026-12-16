@@ -671,7 +671,10 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     last = end.astimezone(zone).date() + timedelta(days=1)
     day = first
     # The last instant yielded: the days are walked in order and each is
-    # sorted, so an instant at or before it has been yielded already.
+    # sorted, so an instant at or before it has been yielded already. This
+    # holds while every instant of one local day comes before the next day's,
+    # as it does wherever a change of the clocks starts or ends within a day
+    # or at midnight; a fold crossing midnight off the hour would break it.
     yielded: datetime | None = None
     while day <= last:
         if day.month in months and _day_matches(

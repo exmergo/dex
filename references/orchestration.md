@@ -1458,8 +1458,8 @@ exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job,
 since Dagster refuses a schedule on the 30th or 31st of February; one naming a
 day that exists with no tick in the coming year (`0 3 29 2 *`) is built and
 logged as never firing, which the load reads by whether the coming year
-holds a first tick, never by counting the year's ticks. A name Dagster refuses refuses the load, naming the
-job. The graph file records the split under `scheduled_checks`: each
+holds a first tick, never by counting the year's ticks. A name Dagster
+refuses refuses the load, naming the job. The graph file records the split under `scheduled_checks`: each
 held-out check and the jobs it is in, `unscheduled` (held out and reached by no
 job: a monitor carrying the marker alone, or anything a hand-edited `select`
 dropped), `not_checks`, per job its tests, what it left out, whether it
@@ -1499,11 +1499,11 @@ project nor the schedule file reads neither.
 
 `data.orchestration.jobs` lists each job with its `status` (`added`, `changed`,
 `unchanged`, `hand_edit_stands`, `hand_removal_stands`, `hand_added`,
-`left_behind`, `not_compared`), its next three ticks in its zone (in order, and each instant
-once: a repeated hour's two passes are read in time order, and two times
-the clocks skip, placed at the same instant after the gap, are one tick, as
-Dagster fires them), the most runs one day of the
-coming year holds (`runs_per_day`), the coming year's average
+`left_behind`, `not_compared`), its next three ticks in its zone (in order,
+and each instant once: a repeated hour's two passes are read in time order,
+and two times the clocks skip, placed at the same instant after the gap, are
+one tick, as Dagster fires them), the most runs one day of the coming year
+holds (`runs_per_day`), the coming year's average
 (`runs_per_day_average`) and `never_fires`, with a warning for a cron that
 never ticks in it. A `scheduled_checks_cron` naming no day that exists refuses
 a plan that derives the job from it, naming the setting; a plan whose payload

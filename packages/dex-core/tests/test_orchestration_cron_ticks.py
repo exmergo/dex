@@ -200,7 +200,9 @@ jobs:
 
 def _never_fires(monkeypatch, now: datetime) -> tuple[dict[str, bool], int]:
     """Each job's ``never_fires`` as the load reads it from ``now``, and how
-    many ticks the reading drew. A count of a year's ticks fails the test."""
+    many ticks the reading drew. A count of a year's ticks reads as many draws
+    as the year holds; ``runs_per_day`` or ``runs_in_year`` reached through
+    :mod:`~exmergo_dex_core.check_cadence` fails the test outright."""
 
     dg = pytest.importorskip("dagster")
     pytest.importorskip("dagster_dbt")
@@ -256,17 +258,17 @@ def test_a_job_whose_year_holds_its_day_is_said_to_fire(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("cron", "now", "fires"),
+    ("cron", "tz", "now", "fires"),
     [
-        pytest.param("0 3 29 2 *", NO_LEAP_DAY, False, id="leap-day-missing"),
-        pytest.param("0 3 29 2 *", LEAP_DAY, True, id="leap-day-held"),
-        pytest.param("0 3 31 2 *", LEAP_DAY, False, id="no-such-day"),
-        pytest.param("* * * * *", NO_LEAP_DAY, True, id="minutely"),
-        pytest.param("30 2 * * *", SPRING, True, id="skipped-time"),
+        pytest.param("0 3 29 2 *", "UTC", NO_LEAP_DAY, False, id="leap-day-missing"),
+        pytest.param("0 3 29 2 *", "UTC", LEAP_DAY, True, id="leap-day-held"),
+        pytest.param("0 3 31 2 *", "UTC", LEAP_DAY, False, id="no-such-day"),
+        pytest.param("* * * * *", "UTC", NO_LEAP_DAY, True, id="minutely"),
+        pytest.param("30 2 * * *", ROME, SPRING, True, id="skipped-time"),
     ],
 )
-def test_fires_answers_as_runs_per_day(cron, now, fires):
+def test_fires_answers_as_runs_per_day(cron, tz, now, fires):
     """``fires`` and the count it stands in for agree."""
 
-    assert cc.fires(cron, "UTC", now) is fires
-    assert (cc.runs_per_day(cron, "UTC", now) > 0) is fires
+    assert cc.fires(cron, tz, now) is fires
+    assert (cc.runs_per_day(cron, tz, now) > 0) is fires
