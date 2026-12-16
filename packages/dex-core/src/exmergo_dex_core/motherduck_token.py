@@ -101,8 +101,13 @@ def _payload(token: str) -> dict[str, Any] | None:
 def discover(
     environ: Mapping[str, str] | None = None,
     repo_root: str | Path | None = None,
+    *,
+    project_dir: str | Path | None = None,
 ) -> MotherDuckToken | None:
-    """The token Dex reads with: the environment first, then a dbt profile."""
+    """The token Dex reads with: the environment first, then a dbt profile.
+
+    ``project_dir`` is the configured ``dbt_project_dir`` pin, relative to
+    ``repo_root``; without it the project is discovered."""
 
     env = os.environ if environ is None else environ
     for name in TOKEN_VARIABLES:
@@ -111,30 +116,54 @@ def discover(
             return MotherDuckToken(value=value, source="environment", origin=name)
     if repo_root is None:
         return None
-    return _from_dbt_profiles(repo_root, env)
+    return _from_dbt_profiles(repo_root, env, project_dir)
+
+
+def project_profile_name(project_dir: str | Path) -> str | None:
+    """The profile ``dbt_project.yml`` names, defaulting to the project's name
+    as dbt does, or ``None`` where the file cannot be read."""
+
+    import yaml
+
+    try:
+        raw = yaml.safe_load(
+            (Path(project_dir) / "dbt_project.yml").read_text(encoding="utf-8")
+        )
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    name = raw.get("profile") or raw.get("name")
+    return name if isinstance(name, str) and name else None
 
 
 def _from_dbt_profiles(
-    repo_root: str | Path, env: Mapping[str, str]
+    repo_root: str | Path,
+    env: Mapping[str, str],
+    pinned: str | Path | None = None,
 ) -> MotherDuckToken | None:
-    """Best-effort: a token an ``md:`` output of the discovered dbt project's
-    profile carries. Any failure means "not found"."""
+    """Best-effort: a token an ``md:`` output of the dbt project's own profile
+    carries (the one ``dbt_project.yml`` names, as dbt reads it). Any failure
+    means "not found"."""
 
     import yaml
 
     try:
         from .dbt_project import PROFILES_FILE, find_project, profiles_dir
 
-        project_dir = find_project(repo_root)
+        project_dir = (
+            Path(repo_root) / pinned if pinned is not None else find_project(repo_root)
+        )
         profiles_path = profiles_dir(project_dir) / PROFILES_FILE
         profiles = yaml.safe_load(profiles_path.read_text(encoding="utf-8")) or {}
     except Exception:
         return None
     if not isinstance(profiles, dict):
         return None
-    for profile in profiles.values():
-        if not isinstance(profile, dict):
-            continue
+    name = project_profile_name(project_dir)
+    if name is None or not isinstance(profiles.get(name), dict):
+        return None
+    for profile in [profiles[name]]:
         outputs = profile.get("outputs") or {}
         if not isinstance(outputs, dict):
             continue
@@ -183,7 +212,12 @@ def build_token(
     target: str = "dev",
 ) -> MotherDuckToken | None:
     """The token dbt builds with: the output's own, else the one the extension
-    reads from the environment."""
+    reads from the environment.
+
+    An output that declares a token is the only answer: dbt renders that
+    setting and nothing else, so a ``motherduck_token`` set where the profile
+    reads ``MOTHERDUCK_TOKEN`` (a case-sensitive environment) is no token for
+    the build, however Dex's own reads would find it."""
 
     from .dbt_project import PROFILES_FILE
 
@@ -195,4 +229,22 @@ def build_token(
             source="dbt_profile",
             origin=f"{PROFILES_FILE} output '{target}'",
         )
+    if declared_token_variable(output) is not None:
+        return None
     return discover(env)
+
+
+def declared_token_variable(output: Any) -> str | None:
+    """The environment variable an output's ``settings.motherduck_token``
+    reads with ``env_var``, or ``None`` where it declares no such reference."""
+
+    from .connect import _ENV_VAR_TEMPLATE
+
+    if not isinstance(output, dict):
+        return None
+    settings = output.get("settings")
+    raw = settings.get("motherduck_token") if isinstance(settings, dict) else None
+    if raw is None:
+        return None
+    match = _ENV_VAR_TEMPLATE.fullmatch(str(raw).strip())
+    return match.group(1) if match else None

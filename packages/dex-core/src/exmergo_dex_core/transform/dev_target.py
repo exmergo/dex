@@ -243,7 +243,16 @@ def target_output(project: Path, target: str) -> dict:
         profiles = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception:
         return {}
-    for profile in profiles.values():
+    if not isinstance(profiles, dict):
+        return {}
+    from ..motherduck_token import project_profile_name
+
+    # The project's own profile, as dbt reads it; another profile's output of
+    # the same name answers only where the project names none Dex can read.
+    name = project_profile_name(project)
+    own = profiles.get(name) if name is not None else None
+    candidates = [own] if isinstance(own, dict) else list(profiles.values())
+    for profile in candidates:
         if not isinstance(profile, dict):
             continue
         output = (profile.get("outputs") or {}).get(target)
@@ -481,16 +490,21 @@ def _assert_build_token(
 
     from ..connect import MotherDuckTokenMissingError
     from ..motherduck_pricing import TOKEN_VARIABLES
-    from ..motherduck_token import build_token
+    from ..motherduck_token import build_token, declared_token_variable
 
-    token = build_token(target_output(project, target), env, target=target)
+    output = target_output(project, target)
+    token = build_token(output, env, target=target)
     if token is None:
+        variable = declared_token_variable(output)
+        wanted = (
+            f"{variable}, which the output reads with env_var"
+            if variable is not None
+            else f"{' or '.join(TOKEN_VARIABLES)}"
+        )
         raise MotherDuckTokenMissingError(
-            f"no MotherDuck token for dbt's '{target}' output: set "
-            f"{' or '.join(TOKEN_VARIABLES)} (a read/write token), which the "
-            "profile transform init renders reads with env_var. Dex never "
-            "starts dbt without one, because the extension would start an "
-            "interactive browser login instead"
+            f"no MotherDuck token for dbt's '{target}' output: set {wanted} "
+            "(a read/write token). Dex never starts dbt without one, because "
+            "the extension would start an interactive browser login instead"
         )
     if writes and token.kind == "read_scaling":
         raise DevTargetError(
@@ -1010,6 +1024,17 @@ def _motherduck_namespace(
     dev = md.dev or "dbt_dev"
     opened, note = open_probe("motherduck")
     if opened is None:
+        if note and "MotherDuckConnectionError" in note:
+            # MotherDuck refused the database itself, with the token dbt builds
+            # with too: dbt would fail the same way, after it started.
+            raise DevTargetError(
+                f"could not open MotherDuck database '{md.database}' with the "
+                "token Dex found. dbt creates the dev schema but never the "
+                f"database, so create MotherDuck database {md.database} "
+                f"(CREATE DATABASE {md.database}) or point motherduck.database, "
+                "and the "
+                "profile's path, at one the token can read"
+            )
         return [note] if note else []
     adapter: Any = opened
     try:

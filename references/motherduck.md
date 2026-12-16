@@ -286,6 +286,20 @@ statement, which names the profile and the target), then stops dbt and every
 process under it. The build is refused, naming what it ran and what happened on
 MotherDuck; models it finished stay built.
 
+- **Threads.** With `threads` above one, dbt runs models at once and each is
+  billed for its own time, so each thread gets its share of the clock and
+  their sum stays inside the budget.
+- **Through Dagster.** A build that runs through the Dex Dagster component is
+  held to the same deadline, with the same interrupt, under Dagster's own
+  watchdog.
+- **The query comment.** The interrupt finds dbt's statements by the comment
+  dbt puts at their start, so a `dbt_project.yml` that changes it
+  (`query-comment` with a comment of its own, none, or `append: true`) is
+  refused before dbt starts. `append: false` and `job-label` are fine.
+- **One build per dev schema.** Two builds of the same profile and target
+  write the same dev schema, so they would collide there before the interrupt
+  could tell their statements apart.
+
 Checked live on a `pulse` instance (2026-12): stopping dbt alone left its
 statement running on MotherDuck for about 20 seconds, until MotherDuck noticed
 the disconnect, billing all of it. With the interrupt first, the statement was
@@ -293,10 +307,13 @@ gone 0.1 seconds after the stop.
 
 **What it settles at.** A finished build settles from the execution time dbt
 reports for each node, floored at one CU-second per node on `pulse`, plus the
-cooldown line on a wall-clock size. A stopped build settles at the time dbt ran
-plus any time a statement lingered after the stop. The 15-second budget in the
-live check included dbt's own start-up, during which nothing runs on
-MotherDuck, so a stopped build settles at or above what MotherDuck billed.
+cooldown line on a wall-clock size. A stopped build settles at the larger of
+the time each thread ran and the models dbt reported finished (each floored at
+one CU-second on `pulse`) plus the one still running, and adds any time a
+statement lingered after the stop. The 15-second budget in the live check
+included dbt's own start-up, during which nothing runs on MotherDuck.
+
+Verification after a build (`--verify`) gets only what dbt left of the budget.
 
 Generated tests (`declarations.render_tests`) are priced per production run
 against the token's database, as on every connector.

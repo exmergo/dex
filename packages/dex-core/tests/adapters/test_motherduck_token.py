@@ -125,3 +125,68 @@ def test_a_local_output_carries_no_token(tmp_path):
     )
     assert discover({}, tmp_path) is None
     assert discover({}, None) is None
+
+
+def test_only_the_project_s_own_profile_is_read(tmp_path):
+    import yaml
+
+    project = _project(
+        tmp_path,
+        {"type": "duckdb", "path": "md:db", "settings": {"motherduck_token": "mine"}},
+    )
+    profiles = {
+        "other": {
+            "target": "dev",
+            "outputs": {
+                "dev": {
+                    "type": "duckdb",
+                    "path": "md:elsewhere",
+                    "settings": {"motherduck_token": "theirs"},
+                }
+            },
+        },
+        **yaml.safe_load((project / "profiles.yml").read_text(encoding="utf-8")),
+    }
+    (project / "profiles.yml").write_text(yaml.safe_dump(profiles), encoding="utf-8")
+
+    token = discover({}, tmp_path)
+
+    assert token is not None and token.value == "mine"
+
+
+def test_the_dbt_project_dir_pin_settles_two_projects(tmp_path):
+    _project(
+        tmp_path,
+        {"type": "duckdb", "path": "md:db", "settings": {"motherduck_token": "p"}},
+    )
+    second = tmp_path / "second"
+    second.mkdir()
+    (second / "dbt_project.yml").write_text("name: second\n", encoding="utf-8")
+
+    assert discover({}, tmp_path) is None
+    token = discover({}, tmp_path, project_dir="analytics")
+    assert token is not None and token.value == "p"
+
+
+def test_a_build_reads_only_the_variable_its_profile_names():
+    """On a case-sensitive host, `motherduck_token` alone is no token for an
+    output that reads `MOTHERDUCK_TOKEN`: dbt would fail to render it."""
+
+    output = {
+        "type": "duckdb",
+        "path": "md:db",
+        "settings": {"motherduck_token": "{{ env_var('MOTHERDUCK_TOKEN') }}"},
+    }
+
+    assert motherduck_token.build_token(output, {"motherduck_token": "x"}) is None
+    assert motherduck_token.declared_token_variable(output) == "MOTHERDUCK_TOKEN"
+    found = motherduck_token.build_token(output, {"MOTHERDUCK_TOKEN": "x"})
+    assert found is not None and found.value == "x"
+
+
+def test_an_output_declaring_no_token_falls_back_to_the_environment():
+    output = {"type": "duckdb", "path": "md:db"}
+
+    found = motherduck_token.build_token(output, {"motherduck_token": "x"})
+
+    assert found is not None and found.origin == "motherduck_token"

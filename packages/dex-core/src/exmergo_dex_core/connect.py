@@ -655,7 +655,12 @@ class MotherDuckTokenMissingError(PrerequisiteError):
     extension would otherwise start an interactive browser login."""
 
 
-def require_motherduck_token(environ=None, repo_root: str | Path | None = None):
+def require_motherduck_token(
+    environ=None,
+    repo_root: str | Path | None = None,
+    *,
+    project_dir: str | Path | None = None,
+):
     """The token Dex reads with, or a refusal before anything opens ``md:``.
 
     The environment first, then, given ``repo_root``, a dbt profile output on
@@ -666,7 +671,7 @@ def require_motherduck_token(environ=None, repo_root: str | Path | None = None):
     from .motherduck_pricing import TOKEN_VARIABLES
     from .motherduck_token import discover
 
-    token = discover(environ, repo_root)
+    token = discover(environ, repo_root, project_dir=project_dir)
     if token is None:
         where = (
             ", or a dbt profile output on md: that carries motherduck_token"
@@ -799,7 +804,9 @@ def _open_motherduck(
             "connector: motherduck needs a motherduck block in .dex/config.yml "
             "naming the database: motherduck: {database: <name>, schemas: [main]}"
         )
-    token = require_motherduck_token(repo_root=repo_root)
+    token = require_motherduck_token(
+        repo_root=repo_root, project_dir=config.dbt_project_dir
+    )
     target = narrow_target(
         target, "motherduck", motherduck_scopes(target, scope_override)
     )

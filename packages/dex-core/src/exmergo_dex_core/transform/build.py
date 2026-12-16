@@ -115,11 +115,50 @@ class DbtStoppedAtBudgetError(DbtRunError):
     (#1817). ``seconds`` is how long it ran, on the wall clock: what the
     connector settles the stopped run at, since no artifact says more."""
 
-    def __init__(self, message: str, *, seconds: float, stop: Any = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        seconds: float,
+        stop: Any = None,
+        finished: Sequence[float] = (),
+    ) -> None:
         super().__init__(message)
         self.seconds = seconds
         #: What the connector's ``on_deadline`` hook reported, where it has one.
         self.stop = stop
+        #: The execution time of each node dbt reported finished before it was
+        #: stopped, read from its output: a stopped run writes no run results.
+        self.finished = tuple(finished)
+
+
+#: The dbt log events that report one finished node with its execution time.
+_NODE_RESULT_EVENTS = frozenset(
+    {"LogModelResult", "LogTestResult", "LogSeedResult", "LogSnapshotResult"}
+)
+
+
+def finished_execution_times(stdout: str | None) -> list[float]:
+    """The execution time of each node a ``--log-format json`` dbt output
+    reports finished, in the order it printed them. Lines that are not such an
+    event are skipped, so a run cut off mid-line still reads."""
+
+    times: list[float] = []
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        info, data = event.get("info"), event.get("data")
+        if not isinstance(info, dict) or not isinstance(data, dict):
+            continue
+        if info.get("name") not in _NODE_RESULT_EVENTS:
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            times.append(float(data.get("execution_time") or 0.0))
+    return times
 
 
 def assert_dev_target(
@@ -2905,13 +2944,14 @@ def watched_runner(
 
     deadline = time.monotonic() + budget_seconds
 
-    def stopped(stop: Any = None) -> DbtStoppedAtBudgetError:
+    def stopped(stop: Any = None, out: str | None = None) -> DbtStoppedAtBudgetError:
         return DbtStoppedAtBudgetError(
             f"dbt ran for {budget_seconds:g}s, all the confirmed budget left for "
             "it, and Dex stopped it. Nothing on the warehouse caps a statement "
             "this dbt adapter runs, so stopping dbt is the cap",
             seconds=budget_seconds,
             stop=stop,
+            finished=finished_execution_times(out),
         )
 
     def run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -2939,13 +2979,20 @@ def watched_runner(
             stdout, stderr = process.communicate(timeout=remaining)
         except subprocess.TimeoutExpired:
             stop = None
-            if on_deadline is not None:
-                with contextlib.suppress(Exception):
-                    stop = on_deadline()
-            _stop_tree(process)
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
-                process.communicate(timeout=30)
-            raise stopped(stop) from None
+            out: str | None = None
+            try:
+                if on_deadline is not None:
+                    with contextlib.suppress(Exception):
+                        stop = on_deadline()
+            finally:
+                # Even a Ctrl-C while the hook waits on the warehouse ends dbt:
+                # it runs in its own process group, out of the terminal's reach.
+                _stop_tree(process)
+                with contextlib.suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError
+                ):
+                    out, _ = process.communicate(timeout=30)
+            raise stopped(stop, out) from None
         except BaseException:
             _stop_tree(process)
             raise

@@ -382,3 +382,113 @@ def test_an_adapter_that_cannot_stop_a_statement_gets_no_hook(tmp_path: Path):
     (tmp_path / "dbt_project.yml").write_text("name: shop\n", encoding="utf-8")
 
     assert commands._deadline_hook(SimpleNamespace(), tmp_path, "dev") is None
+
+
+def test_an_interrupt_inside_the_hook_still_stops_dbt(tmp_path: Path):
+    marker = tmp_path / "late"
+    code = f"import time, pathlib; time.sleep(4); pathlib.Path({str(marker)!r}).touch()"
+
+    def hook():
+        raise KeyboardInterrupt
+
+    run = watched_runner(1.0, tmp_path, on_deadline=hook)
+
+    with pytest.raises(KeyboardInterrupt):
+        run(_python(code))
+
+    time.sleep(5)
+    assert not marker.exists()
+
+
+def test_what_dbt_ran_caps_the_verification_after_it():
+    """dbt's seconds are ledgered outside the gate, so a --verify phase after
+    a 10-second build of a 15-second budget gets 5 seconds, not 15."""
+
+    gate = _gate(ceiling=15.0)
+    gate.preflight_command(1.0)
+    adapter = SimpleNamespace(cost_gate=gate, warehouse_uptime=None)
+    watched = commands._watched_budget("motherduck", adapter, 15.0)
+
+    watched = commands._spent_watched(
+        adapter, watched, {"nodes": [{"execution_time": 10.0}]}
+    )
+    commands._release_watched(adapter, watched)
+
+    assert gate.statement_cap(unit="compute-second") == 5
+    assert gate.billed == 0.0  # dbt's own ledger row is the record
+
+
+def test_each_thread_gets_its_share_of_the_clock(tmp_path: Path):
+    (tmp_path / "dbt_project.yml").write_text("name: p\nprofile: p\n", "utf-8")
+    (tmp_path / "profiles.yml").write_text(
+        "p:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+        "      threads: 3\n",
+        "utf-8",
+    )
+
+    shared = commands._per_thread(commands.WatchedBudget(15.0, 4.0), tmp_path, "dev")
+
+    assert (shared.seconds, shared.threads, shared.headroom) == (5.0, 3, 4.0)
+
+
+def test_one_thread_keeps_the_whole_clock(tmp_path: Path):
+    (tmp_path / "dbt_project.yml").write_text("name: p\nprofile: p\n", "utf-8")
+
+    shared = commands._per_thread(commands.WatchedBudget(15.0), tmp_path, "dev")
+
+    assert (shared.seconds, shared.threads) == (15.0, 1)
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "query-comment: 'run by {{ target.name }}'",
+        "query-comment: {comment: custom, append: false}",
+        "query-comment: {append: true}",
+        "query-comment: null",
+    ],
+)
+def test_a_query_comment_that_hides_dbt_s_statements_is_refused(
+    tmp_path: Path, setting: str
+):
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    (tmp_path / "dbt_project.yml").write_text(
+        f"name: shop\nprofile: analytics\n{setting}\n", encoding="utf-8"
+    )
+    adapter = SimpleNamespace(stop_dbt_statements=lambda p, t: None)
+
+    with pytest.raises(DevTargetError, match="query-comment"):
+        commands._deadline_hook(adapter, tmp_path, "dev")
+
+
+def test_a_query_comment_keeping_the_default_prefix_is_fine(tmp_path: Path):
+    (tmp_path / "dbt_project.yml").write_text(
+        "name: shop\nquery-comment: {append: false, job-label: true}\n",
+        encoding="utf-8",
+    )
+    adapter = SimpleNamespace(stop_dbt_statements=lambda p, t: None)
+
+    assert commands._deadline_hook(adapter, tmp_path, "dev") is not None
+
+
+def test_a_stopped_run_s_output_names_the_nodes_it_finished():
+    lines = [
+        '{"info": {"name": "LogStartLine"}, "data": {}}',
+        '{"info": {"name": "LogModelResult"}, "data": {"execution_time": 0.3}}',
+        '{"info": {"name": "LogTestResult"}, "data": {"execution_time": 0.2}}',
+        '{"info": {"name": "LogModelResult"}, "data": {"execution_t',
+    ]
+
+    assert build_module.finished_execution_times("\n".join(lines)) == [0.3, 0.2]
+
+
+def test_the_stopped_run_carries_the_nodes_it_finished(tmp_path: Path):
+    event = '{"info": {"name": "LogModelResult"}, "data": {"execution_time": 0.4}}'
+    code = f"import time; print({event!r}, flush=True); time.sleep(30)"
+    run = watched_runner(1.5, tmp_path)
+
+    with pytest.raises(DbtStoppedAtBudgetError) as stopped:
+        run(_python(code))
+
+    assert stopped.value.finished == (0.4,)

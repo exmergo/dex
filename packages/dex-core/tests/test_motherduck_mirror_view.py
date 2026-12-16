@@ -563,3 +563,33 @@ def test_a_mirror_profile_never_replaces_newer_live_evidence(project, capsys):
     assert out["status"] == "ok", out["errors"]
     (after,) = json.loads(cache.read_text())["datasets"]
     assert after["profiled_at"] == before["profiled_at"]
+
+
+def _md_config():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(motherduck=SimpleNamespace(dev="dbt_dev", database="db"))
+
+
+def test_a_database_motherduck_refuses_is_a_refusal_before_dbt(tmp_path):
+    from exmergo_dex_core.transform import dev_target
+
+    def probe(connector):
+        return None, (
+            "could not preflight the dev database (MotherDuckConnectionError: "
+            "could not open MotherDuck database 'db' read-only); dbt will report"
+        )
+
+    with pytest.raises(dev_target.DevTargetError, match="CREATE DATABASE db"):
+        dev_target._motherduck_namespace(tmp_path, _md_config(), probe)
+
+
+def test_another_probe_failure_stays_a_note(tmp_path):
+    from exmergo_dex_core.transform import dev_target
+
+    def probe(connector):
+        return None, "could not preflight the dev database (ImportError: x)"
+
+    notes = dev_target._motherduck_namespace(tmp_path, _md_config(), probe)
+
+    assert notes == ["could not preflight the dev database (ImportError: x)"]

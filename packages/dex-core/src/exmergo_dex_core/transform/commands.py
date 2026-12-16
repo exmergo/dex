@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -7256,7 +7257,16 @@ def _build_project(
             unpriced=unpriced.as_dict() if unpriced.codes else None,
             unpriced_codes=unpriced_codes or None,
         )
+    # Before any headroom is booked: a project whose statements the stop
+    # could not find is refused here.
+    deadline_hook = _deadline_hook(adapter, project, target)
     watched = _watched_budget(connector, adapter, ceiling)
+    watched = _per_thread(watched, project, target)
+    if orchestrated is not None and watched.seconds is not None:
+        # A build through Dagster runs dbt under Dagster's own watchdog, which
+        # takes the budget's deadline and the warehouse stop the same way.
+        orchestrated.budget_seconds = watched.seconds
+        orchestrated.on_expire = deadline_hook
     try:
         summary, cost = run_build(
             checkout,
@@ -7285,10 +7295,13 @@ def _build_project(
                 orchestrated, connector, paradigm, ceiling, project
             ),
             budget_seconds=watched.seconds,
-            on_deadline=_deadline_hook(adapter, project, target),
+            on_deadline=deadline_hook,
         )
         logged_id = summary.pop("logged_invocation_id", None)
         _restore_selection(summary, select, run_select)
+        # What dbt ran stays counted against the budget, so a verification
+        # phase after it sizes its statements from what is left (#1817).
+        watched = _spent_watched(adapter, watched, summary)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
         verify = verify and not _interrupted(orchestrated)
@@ -7324,7 +7337,20 @@ def _build_project(
         _release_watched(adapter, watched)
         # A statement that ran on after the stop was billed too (#1817).
         lingered = getattr(exc.stop, "lingered", 0.0) or 0.0
-        ran = round(exc.seconds + lingered, 1)
+        # Every thread may have run to the deadline, each billed for its own;
+        # and where a minimum per statement bills short nodes above their time
+        # (pulse), the nodes dbt reported finished, each raised to it, plus the
+        # one still running when it stopped.
+        floored = _billed_execution_seconds(
+            {"nodes": [{"execution_time": t} for t in exc.finished]}, adapter
+        )
+        ran = round(
+            max(
+                (exc.seconds + lingered) * watched.threads,
+                floored + exc.seconds + lingered,
+            ),
+            1,
+        )
         stopped = (
             exc.stop.describe()
             if exc.stop is not None
@@ -7478,6 +7504,9 @@ class WatchedBudget(NamedTuple):
 
     seconds: float | None
     headroom: float = 0.0
+    #: dbt's threads, each held to ``seconds`` and each billed for its own
+    #: statement time.
+    threads: int = 1
 
 
 def _watched_budget(connector: str | None, adapter: Any, ceiling: Any) -> WatchedBudget:
@@ -7519,6 +7548,29 @@ def _watched_budget(connector: str | None, adapter: Any, ceiling: Any) -> Watche
     return WatchedBudget(float(cap) if cap is not None else None, headroom)
 
 
+def _per_thread(watched: WatchedBudget, project: Path, target: str) -> WatchedBudget:
+    """The wall-clock budget shared among dbt's threads (#1817). With
+    ``threads`` above one dbt runs nodes at once, each billed for its own
+    statement time, so the clock alone would let the summed bill exceed the
+    budget: each thread gets its share, and their sum stays inside it."""
+
+    if watched.seconds is None:
+        return watched
+    from ..connect import _profile_scalar
+    from .dev_target import target_output
+
+    raw = target_output(project, target).get("threads", 1)
+    try:
+        threads = max(int(str(_profile_scalar(raw, os.environ))), 1)
+    except (TypeError, ValueError):
+        # A count Dex cannot read: share the budget as dbt's largest common
+        # setting would, so an unread count never widens the cap.
+        threads = 8
+    if threads == 1:
+        return watched
+    return watched._replace(seconds=watched.seconds / threads, threads=threads)
+
+
 def _deadline_hook(
     adapter: Any, project: Path, target: str
 ) -> Callable[[], Any] | None:
@@ -7526,7 +7578,14 @@ def _deadline_hook(
     at the budget (#1817), for an adapter that can: ending the dbt process
     leaves a MotherDuck statement running until MotherDuck notices, billing it.
     The statements are found by the profile and target dbt's query comment
-    names; the profile is ``dbt_project.yml``'s, defaulting to its name."""
+    names; the profile is ``dbt_project.yml``'s, defaulting to its name.
+
+    A project that changes dbt's query comment (``query-comment``: a comment
+    of its own, none, or appended) would hide its statements from that lookup,
+    so its build is refused before dbt starts rather than left uncapped on the
+    warehouse."""
+
+    from .dev_target import DevTargetError
 
     stop = getattr(adapter, "stop_dbt_statements", None)
     if stop is None:
@@ -7537,10 +7596,48 @@ def _deadline_hook(
         return None
     if not isinstance(raw, dict):
         return None
+    if "query-comment" in raw and not _default_query_comment(raw["query-comment"]):
+        raise DevTargetError(
+            "dbt_project.yml sets query-comment, which changes the comment dbt "
+            "puts at the start of each statement. Dex finds a build's running "
+            "statements on MotherDuck by that comment, to stop them when the "
+            "confirmed budget runs out, so it cannot cap this build. Remove "
+            "query-comment, or keep only `append: false` and `job-label` under it"
+        )
     profile = raw.get("profile") or raw.get("name")
     if not isinstance(profile, str) or not profile:
         return None
     return lambda: stop(profile, target)
+
+
+def _default_query_comment(setting: Any) -> bool:
+    """Whether a ``query-comment`` setting keeps dbt's default comment at the
+    start of each statement, where the stop finds it (#1817)."""
+
+    if not isinstance(setting, dict):
+        return False
+    if set(setting) - {"append", "job-label", "job_label"}:
+        return False
+    return setting.get("append") in (None, False)
+
+
+def _spent_watched(
+    adapter: Any, watched: WatchedBudget, summary: dict
+) -> WatchedBudget:
+    """Keep what dbt billed of the headroom :func:`_watched_budget` booked
+    charged, and count it against every later statement's cap: dbt's spend is
+    ledgered outside the gate, so without this a ``--verify`` phase would size
+    its statements from the whole confirmed budget again. Returns the headroom
+    still to give back."""
+
+    if watched.seconds is None or adapter is None:
+        return watched
+    gate = command_args.cost_gate(adapter)
+    if gate is None:
+        return watched
+    spent = _billed_execution_seconds(summary, adapter)
+    gate.account_external(spent)
+    return watched._replace(headroom=max(watched.headroom - spent, 0.0))
 
 
 def _release_watched(adapter: Any, watched: WatchedBudget) -> None:

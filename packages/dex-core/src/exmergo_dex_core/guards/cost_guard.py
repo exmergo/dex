@@ -869,6 +869,9 @@ class CostGate:
         self.settlement_notes: list[str] = []
         self._estimated = 0.0
         self._billed = 0.0
+        # Spend this command made outside the gate, ledgered by its caller (a
+        # dbt run under a watchdog, #1817): it caps what follows, never reported.
+        self._external = 0.0
         self._command_estimate: float | None = None
         # What this gate has itself appended to the ledger, netted. Subtracted
         # from every live reading so `session_spent` keeps meaning what it meant
@@ -938,6 +941,15 @@ class CostGate:
         to book exactly what is left."""
 
         return self._estimated
+
+    def account_external(self, spent: float) -> None:
+        """Count spend this command made outside the gate, which its caller
+        ledgers itself, against every later statement's cap: a dbt build's
+        seconds, before its verification phase runs (#1817). Not a settlement:
+        nothing is appended and :attr:`billed` does not move, so the caller's
+        own ledger row is the only record of it."""
+
+        self._external += max(float(spent), 0.0)
 
     @property
     def billed(self) -> float:
@@ -1580,11 +1592,12 @@ class CostGate:
         """
 
         ceiling = self.effective_ceiling()
-        remaining = None if ceiling is None else ceiling - self._billed - reserve
+        spent = self._billed + self._external
+        remaining = None if ceiling is None else ceiling - spent - reserve
         if remaining is not None and remaining < 1:
             return 0
         if self._reserved:
-            booked = self._reserved - self._billed
+            booked = self._reserved - spent
             if reserve_in_booking:
                 booked -= reserve
             remaining = booked if remaining is None else min(remaining, booked)
