@@ -84,6 +84,7 @@ _EXPORTS = {
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
     "DagsterDependencyError": "dagster_dependency",
+    "DbtStoppedAtBudgetError": "transform.build",
     "DiagnoseCodesError": "maintain.diagnosis_codes",
     "Dataset": "cache",
     "DeclarationError": "transform.declarations",
@@ -280,6 +281,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .transform.artifact_runtime import IncompatibleArtifactsError
     from .transform.build import (
+        DbtStoppedAtBudgetError,
         MissingPackagesError,
         PlanDeclaresMissingPackagesError,
     )
@@ -340,6 +342,7 @@ __all__ = [
     "CubeTransportDependencyError",
     "DagsterDependencyError",
     "Dataset",
+    "DbtStoppedAtBudgetError",
     "DeclarationError",
     "DemoDependencyError",
     "DemoError",
