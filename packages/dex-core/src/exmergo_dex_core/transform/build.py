@@ -115,9 +115,11 @@ class DbtStoppedAtBudgetError(DbtRunError):
     (#1817). ``seconds`` is how long it ran, on the wall clock: what the
     connector settles the stopped run at, since no artifact says more."""
 
-    def __init__(self, message: str, *, seconds: float) -> None:
+    def __init__(self, message: str, *, seconds: float, stop: Any = None) -> None:
         super().__init__(message)
         self.seconds = seconds
+        #: What the connector's ``on_deadline`` hook reported, where it has one.
+        self.stop = stop
 
 
 def assert_dev_target(
@@ -179,6 +181,7 @@ def build(
     run_cwd: Path | None = None,
     seed_history_directory: Path | None = None,
     budget_seconds: float | None = None,
+    on_deadline: Callable[[], Any] | None = None,
 ) -> tuple[dict[str, Any], Cost]:
     """Run ``dbt build`` against a dev target, gated. Returns (summary, cost).
 
@@ -228,7 +231,8 @@ def build(
     ``budget_seconds`` is what is left of the confirmed budget for a connector
     whose dbt adapter Dex cannot hand a server-side cap (#1817): dbt is held to
     it on the wall clock and stopped there, raising
-    :class:`DbtStoppedAtBudgetError`. Ignored where ``runner`` is given.
+    :class:`DbtStoppedAtBudgetError`, after ``on_deadline`` has had its chance
+    to stop dbt's statement on the warehouse. Ignored where ``runner`` is given.
     """
 
     assert_dev_target(target, configured_target, prod=prod_target)
@@ -354,6 +358,7 @@ def build(
             min(timeout, budget_seconds),
             run_cwd or project,
             env=_build_env(connector, paradigm, ceiling),
+            on_deadline=on_deadline,
         )
         if budget_seconds is not None
         else _default_runner(
@@ -2876,7 +2881,11 @@ def _stop_tree(process: subprocess.Popen) -> None:
 
 
 def watched_runner(
-    budget_seconds: float, cwd: Path, env: dict[str, str] | None = None
+    budget_seconds: float,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    *,
+    on_deadline: Callable[[], Any] | None = None,
 ) -> Runner:
     """A runner that holds every dbt invocation it runs to one deadline,
     ``budget_seconds`` of wall clock from now, and stops dbt there (#1817).
@@ -2887,16 +2896,22 @@ def watched_runner(
     statement time, except where a minimum per statement makes many short
     statements bill more than they ran, which the settlement accounts for and
     the cap cannot. The deadline spans the invocations, so a seed reload
-    before the build draws on the same budget the build does."""
+    before the build draws on the same budget the build does.
+
+    ``on_deadline`` runs at the deadline while dbt is still alive, before it is
+    stopped: the connector's chance to stop dbt's statement on the warehouse,
+    which ending the client does not do (MotherDuck runs it on until it
+    notices the disconnect). What it returns rides on the error as ``stop``."""
 
     deadline = time.monotonic() + budget_seconds
 
-    def stopped() -> DbtStoppedAtBudgetError:
+    def stopped(stop: Any = None) -> DbtStoppedAtBudgetError:
         return DbtStoppedAtBudgetError(
             f"dbt ran for {budget_seconds:g}s, all the confirmed budget left for "
             "it, and Dex stopped it. Nothing on the warehouse caps a statement "
             "this dbt adapter runs, so stopping dbt is the cap",
             seconds=budget_seconds,
+            stop=stop,
         )
 
     def run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -2923,10 +2938,14 @@ def watched_runner(
         try:
             stdout, stderr = process.communicate(timeout=remaining)
         except subprocess.TimeoutExpired:
+            stop = None
+            if on_deadline is not None:
+                with contextlib.suppress(Exception):
+                    stop = on_deadline()
             _stop_tree(process)
             with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
                 process.communicate(timeout=30)
-            raise stopped() from None
+            raise stopped(stop) from None
         except BaseException:
             _stop_tree(process)
             raise

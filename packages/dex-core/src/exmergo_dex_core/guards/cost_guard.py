@@ -931,6 +931,15 @@ class CostGate:
         return self._reservation_id
 
     @property
+    def charged(self) -> float:
+        """What this command's statements have been charged so far, by
+        estimate, before any of them settled. A caller booking headroom for
+        work the gate cannot see (a dbt run under a watchdog, #1817) reads it
+        to book exactly what is left."""
+
+        return self._estimated
+
+    @property
     def billed(self) -> float:
         """What this gate has actually charged: its statements, plus whatever
         :meth:`settle` booked for the command as a whole.

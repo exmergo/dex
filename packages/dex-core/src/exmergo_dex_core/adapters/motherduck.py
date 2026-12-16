@@ -32,6 +32,7 @@ because the extension's own text can quote a local path under ``$HOME``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import threading
 import time
@@ -75,6 +76,44 @@ _UNIT = "compute-second"
 #: what the statement ran for, and the rest is released.
 _STATEMENT_HEADROOM = 4.0
 _HEADROOM_STEPS = (_STATEMENT_HEADROOM, 3.0, 2.0, 1.5)
+
+
+@dataclasses.dataclass(frozen=True)
+class DbtStop:
+    """What interrupting a dbt run's statements on MotherDuck did (#1817)."""
+
+    found: int
+    interrupted: int
+    lingered: float
+    still_running: int = 0
+    error: str | None = None
+
+    @property
+    def confirmed(self) -> bool:
+        """Every statement found was stopped before the polling gave up."""
+
+        return self.error is None and self.still_running == 0
+
+    def describe(self) -> str:
+        if self.error is not None:
+            return (
+                "Dex could not list dbt's statements on MotherDuck "
+                f"({self.error}), so one may run on until MotherDuck notices the "
+                "disconnect, about twenty seconds when checked live"
+            )
+        if not self.found:
+            return "no dbt statement was running on MotherDuck when Dex stopped dbt"
+        if self.still_running:
+            return (
+                f"Dex interrupted dbt's statement on MotherDuck, and "
+                f"{self.still_running} was still running {self.lingered:.0f}s "
+                "later, so it may still be billing"
+            )
+        return (
+            f"Dex interrupted dbt's statement on MotherDuck "
+            "(md_interrupt_server_connection) before stopping dbt, and it was "
+            f"gone {self.lingered:.1f}s later"
+        )
 
 
 class _InstanceUptime:
@@ -814,6 +853,75 @@ class MotherDuckAdapter(DuckDBAdapter):
                 f"{self.target.database}; schemas: {', '.join(sorted(present))}"
             )
 
+    def stop_dbt_statements(
+        self, profile: str, target: str, *, wait_seconds: float = 60.0
+    ) -> DbtStop:
+        """Interrupt, on MotherDuck, the statements a dbt run of this
+        ``profile`` and ``target`` is running, before Dex stops the dbt process
+        at the budget (#1817).
+
+        Stopping dbt alone does not stop its statement: checked on a live
+        account (2026-12), a statement ran on for about twenty seconds after
+        its client died, until MotherDuck noticed the disconnect, billing all
+        of it. ``md_interrupt_server_connection`` stops one in under a second.
+        dbt's statements are found by the query comment dbt prefixes every one
+        with, which names the profile and the target; the listing shows only
+        this account's own connections. Then polls until each is gone, for at
+        most ``wait_seconds``, and reports how long any lingered: billed time
+        the settlement adds. Never raises: a stop that could not be confirmed
+        is reported as such."""
+
+        marker = '/* {"app": "dbt"%'
+        try:
+            # Fixed, engine-built statements over MotherDuck's own functions,
+            # on this adapter's connection rather than through the row-scan
+            # door: they read no table and bill no scan.
+            rows = self._conn.execute(
+                "SELECT DISTINCT client_connection_id FROM "
+                "md_active_server_connections() WHERE client_query LIKE ? "
+                "AND client_query LIKE ? AND client_query LIKE ?",
+                [
+                    marker,
+                    f'%"profile_name": "{profile}"%',
+                    f'%"target_name": "{target}"%',
+                ],
+            ).fetchall()
+        except Exception as exc:
+            return DbtStop(
+                found=0, interrupted=0, lingered=0.0, error=type(exc).__name__
+            )
+        ids = [row[0] for row in rows]
+        interrupted = 0
+        for connection_id in ids:
+            with contextlib.suppress(Exception):
+                (done,) = self._conn.execute(
+                    "SELECT md_interrupt_server_connection(?)", [connection_id]
+                ).fetchone()
+                interrupted += bool(done)
+        started = time.monotonic()
+        remaining = list(ids)
+        while remaining and time.monotonic() - started < wait_seconds:
+            try:
+                active = {
+                    row[0]
+                    for row in self._conn.execute(
+                        "SELECT client_connection_id FROM "
+                        "md_active_server_connections() WHERE client_query IS NOT NULL"
+                    ).fetchall()
+                }
+            except Exception:
+                break
+            remaining = [cid for cid in remaining if cid in active]
+            if remaining:
+                time.sleep(0.5)
+        lingered = time.monotonic() - started if ids else 0.0
+        return DbtStop(
+            found=len(ids),
+            interrupted=interrupted,
+            lingered=lingered,
+            still_running=len(remaining),
+        )
+
     def dev_schema_exists(self, schema: str) -> bool:
         """Whether ``schema`` exists in the configured database, for the dev
         target's preflight (#1819). Free: synced catalog metadata.
@@ -968,7 +1076,8 @@ class MotherDuckAdapter(DuckDBAdapter):
         notes = [
             "priced from each table's compressed storage bytes over a scan rate "
             "set high on purpose; when the confirmed budget runs out, Dex "
-            "interrupts its own statement on MotherDuck, and stops dbt in a build"
+            "interrupts its own statement on MotherDuck, and in a build interrupts "
+            "dbt's statement there before stopping dbt"
         ]
         uptime = self.warehouse_uptime
         if uptime is not None and uptime.pending() > 0:
