@@ -11,6 +11,7 @@ and `data.orchestration.job_reach`), and the derived job's price counts them,
 priced after the code-location load in one call (`price.reached`,
 `by_test[].reached`). Where the plan cannot read them (`--no-parse`, an ejected
 location, no Dex component, a graph file not written, unreadable or built from
-another schedule), the derived job's price is no longer `complete`, and
-`price.reach.reason_code` says why. A plan whose job reaches nothing beyond its
-own checks prices it as before.
+another schedule, or a plan that stores nothing because every edit matches the
+tree), the derived job's price is no longer `complete`, and
+`price.reach.reason_code` says why. A plan that loads its code location and
+whose job reaches nothing beyond its own checks prices it as before.

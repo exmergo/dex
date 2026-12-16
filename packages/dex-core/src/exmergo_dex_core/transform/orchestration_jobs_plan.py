@@ -81,8 +81,10 @@ on the busiest day (``per_day.estimate``) and times the coming year's average
 (:func:`price_jobs`), since only the component's graph file records what else
 the job reaches; where that was not read (``--no-parse``, an ejected location,
 no Dex component, a graph file not written, unreadable, built from another
-schedule, or recording no reach), the price is not ``complete`` and
-``reach`` names why (``status: not_read``, ``reason_code``). Only the derived
+schedule, or recording no reach; no record for the derived job, or one whose
+selection dbt could not read; a plan that stores nothing, which loads
+nothing), the price is not ``complete`` and ``reach`` names why
+(``status: not_read``, ``reason_code``). Only the derived
 job is priced; a hand-added job's reached tests are named, not priced. A
 versioned model's tests are listed as dbt attaches
 them, one per version that has the test (a version's own tests, else the
@@ -176,10 +178,11 @@ class JobReach:
     """What else each job's ``dbt build`` runs beside its own checks, as the
     component recorded it in the graph file (#1887): per job name, each
     reached test's record (``unique_id``, ``name``, ``model``, ``reads``,
-    ``monitor``, ``ops``). ``jobs`` is ``None`` where it was not read, and
+    ``monitor``, ``ops``), or ``None`` for a job whose selection dbt could not
+    read. ``jobs`` is ``None`` where it was not read at all, and
     ``reason_code`` and ``why`` say why."""
 
-    jobs: Mapping[str, list[Mapping[str, Any]]] | None
+    jobs: Mapping[str, list[Mapping[str, Any]] | None] | None
     reason_code: str | None = None
     why: str | None = None
 
@@ -192,6 +195,29 @@ class JobReach:
 NOT_LOADED = JobReach.unread(
     "not_loaded", "the code location was not loaded as the plan leaves it"
 )
+#: The derived job's reach where the graph file was read and holds no reach
+#: for it: no record of its name, or one dbt could not read the selection of.
+JOB_NOT_RECORDED = JobReach.unread(
+    "job_not_recorded", "the component's graph file records no job of this name"
+)
+SELECTION_UNREAD = JobReach.unread(
+    "selection_unread",
+    "dbt could not read the selection the job's checks run by when the code "
+    "location loaded",
+)
+
+
+def _unread(reach: JobReach, name: str) -> JobReach | None:
+    """Why the reach of the job ``name`` is unknown, or ``None`` where it was
+    read (a job reaching nothing included)."""
+
+    if reach.jobs is None:
+        return reach
+    if name not in reach.jobs:
+        return JOB_NOT_RECORDED
+    if reach.jobs[name] is None:
+        return SELECTION_UNREAD
+    return None
 
 
 SINGULAR_TEST = "singular_test"
@@ -738,7 +764,7 @@ def price_jobs(engine: Any, report: Mapping[str, Any], reach: JobReach) -> list[
                     tests,
                     edits=edits,
                     reached=found,
-                    unread=None if reach.jobs is not None else reach,
+                    unread=_unread(reach, str(row.get("name"))),
                 )
             )
     return warnings

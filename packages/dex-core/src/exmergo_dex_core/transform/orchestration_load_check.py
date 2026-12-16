@@ -971,8 +971,10 @@ def reach_check(document: Mapping[str, Any]) -> LoadCheck:
     test of a model it reaches, so a test or a folder sharing a check's name
     runs in the job too. Named for every job here; the derived job's price
     counts them (:func:`.orchestration_jobs_plan.price_jobs`). A graph file
-    with no such record for a job reads ``no_reach_recorded``, and the reach
-    is then unread for the price."""
+    whose jobs are not a list, or a job record with no ``reached`` key, reads
+    ``no_reach_recorded``, and the reach is then unread for every job. A job
+    whose ``reached`` is ``null`` (dbt could not read the selection its checks
+    run by) is unread alone, listed under ``unread``."""
 
     from .orchestration_jobs_plan import JobReach
 
@@ -982,7 +984,9 @@ def reach_check(document: Mapping[str, Any]) -> LoadCheck:
         [j for j in jobs if isinstance(j, Mapping)] if isinstance(jobs, list) else None
     )
     if records is None or any(
-        not isinstance(j.get("name"), str) or not isinstance(j.get("reached"), list)
+        not isinstance(j.get("name"), str)
+        or "reached" not in j
+        or not isinstance(j["reached"], list | None)
         for j in records
     ):
         why = (
@@ -998,8 +1002,12 @@ def reach_check(document: Mapping[str, Any]) -> LoadCheck:
             },
             reach=JobReach.unread("no_reach_recorded", why),
         )
-    reach = {
-        str(j["name"]): [r for r in j["reached"] if isinstance(r, Mapping)]
+    reach: dict[str, list[Mapping[str, Any]] | None] = {
+        str(j["name"]): (
+            None
+            if j["reached"] is None
+            else [r for r in j["reached"] if isinstance(r, Mapping)]
+        )
         for j in records
     }
     named = [
@@ -1010,10 +1018,14 @@ def reach_check(document: Mapping[str, Any]) -> LoadCheck:
         for name, found in sorted(reach.items())
         if found
     ]
-    return LoadCheck(
-        report={"job_reach": {"status": "noted" if named else "clean", "jobs": named}},
-        reach=JobReach(jobs=reach),
-    )
+    report: dict[str, Any] = {
+        "status": "noted" if named else "clean",
+        "jobs": named,
+    }
+    unread = sorted(name for name, found in reach.items() if found is None)
+    if unread:
+        report["unread"] = unread
+    return LoadCheck(report={"job_reach": report}, reach=JobReach(jobs=reach))
 
 
 # --- where dbt's tag reading and the held-out rule disagree (#1886) ----------------

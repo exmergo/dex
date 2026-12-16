@@ -30,7 +30,7 @@ from exmergo_dex_core.check_cadence import SCHEDULED_CHECKS_JOB
 from exmergo_dex_core.transform import orchestration_jobs_plan as jp
 from exmergo_dex_core.transform import orchestration_load_check as olc
 
-from .schedule_helpers import ORCH, SCHEDULE, pin_clock, sql, yml
+from .schedule_helpers import ORCH, SCHEDULE, apply, pin_clock, sql, yml
 from .test_plan_load_check import _asset, _dg_project, _graph, _Load
 from .test_scheduled_checks_job import SCHEDULED_YML, _priced
 
@@ -44,14 +44,19 @@ TWIN = {
     "monitor": False,
     "ops": ["t"],
 }
+#: A hand-added job beside the derived one.
+AUDIT = "audit"
 #: The plan's edits: the held-out tests, and a model change that derives the
 #: schedule.
 EDITS = (yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n"))
 
 
-def _document(reached: dict[str, list[dict[str, Any]]] | None) -> dict[str, Any]:
+def _document(
+    reached: dict[str, list[dict[str, Any]] | None] | None,
+) -> dict[str, Any]:
     """The graph file the Dex component writes for the repository, recording
-    per job the other tests it runs; ``None`` records nothing for the jobs."""
+    per job the other tests it runs (``None`` for a job whose selection dbt
+    could not read); ``None`` records no ``scheduled_checks`` at all."""
 
     graph = _graph([_asset("stg_a", "model.t.stg_a", ["shop/orders"])])
     graph["scheduled_checks"] = {
@@ -59,7 +64,7 @@ def _document(reached: dict[str, list[dict[str, Any]]] | None) -> dict[str, Any]
         "unscheduled": [],
         "not_checks": [],
         "jobs": [
-            {"name": name, "reached": list(found)}
+            {"name": name, "reached": None if found is None else list(found)}
             for name, found in (reached or {}).items()
         ],
         "exclude": {"form": "tag", "items": ["tag:dex_scheduled", "tag:dex_monitor"]},
@@ -156,6 +161,10 @@ UNREAD = {
     "graph_not_written": (None, {}),
     # A graph file recording no reach.
     "no_reach_recorded": (_document(None), {}),
+    # A graph file recording jobs, but not the derived one.
+    "job_not_recorded": (_document({AUDIT: []}), {}),
+    # The derived job's selection dbt could not read at load.
+    "selection_unread": (_document({SCHEDULED_CHECKS_JOB: None}), {}),
 }
 
 
@@ -173,7 +182,14 @@ def test_a_reach_not_read_leaves_the_price_partial_naming_why(
     # Its own tests are still priced, and nothing is named as reached.
     assert price["tests"] == 2
     assert "reached" not in _job(result)
-    assert (result.orchestration.get("job_reach") or {}).get("status") == "not_checked"
+    reported = result.orchestration.get("job_reach") or {}
+    if reason == "selection_unread":
+        # The graph file was read: that job alone is unread.
+        assert reported.get("unread") == [SCHEDULED_CHECKS_JOB]
+    elif reason == "job_not_recorded":
+        assert reported.get("status") == "clean"
+    else:
+        assert reported.get("status") == "not_checked"
     assert any("its per-day price is partial" in w for w in result.warnings)
 
 
@@ -198,9 +214,27 @@ def test_a_location_with_no_dex_component_leaves_the_price_partial(
     assert price["per_run"]["complete"] is False
 
 
+def test_a_plan_that_stores_nothing_loads_nothing_and_says_its_price_is_partial(
+    tmp_path, monkeypatch
+):
+    """Every edit matches the tree, so no plan is stored and no code location
+    is loaded: the reach is not read, and the price says so (``not_loaded``).
+    The pair is the read case above, which loads."""
+
+    root, load = _root(tmp_path, monkeypatch, _document({SCHEDULED_CHECKS_JOB: [TWIN]}))
+    apply(root, _plan(root, *EDITS).plan_id)
+    loads = len(load.calls)
+    # The same edits again, now the tree and its derived schedule.
+    result = _plan(root, *EDITS)
+    assert not result.plan_id
+    assert len(load.calls) == loads
+    price = _job(result)["price"]
+    assert price.get("reach") == {"status": "not_read", "reason_code": "not_loaded"}
+    assert price["per_run"]["complete"] is False
+
+
 # --- every job the graph file records is named; the derived one alone priced (D10) --
 
-AUDIT = "audit"
 AUDIT_JOB = (
     f'  - name: {AUDIT}\n    cron: "0 4 * * *"\n    tz: UTC\n    select: "tag:audit"\n'
 )
@@ -327,6 +361,19 @@ def test_a_reached_test_reading_no_relation_or_a_monitor_is_unknown(monkeypatch)
     jp.price_jobs(object(), report, jp.JobReach(jobs={SCHEDULED_CHECKS_JOB: [TWIN]}))
     by = {t["test"]: t["cost"] for t in report["jobs"][0]["price"]["by_test"]}
     assert by["twin_audit"] == {"status": "estimated", "estimate": 10.0}
+
+
+def test_a_job_whose_selection_dbt_could_not_read_is_unread_alone():
+    checked = olc.reach_check(_document({SCHEDULED_CHECKS_JOB: None, AUDIT: [TWIN]}))
+    assert checked.report["job_reach"] == {
+        "status": "noted",
+        "jobs": [{"name": AUDIT, "tests": [TWIN["unique_id"]]}],
+        "unread": [SCHEDULED_CHECKS_JOB],
+    }
+    assert checked.reach.jobs == {SCHEDULED_CHECKS_JOB: None, AUDIT: [TWIN]}
+    # The pair: the same job recorded as reaching nothing is read.
+    clean = olc.reach_check(_document({SCHEDULED_CHECKS_JOB: [], AUDIT: [TWIN]}))
+    assert "unread" not in clean.report["job_reach"]
 
 
 def test_a_graph_file_missing_one_jobs_record_is_not_checked_never_clean():

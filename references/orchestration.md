@@ -883,9 +883,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 `skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
 `not_checked`, with its `reason_code`, `counts` and `limits`),
 `graph_disagreements`, `job_reach` (`status`: `clean`, `noted` with the
-`jobs` reaching other tests, each `name` and its `tests`, or `not_checked` with
-its `reason_code`: the comparison's above, `no_parse`, or
-`no_reach_recorded` where a job's record lacks `reached`), and
+`jobs` reaching other tests, each `name` and its `tests`, and `unread`, the
+jobs whose selection dbt could not read at load; or `not_checked` with its
+`reason_code`: the comparison's above, `no_parse`, or `no_reach_recorded`
+where the graph file's jobs are not a list or a job's record has no
+`reached`), and
 `held_out_check` (`status`: `clean`, `noted` or
 `not_checked`, with its `reason_code`; checked, the `exclude` form, the
 noted `cases`, each `unique_id` and `kind`, and `before`: `compared`,
@@ -1563,7 +1565,12 @@ them. Where they were not read (`--no-parse`, an ejected location, no Dex
 component, a graph file not written, unreadable, built from another schedule
 file or text, or recording no reach), the price counts the job's own tests
 alone and is not complete, with `price.reach` (`status: not_read`,
-`reason_code` as `job_reach` gives it) and a warning. A hand-added job's
+`reason_code` as `job_reach` gives it) and a warning. So it is too where the
+graph file was read and holds no reach for the derived job
+(`job_not_recorded`, no job of its name; `selection_unread`, dbt could not
+read the selection its checks run by when the location loaded), and for a
+plan that stores nothing because every edit matches the tree, which loads no
+code location (`not_loaded`). A hand-added job's
 reached tests are named and not priced. Each is `complete` only where every
 test in the job is priced and what else it reaches was read, with
 `by_test` saying why one is not; a test reading another relation its arguments
