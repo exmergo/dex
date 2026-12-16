@@ -294,6 +294,7 @@ def derive_schedule(
             job_rows,
             post_change_files(view, edits),
             now=settings.now,
+            edits=edits,
         )
     )
     return ScheduleOutcome(
