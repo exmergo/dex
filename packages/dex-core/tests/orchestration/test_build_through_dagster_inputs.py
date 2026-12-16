@@ -65,7 +65,7 @@ PROBE_ENTRY = (
 #: "set" or "unset", never a value.
 PROBE_SQL = """\
 select
-  '{{ "set" if env_var("MOTHERDUCK_TOKEN", "") else "unset" }}' as motherduck,
+  '{{ "set" if env_var("DEX_TEST_MOTHERDUCK_TOKEN", "") else "unset" }}' as motherduck,
   '{{ "set" if env_var("GITHUB_TOKEN", "") else "unset" }}' as github,
   '{{ "set" if env_var("DEX_PROBE_VISIBLE", "") else "unset" }}' as visible
 """
@@ -158,7 +158,7 @@ def receivers(built, tmp_path_factory):
     }
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("DAGSTER_HOME", str(home))
-        patch.setenv("MOTHERDUCK_TOKEN", "planted")
+        patch.setenv("DEX_TEST_MOTHERDUCK_TOKEN", "planted")
         patch.setenv("GITHUB_TOKEN", "planted")
         patch.setenv("DEX_PROBE_VISIBLE", "planted")
         result = build(

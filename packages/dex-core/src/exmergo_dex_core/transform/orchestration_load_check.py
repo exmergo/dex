@@ -532,7 +532,7 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
 
     from .build import _CHILD_ENV_WITHHELD
 
-    # Matched without case, so `motherduck_token` goes with `MOTHERDUCK_TOKEN`.
+    # Matched without case, as Windows reads environment names.
     withheld = {name.upper() for name in _CHILD_ENV_WITHHELD}
     dropped = {*PINNED_VARIABLES, *DBT_PATH_VARIABLES, *withheld}
     env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}

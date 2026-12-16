@@ -17,7 +17,7 @@ import yaml
 
 from .. import command_args
 from ..adapters import get_dialect
-from ..dbt_project import DbtProjectError, profiles_dir
+from ..dbt_project import DbtProjectError, is_motherduck_path, profiles_dir
 from ..envelope import EstimateQuality
 from ..guards.cost_guard import ConfirmationRequiredError
 from .build import _child_environ, _collect_messages, assert_dev_target, shadow_project
@@ -388,6 +388,8 @@ def compile_models(
                             output.get("type") == "duckdb"
                             and isinstance(path, str)
                             and path != ":memory:"
+                            # A MotherDuck database is no file to resolve.
+                            and not is_motherduck_path(path)
                         ):
                             output["path"] = str(
                                 (project / Path(path).expanduser()).resolve()

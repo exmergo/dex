@@ -325,13 +325,19 @@ def test_jwts_are_redacted_anywhere_in_a_message():
     assert token not in redact(f"md:db?motherduck_token={token}")
 
 
-def test_dbt_children_never_inherit_a_motherduck_token(monkeypatch):
+def test_dbt_children_get_the_motherduck_token_and_never_the_test_suites(
+    monkeypatch,
+):
+    """dbt builds on MotherDuck (#1816), so its child reads the token the
+    profile names with env_var; the suite's own token stays Dex's."""
+
     from exmergo_dex_core.transform.build import _child_environ
 
     monkeypatch.setenv("MOTHERDUCK_TOKEN", "a")
-    monkeypatch.setenv("motherduck_token", "b")
+    monkeypatch.setenv("DEX_TEST_MOTHERDUCK_TOKEN", "c")
     env = _child_environ()
-    assert "MOTHERDUCK_TOKEN" not in env and "motherduck_token" not in env
+    assert env["MOTHERDUCK_TOKEN"] == "a"  # noqa: S105
+    assert "DEX_TEST_MOTHERDUCK_TOKEN" not in env
 
 
 def test_a_scope_naming_no_schema_is_refused(tmp_path, warehouse, monkeypatch):

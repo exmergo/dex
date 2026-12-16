@@ -1843,18 +1843,20 @@ def test_a_taskkill_that_returns_kills_and_reaps_too(monkeypatch):
 # --- round 2: only a manifest this load wrote ---------------------------------------
 
 
-@pytest.mark.parametrize("spelling", ["MOTHERDUCK_TOKEN", "motherduck_token"])
-def test_a_motherduck_token_never_reaches_the_load_in_either_spelling(
-    tmp_path, monkeypatch, spelling
+def test_the_motherduck_token_reaches_the_load_and_the_suites_never_does(
+    tmp_path, monkeypatch
 ):
-    monkeypatch.setenv(spelling, "not-a-real-token")
-    monkeypatch.setenv("DEX_TEST_KEPT_CREDENTIAL", "kept")
+    """The profile `transform init` renders for MotherDuck reads the token with
+    env_var and no default (#1816), so dbt's parse in the load needs it."""
+
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", "not-a-real-token")
+    monkeypatch.setenv("DEX_TEST_MOTHERDUCK_TOKEN", "the-suites")
     seen = tmp_path / "seen.json"
     _stand_in(
         tmp_path,
         f"""
         import json, os
-        keys = [{spelling!r}, "DEX_TEST_KEPT_CREDENTIAL"]
+        keys = ["MOTHERDUCK_TOKEN", "DEX_TEST_MOTHERDUCK_TOKEN"]
         json.dump({{k: os.environ.get(k) for k in keys}}, open({str(seen)!r}, "w"))
         """,
         monkeypatch,
@@ -1863,9 +1865,8 @@ def test_a_motherduck_token_never_reaches_the_load_in_either_spelling(
     location.mkdir()
     assert olc.run_load(location, tmp_path / "s", timeout=60).returncode == 0
     env = json.loads(seen.read_text())
-    assert env[spelling] is None
-    # The control: a credential the dbt profile reads is kept.
-    assert env["DEX_TEST_KEPT_CREDENTIAL"] == "kept"
+    assert env["MOTHERDUCK_TOKEN"] == "not-a-real-token"  # noqa: S105
+    assert env["DEX_TEST_MOTHERDUCK_TOKEN"] is None
 
 
 STALE_MART_DISABLED = {

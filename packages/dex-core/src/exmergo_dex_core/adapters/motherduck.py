@@ -20,8 +20,8 @@ The cooldown a wall-clock instance bills after a command's last statement
 belongs to the command, not to a statement: :class:`_InstanceUptime` quotes it
 once in the handshake and settles it as a ledger line of its own.
 
-dbt never builds here. Builds run on the local mirror ``dex mirror`` writes
-(``connect.mirror_view``), so this adapter has no dev target to read.
+dbt builds on MotherDuck itself, into ``motherduck.dev`` (#1816), so a read
+of the dev target comes through this adapter like any other read.
 
 The token is never handled here beyond the presence check in ``connect.py``:
 the extension reads it from the environment itself. A connection error is
@@ -50,6 +50,7 @@ from .base import (
     QueryResult,
     ValueDomainSample,
     affordable_combinations,
+    dev_target_entries,
     is_blob_type,
     json_safe,
 )
@@ -201,6 +202,7 @@ class MotherDuckAdapter(DuckDBAdapter):
         self._precharged = False
         self._uptime: _InstanceUptime | None = None
         self._uptime_gate: Any = None
+        self._dev_target: tuple[str, ...] | None = None
         super().__init__(
             pricing.connection_string(target.database, running_version() or "unknown"),
             memory_limit=target.memory_limit,
@@ -655,7 +657,29 @@ class MotherDuckAdapter(DuckDBAdapter):
     # --- scope -------------------------------------------------------------
 
     def _schemas(self) -> list[str]:
-        return list(self.target.schemas)
+        """The committed schemas, plus the dev schema while a command reads it.
+        An empty allowlist reads every schema, the dev one included."""
+
+        committed = list(self.target.schemas)
+        if not committed or not self._dev_target:
+            return committed
+        known = {schema.lower() for schema in committed}
+        return [*committed, *(d for d in self._dev_target if d not in known)]
+
+    def read_dev_target(self, scope: str | Sequence[str] | None) -> None:
+        """Also read ``motherduck.dev``, the schema dbt builds into (#1816),
+        or stop reading it with ``None``.
+
+        Kept apart from ``target.schemas`` because it is not a source the user
+        committed: it is dex reading its own output for one command, and it may
+        not exist yet, which reads as empty. A change forgets what was listed,
+        since the scope that produced it has changed.
+        """
+
+        entries = dev_target_entries(scope, str.lower)
+        if entries != self._dev_target:
+            self._dev_target = entries
+            self._objects.clear()
 
     def in_scope(self, namespace: str) -> bool:
         parts = [part.lower() for part in namespace.strip().split(".") if part]
@@ -761,14 +785,14 @@ class MotherDuckAdapter(DuckDBAdapter):
         never read as an empty answer. A committed allowlist entry is the
         project's own, and may name an empty or future schema."""
 
-        if self.scope_origin != "--scope" or not self._schemas():
+        if self.scope_origin != "--scope" or not self.target.schemas:
             return
         rows = self._catalog(
             "SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?",
             [self.target.database],
         )
         present = {str(name).lower() for (name,) in rows}
-        missing = [s for s in self._schemas() if s.lower() not in present]
+        missing = [s for s in self.target.schemas if s.lower() not in present]
         if missing:
             from ..connect import ScopeError
 
@@ -776,6 +800,25 @@ class MotherDuckAdapter(DuckDBAdapter):
                 f"--scope {', '.join(missing)} names no schema of "
                 f"{self.target.database}; schemas: {', '.join(sorted(present))}"
             )
+
+    def dev_schema_exists(self, schema: str) -> bool:
+        """Whether ``schema`` exists in the configured database, for the dev
+        target's preflight (#1819). Free: synced catalog metadata.
+
+        A database the token cannot see is a refusal, never ``False``: dbt
+        creates a missing schema on its first build, but never a database.
+        """
+
+        rows = self._catalog(
+            "SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?",
+            [self.target.database],
+        )
+        if not rows:
+            raise MotherDuckConnectionError(
+                f"MotherDuck database '{self.target.database}' is not visible "
+                "to the token in MOTHERDUCK_TOKEN"
+            )
+        return schema.lower() in {str(name).lower() for (name,) in rows}
 
     def list_objects(self, *, include_views: bool = True) -> list[ObjectMeta]:
         self._check_scope_exists()
