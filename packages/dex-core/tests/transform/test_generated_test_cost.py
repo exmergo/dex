@@ -969,6 +969,52 @@ def test_a_versions_placement_the_plan_changes_is_not_priced_from_the_manifest(
             assert row["cost"]["status"] == "estimated", (label, row["cost"])
 
 
+def test_a_deleted_or_redefined_version_file_is_placed_by_its_version(tmp_path: Path):
+    """A version file the plan deletes is read as the version it built, and a
+    version moved to another file by ``defined_in`` builds from that file's
+    config(): each is named by the version's label, never left complete."""
+
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    view = _versioned(tmp_path)
+    (tmp_path / "models" / "m_v2.sql").write_text(
+        "{{ config(alias='m_v2') }}\nselect 1 as id\n", encoding="utf-8"
+    )
+    deleted = PlanEdit(
+        path="models/m_v2.sql", kind=EditKind.MODEL_SQL, op=EditOp.DELETE
+    )
+    assert test_cost.placement_changes(tmp_path, [deleted], view=view) == (
+        frozenset({"m.v2"}),
+        False,
+    )
+    redefined = PlanEdit(
+        path="models/m.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=VERSIONED_YML.replace("m_legacy", "m_other"),
+    )
+    assert test_cost.placement_changes(tmp_path, [redefined], view=view) == (
+        frozenset({"m.v1"}),
+        False,
+    )
+    # The pairs: a version file whose deletion moves no config(), and the same
+    # defined_in written again, read as today.
+    (tmp_path / "models" / "m_v2.sql").write_text("select 1 as id\n", encoding="utf-8")
+    assert test_cost.placement_changes(tmp_path, [deleted], view=view) == (
+        frozenset(),
+        False,
+    )
+    same = PlanEdit(
+        path="models/m.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=VERSIONED_YML + "    description: d\n",
+    )
+    assert test_cost.placement_changes(tmp_path, [same], view=view) == (
+        frozenset(),
+        False,
+    )
+
+
 @pytest.mark.parametrize(
     "target",
     [

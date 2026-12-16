@@ -16,7 +16,11 @@ derives the `dex_scheduled_checks` job on `orchestration.scheduled_checks_cron`
 in `orchestration.default_schedule.tz`, splices it into the schedule file with
 the rest of the file kept byte for byte (a hand-edited job stands and is
 reported), and shows its next ticks and its per-day price under
-`data.orchestration.jobs`. The schedule reader now refuses a job name beginning
+`data.orchestration.jobs`. A versioned model's tests are counted there as dbt
+attaches them, once for each version that has the test, each priced over its
+version's relation; a test over a model whose alias, schema or database the
+plan changes is priced as unknown (`placement_changed`), so the job's price
+is not complete. The schedule reader now refuses a job name beginning
 with `__`, two job names differing only by case, an empty `select`, and a job
 zone not written as the IANA database lists it. An ejected location holds the
 same split.

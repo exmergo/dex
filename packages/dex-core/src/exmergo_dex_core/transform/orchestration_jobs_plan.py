@@ -579,7 +579,15 @@ def report_jobs(
         held = held_out_tests(files)
         tests = [t for t in held if t["reached"]]
         derived["tests"] = len(tests)
-        unscheduled = sorted(t["test"] for t in held if not t["reached"])
+        # A version's monitor is named with its version, so each version's
+        # reads apart; an unversioned model's by the test's name, as before.
+        unscheduled = sorted(
+            f"{t['test']} ({t['model']})"
+            if t["model"] and mv.split_label(t["model"])[1] is not None
+            else t["test"]
+            for t in held
+            if not t["reached"]
+        )
         if unscheduled:
             # Held out of every materialization and reached by no derived
             # select: a monitor carrying Dex's marker without its tag.

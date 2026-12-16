@@ -1526,7 +1526,8 @@ day. Each is `complete` only where every test in the job is priced, with
 do not name as a `ref()` or `source()` is unknown (`reads_unread`), and so is
 one over a model whose alias, schema or database the plan changes
 (`placement_changed`: the model's `config`, a version's own
-`versions[].config`, or the `config()` of the file that builds it), since the
+`versions[].config` or `defined_in`, or the `config()` of the file that
+builds it), since the
 manifest names where it built before the plan. A monitor on a connector that bills is
 unknown (`monitor_unpriced`): an Elementary monitor reads its own run history
 beside the model, which no size-based estimate covers. A singular test is

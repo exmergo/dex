@@ -39,6 +39,7 @@ and a defect is a warning naming the exception type.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -977,14 +978,19 @@ def placement_changes(
     dbt merges over the model's) and its own file's ``config()`` name that
     version, its file read as the version it builds rather than by its stem
     (:func:`~exmergo_dex_core.model_versions.label_for_file`, over the project
-    as the plan leaves it). ``view`` is the project as parsed, for its files;
-    without one the YAML under ``root`` is read."""
+    as it stands and as the plan leaves it, so a deleted file is placed too). A
+    version whose ``defined_in`` the plan changes builds from another file, so
+    it is named as well. ``view`` is the project as parsed, for its files; a
+    view holding none (a test's stand-in) has the YAML and model files under
+    ``root`` read instead."""
 
     import yaml
 
+    from ..model_versions import label_for_file
+
     changed: set[str] = set()
     every = False
-    versions: Any = None
+    versions: tuple[Any, Any] | None = None
     for edit in edits:
         kind = str(getattr(getattr(edit, "kind", None), "value", ""))
         path = str(getattr(edit, "path", ""))
@@ -1001,10 +1007,14 @@ def placement_changes(
         elif kind == "model_sql" and path.endswith(".sql"):
             if before is not None and _sql_placement(before) != _sql_placement(after):
                 if versions is None:
-                    versions = _version_map(root, view, edits)
-                from ..model_versions import label_for_file
-
-                changed.add((label_for_file(path, versions) or Path(path).stem).lower())
+                    versions = (
+                        _version_map(root, view, ()),
+                        _version_map(root, view, edits),
+                    )
+                labels = {label_for_file(path, vmap) for vmap in versions} - {None}
+                changed.update(
+                    str(label).lower() for label in labels or {Path(path).stem}
+                )
         elif kind == "schema_yml":
             old, new = _yaml_placements(before, yaml), _yaml_placements(after, yaml)
             changed.update(
@@ -1039,14 +1049,16 @@ def _yaml_placements(text: str | None, yaml: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(entry, Mapping) or not isinstance(entry.get("name"), str):
             continue
         # The model's own config, then each version's, which dbt deep-merges
-        # over it: a version's alias, schema or database is that version's.
+        # over it: a version's alias, schema or database is that version's, and
+        # so is its `defined_in`, the file whose config() places it.
         blocks: list[tuple[str, Mapping[str, Any]]] = [(entry["name"], entry)]
         blocks.extend(version_items(entry))
         for name, block in blocks:
             config = block.get("config")
-            if not isinstance(config, Mapping):
-                continue
+            config = config if isinstance(config, Mapping) else {}
             placed = {key: config[key] for key in _PLACEMENT_KEYS if key in config}
+            if block is not entry and block.get("defined_in") is not None:
+                placed["defined_in"] = block["defined_in"]
             if placed:
                 out[name.lower()] = placed
     return out
@@ -1057,8 +1069,9 @@ _NOT_PROJECT = frozenset({"target", "dbt_packages", "logs", "node_modules"})
 
 
 def _version_map(root: Any, view: Any, edits: Sequence[Any]) -> Any:
-    """The project's versioned models as the plan leaves them, from ``view``'s
-    files, else from the YAML and model files under ``root``."""
+    """The project's versioned models with ``edits`` applied, from ``view``'s
+    files, else from the YAML and model files under ``root`` (the folders dbt
+    writes into left unread)."""
 
     from ..model_versions import cached_version_map
 
@@ -1068,21 +1081,20 @@ def _version_map(root: Any, view: Any, edits: Sequence[Any]) -> Any:
         files = {path: getattr(f, "content", "") or "" for path, f in held.items()}
     elif root is not None:
         base = Path(root)
-        for found in sorted(base.rglob("*")):
-            relative = found.relative_to(base)
-            if (
-                found.suffix not in (".yml", ".yaml", ".sql", ".py")
-                or not found.is_file()
-                or any(p in _NOT_PROJECT or p.startswith(".") for p in relative.parts)
-            ):
-                continue
-            if found.suffix in (".sql", ".py"):
-                files[relative.as_posix()] = ""  # only its stem is read
-                continue
-            try:
-                files[relative.as_posix()] = found.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
+        for folder, names, found in os.walk(base):
+            names[:] = sorted(
+                n for n in names if n not in _NOT_PROJECT and not n.startswith(".")
+            )
+            for name in sorted(found):
+                held_file = Path(folder) / name
+                relative = held_file.relative_to(base).as_posix()
+                if held_file.suffix in (".sql", ".py"):
+                    files[relative] = ""  # only its stem is read
+                elif held_file.suffix in (".yml", ".yaml"):
+                    try:
+                        files[relative] = held_file.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
     for edit in edits:
         kind = str(getattr(getattr(edit, "kind", None), "value", ""))
         op = str(getattr(getattr(edit, "op", None), "value", ""))

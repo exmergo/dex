@@ -773,6 +773,37 @@ def test_a_monitor_with_the_marker_alone_is_said_unscheduled(tmp_path, monkeypat
     assert any("without the dex_monitor tag" in w for w in result.warnings)
 
 
+def test_a_versions_unscheduled_monitor_is_named_with_its_version():
+    marker = (
+        "      - accepted_values:\n"
+        "          name: marker_only\n"
+        "          arguments: {column_name: id, values: [1]}\n"
+        "          config:\n"
+        "            meta: {dex: {monitor: {vendor: elementary, field: f}}}\n"
+    )
+    versioned = VERSIONED_YML.replace(
+        "    latest_version: 2\n    data_tests:\n",
+        "    latest_version: 2\n    data_tests:\n" + marker,
+    )
+    report: dict = {}
+    row = {
+        "name": JOB.name,
+        "cron": JOB.cron,
+        "tz": JOB.tz,
+        "select": cc.DERIVED_SELECT,
+        "derived": True,
+        "status": "added",
+    }
+    jp.report_jobs(
+        object(),
+        report,
+        [row],
+        {"models/m.yml": versioned},
+        now=datetime(2027, 1, 10, tzinfo=UTC),
+    )
+    assert row["unscheduled"] == ["marker_only (m.v1)", "marker_only (m.v2)"]
+
+
 # --- the cold review's cases ------------------------------------------------------
 
 
