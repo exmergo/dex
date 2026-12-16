@@ -14,6 +14,8 @@ import importlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -552,9 +554,81 @@ def test_a_second_asset_over_a_dbt_key_is_refused(built, tmp_path):
         "    return None\n",
     )
     message = _load_refusal(fixture, plan_id)
-    assert "stg_orders" in message
-    assert "team_assets" in message, message
+    assert "duplicate asset key AssetKey(['stg_orders'])" in message, message
+    assert "defined in" in message
+    assert "src/dex_orchestration/defs/team/team_assets.py" in message, message
     assert _nothing_built(fixture)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["dg.DagsterInvalidDefinitionError", "RuntimeError"],
+)
+def test_a_team_file_raising_duplicate_key_text_is_withheld(built, tmp_path, kind):
+    # Text that reads like Dagster's refusal, raised by a team's own file: only
+    # Dagster's own refusal names a key (#1876), so this one is withheld.
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(
+        fixture,
+        "import dagster as dg\n\n"
+        f"raise {kind}(\"Duplicate asset key: AssetKey(['words a team chose'])\")\n",
+    )
+    message = _load_refusal(fixture, plan_id)
+    assert "words a team chose" not in message
+    assert "AssetKey" not in message
+    assert "defined in" not in message
+    name = kind.rsplit(".", 1)[-1]
+    assert f"{name} at src/dex_orchestration/defs/team/team_assets.py line 3" in (
+        message
+    )
+    assert "withheld" in message
+    assert _nothing_built(fixture)
+
+
+def test_a_defs_module_that_prints_keeps_stdout_one_json_document(built, tmp_path):
+    # A top-level print in a team's defs module runs while Dex loads the code
+    # location: it goes to stderr, and stdout is the CLI's one envelope (#1876).
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(
+        fixture,
+        "import dagster as dg\n\n"
+        "print('printed by a team module')\n\n\n"
+        "@dg.asset\n"
+        "def team_asset():\n"
+        "    return None\n",
+    )
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP")
+    }
+    done = subprocess.run(  # noqa: S603 - this interpreter, Dex's own CLI
+        [
+            sys.executable,
+            "-m",
+            "exmergo_dex_core",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--for-plan",
+            plan_id,
+        ],
+        cwd=fixture.root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert "printed by a team module" not in done.stdout
+    assert "printed by a team module" in done.stderr
+    envelope = json.loads(done.stdout)
+    assert envelope["status"] == "ok", envelope["errors"]
+    built_names = envelope["data"]["completion"]["deliverables"]["built"]["names"]
+    assert NEW_MODEL in built_names, built_names
 
 
 # --- the plan and the working tree -------------------------------------------------
