@@ -626,7 +626,15 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
 
 def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[datetime]:
     """Each instant, in UTC, in ``[start, end]`` at which Dagster ticks
-    ``cron`` in ``tz``, in order."""
+    ``cron`` in ``tz``, in order and once each.
+
+    It walks one local day at a time, so a reader that stops early stops
+    early. A day's instants are sorted before they are yielded, since a
+    repeated hour places the second pass of a minute after the first pass of
+    the next; and an instant already yielded is not yielded again, since a
+    time the clocks skip is placed where the gap ends, which another skipped
+    time, or the time the gap ends on, can share. Dagster fires that instant
+    once."""
 
     minutes, hours, days, months, weekdays = (
         _field(text, low, high, names)
@@ -645,15 +653,25 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     first = start.astimezone(zone).date() - timedelta(days=1)
     last = end.astimezone(zone).date() + timedelta(days=1)
     day = first
+    # The last instant yielded: the days are walked in order and each is
+    # sorted, so an instant at or before it has been yielded already.
+    yielded: datetime | None = None
     while day <= last:
         if day.month in months and _day_matches(
             day, days, weekdays, restricted_day, restricted_weekday
         ):
-            for hour in sorted(hours):
-                for minute in sorted(minutes):
-                    for instant in _placed(day, hour, minute, tz, zone, both_passes):
-                        if start <= instant <= end:
-                            yield instant
+            held = [
+                instant
+                for hour in sorted(hours)
+                for minute in sorted(minutes)
+                for instant in _placed(day, hour, minute, tz, zone, both_passes)
+                if start <= instant <= end
+            ]
+            for instant in sorted(held):
+                if yielded is not None and instant <= yielded:
+                    continue
+                yielded = instant
+                yield instant
         day += timedelta(days=1)
 
 

@@ -75,9 +75,9 @@ from exmergo_dex_core.check_cadence import (
     TAG_EXCLUDE,
     blocks,
     exclude_by_tag,
+    fires,
     held_out,
     held_out_cases,
-    runs_per_day,
     tag_reaches,
 )
 from exmergo_dex_core.errors import DexError
@@ -1555,7 +1555,7 @@ def build_jobs(
                     else "test_run_by_materialization"
                 )
             left_out[kind] = left_out.get(kind, 0) + 1
-        never = runs_per_day(job.cron, job.tz, now or datetime.now(UTC)) == 0
+        never = not fires(job.cron, job.tz, now or datetime.now(UTC))
         if never:
             _LOG.warning(
                 "%s: job %s runs on '%s' in %s, which never fires in the coming "
