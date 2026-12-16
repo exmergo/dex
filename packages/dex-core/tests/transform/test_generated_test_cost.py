@@ -1083,3 +1083,32 @@ def test_a_host_supplied_redshift_connection_is_not_opened(tmp_path):
         adapter_factory=never,
     )
     assert row["cost"]["reason"] == test_cost.METADATA_READ_BILLED
+
+
+def test_a_motherduck_relation_is_named_in_the_token_s_database(tmp_path: Path):
+    """MotherDuck keys a relation `database.schema.table`, the one database the
+    token reads, and prices a test in compute-seconds from its bytes (#1817)."""
+
+    from exmergo_dex_core import motherduck_pricing as pricing
+
+    class _MotherDuck(_Adapter):
+        name = "motherduck"
+        project = None
+        paradigm = Paradigm.COMPUTE_TIME
+        target = SimpleNamespace(database="shop", instance="pulse")
+
+        def size_estimate(self, byte_sizes) -> float:
+            return pricing.statement_seconds(sum(byte_sizes), "pulse")
+
+    adapter = _MotherDuck({"shop.analytics.fct_orders": (100, 5_000, "table")})
+    row = _row(reads=[{"model": "fct_orders"}])
+    view = _view(tmp_path, _node("fct_orders", database="shop"))
+
+    report, warnings = _price(
+        _engine("motherduck", database="shop", prod="analytics"), [row], adapter, view
+    )
+
+    assert warnings == []
+    assert row["cost"]["relations"] == ["shop.analytics.fct_orders"]
+    assert row["cost"]["estimate"] == pricing.PULSE_STATEMENT_MINIMUM_SECONDS
+    assert report["cost"]["unit"] == "seconds"

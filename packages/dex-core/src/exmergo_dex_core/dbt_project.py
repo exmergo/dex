@@ -477,6 +477,29 @@ def resolve_target(project_dir: Path | str, target: str | None = None) -> Target
 # namespace identifier, not a credential: no user, account, host, password, token,
 # or key path is ever surfaced, so what comes back is always safe to put in an
 # envelope and show to the agent.
+#: The ``path`` spellings dbt-duckdb and the DuckDB extension read as a
+#: MotherDuck database rather than a local file (#1816).
+MOTHERDUCK_PATH_PREFIXES = ("md:", "motherduck:")
+
+
+def is_motherduck_path(path: object) -> bool:
+    """Whether a dbt-duckdb ``path`` names a MotherDuck database."""
+
+    return str(path).strip().lower().startswith(MOTHERDUCK_PATH_PREFIXES)
+
+
+def motherduck_path_database(path: object) -> str | None:
+    """The database an ``md:`` path names, without its query string, or
+    ``None`` for any other path (a bare ``md:`` names no database)."""
+
+    text = str(path).strip()
+    for prefix in MOTHERDUCK_PATH_PREFIXES:
+        if text.lower().startswith(prefix):
+            database = text[len(prefix) :].split("?", 1)[0].strip()
+            return database or None
+    return None
+
+
 _TARGET_IDENTIFIER_KEYS = frozenset(
     {"type", "database", "schema", "warehouse", "dataset", "project", "catalog", "path"}
 )
@@ -602,10 +625,11 @@ def duckdb_target_path(
     """The database file a duckdb target points at, or None.
 
     Relative paths resolve against the project dir, matching the cwd dbt runs
-    with. None for non-duckdb outputs, in-memory databases, or an unresolvable
-    profile/target. Only the path crosses the boundary; the output's other
-    connection fields stay behind, per this module's contract (a local file
-    path is not a credential).
+    with. None for non-duckdb outputs, in-memory databases, a MotherDuck
+    database (``md:``, #1816), or an unresolvable profile/target. Only the
+    path crosses the boundary; the output's other connection fields stay
+    behind, per this module's contract (a local file path is not a
+    credential).
     """
 
     project = Path(project_dir)
@@ -634,6 +658,8 @@ def duckdb_target_path(
         if not resolved:
             return None
         raw_path = resolved
+    if is_motherduck_path(raw_path):
+        return None
     path = Path(str(raw_path))
     return path if path.is_absolute() else project / path
 

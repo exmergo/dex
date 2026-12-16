@@ -786,18 +786,19 @@ class MotherDuckTarget(BaseModel):
     ``database`` is one database, or a share attached to the workspace under
     an alias, spelled as a plain identifier: nothing here can add a connection
     option. ``schemas`` is the source allowlist inside it. ``dev`` is the
-    schema dbt builds into inside the local mirror, never on MotherDuck.
+    schema dbt builds into on MotherDuck (#1816).
     ``instance`` is the size of the instance Dex's token runs on (the
     read-scaling size for a read-scaling token), declared because a
     read-scaling token cannot discover it; it decides how a command is priced.
     ``read_from`` is where ``explore`` and ``maintain`` read: ``live`` (the
     default) is MotherDuck, priced; ``mirror`` is the local copy, free and as
-    old as its last refresh. dbt runs on the mirror under either.
+    old as its last refresh. dbt builds on MotherDuck under either, and a read
+    of the dev schema (``--target dev``) is always live.
     """
 
     database: str
     schemas: list[str] = Field(default_factory=list)
-    #: The schema dbt builds into inside the local mirror (#1793).
+    #: The schema dbt builds into on MotherDuck (#1816).
     dev: str | None = "dbt_dev"
     #: Where the project's models build in production on MotherDuck (#1462).
     #: Catalog metadata only, never rows, never a build.

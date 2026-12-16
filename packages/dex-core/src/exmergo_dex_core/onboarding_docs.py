@@ -42,8 +42,8 @@ AUTH = {
         "keep secrets in `TRINO_PASSWORD` or `TRINO_JWT_TOKEN`."
     ),
     "motherduck": (
-        "Set a read-scaling token in `MOTHERDUCK_TOKEN`; dbt builds into the "
-        "local mirror `dex mirror` writes, never on MotherDuck."
+        "Set a read/write token in `MOTHERDUCK_TOKEN`: dbt builds on MotherDuck "
+        "with it, and the profile reads it with `env_var`."
     ),
 }
 
