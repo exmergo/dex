@@ -101,7 +101,8 @@
               "reference/project-formats",
               "reference/storage-backends",
               "reference/host-integration",
-              "reference/orchestration"
+              "reference/orchestration",
+              "reference/file-exploration"
             ]
           },
           {

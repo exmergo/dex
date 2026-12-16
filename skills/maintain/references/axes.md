@@ -693,7 +693,7 @@ one coverage number.
   filter, join, CASE, division, window frame or aggregate to plant a defect in.
   It reads `missing` again once its SQL or tests change.
 - **Schedule.** Where `orchestration.vendor` is set, `data.schedule` says which
-  selected models `dex_schedule.yml` reaches (#1755), read from the repository
+  selected models `dex_schedule.yml` reaches, read from the repository
   alone as `maintain verify`'s orchestration contract reads it. Each record
   names the `model`, its own entry's `trigger` (`null` with no entry), `cron`,
   `tz`, `evidence` and `line`, `reached`, and `reached_by`, the `on_cron`

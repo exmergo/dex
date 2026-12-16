@@ -452,6 +452,17 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "file-exploration.md",
+        "reference/file-exploration",
+        PageMeta(
+            "File exploration contract",
+            "The contract future explore files commands build on: connector "
+            "protocols, a capability model, and aggregate results that cannot "
+            "carry document content.",
+            "File exploration",
+        ),
+    ),
+    ReferencePage(
         "evaluation.md",
         "reference/evaluation",
         PageMeta(
