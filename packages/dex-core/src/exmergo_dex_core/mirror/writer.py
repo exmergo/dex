@@ -284,51 +284,27 @@ def swap(partial: Path, destination: Path) -> None:
     discard(partial)
 
 
-def inspect(path: Path) -> tuple[dict[str, Any] | None, int]:
-    """Read an existing mirror read-only: its manifest (None where the file
-    holds none, which makes it a file Dex does not own) and how many relations
-    it holds that the mirror did not copy: what dbt built there, in any schema,
-    all of which a refresh drops. A file another process holds open raises
-    DuckDB's own lock error to the caller."""
-
-    import json
+def inspect(path: Path) -> dict[str, Any] | None:
+    """Read an existing mirror read-only: its manifest, or None where the file
+    holds none, which makes it a file Dex does not own. A file another process
+    holds open raises DuckDB's own lock error to the caller."""
 
     duckdb = _duckdb()
     connection = duckdb.connect(str(path), read_only=True)
     try:
         try:
             row = connection.execute(
-                "SELECT mirror_id, source_database, refreshed_at, tables "  # noqa: S608
+                "SELECT mirror_id, source_database, refreshed_at "  # noqa: S608
                 f"FROM {MANIFEST_TABLE}"
             ).fetchone()
         except duckdb.Error:
             row = None
         if row is None:
-            return None, 0
-        manifest = {
+            return None
+        return {
             "mirror_id": row[0],
             "source_database": row[1],
             "refreshed_at": row[2],
         }
-        try:
-            copied = {
-                ".".join(str(identifier).split(".")[1:]).lower()
-                for identifier in json.loads(row[3] or "[]")
-            }
-        except (TypeError, ValueError):
-            copied = set()
-        relations = connection.execute(
-            """
-            SELECT schema_name, table_name FROM duckdb_tables() WHERE NOT internal
-            UNION ALL
-            SELECT schema_name, view_name FROM duckdb_views() WHERE NOT internal
-            """
-        ).fetchall()
-        built = sum(
-            1
-            for schema, name in relations
-            if schema != MANIFEST_SCHEMA and f"{schema}.{name}".lower() not in copied
-        )
-        return manifest, built
     finally:
         connection.close()

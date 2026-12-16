@@ -1122,9 +1122,14 @@ def _node_names(node: Mapping[str, Any]) -> set[str]:
 
 
 def _container(adapter: Any) -> str | None:
-    """The project (BigQuery) or database (Postgres, Redshift) the connection
-    reads, where the adapter keys a relation with one; ``None`` elsewhere."""
+    """The project (BigQuery) or database (Postgres, Redshift, MotherDuck) the
+    connection reads, where the adapter keys a relation with one; ``None``
+    elsewhere."""
 
+    if getattr(adapter, "name", None) == "motherduck":
+        # Keyed `database.schema.table`, the one database the token reads (#1817).
+        database = getattr(getattr(adapter, "target", None), "database", None)
+        return database if isinstance(database, str) and database else None
     for attribute in ("project", "_database"):
         value = getattr(adapter, attribute, None)
         if isinstance(value, str) and value:

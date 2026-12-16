@@ -1977,8 +1977,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
     """Under ``connector: motherduck``, switch the engine onto the local mirror
-    for the commands that never run on MotherDuck (#822): dbt, and any read of
-    the dev target. Applied once, before dispatch."""
+    for the ``explore`` and ``maintain`` reads ``motherduck.read_from: mirror``
+    sends there. Applied once, before dispatch."""
 
     from . import connect
 
@@ -1990,8 +1990,8 @@ def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
         engine.config,
         group,
         subcommand,
-        # Any dbt target names the dev side: a prod-looking one is refused by
-        # name further in, and nothing dbt builds is ever on MotherDuck.
+        # A read of the dev target, and a refresh that runs dbt, go to
+        # MotherDuck, where dbt builds (#1816); the mirror holds neither.
         target_dev=getattr(args, "target", None) is not None
         or bool(getattr(args, "mutate", False)),
     ):

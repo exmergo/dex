@@ -36,7 +36,7 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -86,6 +86,9 @@ class RunTrace:
     #: The unique ids of the models a ``partitions`` entry names (#1738),
     #: which the component built unpartitioned in ``dev_build``.
     partitions_not_exercised: list[str] = field(default_factory=list)
+    #: What the build's ``on_expire`` hook reported when the cap passed: the
+    #: connector stopping dbt's statement on the warehouse (#1817).
+    stop: Any = None
 
 
 @dataclass(frozen=True)
@@ -424,11 +427,14 @@ def materialize(
     trace: RunTrace,
     *,
     timeout: float,
+    on_expire: Callable[[], Any] | None = None,
 ) -> DevBuildRun:
     """Run the assets standing for ``unique_ids`` on an ephemeral instance.
 
-    A dbt process still running at ``timeout`` seconds is stopped, and the
-    run reads as timed out; one interrupted (Ctrl-C) is stopped and the run
+    A dbt process still running at ``timeout`` seconds is stopped, after
+    ``on_expire`` has had its chance to stop dbt's statement on the warehouse
+    (what it returns is kept on ``trace.stop``), and the run reads as timed
+    out; one interrupted (Ctrl-C) is stopped and the run
     reads as interrupted. Every dbt process the run started is stopped on the
     way out, whatever happened.
     """
@@ -450,8 +456,13 @@ def materialize(
 
     def _expire() -> None:
         trace.expired.set()
-        for process in list(trace.processes):
-            _kill(process)
+        try:
+            if on_expire is not None:
+                with contextlib.suppress(Exception):
+                    trace.stop = on_expire()
+        finally:
+            for process in list(trace.processes):
+                _kill(process)
 
     watchdog = threading.Timer(timeout, _expire)
     watchdog.daemon = True
@@ -580,6 +591,7 @@ def run_dev_build(
     unique_ids: Sequence[str],
     *,
     timeout: float,
+    on_expire: Callable[[], Any] | None = None,
 ) -> DevBuildRun:
     """Load the code location in ``dev_build`` and materialize ``unique_ids``."""
 
@@ -590,7 +602,9 @@ def run_dev_build(
     # JSON envelope: what the load prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr):
         definitions = load(orchestration_dir, build)
-    return materialize(definitions, unique_ids, build.trace, timeout=timeout)
+    return materialize(
+        definitions, unique_ids, build.trace, timeout=timeout, on_expire=on_expire
+    )
 
 
 # --- what the component runs ------------------------------------------------------
