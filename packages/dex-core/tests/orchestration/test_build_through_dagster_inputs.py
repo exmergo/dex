@@ -1069,26 +1069,44 @@ def test_a_dex_error_a_team_file_raises_is_withheld_like_any_other(built, tmp_pa
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "kind"),
     [
-        "raise RuntimeError(\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
-        "raise ValueError('x') from RuntimeError("
-        "\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
-        "exec('raise RuntimeError(\"Duplicate asset key: AssetKey([stg_orders])\")')\n",
+        (
+            "raise RuntimeError(\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
+            "RuntimeError",
+        ),
+        (
+            "raise ValueError('x') from RuntimeError("
+            "\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
+            "RuntimeError",
+        ),
+        (
+            "exec('raise RuntimeError("
+            '"Duplicate asset key: AssetKey([stg_orders])")\')\n',
+            "RuntimeError",
+        ),
+        (
+            "import dagster as dg; dg.asset("
+            "name=\"Duplicate asset key: AssetKey(['stg_orders'])\")(lambda: None)\n",
+            "DagsterInvalidDefinitionError",
+        ),
     ],
-    ids=["raised in the file", "attached as a cause", "raised by code it calls"],
+    ids=[
+        "raised in the file",
+        "attached as a cause",
+        "raised by code it calls",
+        "quoted by Dagster",
+    ],
 )
 def test_duplicate_key_words_a_team_file_raises_are_withheld_like_any_other(
-    built, tmp_path, body
+    built, tmp_path, body, kind
 ):
     fixture = copy_fixture(built("scheduled"), tmp_path)
     plan_id = _orchestration_plan(fixture)
     _team_defs(fixture, body)
     message = _load_refusal(fixture, plan_id)
     assert "stg_orders" not in message
-    assert "RuntimeError at src/dex_orchestration/defs/team/team_assets.py line 1" in (
-        message
-    )
+    assert f"{kind} at src/dex_orchestration/defs/team/team_assets.py line 1" in message
     assert "withheld" in message
 
 
@@ -1150,8 +1168,8 @@ def test_what_a_team_defs_file_prints_reaches_stderr_and_never_stdout(
         timeout=300,
         check=False,
     )
-    # The CLI's stdout is one JSON envelope, whatever the code location writes
-    # and whether or not it loads.
+    # The CLI's stdout is one JSON envelope, whatever the file writes as it is
+    # imported and whether or not it loads.
     envelope = json.loads(done.stdout)
     assert envelope["status"] == status, done.stdout
     assert done.returncode == (0 if status == "ok" else 1), done.stderr
@@ -1178,8 +1196,11 @@ from exmergo_dex_core.dagster.dev_build import _stdout_to_stderr
 libc = ctypes.CDLL("ucrtbase" if os.name == "nt" else None)
 libc.puts(b"native")
 print("before")
+lowest_free = os.dup(1)
+os.close(lowest_free)
 with _stdout_to_stderr():
     print("inside")
+assert os.dup(1) == lowest_free, "the load left a descriptor open"
 print("after", flush=True)
 subprocess.run([sys.executable, "-c", "print('child')"], check=True)
 """

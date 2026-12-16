@@ -300,7 +300,9 @@ def _duplicate_key(error: BaseException) -> str | None:
     None for an error raised anywhere but in Dagster's own package, or never
     raised at all: the same words from any other code are withheld like any
     other message. Asked of the package rather than of the project's folder,
-    which may hold the virtual environment Dagster is installed in."""
+    which may hold the virtual environment Dagster is installed in. None too
+    where the words are only part of the message: Dagster quotes a name it
+    refuses, and the name is the project's."""
 
     import re
 
@@ -308,7 +310,7 @@ def _duplicate_key(error: BaseException) -> str | None:
 
     if not _raised_under(error, Path(dg.__file__).resolve().parent):
         return None
-    found = re.search(r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error))
+    found = re.fullmatch(r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error))
     return found.group(1) if found else None
 
 
