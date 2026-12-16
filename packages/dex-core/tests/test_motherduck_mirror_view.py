@@ -365,12 +365,50 @@ def test_the_rendered_profile_passes_and_a_missing_dev_schema_is_a_note(initiali
     assert live.opened >= 1
 
 
-def test_a_profile_on_a_local_file_is_drift(initialized):
+def test_a_profile_on_the_mirror_is_drift_naming_the_output_to_write(initialized):
+    """A profile rendered before #1816 points at the mirror; init never touches
+    an existing project, so the refusal spells out the output instead."""
+
     repo, _live = initialized
     _edit_profile(repo, f"md:{DATABASE}", f"../{MIRROR}")
     from exmergo_dex_core.transform.dev_target import DevTargetError
 
-    with pytest.raises(DevTargetError, match="local file"):
+    with pytest.raises(DevTargetError, match="local file") as raised:
+        _preflight(repo)
+    message = str(raised.value)
+    assert f'path: "md:{DATABASE}"' in message
+    assert "env_var('MOTHERDUCK_TOKEN')" in message
+    assert "profiles_yml" in message
+    assert "not-a-real-token" not in message
+
+
+def test_a_build_into_the_mirror_file_is_refused(initialized):
+    """The older spelling (connector duckdb on the mirror) would build into a
+    file every refresh replaces."""
+
+    repo, _live = initialized
+    _edit_profile(repo, f"md:{DATABASE}", f"../{MIRROR}")
+    config = repo / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text().replace(
+            "connector: motherduck\n",
+            f"connector: duckdb\nduckdb:\n  path: {MIRROR}\n",
+        ),
+        encoding="utf-8",
+    )
+    profile = repo / "analytics" / "profiles.yml"
+    profile.write_text(
+        "\n".join(
+            line
+            for line in profile.read_text().splitlines()
+            if "settings" not in line and "motherduck_token" not in line
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    with pytest.raises(DevTargetError, match="replaces on every refresh"):
         _preflight(repo)
 
 

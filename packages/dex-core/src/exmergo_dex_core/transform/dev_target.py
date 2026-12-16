@@ -169,6 +169,7 @@ def check(
             target,
             config,
             preflight_opener(repo_root, store, config, connection),
+            repo_root,
         ),
     ]
 
@@ -425,13 +426,13 @@ def _assert_no_drift(
         divergent.append(
             f"  {config_key}: {want}\n  {PROFILES_FILE} {target}.{profile_key}: {got}"
         )
-    divergent.extend(_mirror_schema_drift(config, profile, target, repo_root, env))
     if divergent:
         raise DevTargetError(
             f"{config_rel} and {profile_rel} disagree about the dev target:\n"
             + "\n".join(divergent)
             + "\nedit one to match the other, then re-run (dex never rewrites a "
             "profile you may have hand-edited)"
+            + _motherduck_output_hint(config, target)
         )
     return warnings
 
@@ -462,46 +463,26 @@ def _refuse_motherduck_output(
         )
 
 
-def _is_mirror(config: DexConfig, repo_root: Path | str) -> bool:
-    """Whether this config is the mirror view of a MotherDuck project: the
-    DuckDB connector on the file `dex mirror` writes."""
+def _motherduck_output_hint(config: DexConfig, target: str) -> str:
+    """The dev output ``transform init`` renders for MotherDuck (#1816), for a
+    profile that drifted from it. A profile written before then points at the
+    local mirror, and init never touches an existing project, so the output is
+    spelled out: by hand, or as a ``profiles_yml`` edit through ``transform
+    plan``. It names the token's variable, never a token."""
 
-    if config.connector != "duckdb" or config.duckdb is None:
-        return False
-    if config.motherduck is None:
-        return False
-    base = Path(repo_root)
-    return _resolve_declared_path(config.duckdb.path, base) == _resolve_declared_path(
-        config.motherduck.mirror_relative, base
+    md = config.motherduck
+    if config.connector != "motherduck" or md is None:
+        return ""
+    return (
+        f". Under connector: motherduck dbt builds on MotherDuck itself; the "
+        f"{target} output transform init renders is:\n"
+        f"    type: duckdb\n"
+        f'    path: "md:{md.database}"\n'
+        f"    schema: {md.dev or 'dbt_dev'}\n"
+        f"    settings:\n"
+        f"      motherduck_token: \"{{{{ env_var('MOTHERDUCK_TOKEN') }}}}\"\n"
+        "write it by hand, or as a profiles_yml edit through `transform plan`"
     )
-
-
-def _mirror_schema_drift(
-    config: DexConfig,
-    profile: dict[str, str],
-    target: str,
-    repo_root: Path | str,
-    env: dict | os._Environ,
-) -> list[str]:
-    """On a mirror, the profile's schema has to be ``motherduck.dev``. A build
-    into another schema lands in ``main`` or in a copied source schema, where
-    the next refresh replaces it and `--target dev` reads something else."""
-
-    if not _is_mirror(config, repo_root):
-        return []
-    want = config.motherduck.dev if config.motherduck else None
-    if not want:
-        return []
-    raw = profile.get("schema")
-    got = (
-        (_profile_scalar(raw, env) if raw is not None and "{{" in str(raw) else raw)
-        if raw is not None
-        else "main"
-    )
-    if got is None or str(got).lower() == want.lower():
-        return []
-    shown = got if raw is not None else "unset (main)"
-    return [f"  motherduck.dev: {want}\n  {PROFILES_FILE} {target}.schema: {shown}"]
 
 
 def _assert_namespace_exists(
@@ -509,6 +490,7 @@ def _assert_namespace_exists(
     target: str,
     config: DexConfig,
     open_probe: Callable[[str], tuple[object | None, str | None]],
+    repo_root: Path | str = ".",
 ) -> list[str]:
     """What dbt cannot create for itself is fatal; what it can create is not.
 
@@ -524,7 +506,7 @@ def _assert_namespace_exists(
     """
 
     if config.connector == "duckdb":
-        return _duckdb_namespace(project, target, config)
+        return _duckdb_namespace(project, target, config, repo_root)
     if config.connector == "snowflake":
         return _snowflake_namespace(project, config, open_probe)
     if config.connector == "databricks":
@@ -663,7 +645,10 @@ def seed_relation_columns(
 
 
 def _duckdb_namespace(
-    project: Path, target: str, config: DexConfig | None = None
+    project: Path,
+    target: str,
+    config: DexConfig | None = None,
+    repo_root: Path | str = ".",
 ) -> list[str]:
     """A duckdb target whose file does not exist yet is legitimate when the
     project builds everything from models, but a project reading from ``sources:``
@@ -672,20 +657,24 @@ def _duckdb_namespace(
     out; the source-less case only warns."""
 
     db_path = duckdb_target_path(project, target)
-    if db_path is None or db_path.exists():
+    if db_path is None:
         return []
     mirror = config.motherduck if config is not None else None
-    if mirror is not None and db_path.name == f"{mirror.database}.duckdb":
-        # The dev target of a MotherDuck project is the mirror (#822). dbt
-        # would create an empty file here, which `dex mirror` then refuses to
-        # replace as one it does not own, so this is a refusal with or without
-        # sources.
+    if mirror is not None and _resolve_declared_path(
+        str(db_path), project
+    ) == _resolve_declared_path(mirror.mirror_relative, Path(repo_root)):
+        # The mirror is a copy `dex mirror` replaces whole on every refresh,
+        # and dbt builds on MotherDuck (#1816): a build in it would be lost to
+        # the next refresh, or leave a file `dex mirror` refuses as not its own.
         raise DevTargetError(
-            f"the dev target database {db_path} does not exist: it is the local "
-            f"mirror of MotherDuck database '{mirror.database}', which `dex "
-            "mirror` writes. Run `dex mirror` to see what the copy costs, then "
-            "`dex mirror --confirm`, and build again"
+            f"the dev target database {db_path} is the local mirror of "
+            f"MotherDuck database '{mirror.database}', which `dex mirror` "
+            "replaces on every refresh. dbt builds on MotherDuck: set "
+            "connector: motherduck and point the profile's path at "
+            f"md:{mirror.database}"
         )
+    if db_path.exists():
+        return []
     if _declares_sources(project):
         raise DevTargetError(
             f"the dev target database {db_path} does not exist and the project "
