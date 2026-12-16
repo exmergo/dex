@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import threading
 from pathlib import Path
 
@@ -143,6 +144,10 @@ def receivers(built, tmp_path_factory):
     (home / "history").mkdir()
     (home / "history" / "runs.db").write_bytes(b"a run history")
 
+    # `dg check defs` imports the project and leaves bytecode beside it; clear
+    # it, so a build that wrote its own is seen.
+    for cache in list(fixture.orchestration_dir.rglob("__pycache__")):
+        shutil.rmtree(cache)
     before = {
         "home": _tree(home),
         "state": _tree(state),
@@ -205,8 +210,10 @@ def test_the_run_writes_nothing_under_dagster_home(receivers):
 def test_the_real_tree_is_left_as_the_build_found_it(receivers):
     before = receivers["before"]
     assert _tree(receivers["state"]) == before["state"]
-    # Nothing else under the orchestration project moved either.
+    # Nothing else under the orchestration project moved either, and the
+    # in-process import of its package left no bytecode beside it.
     assert _tree(receivers["fixture"].orchestration_dir) == before["orchestration"]
+    assert not list(receivers["fixture"].orchestration_dir.rglob("__pycache__"))
     assert receivers["graph"].read_bytes() == before["graph"]
     target = receivers["fixture"].root / DBT_DIR / "target"
     assert (target / "manifest.json").read_bytes() == before["manifest"]
@@ -357,6 +364,100 @@ def test_select_naming_none_of_the_plans_selection_is_refused(
         pytest.raises(ob.OrchestrationBuildError, match="names none of"),
     ):
         engine.build(target="dev", for_plan=plan_id, select="stg_shipments")
+
+
+class _Reached(Exception):  # noqa: N818 - a sentinel, not an error
+    """The build engine was reached: carries the selection it was given."""
+
+
+def _capture_build_select(monkeypatch) -> None:
+    def reached(*args, **kwargs):
+        raise _Reached(kwargs.get("select"))
+
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.build"), "build", reached
+    )
+
+
+def test_select_on_a_plan_the_manifest_lacks_is_refused(built, tmp_path, monkeypatch):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    with DexEngine.from_repo(str(fixture.root)) as engine:
+        plan = engine.plan(
+            "unapplied",
+            edits=[
+                model_edit(NEW_MODEL, FIXED_SQL),
+                schedule_edit(fixture, SCHEDULE_TEXT + NEW_ENTRY),
+            ],
+            no_parse=True,
+        )
+    _never_runs(monkeypatch)
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.build"),
+        "build",
+        lambda *a, **k: pytest.fail("the build engine ran before the refusal"),
+    )
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(ob.OrchestrationBuildError, match="none of them is in the dev"),
+    ):
+        engine.build(target="dev", for_plan=plan.plan_id, select="stg_shipments")
+
+
+def test_select_with_a_package_missing_is_refused_before_deps_run(
+    built, tmp_path, monkeypatch
+):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    (fixture.root / DBT_DIR / "packages.yml").write_text(
+        "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.3.0\n",
+        encoding="utf-8",
+    )
+    _never_runs(monkeypatch)
+    monkeypatch.setattr(
+        importlib.import_module("exmergo_dex_core.transform.build"),
+        "build",
+        lambda *a, **k: pytest.fail("the build engine (deps) ran before the refusal"),
+    )
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(Exception, match="dbt_utils") as refused,
+    ):
+        engine.build(target="dev", for_plan=plan_id, select=NEW_MODEL)
+    assert "transform deps" in str(refused.value)
+    assert not (fixture.root / DBT_DIR / "dbt_packages").exists()
+
+
+def test_the_build_engine_runs_on_the_narrowed_selection(built, tmp_path, monkeypatch):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _capture_build_select(monkeypatch)
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(_Reached) as hit,
+    ):
+        engine.build(
+            target="dev", for_plan=plan_id, select=f"{NEW_MODEL} stg_order_items"
+        )
+    (select,) = hit.value.args
+    assert select.startswith("package:analytics,fqn:analytics.")
+    assert f"file:{NEW_MODEL}.sql" in select
+    assert "stg_order_items" not in select
+
+
+def test_a_plain_build_runs_on_the_select_as_given(built, tmp_path, monkeypatch):
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    # As above: the second plan writes nothing under orchestration.path.
+    applied_plan(fixture, model_edit("stg_orders", STG_ORDERS_V2))
+    plan_id = applied_plan(fixture, model_edit("stg_orders", STG_ORDERS_V2 + "-- v3\n"))
+    _capture_build_select(monkeypatch)
+    with (
+        DexEngine.from_repo(str(fixture.root)) as engine,
+        pytest.raises(_Reached) as hit,
+    ):
+        engine.build(
+            target="dev", for_plan=plan_id, select="stg_orders stg_order_items"
+        )
+    assert hit.value.args == ("stg_orders stg_order_items",)
 
 
 # --- the load -----------------------------------------------------------------------

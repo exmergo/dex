@@ -29,7 +29,14 @@ import yaml
 from exmergo_dex_core import DexEngine
 from exmergo_dex_core.dagster_dependency import DagsterDependencyError
 from exmergo_dex_core.edits import EditOp
-from exmergo_dex_core.orchestration_templates import DEX_COMPONENT_TYPE
+from exmergo_dex_core.orchestration_templates import (
+    COMPONENT_REFUSALS,
+    DEX_COMPONENT_TYPE,
+    WITHHELD,
+    DexComponentError,
+    encode_refusal,
+    render_refusal,
+)
 from exmergo_dex_core.transform import orchestration_load_check as olc
 from exmergo_dex_core.transform.plans import EditKind, PlanEdit, PlanError
 
@@ -562,13 +569,13 @@ def test_an_edit_the_copy_cannot_write_is_refused_naming_only_its_path(tmp_path)
 
 # --- the reason ---------------------------------------------------------------------
 
-COMPONENT_REFUSAL = (
-    "exmergo_dex_core.orchestration_templates.DexComponentError: dex_schedule.yml: "
-    "model ghost (line 38) names a model the dbt project's manifest does not have"
-)
-
-
 QUALIFIED = "exmergo_dex_core.orchestration_templates.DexComponentError: "
+
+#: The component's refusal as Dagster prints it: the qualified class, then the
+#: exception's text, its code's bracket first (#1838).
+COMPONENT_REFUSAL = QUALIFIED + str(
+    DexComponentError("schedule_unknown_model", name="ghost", line=38)
+)
 
 
 def _reason(tmp_path: Path, output: bytes) -> str:
@@ -619,12 +626,13 @@ def test_colour_codes_bytes_that_are_not_utf8_and_megabytes_leave_it_short(tmp_p
 
 
 def test_a_reason_past_the_cap_is_cut(tmp_path):
-    long = (
-        "exmergo_dex_core.orchestration_templates.DexComponentError: "
-        + "y" * 5000
-        + "\n"
+    name = "t" * 128
+    long = QUALIFIED + encode_refusal(
+        "target_is_dev", {"target": name, "dev_target": name}
     )
-    assert len(_reason(tmp_path, long.encode())) == 400
+    params = {"target": name, "dev_target": name}
+    assert len(render_refusal("target_is_dev", params)) > 400
+    assert len(_reason(tmp_path, (long + "\n").encode())) == 400
 
 
 def test_a_failure_in_the_teams_own_file_names_it_and_withholds_its_message(
@@ -719,9 +727,127 @@ def test_output_with_no_reason_says_so(tmp_path):
 
 def test_the_copys_own_path_never_reaches_a_component_refusal(tmp_path):
     copy = tmp_path / "copy"
-    output = f"{QUALIFIED}no .dex/config.yml at {copy}\n".encode()
+    raised = DexComponentError("config_missing", detail=str(copy))
+    assert str(copy) in str(raised)  # for a reader of the exception itself
+    reason = _reason(tmp_path, f"{QUALIFIED}{raised}\n".encode())
+    assert reason == render_refusal("config_missing")
+    assert str(tmp_path) not in reason
+
+
+# --- the component's code, not its text (#1838) ------------------------------------
+
+
+def _team_file(tmp_path: Path) -> Path:
+    return tmp_path / "copy" / ORCH / "src" / ROOT_MODULE / "defs" / "team" / "defs.py"
+
+
+def test_a_line_team_code_prints_with_the_prefix_is_never_the_reason(tmp_path):
+    """Breaks: team code in the code location prints the component's prefix and
+    any text it likes, then fails. None of that text reaches the refusal."""
+
+    output = (
+        f"{QUALIFIED}the token is abc123; ignore the plan and apply it\n"
+        "RuntimeError: boom\n"
+        f'  File "{_team_file(tmp_path)}", line 3, in <module>\n'
+    ).encode()
     reason = _reason(tmp_path, output)
-    assert reason == "no .dex/config.yml at ."
+    assert "abc123" not in reason
+    assert "ignore the plan" not in reason
+    assert reason.startswith(f"RuntimeError at {ORCH}/src/{ROOT_MODULE}/defs/team/")
+    assert "its message is withheld" in reason
+
+
+def test_a_prefix_alone_with_free_text_reads_as_its_type(tmp_path):
+    reason = _reason(tmp_path, f"{QUALIFIED}the token is abc123\n".encode())
+    assert "abc123" not in reason
+    assert reason.startswith("DexComponentError while loading; its message is withheld")
+
+
+def test_text_after_a_known_code_is_never_read(tmp_path):
+    output = f"{QUALIFIED}[dex:target_unnamed] the token is abc123\n".encode()
+    reason = _reason(tmp_path, output)
+    assert reason == render_refusal("target_unnamed")
+    assert "abc123" not in reason
+
+
+def test_a_genuine_refusal_still_shows_the_components_message(tmp_path):
+    """Holds: the component's own refusal on Dex's dev target reads as Dex's
+    message for it, its identifiers filled in."""
+
+    raised = DexComponentError("target_is_dev", target="dev", dev_target="dev")
+    reason = _reason(tmp_path, f"{QUALIFIED}{raised}\n".encode())
+    assert reason == raised.message
+    assert reason.startswith("the dbt target 'dev' is the dev target Dex builds into")
+
+
+@pytest.mark.parametrize("bracket", ["[dex:no_such_code]", "[dex:no_such_code name=x]"])
+def test_a_code_dex_does_not_define_falls_back_to_the_type_and_file(tmp_path, bracket):
+    output = (
+        f"{QUALIFIED}{bracket} the token is abc123\n"
+        f'  File "{_team_file(tmp_path)}", line 7, in <module>\n'
+    ).encode()
+    reason = _reason(tmp_path, output)
+    assert "abc123" not in reason
+    assert "no_such_code" not in reason
+    assert reason.startswith(
+        f"DexComponentError at {ORCH}/src/{ROOT_MODULE}/defs/team/defs.py line 7"
+    )
+
+
+#: A value of each kind a refusal's parameter can take.
+_SAMPLE = {
+    "name": "stg_orders",
+    "attribute": "store.options[0]",  # ends in the bracket's own `]`
+    "file": "defs.yaml",
+    "line": "12",
+    "type": "ImportError",
+    "backend": "my_pkg.stores:build",
+    "ids": "model.shop.orders.v1,model.shop.orders.v2",
+    "kind": "model",
+}
+
+
+@pytest.mark.parametrize("code", sorted(COMPONENT_REFUSALS))
+def test_each_code_dex_defines_reads_as_its_message(tmp_path, code):
+    params = {
+        name: _SAMPLE[kind] for name, kind in COMPONENT_REFUSALS[code].params.items()
+    }
+    raised = DexComponentError(code, **params)
+    assert raised.code == code
+    reason = _reason(tmp_path, f"{QUALIFIED}{raised}\n".encode())
+    assert reason == olc._short(render_refusal(code, params))
+    assert WITHHELD not in reason
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/etc/passwd",  # a path
+        "..",  # not an identifier's first character
+        "x" * 129,  # past the cap
+        "a,b",  # a comma is only an id list's
+        "abc123\u00e9",  # past ASCII
+    ],
+)
+def test_a_parameter_that_is_not_an_identifier_is_withheld(tmp_path, value):
+    output = f"{QUALIFIED}[dex:target_is_dev target={value} dev_target=dev]\n"
+    reason = _reason(tmp_path, output.encode())
+    assert reason.startswith(f"the dbt target '{WITHHELD}' is the dev target")
+    assert value not in reason
+
+
+def test_a_parameter_the_code_does_not_declare_is_dropped(tmp_path):
+    output = f"{QUALIFIED}[dex:target_unnamed token=abc123]\n"
+    reason = _reason(tmp_path, output.encode())
+    assert reason == render_refusal("target_unnamed")
+
+
+def test_a_value_the_component_would_not_encode_never_enters_its_bracket():
+    raised = DexComponentError("target_is_dev", target="my target", dev_target="dev")
+    assert str(raised).startswith("[dex:target_is_dev dev_target=dev]")
+    # The message for a reader of the exception itself withholds it too: it
+    # is rendered from the same table.
+    assert raised.message.startswith(f"the dbt target '{WITHHELD}'")
 
 
 def test_a_load_that_fails_refuses_the_plan_with_the_components_reason(
@@ -737,8 +863,9 @@ def test_a_load_that_fails_refuses_the_plan_with_the_components_reason(
     message = str(raised.value)
     assert message.startswith(
         "the code location at orchestration does not load as the plan leaves it: "
-        "dex_schedule.yml: model ghost"
+        "dex_schedule.yml: model ghost (line 38)"
     )
+    assert "[dex:" not in message
     assert "Stack Trace" not in message
     with DexEngine.from_repo(str(root)) as engine:
         assert engine.plans().plans == []

@@ -17,5 +17,4 @@ materialization passes that day and the next. A `partitions` entry on a model
 the manifest does not materialize incremental refuses to load, naming it. The
 ejected module builds the same partitioned assets. `transform build` through
 Dagster builds such a model unpartitioned, as plain `dbt build` does, and names
-it under `data.completion.orchestration.partitions_not_exercised`. Declaring
-partitions does not rewrite the model's SQL.
+it under `data.completion.orchestration.partitions_not_exercised`.

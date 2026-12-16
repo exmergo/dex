@@ -827,6 +827,194 @@ def test_a_placement_the_plan_changes_is_not_priced_from_the_manifest(tmp_path: 
     assert test_cost.placement_changes(tmp_path, [project]) == (frozenset(), True)
 
 
+VERSIONED_YML = """\
+version: 2
+models:
+  - name: m
+    latest_version: 2
+    versions:
+      - v: 1
+        defined_in: m_legacy
+      - v: 2
+"""
+
+
+def _versioned(tmp_path: Path) -> SimpleNamespace:
+    """A versioned model ``m``: v1 built from ``m_legacy.sql`` (its
+    ``defined_in``), v2 the latest from ``m_v2.sql``, each in the manifest."""
+
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "m.yml").write_text(VERSIONED_YML, encoding="utf-8")
+    for stem in ("m_legacy", "m_v2"):
+        (tmp_path / "models" / f"{stem}.sql").write_text(
+            "select 1 as id\n", encoding="utf-8"
+        )
+    nodes = {
+        f"model.p.m.v{v}": _node("m", alias=f"m_v{v}", version=v, latest_version=2)[
+            "model.p.m"
+        ]
+        for v in (1, 2)
+    }
+    return _view(tmp_path, nodes)
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "content", "named", "moved"),
+    [
+        # The model's config: every version builds elsewhere.
+        pytest.param(
+            "schema_yml",
+            "models/m.yml",
+            VERSIONED_YML.replace(
+                "    latest_version: 2\n",
+                "    latest_version: 2\n    config: {alias: moved}\n",
+            ),
+            {"m"},
+            {"m.v1", "m.v2", "m"},
+            id="model_config",
+        ),
+        # A version's own config, which dbt merges over the model's.
+        pytest.param(
+            "schema_yml",
+            "models/m.yml",
+            VERSIONED_YML.replace(
+                "      - v: 2\n", "      - v: 2\n        config: {alias: moved}\n"
+            ),
+            {"m.v2"},
+            {"m.v2", "m"},
+            id="version_config",
+        ),
+        # A version file's config(), read as the version it builds: v1's file
+        # is m_legacy.sql, which no stem rule names.
+        pytest.param(
+            "model_sql",
+            "models/m_legacy.sql",
+            "{{ config(alias='moved') }}\nselect 1 as id\n",
+            {"m.v1"},
+            {"m.v1"},
+            id="defined_in_file",
+        ),
+        pytest.param(
+            "model_sql",
+            "models/m_v2.sql",
+            "{{ config(schema='x') }}\nselect 1 as id\n",
+            {"m.v2"},
+            {"m.v2", "m"},
+            id="version_file",
+        ),
+        # The pairs: the same files with no placement changed read as today.
+        pytest.param(
+            "schema_yml",
+            "models/m.yml",
+            VERSIONED_YML.replace(
+                "    latest_version: 2\n",
+                "    latest_version: 2\n    description: d\n",
+            ),
+            set(),
+            set(),
+            id="yaml_unmoved",
+        ),
+        pytest.param(
+            "model_sql",
+            "models/m_legacy.sql",
+            "select 2 as id\n",
+            set(),
+            set(),
+            id="defined_in_file_unmoved",
+        ),
+        pytest.param(
+            "model_sql",
+            "models/m_v2.sql",
+            "select 2 as id\n",
+            set(),
+            set(),
+            id="version_file_unmoved",
+        ),
+    ],
+)
+def test_a_versions_placement_the_plan_changes_is_not_priced_from_the_manifest(
+    tmp_path: Path, kind, path, content, named, moved
+):
+    """A plan that moves a version builds it elsewhere than the manifest says,
+    whether it changes the model's config, the version's own, or the
+    version's file; a version it leaves in place is priced as before."""
+
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    view = _versioned(tmp_path)
+    edit = PlanEdit(path=path, kind=EditKind(kind), new_content=content)
+    assert test_cost.placement_changes(tmp_path, [edit], view=view) == (
+        frozenset(named),
+        False,
+    )
+    adapter = _Adapter(
+        {
+            "proj.analytics.m_v1": (1, 1, "table"),
+            "proj.analytics.m_v2": (1, 1, "table"),
+        }
+    )
+    # A bare ref reads the latest version, and moves with it.
+    rows = {label: _row(model=label) for label in ("m.v1", "m.v2", "m")}
+    test_cost.price(
+        _engine(prod="analytics"),
+        {"tests": list(rows.values())},
+        view=view,
+        adapter_factory=lambda: adapter,
+        edits=[edit],
+    )
+    for label, row in rows.items():
+        if label in moved:
+            assert row["cost"].get("reason") == test_cost.PLACEMENT_CHANGED, label
+        else:
+            assert row["cost"]["status"] == "estimated", (label, row["cost"])
+
+
+def test_a_deleted_or_redefined_version_file_is_placed_by_its_version(tmp_path: Path):
+    """A version file the plan deletes is read as the version it built, and a
+    version moved to another file by ``defined_in`` builds from that file's
+    config(): each is named by the version's label, never left complete."""
+
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    view = _versioned(tmp_path)
+    (tmp_path / "models" / "m_v2.sql").write_text(
+        "{{ config(alias='m_v2') }}\nselect 1 as id\n", encoding="utf-8"
+    )
+    deleted = PlanEdit(
+        path="models/m_v2.sql", kind=EditKind.MODEL_SQL, op=EditOp.DELETE
+    )
+    assert test_cost.placement_changes(tmp_path, [deleted], view=view) == (
+        frozenset({"m.v2"}),
+        False,
+    )
+    redefined = PlanEdit(
+        path="models/m.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=VERSIONED_YML.replace("m_legacy", "m_other"),
+    )
+    assert test_cost.placement_changes(tmp_path, [redefined], view=view) == (
+        frozenset({"m.v1"}),
+        False,
+    )
+    # The pairs: a version file whose deletion moves no config(), and the same
+    # defined_in written again, read as today.
+    (tmp_path / "models" / "m_v2.sql").write_text("select 1 as id\n", encoding="utf-8")
+    assert test_cost.placement_changes(tmp_path, [deleted], view=view) == (
+        frozenset(),
+        False,
+    )
+    same = PlanEdit(
+        path="models/m.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=VERSIONED_YML + "    description: d\n",
+    )
+    assert test_cost.placement_changes(tmp_path, [same], view=view) == (
+        frozenset(),
+        False,
+    )
+
+
 @pytest.mark.parametrize(
     "target",
     [

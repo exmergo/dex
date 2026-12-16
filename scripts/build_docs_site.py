@@ -524,9 +524,9 @@ GENERATED_PAGES: dict[str, PageMeta] = {
     ),
     "cli/demo": PageMeta(
         "dex demo",
-        "Reference for dex demo: create a seeded local DuckDB warehouse with "
-        "realistic data quality problems, no credentials or network, to try every "
-        "dex command on.",
+        "Reference for dex demo: a seeded local DuckDB warehouse with real data "
+        "quality problems, a dbt project, and a Dagster project dg dev runs, all "
+        "offline.",
         "demo",
     ),
     "cli/mirror": PageMeta(

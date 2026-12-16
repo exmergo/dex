@@ -274,7 +274,12 @@ def written_by_payload(
     warnings.extend(said)
     warnings.extend(
         jobs_plan.report_jobs(
-            engine, report, rows, post_change_files(view, edits), now=settings.now
+            engine,
+            report,
+            rows,
+            post_change_files(view, edits),
+            now=settings.now,
+            edits=edits,
         )
     )
     return ScheduleOutcome(edit=None, report=report, warnings=warnings)

@@ -438,11 +438,20 @@ def test_a_cron_on_a_day_that_exists_is_built_and_its_next_tick_recorded(
     )
 
 
+def _held(test: str) -> dict[str, Any]:
+    return {test: {"config": {"tags": ["dex_scheduled"]}}}
+
+
 def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
+    from exmergo_dex_core.transform.orchestration_jobs_plan import held_out_tests
+
     fixture = _copy(built("versioned"), tmp_path)
     path = fixture.dbt_dir / f"models/marts/{VERSIONED_MODEL}.yml"
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    document["models"][0]["data_tests"] = [
+    (model,) = document["models"]
+    # A shared test, which v1 inherits and v2 overrides with its own, and a
+    # column's test, which both versions admit.
+    model["data_tests"] = [
         {
             "not_null": {
                 "arguments": {"column_name": "customer_id"},
@@ -450,7 +459,23 @@ def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
             }
         }
     ]
-    path.write_text("version: 2\n\n" + yaml.safe_dump(document), encoding="utf-8")
+    model["columns"] = [{"name": "customer_id", "data_tests": [_held("unique")]}]
+    model["versions"] = [
+        {"v": 1},
+        {
+            "v": 2,
+            "data_tests": [
+                {
+                    "not_null": {
+                        "arguments": {"column_name": "orders"},
+                        "config": {"tags": ["dex_scheduled"]},
+                    }
+                }
+            ],
+        },
+    ]
+    text = "version: 2\n\n" + yaml.safe_dump(document)
+    path.write_text(text, encoding="utf-8")
     _with_jobs(
         fixture,
         _job("versions", "tag:dex_scheduled"),
@@ -458,12 +483,30 @@ def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
     )
     definitions = load_definitions(fixture)
     (record,) = _split(fixture)["jobs"]
-    # One test per version, each a check of its own version's asset.
-    assert record["built"] is True and len(record["tests"]) == 2
+    # One test per version that has it, each a check of its own version's asset.
+    assert record["built"] is True and len(record["tests"]) == 4
     from exmergo_dex_core.dagster.ejected import job_name
 
     name = job_name("versions", PROJECT_NAME)
     assert definitions.resolve_job_def(name).name == name
+    # The plan counts the job's tests as dbt attaches them (#1880): each one
+    # the component's job holds, on the version dbt's manifest attaches it to.
+    manifest = json.loads(
+        (fixture.dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8")
+    )
+    attached = sorted(
+        manifest["nodes"][test]["attached_node"].split(".", 2)[2]
+        for test in record["tests"]
+    )
+    assert attached == [
+        f"{VERSIONED_MODEL}.v1",
+        f"{VERSIONED_MODEL}.v1",
+        f"{VERSIONED_MODEL}.v2",
+        f"{VERSIONED_MODEL}.v2",
+    ]
+    files = {f"models/marts/{VERSIONED_MODEL}.yml": text}
+    planned = sorted(t["model"] for t in held_out_tests(files) if t["reached"])
+    assert planned == attached
 
 
 def test_a_job_name_dagster_reserves_refuses_the_load(built, tmp_path):

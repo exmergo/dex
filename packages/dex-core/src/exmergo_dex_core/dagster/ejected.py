@@ -24,10 +24,14 @@ The component imports :class:`Ownership` and the scheduled-checks split from
 here, so the two apply one rule.
 
 **The scheduled-checks split** (#1725). A run that materializes any asset runs
-dbt with the held-out tests (``dex_scheduled``, monitors) excluded, each by a
-selector that reaches that test alone (:func:`selector_for_test`), beside whatever
-the run selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
-selection. A held-out check such a run
+dbt with the held-out tests (``dex_scheduled``, monitors) excluded by
+``tag:dex_scheduled tag:dex_monitor`` (#1886), beside whatever the run
+selected; dagster-dbt folds a runtime ``--exclude`` into the run's own
+selection, and for a run over 200 resources into a generated YAML selector,
+where only a comma-free item keeps its meaning. Where a node the tag would drop
+carries a held-out tag, each test is excluded by a selector that reaches it
+alone (:func:`selector_for_test`) instead, and :func:`placement` records the
+cases for the plan and logs them. A held-out check such a run
 selected anyway (a launch from the UI selects every check of an asset) gets no
 result in it. Each ``jobs:`` entry is a Dagster job of checks only and a
 schedule running it on the entry's cron in its zone, running by default. Its
@@ -65,15 +69,26 @@ from dagster_dbt import (
     DbtProject,
 )
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+from pydantic import Field
 
-from exmergo_dex_core.check_cadence import blocks, held_out, runs_per_day
+from exmergo_dex_core.check_cadence import (
+    TAG_EXCLUDE,
+    blocks,
+    exclude_by_tag,
+    held_out,
+    held_out_cases,
+    runs_per_day,
+    tag_reaches,
+)
 from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.orchestration_schedule import (
+    RELATIONS_MACRO,
     SCHEDULE_FILE,
     Job,
     ScheduleEntry,
     ScheduleFile,
 )
+from exmergo_dex_core.orchestration_source_keys import SourceKeyError, resolve
 
 #: The run tag the commit is stamped under, which `dex maintain incidents`
 #: reads beside Dagster+'s own `dagster/git-sha`.
@@ -210,6 +225,10 @@ class ScheduleTranslator(DagsterDbtTranslator):
 
     - owners from `meta.owner`, and groups from folders with
       `group_by_folder` (:class:`Ownership`).
+    - `source_keys`: each mapped dbt source takes the key of the asset that
+      loads it (`orchestration.source_keys` when ejected), so lineage runs from
+      that asset into the dbt assets; one disagreeing with the source's own
+      `meta.dagster.asset_key` is refused.
 
     A model no entry names keeps dagster-dbt's own spec, with its owners and
     group.
@@ -221,6 +240,7 @@ class ScheduleTranslator(DagsterDbtTranslator):
         *,
         group_by_folder: bool = False,
         code_references: bool = True,
+        source_keys: Mapping[str, Any] | None = None,
     ) -> None:
         # Code references on unless turned off, as the Dex component (a dbt
         # component) has them: each names the model's file in the repository.
@@ -229,7 +249,30 @@ class ScheduleTranslator(DagsterDbtTranslator):
         )
         self.schedule = schedule
         self.ownership = Ownership(group_by_folder=group_by_folder)
+        self.source_keys = dict(source_keys or {})
         self._applied: dict[str, tuple[Any, Any]] | None = None
+        self._mapped: dict[str, dg.AssetKey] | None = None
+
+    def mapped(self, manifest: Mapping[str, Any]) -> dict[str, dg.AssetKey]:
+        """Each mapped source's key, by the source it maps."""
+
+        if self._mapped is None:
+            try:
+                resolved = resolve(manifest, self.source_keys)
+            except SourceKeyError as error:
+                raise ScheduleRefusedError(str(error)) from error
+            self._mapped = {
+                uid: dg.AssetKey(list(parts)) for uid, parts in resolved.items()
+            }
+        return self._mapped
+
+    def get_asset_key(self, dbt_resource_props: Mapping[str, Any]) -> dg.AssetKey:
+        """A mapped source's key where dagster-dbt asks for a key alone, as it
+        does for the observations on a test's parents when the test ran
+        outside the check selection."""
+
+        key = (self._mapped or {}).get(str(dbt_resource_props.get("unique_id")))
+        return key if key is not None else super().get_asset_key(dbt_resource_props)
 
     def get_asset_spec(
         self,
@@ -243,6 +286,9 @@ class ScheduleTranslator(DagsterDbtTranslator):
         ).get(unique_id)
         if props is not None:
             spec = self.ownership.apply(spec, props)
+        if unique_id in manifest.get("sources", {}):
+            key = self.mapped(manifest).get(unique_id)
+            return spec if key is None else spec.replace_attributes(key=key)
         found = self.applied(manifest, project).get(unique_id)
         if found is None:
             return spec
@@ -286,9 +332,11 @@ class ScheduleTranslator(DagsterDbtTranslator):
             unique_id = _source_id(sources, entry)
             if entry.trigger == "observation":
                 observed.add(unique_id)
+        mapped = self.mapped(manifest)
         unobserved = sorted(
             (
-                super(ScheduleTranslator, self)
+                mapped.get(unique_id)
+                or super(ScheduleTranslator, self)
                 .get_asset_spec(manifest, unique_id, project)
                 .key
                 for unique_id in manifest.get("sources", {})
@@ -515,11 +563,12 @@ def run_dbt(
     where: "Placement | None" = None,
 ) -> Iterator[Any]:
     """`dbt build` for the selected assets, as the Dex component runs it: the
-    held-out tests excluded where the run materializes (#1725), and a
-    partitioned run's window passed as vars (#1738)."""
+    held-out tests excluded where the run materializes (#1725), a
+    partitioned run's window passed as vars (#1738), and `--full-refresh` where
+    its run config sets `full_refresh` (#1740)."""
 
     stamp_commit(context, commit)
-    args = ["build", *materialization_args(context, where)]
+    args = ["build", *materialization_args(context, where), *refresh_args(context)]
     with job_environment(context.run_id):
         yield from dbt.cli(
             with_window(args, window_vars(context)), context=context
@@ -534,9 +583,10 @@ class Placement:
     """Where each dbt test the component turned into a check runs.
 
     ``held_out`` maps each held-out test's ``unique_id`` to its check key;
-    ``exclude`` is the dbt selection a materialization excludes them by (one
-    :func:`selector_for_test` per test); ``not_checks`` lists each test carrying a
-    held-out tag that is not a check, and so runs where dbt runs it.
+    ``exclude`` is the dbt selection a materialization excludes them by (the
+    two tag criteria, or one :func:`selector_for_test` per test, as ``form``
+    says); ``not_checks`` lists each test carrying a held-out tag that is not
+    a check of this component.
     """
 
     held_out: Mapping[str, dg.AssetCheckKey]
@@ -544,8 +594,17 @@ class Placement:
     not_checks: tuple[str, ...]
     #: Held-out tests no selector can reach apart from a test that is not held
     #: out (two tests of one fully qualified name): left in the
-    #: materialization, and logged, never excluded with that test.
+    #: materialization, and logged, never excluded with that test. Only the
+    #: per-test form has any.
     inseparable: tuple[str, ...] = ()
+    #: How ``exclude`` reaches the held-out tests (#1886): ``tag``
+    #: (:data:`~exmergo_dex_core.check_cadence.TAG_EXCLUDE`), or ``per_test``
+    #: (one :func:`selector_for_test` per test) where a node the tag would
+    #: drop carries a held-out tag.
+    form: str = "per_test"
+    #: Where dbt's ``tag:`` reading and Dex's held-out rule disagree
+    #: (:func:`~exmergo_dex_core.check_cadence.held_out_cases`), for the plan.
+    cases: tuple[Mapping[str, Any], ...] = ()
 
 
 #: The characters dbt's ``fqn`` method reads as wildcards.
@@ -787,6 +846,325 @@ def _text_keys(value: Any) -> bool:
     return True
 
 
+# --- the first full refresh (#1740) -----------------------------------------------
+
+#: What the macro's one answer line starts with: a JSON object holding a
+#: boolean for each unique id it was asked about.
+RELATIONS_MARKER = "DEX_RELATIONS_EXIST"
+
+#: The answer line, as a JSON log event's message carries it, or as a text
+#: log line does, after its colour codes and timestamp.
+_ANSWER = re.compile(
+    r"^(?:\x1b\[[0-9;]*m)*(?:\d\d:\d\d:\d\d(?:\.\d+)?\s+)?"
+    rf"{RELATIONS_MARKER} (\{{.*\}})\s*$"
+)
+
+
+class PartitionedRunRefusedError(DexError):
+    """A partitioned run refused before dbt runs: it would build what Dagster
+    does not record, or its models' relations could not be read."""
+
+
+class PartitionedRunConfig(dg.Config):
+    """The run config of a partitioned model's dbt assets (#1740)."""
+
+    full_refresh: bool = Field(
+        default=False,
+        description=(
+            "Run dbt with --full-refresh. Honoured only on a run whose partition "
+            "range is the definition's first through latest partition, since a "
+            "full refresh rebuilds the model's whole history."
+        ),
+    )
+
+
+def full_range(
+    definition: dg.PartitionsDefinition, at: datetime | None = None
+) -> tuple[str, str] | None:
+    """The definition's first and latest partition, the latest read at `at`
+    (the run's start; now where it is None), or None where it has none yet."""
+
+    with dg.partition_loading_context(effective_dt=at):
+        first = definition.get_first_partition_key()
+        last = definition.get_last_partition_key()
+    if first is None or last is None:
+        return None
+    return first, last
+
+
+def range_text(keys: tuple[str, str]) -> str:
+    """A partition range as Dagster's launch dialog writes one: `first...last`."""
+
+    return f"{keys[0]}...{keys[1]}"
+
+
+def full_refresh_refusal(
+    selected: tuple[str, str], whole: tuple[str, str] | None
+) -> str | None:
+    """Why a run of `selected` with `full_refresh` is refused, or None where
+    the range is the whole definition (`whole`)."""
+
+    if whole is not None and selected == whole:
+        return None
+    wanted = (
+        f"the partition range {range_text(whole)}, the definition's first "
+        "through latest partition"
+        if whole is not None
+        else "the definition's whole range"
+    )
+    return (
+        f"full_refresh rebuilds the model's whole history, and this run selects "
+        f"the partitions {range_text(selected)}, so Dagster would record only "
+        f"those: launch it over {wanted}, or without full_refresh"
+    )
+
+
+def relations_macro_defined(manifest: Mapping[str, Any]) -> bool:
+    """Whether the manifest holds a macro named :data:`RELATIONS_MACRO`, in
+    whatever file it is written."""
+
+    return any(
+        isinstance(node, Mapping) and node.get("name") == RELATIONS_MACRO
+        for node in (manifest.get("macros") or {}).values()
+    )
+
+
+def read_relations(messages: Any, asked: list[str]) -> dict[str, bool]:
+    """The macro's answer among dbt's log `messages`: exactly one line
+    :data:`RELATIONS_MARKER` starts, holding a boolean for each unique id in
+    `asked` and nothing else. Any other answer refuses the run, and no line is
+    repeated, since it is the macro's text rather than Dex's."""
+
+    found: list[str] = []
+    for message in messages:
+        if not isinstance(message, str):
+            continue
+        for line in message.splitlines():
+            matched = _ANSWER.match(line.strip())
+            if matched:
+                found.append(matched.group(1))
+    problem: str | None = None
+    answer: Any = None
+    if len(found) != 1:
+        problem = "logged no answer" if not found else f"logged {len(found)} answers"
+    else:
+        try:
+            answer = json.loads(found[0])
+        except ValueError:
+            problem = "logged an answer that is not JSON"
+    if problem is None and not (
+        isinstance(answer, dict)
+        and set(answer) == set(asked)
+        and all(isinstance(value, bool) for value in answer.values())
+    ):
+        problem = (
+            f"did not answer true or false for each of the {len(asked)} model(s) "
+            "it was asked about, and nothing else"
+        )
+    if problem is not None:
+        raise PartitionedRunRefusedError(
+            f"the macro {RELATIONS_MACRO} {problem}, so whether the partitioned "
+            "models were ever built is unknown, and the run stops before dbt "
+            f"builds; the macro Dex ships logs one line, `{RELATIONS_MARKER} "
+            "<JSON object>`, and `dex transform macro "
+            f"{RELATIONS_MACRO}` shows how a project's copy differs from it"
+        )
+    return dict(answer)
+
+
+def _selected_models(context: Any, group: PartitionGroup) -> list[str]:
+    """The group's models the run materializes, by unique id."""
+
+    selected = set(context.selected_asset_keys or ())
+    ids = {
+        unique_id
+        for spec in context.assets_def.specs
+        if spec.key in selected
+        and isinstance(
+            unique_id := spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY), str
+        )
+    }
+    return sorted(ids & set(group.unique_ids))
+
+
+def run_started(context: Any) -> datetime | None:
+    """When the run was created, as Dagster recorded it: the moment "latest"
+    is read at, so a run queued past a partition boundary is judged on the
+    range it was launched over. None where the instance holds no record."""
+
+    try:
+        record = context.instance.get_run_record_by_id(context.run.run_id)
+    except Exception:  # a context with no instance or run record
+        return None
+    created = getattr(record, "create_timestamp", None)
+    if not isinstance(created, datetime):
+        return None
+    return created if created.tzinfo is not None else created.replace(tzinfo=UTC)
+
+
+def model_label(manifest: Mapping[str, Any], unique_id: str) -> str:
+    """A model as a person names it: `name`, or `name.v2` for one version."""
+
+    node = (manifest.get("nodes") or {}).get(unique_id) or {}
+    name = node.get("name") or unique_id.rsplit(".", 1)[-1]
+    version = node.get("version")
+    return f"{name}.v{version}" if version is not None else str(name)
+
+
+#: The flags of a build's arguments the relation read passes too, so it reads
+#: where the build writes (#1740): the vars a `generate_schema_name` may read,
+#: and the profile, target and profiles folder dbt connects with.
+READ_FLAGS = ("--vars", "--profile", "--target", "--profiles-dir")
+#: dbt's short spelling of a flag in :data:`READ_FLAGS`.
+_SHORT_FLAGS = {"-t": "--target"}
+
+
+def read_args(args: list[str]) -> list[str]:
+    """Each flag of :data:`READ_FLAGS` the dbt arguments `args` pass, at its
+    last value (the one dbt reads), as `[flag, value, ...]` in that order;
+    a flag they do not pass is left out."""
+
+    found: dict[str, str] = {}
+    index = 0
+    while index < len(args):
+        name, value = args[index], None
+        if name.startswith("--") and "=" in name:
+            name, value = name.split("=", 1)
+        name = _SHORT_FLAGS.get(name, name)
+        if name in READ_FLAGS:
+            if value is None:
+                if index + 1 >= len(args):
+                    break
+                index += 1
+                value = args[index]
+            found[name] = value
+        index += 1
+    return [
+        part for flag in READ_FLAGS if flag in found for part in (flag, found[flag])
+    ]
+
+
+def _run_config(context: Any) -> Mapping[str, Any]:
+    """The run config of the step, as Dagster processed it."""
+
+    try:
+        config = context.op_execution_context.op_config
+    except Exception:  # a context with no op config
+        return {}
+    return config if isinstance(config, Mapping) else {}
+
+
+def refresh_args(context: Any) -> list[str]:
+    """`--full-refresh` for a partitioned run whose run config sets
+    `full_refresh` (:class:`PartitionedRunConfig`), and nothing for any other
+    run: the flag is no setting of the unpartitioned assets."""
+
+    if window_vars(context) is None:
+        return []
+    return ["--full-refresh"] if _run_config(context).get("full_refresh") else []
+
+
+def check_first_build(
+    context: Any,
+    group: PartitionGroup,
+    *,
+    full_refresh: bool,
+    manifest: Mapping[str, Any],
+    dbt: Any,
+    build_flags: list[str] | None = None,
+) -> None:
+    """Refuse, before dbt builds, a partitioned run that would build history
+    Dagster does not record (#1740).
+
+    A run with no partition (a job of checks) or materializing nothing is left
+    alone. Otherwise:
+
+    - with `full_refresh`, a range other than the definition's first through
+      latest partition (the latest read at the run's start) is refused, naming
+      the range to select;
+    - the project must define :data:`RELATIONS_MACRO`, which `dbt
+      run-operation` runs over the selected models: it reads whether each
+      model's relation exists (`adapter.get_relation`, metadata only), with
+      the build's own `--vars`, `--profile`, `--target` and `--profiles-dir`
+      (`build_flags`, :func:`read_args`), so it reads where the build writes
+      and a var a project's `generate_schema_name` reads resolves as the
+      build's does, at info log level whatever the environment sets; a
+      failure inside it refuses the run;
+    - a model whose relation does not exist refuses a run without
+      `full_refresh`, naming the flag and the whole range: dbt's first run of
+      an incremental model loads its whole history, while Dagster would record
+      only the partitions selected.
+    """
+
+    definition = getattr(context.assets_def, "partitions_def", None)
+    if window_vars(context) is None or definition is None:
+        return
+    models = _selected_models(context, group)
+    if not models:
+        return
+    whole = full_range(definition, run_started(context))
+    if full_refresh:
+        keys = context.partition_key_range
+        refused = full_refresh_refusal((keys.start, keys.end), whole)
+        if refused is not None:
+            raise PartitionedRunRefusedError(refused)
+    if not relations_macro_defined(manifest):
+        raise PartitionedRunRefusedError(
+            f"the dbt project defines no macro {RELATIONS_MACRO}, which a "
+            "partitioned run reads its models' relations through before dbt "
+            "builds: the `dex transform plan` that writes a `partitions` entry "
+            f"writes it, and `dex transform macro {RELATIONS_MACRO}` writes it "
+            "alone"
+        )
+    invocation = dbt.cli(
+        [
+            "run-operation",
+            RELATIONS_MACRO,
+            "--args",
+            json.dumps({"unique_ids": models}),
+            *(build_flags or []),
+            # The answer is an info log line: read at info, whatever
+            # DBT_LOG_LEVEL or DBT_QUIET the deployment sets.
+            "--log-format",
+            "json",
+            "--log-level",
+            "info",
+            "--no-quiet",
+        ],
+        raise_on_error=False,
+    )
+    messages = [
+        ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
+        for event in invocation.stream_raw_events()
+    ]
+    if not invocation.is_successful():
+        raise PartitionedRunRefusedError(
+            f"dbt failed inside `dbt run-operation {RELATIONS_MACRO}`, so whether "
+            "the partitioned models were ever built is unknown, and the run stops "
+            "before dbt builds; dbt's own error is not repeated here, so run "
+            f"`dbt run-operation {RELATIONS_MACRO} --args "
+            f"'{json.dumps({'unique_ids': models})}'` on this target to read it"
+        )
+    exists = read_relations(messages, models)
+    missing = sorted(m for m in models if not exists[m])
+    if missing and not full_refresh:
+        names = ", ".join(model_label(manifest, m) for m in missing)
+        was = "was" if len(missing) == 1 else "were"
+        wanted = range_text(whole) if whole is not None else "the whole range"
+        raise PartitionedRunRefusedError(
+            f"{names} {was} never built (no relation on this target): dbt's first "
+            "run of an incremental model loads its whole history, while Dagster "
+            "would record only the partitions this run selects. Launch it once "
+            f"with the run config `full_refresh: true` over the partition range "
+            f"{wanted}, the definition's first through latest partition"
+        )
+    if missing:
+        context.log.info(
+            f"{len(missing)} partitioned model(s) never built: full_refresh over "
+            "the whole range builds them"
+        )
+
+
 def partitioned_dbt_assets(
     group: PartitionGroup,
     *,
@@ -796,15 +1174,24 @@ def partitioned_dbt_assets(
     name: str,
     exclude: str | None,
     run: Any,
+    dbt: Any,
+    build_args: Any = None,
     pool: str | None = None,
     op_tags: Mapping[str, Any] | None = None,
 ) -> dg.AssetsDefinition:
     """`group`'s models as their own dbt assets: partitioned by its
     definition, backfilled in a single run (one dbt invocation for the whole
     window), each run through `run(context)`, with the component's `pool` and
-    `op_tags`."""
+    `op_tags`.
+
+    Each run takes :class:`PartitionedRunConfig` as its run config and passes
+    :func:`check_first_build` first, which runs `dbt run-operation` through the
+    resource `dbt()` returns, with the flags of :func:`read_args` among the
+    arguments `build_args(context)` gives the run's `dbt build` (#1740)."""
 
     from dagster_dbt import dbt_assets
+
+    read = manifest if isinstance(manifest, Mapping) else _manifest_of(manifest)
 
     @dbt_assets(
         manifest=manifest,
@@ -820,10 +1207,24 @@ def partitioned_dbt_assets(
         pool=pool,
         op_tags=dict(op_tags) if op_tags else None,
     )
-    def partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
+    def partitioned(
+        context: dg.AssetExecutionContext, config: PartitionedRunConfig
+    ) -> Iterator[Any]:
+        check_first_build(
+            context,
+            group,
+            full_refresh=config.full_refresh,
+            manifest=read,
+            dbt=dbt(),
+            build_flags=read_args(list(build_args(context))) if build_args else None,
+        )
         yield from run(context)
 
     return partitioned
+
+
+def _manifest_of(path: Any) -> Mapping[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def _selects(selector: str, fqn: Any) -> bool:
@@ -858,6 +1259,58 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
         for unique_id, key in sorted(checks.items())
         if held_out(nodes[unique_id])
     }
+    # A unit test sits apart from the nodes, under `unit_tests`.
+    tests = {**nodes, **(manifest.get("unit_tests") or {})}
+    not_checks = tuple(
+        sorted(
+            unique_id
+            for unique_id, node in tests.items()
+            if node.get("resource_type") in ("test", "unit_test")
+            and unique_id not in checks
+            and held_out(node)
+        )
+    )
+    materialized = {
+        unique_id
+        for assets_def in definitions.assets or ()
+        if isinstance(assets_def, dg.AssetsDefinition)
+        for spec in assets_def.specs
+        if isinstance(
+            unique_id := spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY), str
+        )
+    }
+    cases = tuple(held_out_cases(manifest, set(checks), materialized))
+    # dbt's `tag:` compares with fnmatch, which folds case where the platform
+    # does (Windows): the load runs where its dbt runs.
+    fold = os.path.normcase("A") == "a"
+    where = _placed(nodes, checks, held, not_checks, cases, fold)
+    # Each case is logged as the exclude this component settled on reads it.
+    tag_in_force = where.form == "tag" and bool(where.exclude)
+    for case in cases:
+        _log_case(case, fold, tag_in_force=tag_in_force)
+    return where
+
+
+def _placed(
+    nodes: Mapping[str, Any],
+    checks: Mapping[str, dg.AssetCheckKey],
+    held: dict[str, dg.AssetCheckKey],
+    not_checks: tuple[str, ...],
+    cases: tuple[Mapping[str, Any], ...],
+    fold: bool,
+) -> Placement:
+    if exclude_by_tag(list(cases), fold=fold):
+        # Only where one of this component's checks carries the tag: with asset
+        # checks off (no test a check, so no job can run one) a tagged test
+        # stays where dbt runs it, as before.
+        reached = any(tag_reaches(nodes[u], fold=fold) for u in checks)
+        return Placement(
+            held_out=held,
+            exclude=TAG_EXCLUDE if reached else (),
+            not_checks=not_checks,
+            form="tag",
+            cases=cases,
+        )
     others = [
         node.get("fqn")
         for unique_id, node in nodes.items()
@@ -879,23 +1332,119 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
             continue
         selectors[unique_id] = selector
     exclude = tuple(sorted(selectors.values()))
-    # A unit test sits apart from the nodes, under `unit_tests`.
-    tests = {**nodes, **(manifest.get("unit_tests") or {})}
-    not_checks = tuple(
-        sorted(
-            unique_id
-            for unique_id, node in tests.items()
-            if node.get("resource_type") in ("test", "unit_test")
-            and unique_id not in checks
-            and held_out(node)
-        )
-    )
     return Placement(
         held_out=held,
         exclude=exclude,
         not_checks=not_checks,
         inseparable=tuple(inseparable),
+        form="per_test",
+        cases=cases,
     )
+
+
+#: What each case of :func:`held_out_cases` does in a run where the tag
+#: exclude is in force, for the load's log.
+_CASE_LOG = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: tag:dex_scheduled "
+        "excludes it from each materialization and no job holds it, so it runs "
+        "nowhere; drop one of the two tags"
+    ),
+    "not_a_check": (
+        "is not an asset check and carries a held-out tag: the tag excludes it "
+        "from each materialization and no job of checks can reach it; drop the "
+        "tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: no "
+        "dbt criterion reaches the marker, so it runs in each materialization; "
+        "add the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags and not in its node tags, which "
+        "dbt's tag: method reads, so it runs in each materialization"
+    ),
+    "tagged_node": (
+        "carries a held-out tag, so tag:dex_scheduled tag:dex_monitor would drop "
+        "it and its tests from its own materialization: the held-out tests are "
+        "excluded by one selector each instead, which dagster-dbt folds into a "
+        "YAML selector above 200 resources, where dbt reads each as matching "
+        "nothing; a model's tags never reach its tests, so remove the tag"
+    ),
+    "tagged_parent": (
+        "carries a held-out tag and a test this component runs reads it, so "
+        "tag:dex_scheduled tag:dex_monitor would drop that test too: the "
+        "held-out tests are excluded by one selector each instead, which fails "
+        "above 200 resources; remove the tag"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform: it is excluded here though Dex does "
+        "not hold it out"
+    ),
+}
+
+
+#: The same where no tag exclude is in force: the component kept one selector
+#: per held-out test, or excludes nothing (no check carries a held-out tag).
+#: The two node kinds only arise there, and read as above.
+_CASE_LOG_KEPT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: dex_every_run keeps it "
+        "in each materialization while this component excludes by one selector "
+        "per test, but tag:dex_scheduled would leave it running nowhere; drop "
+        "one of the two tags"
+    ),
+    "not_a_check": (
+        "is not an asset check and carries a held-out tag: no tag exclude is in "
+        "force here, so it runs where dbt runs it, but the tag exclude would "
+        "leave it running nowhere; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: its "
+        "own selector excludes it while this component excludes by one "
+        "selector per test, but no dbt tag criterion reaches the marker; add "
+        "the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags and not in its node tags: its "
+        "own selector excludes it while this component excludes by one "
+        "selector per test, but dbt's tag: method reads the node tags alone"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform: Dex does not hold it out, and no tag "
+        "exclude is in force here, so it runs where dbt runs it"
+    ),
+}
+
+
+def _log_case(
+    case: Mapping[str, Any], fold: bool, *, tag_in_force: bool = True
+) -> None:
+    """One line at load per case, naming the unique id, as the exclude in
+    force reads it (``tag_in_force``: the tag exclude, rather than one
+    selector per test or none). A case variant is logged only where dbt
+    folds case."""
+
+    kind = str(case.get("kind"))
+    if kind == "case_variant" and not fold:
+        return
+    texts = _CASE_LOG if tag_in_force else {**_CASE_LOG, **_CASE_LOG_KEPT}
+    if kind == "case_variant" and case.get("node"):
+        # A case-variant node is what keeps the selectors per test.
+        texts = _CASE_LOG_NODE
+    _LOG.warning("%s %s", case.get("unique_id"), texts.get(kind, kind))
+
+
+_CASE_LOG_NODE = {
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on this platform, so tag:dex_scheduled tag:dex_monitor "
+        "would drop it and its tests: the held-out tests are excluded by one "
+        "selector each instead, which fails above 200 resources; remove the tag"
+    ),
+}
 
 
 def job_name(job: str, project: str | None) -> str:

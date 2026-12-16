@@ -182,7 +182,7 @@ class Diagnosis(Value):
     range: DiagnosisRange
     snapshots: SnapshotBounds
     unseen: tuple[UnseenWindow, ...] = ()
-    next_steps: tuple[dict[str, str], ...] = ()
+    next_steps: tuple[dict[str, Any], ...] = ()
     semantic_readers: SemanticReaders | None = None
 
 
@@ -319,7 +319,7 @@ def diagnosis(
     onset: Break,
     series: Series,
     candidates: Iterable[Candidate],
-    next_steps: Iterable[dict[str, str]] = (),
+    next_steps: Iterable[dict[str, Any]] = (),
     semantic_readers: SemanticReaders | None = None,
 ) -> Diagnosis:
     """One incident's diagnosis from its onset, the series and the candidates

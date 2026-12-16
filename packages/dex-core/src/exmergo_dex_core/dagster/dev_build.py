@@ -128,14 +128,21 @@ class DevBuildRun:
 @contextlib.contextmanager
 def _importable(orchestration_dir: Path, root_module: str | None) -> Iterator[None]:
     """The project's ``src`` importable for the load, and its modules forgotten
-    after it, so a later load imports the files as they then are."""
+    after it, so a later load imports the files as they then are.
+
+    The import writes no bytecode: the project is the person's tree, and a dev
+    build writes nothing there but its artifact directory (#1742), where an
+    import would otherwise leave a ``__pycache__`` beside each module."""
 
     src = str(orchestration_dir / "src")
     before = set(sys.modules)
+    wrote_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     sys.path.insert(0, src)
     try:
         yield
     finally:
+        sys.dont_write_bytecode = wrote_bytecode
         if src in sys.path:
             sys.path.remove(src)
         root = Path(src).resolve()
@@ -189,7 +196,9 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
         # Dex's own refusal, raised in Dex's code: a project file raising one
         # of Dex's error types is a project file, and its words are withheld.
         if isinstance(found, DexError) and _raised_by_dex(found):
-            return str(found)
+            # The component's refusal is read here in-process, so its message
+            # is said as it stands, without the code's bracket (#1838).
+            return getattr(found, "message", None) or str(found)
     duplicated = next(
         (k for e in chain if (k := _duplicate_key(e, orchestration_dir))), None
     )

@@ -34,11 +34,17 @@ own loader before it is stored:
    under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
    past it, or when the plan is interrupted. A file the plan edits that
    changes while the load runs refuses the plan, naming it.
-3. **A load that fails** refuses the plan with the component's own reason
-   (a ``DexComponentError``'s message), never Dagster's stack trace. A failure
-   outside the component is refused with a short reason naming the file and
-   the exception's type; its message is withheld, since it is the team's code
-   and may hold anything.
+3. **A load that fails** refuses the plan with the component's own reason,
+   never Dagster's stack trace. The component reports a refusal by its code
+   (#1838): a ``DexComponentError`` line reads ``[dex:<code> <key>=<value>
+   ...]`` and the message Dex shows is the one
+   :data:`~..orchestration_templates.COMPONENT_REFUSALS` holds for that code,
+   with only identifier-shaped parameters filled in. Nothing else of the line
+   is read, since team code in the same ``dg`` process can print one: it can
+   pick one of Dex's messages, never write one. A line with no code Dex
+   defines, and a failure outside the component, is refused with a short
+   reason naming the file and the exception's type; its message is withheld,
+   since it is the team's code and may hold anything.
 4. **A load that succeeds** leaves the graph file the Dex component wrote in
    the copy. Where it names ``dex_schedule.yml`` and that file's digest as
    what the component applied, it is read as a
@@ -74,7 +80,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -82,6 +88,7 @@ from typing import Any
 import yaml
 
 from ..edits import EditOp
+from ..orchestration_templates import refusal_from_line
 from .plans import PlanEdit, PlanError
 
 __all__ = [
@@ -162,10 +169,12 @@ _LINE_CAP = 1 << 20
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 #: The component's refusal, as Dagster prints its exception: the fully
 #: qualified class at the start of a line, or after a line break written
-#: ``\n`` inside a repr. Text a team's code prints elsewhere is not it.
+#: ``\n`` inside a repr, then the code's bracket.
+#: :func:`~..orchestration_templates.refusal_from_line` reads the bracket at
+#: the start of what is taken, and nothing after it.
 _COMPONENT_ERROR = re.compile(
     r"(?:^|\\n)exmergo_dex_core\.orchestration_templates\.DexComponentError: "
-    r"(.*?)(?:\\n|\n|$)"
+    r"(\[dex:[^\n]{0,8192})"
 )
 _EXCEPTION_LINE = re.compile(
     r"^(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w*(?:Error|Exception)): "
@@ -706,8 +715,10 @@ def read_reason(output: Path, copy_root: Path) -> str:
         if _PACKAGE_FETCH.search(line):
             fetched = True
         for found in _COMPONENT_ERROR.finditer(line):
-            message = found.group(1).strip().strip("'\"")
-            if message:
+            # Dex's message for the code, or nothing: the line's own text never
+            # reaches the reason, whoever printed it.
+            message = refusal_from_line(found.group(1))
+            if message is not None:
                 component = message
         stripped = line.strip()
         matched = _EXCEPTION_LINE.match(stripped)
@@ -932,15 +943,275 @@ def _describe(row: Mapping[str, Any]) -> str:
 
 def _not_checked(reason: str, why: str) -> LoadCheck:
     return LoadCheck(
-        report={"graph_check": {"status": "not_checked", "reason_code": reason}},
+        report={
+            "graph_check": {"status": "not_checked", "reason_code": reason},
+            "held_out_check": {"status": "not_checked", "reason_code": reason},
+        },
         warnings=[
             f"the derivation's graph was not compared with the component's: {why}"
         ],
     )
 
 
-def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
-    """The comparison after a load that succeeded, or why it was not run."""
+# --- where dbt's tag reading and the held-out rule disagree (#1886) ----------------
+
+#: Whether dbt's ``tag:`` method folds case on this host, as its ``fnmatch``
+#: does on Windows: a case variant is noted here only then.
+CASE_FOLDS = os.name == "nt"
+
+#: What each case does once the plan lands where the tag exclude is in force,
+#: and its fix, for a refusal or a note.
+_CASE_TEXT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run, so the tag exclude leaves "
+        "it out of each materialization and no job holds it; drop one of the two"
+    ),
+    "not_a_check": (
+        "is not an asset check ({test_kind}) and carries a held-out tag, so the "
+        "tag exclude leaves it out of the dbt build that runs it and no job can "
+        "reach it; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag, so it "
+        "runs in each materialization; add the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags alone, which dbt's tag: method "
+        "does not read, so it runs in each materialization"
+    ),
+    "tagged_node": (
+        "carries a held-out tag, so its component keeps one exclude selector per "
+        "held-out test, which dagster-dbt folds into a YAML selector above 200 "
+        "resources, where dbt matches nothing with it; a node's tags never reach "
+        "its tests, so remove the tag"
+    ),
+    "tagged_parent": (
+        "carries a held-out tag and a test the component runs reads it, so the "
+        "component keeps one exclude selector per held-out test, which fails "
+        "above 200 resources; remove the tag"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on Windows: excluded there though Dex does not hold it out"
+    ),
+}
+#: The same where the tag exclude is not in force: the component keeps one
+#: selector per held-out test, or excludes nothing (no check carries a
+#: held-out tag). The node kinds only arise there, and read as above.
+_CASE_TEXT_KEPT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: dex_every_run keeps it in "
+        "each materialization while the component excludes by one selector per "
+        "test, but the tag exclude would leave it running nowhere; drop one of "
+        "the two"
+    ),
+    "not_a_check": (
+        "is not an asset check ({test_kind}) and carries a held-out tag: no tag "
+        "exclude is in force, so it runs where dbt runs it, but the tag exclude "
+        "would leave it running nowhere; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: its own "
+        "selector excludes it while the component excludes by one selector per "
+        "test, but no dbt tag criterion reaches the marker; add the dex_monitor "
+        "tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags alone: its own selector excludes "
+        "it while the component excludes by one selector per test, but dbt's "
+        "tag: method reads the node tags alone"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on Windows: Dex does not hold it out, and no tag exclude "
+        "is in force, so it runs where dbt runs it"
+    ),
+}
+
+
+def _tag_in_force(split: Mapping[str, Any]) -> bool:
+    """Whether the graph file records the tag exclude as the one in force: the
+    ``tag`` form excluding something, rather than one selector per test, or
+    nothing."""
+
+    exclude = split.get("exclude")
+    if not isinstance(exclude, Mapping):
+        return True
+    return exclude.get("form") == "tag" and bool(exclude.get("items"))
+
+
+def _case_line(case: Mapping[str, Any], tag_in_force: bool = True) -> str:
+    kind = str(case.get("kind"))
+    texts = _CASE_TEXT if tag_in_force else {**_CASE_TEXT, **_CASE_TEXT_KEPT}
+    if kind == "case_variant" and case.get("node"):
+        texts = _CASE_TEXT
+    text = texts.get(kind, kind)
+    return f"{case.get('unique_id')} {text.format(test_kind=case.get('test_kind'))}"
+
+
+#: The held-out cases of the code location as it stood before the plan, or
+#: ``None`` with the reason code they could not be had for.
+PrePlanCases = tuple[list[Mapping[str, Any]] | None, str | None]
+
+_BEFORE_WHY = {
+    "pre_plan_not_loadable": (
+        "the code location before the plan holds no Dex component a load reads "
+        "(no Dagster project, no Dex component, or an ejected location)"
+    ),
+    "pre_plan_load_failed": "the code location before the plan does not load",
+    "pre_plan_graph_unread": (
+        "the load of the code location before the plan wrote no graph file "
+        "recording held-out cases"
+    ),
+}
+
+
+def pre_plan_cases(
+    repo_root: Path, dbt_dir: Path, path: str, schedule_path: str
+) -> PrePlanCases:
+    """The held-out cases the Dex component records when the code location
+    loads as it stood before the plan: a second ``dg check defs``, on a
+    throwaway copy with no edit overlaid, so dbt parses on the component's own
+    target and settings, exactly as the load of the plan's copy did."""
+
+    from ..orchestration_templates import DEX_COMPONENT_TYPE
+    from .orchestration_eject import read_marker
+
+    with post_plan_copy(repo_root, dbt_dir, path, (), ()) as copy:
+        location = copy.orchestration_dir
+        if (
+            not _is_dg_project(location)
+            or read_marker(location) is not None
+            or not _holds_component(location, DEX_COMPONENT_TYPE)
+        ):
+            return None, "pre_plan_not_loadable"
+        skip_package_install(location)
+        scratch = copy.root.parent / "s"
+        scratch.mkdir()
+        outcome = run_load(location, scratch, timeout=LOAD_TIMEOUT_SECONDS)
+        if outcome.timed_out or outcome.returncode != 0:
+            return None, "pre_plan_load_failed"
+        graph_path = copy.root / PurePosixPath(schedule_path).parent / GRAPH_FILE
+        try:
+            document = json.loads(graph_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None, "pre_plan_graph_unread"
+        split = (
+            document.get("scheduled_checks") if isinstance(document, Mapping) else None
+        )
+        cases = split.get("cases") if isinstance(split, Mapping) else None
+        if not isinstance(cases, list):
+            return None, "pre_plan_graph_unread"
+        return [case for case in cases if isinstance(case, Mapping)], None
+
+
+def held_out_check(
+    document: Mapping[str, Any],
+    cases_before: Callable[[], PrePlanCases] | None = None,
+    *,
+    case_folds: bool | None = None,
+) -> LoadCheck:
+    """The cases the component recorded in its graph file
+    (``scheduled_checks.cases``) read against the code location as it stood
+    before the plan (#1886).
+
+    A refusable case the code location did not have before the plan is one
+    the plan's edits make, and refuses it, naming each unique id: a case is
+    new where its unique id and kind are not among ``cases_before()`` (a
+    second load, of the code location with no edit overlaid). Every other
+    case is a note. ``cases_before`` is called only where a refusable case is
+    recorded. A case variant is a note on Windows alone, and never refuses.
+    Where the code location before the plan cannot be judged, each case is
+    noted and ``before`` says why. Notes and refusals say what each case does
+    under the exclude the component recorded as in force."""
+
+    folds = CASE_FOLDS if case_folds is None else case_folds
+    split = document.get("scheduled_checks")
+    cases = split.get("cases") if isinstance(split, Mapping) else None
+    if not isinstance(split, Mapping) or not isinstance(cases, list):
+        return LoadCheck(
+            report={
+                "held_out_check": {
+                    "status": "not_checked",
+                    "reason_code": "no_cases_recorded",
+                }
+            },
+            warnings=[
+                "the component's graph file records no held-out cases, so the plan "
+                "did not check where dbt's tag selection and Dex's held-out rule "
+                "disagree"
+            ],
+        )
+    in_force = _tag_in_force(split)
+    recorded = [
+        case
+        for case in cases
+        if isinstance(case, Mapping)
+        and isinstance(case.get("unique_id"), str)
+        and (case.get("kind") != "case_variant" or folds)
+    ]
+    refusable = [
+        c for c in recorded if c.get("refusable") and c.get("kind") != "case_variant"
+    ]
+    before: dict[str, Any] = {"status": "not_needed"}
+    new: list[Mapping[str, Any]] = []
+    if refusable:
+        found: list[Mapping[str, Any]] | None
+        if cases_before is None:
+            found, reason = None, "pre_plan_not_loadable"
+        else:
+            found, reason = cases_before()
+        if found is None:
+            before = {"status": "not_compared", "reason_code": reason}
+        else:
+            standing = {(case.get("unique_id"), case.get("kind")) for case in found}
+            new = [
+                c for c in refusable if (c["unique_id"], c.get("kind")) not in standing
+            ]
+            before = {"status": "compared"}
+    if new:
+        raise CodeLocationLoadError(
+            "the plan's edits make a test that dbt's tag selection and Dex's "
+            "held-out rule read apart, one the code location before the plan "
+            "did not have: "
+            + "; ".join(_case_line(case, in_force) for case in new)
+            + ". Fix it, then plan again"
+        )
+    exclude = split.get("exclude")
+    form = exclude.get("form") if isinstance(exclude, Mapping) else None
+    report = {
+        "held_out_check": {
+            "status": "noted" if recorded else "clean",
+            "exclude": form if form in ("tag", "per_test") else None,
+            "cases": [
+                {"unique_id": case["unique_id"], "kind": case.get("kind")}
+                for case in recorded
+            ],
+            "before": before,
+        }
+    }
+    warnings = [
+        f"{_case_line(case, in_force)} (it stands in the project, so the plan "
+        "goes ahead)"
+        for case in recorded
+    ]
+    if before["status"] == "not_compared":
+        why = _BEFORE_WHY.get(str(before.get("reason_code")), "")
+        warnings.append(
+            f"no held-out case was told new from standing ({why}), so each is "
+            "noted and none refused; see data.orchestration.held_out_check.before"
+        )
+    return LoadCheck(report=report, warnings=warnings)
+
+
+def _compare(
+    copy: LoadCopy,
+    schedule_path: str,
+    cases_before: Callable[[], PrePlanCases] | None = None,
+) -> LoadCheck:
+    """The comparison after a load that succeeded, or why it was not run, and
+    the held-out cases the graph file records read against the plan
+    (:func:`held_out_check`)."""
 
     from .. import graph_check
     from ..dbt_project import load as load_project
@@ -983,12 +1254,17 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
             f"{schedule_path} (the component names another file), so its "
             "downstream entries are not the ones read here",
         )
+    # Refuses where the plan's edits make a case, before any comparison.
+    held = held_out_check(document, cases_before)
 
     manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
     if manifest is None:
         # A disabled model is known from the manifest alone: comparing with
         # none would read an edge into it as one the graphs disagree on.
-        return _not_checked(str(reason), str(why))
+        skipped = _not_checked(str(reason), str(why))
+        skipped.report.update(held.report)
+        skipped.warnings.extend(held.warnings)
+        return skipped
     view = load_project(copy.dbt_dir, read_manifest=False)
     found = graph_check.compare_project(view, manifest=manifest, graph=graph)
     rows = graph_disagreements(found)
@@ -1024,7 +1300,8 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
     }
     if found.limits:
         report["graph_check"]["limits"] = list(found.limits)
-    warnings: list[str] = []
+    report.update(held.report)
+    warnings: list[str] = list(held.warnings)
     if rows:
         warnings.append(
             f"the component's graph and the derivation's disagree on {len(rows)} "
@@ -1242,6 +1519,20 @@ def _edited_digests(
     return out
 
 
+def _refuse_moved(was: Mapping[str, str | None], now: Mapping[str, str | None]) -> None:
+    """Refuses the plan where a file it edits changed between two digest
+    reads around a load (#1825): the plan would pin the new text, though the
+    load read the earlier one."""
+
+    moved = sorted(name for name in was if was[name] != now.get(name))
+    if moved:
+        raise CodeLocationLoadError(
+            f"{', '.join(moved)} changed while the code location was loading, "
+            "so the load read an earlier text than the plan would pin; the plan "
+            "is not stored. Plan again"
+        )
+
+
 def _require_dagster(path: str) -> None:
     from ..dagster_dependency import DagsterDependencyError, missing_distributions
 
@@ -1278,6 +1569,10 @@ def check_code_location(
             report={
                 "load": {"status": "not_run", "reason_code": "no_parse"},
                 "graph_check": {"status": "not_checked", "reason_code": "no_parse"},
+                "held_out_check": {
+                    "status": "not_checked",
+                    "reason_code": "no_parse",
+                },
             },
             warnings=[
                 "dg check defs not run: the plan was stored with no_parse, so the "
@@ -1313,13 +1608,7 @@ def check_code_location(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
         after = _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
-        moved = sorted(name for name in before if before[name] != after.get(name))
-        if moved:
-            raise CodeLocationLoadError(
-                f"{', '.join(moved)} changed while the code location was loading, "
-                "so the load read an earlier text than the plan would pin; the plan "
-                "is not stored. Plan again"
-            )
+        _refuse_moved(before, after)
         if outcome.timed_out:
             raise CodeLocationLoadError(
                 f"the code location at {path} did not load within the "
@@ -1332,7 +1621,19 @@ def check_code_location(
                 f"the code location at {path} does not load as the plan leaves it: "
                 f"{reason}"
             )
-        compared = _compare(copy, schedule_path)
+        compared = _compare(
+            copy,
+            schedule_path,
+            cases_before=lambda: pre_plan_cases(
+                repo_root, dbt_dir, path, schedule_path
+            ),
+        )
+        # The second load (`pre_plan_cases`, run where the graph records a
+        # refusable case) opens the same window again: a save during it is
+        # read here, against the digests the first load left.
+        _refuse_moved(
+            after, _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
+        )
         report = {"load": {"status": "loaded", "command": "dg check defs"}}
         if without_deps:
             report["load"]["dbt_deps"] = "not_run"

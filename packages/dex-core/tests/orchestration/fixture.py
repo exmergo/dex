@@ -10,6 +10,8 @@ It needs no network and no credentials, by construction:
 
 - the demo's ``packages.yml`` (Elementary, from the dbt package hub) is left out,
   and the component never installs packages (``install_deps: false``);
+- the demo's mart, with its deadline, is left out: ``test_demo_orchestration.py``
+  covers it end to end through ``dex demo``;
 - the demo's seeded ``target/`` and ``dbt_packages/`` are left out, so every
   manifest the fixture reads is one dbt wrote;
 - the profile names the warehouse by its absolute path: the component runs dbt
@@ -40,6 +42,14 @@ It needs no network and no credentials, by construction:
 | ``partitioned_cadenced`` | ``partitioned``, held-out tests on both kinds, a job |
 | ``partitioned_pooled`` | ``partitioned``, with a pool and tags on its ``op`` |
 | ``partitioned_table`` | ``partitioned``, with ``fct_shipments`` a table |
+| ``partitioned_no_macro`` | ``partitioned``, without ``dex_relations_exist`` |
+| ``partitioned_schema`` | ``partitioned``, the macro renamed, a custom schema |
+| ``partitioned_macro_raises`` | ``partitioned``, the project's macro raising |
+| ``partitioned_macro_chatty`` | ``partitioned``, the project's macro, chatty |
+| ``partitioned_two_groups`` | ``partitioned``, plus an hourly partitioned model |
+| ``partitioned_profile`` | ``partitioned``, built under another profile |
+| ``partitioned_window`` | ``partitioned``, the window rewrite, ``delete+insert`` |
+| ``partitioned_window_append`` | ``partitioned_window`` under ``append`` |
 | ``verified`` | ``scheduled``, plus what Dex verify's checks judge, and the job |
 
 The ``scheduled`` variants load
@@ -222,7 +232,7 @@ def _dbt_files(warehouse: Path) -> Files:
 
     from exmergo_dex_core.demo import build_tables
     from exmergo_dex_core.demo.elementary import seeded_runs
-    from exmergo_dex_core.demo.project import build_project
+    from exmergo_dex_core.demo.project import MART_MODEL, build_project
 
     # The sources do not depend on the clock: any runs will do, and these are
     # anchored so the files are the same on every call.
@@ -230,6 +240,8 @@ def _dbt_files(warehouse: Path) -> Files:
     project = build_project(build_tables(), WAREHOUSE, runs)
     files = dict(project.sources)
     files.pop("packages.yml")
+    files.pop(f"models/marts/{MART_MODEL}.sql")
+    files.pop(f"models/marts/{MART_MODEL}.yml")
     project_yml = yaml.safe_load(files["dbt_project.yml"])
     # Elementary's folder config would name nothing without the package.
     project_yml.pop("models", None)
@@ -730,11 +742,29 @@ _PARTITIONED_ENTRY = f"""\
 """
 
 
+def shipped_macro(name: str) -> str:
+    """A macro Dex ships, as ``transform macro`` writes it."""
+
+    from importlib import resources
+
+    asset = resources.files("exmergo_dex_core.transform").joinpath(
+        "assets", "macros", f"{name}.sql"
+    )
+    return asset.read_text(encoding="utf-8")
+
+
+#: Where the ``partitioned`` variants hold the macro a partitioned run reads its
+#: relations through (#1740), as the plan writing a ``partitions`` entry does.
+RELATIONS_MACRO_PATH = "macros/dex_relations_exist.sql"
+
+
 def _partitioned(dbt: Files, orchestration: Files) -> None:
     """``scheduled``, plus ``fct_shipments`` incremental, declaring daily
-    partitions, with its schedule entry carrying them (#1738)."""
+    partitions, with its schedule entry carrying them (#1738), and the macro a
+    partitioned run reads its relations through (#1740)."""
 
     _dex_component(dbt, orchestration)
+    dbt[RELATIONS_MACRO_PATH] = shipped_macro("dex_relations_exist")
     _incremental(dbt, orchestration)
     path = f"models/marts/{INCREMENTAL_MODEL}.yml"
     document = yaml.safe_load(dbt[path])
@@ -764,6 +794,115 @@ def _partitioned_table(dbt: Files, orchestration: Files) -> None:
             "{{ this }})\n{% endif %}\n",
             "",
         )
+    )
+
+
+def _partitioned_no_macro(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with no ``dex_relations_exist``: a partitioned run
+    fails before dbt, naming it (#1740)."""
+
+    _partitioned(dbt, orchestration)
+    del dbt[RELATIONS_MACRO_PATH]
+
+
+#: The ``partitioned_schema`` variant's schema for ``fct_shipments`` (#1740),
+#: which its own ``generate_schema_name`` names as written.
+CUSTOM_SCHEMA = "dex_marts"
+CUSTOM_SCHEMA_MACRO = """\
+{% macro generate_schema_name(custom_schema_name, node) -%}
+    {%- if custom_schema_name is none -%}{{ target.schema }}
+    {%- else -%}{{ custom_schema_name | trim }}{%- endif -%}
+{%- endmacro %}
+"""
+
+
+def _partitioned_schema(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with the shipped macro under another file name, and
+    ``fct_shipments`` in a schema of its own, which the project's
+    ``generate_schema_name`` names (#1740)."""
+
+    _partitioned(dbt, orchestration)
+    dbt["macros/ops/relation_reads.sql"] = dbt.pop(RELATIONS_MACRO_PATH)
+    dbt["macros/generate_schema_name.sql"] = CUSTOM_SCHEMA_MACRO
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    dbt[path] = dbt[path].replace(
+        "unique_key='shipment_id'",
+        f"unique_key='shipment_id', schema='{CUSTOM_SCHEMA}'",
+    )
+
+
+#: The project's own ``dex_relations_exist`` of the ``partitioned_macro_*``
+#: variants (#1740): one raising inside dbt, one logging lines around a
+#: correct answer.
+RAISING_MACRO = """\
+{% macro dex_relations_exist(unique_ids=[]) %}
+    {{ exceptions.raise_compiler_error("the project's relation read is broken") }}
+{% endmacro %}
+"""
+CHATTY_MACRO = """\
+{% macro dex_relations_exist(unique_ids=[]) %}
+    {%- do log('reading relations; the answer reads DEX_RELATIONS_EXIST {}',
+              info=true) -%}
+    {%- set answer = {} -%}
+    {%- for unique_id in unique_ids -%}
+        {%- set node = graph.nodes.get(unique_id) -%}
+        {%- set relation = adapter.get_relation(
+            database=node.database, schema=node.schema, identifier=node.alias
+        ) -%}
+        {%- do answer.update({unique_id: relation is not none}) -%}
+    {%- endfor -%}
+    {%- do log('DEX_RELATIONS_EXIST ' ~ tojson(answer), info=true) -%}
+    {%- do log('done reading ' ~ (unique_ids | length) ~ ' relation(s)', info=true) -%}
+{% endmacro %}
+"""
+
+
+def _partitioned_macro_raises(dbt: Files, orchestration: Files) -> None:
+    _partitioned(dbt, orchestration)
+    dbt[RELATIONS_MACRO_PATH] = RAISING_MACRO
+
+
+def _partitioned_macro_chatty(dbt: Files, orchestration: Files) -> None:
+    _partitioned(dbt, orchestration)
+    dbt[RELATIONS_MACRO_PATH] = CHATTY_MACRO
+
+
+#: The ``partitioned_two_groups`` variant's second model (#1740): hourly
+#: partitions from a start of its own, so one run's range is judged against
+#: the group's own definition.
+HOURLY_MODEL = "fct_shipments_hourly"
+HOURLY_START = "2026-12-01"
+
+
+def _partitioned_two_groups(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, plus ``fct_shipments_hourly``, incremental in hourly
+    partitions from :data:`HOURLY_START` (#1740)."""
+
+    _partitioned(dbt, orchestration)
+    dbt[f"models/marts/{HOURLY_MODEL}.sql"] = _INCREMENTAL_SQL
+    document = yaml.safe_load(dbt[f"models/marts/{INCREMENTAL_MODEL}.yml"])
+    (entry,) = document["models"]
+    entry = {**entry, "name": HOURLY_MODEL}
+    entry["config"] = {
+        "meta": {
+            "dex": {
+                "grain": ["shipment_id"],
+                "partitions": {"grain": "hour", "start": HOURLY_START},
+            }
+        }
+    }
+    entry["columns"] = [
+        {"name": "shipment_id"},
+        {"name": "loaded_at", "config": {"meta": {"dex": {"role": "time"}}}},
+    ]
+    dbt[f"models/marts/{HOURLY_MODEL}.yml"] = "version: 2\n\n" + _dump(
+        {"models": [entry]}
+    )
+    orchestration[SCHEDULE] += (
+        f"  - model: {HOURLY_MODEL}\n"
+        "    trigger: downstream\n"
+        f'    partitions: {{grain: hour, start: "{HOURLY_START}"}}\n'
+        "    evidence: {kind: consumer}\n"
     )
 
 
@@ -809,6 +948,59 @@ def _partitioned_pooled(dbt: Files, orchestration: Files) -> None:
     document = yaml.safe_load(orchestration[path])
     document["attributes"]["op"] = {"pool": POOL, "tags": dict(OP_TAGS)}
     orchestration[path] = _dump(document)
+
+
+#: The ``partitioned_profile`` variant's second profile and its schema (#1740):
+#: the component builds with ``cli_args: [build, --profile, other]``.
+OTHER_PROFILE = "other"
+OTHER_SCHEMA = "other_marts"
+
+
+def _partitioned_profile(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, built under a second profile its ``cli_args`` name,
+    which writes every model into a schema of its own (#1740)."""
+
+    import copy
+
+    _partitioned(dbt, orchestration)
+    profiles = yaml.safe_load(dbt["profiles.yml"])
+    (profile,) = profiles.values()
+    other = copy.deepcopy(profile)
+    for output in other["outputs"].values():
+        output["schema"] = OTHER_SCHEMA
+    profiles[OTHER_PROFILE] = other
+    dbt["profiles.yml"] = _dump(profiles)
+    path = f"src/{ROOT_MODULE}/defs/{COMPONENT}/defs.yaml"
+    document = yaml.safe_load(orchestration[path])
+    document["attributes"]["cli_args"] = ["build", "--profile", OTHER_PROFILE]
+    orchestration[path] = _dump(document)
+
+
+def _partitioned_window(dbt: Files, orchestration: Files) -> None:
+    """``partitioned``, with the partition window written into
+    ``fct_shipments``' branch by the rewrite a ``partitions`` declaration
+    plans (#1739), replacing rows by ``shipment_id`` with ``delete+insert``."""
+
+    from exmergo_dex_core.transform.partition_window import rewrite
+
+    _partitioned(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    keyed = dbt[path].replace(
+        "unique_key='shipment_id'",
+        "unique_key='shipment_id', incremental_strategy='delete+insert'",
+    )
+    dbt[path] = rewrite(keyed, INCREMENTAL_MODEL, "loaded_at")
+
+
+def _partitioned_window_append(dbt: Files, orchestration: Files) -> None:
+    """``partitioned_window`` under ``append``: the replay the plan refuses
+    (#1739), written by hand, so a re-run partition adds its window again."""
+
+    _partitioned_window(dbt, orchestration)
+    path = f"models/marts/{INCREMENTAL_MODEL}.sql"
+    dbt[path] = dbt[path].replace(
+        "incremental_strategy='delete+insert'", "incremental_strategy='append'"
+    )
 
 
 #: The ``verified`` variant (#1728): a documented column ``stg_order_items``
@@ -927,6 +1119,46 @@ VARIANTS: tuple[Variant, ...] = (
         "partitioned_table",
         "partitions on a model dbt materializes as a table",
         _partitioned_table,
+    ),
+    Variant(
+        "partitioned_no_macro",
+        "partitioned, without the macro a partitioned run reads relations by",
+        _partitioned_no_macro,
+    ),
+    Variant(
+        "partitioned_schema",
+        "partitioned, the macro under another file name, a custom schema",
+        _partitioned_schema,
+    ),
+    Variant(
+        "partitioned_macro_raises",
+        "partitioned, the project's own relation macro raising",
+        _partitioned_macro_raises,
+    ),
+    Variant(
+        "partitioned_macro_chatty",
+        "partitioned, the project's own relation macro logging more",
+        _partitioned_macro_chatty,
+    ),
+    Variant(
+        "partitioned_two_groups",
+        "partitioned, plus a second model in hourly partitions",
+        _partitioned_two_groups,
+    ),
+    Variant(
+        "partitioned_profile",
+        "partitioned, built under a second profile the component's cli_args name",
+        _partitioned_profile,
+    ),
+    Variant(
+        "partitioned_window",
+        "partitioned, with the window rewrite applied, delete+insert by key",
+        _partitioned_window,
+    ),
+    Variant(
+        "partitioned_window_append",
+        "partitioned_window under append, the replay the plan refuses",
+        _partitioned_window_append,
     ),
     Variant(
         "verified",

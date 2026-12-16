@@ -95,6 +95,10 @@ INTERNAL_REFUSALS = {
     # Caught before a caller sees it: a window with more cron ticks than one
     # read lists becomes an `unchecked` reading, `too_many_ticks` (#1733).
     "TooManyTicksError",
+    # Wrapped before a caller sees it: the Dex component turns it into
+    # DexComponentError (`source_key_refused`), the ejected module into
+    # ScheduleRefusedError (#1747).
+    "SourceKeyError",
     # Caught before a caller sees it: `dex init` reports the Elementary install
     # as `not_offered` with the refusal's words as its `reason` (#1464).
     "InstallRefusedError",
@@ -165,6 +169,10 @@ INTERNAL_REFUSALS = {
     # Raised in the team's own Dagster process by the module `transform
     # orchestration eject` writes, when it loads, never by the engine (#1751).
     "ScheduleRefusedError",
+    # Raised in the Dagster process by a partitioned run, before dbt builds
+    # (#1740): Dagster records it as the step's failure, and the engine never
+    # raises it.
+    "PartitionedRunRefusedError",
     # `dex config set` or `unset` refusing a change that would break the file.
     # The config verbs run before any engine exists and have no DexEngine method,
     # so a host never reaches it; it is a RequestError, which a host does import.

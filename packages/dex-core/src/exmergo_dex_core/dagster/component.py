@@ -107,8 +107,9 @@ import dagster as dg
 import yaml
 from dagster.components.resolved.context import ResolutionContext
 from dagster.components.resolved.model import Resolver
-from dagster_dbt import DbtProject, DbtProjectComponent
+from dagster_dbt import DagsterDbtTranslator, DbtProject, DbtProjectComponent
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+from dagster_dbt.components.dbt_project.component import DbtProjectComponentTranslator
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
@@ -116,21 +117,17 @@ from ..check_cadence import SCHEDULED_CHECKS_JOB, blocks
 from ..config import CONFIG_FILE, DEX_DIR, DexConfig, load_config
 from ..errors import DexError
 from ..orchestration_schedule import (
-    SCHEDULE_FILE,
     ScheduleEntry,
     ScheduleFile,
     read_schedule,
 )
 from ..orchestration_templates import (
-    ENV_TEMPLATE_ATTRIBUTES,
-    MAX_EXPANDED_VALUES,
-    MAX_NESTING_DEPTH,
     DexComponentError,
     TemplateProblem,
     attribute_problems,
     component_file_problems,
     store_backend_problem,
-    store_credential_problem,
+    store_credential_refusal,
 )
 from ..session_cap import (
     SESSION_CEILING_CAP_ENV,
@@ -149,6 +146,7 @@ from .ejected import (
     partition_groups,
     partitioned_dbt_assets,
     placement,
+    refresh_args,
     refuse_partitions_with_selector,
     selected_ids,
     window_vars,
@@ -285,63 +283,12 @@ LOAD_MODE_METADATA_KEY = "dex/load_mode"
 # `transform classify` reads too (#1721): one rule, so the component and the
 # classifier cannot disagree. Here it is only turned into refusals.
 
-#: What each problem the shared rule reports reads as, as a refusal. A problem
-#: never carries the text it refused, and neither does its message.
-_REFUSALS = {
-    "block": (
-        "attribute `{where}` holds a template block or comment; this component "
-        "allows only {{{{ context.project_root }}}} and {{{{ env.DEX_* }}}} or "
-        "{{{{ env.DBT_* }}}}"
-    ),
-    "unclosed": "attribute `{where}` opens a template it never closes",
-    "not_allowed": (
-        "attribute `{where}` holds a template this component does not allow; it "
-        "allows only {{{{ context.project_root }}}} and {{{{ env.DEX_* }}}} or "
-        "{{{{ env.DBT_* }}}}"
-    ),
-    "env_name": (
-        "attribute `{where}` reads an environment variable this component does "
-        "not allow: a template reads a DEX_ or DBT_ variable that is not "
-        "credential-like, and a credential is read where it is used, never "
-        "through {file}"
-    ),
-    "env_attribute": (
-        "attribute `{where}` reads an environment variable; a template may read "
-        "one only in {attributes}, where a deployment names its own target and "
-        "paths"
-    ),
-    "file_key": (
-        "{file} holds `{where}`; the Dex component takes `type` and "
-        "`attributes` only, so nothing applies a condition, a policy or a "
-        "template variable beside dex_schedule.yml"
-    ),
-    "alias_cycle": (
-        "{file} has a value that contains itself through a YAML alias; a "
-        "component file is a tree"
-    ),
-    "too_large": (
-        "{file} expands, through YAML aliases, to more than "
-        f"{MAX_EXPANDED_VALUES} values in `{{where}}`; a component file is far "
-        "smaller"
-    ),
-    "too_deep": (
-        f"{{file}} nests deeper than {MAX_NESTING_DEPTH} levels in "
-        "`{where}`, aliases followed; a component file is far shallower"
-    ),
-}
-
 #: The name a refusal gives the component file where none was read.
 _DEFAULT_COMPONENT_FILE = "defs.yaml"
 
 
 def _refuse(problem: TemplateProblem, file: str = _DEFAULT_COMPONENT_FILE) -> None:
-    raise DexComponentError(
-        _REFUSALS[problem.code].format(
-            where=problem.where,
-            attributes=", ".join(ENV_TEMPLATE_ATTRIBUTES),
-            file=file,
-        )
-    )
+    raise DexComponentError(problem.code, where=problem.where, file=file)
 
 
 def _component_file(context: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -419,17 +366,12 @@ def _store_options(store: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     variable, read where the backend runs, never here."""
 
     if not isinstance(store, Mapping):
-        raise DexComponentError(
-            "attribute `store` is a mapping: {backend: <name>, <option>: ...}"
-        )
+        raise DexComponentError("store_not_mapping")
     backend = store.get("backend")
     if not isinstance(backend, str) or not backend.strip():
-        raise DexComponentError(
-            "attribute `store` names its backend: {backend: <name>, ...}"
-        )
-    problem = store_backend_problem(backend)
-    if problem is not None:
-        raise DexComponentError(problem)
+        raise DexComponentError("store_backend_unnamed")
+    if store_backend_problem(backend) is not None:
+        raise DexComponentError("store_backend_not_a_name")
     options = {str(k): v for k, v in store.items() if k != "backend"}
     _refuse_store_credentials(options, "store")
     return backend.strip(), options
@@ -439,9 +381,10 @@ def _refuse_store_credentials(value: Any, where: str) -> None:
     """Refuse a credential anywhere in the store's options, by the rule a plan
     also holds an orchestration file to before showing it in a diff (#1721)."""
 
-    problem = store_credential_problem(value, where)
+    problem = store_credential_refusal(value, where)
     if problem is not None:
-        raise DexComponentError(problem)
+        code, params = problem
+        raise DexComponentError(code, **params)
 
 
 # --- the component -------------------------------------------------------------------
@@ -541,29 +484,18 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         manager = self.project
         if not isinstance(manager, DbtProjectArgsManager):
-            raise DexComponentError(
-                "attribute `project` names the dbt project's folder in this "
-                "repository (a path, or {project_dir: ...}); a Dex component applies "
-                "a schedule to the project Dex authors"
-            )
+            raise DexComponentError("project_not_named")
         named = manager.args.target
         if self.target is not None and named is not None and named != self.target:
-            raise DexComponentError(
-                "the dbt target is named twice, as `target` and as "
-                "`project.target`, and they differ; name it once"
-            )
+            raise DexComponentError("target_named_twice")
         target = self.target or named
         if not target:
-            raise DexComponentError(
-                "no dbt target is named; set `target` (a deployment usually sets "
-                "{{ env.DBT_TARGET }}), since a target left to the profile's default "
-                "may be the dev target"
-            )
+            raise DexComponentError("target_unnamed")
         project_dir = Path(manager.args.project_dir)
         root = _repository_root(project_dir)
         config = load_config(root)
         if config is None:  # pragma: no cover - _repository_root found the file
-            raise DexComponentError(f"no {DEX_DIR}/{CONFIG_FILE} at {root}")
+            raise DexComponentError("config_missing", detail=str(root))
         build = _DEV_BUILD.get() if mode == DEV_BUILD else None
         args = manager.args
         if mode == DEV_BUILD:
@@ -576,9 +508,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 self.dbt_executable = build.dbt_executable
         _check_mode(mode, target, config)
         if self.schedule is None:
-            raise DexComponentError(
-                "attribute `schedule` names the dex_schedule.yml this component applies"
-            )
+            raise DexComponentError("schedule_unnamed")
         self._schedule_file = read_schedule(self.schedule)
         self._config = config
         self._root = root
@@ -625,13 +555,8 @@ class DexDbtProjectComponent(DbtProjectComponent):
         except Exception as error:
             unresolved = type(error).__name__
         if unresolved is not None:
-            raise DexComponentError(
-                "the store backend is not one this install can select (no shipped "
-                "or registered backend, or module:attribute that resolves, has "
-                f"that name; {unresolved}); the name is not repeated, since a "
-                "credential may be written there. Check `store.backend`, or the "
-                "repository's cache.backend where it is left out"
-            )
+            # The name is not passed: a credential may be written there.
+            raise DexComponentError("store_backend_unresolved", type=unresolved)
         refused: str | None = None
         try:
             store = build_store(
@@ -644,9 +569,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
             # outside the handler, so the error does not even sit behind this one
             # as its context, where anything walking the chain would print it.
             raise DexComponentError(
-                f"the store backend '{backend}' refused to build ({refused}); its "
-                "message is withheld, since it may repeat an option. Build it with "
-                "the same options outside Dagster to read it"
+                "store_backend_refused", backend=backend, type=refused
             )
         cap = _session_cap(config)
         if mode == DEPLOYMENT:
@@ -689,14 +612,16 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
     def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:
         """The dbt arguments, with the held-out tests excluded from a run that
-        materializes (#1725): they run only in a ``jobs:`` entry's job; and a
+        materializes (#1725): they run only in a ``jobs:`` entry's job; a
         partitioned run's window as the vars ``min_date`` and ``max_date``
-        (#1738)."""
+        (#1738); and ``--full-refresh`` where a partitioned run's config sets
+        ``full_refresh`` (#1740)."""
 
         return with_window(
             [
                 *super().get_cli_args(context),
                 *materialization_args(context, getattr(self, "_placement", None)),
+                *refresh_args(context),
             ],
             window_vars(context),
         )
@@ -773,9 +698,33 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> dg.AssetKey:
         """A source's key as the models' dependencies carry it: through the
         component's translator, so a ``translation`` that changes keys (a
-        ``key_prefix``) changes this one too."""
+        ``key_prefix``) changes this one too, and a mapped source's key is the
+        key of the asset that loads it (#1747)."""
 
         return self.translator.get_asset_spec(manifest, unique_id, project).key
+
+    def _mapped_sources(self, manifest: Mapping[str, Any]) -> dict[str, dg.AssetKey]:
+        """Each source ``orchestration.source_keys`` maps, by ``unique_id``, with
+        the key of the asset that loads it (#1747). Refuses a mapping naming a
+        source the manifest lacks, or disagreeing with the source's own
+        ``meta.dagster.asset_key``."""
+
+        cached = getattr(self, "_source_keys_resolved", None)
+        if cached is not None:
+            return cached
+        from ..orchestration_source_keys import SourceKeyError, resolve
+
+        config = getattr(self, "_config", None)
+        mapping = config.orchestration.source_keys if config is not None else {}
+        try:
+            resolved = resolve(manifest, mapping)
+        except SourceKeyError as error:
+            raise DexComponentError(
+                "source_key_refused", detail=str(error), name=error.source
+            ) from error
+        keys = {uid: dg.AssetKey(list(parts)) for uid, parts in resolved.items()}
+        self._source_keys_resolved = keys
+        return keys
 
     def _apply(
         self, manifest: Mapping[str, Any], project: DbtProject | None
@@ -822,9 +771,12 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 # entries, and the second would replace the first unseen.
                 first = applied[unique_id].entry
                 raise DexComponentError(
-                    f"{SCHEDULE_FILE}: {first.label} (line {first.line}) and "
-                    f"{entry.label} (line {entry.line}) name the same model "
-                    f"({unique_id}); one entry per model"
+                    "schedule_duplicate_model",
+                    first_name=first.name,
+                    first_line=first.line,
+                    name=entry.name,
+                    line=entry.line,
+                    unique_id=unique_id,
                 )
             parents = (
                 manifest["nodes"][unique_id].get("depends_on", {}).get("nodes", [])
@@ -861,8 +813,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         if unique_id in manifest.get("sources", {}):
             # No entry applies anything to a source, and the schedule's own
             # source keys are read through here (_source_key), so a source never
-            # reaches the entries.
-            return spec
+            # reaches the entries. A mapped source takes the key of the asset
+            # that loads it, exactly, with no `translation` prefix (#1747).
+            mapped = self._mapped_sources(manifest).get(unique_id)
+            return spec if mapped is None else spec.replace_attributes(key=mapped)
         found = self._applied_for(manifest, project).get(unique_id)
         if found is None:
             return spec
@@ -909,6 +863,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
         )
 
     @cached_property
+    def translator(self) -> DagsterDbtTranslator:
+        return _SourceKeyTranslator(self, self.translation_settings)
+
+    @cached_property
     def _ownership(self) -> Ownership:
         return Ownership(group_by_folder=self.group_by_folder)
 
@@ -938,6 +896,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
     ) -> dg.Definitions:
         project = self._project_manager.get_project(state_path)
         manifest = validate_manifest(project.manifest_path)
+        # Resolved here, not only where a source's spec is built, so a mapping
+        # naming a source a model-only project lacks is refused too (#1747).
+        self._mapped_sources(manifest)
         self._applied = self._apply(manifest, project)
         definitions = self._partitioned_defs(context, state_path, project, manifest)
         self._placement: Placement = placement(definitions, manifest)
@@ -1087,6 +1048,13 @@ class DexDbtProjectComponent(DbtProjectComponent):
                     context=run_context, dbt=DbtCliResource(project)
                 )
 
+        def build_args(run_context: dg.AssetExecutionContext) -> list[str]:
+            # The run's own dbt arguments, whose --vars, --profile, --target
+            # and --profiles-dir the relation read passes (#1740), resolved
+            # as the run resolves them.
+            with _set_resolution_context(res_ctx):
+                return self.get_cli_args(run_context)
+
         op_spec = self._get_op_spec(project)
         partitioned = [
             partitioned_dbt_assets(
@@ -1097,6 +1065,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 name=op_spec.name,
                 exclude=exclude,
                 run=run,
+                # The relation check's `dbt run-operation` (#1740), on the
+                # project and target the run builds with.
+                dbt=lambda: DbtCliResource(project),
+                build_args=build_args,
                 pool=op_spec.pool,
                 # The component's own op tags, never the base assets' dbt
                 # selection tags: the group selects its own models.
@@ -1123,7 +1095,14 @@ class DexDbtProjectComponent(DbtProjectComponent):
         return observation.Observer(
             engine=self._observation_engine,
             assets=observation.observed_assets(
-                [entry for entry, _ in entries], manifest, unique_ids, keys
+                [entry for entry, _ in entries],
+                manifest,
+                unique_ids,
+                keys,
+                # A mapped source's key is the ingestion asset's, which that
+                # asset defines: Dex defines none of its own there, and still
+                # probes the source (#1747).
+                external=frozenset(self._mapped_sources(manifest)),
             ),
         )
 
@@ -1375,6 +1354,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
             "unscheduled": sorted(set(where.held_out) - reached),
             "not_checks": list(where.not_checks),
             "jobs": [job.record() for job in jobs],
+            # How a materializing run excludes the held-out tests, and each
+            # place dbt's tag reading and Dex's rule disagree, for the plan's
+            # load check (#1886).
+            "exclude": {"form": where.form, "items": list(where.exclude)},
+            "cases": [dict(case) for case in where.cases],
         }
 
     def _write_graph(
@@ -1460,11 +1444,7 @@ def _repository_root(project_dir: Path) -> Path:
     for folder in (project_dir.resolve(), *project_dir.resolve().parents):
         if (folder / DEX_DIR / CONFIG_FILE).is_file():
             return folder
-    raise DexComponentError(
-        f"no {DEX_DIR}/{CONFIG_FILE} at or above the dbt project; the component "
-        "reads the repository's Dex configuration to know the dev target it must "
-        "not deploy to"
-    )
+    raise DexComponentError("config_missing")
 
 
 def _dev_build_args(args: Any, build: DevBuild) -> Any:
@@ -1479,11 +1459,7 @@ def _dev_build_args(args: Any, build: DevBuild) -> Any:
 
     named = Path(args.project_dir).resolve()
     if named != Path(build.project_dir).resolve():
-        raise DexComponentError(
-            "attribute `project` names a dbt project other than the one Dex builds "
-            "(the dbt project .dex/config.yml resolves); a dev build materializes "
-            "the project Dex authors"
-        )
+        raise DexComponentError("dev_build_other_project")
     return replace(
         args,
         target_path=os.fspath(build.target_path),
@@ -1548,17 +1524,14 @@ def _check_mode(mode: str, target: str, config: DexConfig) -> None:
             assert_dev_target(target, config.dbt_target, prod=config.dbt_prod_target)
         except DexError as error:
             raise DexComponentError(
-                f"a dev_build load runs on the dev target Dex builds into: {error}"
+                "dev_build_not_dev_target", detail=str(error)
             ) from None
         return
     if mode != DEPLOYMENT:  # pragma: no cover - the context variable holds two values
-        raise DexComponentError(f"unknown load mode {mode!r}")
+        raise DexComponentError("unknown_load_mode", mode=mode)
     if target.lower() in dev:
         raise DexComponentError(
-            f"the dbt target '{target}' is the dev target Dex builds into "
-            f"(dbt_target: {config.dbt_target or 'dev'}); a deployment loads on its "
-            "own target, so it cannot write into Dex's dev namespace. Set `target` "
-            "(for example {{ env.DBT_TARGET }}) to the deployment's target"
+            "target_is_dev", target=target, dev_target=config.dbt_target or "dev"
         )
 
 
@@ -1616,6 +1589,18 @@ def _pin_process_cap(cap: float | None) -> None:
     _PROCESS_CAP["wrote"] = value
 
 
+class _SourceKeyTranslator(DbtProjectComponentTranslator):
+    """The component's translator, giving a mapped source its ingestion key
+    wherever dagster-dbt asks for a key alone: the observations it emits on a
+    test's parents when the test ran outside the check selection read
+    ``get_asset_key``, which never reaches ``get_asset_spec`` (#1747)."""
+
+    def get_asset_key(self, dbt_resource_props: Mapping[str, Any]) -> dg.AssetKey:
+        mapped = getattr(self.component, "_source_keys_resolved", None) or {}
+        key = mapped.get(str(dbt_resource_props.get("unique_id")))
+        return key if key is not None else super().get_asset_key(dbt_resource_props)
+
+
 @dataclass(frozen=True)
 class _ManifestIndex:
     """The manifest's models by name and sources by (source, table), read
@@ -1660,13 +1645,14 @@ def _model_unique_id(index: _ManifestIndex, entry: ScheduleEntry) -> str:
         ]
     if not found:
         raise DexComponentError(
-            f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) names a model the "
-            "dbt project's manifest does not have"
+            "schedule_unknown_model", name=entry.name, line=entry.line
         )
     if len(found) > 1:
         raise DexComponentError(
-            f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) names more than one "
-            f"model ({', '.join(sorted(u for u, _ in found))})"
+            "schedule_ambiguous_model",
+            name=entry.name,
+            line=entry.line,
+            ids=",".join(sorted(u for u, _ in found)),
         )
     return found[0][0]
 
@@ -1676,9 +1662,9 @@ def _source_unique_id(index: _ManifestIndex, entry: ScheduleEntry) -> str:
     found = index.sources.get((source_name, table), [])
     if len(found) != 1:
         raise DexComponentError(
-            f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}) names a source the "
-            "dbt project's manifest "
-            + ("does not have" if not found else "holds more than once")
+            "schedule_ambiguous_source" if found else "schedule_unknown_source",
+            name=entry.name,
+            line=entry.line,
         )
     return found[0]
 
@@ -1724,6 +1710,9 @@ def _policy(entry: ScheduleEntry) -> Any:
         )
     except Exception as error:  # Dagster's CheckError, among others
         raise DexComponentError(
-            f"{SCHEDULE_FILE}: {entry.label} (line {entry.line}): Dagster refuses "
-            f"its freshness policy: {error}"
+            "freshness_refused",
+            detail=str(error),
+            kind=entry.kind,
+            name=entry.name,
+            line=entry.line,
         ) from None

@@ -3692,8 +3692,17 @@ def test_demo_creates_only_what_it_names_and_never_a_second_config(
     assert main(["--repo-root", str(repo), "demo"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["data"]["created"][:2] == ["dex_demo.duckdb", ".dex/config.yml"]
+    # The dbt project, then the orchestration project and its DAGSTER_HOME
+    # (#1741), all under the demo's own directory.
     assert all(
-        path.startswith("demo_project/dbt/") for path in payload["data"]["created"][2:]
+        path.startswith(
+            (
+                "demo_project/dbt/",
+                "demo_project/orchestration/",
+                "demo_project/dagster_home/",
+            )
+        )
+        for path in payload["data"]["created"][2:]
     )
     written = sorted(
         p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()

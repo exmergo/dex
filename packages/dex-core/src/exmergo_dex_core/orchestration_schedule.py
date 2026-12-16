@@ -93,6 +93,12 @@ __all__ = [
 #: The file's name in the orchestration project.
 SCHEDULE_FILE = "dex_schedule.yml"
 
+#: The shipped dbt macro a partitioned run reads whether its models' relations
+#: exist through, with `dbt run-operation`, before dbt builds (#1740). The plan
+#: that writes a `partitions` entry writes it into the project's macro paths
+#: where the project defines none.
+RELATIONS_MACRO = "dex_relations_exist"
+
 #: The one version this release reads.
 SCHEDULE_VERSION = 1
 
@@ -308,6 +314,13 @@ def load_schedule(text: str) -> ScheduleFile:
         where = f"line {mark.line + 1}: " if mark is not None else ""
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {where}not YAML a schedule can be read from"
+        ) from None
+    except ValueError:
+        # A scalar YAML resolves and cannot construct, such as the date
+        # 2026-02-30, raises before the schedule's own checks read it.
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: a value is not one YAML can construct (a date "
+            "that does not exist, for one)"
         ) from None
     if not isinstance(document, dict):
         raise ScheduleFileError(
