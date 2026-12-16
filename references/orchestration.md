@@ -768,8 +768,7 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   `PATH`) and the location's `src` on `PYTHONPATH`. The load gets its own
   `DAGSTER_HOME` with telemetry off, none of `DEX_RESULT_MODE` or
   `DEX_SESSION_CEILING_CAP`, none of the variables no dbt child of Dex holds
-  (`MOTHERDUCK_TOKEN`, `motherduck_token`, ClickHouse Cloud's control-plane
-  keys), none of dbt's path variables (`DBT_PROJECT_DIR`,
+  (ClickHouse Cloud's control-plane keys), none of dbt's path variables (`DBT_PROJECT_DIR`,
   `DBT_TARGET_PATH`, `DBT_LOG_PATH` and their kin, so its parse never writes
   into the real tree), and every HTTP and gRPC proxy variable pointing at a
   closed loopback port, loopback excepted (dbt's `--version`, which
@@ -1631,7 +1630,7 @@ read or written. dbt runs
 materialization (see "Scheduled checks" above): a failing `dex_scheduled`
 test or monitor runs only in its job, so it never fails the build, under the
 environment Dex's own dbt child gets: `_CHILD_ENV_WITHHELD` left out
-(MotherDuck, forge and agent tokens), usage tracking off, the per-statement
+(forge and agent tokens), usage tracking off, the per-statement
 caps a billed connector sets. Dagster's console logger is held silent and
 dagster-dbt's echo of dbt's output is kept off the
 command's stdout. A dbt still running at the build's 600-second cap, or one
