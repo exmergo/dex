@@ -1210,6 +1210,12 @@ renders a declaration:
 declared before `monitors.vendor` was set, a dimension column profiled
 since it was declared, or a column whose unit, additivity or deadline was
 declared before, is proposed with a `monitors` field listing them.
+It also reports stale and withheld monitors for skipped models in
+`data.monitors`, including models whose inputs have not been profiled.
+Reading the report leaves YAML aliases intact. If an alias prevents a write,
+the proposed monitor is reported as `not_rendered` with reason `not_writable`.
+Before reporting filter values, Dex checks stored population filters for
+personal data just as it checks new filters.
 
 ### Elementary's PII tag on personal-data columns
 

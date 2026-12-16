@@ -787,6 +787,7 @@ class Domains:
     manifest: Any = None
     created: frozenset[str] = frozenset()
     note: str | None = None
+    pii_overrides: Any = None
 
     def read(self, model: str, column: str) -> DomainReading:
         """``column`` of ``model`` (a version label reads that version).

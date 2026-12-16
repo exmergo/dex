@@ -39,6 +39,7 @@ from typing import Any
 from .. import model_scope
 from .. import model_versions as mv
 from . import declarations as declarations_mod
+from . import monitors as monitors_mod
 from . import pii_tags
 from .declarations import Declaration, DeclarationError
 from .rewrite import RewriteError
@@ -79,6 +80,7 @@ class Outcome:
     proposals: list[Proposal] = field(default_factory=list)
     skipped: list[dict[str, Any]] = field(default_factory=list)
     elided: list[str] = field(default_factory=list)
+    skipped_monitor_rows: list[dict[str, Any]] = field(default_factory=list)
 
 
 # --- the selector -----------------------------------------------------------------
@@ -232,6 +234,24 @@ def propose(
     # the same gate as the monitors, or ``None`` where none is written.
     tag_name = _pii_tag(monitors, files)
 
+    def stored_monitors(
+        model: str, content: str | None
+    ) -> tuple[list[monitors_mod.Monitor], list[dict[str, Any]]]:
+        """Read only facts already on disk, without restyling an aliased entry."""
+        if monitors is None or content is None:
+            return [], []
+        stored = declarations_mod._monitor_declaration(
+            content, Declaration(model=model), monitor_domains
+        )
+        return monitors_mod.decide(
+            content,
+            stored,
+            monitors,
+            declarations_mod.model_outputs(rendered, view.model_paths, model),
+            dialect,
+            monitor_domains,
+        )
+
     for index, model in enumerate(order):
         given = by_model.get(model.lower())
         if len(outcome.proposals) >= cap and given is None:
@@ -253,30 +273,34 @@ def propose(
             payload, supplied_fields = _merge(payload, given)
         else:
             supplied_fields = []
-        if (
-            not fields
-            and not supplied_fields
-            and not _owes_generated_tests(model, rendered, view, render_tests, dialect)
-            and not _owes_monitors(
-                model, rendered, view, monitors, dialect, monitor_domains
-            )
-            and not _owes_pii_tags(model, rendered, tag_name)
-        ):
-            # Whether anything would have been proposed had nothing been declared
-            # yet: that separates a model already complete from one dex has no
-            # measured fact for.
-            candidates, _ = _absent_facts({**entry, "declared": {}}, rendered, view)
-            outcome.skipped.append(
-                _why_nothing(model, entry, complete=bool(candidates))
-            )
-            continue
-
         declaration = Declaration.model_validate({"model": model, **payload})
         sql_path = declarations_mod.model_sql_path(rendered, view.model_paths, model)
         path = declarations_mod.schema_path(
             rendered, model
         ) or declarations_mod._default_schema_path(sql_path or "", model)
+        stored_content = rendered.get(path) if sql_path is not None else None
+        has_facts = bool(fields or supplied_fields)
+        existing_monitors: list[dict[str, Any]] = []
         try:
+            if not has_facts:
+                owed, existing_monitors = stored_monitors(model, stored_content)
+                if (
+                    not owed
+                    and not _owes_generated_tests(
+                        model, rendered, view, render_tests, dialect
+                    )
+                    and not _owes_pii_tags(model, rendered, tag_name)
+                ):
+                    # Separate a complete model from one with no measured facts.
+                    candidates, _ = _absent_facts(
+                        {**entry, "declared": {}}, rendered, view
+                    )
+                    outcome.skipped.append(
+                        _why_nothing(model, entry, complete=bool(candidates))
+                    )
+                    outcome.skipped_monitor_rows.extend(existing_monitors)
+                    continue
+
             if given is None:
                 # A drafted fact the declaration check would refuse is a draft
                 # that does not fit this model, not a reason to refuse the batch.
@@ -316,6 +340,19 @@ def propose(
         except (RewriteError, DeclarationError) as exc:
             if given is not None and isinstance(exc, DeclarationError):
                 raise
+            if has_facts:
+                # The proposed facts never landed. Report only what the stored
+                # declaration implies, just as for a model with no new facts.
+                try:
+                    _, existing_monitors = stored_monitors(model, stored_content)
+                except (RewriteError, DeclarationError):
+                    # Keep the original refusal and never expose unsafe filters.
+                    existing_monitors = []
+            # A refused write did not add any of the monitors it would owe.
+            for row in existing_monitors:
+                if row["status"] == monitors_mod.ADDED:
+                    row.update(status=monitors_mod.NOT_RENDERED, reason="not_writable")
+            outcome.skipped_monitor_rows.extend(existing_monitors)
             outcome.skipped.append(
                 {
                     "model": model,
@@ -339,6 +376,7 @@ def propose(
             switch_owed = False
         if text == rendered.get(path) and not referenced and not switch_owed:
             outcome.skipped.append(_why_nothing(model, entry, complete=True))
+            outcome.skipped_monitor_rows.extend(monitor_rows)
             continue
         rendered[path] = text
         rendered.update(referenced)
@@ -582,78 +620,6 @@ def _owes_pii_tags(model: str, files: Mapping[str, str], tag_name: str | None) -
     return path is not None and pii_tags.owes(
         files.get(path), model, files.get("dbt_project.yml")
     )
-
-
-def _owes_monitors(
-    model: str,
-    files: Mapping[str, str],
-    view: Any,
-    monitors: Any,
-    dialect: str | None = None,
-    domains: Any = None,
-) -> bool:
-    """Whether the model's declaration gives a vendor monitor its YAML does not
-    list yet, with the gate open (#1482): a model declared before
-    ``monitors.vendor`` was set, which has no fact left to propose."""
-
-    if monitors is None or not monitors.open:
-        return False
-    sql_path = declarations_mod.model_sql_path(files, view.model_paths, model)
-    path = declarations_mod.schema_path(files, model)
-    if path is None or sql_path is None:
-        return False
-    rows: list[dict[str, Any]] = []
-    try:
-        declarations_mod.render(
-            files.get(path),
-            Declaration(model=model),
-            outputs=declarations_mod.model_outputs(files, view.model_paths, model),
-            dialect=dialect,
-            monitors=monitors,
-            monitor_rows=rows,
-            monitor_domains=domains,
-        )
-    except (RewriteError, DeclarationError):
-        return False
-    return any(row["status"] == "added" for row in rows)
-
-
-def unwritten_monitor_notes(
-    models: Iterable[str],
-    view: Any,
-    monitors: Any,
-    dialect: str | None = None,
-    domains: Any = None,
-) -> list[str]:
-    """Why a monitor the declarations give was not written, for models with
-    nothing left to propose (#1484): a dimension column the cache holds no
-    count for is not owed, so the model is skipped, and only this note says
-    which profile would settle it. Reads the repository and the cache only."""
-
-    from .monitors import domain_note
-
-    if monitors is None or not monitors.open or domains is None:
-        return []
-    files = {path: source.content for path, source in view.files.items()}
-    rows: list[dict[str, Any]] = []
-    for model in models:
-        path = declarations_mod.schema_path(files, model)
-        if path is None:
-            continue
-        try:
-            declarations_mod.render(
-                files.get(path),
-                Declaration(model=model),
-                outputs=declarations_mod.model_outputs(files, view.model_paths, model),
-                dialect=dialect,
-                monitors=monitors,
-                monitor_rows=rows,
-                monitor_domains=domains,
-            )
-        except (RewriteError, DeclarationError):
-            continue
-    note = domain_note(rows)
-    return [note] if note is not None else []
 
 
 def _merge(

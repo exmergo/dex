@@ -1782,7 +1782,7 @@ def render(
     if monitors is not None:
         to_write, rows = monitors_mod.decide(
             content,
-            _effective(text, declaration),
+            _monitor_declaration(text, declaration, monitor_domains),
             monitors,
             outputs,
             dialect,
@@ -2712,6 +2712,21 @@ def _effective(text: str, declaration: Declaration) -> Declaration:
         return Declaration.model_validate({**stated, "model": declaration.model})
     except ValueError:
         return declaration
+
+
+def _monitor_declaration(
+    text: str, declaration: Declaration, domains: monitors_mod.Domains | None
+) -> Declaration:
+    """Check stored filters too, before their literals can reach a monitor report."""
+    effective = _effective(text, declaration)
+    if effective.population is not None and effective.population.filters:
+        _check_filters(
+            effective.model,
+            effective.population,
+            domains.cache if domains is not None else None,
+            domains.pii_overrides if domains is not None else None,
+        )
+    return effective
 
 
 def _generated(

@@ -558,6 +558,7 @@ def plan(
                 intent=intent,
                 notes=["every edit matches the tree, so no plan was stored"],
                 warnings=unchanged_notes + scaffold_notes + declaration_notes,
+                monitors=monitors_report,
             ),
             schedule,
         )
@@ -584,6 +585,7 @@ def plan(
         result.warnings = (
             unchanged_notes + scaffold_notes + declaration_notes + result.warnings
         )
+        result.monitors = monitors_report
         return _with_load_check(_with_schedule(engine, result, schedule), load_check)
 
     from . import model_versions as versions_mod
@@ -1450,11 +1452,9 @@ def _monitor_domains(
             note = "the exploration cache could not be read"
     if cache is None and note is None:
         note = "there is no exploration cache yet"
+    overrides = pii_override_paths(engine.config.pii_overrides)
     if cache is not None:
-        cache = mask_overridden(
-            cache.model_copy(deep=True),
-            pii_override_paths(engine.config.pii_overrides),
-        )
+        cache = mask_overridden(cache.model_copy(deep=True), overrides)
     files = declarations_mod.post_change_files(view, edits)
     prior = {path: source.content for path, source in view.files.items()}
     created = frozenset(
@@ -1472,6 +1472,7 @@ def _monitor_domains(
         manifest=getattr(view, "manifest", None),
         created=created,
         note=note,
+        pii_overrides=overrides,
     )
 
 
@@ -2866,6 +2867,9 @@ def declare(
         "skipped": skipped,
         "elided_count": len(outcome.elided),
     }
+    monitors = _monitors()
+    skipped_monitors = outcome.skipped_monitor_rows
+    domain_note = monitors.domain_note(skipped_monitors)
     if not outcome.proposals:
         notes.append(
             "nothing to propose, so no plan was stored; every selected model is "
@@ -2877,33 +2881,20 @@ def declare(
         closed = monitor_gate.warning() if monitor_gate is not None else None
         if closed is not None:
             notes.append(closed)
-        # A dimension the cache holds no count for is owed nothing, so its
-        # model is skipped; the profile that would settle it is said (#1484).
-        notes.extend(
-            declare_mod.unwritten_monitor_notes(
-                selection.models, view, monitor_gate, _dialect(engine), monitor_domains
-            )
+        if domain_note is not None:
+            notes.append(domain_note)
+        return DeclareResult(
+            notes=notes,
+            monitors=(
+                monitors.report(monitor_gate, skipped_monitors)
+                if monitor_gate is not None
+                else None
+            ),
+            **common,
         )
-        return DeclareResult(notes=notes, **common)
 
-    # A selected model left unproposed whose only owed monitor is a dimension
-    # waiting on a profile is named here; the proposed ones report theirs in
-    # the plan's own data.monitors (#1484).
-    proposed = {p.model.lower() for p in outcome.proposals}
-    elided = {m.lower() for m in outcome.elided}
-    notes.extend(
-        declare_mod.unwritten_monitor_notes(
-            [
-                m
-                for m in selection.models
-                if m.lower() not in proposed and m.lower() not in elided
-            ],
-            view,
-            monitor_gate,
-            _dialect(engine),
-            monitor_domains,
-        )
-    )
+    if domain_note is not None:
+        notes.append(domain_note)
     payload = [
         p.declaration.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
         | {"model": p.model}
@@ -2922,6 +2913,10 @@ def declare(
         declarations=payload,
         attribute_rows=False,
     )
+    monitor_report = planned.monitors
+    if monitor_gate is not None:
+        planned_rows = monitor_report["monitors"] if monitor_report is not None else []
+        monitor_report = monitors.report(monitor_gate, planned_rows + skipped_monitors)
     return DeclareResult(
         plan_id=planned.plan_id,
         intent=planned.intent,
@@ -2933,9 +2928,7 @@ def declare(
         declarations=planned.declarations,
         semantic_proposal=planned.semantic_proposal,
         generated_tests=planned.generated_tests,
-        # Which monitors were written and why the rest were not (#1484): a
-        # dimension left out for its domain says so only here.
-        monitors=planned.monitors,
+        monitors=monitor_report,
         pii_tags=planned.pii_tags,
         orchestration=planned.orchestration,
         notes=notes + planned.notes,

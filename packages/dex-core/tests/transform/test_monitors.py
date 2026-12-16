@@ -28,6 +28,7 @@ from exmergo_dex_core.config import DexConfig, MonitorsConfig, load_config, save
 from exmergo_dex_core.transform import change_scope
 from exmergo_dex_core.transform import monitors as mon
 from exmergo_dex_core.transform.declarations import (
+    DeclarationError,
     decisions,
     parse_declarations,
     render,
@@ -736,7 +737,9 @@ def test_transform_declare_writes_the_monitors_an_earlier_declaration_owes(
         )
 
     _repo(tmp_path, vendor=None)
-    assert declare()["data"]["plan_id"] is None
+    unconfigured = declare()["data"]
+    assert unconfigured["plan_id"] is None
+    assert "monitors" not in unconfigured
 
     _repo(tmp_path)
     proposed = declare()
@@ -2044,6 +2047,156 @@ def test_the_plan_writes_a_dimension_monitor_from_the_cached_domain(
     ]
 
 
+@pytest.mark.parametrize("command", ["plan", "declare"])
+def test_unchanged_models_still_report_stale_monitors(
+    dbt_project_dir: Path, tmp_path: Path, capsys, command: str
+):
+    _install(dbt_project_dir)
+    _repo(tmp_path)
+    _save(tmp_path, _cache(_profile("status", 3)))
+    planned = _plan(tmp_path, capsys, DIMENSIONED)
+    assert planned["status"] == "ok", planned["errors"]
+    applied = _dex(["--repo-root", str(tmp_path), "transform", "apply"], capsys)
+    assert applied["status"] == "ok", applied["errors"]
+
+    _save(tmp_path, _cache(_profile("status", 25)))
+    if command == "plan":
+        result = _plan(tmp_path, capsys, DIMENSIONED)
+    else:
+        result = _dex(
+            ["--repo-root", str(tmp_path), "transform", "declare", "fct_orders"], capsys
+        )
+    assert result["status"] == "ok", result["errors"]
+    assert result["data"]["plan_id"] is None
+    assert result["diffs"] == []
+    report = result["data"]["monitors"]
+    stale = [r for r in report["monitors"] if r["status"] == mon.STALE]
+    assert [(r["model"], r["column"], r["distinct_count"]) for r in stale] == [
+        ("fct_orders", "status", 25)
+    ]
+    assert report["counts"][mon.STALE] == 1
+
+
+@pytest.mark.parametrize("enabled", [None, "false"])
+def test_unprofiled_inputs_do_not_hide_declared_monitors(
+    dbt_project_dir: Path, tmp_path: Path, capsys, enabled: str | None
+):
+    _install(dbt_project_dir, enabled=enabled)
+    _repo(tmp_path)
+    marts = dbt_project_dir / "models" / "marts"
+    marts.mkdir()
+    (marts / "fct_orders.sql").write_text(
+        "select id as order_id, current_timestamp as ordered_at\n"
+        "from {{ ref('stg_customers') }}\n",
+        encoding="utf-8",
+    )
+    (marts / "fct_orders.yml").write_text(
+        _render(_time("ordered_at"), gate=None), encoding="utf-8"
+    )
+    result = _dex(
+        ["--repo-root", str(tmp_path), "transform", "declare", "fct_orders"], capsys
+    )
+    assert result["status"] == "ok", result["errors"]
+    report = result["data"]["monitors"]
+    assert [r["test"] for r in report["monitors"]] == [VOLUME, FRESHNESS]
+    if enabled is None:
+        assert result["data"]["plan_id"] is not None
+        assert result["data"]["skipped"] == []
+        assert report["counts"] == {mon.ADDED: 2}
+    else:
+        assert result["data"]["plan_id"] is None
+        [skipped] = result["data"]["skipped"]
+        assert skipped["reason"] == "unprofiled_inputs"
+        assert report["counts"] == {mon.NOT_RENDERED: 2}
+        assert {r["reason"] for r in report["monitors"]} == {mon.PRODUCTION_DISABLED}
+
+
+def _declare_stored(
+    project: Path,
+    tmp_path: Path,
+    capsys,
+    content: str,
+    *,
+    enabled: str = "false",
+    supplied: bool = False,
+):
+    _install(project, enabled=enabled)
+    _repo(tmp_path)
+    marts = project / "models" / "marts"
+    marts.mkdir()
+    (marts / "fct_orders.sql").write_text(
+        "select id, email, current_timestamp as ordered_at\n"
+        "from {{ ref('stg_customers') }}\n",
+        encoding="utf-8",
+    )
+    schema = marts / "fct_orders.yml"
+    schema.write_text(content, encoding="utf-8")
+    args = ["--repo-root", str(tmp_path), "transform", "declare", "fct_orders"]
+    if supplied:
+        edits = tmp_path / "edits.json"
+        edits.write_text(
+            json.dumps(
+                {"declarations": [{"model": "fct_orders", "description": "Orders."}]}
+            ),
+            encoding="utf-8",
+        )
+        args.extend(["--edits-file", str(edits)])
+    result = _dex(args, capsys)
+    assert schema.read_text(encoding="utf-8") == content
+    assert result["status"] == "ok", result["errors"]
+    assert result["data"]["plan_id"] is None
+    return result
+
+
+@pytest.mark.parametrize("enabled", ["false", "true"])
+@pytest.mark.parametrize("supplied", [False, True])
+def test_skipped_aliased_entry_reports_monitors_without_restyling(
+    dbt_project_dir: Path, tmp_path: Path, capsys, enabled: str, supplied: bool
+):
+    content = (
+        "shared: &time {dex: {role: time}}\n"
+        "models:\n"
+        "  - {name: fct_orders, columns: [{name: ordered_at, config: {meta: *time}}]}\n"
+    )
+    result = _declare_stored(
+        dbt_project_dir, tmp_path, capsys, content, enabled=enabled, supplied=supplied
+    )
+    rows = result["data"]["monitors"]["monitors"]
+    assert [row["test"] for row in rows] == [VOLUME, FRESHNESS]
+    assert {row["status"] for row in rows} == {mon.NOT_RENDERED}
+    reason = mon.PRODUCTION_DISABLED if enabled == "false" else "not_writable"
+    assert {row["reason"] for row in rows} == {reason}
+
+
+def test_skipped_model_never_reports_a_stored_personal_filter(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    literal = "private@example.invalid"
+    content = _render(_filtered({"column": "email", "includes": [literal]}), gate=None)
+    result = _declare_stored(dbt_project_dir, tmp_path, capsys, content)
+    assert literal not in json.dumps(result)
+    assert result["data"]["monitors"]["monitors"] == []
+
+
+def test_effective_population_checks_cache_flags_and_honors_reviewed_columns():
+    from exmergo_dex_core.cache import PIICategory, PIIFlag
+
+    flag = PIIFlag(category=PIICategory.EMAIL, confidence=1.0)
+    domains = _domains(_profile("status", 3, pii=flag))
+    content = _render(
+        _filtered({"column": "status", "includes": ["placed"]}), gate=None
+    )
+    rows = []
+    payload = {"model": "fct_orders"}
+    with pytest.raises(DeclarationError, match="committed to git"):
+        _render(payload, content=content, rows=rows, domains=domains)
+    assert rows == []
+    domains.pii_overrides = {"fct_orders.status"}
+    _render(payload, content=content, rows=rows, domains=domains)
+    assert len(rows) == 2
+    assert all("placed" in row["arguments"]["where_expression"] for row in rows)
+
+
 def test_the_plan_names_the_profile_a_dimension_needs(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
@@ -2649,6 +2802,13 @@ def test_transform_declare_names_the_profile_a_skipped_model_owes_beside_a_propo
 
     assert both["data"]["plan_id"] is not None, both["errors"]
     assert [p["model"] for p in both["data"]["proposed"]] == ["stg_accounts"]
+    report = both["data"]["monitors"]
+    withheld_dimensions = [r for r in report["monitors"] if r["test"] == DIMENSION]
+    assert {(r["model"], r["reason"]) for r in withheld_dimensions} == {
+        ("stg_accounts", mon.NOT_PROFILED),
+        ("stg_customers", mon.NOT_PROFILED),
+    }
+    assert report["counts"][mon.NOT_RENDERED] == 2
     said = json.dumps(both["data"]["notes"])
     assert "stg_customers.tier" in said
     assert "stg_accounts.tier" not in said
