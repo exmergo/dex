@@ -498,9 +498,10 @@ GROUPS: dict[str, tuple[str, ...]] = {
     ),
     # What else a scheduled-checks job runs (#1887): fixture copies, each
     # loaded once, and dbt run directly over each job's selection. Not yet
-    # timed in CI; cut by fixture: the twins and the quiet job here (45s on a
-    # Windows workstation), the folder named as a check, its relationships
-    # test, the op's exclude and the ejected load in -b (101s there).
+    # timed in CI; cut by fixture: the twins, the quiet job and selection by
+    # name here (63s on a Windows workstation), the folder named as a check,
+    # its relationships test, the op's exclude and the ejected load in -b
+    # (101s there).
     "orchestration-job-reach": (_JOB_REACH,),
     "orchestration-job-reach-b": _cut(
         _JOB_REACH,

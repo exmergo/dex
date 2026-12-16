@@ -104,17 +104,17 @@ def test_a_job_whose_check_shares_its_name_is_reported_with_it_and_priced(
     root, _ = _root(tmp_path, monkeypatch, _document({SCHEDULED_CHECKS_JOB: [TWIN]}))
     result = _plan(root, *EDITS)
     row = _job(result)
-    assert row["reached"] == [
+    assert row.get("reached") == [
         {"unique_id": TWIN["unique_id"], "name": "twin_audit", "model": "stg_a"}
     ]
-    assert result.orchestration["job_reach"] == {
+    assert result.orchestration.get("job_reach") == {
         "status": "noted",
         "jobs": [{"name": SCHEDULED_CHECKS_JOB, "tests": [TWIN["unique_id"]]}],
     }
     price = row["price"]
     # The job's own two tests and the twin, priced in one call.
     assert row["tests"] == 2
-    assert price["tests"] == 3 and price["reached"] == 1
+    assert price["tests"] == 3 and price.get("reached") == 1
     (twin,) = [t for t in price["by_test"] if t.get("reached")]
     assert twin["unique_id"] == TWIN["unique_id"]
     assert twin["cost"]["status"] == "estimated"
@@ -131,7 +131,7 @@ def test_a_job_whose_checks_reach_nothing_beyond_themselves_reads_as_today(
     result = _plan(root, *EDITS)
     row = _job(result)
     assert "reached" not in row
-    assert result.orchestration["job_reach"] == {"status": "clean", "jobs": []}
+    assert result.orchestration.get("job_reach") == {"status": "clean", "jobs": []}
     assert set(row["price"]) == TODAY
     assert row["price"]["tests"] == 2
     assert row["price"]["per_run"]["complete"] is True
@@ -167,13 +167,13 @@ def test_a_reach_not_read_leaves_the_price_partial_naming_why(
     root, _ = _root(tmp_path, monkeypatch, graph)
     result = _plan(root, *EDITS, **kwargs)
     price = _job(result)["price"]
-    assert price["reach"] == {"status": "not_read", "reason_code": reason}
+    assert price.get("reach") == {"status": "not_read", "reason_code": reason}
     assert price["per_run"]["complete"] is False
     assert price["per_day"]["complete"] is False
     # Its own tests are still priced, and nothing is named as reached.
     assert price["tests"] == 2
     assert "reached" not in _job(result)
-    assert result.orchestration["job_reach"]["status"] == "not_checked"
+    assert (result.orchestration.get("job_reach") or {}).get("status") == "not_checked"
     assert any("its per-day price is partial" in w for w in result.warnings)
 
 
@@ -191,7 +191,10 @@ def test_a_location_with_no_dex_component_leaves_the_price_partial(
     )
     result = _plan(root, *EDITS)
     price = _job(result)["price"]
-    assert price["reach"] == {"status": "not_read", "reason_code": "no_dex_component"}
+    assert price.get("reach") == {
+        "status": "not_read",
+        "reason_code": "no_dex_component",
+    }
     assert price["per_run"]["complete"] is False
 
 
@@ -215,7 +218,7 @@ def test_a_second_job_is_named_with_what_it_reaches_and_never_priced(
     result = _plan(root, *EDITS)
     audit = _job(result, AUDIT)
     assert audit["status"] == "hand_added"
-    assert audit["reached"] == [
+    assert audit.get("reached") == [
         {"unique_id": other["unique_id"], "name": "audit_twin", "model": "stg_a"}
     ]
     assert "price" not in audit
@@ -236,12 +239,12 @@ def test_an_ejected_location_reads_the_reach_as_not_checked(tmp_path, monkeypatc
     root, _ = _root(tmp_path, monkeypatch, _document({SCHEDULED_CHECKS_JOB: [TWIN]}))
     (root / ORCH / "dex_ejected.yml").write_text("version: 1\n", "utf-8")
     result = _plan(root, *EDITS)
-    assert result.orchestration["job_reach"] == {
+    assert result.orchestration.get("job_reach") == {
         "status": "not_checked",
         "reason_code": "ejected",
     }
     price = _job(result)["price"]
-    assert price["reach"] == {"status": "not_read", "reason_code": "ejected"}
+    assert price.get("reach") == {"status": "not_read", "reason_code": "ejected"}
     assert price["per_run"]["complete"] is False
 
 
