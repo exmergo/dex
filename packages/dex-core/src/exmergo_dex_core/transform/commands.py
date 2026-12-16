@@ -584,7 +584,9 @@ def plan(
         result.warnings = (
             unchanged_notes + scaffold_notes + declaration_notes + result.warnings
         )
-        return _with_load_check(_with_schedule(engine, result, schedule), load_check)
+        return _with_load_check(
+            _with_schedule(engine, result, schedule, load_check), load_check
+        )
 
     from . import model_versions as versions_mod
 
@@ -756,7 +758,9 @@ def plan(
     _offer_refactor_comparison(engine, result, edits)
     if toggle_stated is not None:
         _check_toggle(engine, result, toggle_stated)
-    return _with_load_check(_with_schedule(engine, result, schedule), load_check)
+    return _with_load_check(
+        _with_schedule(engine, result, schedule, load_check), load_check
+    )
 
 
 def _derive_schedule(
@@ -899,15 +903,25 @@ def _with_load_check(result: PlanResult, load_check: Any) -> PlanResult:
     return attach(result, load_check)
 
 
-def _with_schedule(engine: DexEngine, result: PlanResult, schedule: Any) -> PlanResult:
+def _with_schedule(
+    engine: DexEngine, result: PlanResult, schedule: Any, load_check: Any = None
+) -> PlanResult:
     """``data.orchestration`` and its warnings on ``result``, and the
     derivation recorded on the stored plan, so the next plan reads it as what
     Dex last wrote (#1723). Recording is best-effort, as the refactor offer's
     is: a plan the store cannot rewrite leaves the next plan to compare with
-    the tree as it stood before it."""
+    the tree as it stood before it.
+
+    The jobs are priced here, after the load check: the derived job's price
+    counts the other tests its dbt build runs, which only the component's
+    graph file records (#1887); with no load check, they are not read."""
 
     if schedule is None:
         return result
+    from .orchestration_jobs_plan import NOT_LOADED, price_jobs
+
+    reach = getattr(load_check, "reach", None) or NOT_LOADED
+    schedule.warnings.extend(price_jobs(engine, schedule.report, reach))
     result.orchestration = schedule.report
     result.warnings.extend(schedule.warnings)
     if result.plan_id and schedule.record is not None:

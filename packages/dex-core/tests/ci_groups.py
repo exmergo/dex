@@ -42,6 +42,7 @@ _SCHEDULED = f"{_O}test_scheduled_checks.py"
 _LOAD_CHECK = f"{_O}test_plan_load_check.py"
 _BY_TAG = f"{_O}test_exclude_by_tag.py"
 _FIRST_INPUTS = f"{_O}test_first_full_refresh_inputs.py"
+_JOB_REACH = f"{_O}test_job_reach.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
@@ -494,6 +495,21 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_O}test_diagnosis_sensor.py::test_a_reader_that_takes_event_messages_turns_the_canary_red",
         f"{_O}test_observation_sensor.py",
         f"{_O}test_derived_schedule.py",
+    ),
+    # What else a scheduled-checks job runs (#1887): fixture copies, each
+    # loaded once, and dbt run directly over each job's selection. Not yet
+    # timed in CI; cut by fixture: the twins and the quiet job here (45s on a
+    # Windows workstation), the folder named as a check, its relationships
+    # test, the op's exclude and the ejected load in -b (101s there).
+    "orchestration-job-reach": (_JOB_REACH,),
+    "orchestration-job-reach-b": _cut(
+        _JOB_REACH,
+        "test_a_folder_named_as_a_check_records_the_test_under_it",
+        "test_a_model_a_name_reaches_records_its_relationships_test",
+        "test_the_folders_record_is_what_dbt_runs",
+        "test_the_relationships_record_is_what_dbt_runs",
+        "test_the_ops_own_exclude_takes_its_tests_out_of_the_reach",
+        "test_an_ejected_location_logs_each_test_its_job_reaches",
     ),
     "orchestration-fixture": (f"{_O}test_fixture.py",),  # 114s
     "orchestration-edits": (  # 137s

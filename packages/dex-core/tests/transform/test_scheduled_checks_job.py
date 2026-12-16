@@ -31,6 +31,7 @@ from .schedule_helpers import (
     apply,
     pin_clock,
     plan,
+    reach_read,
     repo,
     schedule_text,
     sql,
@@ -714,6 +715,7 @@ def _priced(tmp_path: Path, *, prod: bool = True, tables: bool = True) -> Path:
 
 def test_the_jobs_price_per_day_with_every_test_priced(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path)
     result = plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n"))
     row = _jobs(result)[JOB.name]
@@ -732,6 +734,7 @@ def test_the_jobs_price_per_day_with_every_test_priced(tmp_path, monkeypatch):
 
 def test_one_unpriced_test_makes_the_price_partial(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path, tables=False)
     result = plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n"))
     price = _jobs(result)[JOB.name]["price"]
@@ -742,6 +745,7 @@ def test_one_unpriced_test_makes_the_price_partial(tmp_path, monkeypatch):
 
 def test_with_no_held_out_test_the_job_is_priced_at_zero(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path)
     result = plan(root, sql("stg_a", "select 2 as id\n"))
     row = _jobs(result)[JOB.name]
@@ -1141,6 +1145,7 @@ def _priced_versions(tmp_path: Path) -> Path:
 
 def test_a_versions_test_is_counted_and_priced_by_the_plan(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced_versions(tmp_path)
     result = plan(root, sql("m_v2", "select 2 as id\n"))
     row = _jobs(result)[JOB.name]
@@ -1184,6 +1189,7 @@ def test_a_placement_the_plan_changes_leaves_the_jobs_price_partial(
     tmp_path, monkeypatch, moved
 ):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced_versions(tmp_path)
     result = plan(root, MOVED[moved])
     price = _jobs(result)[JOB.name]["price"]
@@ -1214,6 +1220,7 @@ def test_an_unversioned_models_placement_change_leaves_the_jobs_price_partial(
     tmp_path, monkeypatch
 ):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path)
     moved = sql("stg_a", "{{ config(alias='stg_moved') }}\nselect 2 as id\n")
     price = _jobs(plan(root, yml(SCHEDULED_YML), moved))[JOB.name]["price"]
@@ -1232,6 +1239,7 @@ def test_a_plan_writing_the_schedule_itself_prices_with_its_edits(
     from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path)
     apply(
         root, plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n")).plan_id
@@ -1281,6 +1289,9 @@ def test_report_jobs_hands_the_plans_edits_to_the_price(monkeypatch):
         now=datetime(2027, 1, 10, tzinfo=UTC),
         edits=edits,
     )
+    # Priced once the load check has read the reach (#1887).
+    assert seen == []
+    jp.price_jobs(object(), report, jp.JobReach(jobs={}))
     assert seen == [edits]
 
 
@@ -1313,6 +1324,7 @@ def test_a_weekly_jobs_average_day_is_a_seventh_of_its_busiest(monkeypatch):
     report: dict = {}
     files = {"models/s.yml": SCHEDULED_YML}
     jp.report_jobs(object(), report, rows, files, now=now)
+    jp.price_jobs(object(), report, jp.JobReach(jobs={}))
     per_day = report["jobs"][0]["price"]["per_day"]
     assert per_day["runs"] == 1
     # One priced test (the monitor is unknown on a billed connector), one run
