@@ -228,10 +228,14 @@ class LoadOutcome:
 
 @dataclass
 class LoadCheck:
-    """What the check adds to ``data.orchestration``, and its warnings."""
+    """What the check adds to ``data.orchestration``, and its warnings.
+    ``reach`` is what else each job runs, as the graph file records it, for
+    the derived job's price (:func:`reach_check`); ``None`` where no check
+    ran."""
 
     report: dict[str, Any]
     warnings: list[str] = field(default_factory=list)
+    reach: Any = None
 
 
 # --- when it runs -------------------------------------------------------------------
@@ -942,15 +946,86 @@ def _describe(row: Mapping[str, Any]) -> str:
 
 
 def _not_checked(reason: str, why: str) -> LoadCheck:
+    from .orchestration_jobs_plan import JobReach
+
     return LoadCheck(
         report={
             "graph_check": {"status": "not_checked", "reason_code": reason},
             "held_out_check": {"status": "not_checked", "reason_code": reason},
+            "job_reach": {"status": "not_checked", "reason_code": reason},
         },
         warnings=[
             f"the derivation's graph was not compared with the component's: {why}"
         ],
+        reach=JobReach.unread(reason, why),
     )
+
+
+# --- what else a job's dbt build runs (#1887) ------------------------------------
+
+
+def reach_check(document: Mapping[str, Any]) -> LoadCheck:
+    """The other tests each job runs beside its own checks, as the component
+    recorded them in its graph file (``scheduled_checks.jobs[].reached``):
+    dbt reads the name each check is selected by as a prefix, and adds every
+    test of a model it reaches, so a test or a folder sharing a check's name
+    runs in the job too. Named for every job here; the derived job's price
+    counts them (:func:`.orchestration_jobs_plan.price_jobs`). A graph file
+    whose jobs are not a list, or a job record with no ``reached`` key, reads
+    ``no_reach_recorded``, and the reach is then unread for every job. A job
+    whose ``reached`` is ``null`` (dbt could not read the selection its checks
+    run by) is unread alone, listed under ``unread``."""
+
+    from .orchestration_jobs_plan import JobReach
+
+    split = document.get("scheduled_checks")
+    jobs = split.get("jobs") if isinstance(split, Mapping) else None
+    records = (
+        [j for j in jobs if isinstance(j, Mapping)] if isinstance(jobs, list) else None
+    )
+    if records is None or any(
+        not isinstance(j.get("name"), str)
+        or "reached" not in j
+        or not isinstance(j["reached"], list | None)
+        for j in records
+    ):
+        why = (
+            "the component's graph file does not record what else each job "
+            "runs beside its own checks"
+        )
+        return LoadCheck(
+            report={
+                "job_reach": {
+                    "status": "not_checked",
+                    "reason_code": "no_reach_recorded",
+                }
+            },
+            reach=JobReach.unread("no_reach_recorded", why),
+        )
+    reach: dict[str, list[Mapping[str, Any]] | None] = {
+        str(j["name"]): (
+            None
+            if j["reached"] is None
+            else [r for r in j["reached"] if isinstance(r, Mapping)]
+        )
+        for j in records
+    }
+    named = [
+        {
+            "name": name,
+            "tests": sorted(str(r.get("unique_id")) for r in found),
+        }
+        for name, found in sorted(reach.items())
+        if found
+    ]
+    report: dict[str, Any] = {
+        "status": "noted" if named else "clean",
+        "jobs": named,
+    }
+    unread = sorted(name for name, found in reach.items() if found is None)
+    if unread:
+        report["unread"] = unread
+    return LoadCheck(report={"job_reach": report}, reach=JobReach(jobs=reach))
 
 
 # --- where dbt's tag reading and the held-out rule disagree (#1886) ----------------
@@ -1256,6 +1331,10 @@ def _compare(
         )
     # Refuses where the plan's edits make a case, before any comparison.
     held = held_out_check(document, cases_before)
+    # What else each job runs, for the plan's report and the job's price.
+    reach = reach_check(document)
+    held.report.update(reach.report)
+    held.reach = reach.reach
 
     manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
     if manifest is None:
@@ -1264,6 +1343,7 @@ def _compare(
         skipped = _not_checked(str(reason), str(why))
         skipped.report.update(held.report)
         skipped.warnings.extend(held.warnings)
+        skipped.reach = held.reach
         return skipped
     view = load_project(copy.dbt_dir, read_manifest=False)
     found = graph_check.compare_project(view, manifest=manifest, graph=graph)
@@ -1308,7 +1388,7 @@ def _compare(
             "entr" + ("y" if len(rows) == 1 else "ies") + ", none reaching a "
             "downstream entry; listed under data.orchestration.graph_disagreements"
         )
-    return LoadCheck(report=report, warnings=warnings)
+    return LoadCheck(report=report, warnings=warnings, reach=held.reach)
 
 
 def _component_target_paths(location: Path) -> list[str]:
@@ -1562,6 +1642,7 @@ def check_code_location(
     ``[dagster]`` extra is missing."""
 
     from .orchestration_edits import SCHEDULE_FILE
+    from .orchestration_jobs_plan import JobReach
 
     path = engine.config.orchestration.path
     if no_parse:
@@ -1573,12 +1654,18 @@ def check_code_location(
                     "status": "not_checked",
                     "reason_code": "no_parse",
                 },
+                "job_reach": {"status": "not_checked", "reason_code": "no_parse"},
             },
             warnings=[
                 "dg check defs not run: the plan was stored with no_parse, so the "
                 f"code location at {path} was not loaded as the plan leaves it, and "
                 "the derivation's graph was not compared with the component's"
             ],
+            reach=JobReach.unread(
+                "no_parse",
+                "the plan was stored with no_parse, so the code location was not "
+                "loaded",
+            ),
         )
     _require_dagster(path)
     repo_root = Path(engine.require_repo_root("loading the code location"))
@@ -1645,7 +1732,7 @@ def check_code_location(
                 "the load's copy left out links pointing outside the repository: "
                 + ", ".join(sorted(copy.skipped_links))
             )
-        return LoadCheck(report=report, warnings=warnings)
+        return LoadCheck(report=report, warnings=warnings, reach=compared.reach)
 
 
 def attach(result: Any, check: LoadCheck | None) -> Any:

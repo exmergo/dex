@@ -882,7 +882,13 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 `data.orchestration` adds `load` (`status`: `loaded` or `not_run`, and any
 `skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
 `not_checked`, with its `reason_code`, `counts` and `limits`),
-`graph_disagreements`, and `held_out_check` (`status`: `clean`, `noted` or
+`graph_disagreements`, `job_reach` (`status`: `clean`, `noted` with the
+`jobs` reaching other tests, each `name` and its `tests`, and `unread`, the
+jobs whose selection dbt could not read at load; or `not_checked` with its
+`reason_code`: the comparison's above, `no_parse`, or `no_reach_recorded`
+where the graph file's jobs are not a list or a job's record has no
+`reached`), and
+`held_out_check` (`status`: `clean`, `noted` or
 `not_checked`, with its `reason_code`; checked, the `exclude` form, the
 noted `cases`, each `unique_id` and `kind`, and `before`: `compared`,
 `not_needed` where no case can refuse, or `not_compared` with its
@@ -1467,6 +1473,26 @@ was built, and, built, its Dagster names (`dagster_job`, `schedule`), the
 node, `refusable`, `node`, `in_project`, and for `not_a_check` its
 `test_kind`).
 
+**What else a job runs.** dagster-dbt runs a job of checks alone as one
+`dbt build` per op, selecting each check's test by its fully qualified name
+(or, under the translator's `enable_dbt_selection_by_name`, the check's name),
+beside the op's own `--exclude`. dbt reads that name as a prefix, and with its
+default eager selection adds every test of a model the name reaches, so the
+job also runs another test of the check's name (a twin on another model), a
+test in a folder of that name, and the tests of a model of that name,
+`relationships` tests included. The component reads those once per job and op
+with dbt's own `select_unique_ids`, keeps data tests (a unit test is not one),
+leaves out the job's own checks, and records them per job under `reached`:
+each test's `unique_id`, `name`, the `model` it is attached to (`<name>.v<N>`
+for a version), the relations it `reads` (a project node by its label, any
+other node or a source as a `ref()` or `source()`), `monitor`, and the `ops`
+whose selection reaches it. The load logs one line per reached test, naming
+the job; an ejected location logs them too. They are read as dbt's default
+eager selection reads them: a deployment that sets `DBT_INDIRECT_SELECTION`
+to another mode runs fewer (under `cautious`, a `relationships` test whose
+other parent the job does not reach drops out). The record is per job; it does
+not say which check's name reaches a test.
+
 **The derived job.** Where `transform plan` derives the schedule, it derives one
 `jobs:` entry:
 
@@ -1504,7 +1530,9 @@ and two times the clocks skip, placed at the same instant after the gap, are
 one tick, as Dagster fires them), the most runs one day of the coming year
 holds (`runs_per_day`), the coming year's average
 (`runs_per_day_average`) and `never_fires`, with a warning for a cron that
-never ticks in it. A `scheduled_checks_cron` naming no day that exists refuses
+never ticks in it. Each job the graph file records as reaching other tests
+(above) lists them under `reached` (`unique_id`, `name`, `model`), with a
+warning; a job reaching nothing beyond its checks carries no `reached`. A `scheduled_checks_cron` naming no day that exists refuses
 a plan that derives the job from it, naming the setting; a plan whose payload
 writes the schedule file itself applies that file, not the setting, and is
 made, with the error as a note. A job is compared by its values, so one quoted
@@ -1529,7 +1557,22 @@ its label `<name>.v<N>`), summed, under `price.per_run`; times `runs_per_day`
 (the busiest day)
 under `price.per_day.estimate`, and times `runs_per_day_average` under
 `price.per_day.average`, a weekly job's average being a seventh of its busiest
-day. Each is `complete` only where every test in the job is priced, with
+day. The other tests the job reaches are priced in the same call, each over
+every relation the manifest says it reads, listed in `by_test` with
+`reached: true` and its `unique_id`, and counted in `price.tests` and
+`price.reached`; the job is priced after the load check, which is what reads
+them. Where they were not read (`--no-parse`, an ejected location, no Dex
+component, a graph file not written, unreadable, built from another schedule
+file or text, or recording no reach), the price counts the job's own tests
+alone and is not complete, with `price.reach` (`status: not_read`,
+`reason_code` as `job_reach` gives it) and a warning. So it is too where the
+graph file was read and holds no reach for the derived job
+(`job_not_recorded`, no job of its name; `selection_unread`, dbt could not
+read the selection its checks run by when the location loaded), and for a
+plan that stores nothing because every edit matches the tree, which loads no
+code location (`not_loaded`). A hand-added job's
+reached tests are named and not priced. Each is `complete` only where every
+test in the job is priced and what else it reaches was read, with
 `by_test` saying why one is not; a test reading another relation its arguments
 do not name as a `ref()` or `source()` is unknown (`reads_unread`), and so is
 one over a model whose alias, schema or database the plan changes
@@ -1539,7 +1582,11 @@ builds it), since the
 manifest names where it built before the plan. A monitor on a connector that bills is
 unknown (`monitor_unpriced`): an Elementary monitor reads its own run history
 beside the model, which no size-based estimate covers. A singular test is
-unknown (`singular_test`). A job holding no test is priced at zero. `transform
+unknown (`singular_test`). A job whose YAML lists no test, and which the
+component records reaching none, is priced at zero. Where the YAML lists none
+but the job reaches other tests (a cadence tag set where the YAML does not
+show it, such as a generic test's own `config`), those are priced alone, and
+where what it reaches was not read, the price is not complete. `transform
 plan` refuses in values-free mode before it opens anything, so no job is
 priced there.
 

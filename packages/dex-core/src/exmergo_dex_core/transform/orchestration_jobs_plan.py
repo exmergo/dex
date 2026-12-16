@@ -53,17 +53,40 @@ is reported and not written.
 **What the plan shows** per job (``data.orchestration.jobs``): its status, its
 next three ticks in its zone, the most runs one day of the coming year holds
 and the coming year's average, ``never_fires`` (with a warning) for a cron
-that never ticks, and for the derived job its price; a job whose ``select`` is
-hand-edited is not priced (``not_priced``, ``select_edited``), since the plan
-does not evaluate a dbt selection.
+that never ticks, the other tests its dbt build runs beside its own checks
+(``reached``, below), and for the derived job its price; a job whose
+``select`` is hand-edited is not priced (``not_priced``, ``select_edited``),
+since the plan does not evaluate a dbt selection.
+
+**What else a job runs** (#1887). dagster-dbt selects each check's test by its
+fully qualified name, which dbt reads as a prefix, with its default eager
+selection: another test of the same name, a test in a folder of that name, and
+every test of a model a name reaches run in the job too. The plan does not
+evaluate that selection: the Dex component reads it with dbt's own
+``select_unique_ids`` once per job and op, and records it in its graph file
+(``scheduled_checks.jobs[].reached``), which the load check reads
+(:func:`.orchestration_load_check.reach_check`). Each job the graph file
+records lists those tests under ``reached``, with a warning, one record per
+job and never per check.
 
 **The price.** Dagster runs the job on its cron, so the plan prices it per day
 before it is approved, from :mod:`.test_cost`'s per-run figure for each test the
 job holds, read from the YAML as the plan leaves it (a column's tags and the
 project's ``data_tests: +tags`` included), each over its model and every
-``ref()`` or ``source()`` its arguments name: the per-run sum times the runs
+``ref()`` or ``source()`` its arguments name, and for each other test it
+reaches (``reached``, ``by_test[].reached``), over every relation the
+manifest says it reads: the per-run sum times the runs
 on the busiest day (``per_day.estimate``) and times the coming year's average
-(``per_day.average``). A versioned model's tests are listed as dbt attaches
+(``per_day.average``). It is priced in one call after the load check
+(:func:`price_jobs`), since only the component's graph file records what else
+the job reaches; where that was not read (``--no-parse``, an ejected location,
+no Dex component, a graph file not written, unreadable, built from another
+schedule, or recording no reach; no record for the derived job, or one whose
+selection dbt could not read; a plan that stores nothing, which loads
+nothing), the price is not ``complete`` and ``reach`` names why
+(``status: not_read``, ``reason_code``). Only the derived
+job is priced; a hand-added job's reached tests are named, not priced. A
+versioned model's tests are listed as dbt attaches
 them, one per version that has the test (a version's own tests, else the
 model's shared ones, and the tests of the columns it admits), each under the
 version's label ``<name>.v<N>`` and priced over that version's relation.
@@ -75,8 +98,9 @@ where it built before the plan. A monitor on a connector that bills is
 unknown (``monitor_unpriced``): an Elementary monitor
 reads its own run history beside the model, which no size-based estimate
 covers. A singular test is unknown (``singular_test``), since the YAML does not
-say which model it reads. A job that holds no test is priced at zero, its
-schedule still written: the component builds it only where Dex verify's
+say which model it reads. A job whose YAML lists no test, and which the
+component records reaching none, is priced at zero, its schedule still
+written: the component builds it only where Dex verify's
 scheduled asset checks (#1728) join it, and says so where none do. Those checks
 are not in this price.
 """
@@ -110,8 +134,10 @@ __all__ = [
     "READS_UNREAD",
     "SINGULAR_TEST",
     "DerivedJob",
+    "JobReach",
     "derived_job",
     "left_behind",
+    "price_jobs",
     "recorded_block",
     "reference_jobs",
     "report_jobs",
@@ -128,6 +154,71 @@ class _Row(dict):
     def __init__(self, values: Mapping[str, Any], *, reads: list[dict[str, Any]]):
         super().__init__(values)
         self.reads = reads
+
+
+class _JobRow(dict):
+    """The derived job's row, holding what its price is read from until the
+    load check has read what else the job reaches (:func:`price_jobs`)."""
+
+    def __init__(
+        self,
+        values: Mapping[str, Any],
+        *,
+        tests: list[dict[str, Any]],
+        edits: Sequence[Any],
+    ):
+        super().__init__(values)
+        self.pending: tuple[list[dict[str, Any]], Sequence[Any]] | None = (
+            tests,
+            edits,
+        )
+
+
+@dataclass(frozen=True)
+class JobReach:
+    """What else each job's ``dbt build`` runs beside its own checks, as the
+    component recorded it in the graph file (#1887): per job name, each
+    reached test's record (``unique_id``, ``name``, ``model``, ``reads``,
+    ``monitor``, ``ops``), or ``None`` for a job whose selection dbt could not
+    read. ``jobs`` is ``None`` where it was not read at all, and
+    ``reason_code`` and ``why`` say why."""
+
+    jobs: Mapping[str, list[Mapping[str, Any]] | None] | None
+    reason_code: str | None = None
+    why: str | None = None
+
+    @classmethod
+    def unread(cls, reason_code: str, why: str) -> JobReach:
+        return cls(jobs=None, reason_code=reason_code, why=why)
+
+
+#: The reach where no load check read it (a plan that stores nothing).
+NOT_LOADED = JobReach.unread(
+    "not_loaded", "the code location was not loaded as the plan leaves it"
+)
+#: The derived job's reach where the graph file was read and holds no reach
+#: for it: no record of its name, or one dbt could not read the selection of.
+JOB_NOT_RECORDED = JobReach.unread(
+    "job_not_recorded", "the component's graph file records no job of this name"
+)
+SELECTION_UNREAD = JobReach.unread(
+    "selection_unread",
+    "dbt could not read the selection the job's checks run by when the code "
+    "location loaded",
+)
+
+
+def _unread(reach: JobReach, name: str) -> JobReach | None:
+    """Why the reach of the job ``name`` is unknown, or ``None`` where it was
+    read (a job reaching nothing included)."""
+
+    if reach.jobs is None:
+        return reach
+    if name not in reach.jobs:
+        return JOB_NOT_RECORDED
+    if reach.jobs[name] is None:
+        return SELECTION_UNREAD
+    return None
 
 
 SINGULAR_TEST = "singular_test"
@@ -624,8 +715,59 @@ def report_jobs(
                 f"out and job {derived['name']}'s select does not reach them: "
                 + ", ".join(unscheduled)
             )
-        warnings.extend(_price(engine, derived, tests, edits=edits))
+        # Priced once the load check has read what else the job reaches
+        # (:func:`price_jobs`), in one call over both (#1887).
+        rows = [
+            _JobRow(r, tests=tests, edits=edits) if r is derived else r for r in rows
+        ]
     report["jobs"] = sorted(rows, key=lambda r: (not r.get("derived"), r["name"]))
+    return warnings
+
+
+def price_jobs(engine: Any, report: Mapping[str, Any], reach: JobReach) -> list[str]:
+    """Name under each job the other tests its ``dbt build`` runs (``reached``,
+    from ``reach``), and price the derived job over its own tests and those, in
+    one :func:`.test_cost.price` call, with the plan's edits. Where the reach
+    was not read, the derived job's price is not complete, and says why.
+    Returns the warnings."""
+
+    warnings: list[str] = []
+    for row in report.get("jobs") or ():
+        found = list((reach.jobs or {}).get(str(row.get("name"))) or ())
+        if found:
+            row["reached"] = [
+                {
+                    "unique_id": r.get("unique_id"),
+                    "name": r.get("name"),
+                    "model": r.get("model"),
+                }
+                for r in found
+            ]
+            warnings.append(
+                f"job {row['name']} also runs {len(found)} test(s) beside its own "
+                "checks, which the names its checks are selected by reach (dbt "
+                "matches a name as a prefix of a test's or a folder's, and adds "
+                "every test of a model it reaches): "
+                + ", ".join(str(r.get("unique_id")) for r in found)
+                + (
+                    "; its price counts them"
+                    if isinstance(row, _JobRow) and row.pending is not None
+                    else ""
+                )
+            )
+        if isinstance(row, _JobRow) and row.pending is not None:
+            tests, edits = row.pending
+            row.pending = None
+            warnings.extend(
+                _price(
+                    engine,
+                    row,
+                    tests,
+                    edits=edits,
+                    reached=found,
+                    unread=_unread(reach, str(row.get("name"))),
+                )
+            )
     return warnings
 
 
@@ -864,20 +1006,29 @@ def _price(
     tests: Sequence[Mapping[str, Any]],
     *,
     edits: Sequence[Any] = (),
+    reached: Sequence[Mapping[str, Any]] = (),
+    unread: JobReach | None = None,
 ) -> list[str]:
     """The derived job's price per run and per day, onto ``row``. ``edits``
     are the plan's, passed to :func:`.test_cost.price` as the generated tests'
-    price passes them."""
+    price passes them. ``reached`` are the other tests the job runs (#1887),
+    priced in the same call over the relations the component recorded; with
+    the reach ``unread``, the price is not complete and says why."""
 
     from . import test_cost
 
-    if not tests:
+    if not tests and not reached and unread is None:
+        # The YAML lists no test in the job, and the component records none
+        # it reaches. Where the YAML misses a test the manifest tags (a tag
+        # set in a generic test's own config), the component's record still
+        # names what the job reaches, so neither list alone decides this.
         row["price"] = {
             "tests": 0,
             "per_run": {"estimate": 0, "complete": True},
             "per_day": {"estimate": 0, "complete": True},
             "note": (
-                "the job holds no dbt test: the component builds it only where "
+                "the plan lists no dbt test in the job, and the component "
+                "records none it reaches: the component builds it only where "
                 "Dex verify's scheduled checks join it, which this price does "
                 "not cover"
             ),
@@ -899,7 +1050,22 @@ def _price(
         for t in tests
         if t["model"] is not None
     ]
-    report: dict[str, Any] = {"tests": rows}
+    # The other tests the job reaches, over every relation dbt's manifest says
+    # each reads; one that reads none is unknown, not free.
+    reached_rows = [
+        _Row(
+            {
+                "model": r.get("model"),
+                "test": r.get("name"),
+                "cadence": SCHEDULED,
+                "status": "already_listed",
+            },
+            reads=[dict(read) for read in r.get("reads") or ()],
+        )
+        for r in reached
+        if r.get("reads")
+    ]
+    report: dict[str, Any] = {"tests": rows + reached_rows}
     warnings: list[str] = []
     try:
         warnings.extend(test_cost.price(engine, report, edits=edits))
@@ -947,8 +1113,37 @@ def _price(
                 "cost": estimate,
             }
         )
+    priced_reached = iter(reached_rows)
+    for found in reached:
+        if not found.get("reads"):
+            estimate = {
+                "status": "unknown",
+                "reason": READS_UNREAD,
+                "detail": "the manifest names no relation the test reads",
+            }
+        else:
+            estimate = dict(next(priced_reached).get("cost") or {"status": "unknown"})
+            if found.get("monitor") and paradigm != "free_local":
+                estimate = {
+                    "status": "unknown",
+                    "reason": MONITOR_UNPRICED,
+                    "detail": (
+                        "an Elementary monitor reads its own run history beside "
+                        "the model, which no size-based estimate covers"
+                    ),
+                }
+        per_test.append(
+            {
+                "test": found.get("name"),
+                "model": found.get("model"),
+                "monitor": bool(found.get("monitor")),
+                "reached": True,
+                "unique_id": found.get("unique_id"),
+                "cost": estimate,
+            }
+        )
     known = [t["cost"] for t in per_test if t["cost"].get("status") == "estimated"]
-    complete = len(known) == len(per_test)
+    complete = len(known) == len(per_test) and unread is None
     per_run = sum(c.get("estimate") or 0 for c in known) if known else None
     runs = int(row.get("runs_per_day") or 0)
     average = float(row.get("runs_per_day_average") or 0.0)
@@ -974,7 +1169,21 @@ def _price(
         },
         "by_test": per_test,
     }
-    if not complete:
+    if reached:
+        row["price"]["reached"] = len(reached)
+    if unread is not None:
+        # What else the job's dbt build runs is not known: its price has an
+        # unknown input, so it is not complete (#1887).
+        row["price"]["reach"] = {
+            "status": "not_read",
+            "reason_code": unread.reason_code,
+        }
+        warnings.append(
+            f"job {row['name']}'s price counts its own tests alone: the other "
+            "tests the names its checks are selected by reach were not read "
+            f"({unread.why}), so its per-day price is partial"
+        )
+    if len(known) < len(per_test):
         warnings.append(
             f"{len(per_test) - len(known)} of {len(per_test)} test(s) in job "
             f"{row['name']} have no production cost estimate "
