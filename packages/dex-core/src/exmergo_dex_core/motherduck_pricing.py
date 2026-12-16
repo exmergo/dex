@@ -103,13 +103,6 @@ STORAGE_BYTES_SQL = (
 )
 
 
-def token_present(environ: Mapping[str, str]) -> bool:
-    """Whether either token variable is set and non-empty. Without one the
-    extension starts an interactive browser login, so Dex refuses first."""
-
-    return any(environ.get(name, "").strip() for name in TOKEN_VARIABLES)
-
-
 def connection_string(database: str, version: str) -> str:
     """The live read target: one database, nothing else attached, local file
     reads disabled, and Dex's queries tagged in MotherDuck's history."""

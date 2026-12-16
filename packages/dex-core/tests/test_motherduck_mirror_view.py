@@ -365,6 +365,52 @@ def test_the_rendered_profile_passes_and_a_missing_dev_schema_is_a_note(initiali
     assert live.opened >= 1
 
 
+def _jwt(claims: dict) -> str:
+    import base64
+
+    def part(data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+
+    return f"{part({'alg': 'HS256'})}.{part(claims)}.c2lnbmF0dXJl"
+
+
+def test_a_build_with_a_read_scaling_token_is_refused_before_dbt(
+    initialized, monkeypatch
+):
+    """It reads a replica and cannot write (#1818); a compile, which only
+    reads, still runs with it."""
+
+    from exmergo_dex_core.config import load_config
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.transform import dev_target
+
+    repo, _live = initialized
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", _jwt({"tokenType": "read_scaling"}))
+    with pytest.raises(dev_target.DevTargetError, match="read-scaling") as raised:
+        _preflight(repo)
+    # The refusal names where the token came from, never any part of it.
+    assert "eyJ" not in str(raised.value)
+    warnings = dev_target.check(
+        repo / "analytics",
+        "dev",
+        load_config(repo),
+        repo,
+        store=FilesystemStore(repo),
+        writes=False,
+    )
+    assert isinstance(warnings, list)
+
+
+def test_a_build_with_no_token_anywhere_is_refused_before_dbt(initialized, monkeypatch):
+    from exmergo_dex_core.connect import MotherDuckTokenMissingError
+
+    repo, _live = initialized
+    monkeypatch.delenv("MOTHERDUCK_TOKEN", raising=False)
+    monkeypatch.delenv("motherduck_token", raising=False)
+    with pytest.raises(MotherDuckTokenMissingError, match="browser login"):
+        _preflight(repo)
+
+
 def test_a_profile_on_the_mirror_is_drift_naming_the_output_to_write(initialized):
     """A profile rendered before #1816 points at the mirror; init never touches
     an existing project, so the refusal spells out the output instead."""

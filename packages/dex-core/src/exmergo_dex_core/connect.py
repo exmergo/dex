@@ -651,23 +651,37 @@ def open_adapter(
 
 
 class MotherDuckTokenMissingError(PrerequisiteError):
-    """No MotherDuck token in the environment. Raised before anything opens,
-    because the extension would otherwise start an interactive browser login."""
+    """No MotherDuck token found. Raised before anything opens, because the
+    extension would otherwise start an interactive browser login."""
 
 
-def require_motherduck_token(environ=None) -> None:
-    """Refuse before opening ``md:`` when no token is in the environment."""
+def require_motherduck_token(environ=None, repo_root: str | Path | None = None):
+    """The token Dex reads with, or a refusal before anything opens ``md:``.
 
-    from .motherduck_pricing import TOKEN_VARIABLES, token_present
+    The environment first, then, given ``repo_root``, a dbt profile output on
+    ``md:`` that carries one (#1818). Without ``repo_root`` only the
+    environment counts, for a caller that can hand the extension nothing else.
+    """
 
-    if not token_present(os.environ if environ is None else environ):
-        raise MotherDuckTokenMissingError(
-            "no MotherDuck token in the environment: set "
-            f"{' or '.join(TOKEN_VARIABLES)} (a read-scaling token is "
-            "recommended). Dex never opens MotherDuck without one, because the "
-            "extension would start an interactive browser login instead; it "
-            "never reads the MotherDuck CLI's saved login"
+    from .motherduck_pricing import TOKEN_VARIABLES
+    from .motherduck_token import discover
+
+    token = discover(environ, repo_root)
+    if token is None:
+        where = (
+            ", or a dbt profile output on md: that carries motherduck_token"
+            if repo_root is not None
+            else ""
         )
+        raise MotherDuckTokenMissingError(
+            f"no MotherDuck token found: set {' or '.join(TOKEN_VARIABLES)}"
+            f"{where}. One read/write token serves Dex's reads and dbt's dev "
+            "builds; a read-scaling one serves reads only. Dex never opens "
+            "MotherDuck without one, because the extension would start an "
+            "interactive browser login instead; it never reads the MotherDuck "
+            "CLI's saved login"
+        )
+    return token
 
 
 def motherduck_scopes(target, scopes: list[str] | None) -> list[str] | None:
@@ -785,7 +799,7 @@ def _open_motherduck(
             "connector: motherduck needs a motherduck block in .dex/config.yml "
             "naming the database: motherduck: {database: <name>, schemas: [main]}"
         )
-    require_motherduck_token()
+    token = require_motherduck_token(repo_root=repo_root)
     target = narrow_target(
         target, "motherduck", motherduck_scopes(target, scope_override)
     )
@@ -804,6 +818,7 @@ def _open_motherduck(
         mirror_path=mirror_path(config, repo_root),
         mirror_refreshed_at=mirror_refreshed_at(config, repo_root),
         scope_origin=scope_origin("motherduck", "--scope" if scope_override else None),
+        token=token,
     )
 
 

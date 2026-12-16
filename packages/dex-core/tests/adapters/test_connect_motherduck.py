@@ -8,6 +8,7 @@ through the adapter's injectable connect, so nothing here needs a network.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -351,3 +352,70 @@ def test_a_scope_naming_no_schema_is_refused(tmp_path, warehouse, monkeypatch):
     )
     with pytest.raises(ScopeError, match="names no schema"):
         adapter.list_objects()
+
+
+def _profile_with_token(root: Path, token: str) -> None:
+    import yaml
+
+    project = root / "analytics"
+    project.mkdir(parents=True)
+    (project / "dbt_project.yml").write_text(
+        "name: analytics\nversion: '1.0'\nprofile: analytics\n", encoding="utf-8"
+    )
+    output = {
+        "type": "duckdb",
+        "path": f"md:{DATABASE}",
+        "schema": "dbt_dev",
+        "settings": {"motherduck_token": token},
+    }
+    (project / "profiles.yml").write_text(
+        yaml.safe_dump({"analytics": {"target": "dev", "outputs": {"dev": output}}}),
+        encoding="utf-8",
+    )
+
+
+def test_a_profile_token_reaches_the_connection_config_only(
+    tmp_path, warehouse, monkeypatch
+):
+    """With no token in the environment, the one a dbt profile carries opens
+    the read (#1818): handed to the connection's config, never rendered."""
+
+    monkeypatch.delenv("MOTHERDUCK_TOKEN", raising=False)
+    monkeypatch.delenv("motherduck_token", raising=False)
+    _profile_with_token(tmp_path, "from-the-profile")
+    seen: list[dict] = []
+
+    def connect(target: str, *, config: dict):
+        seen.append(dict(config))
+        local = {k: v for k, v in config.items() if k != "motherduck_token"}
+        return duckdb.connect(str(warehouse), read_only=True, config=local)
+
+    monkeypatch.setattr(md_adapter, "_default_connect", connect)
+    adapter = open_adapter(
+        config=_config(), repo_root=tmp_path, store=FilesystemStore(tmp_path)
+    )
+    caps = adapter.capabilities()
+    assert seen and seen[0]["motherduck_token"] == "from-the-profile"  # noqa: S105
+    assert caps["auth"]["source"] == "dbt_profile"
+    assert caps["auth"]["kind"] == "unknown" and caps["auth"]["can_build"] is None
+    assert "from-the-profile" not in json.dumps(caps, default=str)
+
+
+def test_an_environment_token_is_left_to_the_extension(
+    tmp_path, warehouse, monkeypatch
+):
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", "from-the-environment")
+    seen: list[dict] = []
+
+    def connect(target: str, *, config: dict):
+        seen.append(dict(config))
+        return duckdb.connect(str(warehouse), read_only=True, config=config)
+
+    monkeypatch.setattr(md_adapter, "_default_connect", connect)
+    adapter = open_adapter(
+        config=_config(), repo_root=tmp_path, store=FilesystemStore(tmp_path)
+    )
+    caps = adapter.capabilities()
+    assert "motherduck_token" not in seen[0]
+    assert caps["auth"]["source"] == "environment"
+    assert caps["auth"]["from"] == "MOTHERDUCK_TOKEN"

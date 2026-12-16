@@ -132,6 +132,7 @@ def check(
     store: ExploreStore | None = None,
     connection: ConnectionSource | None = None,
     env: dict | os._Environ | None = None,
+    writes: bool = True,
 ) -> list[str]:
     """Refuse a dev target that has drifted or does not exist. Returns warnings.
 
@@ -143,7 +144,8 @@ def check(
     ``store`` and ``connection`` reach the probe connection, which is a second one
     alongside any the caller already holds. See :func:`preflight_opener` for why
     each matters; omitting either degrades the whole preflight to a note rather
-    than running it.
+    than running it. ``writes`` is false for a dbt run that only reads (a
+    plan's compile), where a token that cannot write still serves.
     """
 
     from ..connect import assert_deployment_supported
@@ -161,6 +163,8 @@ def check(
     drift_warnings = _assert_no_drift(
         project, target, config, profile, repo_root, env=env
     )
+    if config.connector == "motherduck":
+        _assert_build_token(project, target, env, writes=writes)
     return [
         *drift_warnings,
         *_assert_build_cap_reachable(project, target, config),
@@ -460,6 +464,40 @@ def _refuse_motherduck_output(
             "price a build there. Set connector: motherduck and "
             "motherduck.database, then run `transform init` again, or point the "
             "output at a local file"
+        )
+
+
+def _assert_build_token(
+    project: Path,
+    target: str,
+    env: dict | os._Environ | None,
+    *,
+    writes: bool,
+) -> None:
+    """The token dbt will build with exists and can write (#1818), checked
+    before dbt starts. With none, dbt-duckdb would start the extension's
+    interactive browser login; with a read-scaling one, every write fails
+    inside dbt on a replica that rejects it."""
+
+    from ..connect import MotherDuckTokenMissingError
+    from ..motherduck_pricing import TOKEN_VARIABLES
+    from ..motherduck_token import build_token
+
+    token = build_token(target_output(project, target), env, target=target)
+    if token is None:
+        raise MotherDuckTokenMissingError(
+            f"no MotherDuck token for dbt's '{target}' output: set "
+            f"{' or '.join(TOKEN_VARIABLES)} (a read/write token), which the "
+            "profile transform init renders reads with env_var. Dex never "
+            "starts dbt without one, because the extension would start an "
+            "interactive browser login instead"
+        )
+    if writes and token.kind == "read_scaling":
+        raise DevTargetError(
+            f"the MotherDuck token dbt would build with ({token.origin}) is a "
+            "read-scaling token, which reads a replica and cannot write: a "
+            "build with it fails inside dbt. Use a read/write token for builds; "
+            "a read-scaling one still serves Dex's reads"
         )
 
 
