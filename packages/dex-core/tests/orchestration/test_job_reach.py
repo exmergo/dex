@@ -310,6 +310,38 @@ def test_a_job_whose_checks_reach_nothing_beyond_themselves_records_none(cadence
     assert _records(fixture) == []
 
 
+#: A second job beside the derived one, whose select reaches the monitors
+#: alone: no twin is among its checks, so its names reach no twin.
+MONITORS_JOB = "monitors_only"
+
+
+def test_a_second_job_records_only_what_its_own_checks_reach(built, tmp_path):
+    """Per job: each job's reach is read from the names of its own checks.
+    The derived job holds the held-out twin, so it records the other twin;
+    a second job holding the monitors alone records nothing."""
+
+    fixture = _copy(built("cadenced"), tmp_path)
+    _add_twins(fixture)
+    with fixture.schedule.open("a", encoding="utf-8", newline="\n") as schedule:
+        schedule.write(
+            f"  - name: {MONITORS_JOB}\n"
+            '    cron: "0 4 * * *"\n'
+            "    tz: UTC\n"
+            '    select: "tag:dex_monitor"\n'
+        )
+    load_definitions(fixture)
+    manifest = _manifest(fixture)
+    twin_ids = _named(manifest, TWIN)
+    monitors = _job(fixture, MONITORS_JOB)
+    assert monitors["built"] is True and monitors["tests"]
+    assert not twin_ids & set(monitors["tests"])
+    found = monitors.get("reached")
+    assert found == [], found
+    # The pair: the derived job, in the same load, records the other twin.
+    (own,) = twin_ids & set(_job(fixture)["tests"])
+    assert _reached(fixture) == twin_ids - {own}
+
+
 # --- the reach is dbt's ------------------------------------------------------------
 
 
