@@ -592,6 +592,85 @@ def test_a_scheduled_checks_cron_naming_no_day_that_exists_refuses_the_plan(
     assert _jobs(plan(root, sql("stg_a", "select 2 as id\n")))[JOB.name]
 
 
+def _writes_its_own_job(tmp_path: Path, monkeypatch, cron: str):
+    """A repo whose last plan wrote the job, its scheduled_checks_cron then set
+    to ``cron``, and an edit writing the schedule file itself, the job as that
+    plan wrote it and a second job added beside it."""
+
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    pin_clock(monkeypatch)
+    root = _repo(tmp_path)
+    apply(root, plan(root, sql("stg_a", "select 2 as id\n")).plan_id)
+    _set(root, scheduled_checks_cron=cron)
+    text = schedule_text(root)
+    assert text.endswith('select: "tag:dex_scheduled tag:dex_monitor"\n')
+    text += '  - {name: audit, cron: "0 4 * * 0", tz: UTC, select: "tag:dex_monitor"}\n'
+    written = PlanEdit(
+        path=f"{ORCH}/dex_schedule.yml",
+        new_content=text,
+        kind=EditKind.ORCHESTRATION_YML,
+    )
+    return root, written
+
+
+def test_a_plan_writing_its_own_job_is_made_beside_a_cron_naming_no_day(
+    tmp_path, monkeypatch
+):
+    """A break: the payload writes the schedule file, so the configured cron is
+    not applied, and the plan was refused for it. It is made, the setting's
+    error a note, and the file's jobs read as written: Dex's not compared with
+    the settings, the other one added by hand."""
+
+    from exmergo_dex_core.transform.plans import PlanError
+
+    root, written = _writes_its_own_job(tmp_path, monkeypatch, "0 3 31 2 *")
+    refused: PlanError | None = None
+    try:
+        result = plan(root, written)
+    except PlanError as error:
+        refused = error
+    assert refused is None, (
+        f"a plan applying its own schedule file was refused: {refused}"
+    )
+    orchestration = result.data()["orchestration"]
+    assert orchestration["derived"] is False
+    (note,) = [
+        n for n in orchestration["notes"] if "orchestration.scheduled_checks_cron" in n
+    ]
+    assert "'0 3 31 2 *' names no day that exists" in note
+    jobs = _jobs(result)
+    assert jobs[JOB.name]["status"] == "not_compared"
+    assert jobs[JOB.name]["derived"] is True
+    assert "settings" not in jobs[JOB.name]
+    assert jobs[JOB.name]["cron"] == "0 3 * * *"
+    assert len(jobs[JOB.name]["next_ticks"]) == 3
+    assert jobs[JOB.name]["price"]
+    assert (jobs["audit"]["status"], jobs["audit"]["derived"]) == ("hand_added", False)
+    assert not any("next plan that derives the schedule" in w for w in result.warnings)
+
+
+def test_the_same_cron_still_refuses_a_plan_deriving_the_job(tmp_path, monkeypatch):
+    """The pair: with the same configuration, a plan that derives the job from
+    the setting is refused, naming it; and with a cron that fires, the plan
+    writing its own job reads Dex's against the settings, as before."""
+
+    from exmergo_dex_core.transform.plans import PlanError
+
+    root, _written = _writes_its_own_job(tmp_path, monkeypatch, "0 3 31 2 *")
+    with pytest.raises(PlanError) as raised:
+        plan(root, sql("stg_a", "select 3 as id\n"))
+    assert "orchestration.scheduled_checks_cron" in str(raised.value)
+    assert "names no day that exists" in str(raised.value)
+    _set(root, scheduled_checks_cron="15 4 * * *")
+    result = plan(root, _written)
+    jobs = _jobs(result)
+    assert jobs[JOB.name]["status"] == "left_behind"
+    assert jobs[JOB.name]["settings"]["cron"] == "15 4 * * *"
+    assert jobs["audit"]["status"] == "hand_added"
+    assert not result.data()["orchestration"].get("notes")
+
+
 # --- the price ------------------------------------------------------------------
 
 

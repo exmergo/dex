@@ -35,8 +35,11 @@ job the settings give now:
 A plan that does not derive the schedule leaves the file's job as it is. One
 that writes the schedule file itself (#1724) reports a job Dex wrote that the
 settings have since moved past as ``left_behind``, with a warning naming the
-settings; a plan that touches neither the dbt project nor the schedule file
-reads neither.
+settings. Where the settings give no job (a ``scheduled_checks_cron`` naming no
+day that exists), it is not refused for a setting it does not apply: Dex's job
+reads ``not_compared``, as written with no ``settings``, and the setting's error
+is a note (#1881). A plan that touches neither the dbt project nor the schedule
+file reads neither.
 
 **The splice** keeps every other byte of the file: no ``jobs`` key, ``jobs:
 []`` (as ``transform init`` writes it) and ``jobs: null`` each gain the block;
@@ -521,6 +524,29 @@ def left_behind(
             row["settings"] = job.row()
         rows.append(row)
     return rows, warnings
+
+
+def as_written(content: str | None) -> list[dict[str, Any]]:
+    """The file's jobs as a plan that writes the schedule itself leaves them,
+    where the settings give no job to compare them with (a
+    ``scheduled_checks_cron`` naming no day that exists): Dex's job is
+    ``not_compared``, read as written with no ``settings``, and any other job
+    is ``hand_added``, as :func:`left_behind` lists it."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+
+    if content is None:
+        return []
+    try:
+        schedule = load_schedule(content)
+    except ScheduleFileError:
+        return []
+    return [
+        {**_disk_row(written), "status": "not_compared", "derived": True}
+        if written.name == SCHEDULED_CHECKS_JOB
+        else {**_disk_row(written), "status": "hand_added", "derived": False}
+        for written in schedule.jobs
+    ]
 
 
 # --- what the plan shows --------------------------------------------------------
