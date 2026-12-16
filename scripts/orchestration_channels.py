@@ -20,6 +20,7 @@ def relevant(path: str) -> bool:
                 "explore/",
                 "guards/",
                 "maintain/",
+                "ossie/",
                 "schemas/",
                 "storage/",
                 "transform/",

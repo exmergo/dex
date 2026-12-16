@@ -126,6 +126,7 @@ def test_hostile_channel_selection():
         "dagster/observation.py",
         "maintain/dagster_runs.py",
         "maintain/verify_codes.py",
+        "ossie/loader.py",
         "transform/classify.py",
         "orchestration_schedule.py",
         "results.py",
