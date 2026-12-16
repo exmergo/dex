@@ -862,7 +862,7 @@ def _versioned(tmp_path: Path) -> SimpleNamespace:
     ("kind", "path", "content", "named", "moved"),
     [
         # The model's config: every version builds elsewhere.
-        (
+        pytest.param(
             "schema_yml",
             "models/m.yml",
             VERSIONED_YML.replace(
@@ -871,9 +871,10 @@ def _versioned(tmp_path: Path) -> SimpleNamespace:
             ),
             {"m"},
             {"m.v1", "m.v2", "m"},
+            id="model_config",
         ),
         # A version's own config, which dbt merges over the model's.
-        (
+        pytest.param(
             "schema_yml",
             "models/m.yml",
             VERSIONED_YML.replace(
@@ -881,25 +882,28 @@ def _versioned(tmp_path: Path) -> SimpleNamespace:
             ),
             {"m.v2"},
             {"m.v2", "m"},
+            id="version_config",
         ),
         # A version file's config(), read as the version it builds: v1's file
         # is m_legacy.sql, which no stem rule names.
-        (
+        pytest.param(
             "model_sql",
             "models/m_legacy.sql",
             "{{ config(alias='moved') }}\nselect 1 as id\n",
             {"m.v1"},
             {"m.v1"},
+            id="defined_in_file",
         ),
-        (
+        pytest.param(
             "model_sql",
             "models/m_v2.sql",
             "{{ config(schema='x') }}\nselect 1 as id\n",
             {"m.v2"},
             {"m.v2", "m"},
+            id="version_file",
         ),
         # The pairs: the same files with no placement changed read as today.
-        (
+        pytest.param(
             "schema_yml",
             "models/m.yml",
             VERSIONED_YML.replace(
@@ -908,9 +912,24 @@ def _versioned(tmp_path: Path) -> SimpleNamespace:
             ),
             set(),
             set(),
+            id="yaml_unmoved",
         ),
-        ("model_sql", "models/m_legacy.sql", "select 2 as id\n", set(), set()),
-        ("model_sql", "models/m_v2.sql", "select 2 as id\n", set(), set()),
+        pytest.param(
+            "model_sql",
+            "models/m_legacy.sql",
+            "select 2 as id\n",
+            set(),
+            set(),
+            id="defined_in_file_unmoved",
+        ),
+        pytest.param(
+            "model_sql",
+            "models/m_v2.sql",
+            "select 2 as id\n",
+            set(),
+            set(),
+            id="version_file_unmoved",
+        ),
     ],
 )
 def test_a_versions_placement_the_plan_changes_is_not_priced_from_the_manifest(
