@@ -1502,7 +1502,10 @@ never ticks in it. A `scheduled_checks_cron` naming no day that exists refuses
 the plan, naming the setting. A job is compared by its values, so one quoted
 or ordered otherwise is unchanged. The derived job also carries `tests`, the
 held-out tests the YAML as the plan leaves it lists for it (a column's tags
-and the project's `data_tests: +tags` included), `unscheduled` for a monitor
+and the project's `data_tests: +tags` included; a versioned model's tests
+counted as dbt attaches them, once for each version that has the test: a
+version's own tests, else the model's shared ones, and the tests of the
+columns it admits), `unscheduled` for a monitor
 its `select` does not reach, and its price; with its `select` edited by hand
 it is not priced (`not_priced`, `select_edited`), since the plan does not
 evaluate a dbt selection. What a plan records as Dex's job is the job the file
@@ -1513,12 +1516,19 @@ not write is never read later as removed by hand.
 before it is approved: each test's per-run estimate from `test_cost`
 (`data.generated_tests.cost`'s model: one statement over the production
 relations of the model and every `ref()` or `source()` the test's arguments
-name), summed, under `price.per_run`; times `runs_per_day` (the busiest day)
+name, a version's test over that version's relation, named in `by_test` by
+its label `<name>.v<N>`), summed, under `price.per_run`; times `runs_per_day`
+(the busiest day)
 under `price.per_day.estimate`, and times `runs_per_day_average` under
 `price.per_day.average`, a weekly job's average being a seventh of its busiest
 day. Each is `complete` only where every test in the job is priced, with
 `by_test` saying why one is not; a test reading another relation its arguments
-do not name as a `ref()` or `source()` is unknown (`reads_unread`). A monitor on a connector that bills is
+do not name as a `ref()` or `source()` is unknown (`reads_unread`), and so is
+one over a model whose alias, schema or database the plan changes
+(`placement_changed`: the model's `config`, a version's own
+`versions[].config` or `defined_in`, or the `config()` of the file that
+builds it), since the
+manifest names where it built before the plan. A monitor on a connector that bills is
 unknown (`monitor_unpriced`): an Elementary monitor reads its own run history
 beside the model, which no size-based estimate covers. A singular test is
 unknown (`singular_test`). A job holding no test is priced at zero. `transform

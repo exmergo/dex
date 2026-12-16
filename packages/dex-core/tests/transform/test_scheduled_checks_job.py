@@ -773,6 +773,37 @@ def test_a_monitor_with_the_marker_alone_is_said_unscheduled(tmp_path, monkeypat
     assert any("without the dex_monitor tag" in w for w in result.warnings)
 
 
+def test_a_versions_unscheduled_monitor_is_named_with_its_version():
+    marker = (
+        "      - accepted_values:\n"
+        "          name: marker_only\n"
+        "          arguments: {column_name: id, values: [1]}\n"
+        "          config:\n"
+        "            meta: {dex: {monitor: {vendor: elementary, field: f}}}\n"
+    )
+    versioned = VERSIONED_YML.replace(
+        "    latest_version: 2\n    data_tests:\n",
+        "    latest_version: 2\n    data_tests:\n" + marker,
+    )
+    report: dict = {}
+    row = {
+        "name": JOB.name,
+        "cron": JOB.cron,
+        "tz": JOB.tz,
+        "select": cc.DERIVED_SELECT,
+        "derived": True,
+        "status": "added",
+    }
+    jp.report_jobs(
+        object(),
+        report,
+        [row],
+        {"models/m.yml": versioned},
+        now=datetime(2027, 1, 10, tzinfo=UTC),
+    )
+    assert row["unscheduled"] == ["marker_only (m.v1)", "marker_only (m.v2)"]
+
+
 # --- the cold review's cases ------------------------------------------------------
 
 
@@ -872,6 +903,306 @@ def test_a_test_reading_another_relation_is_priced_over_both(monkeypatch):
     assert by["dex_parent_population"]["reason"] == jp.READS_UNREAD
     assert by["relationships"]["status"] == "estimated"
     assert row["price"]["per_run"]["complete"] is False
+
+
+# --- a versioned model's tests (#1880) ------------------------------------------
+
+#: A versioned model ``m``: a shared test, a column's test, and versions that
+#: inherit or override the shared one.
+VERSIONED_YML = """\
+version: 2
+models:
+  - name: m
+    latest_version: 2
+    data_tests:
+      - not_null:
+          arguments: {column_name: id}
+          config: {tags: [dex_scheduled]}
+    columns:
+      - name: id
+        data_tests:
+          - unique:
+              config: {tags: [dex_scheduled]}
+    versions:
+      - v: 1
+      - v: 2
+"""
+
+#: v2 states tests of its own, which replace the shared ones for it alone.
+OWN = """\
+      - v: 2
+        data_tests:
+          - accepted_values:
+              arguments: {column_name: id, values: [1]}
+              config: {tags: [dex_scheduled]}
+"""
+
+#: A version's own tests, none of them held out: the shared test is not its.
+UNTAGGED = """\
+        data_tests:
+          - not_null:
+              arguments: {column_name: other}
+"""
+
+
+def _rows(content: str) -> list[tuple[str, str]]:
+    return sorted(
+        (t["model"], t["test"])
+        for t in jp.held_out_tests({"models/m.yml": content})
+        if t["reached"]
+    )
+
+
+def test_a_versions_own_test_is_listed_under_the_versions_label():
+    assert _rows(VERSIONED_YML.replace("      - v: 2\n", OWN)) == [
+        ("m.v1", "not_null"),
+        ("m.v1", "unique"),
+        ("m.v2", "accepted_values"),
+        ("m.v2", "unique"),
+    ]
+    # The pair: the same test on a model with no versions is the model's.
+    plain = (
+        "version: 2\nmodels:\n  - name: m\n    data_tests:\n"
+        "      - accepted_values:\n"
+        "          arguments: {column_name: id, values: [1]}\n"
+        "          config: {tags: [dex_scheduled]}\n"
+    )
+    assert _rows(plain) == [("m", "accepted_values")]
+
+
+def test_a_shared_test_is_listed_once_per_version_inheriting_it():
+    # dbt attaches a shared test, and a column's, to each version.
+    assert _rows(VERSIONED_YML) == [
+        ("m.v1", "not_null"),
+        ("m.v1", "unique"),
+        ("m.v2", "not_null"),
+        ("m.v2", "unique"),
+    ]
+    # The pair: a version that excludes the column has none of its tests.
+    excluded = VERSIONED_YML.replace(
+        "      - v: 2\n",
+        "      - v: 2\n        columns:\n          - include: all\n"
+        "            exclude: [id]\n",
+    )
+    assert _rows(excluded) == [
+        ("m.v1", "not_null"),
+        ("m.v1", "unique"),
+        ("m.v2", "not_null"),
+    ]
+
+
+def test_a_shared_test_every_version_overrides_is_not_listed():
+    both = VERSIONED_YML.replace("      - v: 1\n", "      - v: 1\n" + UNTAGGED).replace(
+        "      - v: 2\n", "      - v: 2\n" + UNTAGGED
+    )
+    assert [t for t in _rows(both) if t[1] == "not_null"] == []
+    # The pair: overridden by one version, it is the other's alone.
+    one = VERSIONED_YML.replace("      - v: 2\n", "      - v: 2\n" + UNTAGGED)
+    assert [t for t in _rows(one) if t[1] == "not_null"] == [("m.v1", "not_null")]
+
+
+def test_an_unversioned_models_rows_read_as_before():
+    held = jp.held_out_tests({"models/schema.yml": SCHEDULED_YML})
+    assert [(t["model"], t["test"], t["monitor"], t["reached"]) for t in held] == [
+        ("stg_a", "not_null", False, True),
+        ("stg_a", "accepted_values", True, True),
+    ]
+
+
+def test_a_versions_test_is_priced_over_its_own_version(monkeypatch):
+    from exmergo_dex_core.transform import test_cost
+
+    captured: list = []
+    monkeypatch.setattr(test_cost, "price", _fake_price(captured))
+    row: dict = {"name": JOB.name, "runs_per_day": 1}
+    jp._price(object(), row, jp.held_out_tests({"models/m.yml": VERSIONED_YML}))
+    # Each row reads its own version, never the bare name the latest answers.
+    assert sorted(reads[0]["model"] for reads in captured) == [
+        "m.v1",
+        "m.v1",
+        "m.v2",
+        "m.v2",
+    ]
+    assert row["price"]["tests"] == 4
+    assert {t["model"] for t in row["price"]["by_test"]} == {"m.v1", "m.v2"}
+
+
+def _priced_versions(tmp_path: Path) -> Path:
+    """:func:`_priced`, with the versioned model ``m`` beside ``stg_a``: its YAML
+    and version files on disk, each version's production table, and its
+    nodes in the manifest dbt last wrote."""
+
+    root = _priced(tmp_path)
+    models = root / "analytics" / "models"
+    (models / "m.yml").write_text(VERSIONED_YML, encoding="utf-8")
+    for v in (1, 2):
+        (models / f"m_v{v}.sql").write_text("select 1 as id\n", encoding="utf-8")
+    with duckdb.connect(str(root / "dev.duckdb")) as conn:
+        for v in (1, 2):
+            conn.execute(f"create table prod.m_v{v} as select 1 as id")
+    path = root / "analytics" / "target" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for v in (1, 2):
+        manifest["nodes"][f"model.t.m.v{v}"] = {
+            "name": "m",
+            "version": v,
+            "latest_version": 2,
+            "resource_type": "model",
+            "package_name": "t",
+            "database": "dev",
+            "schema": "main",
+            "alias": f"m_v{v}",
+            "config": {"schema": None, "materialized": "table"},
+            "relation_name": f'"dev"."main"."m_v{v}"',
+            "depends_on": {"nodes": []},
+        }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_a_versions_test_is_counted_and_priced_by_the_plan(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = _priced_versions(tmp_path)
+    result = plan(root, sql("m_v2", "select 2 as id\n"))
+    row = _jobs(result)[JOB.name]
+    assert row["tests"] == 4
+    price = row["price"]
+    assert price["per_run"]["complete"] is True, price["by_test"]
+    by = {(t["model"], t["test"]): t["cost"] for t in price["by_test"]}
+    assert by[("m.v1", "not_null")]["status"] == "estimated"
+    assert by[("m.v2", "unique")]["status"] == "estimated"
+    # The pair: an unversioned model's test in the same plan reads as today.
+    result = plan(root, yml(SCHEDULED_YML), sql("m_v2", "select 3 as id\n"))
+    row = _jobs(result)[JOB.name]
+    assert row["tests"] == 6
+    assert {t["model"] for t in row["price"]["by_test"]} == {"stg_a", "m.v1", "m.v2"}
+
+
+# --- a placement the plan changes (#1880) ---------------------------------------
+
+#: Each edit moves where a tested model builds, with its old relation still in
+#: production's catalog.
+MOVED = {
+    "model_config": yml(
+        VERSIONED_YML.replace(
+            "    latest_version: 2\n",
+            "    latest_version: 2\n    config: {alias: moved}\n",
+        ),
+        path="models/m.yml",
+    ),
+    "version_config": yml(
+        VERSIONED_YML.replace(
+            "      - v: 2\n", "      - v: 2\n        config: {alias: moved}\n"
+        ),
+        path="models/m.yml",
+    ),
+    "version_file": sql("m_v2", "{{ config(alias='moved') }}\nselect 1 as id\n"),
+}
+
+
+@pytest.mark.parametrize("moved", sorted(MOVED))
+def test_a_placement_the_plan_changes_leaves_the_jobs_price_partial(
+    tmp_path, monkeypatch, moved
+):
+    pin_clock(monkeypatch)
+    root = _priced_versions(tmp_path)
+    result = plan(root, MOVED[moved])
+    price = _jobs(result)[JOB.name]["price"]
+    assert price["per_run"]["complete"] is False
+    assert price["per_day"]["complete"] is False
+    by = {(t["model"], t["test"]): t["cost"] for t in price["by_test"]}
+    assert by[("m.v2", "unique")]["reason"] == "placement_changed"
+    # A version the plan leaves in place is priced from where it builds.
+    assert by[("m.v1", "unique")]["status"] == (
+        "unknown" if moved == "model_config" else "estimated"
+    )
+    # The pair: the same plan with no placement changed is complete.
+    unmoved = (
+        sql("m_v2", "select 2 as id\n")
+        if moved == "version_file"
+        else yml(
+            VERSIONED_YML.replace(
+                "    latest_version: 2\n", "    latest_version: 2\n    description: d\n"
+            ),
+            path="models/m.yml",
+        )
+    )
+    price = _jobs(plan(root, unmoved))[JOB.name]["price"]
+    assert price["per_run"]["complete"] is True, price["by_test"]
+
+
+def test_an_unversioned_models_placement_change_leaves_the_jobs_price_partial(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = _priced(tmp_path)
+    moved = sql("stg_a", "{{ config(alias='stg_moved') }}\nselect 2 as id\n")
+    price = _jobs(plan(root, yml(SCHEDULED_YML), moved))[JOB.name]["price"]
+    assert price["per_run"]["complete"] is False
+    assert {t["cost"].get("reason") for t in price["by_test"]} == {"placement_changed"}
+    # The pair: the existing test_the_jobs_price_per_day_with_every_test_priced.
+    price = _jobs(plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n")))[
+        JOB.name
+    ]["price"]
+    assert price["per_run"]["complete"] is True
+
+
+def test_a_plan_writing_the_schedule_itself_prices_with_its_edits(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    pin_clock(monkeypatch)
+    root = _priced(tmp_path)
+    apply(
+        root, plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n")).plan_id
+    )
+    written = PlanEdit(
+        path=f"{ORCH}/dex_schedule.yml",
+        new_content=schedule_text(root) + "# reviewed\n",
+        kind=EditKind.ORCHESTRATION_YML,
+    )
+    moved = sql("stg_a", "{{ config(alias='stg_moved') }}\nselect 2 as id\n")
+    result = plan(root, written, moved)
+    assert result.data()["orchestration"]["derived"] is False
+    price = _jobs(result)[JOB.name]["price"]
+    assert price["per_run"]["complete"] is False
+    assert {t["cost"].get("reason") for t in price["by_test"]} == {"placement_changed"}
+    # The pair: the same schedule written beside an edit that moves nothing.
+    result = plan(root, written, sql("stg_a", "select 3 as id\n"))
+    price = _jobs(result)[JOB.name]["price"]
+    assert price["per_run"]["complete"] is True, price["by_test"]
+
+
+def test_report_jobs_hands_the_plans_edits_to_the_price(monkeypatch):
+    from exmergo_dex_core.transform import test_cost
+
+    seen: list = []
+
+    def fake(engine, report, **kwargs):
+        seen.append(kwargs.get("edits"))
+        return _fake_price([])(engine, report)
+
+    monkeypatch.setattr(test_cost, "price", fake)
+    edits = [object()]
+    report: dict = {}
+    row = {
+        "name": JOB.name,
+        "cron": JOB.cron,
+        "tz": JOB.tz,
+        "select": cc.DERIVED_SELECT,
+        "derived": True,
+        "status": "added",
+    }
+    jp.report_jobs(
+        object(),
+        report,
+        [row],
+        {"models/schema.yml": SCHEDULED_YML},
+        now=datetime(2027, 1, 10, tzinfo=UTC),
+        edits=edits,
+    )
+    assert seen == [edits]
 
 
 def test_a_hand_edited_select_is_not_priced_as_the_derived_one(tmp_path, monkeypatch):

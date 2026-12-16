@@ -60,10 +60,16 @@ job holds, read from the YAML as the plan leaves it (a column's tags and the
 project's ``data_tests: +tags`` included), each over its model and every
 ``ref()`` or ``source()`` its arguments name: the per-run sum times the runs
 on the busiest day (``per_day.estimate``) and times the coming year's average
-(``per_day.average``). ``complete`` only where every test in it is priced; a
-test that reads another relation its arguments do not name as a ``ref()`` or
-``source()`` is unknown (``reads_unread``). A monitor on
-a connector that bills is unknown (``monitor_unpriced``): an Elementary monitor
+(``per_day.average``). A versioned model's tests are listed as dbt attaches
+them, one per version that has the test (a version's own tests, else the
+model's shared ones, and the tests of the columns it admits), each under the
+version's label ``<name>.v<N>`` and priced over that version's relation.
+``complete`` only where every test in it is priced; a test that reads another
+relation its arguments do not name as a ``ref()`` or ``source()`` is unknown
+(``reads_unread``), and so is one over a model whose alias, schema or database
+the plan changes (``placement_changed``), since the compiled manifest names
+where it built before the plan. A monitor on a connector that bills is
+unknown (``monitor_unpriced``): an Elementary monitor
 reads its own run history beside the model, which no size-based estimate
 covers. A singular test is unknown (``singular_test``), since the YAML does not
 say which model it reads. A job that holds no test is priced at zero, its
@@ -83,6 +89,7 @@ from typing import Any
 
 import yaml
 
+from .. import model_versions as mv
 from .. import orchestration_derivation as od
 from ..check_cadence import (
     DERIVED_SELECT,
@@ -526,9 +533,14 @@ def report_jobs(
     files: Mapping[str, str] | None,
     *,
     now: datetime,
+    edits: Sequence[Any] = (),
 ) -> list[str]:
     """Add ``rows`` to ``report`` as ``jobs``, each with its next ticks, its
-    runs per day and, for the derived job, its price. Returns the warnings."""
+    runs per day and, for the derived job, its price. Returns the warnings.
+
+    ``edits`` are the plan's, so a tested model whose alias, schema or database
+    the plan changes is not priced from the placement the manifest still names
+    (:func:`.test_cost.placement_changes`)."""
 
     warnings: list[str] = []
     for row in rows:
@@ -567,7 +579,15 @@ def report_jobs(
         held = held_out_tests(files)
         tests = [t for t in held if t["reached"]]
         derived["tests"] = len(tests)
-        unscheduled = sorted(t["test"] for t in held if not t["reached"])
+        # A version's monitor is named with its version, so each version's
+        # reads apart; an unversioned model's by the test's name, as before.
+        unscheduled = sorted(
+            f"{t['test']} ({t['model']})"
+            if t["model"] and mv.split_label(t["model"])[1] is not None
+            else t["test"]
+            for t in held
+            if not t["reached"]
+        )
         if unscheduled:
             # Held out of every materialization and reached by no derived
             # select: a monitor carrying Dex's marker without its tag.
@@ -578,7 +598,7 @@ def report_jobs(
                 f"out and job {derived['name']}'s select does not reach them: "
                 + ", ".join(unscheduled)
             )
-        warnings.extend(_price(engine, derived, tests))
+        warnings.extend(_price(engine, derived, tests, edits=edits))
     report["jobs"] = sorted(rows, key=lambda r: (not r.get("derived"), r["name"]))
     return warnings
 
@@ -588,7 +608,14 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
     snapshot's (``model`` names it), and a singular test's properties (no
     ``model``). Read with :mod:`~exmergo_dex_core.check_cadence`'s rule on the
     test's own tags, as written, as dbt keeps them in the manifest the
-    component reads (dbt 1.12 renders no template in a test's tags)."""
+    component reads (dbt 1.12 renders no template in a test's tags).
+
+    A versioned model's tests are listed per version, as dbt attaches one test
+    node to each version that has it, read through
+    :func:`~exmergo_dex_core.model_versions.entry_variants`: a version's own
+    tests, else the model's shared ones, and the tests of the columns it
+    admits. ``model`` is the version's label, ``<name>.v<N>``, so each is
+    priced on its own version's relation."""
 
     found: list[dict[str, Any]] = []
     project = _project_test_tags(files)
@@ -603,18 +630,30 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
             continue
         folder = project(path)
         for block in _NODE_BLOCKS:
-            for node in parsed.get(block) or []:
-                if not isinstance(node, dict) or not isinstance(node.get("name"), str):
+            for entry in parsed.get(block) or []:
+                if not isinstance(entry, dict) or not isinstance(
+                    entry.get("name"), str
+                ):
                     continue
-                listed = [(test, folder) for test in _listed(node)]
-                for column in node.get("columns") or []:
-                    if isinstance(column, dict):
-                        # dbt gives a column's tests the column's tags.
-                        listed.extend(
-                            (test, folder | _tags(column)) for test in _listed(column)
-                        )
-                for test, inherited in listed:
-                    found.extend(_held(test, node["name"], path, inherited))
+                # A versioned model is one node per version, each holding the
+                # tests dbt gives it (its own, else the shared ones, and the
+                # columns it admits), under its label `<name>.v<N>`.
+                variants = (
+                    mv.entry_variants(entry)
+                    if block == "models"
+                    else [(entry["name"], entry)]
+                )
+                for label, node in variants:
+                    listed = [(test, folder) for test in _listed(node)]
+                    for column in node.get("columns") or []:
+                        if isinstance(column, dict):
+                            # dbt gives a column's tests the column's tags.
+                            listed.extend(
+                                (test, folder | _tags(column))
+                                for test in _listed(column)
+                            )
+                    for test, inherited in listed:
+                        found.extend(_held(test, label, path, inherited))
         for test in parsed.get("data_tests") or []:
             if isinstance(test, dict) and isinstance(test.get("name"), str):
                 tags = _tags(test)
@@ -794,9 +833,15 @@ def _is_monitor(tags: frozenset[str], body: Mapping[str, Any]) -> bool:
 
 
 def _price(
-    engine: Any, row: dict[str, Any], tests: Sequence[Mapping[str, Any]]
+    engine: Any,
+    row: dict[str, Any],
+    tests: Sequence[Mapping[str, Any]],
+    *,
+    edits: Sequence[Any] = (),
 ) -> list[str]:
-    """The derived job's price per run and per day, onto ``row``."""
+    """The derived job's price per run and per day, onto ``row``. ``edits``
+    are the plan's, passed to :func:`.test_cost.price` as the generated tests'
+    price passes them."""
 
     from . import test_cost
 
@@ -831,7 +876,7 @@ def _price(
     report: dict[str, Any] = {"tests": rows}
     warnings: list[str] = []
     try:
-        warnings.extend(test_cost.price(engine, report))
+        warnings.extend(test_cost.price(engine, report, edits=edits))
     except Exception as exc:
         warnings.append(
             f"could not price job {row['name']} ({type(exc).__name__}); the plan "
