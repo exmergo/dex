@@ -52,7 +52,7 @@ from . import plans as plans_mod
 # `build`'s signature and therefore evaluated at import. It carries no
 # dependency of its own; the rest of the build module stays deferred for
 # the reason stated above.
-from .build import UPTIME_LINE, DependencyPolicy
+from .build import UPTIME_LINE, DbtStoppedAtBudgetError, DependencyPolicy
 from .native_semantic import (
     edits_from_payload,
     payload_from_file,
@@ -117,6 +117,22 @@ _COMPUTE_TIME_CAP_NOTES = {
     "redshift": (
         "a statement_timeout on the dbt dev user and a workgroup usage "
         "limit are the server-side caps (dex cannot inject one per build)"
+    ),
+    "motherduck": (
+        "nothing on MotherDuck caps a statement dbt-duckdb runs, so Dex held dbt "
+        "to the confirmed budget on the wall clock and would have stopped it "
+        "there; on pulse each model settled at no less than one CU-second"
+    ),
+}
+#: The connectors whose dbt adapter takes no server-side cap Dex can set per
+#: build, so Dex holds dbt to the budget on the wall clock and stops it there
+#: (#1817), with the unit the refusal names.
+_WATCHED_CONNECTORS = {"motherduck": "compute-second"}
+#: What stopping dbt did on the warehouse, per watched connector, checked live.
+_WATCHED_STOP_NOTES = {
+    "motherduck": (
+        "whether stopping dbt also cancels the statement it was running on "
+        "MotherDuck has not been checked on a live account yet"
     ),
 }
 _DEFAULT_COMPUTE_TIME_CAP_NOTE = (
@@ -7273,6 +7289,7 @@ def _build_project(
             runner=_orchestrated_runner(
                 orchestrated, connector, paradigm, ceiling, project
             ),
+            budget_seconds=_watched_budget(connector, adapter, ceiling),
         )
         logged_id = summary.pop("logged_invocation_id", None)
         _restore_selection(summary, select, run_select)
@@ -7307,6 +7324,29 @@ def _build_project(
             ],
         )
         raise
+    except DbtStoppedAtBudgetError as exc:
+        with contextlib.suppress(Exception):
+            _settle_raised_build_spend(
+                engine,
+                checkout,
+                target,
+                paradigm=paradigm,
+                connector=connector,
+                store=store,
+                estimate=estimate,
+                adapter=adapter,
+                artifact_directory=artifacts_dir,
+                stopped_after=exc.seconds,
+            )
+        from ..guards.cost_guard import OverCeilingError
+
+        gate = command_args.cost_gate(adapter) if adapter is not None else None
+        raise OverCeilingError(
+            f"{exc} ({_WATCHED_STOP_NOTES.get(connector, '')}). It settled at "
+            f"{exc.seconds:g} seconds, what it ran; models it finished are built. "
+            "Narrow the build with --select, or raise --budget",
+            cost=gate.cost() if gate is not None else None,
+        ) from None
     except Exception:
         with contextlib.suppress(Exception):
             _settle_raised_build_spend(
@@ -7424,6 +7464,29 @@ def _interrupted(orchestrated: Any) -> bool:
 
     run = getattr(orchestrated, "run", None)
     return bool(getattr(run, "interrupted", False))
+
+
+def _watched_budget(connector: str | None, adapter: Any, ceiling: Any) -> float | None:
+    """The wall-clock seconds dbt may run for, on a connector Dex holds dbt to
+    the budget itself (#1817), or ``None`` where a server-side cap carries it.
+
+    What is left of the confirmed budget, with the cooldown the command owes
+    after dbt held back, so the whole command still fits; the gate refuses
+    here, before dbt starts, where less than a second is left. With no gate
+    (pricing degraded before a connection opened) the ceiling itself."""
+
+    if connector not in _WATCHED_CONNECTORS:
+        return None
+    gate = command_args.cost_gate(adapter) if adapter is not None else None
+    if gate is None:
+        return float(ceiling) if ceiling is not None else None
+    uptime = getattr(adapter, "warehouse_uptime", None)
+    cap = gate.statement_cap(
+        unit=_WATCHED_CONNECTORS[connector],
+        reserve=uptime.pending() if uptime is not None else 0.0,
+        reserve_in_booking=True,
+    )
+    return float(cap) if cap is not None else None
 
 
 def _orchestrated_runner(
@@ -7911,6 +7974,23 @@ def _execution_seconds(summary: dict | None) -> float:
     )
 
 
+def _billed_execution_seconds(summary: dict | None, adapter: Any) -> float:
+    """What the nodes' statement time bills, where the connector bills a
+    minimum per statement (MotherDuck's pulse: one CU-second, #1817): each node
+    that ran raised to it. One node can run more than one statement, so this
+    is a floor of what the warehouse billed, never above it. Elsewhere the
+    statement time as dbt reports it."""
+
+    bill = getattr(type(adapter), "billed_statement_seconds", None)
+    if not callable(bill):
+        return _execution_seconds(summary)
+    times = (
+        float(node.get("execution_time") or 0)
+        for node in (summary or {}).get("nodes", [])
+    )
+    return sum(bill(adapter, seconds) for seconds in times if seconds > 0)
+
+
 def _record_build_spend(
     store: Store,
     connector: str,
@@ -8122,7 +8202,7 @@ def _settle_dbt_spend(
         # time, which is not what every one of these warehouses bills: Snowflake
         # bills uptime, and its adapter's model supplies the rest as
         # `uptime_seconds`.
-        seconds = _execution_seconds(summary) + uptime_seconds
+        seconds = _billed_execution_seconds(summary, adapter) + uptime_seconds
         spend = _record_build_spend(
             store,
             connector,
@@ -8175,8 +8255,14 @@ def _settle_raised_build_spend(
     estimate: float | None,
     adapter=None,
     artifact_directory: Path | None = None,
+    stopped_after: float | None = None,
 ) -> None:
     """Settle spend and warehouse uptime when a billed dbt run raises.
+
+    ``stopped_after`` is set when Dex stopped dbt at the budget (#1817): dbt
+    wrote no artifact, and it ran on the warehouse for that long on the wall
+    clock, so the run settles at it, a figure that errs high rather than the
+    unknown an absent artifact would otherwise give.
 
     When dbt dies mid-run (for instance on a subprocess timeout), any statements
     it executed before dying ran outside the adapter and their execution time is
@@ -8215,6 +8301,28 @@ def _settle_raised_build_spend(
     if forget is not None:
         with contextlib.suppress(Exception):
             forget()
+
+    if stopped_after is not None:
+        if uptime is not None:
+            with contextlib.suppress(Exception):
+                uptime.observe(stopped_after)
+            with contextlib.suppress(Exception):
+                uptime.settle()
+        if gate is not None:
+            gate.settle()
+        stopped_spend = _record_build_spend(
+            store,
+            connector,
+            billed=float(stopped_after),
+            paradigm=paradigm,
+            estimate=estimate,
+            gate_billed=gate.billed if gate is not None else 0.0,
+            command="transform build",
+            reservation_id=gate.reservation_id if gate is not None else None,
+        )
+        if engine is not None:
+            engine._last_spend = stopped_spend
+        return
 
     if summary and summary.get("nodes"):
         exec_seconds = _execution_seconds(summary)

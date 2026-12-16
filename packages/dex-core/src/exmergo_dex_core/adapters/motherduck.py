@@ -941,6 +941,12 @@ class MotherDuckAdapter(DuckDBAdapter):
             columns,
         )
 
+    def billed_statement_seconds(self, seconds: float) -> float:
+        """What a statement dbt ran for ``seconds`` bills: on pulse at least
+        one CU-second (#1817)."""
+
+        return pricing.billed(seconds, self.target.instance)
+
     def size_estimate(self, byte_sizes: Sequence[int]) -> float:
         """One statement that scans tables of these byte sizes once each.
         Nothing a command of Dex's own bills on top (the cooldown, the
@@ -961,8 +967,8 @@ class MotherDuckAdapter(DuckDBAdapter):
         data["estimate_quality"] = "heuristic"
         notes = [
             "priced from each table's compressed storage bytes over a scan rate "
-            "set high on purpose; the confirmed budget also interrupts a "
-            "statement on MotherDuck when it runs out"
+            "set high on purpose; when the confirmed budget runs out, Dex "
+            "interrupts its own statement on MotherDuck, and stops dbt in a build"
         ]
         uptime = self.warehouse_uptime
         if uptime is not None and uptime.pending() > 0:

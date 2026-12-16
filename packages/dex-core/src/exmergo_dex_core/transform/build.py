@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -109,6 +110,16 @@ class DbtRunError(DexError):
     pass
 
 
+class DbtStoppedAtBudgetError(DbtRunError):
+    """dbt ran for all the confirmed budget left for it and Dex stopped it
+    (#1817). ``seconds`` is how long it ran, on the wall clock: what the
+    connector settles the stopped run at, since no artifact says more."""
+
+    def __init__(self, message: str, *, seconds: float) -> None:
+        super().__init__(message)
+        self.seconds = seconds
+
+
 def assert_dev_target(
     target: str, configured: str | None = None, *, prod: str | None = None
 ) -> str:
@@ -167,6 +178,7 @@ def build(
     full_refresh: bool = False,
     run_cwd: Path | None = None,
     seed_history_directory: Path | None = None,
+    budget_seconds: float | None = None,
 ) -> tuple[dict[str, Any], Cost]:
     """Run ``dbt build`` against a dev target, gated. Returns (summary, cost).
 
@@ -212,6 +224,11 @@ def build(
     ``dbt seed --full-refresh`` right before the build, and the summary says so
     under ``full_refresh``. Injected like ``dev_target_check``, and for the same
     reason; without it the build runs as it always has.
+
+    ``budget_seconds`` is what is left of the confirmed budget for a connector
+    whose dbt adapter Dex cannot hand a server-side cap (#1817): dbt is held to
+    it on the wall clock and stopped there, raising
+    :class:`DbtStoppedAtBudgetError`. Ignored where ``runner`` is given.
     """
 
     assert_dev_target(target, configured_target, prod=prod_target)
@@ -330,8 +347,18 @@ def build(
     # against whatever directory the caller happened to launch from.
     # A cold checkout builds a copy and keeps cwd at the real project, for the
     # relative DuckDB path the comment above is about (see `ShadowRun`).
-    run = runner or _default_runner(
-        timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
+    # Where no server-side cap carries the budget (#1817), the runner holds
+    # dbt to what is left of it and stops it there.
+    run = runner or (
+        watched_runner(
+            min(timeout, budget_seconds),
+            run_cwd or project,
+            env=_build_env(connector, paradigm, ceiling),
+        )
+        if budget_seconds is not None
+        else _default_runner(
+            timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
+        )
     )
     stale: list[dict[str, Any]] = []
     # A requested full refresh rebuilds every seed the build selects, stale or
@@ -2820,6 +2847,92 @@ def _build_env(
     if not overrides:
         return None
     return {**_child_environ(), **overrides}
+
+
+def _stop_tree(process: subprocess.Popen) -> None:
+    """Stop a dbt process and everything beneath it. On Windows the venv's
+    ``dbt.exe`` is a launcher that runs Python as its own child, which a plain
+    kill leaves running, still holding its connection; ``taskkill /T`` ends the
+    tree. Elsewhere dbt runs in a session of its own, ended as a group."""
+
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+    else:
+        import signal
+
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def watched_runner(
+    budget_seconds: float, cwd: Path, env: dict[str, str] | None = None
+) -> Runner:
+    """A runner that holds every dbt invocation it runs to one deadline,
+    ``budget_seconds`` of wall clock from now, and stops dbt there (#1817).
+
+    For a connector whose dbt adapter carries no server-side cap Dex can set
+    per build (MotherDuck: dbt-duckdb has no statement timeout), this is the
+    cap. Wall clock bounds compute from above on a connector that bills
+    statement time, except where a minimum per statement makes many short
+    statements bill more than they ran, which the settlement accounts for and
+    the cap cannot. The deadline spans the invocations, so a seed reload
+    before the build draws on the same budget the build does."""
+
+    deadline = time.monotonic() + budget_seconds
+
+    def stopped() -> DbtStoppedAtBudgetError:
+        return DbtStoppedAtBudgetError(
+            f"dbt ran for {budget_seconds:g}s, all the confirmed budget left for "
+            "it, and Dex stopped it. Nothing on the warehouse caps a statement "
+            "this dbt adapter runs, so stopping dbt is the cap",
+            seconds=budget_seconds,
+        )
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise stopped()
+        options: dict[str, Any] = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            if sys.platform == "win32"
+            else {"start_new_session": True}
+        )
+        # The argv is engine-built (dbt executable + validated target/paths),
+        # never raw user input, and shell=False.
+        process = subprocess.Popen(  # noqa: S603
+            argv,
+            cwd=str(cwd),
+            env=env if env is not None else _child_environ(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **options,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _stop_tree(process)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                process.communicate(timeout=30)
+            raise stopped() from None
+        except BaseException:
+            _stop_tree(process)
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+    return run
 
 
 def _default_runner(
