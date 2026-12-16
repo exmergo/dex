@@ -523,6 +523,29 @@ def left_behind(
     return rows, warnings
 
 
+def as_written(content: str | None) -> list[dict[str, Any]]:
+    """The file's jobs as a plan that writes the schedule itself leaves them,
+    where the settings give no job to compare them with (a
+    ``scheduled_checks_cron`` naming no day that exists): Dex's job is
+    ``not_compared``, read as written with no ``settings``, and any other job
+    is ``hand_added``, as :func:`left_behind` lists it."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+
+    if content is None:
+        return []
+    try:
+        schedule = load_schedule(content)
+    except ScheduleFileError:
+        return []
+    return [
+        {**_disk_row(written), "status": "not_compared", "derived": True}
+        if written.name == SCHEDULED_CHECKS_JOB
+        else {**_disk_row(written), "status": "hand_added", "derived": False}
+        for written in schedule.jobs
+    ]
+
+
 # --- what the plan shows --------------------------------------------------------
 
 

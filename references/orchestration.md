@@ -1491,19 +1491,24 @@ would break) is reported and not written. A changed `scheduled_checks_cron` or z
 next plan that derives the schedule, which is the next plan editing the dbt
 project. A plan whose payload writes the schedule file itself lists Dex's job
 as `left_behind` where it reads as the last plan wrote it and the settings
-give another, with a warning; a plan touching neither the dbt project nor the
-schedule file reads neither.
+give another, with a warning; where the settings give no job (a
+`scheduled_checks_cron` naming no day that exists), it lists Dex's job as
+`not_compared`, read as written with no `settings`, and says the setting's
+error under `data.orchestration.notes`; a plan touching neither the dbt
+project nor the schedule file reads neither.
 
 `data.orchestration.jobs` lists each job with its `status` (`added`, `changed`,
 `unchanged`, `hand_edit_stands`, `hand_removal_stands`, `hand_added`,
-`left_behind`), its next three ticks in its zone (in order, and each instant
+`left_behind`, `not_compared`), its next three ticks in its zone (in order, and each instant
 once: a repeated hour's two passes are read in time order, and two times
 the clocks skip, placed at the same instant after the gap, are one tick, as
 Dagster fires them), the most runs one day of the
 coming year holds (`runs_per_day`), the coming year's average
 (`runs_per_day_average`) and `never_fires`, with a warning for a cron that
 never ticks in it. A `scheduled_checks_cron` naming no day that exists refuses
-the plan, naming the setting. A job is compared by its values, so one quoted
+a plan that derives the job from it, naming the setting; a plan whose payload
+writes the schedule file itself applies that file, not the setting, and is
+made, with the error as a note. A job is compared by its values, so one quoted
 or ordered otherwise is unchanged. The derived job also carries `tests`, the
 held-out tests the YAML as the plan leaves it lists for it (a column's tags
 and the project's `data_tests: +tags` included; a versioned model's tests

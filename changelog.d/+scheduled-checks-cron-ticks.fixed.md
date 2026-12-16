@@ -16,3 +16,11 @@ whether the coming year holds a first tick, rather than by counting every tick
 of it on each load, over half a million for a `* * * * *` job. A cron with no
 tick in the coming year (`0 3 29 2 *` from a year with no 29 February) is still
 built and logged as never firing.
+
+A plan whose payload writes `dex_schedule.yml` itself is no longer refused for
+an `orchestration.scheduled_checks_cron` naming no day that exists
+(`0 3 31 2 *`), which that plan does not apply. It is made, with the setting's error under
+`data.orchestration.notes`, and its jobs are read as written: Dex's job as
+`not_compared`, a new `status` on `data.orchestration.jobs`, with no
+`settings`, and any other as `hand_added`. A plan that derives the job from the
+setting is still refused, naming it.

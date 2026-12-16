@@ -205,7 +205,13 @@ def written_by_payload(
     """What a plan whose payload writes the schedule file itself reports: not
     derived over, and the file it writes read as :func:`complete` reads a
     derived one, an entry the derivation would not write as it stands judged
-    against its window as a hand edit."""
+    against its window as a hand edit.
+
+    Its jobs are read against the job the settings give (:func:`.left_behind`),
+    and where the settings give none (``orchestration.scheduled_checks_cron``
+    naming no day that exists) as written (:func:`.as_written`), with a note
+    naming the setting's error: the plan applies the file, not the setting, so
+    it is not refused for it. A plan that derives the schedule is."""
 
     from ..edits import EditOp
     from .orchestration_schedule_plan import (
@@ -267,11 +273,22 @@ def written_by_payload(
     from . import orchestration_jobs_plan as jobs_plan
     from .declarations import post_change_files
 
-    job = jobs_plan.derived_job(engine)
-    rows, said = jobs_plan.left_behind(
-        text, job, jobs_plan.reference_jobs(engine, path)
-    )
-    warnings.extend(said)
+    try:
+        job = jobs_plan.derived_job(engine)
+    except PlanError as error:
+        # The payload's file is applied, not the settings: a setting naming no
+        # day that exists refuses the plan that derives the job from it, and
+        # here is said, with the file's jobs read as written.
+        report.setdefault("notes", []).append(
+            "the job the settings give was not derived, so the file's jobs are "
+            f"read as written and not compared with the settings: {error}"
+        )
+        rows = jobs_plan.as_written(text)
+    else:
+        rows, said = jobs_plan.left_behind(
+            text, job, jobs_plan.reference_jobs(engine, path)
+        )
+        warnings.extend(said)
     warnings.extend(
         jobs_plan.report_jobs(
             engine,
