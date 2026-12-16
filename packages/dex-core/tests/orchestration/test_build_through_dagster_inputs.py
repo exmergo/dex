@@ -11,9 +11,12 @@ run's dbt child rendered, the selection in the nodes dbt ran.
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -1107,13 +1110,33 @@ def test_dagsters_duplicate_key_is_named_where_the_project_holds_dagster():
     )
 
 
-def test_what_a_team_defs_file_prints_reaches_stderr_and_never_stdout(built, tmp_path):
-    import subprocess
-    import sys
+#: Each way a defs module puts text on stdout as it is imported.
+_WRITES_STDOUT = """\
+import ctypes
+import os
+import subprocess
+import sys
 
+print("printed by the file")
+sys.__stdout__.write("left in the buffer ")
+subprocess.run([sys.executable, "-c", "print('printed by its child')"], check=True)
+os.write(1, b"written to the descriptor ")
+libc = ctypes.CDLL("ucrtbase" if os.name == "nt" else None)
+libc.puts(b"printed by native code")
+"""
+
+
+@pytest.mark.parametrize(
+    ("ending", "status"),
+    [("", "ok"), ("raise RuntimeError('the team file broke')\n", "error")],
+    ids=["loads", "raises"],
+)
+def test_what_a_team_defs_file_prints_reaches_stderr_and_never_stdout(
+    built, tmp_path, ending, status
+):
     fixture = copy_fixture(built("scheduled"), tmp_path)
     plan_id = _orchestration_plan(fixture)
-    _team_defs(fixture, "print('the team file printed this')\n")
+    _team_defs(fixture, _WRITES_STDOUT + ending)
     done = subprocess.run(  # noqa: S603 - this interpreter, Dex's own CLI
         [
             sys.executable,
@@ -1127,9 +1150,58 @@ def test_what_a_team_defs_file_prints_reaches_stderr_and_never_stdout(built, tmp
         timeout=300,
         check=False,
     )
-    assert done.returncode == 0, done.stderr
-    # The CLI's stdout is one JSON envelope, whatever the code location prints.
+    # The CLI's stdout is one JSON envelope, whatever the code location writes
+    # and whether or not it loads.
     envelope = json.loads(done.stdout)
-    assert envelope["status"] == "ok", done.stdout
-    assert "the team file printed this" not in done.stdout
-    assert "the team file printed this" in done.stderr
+    assert envelope["status"] == status, done.stdout
+    assert done.returncode == (0 if status == "ok" else 1), done.stderr
+    for written in (
+        "printed by the file",
+        "left in the buffer",
+        "printed by its child",
+        "written to the descriptor",
+        "printed by native code",
+    ):
+        assert written not in done.stdout
+        assert written in done.stderr
+
+
+def test_what_is_printed_around_the_load_stays_on_stdout():
+    script = """\
+import ctypes
+import os
+import subprocess
+import sys
+
+from exmergo_dex_core.dagster.dev_build import _stdout_to_stderr
+
+libc = ctypes.CDLL("ucrtbase" if os.name == "nt" else None)
+libc.puts(b"native")
+print("before")
+with _stdout_to_stderr():
+    print("inside")
+print("after", flush=True)
+subprocess.run([sys.executable, "-c", "print('child')"], check=True)
+"""
+    done = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    assert done.stdout.split() == ["before", "native", "after", "child"]
+    assert "inside" in done.stderr
+
+
+@pytest.mark.parametrize("stream", [None, io.StringIO()], ids=["none", "no descriptor"])
+def test_a_process_with_no_stdout_descriptor_still_has_its_prints_moved(
+    monkeypatch, capsys, stream
+):
+    from exmergo_dex_core.dagster.dev_build import _stdout_to_stderr
+
+    monkeypatch.setattr(sys, "__stdout__", stream)
+    with _stdout_to_stderr():
+        print("inside")
+    print("after")
+    assert tuple(capsys.readouterr()) == ("after\n", "inside\n")

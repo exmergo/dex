@@ -30,6 +30,7 @@ does a plain build's), and nothing here reads a row.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import importlib
 import io
 import os
@@ -580,6 +581,38 @@ def _was_interrupted(result: Any) -> bool:
     return False
 
 
+def _flush_stdout() -> None:
+    """Write out what Python and the C library each still hold for stdout."""
+
+    sys.__stdout__.flush()
+    ctypes.CDLL("ucrtbase" if os.name == "nt" else None).fflush(None)
+
+
+@contextlib.contextmanager
+def _stdout_to_stderr() -> Iterator[None]:
+    """What is written to stdout goes to stderr: what Python prints, and what a
+    child process or native code writes to the descriptor, which
+    ``redirect_stdout`` alone leaves on stdout.
+
+    It holds for the whole process while it lasts, as ``redirect_stdout``
+    does. Where the process has no stdout or stderr descriptor, only what
+    Python prints is moved."""
+
+    with contextlib.ExitStack() as restore:
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            out, err = sys.__stdout__.fileno(), sys.__stderr__.fileno()
+            # Flushed on both sides of the load: what was held before it
+            # belongs on stdout, what it left held belongs on stderr.
+            _flush_stdout()
+            saved = os.dup(out)
+            restore.callback(os.close, saved)
+            restore.callback(os.dup2, saved, out)
+            restore.callback(_flush_stdout)
+            os.dup2(err, out)
+        restore.enter_context(contextlib.redirect_stdout(sys.stderr))
+        yield
+
+
 def run_dev_build(
     orchestration_dir: Path,
     build: DevBuild,
@@ -593,9 +626,9 @@ def run_dev_build(
     from ..dagster_dependency import ensure_available
 
     ensure_available()
-    # A defs module may print as it is imported, and the CLI's stdout is one
-    # JSON envelope: what the load prints goes to stderr.
-    with contextlib.redirect_stdout(sys.stderr):
+    # A defs module may print as it is imported, or start a process that does,
+    # and the CLI's stdout is one JSON envelope.
+    with _stdout_to_stderr():
         definitions = load(orchestration_dir, build)
     return materialize(
         definitions, unique_ids, build.trace, timeout=timeout, on_expire=on_expire

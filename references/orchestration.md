@@ -1617,7 +1617,7 @@ anything a project file raises (one of Dex's own error types, or Dagster's
 duplicate-key wording, included) names its type, the file and the line, its
 message withheld as the plan's load check withholds it. Never a traceback. What
 a defs module prints as it is imported goes to stderr, never the command's
-stdout. The load
+stdout, the output of native code or of a process it starts included. The load
 is the first thing the run does, after the cost preflight, which refuses before
 Dagster is imported; a load refusal therefore comes after Dex's own dbt steps
 (deps, a stale seed's reload).
