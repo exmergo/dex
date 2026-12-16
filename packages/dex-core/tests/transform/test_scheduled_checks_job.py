@@ -625,10 +625,14 @@ def test_a_plan_writing_its_own_job_is_made_beside_a_cron_naming_no_day(
     from exmergo_dex_core.transform.plans import PlanError
 
     root, written = _writes_its_own_job(tmp_path, monkeypatch, "0 3 31 2 *")
+    refused: PlanError | None = None
     try:
         result = plan(root, written)
     except PlanError as error:
-        pytest.fail(f"a plan applying its own schedule file was refused: {error}")
+        refused = error
+    assert refused is None, (
+        f"a plan applying its own schedule file was refused: {refused}"
+    )
     orchestration = result.data()["orchestration"]
     assert orchestration["derived"] is False
     (note,) = [

@@ -103,7 +103,11 @@ def test_the_next_ticks_in_a_repeated_hour_are_dagsters(cron, tz, now, expected)
 
 @pytest.mark.parametrize(
     ("cron", "tz"),
-    [("0,30 * * * *", ROME), ("0,20,40 * * * *", ROME), ("0,30 * * * *", "UTC")],
+    [
+        pytest.param("0,30 * * * *", ROME, id="rome-0,30"),
+        pytest.param("0,20,40 * * * *", ROME, id="rome-0,20,40"),
+        pytest.param("0,30 * * * *", "UTC", id="utc-0,30"),
+    ],
 )
 def test_the_ticks_across_a_repeated_hour_are_dagsters_in_order(cron, tz):
     """Every tick across the day the clocks go back, as Dagster yields them."""
@@ -158,9 +162,14 @@ def test_a_time_never_skipped_ticks_as_before():
 @pytest.mark.parametrize(
     ("cron", "start", "end"),
     [
-        ("0,30 2 * * *", SPRING, SPRING + YEAR),
-        ("0 * * * *", _z("2027-03-27T12:10:00Z"), _z("2027-03-29T12:10:00Z")),
-        ("30 3 * * *", SPRING, SPRING + YEAR),
+        pytest.param("0,30 2 * * *", SPRING, SPRING + YEAR, id="rome-0,30-2"),
+        pytest.param(
+            "0 * * * *",
+            _z("2027-03-27T12:10:00Z"),
+            _z("2027-03-29T12:10:00Z"),
+            id="rome-hourly",
+        ),
+        pytest.param("30 3 * * *", SPRING, SPRING + YEAR, id="rome-30-3"),
     ],
 )
 def test_the_ticks_across_skipped_times_are_dagsters_once_each(cron, start, end):
@@ -249,11 +258,11 @@ def test_a_job_whose_year_holds_its_day_is_said_to_fire(monkeypatch):
 @pytest.mark.parametrize(
     ("cron", "now", "fires"),
     [
-        ("0 3 29 2 *", NO_LEAP_DAY, False),
-        ("0 3 29 2 *", LEAP_DAY, True),
-        ("0 3 31 2 *", LEAP_DAY, False),
-        ("* * * * *", NO_LEAP_DAY, True),
-        ("30 2 * * *", SPRING, True),
+        pytest.param("0 3 29 2 *", NO_LEAP_DAY, False, id="leap-day-missing"),
+        pytest.param("0 3 29 2 *", LEAP_DAY, True, id="leap-day-held"),
+        pytest.param("0 3 31 2 *", LEAP_DAY, False, id="no-such-day"),
+        pytest.param("* * * * *", NO_LEAP_DAY, True, id="minutely"),
+        pytest.param("30 2 * * *", SPRING, True, id="skipped-time"),
     ],
 )
 def test_fires_answers_as_runs_per_day(cron, now, fires):
