@@ -804,6 +804,9 @@ _SAMPLE = {
     "backend": "my_pkg.stores:build",
     "ids": "model.shop.orders.v1,model.shop.orders.v2",
     "kind": "model",
+    "pool": "dex/duckdb",
+    "count": "1",
+    "basis": "connector",
 }
 
 

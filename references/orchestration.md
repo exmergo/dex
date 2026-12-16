@@ -106,6 +106,9 @@ orchestration:
   observation:
     enabled: true
     minimum_interval: 15m
+  pool:
+    name: dex/warehouse
+    limit: 1
   source_keys:
     shop.orders: fivetran/shop/orders
 ```
@@ -120,6 +123,7 @@ orchestration:
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the `dex_scheduled_checks` job runs: the `dex_scheduled` tests and the monitors every materialization leaves out (see "Scheduled checks" below). The job's zone is `default_schedule.tz`. |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
+| `pool` | `{name: null, limit: null}` | The Dagster concurrency pool the dbt assets join (`dex/<connector>` where `name` is left out), and how many of its runs may run dbt at once. Left out, the limit is the connector's own (one on DuckDB) or none. See [Concurrency pools](#concurrency-pools). |
 | `source_keys` | `{}` | The asset key each dbt source takes in Dagster, keyed `source_name.table`, so a model reading a source depends on the asset an ingestion tool already defines (see "Source asset keys" below). A key is `a/b/c` or a list of parts. |
 
 What each refuses, and why:
@@ -156,6 +160,12 @@ What each refuses, and why:
   git's hooks folder on a case-insensitive filesystem). Where the folder
   exists, a symbolic link that leads out of the repository, to its root, or
   into `.dex/` or `.git/` is refused too.
+- **`pool.limit` is a whole number of at least 1, and no more than the
+  connector's writers.** On `connector: duckdb` a limit above 1 is refused,
+  since a DuckDB file takes one writer and a second dbt run writing at once
+  fails on the file's lock rather than queuing. `pool.name` is one word with
+  no space or control character, because it is typed on the command line that
+  sets its limit.
 - **`instance.url` is a plain API base:** http or https, naming a host, with
   no user, password, query string or fragment, since this file is committed.
 - **`instance.token_env` is a name, not a token.** It names the environment
@@ -1201,8 +1211,9 @@ code location) is logged as a warning and never stops the load. Once the project
 is ejected (`dex_ejected.yml` at its root) nothing writes it, so `maintain
 incidents` does not read the one left behind (`graph: ejected`, with a warning).
 
-**What it never does:** derive anything at load, call a Dex write verb, or read
-a value from the warehouse.
+**What it never does:** derive a schedule at load, call a Dex write verb, or
+read a value from the warehouse. The concurrency pool below is read from the
+connector and `.dex/config.yml`, never from the warehouse.
 
 **Templates.** The attributes may hold `{{ context.project_root }}`, and, in
 `target`, `project` or `schedule` only, `{{ env.NAME }}` where `NAME` is a
@@ -1312,6 +1323,55 @@ asset this location's schedule does not manage. A model that should wait for
 the ingestion to land reads the source as observed, whose key its condition
 does not ignore. `trigger: downstream` is not that: it follows demand from
 the models below, and a model with none below it never starts on it.
+
+## Concurrency pools
+
+Concurrent dbt runs queue on a warehouse or contend for its locks, and a DuckDB
+file takes one writer. The component puts its dbt assets in one Dagster
+[pool](https://docs.dagster.io/guides/operate/managing-concurrency), named
+from the connector:
+
+- **The name** is the component's own `op.pool` where `defs.yaml` sets one,
+  else `orchestration.pool.name`, else `dex/<connector>` (`dex/duckdb`,
+  `dex/snowflake`). Every Dex code location on one connector in an instance
+  shares the default pool, which is the safe choice on DuckDB; a name of the
+  project's own splits it.
+- **The limit** is the connector's writer limit where the warehouse sets one
+  (one on DuckDB, which `connect test` reports as
+  `data.concurrent_writers`), else `orchestration.pool.limit`, else
+  none. MotherDuck takes none: a deployment writes to MotherDuck, and the local
+  mirror is a dev target a deployment refuses.
+
+Dagster keeps a pool's limit on the instance, not in the code location, so the
+operator sets it once per instance:
+
+```bash
+dagster instance concurrency set dex/duckdb 1
+```
+
+(or `pools: default_limit` in `dagster.yaml`, which applies to every pool).
+Where a limit is required, the component checks it before dbt starts, and a
+run whose instance holds no limit for the pool, or a larger one, fails before
+dbt runs, naming the pool, the limit and that command. Under Dagster's default
+op granularity the run must also hold one of the pool's slots, which is the
+claim that keeps a second run's dbt from starting. Under `pools: granularity:
+run` the run queue enforces the limit when it launches a run, so a run started
+outside the queue (an `execute_in_process`, a `dagster asset materialize`
+against an instance with no queued run coordinator) is not held by it. On an
+instance whose storage keeps no pool limits (an ephemeral instance, which
+lives in one process) the runs that could overlap are that process's own, and
+a process-wide hold of the pool's size keeps them apart. With no limit
+required (a warehouse connector with no `orchestration.pool.limit`) the assets
+still join the pool, so an operator can cap it from the CLI or the UI, and
+nothing is checked.
+
+A pool holds apart only the runs Dagster launches. It complements the store's
+spend lock and never replaces it: a person running the CLI against the same
+store, or a sensor (sensors run outside any pool), still goes through the
+store's lock, and on DuckDB still contends for the file. The graph file records
+the pool under `pool` (`name`, `limit`, and where each came from:
+`name_from` is `op`, `config` or `connector`, `limit_from` is `connector`,
+`config` or null).
 
 ## Scheduled checks
 

@@ -47,6 +47,22 @@ class _Duckdb2Connection:
         return getattr(self._real, name)
 
 
+def test_capabilities_report_one_concurrent_writer(duckdb_file: Path):
+    """A DuckDB file takes one writer, and an orchestrator's pool reads the
+    same number without opening the file (#1753)."""
+
+    from exmergo_dex_core.connect import writer_limit
+
+    adapter = DuckDBAdapter(duckdb_file)
+    try:
+        assert adapter.capabilities()["concurrent_writers"] == 1
+    finally:
+        adapter.close()
+    assert writer_limit("duckdb") == 1
+    for connector in ("motherduck", "bigquery", "snowflake", None):
+        assert writer_limit(connector) is None
+
+
 def test_capabilities_do_not_fetch_from_a_relation(duckdb_file: Path):
     adapter = DuckDBAdapter(duckdb_file)
     real = adapter._conn

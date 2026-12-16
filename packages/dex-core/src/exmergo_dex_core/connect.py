@@ -39,6 +39,7 @@ import yaml
 from .adapters import get_adapter
 from .adapters.base import scope_within
 from .config import (
+    CONNECTOR_WRITER_LIMITS,
     GALAXY_HOST_SUFFIX,
     SEMANTIC_ENVIRONMENT,
     BigQueryTarget,
@@ -107,6 +108,18 @@ def paradigm_for(connector: str | None, config: DexConfig | None = None) -> Para
         if paradigm is not None:
             return paradigm
     return _PARADIGMS.get(connector or "", Paradigm.FREE_LOCAL)
+
+
+def writer_limit(connector: str | None) -> int | None:
+    """How many dbt runs the connector's warehouse takes writing at once, where
+    the warehouse itself sets the number (one on a DuckDB file), else None.
+
+    Read without a connection, so an orchestrator's code location derives its
+    concurrency pool at load (#1753); ``connect test`` reports the same number
+    as ``concurrent_writers`` in the connector's capabilities.
+    """
+
+    return CONNECTOR_WRITER_LIMITS.get(connector or "")
 
 
 # Deployments a connector's configuration accepts, so the committed shape is

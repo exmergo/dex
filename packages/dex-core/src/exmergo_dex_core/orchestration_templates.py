@@ -54,6 +54,7 @@ __all__ = [
     "MAX_NESTING_DEPTH",
     "REFUSED_FILE_KEYS",
     "DexComponentError",
+    "DexPoolError",
     "TemplateProblem",
     "attribute_problems",
     "component_file_problems",
@@ -134,6 +135,22 @@ def _rebuild_component_error(
     code: str, detail: str | None, params: Mapping[str, str]
 ) -> DexComponentError:
     return DexComponentError(code, detail=detail, **params)
+
+
+class DexPoolError(DexComponentError):
+    """A run of the Dex dbt component refused before dbt started, because the
+    orchestrator's instance does not hold the concurrency pool's limit the
+    connector or ``orchestration.pool.limit`` requires (#1753). The message
+    names the pool, the limit and the command that sets it."""
+
+    def __reduce__(self) -> Any:
+        return (_rebuild_pool_error, (self.code, self.detail, self.params))
+
+
+def _rebuild_pool_error(
+    code: str, detail: str | None, params: Mapping[str, str]
+) -> DexPoolError:
+    return DexPoolError(code, detail=detail, **params)
 
 
 @dataclass(frozen=True)
@@ -565,7 +582,8 @@ def without_allowed_templates(attributes: Any, *, placeholder: str = "") -> Any:
 WITHHELD = "<withheld>"
 
 #: Each parameter kind, as the full match its value must be. None holds a
-#: space, a `]`, a backslash, a quote or a path separator.
+#: space, a `]`, a backslash or a quote, and none but a pool's name a path
+#: separator.
 _PARAMETER_KINDS: dict[str, re.Pattern[str]] = {
     # A dbt target, a model, a source (`src.table`), a version label.
     "name": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}"),
@@ -580,6 +598,12 @@ _PARAMETER_KINDS: dict[str, re.Pattern[str]] = {
     # dbt unique ids, comma-separated: `model.shop.orders.v1,model.shop.orders.v2`.
     "ids": re.compile(r"[A-Za-z0-9_.\-]{1,200}(?:,[A-Za-z0-9_.\-]{1,200}){0,9}"),
     "kind": re.compile(r"model|source"),
+    # A concurrency pool's name, the one kind that holds a `/`: `dex/duckdb`.
+    "pool": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{0,127}"),
+    # A pool's limit.
+    "count": re.compile(r"[0-9]{1,9}"),
+    # Where a pool's limit comes from.
+    "basis": re.compile(r"connector|config"),
 }
 
 _ALLOWED_TEMPLATES = "{{ context.project_root }} and {{ env.DEX_* }} or {{ env.DBT_* }}"
@@ -786,6 +810,25 @@ COMPONENT_REFUSALS: dict[str, _Refusal] = {
         "freshness policy",
         {"kind": "kind", "name": "name", "line": "line"},
         withheld_detail=_DETAIL_WITHHELD,
+    ),
+    # The concurrency pool (#1753), refused when a run starts, before dbt.
+    "pool_limit_not_held": _Refusal(
+        "the Dagster instance does not hold the pool '$pool' to a limit of "
+        "$limit, which the $basis requires; dbt was not started. Set it with "
+        "`dagster instance concurrency set $pool $limit`",
+        {"pool": "pool", "limit": "count", "basis": "basis"},
+    ),
+    "pool_slot_not_held": _Refusal(
+        "this run holds no slot of the pool '$pool', so nothing keeps another "
+        "run's dbt from overlapping it; dbt was not started. Run it through a "
+        "Dagster instance that claims the pool's slots",
+        {"pool": "pool"},
+    ),
+    "pool_limits_differ": _Refusal(
+        "the pool '$pool' is held to a limit of $held in this process and this "
+        "component requires $limit; dbt was not started. Give the two "
+        "components one limit, or pools of their own",
+        {"pool": "pool", "held": "count", "limit": "count"},
     ),
 }
 

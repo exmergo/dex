@@ -13,6 +13,7 @@ import threading
 from collections.abc import Sequence
 from pathlib import Path
 
+from ..config import CONNECTOR_WRITER_LIMITS
 from ..envelope import Paradigm
 from ..errors import ConnectorError, WarehouseQueryError
 from ..guards.sql_guard import assert_select_only
@@ -163,6 +164,10 @@ class DuckDBAdapter:
             "read_only": True,
             "paradigm": self.paradigm.value,
             "engine_version": version,
+            # One writer per file: a second dbt run writing at once fails on
+            # the file's lock (#1753). The same number an orchestrator's pool
+            # derives from `connect.writer_limit`.
+            "concurrent_writers": CONNECTOR_WRITER_LIMITS["duckdb"],
             "resource_bounds": {
                 "memory_limit": self._memory_limit,
                 "threads": self._threads,
