@@ -298,7 +298,7 @@ def _fake_price(calls: list):
     return test_cost, fake
 
 
-def _report(edits=()) -> dict[str, Any]:
+def _report(edits=(), files=None) -> dict[str, Any]:
     from datetime import UTC, datetime
 
     from exmergo_dex_core.check_cadence import DERIVED_SELECT
@@ -316,11 +316,59 @@ def _report(edits=()) -> dict[str, Any]:
         object(),
         report,
         [row],
-        {"models/schema.yml": SCHEDULED_YML},
+        files or {"models/schema.yml": SCHEDULED_YML},
         now=datetime(2027, 1, 10, tzinfo=UTC),
         edits=edits,
     )
     return report
+
+
+#: A properties file listing no held-out test: what the plan reads where a
+#: test's cadence tag is set where the YAML does not show it (a generic test's
+#: own config), though the component's job holds that check.
+NO_HELD_OUT_YML = "version: 2\nmodels:\n  - name: stg_a\n"
+
+
+def test_a_job_the_yaml_lists_no_test_of_is_priced_over_what_it_reaches(
+    monkeypatch,
+):
+    calls: list = []
+    module, fake = _fake_price(calls)
+    monkeypatch.setattr(module, "price", fake)
+    report = _report(files={"models/schema.yml": NO_HELD_OUT_YML})
+    assert report["jobs"][0]["tests"] == 0
+    jp.price_jobs(object(), report, jp.JobReach(jobs={SCHEDULED_CHECKS_JOB: [TWIN]}))
+    price = report["jobs"][0]["price"]
+    assert price.get("reached") == 1 and price.get("tests") == 1
+    assert price["per_run"] == {
+        "estimate": 10.0,
+        "estimated": 1,
+        "unknown": 0,
+        "complete": True,
+    }
+    (rows,) = calls
+    assert [r["test"] for r in rows] == ["twin_audit"]
+
+
+def test_a_job_the_yaml_lists_no_test_of_reads_partial_where_the_reach_was_not_read(
+    monkeypatch,
+):
+    calls: list = []
+    module, fake = _fake_price(calls)
+    monkeypatch.setattr(module, "price", fake)
+    files = {"models/schema.yml": NO_HELD_OUT_YML}
+    report = _report(files=files)
+    jp.price_jobs(object(), report, jp.JobReach.unread("no_parse", "not loaded"))
+    price = report["jobs"][0]["price"]
+    assert price.get("reach") == {"status": "not_read", "reason_code": "no_parse"}
+    assert price["per_run"]["complete"] is False
+    assert price["per_day"]["complete"] is False
+    # The pair: the reach read, reaching nothing, is a complete zero.
+    report = _report(files=files)
+    jp.price_jobs(object(), report, jp.JobReach(jobs={SCHEDULED_CHECKS_JOB: []}))
+    price = report["jobs"][0]["price"]
+    assert price["per_run"] == {"estimate": 0, "complete": True}
+    assert "reach" not in price
 
 
 def test_the_job_is_priced_once_over_its_tests_and_what_it_reaches(monkeypatch):

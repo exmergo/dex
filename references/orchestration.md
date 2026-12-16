@@ -1582,7 +1582,11 @@ builds it), since the
 manifest names where it built before the plan. A monitor on a connector that bills is
 unknown (`monitor_unpriced`): an Elementary monitor reads its own run history
 beside the model, which no size-based estimate covers. A singular test is
-unknown (`singular_test`). A job holding no test is priced at zero. `transform
+unknown (`singular_test`). A job whose YAML lists no test, and which the
+component records reaching none, is priced at zero. Where the YAML lists none
+but the job reaches other tests (a cadence tag set where the YAML does not
+show it, such as a generic test's own `config`), those are priced alone, and
+where what it reaches was not read, the price is not complete. `transform
 plan` refuses in values-free mode before it opens anything, so no job is
 priced there.
 

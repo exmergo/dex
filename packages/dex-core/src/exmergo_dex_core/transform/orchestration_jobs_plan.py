@@ -98,8 +98,9 @@ where it built before the plan. A monitor on a connector that bills is
 unknown (``monitor_unpriced``): an Elementary monitor
 reads its own run history beside the model, which no size-based estimate
 covers. A singular test is unknown (``singular_test``), since the YAML does not
-say which model it reads. A job that holds no test is priced at zero, its
-schedule still written: the component builds it only where Dex verify's
+say which model it reads. A job whose YAML lists no test, and which the
+component records reaching none, is priced at zero, its schedule still
+written: the component builds it only where Dex verify's
 scheduled asset checks (#1728) join it, and says so where none do. Those checks
 are not in this price.
 """
@@ -1016,14 +1017,18 @@ def _price(
 
     from . import test_cost
 
-    if not tests:
-        # A job of no test selects no name, so it reaches nothing either.
+    if not tests and not reached and unread is None:
+        # The YAML lists no test in the job, and the component records none
+        # it reaches. Where the YAML misses a test the manifest tags (a tag
+        # set in a generic test's own config), the component's record still
+        # names what the job reaches, so neither list alone decides this.
         row["price"] = {
             "tests": 0,
             "per_run": {"estimate": 0, "complete": True},
             "per_day": {"estimate": 0, "complete": True},
             "note": (
-                "the job holds no dbt test: the component builds it only where "
+                "the plan lists no dbt test in the job, and the component "
+                "records none it reaches: the component builds it only where "
                 "Dex verify's scheduled checks join it, which this price does "
                 "not cover"
             ),
