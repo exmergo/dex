@@ -49,7 +49,7 @@ from typing import Any
 
 import yaml
 
-from ..dbt_project import jinja_regions
+from ..dbt_project import _project_vars, jinja_regions
 from ..semantic_declarations import DeclarationError
 from .plans import EditKind, EditOp, PlanEdit
 
@@ -1523,21 +1523,14 @@ def _cached_type(cache: Any, relation: str, column: str) -> str | None:
 
 
 def declared_project_vars(files: Mapping[str, str]) -> set[str]:
-    """The window vars ``dbt_project.yml`` sets, which would take the window
-    arm on a run that passes none."""
+    """The non-null window vars the root project's models inherit from
+    global vars and their own package scope in ``dbt_project.yml``."""
 
     try:
         project = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
     except yaml.YAMLError:
         return set()
-    found: set[str] = set()
-    stack = [project.get("vars")] if isinstance(project, dict) else []
-    while stack:
-        block = stack.pop()
-        if isinstance(block, dict):
-            for key, value in block.items():
-                if key in WINDOW_VARS and value is not None:
-                    found.add(key)
-                elif isinstance(value, dict):
-                    stack.append(value)
-    return found
+    if not isinstance(project, dict):
+        return set()
+    resolved = _project_vars(project, str(project.get("name") or ""))
+    return {name for name in WINDOW_VARS if resolved.get(name) is not None}

@@ -1329,7 +1329,20 @@ def test_a_project_var_is_inherited_by_a_test_that_does_not_override_it():
     assert window_kind(silent, {"min_date"}) == "partial"
 
 
-def test_replay_inputs_read_the_projects_vars(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("vars_yaml", "kind"),
+    [
+        ("", "watermark"),
+        ("  min_date: 2024-01-01\n  max_date: 2024-01-02\n", "window"),
+        ("  ev: {min_date: 2024-01-01, max_date: 2024-01-02}\n", "window"),
+        ("  dependency: {min_date: 2024-01-01, max_date: 2024-01-02}\n", "watermark"),
+        ("  min_date: 2024-01-01\n  dependency: {max_date: 2024-01-02}\n", "partial"),
+        ("  ev: {min_date: null}\n  min_date: 2024-01-01\n", "watermark"),
+    ],
+)
+def test_replay_inputs_read_the_projects_vars(
+    tmp_path: Path, vars_yaml: str, kind: str
+):
     from types import SimpleNamespace
 
     from exmergo_dex_core.transform.commands import _incremental_replay_inputs
@@ -1361,15 +1374,12 @@ def test_replay_inputs_read_the_projects_vars(tmp_path: Path):
     }
     result = SimpleNamespace(summary={})
 
-    (tmp_path / "dbt_project.yml").write_text("name: ev\n", encoding="utf-8")
-    plain = _incremental_replay_inputs(result, inputs)
-    assert plain["fct_events"]["kinds"] == {"unit_test.ev.silent": "watermark"}
     (tmp_path / "dbt_project.yml").write_text(
-        "name: ev\nvars:\n  min_date: '2024-01-01'\n  max_date: '2024-01-02'\n",
+        "name: ev\n" + ("vars:\n" + vars_yaml if vars_yaml else ""),
         encoding="utf-8",
     )
-    inherited = _incremental_replay_inputs(result, inputs)
-    assert inherited["fct_events"]["kinds"] == {"unit_test.ev.silent": "window"}
+    replay = _incremental_replay_inputs(result, inputs)
+    assert replay["fct_events"]["kinds"] == {"unit_test.ev.silent": kind}
 
 
 def test_a_watermark_on_another_clock_is_refused_and_a_passthrough_rewrites():
@@ -1566,20 +1576,26 @@ def test_a_computed_time_column_is_refused_and_a_star_passes_through():
     assert pw.check_rewrite(star, _rewrite(star)) is None
 
 
+@pytest.mark.parametrize("scope", ["global", "ev", "dependency"])
 def test_the_project_vars_warning_says_how_replay_counts_the_test(
-    events_repo: Path,
+    events_repo: Path, scope: str
 ):
     project = events_repo / "proj" / "dbt_project.yml"
+    dates = "min_date: '2024-01-01', max_date: '2024-01-02'"
+    vars_yaml = f"{{{dates}}}" if scope == "global" else f"{{{scope}: {{{dates}}}}}"
     project.write_text(
-        project.read_text(encoding="utf-8")
-        + "vars:\n  min_date: '2024-01-01'\n  max_date: '2024-01-02'\n",
+        project.read_text(encoding="utf-8") + f"vars: {vars_yaml}\n",
         encoding="utf-8",
     )
 
     result = _plan(events_repo, declarations=[_declaration()])
-    (warning,) = [w for w in result.warnings if "dbt_project.yml sets" in w]
-    assert "counts as a window test" in warning
-    assert "as the watermark test" not in warning
+    warnings = [w for w in result.warnings if "dbt_project.yml sets" in w]
+    if scope == "dependency":
+        assert not warnings
+    else:
+        (warning,) = warnings
+        assert "counts as a window test" in warning
+        assert "as the watermark test" not in warning
 
 
 def test_a_model_file_that_cannot_be_read_holds_nothing(tmp_path: Path):
