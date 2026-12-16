@@ -198,13 +198,11 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
     for found in chain:
         # Dex's own refusal, raised in Dex's code: a project file raising one
         # of Dex's error types is a project file, and its words are withheld.
-        if isinstance(found, DexError) and _raised_by_dex(found):
+        if isinstance(found, DexError) and _raised_under(found, _DEX_ROOT):
             # The component's refusal is read here in-process, so its message
             # is said as it stands, without the code's bracket (#1838).
             return getattr(found, "message", None) or str(found)
-    duplicated = next(
-        (k for e in chain if (k := _duplicate_key(e, orchestration_dir))), None
-    )
+    duplicated = next((k for k in map(_duplicate_key, chain) if k), None)
     if duplicated is not None:
         return f"duplicate asset key {duplicated}"
     kind = type(chain[-1]).__name__
@@ -222,8 +220,9 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
 _DEX_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _raised_by_dex(error: BaseException) -> bool:
-    """Whether ``error`` was raised from a frame in Dex's own package."""
+def _raised_under(error: BaseException, root: Path) -> bool:
+    """Whether ``error`` was raised from a file under ``root``, a resolved
+    package folder; False for one never raised."""
 
     import traceback
 
@@ -231,7 +230,7 @@ def _raised_by_dex(error: BaseException) -> bool:
     if not frames:
         return False
     try:
-        return Path(frames[-1].filename).resolve().is_relative_to(_DEX_ROOT)
+        return Path(frames[-1].filename).resolve().is_relative_to(root)
     except (OSError, ValueError):
         return False
 
@@ -280,7 +279,7 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
             dg.Definitions.validate_loadable(definitions)
         except Exception as error:
             reason = _reason(error, orchestration_dir)
-            duplicated = _duplicate_key(error, orchestration_dir)
+            duplicated = _duplicate_key(error)
             if duplicated is not None and tree is not None:
                 definers = _definers(tree, orchestration_dir, duplicated)
                 if definers:
@@ -294,24 +293,20 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
     return definitions
 
 
-def _duplicate_key(error: BaseException, orchestration_dir: Path) -> str | None:
+def _duplicate_key(error: BaseException) -> str | None:
     """The asset key a duplicate-key refusal names, as Dagster wrote it.
 
-    None for an error raised from a file of the project (its last frame is
-    there), or never raised at all: Dagster's own refusal is raised outside
-    it, and the same words from the project's code are the project's, withheld
-    like any other."""
+    None for an error raised anywhere but in Dagster's own package, or never
+    raised at all: the same words from any other code are withheld like any
+    other message. Asked of the package rather than of the project's folder,
+    which may hold the virtual environment Dagster is installed in."""
 
     import re
-    import traceback
 
-    frames = traceback.extract_tb(error.__traceback__)
-    if not frames:
+    import dagster as dg
+
+    if not _raised_under(error, Path(dg.__file__).resolve().parent):
         return None
-    with contextlib.suppress(OSError, ValueError):
-        raised = Path(frames[-1].filename).resolve()
-        if raised.is_relative_to(orchestration_dir.resolve()):
-            return None
     found = re.search(r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error))
     return found.group(1) if found else None
 

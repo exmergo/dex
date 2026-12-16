@@ -1071,8 +1071,9 @@ def test_a_dex_error_a_team_file_raises_is_withheld_like_any_other(built, tmp_pa
         "raise RuntimeError(\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
         "raise ValueError('x') from RuntimeError("
         "\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
+        "exec('raise RuntimeError(\"Duplicate asset key: AssetKey([stg_orders])\")')\n",
     ],
-    ids=["raised in the file", "attached as a cause"],
+    ids=["raised in the file", "attached as a cause", "raised by code it calls"],
 )
 def test_duplicate_key_words_a_team_file_raises_are_withheld_like_any_other(
     built, tmp_path, body
@@ -1086,6 +1087,24 @@ def test_duplicate_key_words_a_team_file_raises_are_withheld_like_any_other(
         message
     )
     assert "withheld" in message
+
+
+def test_dagsters_duplicate_key_is_named_where_the_project_holds_dagster():
+    """A virtual environment inside the orchestration directory puts Dagster's
+    own files under it; here the installed Dagster's folder is the project."""
+
+    import dagster as dg
+
+    from exmergo_dex_core.dagster import dev_build
+
+    twins = [dg.AssetsDefinition(specs=[dg.AssetSpec("stg_orders")]) for _ in range(2)]
+    with pytest.raises(dg.DagsterInvalidDefinitionError) as raised:
+        dg.Definitions.validate_loadable(dg.Definitions(assets=twins))
+    holds_dagster = Path(dg.__file__).resolve().parents[1]
+    assert (
+        dev_build._reason(raised.value, holds_dagster)
+        == "duplicate asset key AssetKey(['stg_orders'])"
+    )
 
 
 def test_what_a_team_defs_file_prints_reaches_stderr_and_never_stdout(built, tmp_path):

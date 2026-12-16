@@ -1612,11 +1612,12 @@ and the `profiles.yml` folder a plain build runs, installs no package
 the load), and refuses a `project` naming another dbt project. It reads no
 defs state, refreshes none, and writes no graph file. A load that fails is
 refused with the component's own words where Dex's own code refused; a
-duplicate asset key names the key and each file defining it; anything a
-project file raises (one of Dex's own error types, or Dagster's duplicate-key
-wording, included) names its type, the file and the line, its message withheld
-as the plan's load check withholds it. Never a traceback. What a defs module
-prints as it is imported goes to stderr, never the command's stdout. The load
+duplicate asset key Dagster refuses names the key and each file defining it;
+anything a project file raises (one of Dex's own error types, or Dagster's
+duplicate-key wording, included) names its type, the file and the line, its
+message withheld as the plan's load check withholds it. Never a traceback. What
+a defs module prints as it is imported goes to stderr, never the command's
+stdout. The load
 is the first thing the run does, after the cost preflight, which refuses before
 Dagster is imported; a load refusal therefore comes after Dex's own dbt steps
 (deps, a stale seed's reload).
