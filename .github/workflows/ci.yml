@@ -7,6 +7,13 @@ on:
 permissions:
   contents: read
 
+# A new push supersedes the previous run for the same pull request, so cancel
+# it instead of holding runners for a head the pull request no longer shows.
+# The ref fallback keeps any future non-pull-request trigger in its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # The test groups, read from packages/dex-core/tests/ci_groups.py rather than
   # listed here, so a group added there cannot be missing from the matrix below.
