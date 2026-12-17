@@ -89,16 +89,28 @@ def _aliased_part(root: Path, parts: tuple[str, ...]) -> int | None:
     composed accent as the decomposed one it holds. ``Path.resolve()`` keeps
     the requested spelling on macOS and Linux, so only the folder's own
     listing tells the two names apart there. A part that does not exist yet
-    is a name of its own on every disk, and nothing below it exists."""
+    is a name of its own on every disk, and nothing below it exists.
+
+    A folder that exists and cannot be listed is refused: what it holds
+    cannot be told apart from an alias. On a Mac OS Extended (HFS+) volume,
+    which stores every name decomposed, a part written with a composed
+    accent is refused even where it was created with one, since the folder
+    lists it decomposed; APFS, macOS's default, keeps the spelling given."""
 
     folder = root
     for index, part in enumerate(parts):
         try:
             listed = {entry.name for entry in folder.iterdir()}
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             # Not a folder: what it holds is refused by the caller's reader,
             # and there is no name below it to alias.
             return None
+        except OSError:
+            raise PlanError(
+                f"'{folder.relative_to(root).as_posix()}' cannot be listed, so "
+                "an orchestration_yml edit cannot tell a name in it from one "
+                "the disk reads as another; make it readable"
+            ) from None
         if part not in listed:
             if not os.path.lexists(folder / part):
                 return None
@@ -171,16 +183,22 @@ class OrchestrationSurface:
         if aliased is not None and aliased < len(prefix):
             raise PlanError(
                 f"orchestration.path ('{self.path}') names '{parts[aliased]}', "
-                "which is spelled in another case than on disk, or in another "
-                "Unicode normalisation; spell it as the folder above it lists it"
+                "which the disk opens as an entry its folder lists under another "
+                "spelling: spelled in another case than on disk, or in another "
+                "Unicode normalisation. Spell orchestration.path in "
+                ".dex/config.yml as the folder above it lists it"
             )
         if aliased is not None:
             raise PlanError(
-                f"'{rel_path}' names '{parts[aliased]}', which is spelled in "
-                "another case than on disk, or in another Unicode normalisation; "
-                "an orchestration_yml edit writes the file at its own path, never "
+                f"'{rel_path}' names '{parts[aliased]}', which the disk opens as "
+                "an entry its folder lists under another spelling: spelled in "
+                "another case than on disk, or in another Unicode normalisation. "
+                "An orchestration_yml edit writes the file at its own path, never "
                 "into one that a disk reads as the same name"
             )
+        # The checks below follow links and junctions. Their case clause is a
+        # backstop now: Windows' resolve() still spells an existing folder as
+        # it is on disk, should one appear between the listing and here.
         lexical = self.base.joinpath(*parts[len(prefix) :])
         base = self.base.resolve()
         repo = self.repo_root.resolve()

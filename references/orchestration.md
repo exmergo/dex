@@ -2101,9 +2101,16 @@ diffs, hash pinning, stale-file protection and portability.
   symbolic link (or a Windows junction), and a folder Windows reads as a
   device or cannot hold (`CON`, `nul`, `com1.d`, a name ending in a dot),
   anywhere in the path, `orchestration.path`'s own folders included, are
-  refused on every platform, so a plan names the same file in every checkout,
-  and with `orchestration.vendor` unset the kind is refused, naming the
-  setting. A folder where the file goes, or a file where a folder on the way
+  refused on every platform, so a plan names the same file in every checkout.
+  So is an existing folder or file named otherwise than its folder lists it
+  (#1942): `Y/` where `y/` exists, or an accent composed where the folder
+  holds it decomposed, which a disk that ignores case or Unicode
+  normalisation (macOS's, Windows' for case) would write into. Spell
+  `orchestration.path` as the folder is listed; on a disk that keeps case
+  apart, `Y/` beside `y/` is a folder of its own and plans. A folder on the
+  way that exists and cannot be listed is refused too. With
+  `orchestration.vendor` unset the kind is refused, naming the setting. A
+  folder where the file goes, or a file where a folder on the way
   goes, is refused where the plan is made and again where it is applied.
 - **What.** Each file is YAML whose documents are mappings. `dex_schedule.yml`
   is a generated declaration nothing renders, so a `{{` anywhere in it refuses

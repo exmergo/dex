@@ -269,7 +269,7 @@ def _fold(name: str) -> str:
 @pytest.mark.parametrize(
     ("on_disk", "path", "refusal"),
     [
-        (f"{ORCH}/src/x/defs/y", ALIAS, f"^'{ALIAS}' names 'Y', which is spelled"),
+        (f"{ORCH}/src/x/defs/y", ALIAS, f"^'{ALIAS}' names 'Y', which the disk opens"),
         ("Orchestration", SCHEDULE, r"^orchestration\.path \('orchestration'\) names"),
         (f"{ORCH}/src/x/defs/y/Defs.yaml", DEFS, f"^'{DEFS}' names 'defs.yaml'"),
     ],
@@ -432,3 +432,27 @@ def test_a_plan_and_apply_of_the_exact_spelling_writes(repo):
     planned = _plan(repo, DEFS)
     assert _apply(repo, planned.plan_id).written == [DEFS]
     assert original.read_text(encoding="utf-8") == DEX_DEFS
+
+
+# --- a folder that cannot be listed -----------------------------------------------
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="a folder only an owner other than root can make unlistable: POSIX",
+)
+def test_a_folder_that_cannot_be_listed_is_refused(tmp_path):
+    """macOS and Linux, both arms: a folder that can be entered and not
+    listed hides whether a name in it is an alias, so it is refused, and
+    once it can be listed again the same edit is admitted."""
+
+    defs = tmp_path / ORCH / "src/x/defs"
+    (defs / "y").mkdir(parents=True)
+    surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
+    defs.chmod(0o311)
+    try:
+        with pytest.raises(PlanError, match=r"'orchestration/src/x/defs' cannot be"):
+            surface.contained(DEFS)
+    finally:
+        defs.chmod(0o755)
+    assert surface.contained(DEFS) == tmp_path / DEFS

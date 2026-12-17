@@ -1172,7 +1172,8 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
             "",
             None,
             f"{relative} is not a file an orchestration_yml edit writes (a link, "
-            "or a path outside orchestration.path)",
+            "a path outside orchestration.path, or a name spelled otherwise than "
+            "on disk)",
         )
     except OSError:
         return ScheduleRead(relative, "", None, f"{relative} could not be read")
