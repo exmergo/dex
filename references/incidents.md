@@ -764,8 +764,8 @@ and takes each open incident to a cause, or to none.
     (a `downstream` one builds only where a model below it runs on a cron,
     which diagnosis does not confirm, and a consumer triggered `none` builds
     when someone runs it, so neither gets an edit). The entry observes it with a `scan` probe on the
-    capture column, so a run on a cron waits for the source to update after
-    its tick, and the plan prices the probe under
+    capture column, so a run on a cron waits for the source to change since
+    the consumer's last build, and the plan prices the probe under
     `data.orchestration.probe_cost`. A source already observed, or any source
     while `orchestration.observation.enabled` is false (the component then
     observes nothing), gets `schedule_after_arrival`, which names the

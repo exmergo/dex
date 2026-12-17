@@ -5,9 +5,9 @@ the component defines an observable source asset under the source's own key,
 so Dagster reads that key's updates by data version, and one sensor,
 ``dex_observe_<dbt project>``, probes every such source on each tick, no more
 often than ``orchestration.observation.minimum_interval``. A data version that
-changed is what a consumer's ``on_cron`` (through
-``all_deps_updated_since_cron``) and a ``downstream`` condition read as new
-data, so a tick that finds none starts nothing.
+changed is what a consumer's condition reads as new data since its last build
+(:func:`~.ejected.cron_inputs`, #1957), so a tick that finds none starts
+nothing.
 
 - **The read** is :func:`~exmergo_dex_core.orchestration_observe.observe`, on
   the component's values-free engine: the rung the entry names, through the

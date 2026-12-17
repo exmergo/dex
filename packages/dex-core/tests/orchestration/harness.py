@@ -386,3 +386,49 @@ def query(fixture: OrchestrationFixture, sql: str) -> list[tuple[Any, ...]]:
 def row_count(fixture: OrchestrationFixture, relation: str) -> int:
     ((count,),) = query(fixture, f"select count(*) from {relation}")  # noqa: S608
     return int(count)
+
+
+def on_cron_reading(
+    cron: str,
+    tz: str,
+    model: str,
+    *,
+    source: str | None = None,
+    parent: tuple[str, str, str] | None = None,
+    deadline: str | None = None,
+) -> Any:
+    """The condition of an ``on_cron`` model that reads the observed ``source``,
+    or a ``parent`` (its key, cron and zone) that waits on one (#1957), before
+    the unobserved sources are ignored. It comes from the shared rule itself, so
+    a test of the component holds that the rule got these inputs; what the rule
+    requests is held in ``test_cron_inputs_contract.py``."""
+
+    import dagster as dg
+
+    from exmergo_dex_core.dagster.ejected import CronInputs, CronParent, _condition
+    from exmergo_dex_core.orchestration_schedule import load_schedule
+
+    text = (
+        f"version: 1\nentries:\n  - model: {model}\n    trigger: on_cron\n"
+        f'    cron: "{cron}"\n    tz: {tz}\n'
+    )
+    if deadline is not None:
+        text += (
+            "    freshness:\n      kind: materialized_by\n"
+            f'      deadline_cron: "{deadline}"\n      lower_bound_delta: 2h\n'
+        )
+    (entry,) = load_schedule(text).models()
+    key = dg.AssetKey.from_user_string
+    return _condition(
+        entry,
+        None,
+        CronInputs(
+            model=key(model),
+            sources=() if source is None else (key(source),),
+            parents=(
+                ()
+                if parent is None
+                else (CronParent(key(parent[0]), parent[1], parent[2], waits=True),)
+            ),
+        ),
+    )

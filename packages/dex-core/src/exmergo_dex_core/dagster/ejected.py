@@ -57,7 +57,7 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -227,7 +227,9 @@ class ScheduleTranslator(DagsterDbtTranslator):
     - `on_cron`: `on_cron(cron, cron_timezone=tz) &
       all_deps_blocking_checks_passed()`, ignoring every dbt source no
       `observation` entry names (nothing materializes such a source, so it is
-      never newly updated).
+      never newly updated). An observed source, and a parent on another cron,
+      are read against the model's own last build, so a load that lands before
+      the tick is built at the tick (:func:`cron_inputs`, #1957).
     - `downstream`: `any_downstream_conditions()`. `none`: no condition.
     - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
@@ -252,6 +254,7 @@ class ScheduleTranslator(DagsterDbtTranslator):
         group_by_folder: bool = False,
         code_references: bool = True,
         source_keys: Mapping[str, Any] | None = None,
+        selected: "set[str] | None" = None,
     ) -> None:
         # Code references on unless turned off, as the Dex component (a dbt
         # component) has them: each names the model's file in the repository.
@@ -261,6 +264,9 @@ class ScheduleTranslator(DagsterDbtTranslator):
         self.schedule = schedule
         self.ownership = Ownership(group_by_folder=group_by_folder)
         self.source_keys = dict(source_keys or {})
+        #: The nodes the dbt selection reaches, every one where it is None: a
+        #: condition names no other model.
+        self.selected = selected
         self._applied: dict[str, tuple[Any, Any]] | None = None
         self._mapped: dict[str, dg.AssetKey] | None = None
 
@@ -356,7 +362,6 @@ class ScheduleTranslator(DagsterDbtTranslator):
             key=lambda key: key.to_user_string(),
         )
         selection = dg.AssetSelection.assets(*unobserved) if unobserved else None
-        applied: dict[str, tuple[Any, Any]] = {}
         named: dict[str, ScheduleEntry] = {}
         for entry in self.schedule.models():
             unique_id = _model_id(models, entry)
@@ -368,8 +373,28 @@ class ScheduleTranslator(DagsterDbtTranslator):
                     f"({unique_id}); one entry per model"
                 )
             named[unique_id] = entry
-            applied[unique_id] = (_condition(entry, selection), _policy(entry))
-        return applied
+        # A key is read through this translator, whose specs read what is
+        # applied: nothing is, while the keys are read.
+        self._applied = {}
+        try:
+            inputs = cron_inputs(
+                manifest,
+                named,
+                observed=observed,
+                selected=self.selected,
+                key=lambda unique_id: (
+                    self.get_asset_spec(manifest, unique_id, project).key
+                ),
+            )
+        finally:
+            self._applied = None
+        return {
+            unique_id: (
+                _condition(entry, selection, inputs.get(unique_id)),
+                _policy(entry),
+            )
+            for unique_id, entry in named.items()
+        }
 
 
 def _index(
@@ -430,19 +455,271 @@ def _source_id(
     return found[0]
 
 
-def _condition(
-    entry: ScheduleEntry, unobserved: dg.AssetSelection | None
+@dataclass(frozen=True)
+class CronParent:
+    """A model on a cron of its own that another `on_cron` model reads.
+
+    `waits` says whether an observed source decides when it is built, read
+    directly or above it: such a parent may rightly skip its own ticks."""
+
+    key: dg.AssetKey
+    cron: str
+    tz: str
+    waits: bool
+
+
+@dataclass(frozen=True)
+class CronInputs:
+    """What an `on_cron` model's condition reads on its own terms (#1957)."""
+
+    model: dg.AssetKey
+    sources: tuple[dg.AssetKey, ...] = ()
+    parents: tuple[CronParent, ...] = ()
+
+
+def cron_inputs(
+    manifest: Mapping[str, Any],
+    entries: Mapping[str, ScheduleEntry],
+    *,
+    observed: "set[str]",
+    selected: "set[str] | None",
+    key: Callable[[str], dg.AssetKey],
+) -> dict[str, CronInputs]:
+    """The observed sources and the parents on another cron each `on_cron` model
+    reads, directly or through `downstream` models, by the model's `unique_id`.
+
+    `entries` is each model entry by the node it names. An ephemeral model is
+    no asset, so it is read through. The walk stops at an `on_cron` model, whose
+    own condition answers for what it reads, and at a model no trigger runs or
+    the component leaves out (`selected`), which has no condition here. A
+    model with neither has no item, and keeps Dagster's own `on_cron`."""
+
+    nodes = manifest.get("nodes") or {}
+    direct: dict[str, tuple[set[str], set[str]]] = {}
+
+    def reads(unique_id: str) -> tuple[set[str], set[str]]:
+        """The observed sources, and every `on_cron` parent."""
+
+        if unique_id in direct:
+            return direct[unique_id]
+        sources: set[str] = set()
+        parents: set[str] = set()
+        seen = {unique_id}
+        stack = [unique_id]
+        while stack:
+            depends_on = (nodes.get(stack.pop()) or {}).get("depends_on") or {}
+            for parent in depends_on.get("nodes") or ():
+                if parent in seen:
+                    continue
+                seen.add(parent)
+                if parent in observed:
+                    sources.add(parent)
+                    continue
+                node = nodes.get(parent) or {}
+                if node.get("resource_type") != "model":
+                    continue
+                if (node.get("config") or {}).get("materialized") == "ephemeral":
+                    stack.append(parent)
+                    continue
+                entry = entries.get(parent)
+                if entry is None or (selected is not None and parent not in selected):
+                    continue
+                if entry.trigger == "downstream":
+                    stack.append(parent)
+                elif entry.trigger == "on_cron":
+                    parents.add(parent)
+        direct[unique_id] = sources, parents
+        return direct[unique_id]
+
+    def waits(unique_id: str) -> bool:
+        seen = {unique_id}
+        stack = [unique_id]
+        while stack:
+            sources, parents = reads(stack.pop())
+            if sources:
+                return True
+            stack.extend(parents - seen)
+            seen |= parents
+        return False
+
+    found: dict[str, CronInputs] = {}
+    for unique_id, entry in entries.items():
+        if entry.trigger != "on_cron":
+            continue
+        if selected is not None and unique_id not in selected:
+            continue
+        sources, parents = reads(unique_id)
+        others = [p for p in parents if _tick(entries[p]) != _tick(entry)]
+        if not sources and not others:
+            continue
+        found[unique_id] = CronInputs(
+            model=key(unique_id),
+            sources=tuple(
+                sorted({key(s) for s in sources}, key=lambda k: k.to_user_string())
+            ),
+            parents=tuple(
+                sorted(
+                    (
+                        CronParent(key(p), *_tick(entries[p]), waits=waits(p))
+                        for p in others
+                    ),
+                    key=lambda parent: parent.key.to_user_string(),
+                )
+            ),
+        )
+    return found
+
+
+def _tick(entry: ScheduleEntry) -> tuple[str, str]:
+    return entry.cron or "", entry.tz or "UTC"
+
+
+def _changed_since_built(
+    model: dg.AssetKey, changed: dg.AssetKey
+) -> dg.AutomationCondition:
+    """Whether `changed` holds an update `model`'s last build has not read,
+    evaluated on `changed`. Built from Dagster's own conditions alone, so its
+    default automation sensor evaluates it.
+
+    Two states, either of them enough:
+
+    - updated since `model` was last materialized. A failed build materializes
+      nothing, so it uses up no change.
+    - updated by another run while `model` was requested or running, since it
+      was last requested: that build may have read it or not, and its
+      materialization clears the first state.
+
+    Dagster keeps one state per target and names of a `since`'s two children,
+    not of what is nested in them or their labels. `model` is named by a direct
+    child of both, so two models reading one source never share a state, and the
+    two pairs of names differ, so neither do the two states."""
+
+    on_model = dg.AutomationCondition.asset_matches
+    updated = dg.AutomationCondition.newly_updated()
+    requested = dg.AutomationCondition.newly_requested()
+    elsewhere = on_model(changed, _updated_elsewhere())
+    # An update and a build seen in one evaluation carry no order Dagster keeps
+    # through these operators: the update stands, at the cost of one more build.
+    built = updated & dg.AutomationCondition.in_latest_time_window() & ~elsewhere
+    running = requested | dg.AutomationCondition.in_progress()
+    return updated.since(on_model(model, built)) | on_model(
+        model, running & elsewhere
+    ).since(on_model(model, requested & ~elsewhere))
+
+
+def _updated_elsewhere() -> dg.AutomationCondition:
+    """Updated by a run the model was not in: a parent built in the model's own
+    run was read by it."""
+
+    return (
+        dg.AutomationCondition.newly_updated()
+        & ~dg.AutomationCondition.executed_with_root_target()
+    )
+
+
+def _late_again(
+    entry: ScheduleEntry, inputs: CronInputs
 ) -> dg.AutomationCondition | None:
+    """Whether an input changed after the tick and before the deadline, where
+    the model was already requested at that tick (#1957).
+
+    A change from before the tick (a weekend's loads under a weekday cron) is
+    enough to build the model at the tick, and the day's own load may still be
+    on its way. Its arrival builds the model once more. Only a declared deadline
+    tells that load from the next day's early one, so past the deadline, and for
+    a model with none, a change waits for the next tick.
+
+    Each input counts once per tick, so a source that loads all day costs one
+    more build, not one per load."""
+
+    freshness = entry.freshness
+    if freshness is None or freshness.kind != "materialized_by":
+        return None
+    changing = [*inputs.sources, *(p.key for p in inputs.parents if p.waits)]
+    if not changing:
+        return None
+    on_model = dg.AutomationCondition.asset_matches
+    zone = entry.tz or "UTC"
+    tick = dg.AutomationCondition.cron_tick_passed(entry.cron or "", zone)
+    deadline = dg.AutomationCondition.cron_tick_passed(
+        freshness.deadline_cron or "", zone
+    )
+    requested = dg.AutomationCondition.newly_requested()
+    running = requested | dg.AutomationCondition.in_progress()
+    late: dg.AutomationCondition | None = None
+    for key in changing:
+        first = dg.AutomationCondition.newly_updated().since(tick).newly_true()
+        # The model is named by a direct child, as in _changed_since_built.
+        pending = (first & ~dg.AutomationCondition.executed_with_root_target()).since(
+            on_model(
+                inputs.model,
+                tick | (requested & ~on_model(key, _updated_elsewhere())),
+            )
+        )
+        arrived = on_model(key, pending)
+        late = arrived if late is None else late | arrived
+    assert late is not None  # noqa: S101 (changing is not empty)
+    return (
+        tick.since(deadline)
+        & on_model(inputs.model, requested.since(tick))
+        & ~on_model(inputs.model, running)
+        & late
+    ).with_label(f"an input of {inputs.model.to_user_string()} landed late")
+
+
+def _condition(
+    entry: ScheduleEntry,
+    unobserved: dg.AssetSelection | None,
+    inputs: CronInputs | None = None,
+) -> dg.AutomationCondition | None:
+    """The entry's condition. Dagster's `on_cron` waits for every dependency to
+    update after the tick, so it never reads what landed before it. Each of
+    `inputs` is read against the model's own last build instead (#1957), and one
+    that lands late builds the model again (:func:`_late_again`)."""
+
     if entry.trigger == "on_cron":
+        condition = dg.AutomationCondition.on_cron(
+            entry.cron or "", cron_timezone=entry.tz or "UTC"
+        )
+        if inputs is not None:
+            own = [*inputs.sources, *(parent.key for parent in inputs.parents)]
+            condition = condition.ignore(dg.AssetSelection.assets(*own))
+            for source in inputs.sources:
+                condition &= dg.AutomationCondition.asset_matches(
+                    source, _changed_since_built(inputs.model, source)
+                ).with_label(
+                    f"{source.to_user_string()} changed since "
+                    f"{inputs.model.to_user_string()} was built"
+                )
+            for parent in inputs.parents:
+                ready = (
+                    _changed_since_built(inputs.model, parent.key)
+                    if parent.waits
+                    else dg.AutomationCondition.newly_updated().since(
+                        dg.AutomationCondition.cron_tick_passed(parent.cron, parent.tz)
+                    )
+                )
+                condition &= (
+                    dg.AutomationCondition.all_deps_match(
+                        ready | dg.AutomationCondition.will_be_requested()
+                    )
+                    .allow(dg.AssetSelection.assets(parent.key))
+                    .with_label(f"{parent.key.to_user_string()} is built")
+                )
+            again = _late_again(entry, inputs)
+            if again is not None:
+                # What `on_cron` holds beside the tick, which was used up.
+                condition = condition | (
+                    dg.AutomationCondition.in_latest_time_window()
+                    & dg.AutomationCondition.all_deps_updated_since_cron(
+                        entry.cron or "", entry.tz or "UTC"
+                    ).ignore(dg.AssetSelection.assets(*own))
+                    & again
+                )
         # on_cron alone waits only for the parents to update, and a parent
         # whose error-severity test failed has updated: the blocking-checks
         # condition is what stops the child.
-        condition = (
-            dg.AutomationCondition.on_cron(
-                entry.cron or "", cron_timezone=entry.tz or "UTC"
-            )
-            & dg.AutomationCondition.all_deps_blocking_checks_passed()
-        )
+        condition &= dg.AutomationCondition.all_deps_blocking_checks_passed()
         return condition if unobserved is None else condition.ignore(unobserved)
     if entry.trigger == "downstream":
         return dg.AutomationCondition.any_downstream_conditions()
