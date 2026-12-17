@@ -371,7 +371,10 @@ def read(
             "build overwrites the file, so this source reports an open incident "
             "and never a close"
         )
-    left = _left_by_failed_parent(project_dir, manifest, selected, observations)
+    recorded: dict[str, datetime] = {}
+    left = _left_by_failed_parent(
+        project_dir, manifest, selected, observations, recorded
+    )
     pending = dagster.extra.pop("_unevaluated", ())
     if pending and scheduled is not None:
         from .dagster_skips import explain_skips
@@ -386,6 +389,7 @@ def read(
             observations,
             left,
             notes,
+            recorded,
         )
     notes.extend(
         f"{finding.detail}, so the test was not observed: no incident opens or "
@@ -462,6 +466,7 @@ def _left_by_failed_parent(
     manifest: Mapping[str, Any],
     selected: set[str] | None,
     observations: Sequence[Observation],
+    recorded: dict[str, datetime],
 ) -> dict[str, Any]:
     """Each current test, of those selected, that its latest build skipped
     because a parent failed, by ``unique_id``: the ``node_skipped`` finding
@@ -472,9 +477,18 @@ def _left_by_failed_parent(
     observation, so it keeps the note."""
 
     from ..dbt_project import manifest_node_label
-    from .verify import build_status_findings
+    from .observations import DBT_OUTCOMES
+    from .verify import build_status_findings, node_results
 
-    findings, _ = build_status_findings(project_dir)
+    results = node_results(project_dir, manifest=dict(manifest))
+    for uid, (row, run) in results.nodes.items():
+        if run.source != "dex_record":
+            continue
+        outcome = DBT_OUTCOMES.get(str(row.get("status")))
+        at = parse_time(run.generated_at)
+        if outcome in {"good", "bad"} and at is not None:
+            recorded[uid] = at
+    findings, _ = build_status_findings(project_dir, results=results)
     # Matched on the label verify names a node by (dbt's name); two
     # tests sharing one would need node_skipped to carry the unique_id.
     skipped = {

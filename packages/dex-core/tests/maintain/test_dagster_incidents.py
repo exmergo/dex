@@ -1024,6 +1024,7 @@ def test_no_evaluation_never_opens_or_closes(tmp_path, monkeypatch, status):
         "later",
         "overlap",
         "newer",
+        "recorded",
         "wrong_manifest",
         "changed",
     ],
@@ -1071,13 +1072,23 @@ def test_failed_run_needs_same_invocation_evidence(tmp_path, monkeypatch, case):
         )
     if case == "newer":
         _run_results(root, {TEST: "skipped", "model.shop.orders": "error"}, at=later)
+    if case == "recorded":
+        from exmergo_dex_core.transform.node_record import record_node_runs
+
+        _run_results(root, {TEST: "pass"}, at=later, invocation="measured")
+        record_node_runs(root / "target")
+        _run_results(root, {OTHER: "pass"}, at=later + timedelta(minutes=3))
     historical = _manifest(elementary=False)
     historical["metadata"]["invocation_id"] = (
         "other" if case == "wrong_manifest" else "inv-1"
     )
     if case == "changed":
-        historical["nodes"][TEST]["depends_on"]["nodes"] = ["model.shop.customers"]
-        doc["results"].append({"unique_id": "model.shop.customers", "status": "error"})
+        historical["nodes"][TEST]["depends_on"]["nodes"] = ["model.shop.former"]
+        historical["nodes"]["model.shop.former"] = {
+            "name": "former",
+            "resource_type": "model",
+        }
+        doc["results"].append({"unique_id": "model.shop.former", "status": "error"})
     for nonce in ["1111111", "2222222"] if case == "ambiguous" else ["1111111"]:
         directory = root / "target" / f"shop-abcdef0-{nonce}"
         directory.mkdir()
@@ -1091,6 +1102,6 @@ def test_failed_run_needs_same_invocation_evidence(tmp_path, monkeypatch, case):
     assert ("was skipped because 'orders' failed to build" in notes) == (
         case in {"match", "overlap", "newer"}
     )
-    assert (rid in notes) == (case not in {"later", "newer"})
+    assert (rid in notes) == (case not in {"later", "newer", "recorded"})
     if case == "changed":
-        assert "customers" in notes
+        assert "former" in notes

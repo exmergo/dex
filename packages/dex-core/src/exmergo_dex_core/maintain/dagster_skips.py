@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +68,10 @@ def _cause(directory: Path, meta: dict, uid: str, statuses: dict) -> str | None:
     ):
         return None
     try:
-        return failed_ancestor(uid, nodes, statuses)
+        cause = failed_ancestor(uid, nodes, statuses)
+        if cause and isinstance(nodes.get(cause), dict):
+            return manifest_node_label(cause, nodes[cause])
+        return None
     except (AttributeError, TypeError, RecursionError):
         return None
 
@@ -82,6 +86,7 @@ def explain_skips(
     observations: Sequence[Observation],
     left: dict[str, Any],
     notes: list[str],
+    recorded: dict[str, datetime] | None = None,
 ) -> None:
     """Only a skipped test and failed ancestor in one invocation establish cause."""
     nodes = manifest.get("nodes") or {}
@@ -106,6 +111,11 @@ def explain_skips(
             and o.sequence >= placed[o.test]
         ):
             del latest[o.test]
+    # A scoped build may overwrite run_results without attempting this
+    # test. Verify retains the last measurement in Dex's node record.
+    for uid, measured_at in (recorded or {}).items():
+        if uid in latest and (end := latest[uid].ended_at) and measured_at > end:
+            del latest[uid]
     if not latest:
         return
     matches: dict[str, list[tuple[dict, dict, Path]]] = {}
@@ -145,13 +155,12 @@ def explain_skips(
                 matched = parse_time(meta["generated_at"])
                 if local and matched and local >= matched:
                     continue
-            cause = (
+            parent = (
                 _cause(directory, meta, uid, statuses)
                 if statuses[uid] == "skipped"
                 else None
             )
-            if cause and cause in nodes:
-                parent = manifest_node_label(cause, nodes.get(cause))
+            if parent:
                 left[uid] = DriftFinding(
                     axis="build",
                     code="node_skipped",
