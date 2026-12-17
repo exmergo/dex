@@ -354,9 +354,12 @@ def initialize(
     if project_dir and not (root / selected / "dbt_project.yml").is_file():
         raise RequestError("--project-dir must name an existing dbt project")
     if name and name not in {".", "./"}:
-        requested = sanitize_project_name(name)
-        if requested in facts["projects"]:
-            selected = requested
+        if name in facts["projects"]:
+            selected = name
+        else:
+            requested = sanitize_project_name(name)
+            if requested in facts["projects"]:
+                selected = requested
     mode = (
         mode
         or (state.get("mode") if not name else None)
@@ -397,7 +400,12 @@ def initialize(
                 }
             )
             return result
-        if name and name not in {".", "./"} and sanitize_project_name(name) != selected:
+        if (
+            name
+            and name not in {".", "./"}
+            and name != selected
+            and sanitize_project_name(name) != selected
+        ):
             raise RequestError(
                 f"existing project {selected} differs from requested {name}; "
                 "adopt it with --project-dir or use a separate repository"

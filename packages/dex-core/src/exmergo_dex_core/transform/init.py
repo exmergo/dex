@@ -21,6 +21,7 @@ shipped connector renders.
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import os
 import re
 import secrets
@@ -90,9 +91,25 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
+_RESERVED_DBT_PACKAGE_NAMES: frozenset[str] = frozenset(
+    {"dbt", "dbt_spark", "dbt_sqlite"} | {f"dbt_{c}" for c in VALID_CONNECTORS}
+)
+
+
+def _reserved_dbt_project_names() -> frozenset[str]:
+    """Return project names reserved by dbt itself or installed dbt adapters."""
+
+    names = set(_RESERVED_DBT_PACKAGE_NAMES)
+    for ep in importlib.metadata.entry_points(group="dbt.adapters"):
+        adapter = re.sub(r"[^a-z0-9_]+", "_", ep.name.lower()).strip("_")
+        if adapter:
+            names.add(f"dbt_{adapter}")
+    return frozenset(names)
+
+
 def sanitize_project_name(raw: str) -> str:
     """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+    underscores, no leading digit, not reserved by dbt)."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -101,6 +118,11 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
+    if name in _reserved_dbt_project_names():
+        raise InitError(
+            f"project name '{name}' is reserved by dbt; "
+            f"choose a different name, e.g. '{name}_project'"
+        )
     return name
 
 

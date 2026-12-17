@@ -1655,3 +1655,80 @@ def test_init_trino_refuses_galaxy_before_rendering(
     assert rc == 1
     assert "Starburst Galaxy" in envelope["errors"][0]
     assert not (tmp_path / "analytics").exists()
+
+
+@pytest.mark.parametrize("raw", ["dbt", "DBT", "dbt_duckdb", "dbt-postgres"])
+def test_sanitize_project_name_refuses_reserved_dbt_names(raw: str):
+    from exmergo_dex_core.transform.init import InitError, sanitize_project_name
+
+    with pytest.raises(InitError, match=r"reserved by dbt") as exc_info:
+        sanitize_project_name(raw)
+    assert raw.lower().replace("-", "_") in str(exc_info.value)
+
+
+def test_init_refuses_dbt_as_project_or_directory_name(tmp_path: Path, capsys):
+    """Issue #1858: dbt refuses to parse a project whose name collides with its
+    internal `dbt` package, whether passed explicitly or inherited from a `dbt`
+    directory."""
+
+    warehouse = tmp_path / "warehouse.duckdb"
+    warehouse.write_bytes(b"")
+
+    rc, envelope = _run(
+        _init_argv(
+            tmp_path,
+            "--connector",
+            "duckdb",
+            "--path",
+            str(warehouse),
+            name="dbt",
+        ),
+        capsys,
+    )
+    assert rc == 1
+    assert "dbt" in envelope["errors"][0]
+    assert "reserved" in envelope["errors"][0]
+    assert not (tmp_path / "dbt").exists()
+
+    dbt_dir = tmp_path / "dbt"
+    dbt_dir.mkdir()
+    rc, envelope = _run(
+        _init_argv(
+            dbt_dir,
+            "--connector",
+            "duckdb",
+            "--path",
+            str(warehouse),
+            name=".",
+        ),
+        capsys,
+    )
+    assert rc == 1
+    assert "dbt" in envelope["errors"][0]
+    assert "reserved" in envelope["errors"][0]
+    assert not (dbt_dir / "dbt_project.yml").exists()
+
+
+def test_dex_init_new_mode_refuses_dbt_directory_name(tmp_path: Path, capsys):
+    warehouse = tmp_path / "warehouse.duckdb"
+    warehouse.write_bytes(b"")
+
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "init",
+            "dbt",
+            "--mode",
+            "new",
+            "--connector",
+            "duckdb",
+            "--path",
+            str(warehouse),
+        ],
+        capsys,
+    )
+    assert rc == 1
+    assert "dbt" in envelope["errors"][0]
+    assert "reserved" in envelope["errors"][0]
+    assert not (tmp_path / "dbt").exists()
