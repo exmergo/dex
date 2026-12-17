@@ -367,3 +367,49 @@ def test_a_source_whose_schema_was_dropped_reads_the_source_name():
     }
     sources = osp._sources(files, _manifest_relation("wh.raw.orders"), None, [])
     assert sources["shop.orders"].relation == "wh.shop.orders"
+
+
+def test_a_root_model_path_keeps_its_models_when_another_path_changes(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {})
+    project = root / "analytics"
+    (project / "a.sql").write_text("select 1 as id\n", "utf-8")
+    (project / "dbt_project.yml").write_text(PROJECT.format(paths='["."]'), "utf-8")
+    apply(root, plan(root, _sql("a.sql", "select 2 as id\n")).plan_id)
+    assert _models(root) == {"a"}
+
+    edit = PlanEdit(
+        path="dbt_project.yml",
+        kind=EditKind.PROJECT_YML,
+        new_content=PROJECT.format(paths='["."]') + 'macro-paths: ["macros2"]\n',
+    )
+    apply(root, plan(root, edit).plan_id)
+
+    assert _models(root) == {"a"}
+
+
+@pytest.mark.parametrize(
+    ("config", "setting"),
+    [
+        ("{{ config({'enabled': false}) }}", "disabled"),
+        ("{{ config({'materialized': 'ephemeral'}) }}", "ephemeral"),
+    ],
+)
+def test_a_dictionary_config_keeps_a_model_out_when_its_select_is_edited(
+    tmp_path, monkeypatch, config, setting
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path, {"fct_a": "select 1 as id\n", "stg_b": f"{config}\nselect 2 as id\n"}
+    )
+    if setting == "disabled":
+        _manifest(root, {"fct_a": {}}, disabled={"stg_b": {}})
+    else:
+        _manifest(root, {"fct_a": {}, "stg_b": {"materialized": "ephemeral"}})
+
+    edited = _sql("models/stg_b.sql", f"{config}\nselect 3 as id\n")
+    apply(root, plan(root, edited).plan_id)
+
+    assert _models(root) == {"fct_a"}

@@ -63,6 +63,8 @@ from ..orchestration_schedule import (
 )
 from .materialization import (
     CONFIG_CALL,
+    call_value,
+    config_value,
     effective_yaml_config,
     materialized,
     project_configs,
@@ -597,6 +599,8 @@ def _proposed_view(view: Any, edits: list[PlanEdit]) -> Any:
         return view
 
     def under(path: str, configured: str) -> bool:
+        if configured in (".", ""):
+            return True  # the project root holds every path
         return path == configured or path.startswith(configured.rstrip("/") + "/")
 
     scan: dict[str, set[str]] = {}
@@ -793,6 +797,12 @@ def _configured(
             )
         elif stated:
             value = bool(pattern.search(stated[-1]))
+        elif any(call_value(c, key)[0] for c in calls):
+            # The dictionary form, `config({'enabled': false})`: the files as
+            # the plan leaves them answer before the manifest does (#1826).
+            value = _setting(
+                config_value({**files, path: content}, path, node_name(path), key)
+            ) == _setting(wanted)
         elif key in (entry := effective_yaml_config(files, path, node_name(path))):
             value = entry[key] == wanted
         else:
@@ -815,6 +825,13 @@ def _configured(
 
             found |= graph_check.ephemeral_nodes(index, manifest)[0] - set(superseded)
     return found
+
+
+def _setting(value: Any) -> str:
+    """A config value as text, case-folded and unquoted: ``False``, ``false``
+    and ``'false'`` read alike."""
+
+    return str(value).strip().strip("'\"").lower()
 
 
 def _declared(
