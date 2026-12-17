@@ -31,6 +31,15 @@ the line endings and encoding are the edit kind's. A file whose entries are
 written as one flow sequence, or whose changed entry is a flow mapping, cannot
 be spliced: the derivation is reported and not written. A file the schedule
 reader refuses refuses the plan, and is never overwritten.
+
+**The project as the plan leaves it** (#1826). The compiled manifest is read
+only where the plan has not superseded it: the models come from the path
+families the plan's ``dbt_project.yml`` leaves; a model whose SQL, YAML entry
+or project config the plan edits is read from those files, not from the
+manifest's ``enabled`` or ``materialized``; a source's relation is the
+manifest's only where it agrees with the source's YAML; and a hand-kept entry
+naming a model the plan versions stands for the version it now builds, with no
+second entry derived for it.
 """
 
 from __future__ import annotations
@@ -54,6 +63,8 @@ from ..orchestration_schedule import (
 )
 from .materialization import (
     CONFIG_CALL,
+    call_value,
+    config_value,
     effective_yaml_config,
     materialized,
     project_configs,
@@ -124,7 +135,11 @@ def derive_schedule(
     after = _graph(view, edits)
     derivation = od.derive(after.graph, settings, catalog)
 
-    found = surface.read(path)
+    # The file as the derivation read it, its content and the hash the plan
+    # is pinned to taken from one read: a save between this read and storage
+    # refuses the plan rather than being pinned as its preimage and
+    # overwritten on apply (#1825).
+    found, preimage = _read_pinned(surface, path)
     report: dict[str, Any] = {"schedule": path, "derived": True}
     warnings = [*after.warnings, *derivation.warnings]
     notes = [*after.notes, *derivation.notes]
@@ -190,6 +205,7 @@ def derive_schedule(
             reference,
             derivation,
             record=reference_kind == "last_plan",
+            version_of=after.version_of,
         )
         # The job, by the entries' rule, spliced into the text they leave.
         job_reference = jobs_plan.reference_jobs(engine, path)
@@ -255,6 +271,7 @@ def derive_schedule(
             kind=EditKind.ORCHESTRATION_YML,
             op=EditOp.UPSERT,
             new_content=new_text,
+            old_content_hash=preimage,
         )
         report["written"] = True
     else:
@@ -318,9 +335,55 @@ def derive_schedule(
                     },
                 )
                 + jobs_plan.recorded_block(left, job, job_reference),
+                **_removals(on_disk, reference, reference_kind),
             }
         ),
     )
+
+
+def _read_pinned(surface: Any, path: str) -> tuple[Any, str]:
+    """The schedule file and the sha256 of its bytes, from one read; with no
+    file, ``None`` and the absent base."""
+
+    import hashlib
+
+    from ..edits import content_hash
+    from .orchestration_edits import CurrentFile
+    from .plans import ABSENT_BASE
+
+    if surface.read(path) is None:  # refuses what is not a file, as before
+        return None, ABSENT_BASE
+    try:
+        raw = surface.contained(path).read_bytes()
+    except FileNotFoundError:
+        return None, ABSENT_BASE
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PlanError(f"'{path}' is not UTF-8 text") from None
+    # As ``read_text`` gives it: universal newlines.
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    found = CurrentFile(content=content, sha256=content_hash(content))
+    return found, hashlib.sha256(raw).hexdigest()
+
+
+def _removals(
+    on_disk: Any, reference: Mapping[tuple[str, str], str] | None, kind: str
+) -> dict[str, Any]:
+    """The entries Dex wrote that a person removed, recorded apart from the
+    derivation (#1825): each identity the last plan's record holds and the
+    file does not, whether or not anything derives it now, so an entry that
+    stops deriving and derives again stays removed."""
+
+    if on_disk is None or reference is None or kind != "last_plan":
+        return {}
+    present = {(e.kind, e.name) for e in on_disk.entries}
+    removed = [
+        {"kind": identity[0], "name": identity[1], "text": text}
+        for identity, text in sorted(reference.items())
+        if identity not in present and identity[0] in ("model", "source")
+    ]
+    return {"removed": removed} if removed else {}
 
 
 # --- what the derivation reads ----------------------------------------------------
@@ -391,6 +454,9 @@ class _Read:
     #: Every model node id the project defines, disabled, ephemeral and
     #: package models included: what an entry may name and still exist.
     known_models: frozenset[str] = frozenset()
+    #: The version label an entry's model name builds once the plan lands
+    #: (a versioned model's bare name, its default version), or ``None``.
+    version_of: Callable[[str], str | None] = lambda _name: None
 
 
 def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
@@ -403,6 +469,7 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     from .commands import _post_change_index
     from .declarations import post_change_files
 
+    view = _proposed_view(view, edits)
     index = _post_change_index(view, edits)
     files = post_change_files(view, edits)
     side = graph_check.from_index(index)
@@ -411,7 +478,8 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     )
     manifest = getattr(view, "manifest", None) or None
     nodes = node_files(index.view)
-    ephemeral = _configured(index, nodes, files, manifest, "ephemeral")
+    superseded = _superseded(index, nodes, view, edits)
+    ephemeral = _configured(index, nodes, files, manifest, "ephemeral", superseded)
     # A seed or a snapshot is an asset the schedule file has no entry for, and
     # an ephemeral model builds nothing: each is drawn through, its parents
     # joined to its children, so a consumer below one still counts above it.
@@ -422,8 +490,8 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     }
     graph_check.contract_ephemeral(side, through, keep=set())
 
-    disabled = _configured(index, nodes, files, manifest, "disabled")
-    incremental = _configured(index, nodes, files, manifest, "incremental")
+    disabled = _configured(index, nodes, files, manifest, "disabled", superseded)
+    incremental = _configured(index, nodes, files, manifest, "incremental", superseded)
     notes: list[str] = []
     warnings: list[str] = []
     models: dict[str, od.ModelNode] = {}
@@ -461,7 +529,194 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         notes=notes,
         warnings=warnings,
         known_models=known_models,
+        version_of=_version_of(files),
     )
+
+
+def _version_of(files: Mapping[str, str]) -> Callable[[str], str | None]:
+    """The version label a model name builds in ``files``: a versioned
+    model's bare name builds its default version, as an unversioned ``ref()``
+    resolves it; any other name, ``None``."""
+
+    from .. import model_versions as mv
+
+    vmap = mv.cached_version_map(files)
+
+    def version_of(name: str) -> str | None:
+        found = mv.lookup(vmap, name)
+        return found.default_label if found is not None else None
+
+    return version_of
+
+
+#: The ``dbt_project.yml`` keys naming each path family, with dbt's defaults.
+_PATH_KEYS = (
+    ("model", "model-paths", "models", "model_paths"),
+    ("macro", "macro-paths", "macros", "macro_paths"),
+    ("snapshot", "snapshot-paths", "snapshots", "snapshot_paths"),
+    ("seed", "seed-paths", "seeds", "seed_paths"),
+    ("test", "test-paths", "tests", "test_paths"),
+    ("analysis", "analysis-paths", "analyses", "analysis_paths"),
+)
+
+
+def _proposed_view(view: Any, edits: list[PlanEdit]) -> Any:
+    """``view`` with the path families the plan's ``dbt_project.yml`` leaves
+    (#1826): a file under a path it drops leaves the project, and one under a
+    path it adds joins it, read from disk. The plan's other edits are overlaid
+    later, as before. Unchanged where the plan leaves the paths alone."""
+
+    from pathlib import Path
+
+    from ..dbt_project import _FAMILY_SUFFIXES, PROJECT_FILE, SourceFile, content_hash
+
+    edit = next(
+        (
+            e
+            for e in edits
+            if e.path == PROJECT_FILE
+            and e.kind is not EditKind.ORCHESTRATION_YML
+            and e.op is EditOp.UPSERT
+            and e.new_content is not None
+        ),
+        None,
+    )
+    if edit is None:
+        return view
+    try:
+        raw = yaml.safe_load(edit.new_content or "") or {}
+    except yaml.YAMLError:
+        return view
+    if not isinstance(raw, dict):
+        return view
+    paths: dict[str, list[str]] = {}
+    for _family, key, default, attribute in _PATH_KEYS:
+        stated = raw.get(key, [default])
+        if not isinstance(stated, list) or not all(isinstance(p, str) for p in stated):
+            return view  # a value dbt would refuse: read the paths as they were
+        paths[attribute] = [p.strip("/").removeprefix("./") for p in stated]
+    if all(paths[a] == list(getattr(view, a)) for *_x, a in _PATH_KEYS):
+        return view
+
+    def under(path: str, configured: str) -> bool:
+        if configured in (".", ""):
+            return True  # the project root holds every path
+        return path == configured or path.startswith(configured.rstrip("/") + "/")
+
+    scan: dict[str, set[str]] = {}
+    for family, _key, _default, attribute in _PATH_KEYS:
+        for configured in paths[attribute]:
+            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    files = {
+        path: source
+        for path, source in view.files.items()
+        if any(
+            under(path, configured) and Path(path).suffix in suffixes
+            for configured, suffixes in scan.items()
+        )
+    }
+    root = Path(view.root)
+    # What each folder was read for: a folder read again only for the file
+    # types the plan newly admits there (a seed folder made a model folder).
+    known: dict[str, set[str]] = {}
+    for family, _k, _d, attribute in _PATH_KEYS:
+        for configured in getattr(view, attribute):
+            known.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    for configured, suffixes in scan.items():
+        base = root / configured
+        if not suffixes - known.get(configured, set()) or not base.is_dir():
+            continue
+        for found in sorted(base.rglob("*")):
+            rel = found.relative_to(root).as_posix()
+            if found.suffix not in suffixes or not found.is_file() or rel in files:
+                continue
+            try:
+                content = found.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            files[rel] = SourceFile(
+                path=rel, content=content, sha256=content_hash(content)
+            )
+    return view.model_copy(update={**paths, "files": files})
+
+
+def _superseded(
+    index: Any, nodes: Mapping[str, Any], view: Any, edits: list[PlanEdit]
+) -> set[str]:
+    """Node ids, case-folded, of the models whose config the plan restates:
+    its edits touch the model's SQL, ``dbt_project.yml``, or a YAML file
+    whose text names the model before or after. The manifest's answer for
+    them predates the plan, so it is not read (#1826)."""
+
+    from .. import model_versions as mv
+    from ..dbt_project import PROJECT_FILE, node_name
+
+    edited = {e.path: e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML}
+    labels = {
+        path: (index.version_label_of_file(path) or node_name(path))
+        for path in nodes
+        if path.endswith(".sql")
+    }
+    if PROJECT_FILE in edited and _restates_models(view, edited[PROJECT_FILE]):
+        return {label.lower() for label in labels.values()}
+    texts: list[str] = []
+    for path, edit in edited.items():
+        if not path.endswith((".yml", ".yaml")):
+            continue
+        before = view.files.get(path)
+        texts.append(getattr(before, "content", "") or "")
+        texts.append(edit.new_content or "")
+    names = set().union(*(_model_names(text) for text in texts))
+    return {
+        label.lower()
+        for path, label in labels.items()
+        if path in edited or mv.split_label(label)[0].lower() in names
+    }
+
+
+def _model_names(text: str) -> set[str]:
+    """The model names a properties file's ``models:`` list holds, case-folded,
+    whatever its layout (a flow list, a trailing comment). A file that does
+    not parse names every ``name:`` it writes, so nothing it may restate is
+    read from the manifest."""
+
+    try:
+        parsed = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return {
+            m.group(1).lower()
+            for m in re.finditer(r"name:\s*['\"]?([\w.]+)", text, re.IGNORECASE)
+        }
+    models = parsed.get("models") if isinstance(parsed, dict) else None
+    return {
+        entry["name"].lower()
+        for entry in models or []
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
+
+
+def _restates_models(view: Any, edit: PlanEdit) -> bool:
+    """Whether a ``dbt_project.yml`` edit changes its ``models:`` config or a
+    path family: another key (``vars``, ``name``) restates no model's config."""
+
+    from pathlib import Path
+
+    from ..dbt_project import PROJECT_FILE
+
+    if edit.op is not EditOp.UPSERT:
+        return True
+    try:
+        before = (
+            yaml.safe_load((Path(view.root) / PROJECT_FILE).read_text(encoding="utf-8"))
+            or {}
+        )
+        after = yaml.safe_load(edit.new_content or "") or {}
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return True
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return True
+    keys = ["models", *(key for _f, key, _d, _a in _PATH_KEYS)]
+    return any(before.get(key) != after.get(key) for key in keys)
 
 
 def _partitions(
@@ -505,13 +760,15 @@ def _configured(
     files: Mapping[str, str],
     manifest: Any,
     which: str,
+    superseded: set[str] | frozenset[str] = frozenset(),
 ) -> set[str]:
     """Node ids, case-folded, of the models ``disabled`` (dbt builds nothing for
     them), ``ephemeral`` (dbt inlines them) or ``incremental`` (#1738), read
     with dbt's precedence: the
     model's own ``{{ config(...) }}`` (comments read as nothing), else its YAML
     entry's ``config``, else the folder config of ``dbt_project.yml``; and the
-    manifest's own answer where one was read."""
+    manifest's own answer where one was read, for the models the plan does not
+    restate (``superseded``, #1826): the manifest predates the plan."""
 
     from ..dbt_project import node_name
     from ..node_ids import manifest_node_label
@@ -540,6 +797,12 @@ def _configured(
             )
         elif stated:
             value = bool(pattern.search(stated[-1]))
+        elif any(call_value(c, key)[0] for c in calls):
+            # The dictionary form, `config({'enabled': false})`: the files as
+            # the plan leaves them answer before the manifest does (#1826).
+            value = _setting(
+                config_value({**files, path: content}, path, node_name(path), key)
+            ) == _setting(wanted)
         elif key in (entry := effective_yaml_config(files, path, node_name(path))):
             value = entry[key] == wanted
         else:
@@ -554,14 +817,21 @@ def _configured(
                         isinstance(node, Mapping)
                         and node.get("resource_type") == "model"
                     ):
-                        found.add(
-                            manifest_node_label(str(unique_id), dict(node)).lower()
-                        )
+                        label = manifest_node_label(str(unique_id), dict(node))
+                        if label.lower() not in superseded:
+                            found.add(label.lower())
         elif which == "ephemeral":
             from .. import graph_check
 
-            found |= graph_check.ephemeral_nodes(index, manifest)[0]
+            found |= graph_check.ephemeral_nodes(index, manifest)[0] - set(superseded)
     return found
+
+
+def _setting(value: Any) -> str:
+    """A config value as text, case-folded and unquoted: ``False``, ``false``
+    and ``'false'`` read alike."""
+
+    return str(value).strip().strip("'\"").lower()
 
 
 def _declared(
@@ -662,7 +932,12 @@ def _sources(
                     parts = changed[key]
                     relation = ".".join(parts) if parts else None
                 else:
-                    relation = manifest_relations.get(key) or _relation(source, table)
+                    # The manifest's only where it still agrees with the YAML
+                    # (#1826): one compiled before an edit describes the old
+                    # table.
+                    relation = _agreeing(
+                        manifest_relations.get(key), source, table
+                    ) or _relation(source, table)
                 found[name] = od.SourceNode(
                     name=name,
                     loaded_at_field=_loaded_at(table) or source_field,
@@ -685,6 +960,33 @@ def _loaded_at(block: Mapping[str, Any]) -> str | None:
         if isinstance(named, str) and named.strip():
             return named.strip()
     return None
+
+
+def _agreeing(
+    relation: str | None, source: Mapping[str, Any], table: Mapping[str, Any]
+) -> str | None:
+    """The manifest's relation for a source table, where it agrees with the
+    YAML as the plan leaves it (#1826): its identifier, and its schema and
+    database where the YAML names them, the schema defaulting to the source's
+    name as dbt's does. A plan that changes them leaves the manifest
+    describing the old table, so it is not read."""
+
+    if relation is None:
+        return None
+    parts = [p.lower() for p in relation.split(".")]
+    stated = (
+        (table.get("identifier") or table.get("name"), 1),
+        (source.get("schema") or source.get("dataset") or source.get("name"), 2),
+        (source.get("database") or source.get("project"), 3),
+    )
+    for value, back in stated:
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(parts) < back:
+            return None
+        if parts[-back] != value.strip('"`').lower():
+            return None
+    return relation
 
 
 def _relation(source: Mapping[str, Any], table: Mapping[str, Any]) -> str | None:
@@ -719,14 +1021,23 @@ def _reference(
             newest = max(applied, key=lambda p: (p.applied_at, p.created_at))
             text = newest.orchestration["derived"]
             with contextlib.suppress(ScheduleFileError):
-                return (
-                    "last_plan",
+                # The entries removed by hand, recorded apart (#1825), then
+                # the derivation, which wins where both name an entry.
+                reference = {
+                    (r["kind"], r["name"]): r["text"]
+                    for r in newest.orchestration.get("removed") or []
+                    if isinstance(r, dict)
+                    and isinstance(r.get("kind"), str)
+                    and isinstance(r.get("name"), str)
+                    and isinstance(r.get("text"), str)
+                }
+                reference.update(
                     {
                         (e.kind, e.name): _normalized(e.text)
                         for e in load_schedule(text).entries
-                    },
-                    newest.plan_id,
+                    }
                 )
+                return "last_plan", reference, newest.plan_id
     return "tree_before_plan", None, None
 
 
@@ -785,13 +1096,36 @@ def _splice(
     derivation: od.Derivation,
     *,
     record: bool,
+    version_of: Callable[[str], str | None] = lambda _name: None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """The file with Dex's own entries brought up to the derivation, its rows,
-    its divergences, and why it could not be written (or ``None``)."""
+    its divergences, and why it could not be written (or ``None``).
+
+    A hand-kept entry naming a model the plan versions (``orders``, now
+    ``orders.v1`` and ``orders.v2``) builds the version its name resolves to
+    (``version_of``), so it stands for that version's entry and no second
+    entry is derived for the same model (#1826)."""
 
     derived = {e.identity: e for e in derivation.entries}
     lines = content.split("\n")
     disk = {(e.kind, e.name): e for e in on_disk.entries}
+    # A hand-kept entry under a versioned model's bare name: the derived
+    # entry of the version it builds is not added beside it.
+    stands_for: dict[tuple[str, str], tuple[str, str]] = {}
+    for identity, written in disk.items():
+        if identity[0] != "model" or identity in derived:
+            continue
+        label = version_of(identity[1])
+        target = ("model", label) if label is not None else None
+        if (
+            target is None
+            or target not in derived
+            or target in disk
+            or reference.get(identity) == _normalized(written.text)
+        ):
+            continue
+        stands_for[target] = identity
+    standing = {disk_id: target for target, disk_id in stands_for.items()}
     replace: dict[tuple[str, str], od.Entry] = {}
     remove: list[tuple[str, str]] = []
     add: list[od.Entry] = []
@@ -799,6 +1133,23 @@ def _splice(
     divergences: list[dict[str, Any]] = []
 
     for identity in sorted(set(disk) | set(derived)):
+        if identity in stands_for:
+            continue  # stood for by the hand-kept entry under its bare name
+        if identity in standing:
+            version = derived[standing[identity]]
+            written = disk[identity]
+            divergences.append(
+                {
+                    "kind": identity[0],
+                    "name": identity[1],
+                    "line": written.line,
+                    "reason": "edited" if reference.get(identity) else "added",
+                    "derived": version.row(),
+                    "stands_for": version.name,
+                }
+            )
+            rows.append(_row(version, derivation, "hand_edit_stands"))
+            continue
         entry = derived.get(identity)
         written = disk.get(identity)
         mine = reference.get(identity)

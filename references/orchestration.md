@@ -499,7 +499,18 @@ none. Both are read with dbt's precedence: the model's own `{{ config(...) }}`
 (a commented-out one is read as nothing), else its YAML entry's `config`,
 else the folder config of `dbt_project.yml` (`+enabled: false`,
 `+materialized: ephemeral`), and the manifest's own answer where one was
-read. A model an installed package defines has no entry, since the
+read, for the models the plan does not restate (#1826): a model whose SQL or
+YAML entry the plan edits, or every model where it edits the `models:` config
+or a path of `dbt_project.yml`, is read from the files as the plan leaves
+them, since the manifest predates the plan. The models are the ones under the
+path families the plan's `dbt_project.yml` leaves: a dropped `model-paths`
+folder takes its models out, an added one brings its models in. A source's
+relation is the manifest's only where it agrees with the source's YAML
+(its identifier, and its schema and database where written); a changed one is
+read from the YAML, or is unknown. A hand-kept entry under a model's bare name,
+which the plan then versions, stands for the version that name builds (its
+`latest_version`), so no second entry is derived for it; the divergence names
+it under `stands_for`. A model an installed package defines has no entry, since the
 derivation reads no declaration or graph for it, and keeps the component's
 own spec; a note names it. A package model of the project's own name is the
 project's one model. A source nothing reads has no entry.
@@ -596,17 +607,30 @@ that differs is a hand edit.
   declarations give, where that differs from it.
 - An entry Dex wrote that is gone from the file was removed by hand, and is
   not put back (`removed`); with no record of what Dex wrote, nothing shows it
-  was removed, so it is added.
+  was removed, so it is added. The plan records each such removal apart from
+  its derivation (`removed` beside `derived`, #1825), so an entry that stops
+  deriving for a plan (its last consumer gone) and derives again later stays
+  removed, and is reported again.
 - An entry nothing derived is a hand-added one and stands (`added`, or
   `not_derived` for a model the derivation gives no entry, with a warning,
   since the component refuses to load an entry naming a model the manifest
   lacks).
 
 An inline comment added to an entry is part of it, so it makes the entry a
-hand edit. A plan whose derivation was not written (see below) records
-nothing, so the last derivation written stays the reference; a file reverted
-through git, or written by a plan applied in another checkout, reads as hand
-edits where it differs from the reference this checkout holds. To give an
+hand edit. The derivation is recorded in the same write that stores the plan
+(#1825): a store that cannot write the record stores no plan. A plan whose
+derivation was not written (see below) records nothing, so the last
+derivation written stays the reference. The plan is pinned to the file as the
+derivation read it, an absent file included: a file saved, created or removed
+between that read and the plan's storage refuses the plan, naming the file,
+rather than being pinned as its preimage and overwritten on apply; plan
+again. A plan document (`transform export`) carries the derivation inside its
+digest, and `transform apply --plan-file` records it in this checkout's plan
+store, where there is one, as an applied plan, so the next plan reads it as
+the reference; with no store, nothing is recorded and the offline apply still
+needs none. A file reverted through git, or written by a plan applied in a
+checkout whose store never saw it, reads as hand edits where it differs from
+the reference this checkout holds. To give an
 entry edited or removed by hand back to Dex, write it as the derivation gives
 it (each divergence carries it, under `derived`), and the next plan re-derives
 it from then on.
