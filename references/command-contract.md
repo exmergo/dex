@@ -710,7 +710,8 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      declaring partitions is satisfied only where a window test
                                      (overrides.vars sets min_date and max_date) and a watermark
                                      test (neither) both passed, else unchecked (no_window_test,
-                                     no_watermark_test) (#1739).
+                                     no_watermark_test) (#1739). A model whose partitions the plan
+                                     adds, changes or removes in YAML alone is listed too (#1903).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,

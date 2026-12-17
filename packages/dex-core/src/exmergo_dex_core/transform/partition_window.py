@@ -68,6 +68,7 @@ __all__ = [
     "check_rewrite",
     "flat_block",
     "nested_shape",
+    "partitions_changes",
     "reads_window_vars",
     "replay_refusal",
     "rewrite",
@@ -2044,4 +2045,78 @@ def declared_project_vars(files: Mapping[str, str]) -> set[str]:
                     found.add(key)
                 elif isinstance(value, dict):
                     stack.append(value)
+    return found
+
+
+# --- the models a plan's YAML gives or takes partitions --------------------------
+
+
+def partitions_changes(
+    before: Mapping[str, str] | None,
+    after: Mapping[str, str],
+    paths: Iterable[str],
+) -> list[str]:
+    """The models whose declared ``partitions`` differ between ``before`` and
+    ``after`` (#1903): added, changed or removed. A ``partitions`` written in
+    YAML alone turns on a schedule whose window run a ``--for-plan`` build owes
+    a test of, though the plan writes no SQL.
+
+    Only the models a YAML file in ``paths`` names, on either side, are read: a
+    version of a versioned model by its label (``dim_teams.v2``). The two
+    declarations are compared as parsed values, so reflowing the YAML is not a
+    change. With ``before`` unknown (``None``), every such model is returned,
+    since a removal cannot be told from no ``partitions`` at all, so the
+    obligation reads unchecked rather than going missing. Never raises.
+    """
+
+    from .drafting import read_declared
+
+    wanted = [p for p in paths if p.endswith((".yml", ".yaml"))]
+    names: set[str] = set()
+    for files in (before, after):
+        for path in wanted if files is not None else ():
+            names.update(_models_named(files.get(path)))
+
+    def declared(files: Mapping[str, str], model: str) -> Any:
+        try:
+            return read_declared(files, model).get("partitions")
+        except Exception:  # an unreadable side reads as none
+            return None
+
+    if before is None:
+        # Nothing to compare with: a removal reads as no partitions after, so
+        # every model the plan's YAML names counts, declared or not.
+        return sorted(names)
+    return [
+        model
+        for model in sorted(names)
+        if declared(before, model) != declared(after, model)
+    ]
+
+
+def _models_named(text: str | None) -> set[str]:
+    """Each model a YAML file has an entry for, and each version's label."""
+
+    if not text:
+        return set()
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return set()
+    if not isinstance(parsed, dict):
+        return set()
+    found: set[str] = set()
+    for entry in parsed.get("models") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            continue
+        name = entry["name"]
+        labels = {
+            f"{name}.v{item['v']}"
+            for item in entry.get("versions") or []
+            if isinstance(item, dict) and item.get("v") is not None
+        }
+        # A versioned model is read by version: each label's effective entry
+        # merges the shared one, so moving a shared `partitions` onto each
+        # version changes no version, and the bare name is never compared.
+        found.update(labels or {name})
     return found

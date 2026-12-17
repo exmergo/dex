@@ -1359,7 +1359,10 @@ def _replay_obligations(
     out = []
     for model, facts in sorted(recorded.items()):
         answers = set(facts.get("answers") or ()) | {model}
-        if required and not answers & required:
+        # A model whose `partitions` the plan changed owes the replay whatever
+        # else the plan requires: a removal deletes the YAML that would have
+        # named it, and a deletion requires no node (#1903).
+        if required and not answers & required and not facts.get("declared"):
             continue
         ran = [statuses[uid] for uid in facts.get("tests") or () if uid in statuses]
         if facts.get("partitioned"):

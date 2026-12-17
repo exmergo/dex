@@ -9279,10 +9279,13 @@ def _incremental_replay_inputs(
         if getattr(edit, "kind", None) is EditKind.MODEL_SQL
         and getattr(edit, "op", None) is not EditOp.DELETE
     }
-    if not edited:
+    # A `partitions` written in YAML alone owes the replay too (#1903).
+    partitioned = _partitions_changed(inputs, edits)
+    if not edited and not partitioned:
         return None
     refresh = result.summary.get("full_refresh") or {}
     refreshed = set(refresh.get("models") or []) if refresh.get("requested") else set()
+    root_project = (manifest.get("metadata") or {}).get("project_name")
     found: dict[str, dict[str, Any]] = {}
     for unique_id, node in (manifest.get("nodes") or {}).items():
         if not isinstance(node, dict) or node.get("resource_type") != "model":
@@ -9290,23 +9293,109 @@ def _incremental_replay_inputs(
         if (node.get("config") or {}).get("materialized") != "incremental":
             continue
         path = posix(node.get("original_file_path"))
-        if not path or not any(
-            path == candidate or candidate.endswith("/" + path) for candidate in edited
+        label = manifest_node_label(unique_id, node)
+        # A YAML change names this project's models: an installed package's
+        # model of the same name is not the one it declared (#1903).
+        own = not root_project or node.get("package_name") in (None, root_project)
+        names = {label, str(node.get("name") or "")} if own else set()
+        if not path or not (
+            names & partitioned
+            or any(
+                path == candidate or candidate.endswith("/" + path)
+                for candidate in edited
+            )
         ):
             continue
-        label = manifest_node_label(unique_id, node)
         tests = _incremental_unit_tests(manifest, node, _project_window_vars(inputs))
         found[label] = {
             "tests": [test.unique_id for test in tests],
             "full_refreshed": label in refreshed,
             "answers": sorted({label, str(node.get("name") or ""), Path(path).stem}),
         }
+        if names & partitioned:
+            found[label]["declared"] = True  # its `partitions` changed (#1903)
         if _declares_partitions(node):
             # A partitioned model has two incremental runs (#1739): one
             # partition's window, and the watermark a run with none takes.
             found[label]["partitioned"] = True
             found[label]["kinds"] = {test.unique_id: test.kind for test in tests}
     return found or None
+
+
+def _partitions_changed(inputs: dict[str, Any], edits: list[Any]) -> set[str]:
+    """The models whose declared ``partitions`` the plan adds, changes or
+    removes (#1903): as the stored plan recorded them, else worked out from
+    the plan's YAML edits (a plan document, or a plan stored before the
+    field). Each file's state before the plan is the text that hashes to the
+    preimage the plan recorded: the file itself while the plan is unapplied,
+    else its git ``HEAD`` blob. Where one cannot be read, every model the plan's
+    YAML names counts, so the obligation reads unchecked rather than going
+    missing."""
+
+    recorded = inputs.get("partitions_changed")
+    if recorded is not None:
+        return set(recorded)
+    yaml_edits = [
+        edit for edit in edits if getattr(edit, "kind", None) is EditKind.SCHEMA_YML
+    ]
+    project = inputs.get("project")
+    if not yaml_edits or project is None:
+        return set()
+    from ..dbt_project import content_hash
+    from ..dbt_project import load as load_project
+    from .downstream_impact import _git_head
+    from .partition_window import partitions_changes
+
+    with contextlib.suppress(Exception):
+        view = load_project(Path(project))
+        files = {path: source.content for path, source in view.files.items()}
+        after, before = dict(files), dict(files)
+        heads: dict[str, str] = {}
+        unread: list[Any] = []
+        for edit in yaml_edits:
+            if edit.op is EditOp.DELETE:
+                after.pop(edit.path, None)
+            elif edit.new_content is not None:
+                after[edit.path] = edit.new_content
+            if edit.old_content_hash is None:
+                before.pop(edit.path, None)  # the plan creates the file
+                continue
+            current = files.get(edit.path)
+            if current is not None and content_hash(current) == edit.old_content_hash:
+                continue  # unapplied: `before` already holds the preimage
+            head = _git_head(
+                inputs.get("repo_root"),
+                str(inputs.get("project_dir") or "."),
+                edit.path,
+            )
+            if head is not None and content_hash(head) == edit.old_content_hash:
+                before[edit.path] = head
+                continue
+            unread.append(edit)
+            if head is not None:
+                heads[edit.path] = head
+        paths = [edit.path for edit in yaml_edits]
+        if not unread:
+            return set(partitions_changes(before, after, paths))
+        names: set[str] = set()
+        for side in (before, heads, after):
+            names.update(partitions_changes(None, side, paths))
+        if any(edit.op is EditOp.DELETE for edit in unread):
+            names |= _undeclared_models(after)
+        return names
+    return set()
+
+
+def _undeclared_models(files: dict[str, str]) -> set[str]:
+    """The models no YAML file has an entry for. dbt takes one entry per model,
+    so a model named only in a YAML file the plan deleted is among them."""
+
+    from .partition_window import partitions_changes
+
+    declared = {
+        label.split(".v", 1)[0] for label in partitions_changes(None, files, files)
+    }
+    return {Path(path).stem for path in files if path.endswith(".sql")} - declared
 
 
 def _project_window_vars(inputs: dict[str, Any]) -> set[str]:
@@ -9356,6 +9445,8 @@ def _completion_inputs(
         "previous_run": previous_run,
         "orchestrated": orchestrated,
     }
+    with contextlib.suppress(Exception):
+        inputs["repo_root"] = Path(engine.require_repo_root("reading a plan"))
     if cold_report is not None:
         inputs["cold"] = cold_report
     if for_plan:
@@ -9372,6 +9463,8 @@ def _completion_inputs(
             inputs["population_accepted"] = getattr(
                 stored, "population_acceptance", None
             )
+            inputs["partitions_changed"] = stored.partitions_changed
+            inputs["project_dir"] = stored.project_dir
     elif for_plan_document is not None:
         inputs["source"] = "for_plan_file"
         with contextlib.suppress(Exception):
@@ -9380,6 +9473,7 @@ def _completion_inputs(
             document = verify_plan_document(for_plan_document)
             inputs["plan_id"] = document.plan_id
             inputs["edits"] = [edit.as_edit() for edit in document.edits]
+            inputs["project_dir"] = document.project_dir
     with contextlib.suppress(Exception):
         from .artifact_runtime import artifact_paths, readable_artifact_dir
 
