@@ -181,8 +181,11 @@ def test_both_walkers_combine_the_day_fields_by_the_rule(cron, expected):
 
 # --- the contract: Dagster's own iterator -----------------------------------------
 
-DAY_OF_MONTH = ("*", "*/1", "*/2", "*/7", "1-31", "1", "1,15", "2-30/2")
-DAY_OF_WEEK = ("*", "*/1", "*/2", "0-6", "0-7", "1-7", "1-5", "1", "7")
+DAY_OF_MONTH = ("*", "*/1", "*/2", "*/7", "1-31", "1", "1,15", "2-30/2", "5,*")
+DAY_OF_WEEK = (
+    *("*", "*/1", "*/2", "0-6", "0-7", "1-7", "1-5", "1", "7"),
+    *("MON", "SUN-SAT", "1,*"),
+)
 PAIRINGS = [f"0 0 {d} * {w}" for d in DAY_OF_MONTH for w in DAY_OF_WEEK]
 
 

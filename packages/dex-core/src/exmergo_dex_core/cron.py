@@ -198,6 +198,9 @@ def restricted_day_fields(day_field: str, weekday_field: str) -> tuple[bool, boo
     otherwise where both do, a field that restricts nothing matching every day.
     So ``0 0 */2 * 1`` fires on odd days and on Mondays, ``0 0 */1 * 1`` every
     day, and ``0 0 */2 * 0-6`` on odd days only.
+
+    Both fields must be ones :func:`valid_cron` accepts: anything else is
+    misread, never refused.
     """
 
     days = _values(day_field, *_FIELDS[2][1:])
