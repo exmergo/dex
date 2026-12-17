@@ -154,9 +154,9 @@ steps after `dg dev` name the two settings the demo leaves to you:
 `maintain incidents` reads the run history `dg dev` serves (unset, the tour's
 incident reads dial no instance), and `dex config set orchestration.vendor
 dagster`, so a later `transform plan` derives the schedule and loads the code
-location (unset, plans behave as before). The demo imports no Dagster: without
-the `[dagster]` extra it writes the same files and names the extra's install
-before `dg dev`.
+location (unset, plans behave as before). The demo imports no Dagster,
+which the `[duckdb]` extra installs: where it is missing the demo writes the
+same files and names its install before `dg dev`.
 
 **The builds are dated back from when the demo ran**, and so are the
 shipments, unlike every other date here but the project's source files, dated a

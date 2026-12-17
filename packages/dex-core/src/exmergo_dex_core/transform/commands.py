@@ -579,7 +579,12 @@ def plan(
             engine, schedule, [], orchestration_edits, no_parse=no_parse
         )
         result = _make_plan(
-            engine, intent, [], no_parse=no_parse, orchestration=orchestration_edits
+            engine,
+            intent,
+            [],
+            no_parse=no_parse,
+            orchestration=orchestration_edits,
+            orchestration_record=_schedule_record(schedule),
         )
         result.warnings = (
             unchanged_notes + scaffold_notes + declaration_notes + result.warnings
@@ -733,7 +738,12 @@ def plan(
         engine, schedule, edits, orchestration_edits, no_parse=no_parse
     )
     result = _make_plan(
-        engine, intent, edits, no_parse=no_parse, orchestration=orchestration_edits
+        engine,
+        intent,
+        edits,
+        no_parse=no_parse,
+        orchestration=orchestration_edits,
+        orchestration_record=_schedule_record(schedule),
     )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
@@ -761,6 +771,12 @@ def plan(
     return _with_load_check(
         _with_schedule(engine, result, schedule, load_check), load_check
     )
+
+
+def _schedule_record(schedule: Any) -> dict[str, Any] | None:
+    """The derivation the plan records, stored with the plan itself (#1825)."""
+
+    return None if schedule is None else schedule.record
 
 
 def _derive_schedule(
@@ -906,11 +922,10 @@ def _with_load_check(result: PlanResult, load_check: Any) -> PlanResult:
 def _with_schedule(
     engine: DexEngine, result: PlanResult, schedule: Any, load_check: Any = None
 ) -> PlanResult:
-    """``data.orchestration`` and its warnings on ``result``, and the
-    derivation recorded on the stored plan, so the next plan reads it as what
-    Dex last wrote (#1723). Recording is best-effort, as the refactor offer's
-    is: a plan the store cannot rewrite leaves the next plan to compare with
-    the tree as it stood before it.
+    """``data.orchestration`` and its warnings on ``result``. The derivation
+    the next plan reads as what Dex last wrote (#1723) is stored with the plan
+    itself (:func:`_schedule_record`), so a plan is never stored without it
+    (#1825).
 
     The jobs are priced here, after the load check: the derived job's price
     counts the other tests its dbt build runs, which only the component's
@@ -924,12 +939,6 @@ def _with_schedule(
     schedule.warnings.extend(price_jobs(engine, schedule.report, reach))
     result.orchestration = schedule.report
     result.warnings.extend(schedule.warnings)
-    if result.plan_id and schedule.record is not None:
-        with contextlib.suppress(Exception):
-            store = engine.require_full_store("recording the derived schedule")
-            stored = store.load_plan(result.plan_id)
-            stored.orchestration = schedule.record
-            store.save_plan(stored)
     return result
 
 
@@ -6572,12 +6581,62 @@ def apply_document(
                 }
             ),
         )
+    unrecorded = _record_document(engine, plan, wrote=bool(outcome.written))
     return ApplyResult(
         plan_id=plan.plan_id,
         written=outcome.written,
         conflicts_overridden=[c.path for c in outcome.conflicts],
         diffs=outcome.diffs,
+        warnings=[unrecorded] if unrecorded else [],
     )
+
+
+def _record_document(engine: DexEngine, plan: Any, *, wrote: bool) -> str | None:
+    """The schedule derivation an applied document carries, recorded in this
+    checkout's plan store where it has one (#1825), so the next plan reads it
+    as what Dex last wrote rather than an older plan's. The plan the store
+    already holds is marked applied, again where the document wrote files (a
+    plan applied before, then reapplied over a later one, is the reference
+    once more); one it does not hold is stored from the document, its
+    contracts included, applied.
+
+    A checkout with no store records nothing and says nothing: the offline
+    path needs none. A store that cannot write the record is a warning, never
+    a failed apply, since the files are written: applying the document again
+    records it."""
+
+    if not isinstance(plan.orchestration, dict):
+        return None
+    try:
+        store = engine.require_full_store("recording the applied schedule")
+    except Exception:
+        return None
+    try:
+        try:
+            stored = store.load_plan(plan.plan_id)
+        except plans_mod.PlanNotFoundError:
+            stored = plans_mod.TransformPlan(
+                plan_id=plan.plan_id,
+                created_at=plan.created_at,
+                intent=plan.intent,
+                project_dir=plan.project_dir,
+                edit_target=plan.edit_target,
+                edits=[edit.as_edit() for edit in plan.edits],
+                retirement=plan.retirement,
+                toggle=plan.toggle,
+            )
+        stored.orchestration = plan.orchestration
+        if wrote or stored.applied_at is None:
+            stored.applied_at = datetime.now(UTC).isoformat()
+        store.save_plan(stored)
+    except Exception as exc:
+        return (
+            f"the plan document was applied, and the schedule derivation it "
+            f"carries could not be recorded in the plan store "
+            f"({type(exc).__name__}), so the next plan may read the entries it "
+            "wrote as hand edits; apply the document again to record it"
+        )
+    return None
 
 
 def cmd_apply_document(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -9451,6 +9510,7 @@ def _make_plan(
     *,
     no_parse: bool = False,
     orchestration: list[PlanEdit] | None = None,
+    orchestration_record: dict[str, Any] | None = None,
 ) -> PlanResult:
     from ..adapters import get_dialect
     from ..adapters.project import PlacingProject, placement_gap
@@ -9542,6 +9602,7 @@ def _make_plan(
             project_format=editable,
             compiled_models=compiled_models,
             orchestration=_orchestration_surface(engine, repo_root),
+            orchestration_record=orchestration_record,
         )
     except DexError as exc:
         # A format with a placement gap fell back to dbt's project and dbt's

@@ -17,6 +17,7 @@ import pytest
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.demo import DEMO_FILENAME
+from exmergo_dex_core.demo import orchestration as demo_orchestration
 from exmergo_dex_core.demo.orchestration import INSTANCE_URL
 
 pytest.importorskip("duckdb")
@@ -70,8 +71,13 @@ ALL_FILES = [*PROJECT_FILES, *ORCHESTRATION_FILES]
 def _dg_dev(location: str, home: Path) -> str:
     """The printed `dg dev`, as the shell the demo ran from types it."""
 
+    # The `dg` this environment resolves; test_orchestration.py holds which.
+    dg = demo_orchestration._dg()
+    folder = demo_orchestration._path_entry(dg.parent)
     return (
-        f"DAGSTER_HOME={shlex.quote(home.as_posix())} dg dev "
+        f'PATH={shlex.quote(folder)}:"$PATH" '
+        f"DAGSTER_HOME={shlex.quote(home.as_posix())} "
+        f"{shlex.quote(dg.as_posix())} dev "
         f"--target-path {shlex.quote(location)}"
     )
 
@@ -418,7 +424,7 @@ def test_an_existing_config_above_the_target_is_left_alone(run_from, capsys):
     assert not (root / "scratch" / "demo_project").exists()
     assert any("need a directory of their own" in w for w in payload["warnings"])
     assert not any(
-        "dex maintain" in step["command"] or "dg dev" in step["command"]
+        "dex maintain" in step["command"] or " dev --target-path " in step["command"]
         for step in payload["data"]["next_steps"]
     )
     named = f"{run_from.rerun} --path {run_from.spell('scratch/shop.duckdb')}"

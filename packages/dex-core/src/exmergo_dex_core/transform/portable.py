@@ -141,6 +141,10 @@ class PortablePlan(BaseModel):
     retirement: dict[str, Any] | None = None
     #: The toggle contract (#1113), absent from a plan that has none.
     toggle: dict[str, Any] | None = None
+    #: The schedule derivation the plan records (#1825), absent from a plan
+    #: that derived none: the reference the next plan reads once a checkout
+    #: with a plan store applies the document.
+    orchestration: dict[str, Any] | None = None
 
     def __getitem__(self, key: str) -> Any:
         if key in type(self).model_fields:
@@ -191,6 +195,10 @@ def _canonical(plan: PortablePlan) -> str:
         payload["retirement"] = plan.retirement
     if plan.toggle is not None:
         payload["toggle"] = plan.toggle
+    # The reference the next plan splices against: a changed record would
+    # read a generated entry as a hand edit, or a hand edit as generated.
+    if plan.orchestration is not None:
+        payload["orchestration"] = plan.orchestration
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
@@ -273,6 +281,7 @@ def plan_document(
         edits=edits,
         retirement=stored.retirement,
         toggle=stored.toggle,
+        orchestration=stored.orchestration,
     )
     plan.digest = plan_digest(plan)
     return plan

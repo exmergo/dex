@@ -15,9 +15,9 @@ the next steps after `dg dev` name the two settings left to the user,
 points `maintain incidents` at that history, and
 `dex config set orchestration.vendor dagster`, without which a later
 `transform plan` behaves as before. Every file is
-a create diff in `diffs` and listed in `data.created`. Without the `[dagster]`
-extra the demo writes the same files and names the extra's install before
-`dg dev`; it imports no Dagster either way. A failure writing any file after the
+a create diff in `diffs` and listed in `data.created`. Every connector extra
+installs Dagster; where it is missing the demo writes the same files and names
+its install before `dg dev`, and it imports no Dagster either way. A failure writing any file after the
 dbt project removes everything the demo wrote, and an existing `demo_project/`
 (a file, a link, an empty folder, or one holding only `orchestration/`) is
 refused before anything is written.

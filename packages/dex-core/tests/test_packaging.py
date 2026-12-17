@@ -17,6 +17,7 @@ them, and CI runs them because a broken install is a broken release.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -231,6 +232,10 @@ def test_the_declared_sqlglot_floor_is_high_enough_for_the_guards(wheel: str):
     The companion risk, a *ceiling* the code has outgrown, cannot be tested here
     because the breaking release does not exist yet. The `sqlglot-canary` CI job
     covers that direction by running the guards against the newest sqlglot.
+
+    `[sql]` and what `[duckdb]` installs of its own, not `[duckdb]` itself: that
+    brings Dagster (#1897), whose dagster-dbt floors sqlglot at 29, so a
+    connector install never resolves this floor. The guards still declare it.
     """
 
     done = _run_isolated(
@@ -239,8 +244,15 @@ def test_the_declared_sqlglot_floor_is_high_enough_for_the_guards(wheel: str):
         "from exmergo_dex_core.guards import query_firewall, sql_guard;"
         "import exmergo_dex_core.explore.commands, exmergo_dex_core.maintain.drift;"
         "print(sqlglot.__version__)",
-        extras=["duckdb"],
-        pins=[f"sqlglot=={_declared_sqlglot_floor()}"],
+        extras=["sql"],
+        pins=[
+            f"sqlglot=={_declared_sqlglot_floor()}",
+            *(
+                r
+                for r in _project_metadata()["optional-dependencies"]["duckdb"]
+                if not r.startswith("exmergo-dex-core[")
+            ),
+        ],
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().startswith(_declared_sqlglot_floor())
@@ -509,11 +521,17 @@ def test_the_first_run_on_ramp_works_on_a_clean_install(wheel: str, tmp_path: Pa
         "demo_project/orchestration/dex_schedule.yml",
         "demo_project/dagster_home/dagster.yaml",
     ]
-    # This install has no `[dagster]` extra, so the tour names its install
-    # before `dg dev`: the demo read the installed metadata, not Dagster.
+    # `[duckdb]` brings Dagster (#1897), so the tour names no install, and the
+    # line that starts it names the environment Dex runs in.
+    # tests/orchestration/test_demo_installed.py runs that line.
     commands = [step["command"] for step in created["data"]["next_steps"]]
-    install = commands.index('pip install "exmergo-dex-core[dagster]"')
-    assert commands[install + 1].startswith("DAGSTER_HOME=")
+    assert not [c for c in commands if " install " in c], commands
+    (dg_dev,) = [c for c in commands if " dev --target-path " in c]
+    path, home, dg = shlex.split(dg_dev)[:3]
+    assert path.startswith("PATH=") and path.endswith(":$PATH")
+    assert home.startswith("DAGSTER_HOME=")
+    assert path == f"PATH={Path(dg).parent}:$PATH"
+    assert Path(dg).name == "dg"
     # The shop's 29,512 rows, the loader's 168 shipments, and the 48 the seeded
     # history puts in Elementary's 4 tables.
     assert created["data"]["row_count"] == 29512 + 168 + 48
@@ -2015,12 +2033,59 @@ def test_the_scan_sees_every_way_to_import_dagster(source: str, expected: list[s
     assert [name for _, name in _dagster_imports(source)] == expected
 
 
+CONNECTOR_EXTRAS = (
+    "bigquery",
+    "clickhouse",
+    "databricks",
+    "duckdb",
+    "motherduck",
+    "postgres",
+    "redshift",
+    "snowflake",
+    "trino",
+)
+
+
 def _every_extra_but_dagster() -> list[str]:
-    """Every extra the wheel declares except `[dagster]` and the `[all]` and
-    `[dev]` aggregates, so the only thing such an install lacks is Dagster."""
+    """Every extra the wheel declares that brings no Dagster. The connector extras
+    carry it (#1897), and so does what carries one of them; what else they
+    install goes in through `_connector_requirements`."""
 
     extras = _project_metadata()["optional-dependencies"]
-    return sorted(set(extras) - {"all", "dev", "dagster"})
+    left_out = {"all", "dev", "dagster", "values-free-conformance", *CONNECTOR_EXTRAS}
+    return sorted(set(extras) - left_out)
+
+
+def _connector_requirements() -> list[str]:
+    """What the connector extras install apart from dex's own extras, so an
+    install can hold every warehouse client and no Dagster."""
+
+    extras = _project_metadata()["optional-dependencies"]
+    return sorted(
+        {
+            requirement
+            for name in CONNECTOR_EXTRAS
+            for requirement in extras[name]
+            if not requirement.startswith("exmergo-dex-core[")
+        }
+    )
+
+
+def test_every_connector_extra_brings_dagster():
+    """One install line runs the whole tour, whichever warehouse it names
+    (#1897), and the floors stay in `[dagster]` alone. A connector added later
+    is caught too: an extra that brings a dbt adapter is a connector's."""
+
+    extras = _project_metadata()["optional-dependencies"]
+    with_adapter = {
+        name
+        for name, requirements in extras.items()
+        if name not in ("dev", "dagster")
+        and any(r.startswith("dbt-") for r in requirements)
+    }
+    assert with_adapter == set(CONNECTOR_EXTRAS)
+    for name in CONNECTOR_EXTRAS:
+        assert "exmergo-dex-core[dagster]" in extras[name], name
 
 
 DAGSTER_DISTRIBUTIONS = (
@@ -2036,9 +2101,9 @@ def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: s
     """Every other module of the installed package imports where everything but
     Dagster is installed, and the Dagster package refuses by name there.
 
-    Every other extra goes in, so a module behind some other extra is not
-    mistaken for one that needs Dagster: the only thing this environment lacks is
-    the `[dagster]` extra, and the first assertion checks that.
+    Everything the other extras install goes in, so a module behind some other
+    extra is not mistaken for one that needs Dagster: the only thing this
+    environment lacks is Dagster, and the first assertion checks that.
     """
 
     done = _run_isolated(
@@ -2082,6 +2147,7 @@ def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: s
         "    assert reason_for(exc) is Reason.PREREQUISITE\n"
         "    print(len(modules), 'refused')\n",
         extras=_every_extra_but_dagster(),
+        pins=_connector_requirements(),
     )
 
     assert done.returncode == 0, done.stderr

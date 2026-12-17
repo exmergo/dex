@@ -104,7 +104,7 @@ dex demo [path]                   -> generate a seeded local DuckDB warehouse (t
                                      running that dbt project with the schedule
                                      transform plan derives, which dg dev loads and
                                      runs offline, and demo_project/dagster_home/
-                                     (#1741), written without the [dagster] extra too;
+                                     (#1741), written where Dagster is missing too;
                                      reports every artifact under data.created and
                                      names what to run next under data.next_steps,
                                      dg dev and the two settings the demo leaves

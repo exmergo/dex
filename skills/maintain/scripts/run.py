@@ -393,9 +393,9 @@ _SEMANTIC_VIEWS_VENDOR = "snowflake"
 _HOSTED_LAYER_FLAG = "--use-hosted-semantic-layer"
 _READ_FROM_THE_WAREHOUSE = (_METRIC_VIEWS_VENDOR, _SEMANTIC_VIEWS_VENDOR)
 
-# Dagster (#1718) follows the config alone, and on every command. Its extra is
-# heavy (gRPC, SQLAlchemy, a GraphQL stack and dagster-dbt's own dbt-core), so it
-# is never taken on a guess: only where `orchestration.vendor` is `dagster`. There
+# Dagster (#1718) follows the config alone, and on every command. Every connector
+# extra of the engine carries it (#1897), so naming it here installs nothing more
+# beside one; it is named where `orchestration.vendor` is `dagster`. There
 # it is taken whatever the command, so every run in an orchestrated project
 # resolves one environment and `--warm` pays for the one the next command uses.
 # No command reads the orchestration layer yet; the commands that will add their

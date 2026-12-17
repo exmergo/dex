@@ -142,8 +142,8 @@ tables, in which one test starts failing, so `dex maintain incidents` and
 `dex maintain diagnose` have an incident to read, and a small semantic layer, one
 semantic model of which is keyed on the failing column. Beside it, under
 `demo_project/orchestration/`, a Dagster project runs that dbt project with the
-schedule its declarations give: `dg dev`, as the demo prints it, loads it and
-runs it with no network. The data comes from a pinned seed.
+schedule its declarations give. The install above includes Dagster, and the
+demo prints the `dg dev` command that starts it, with no network. The data comes from a pinned seed.
 
 `explore map` maps all 7 tables, infers 5 joins, flags 6 columns as personal data,
 and reports 6 data-quality findings. Every command answers with one JSON envelope.

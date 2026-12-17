@@ -39,8 +39,8 @@ project". `dex demo` writes a runnable one ("The demo's orchestration project").
 A plan writes the project's files as `orchestration_yml` edits ("Orchestration
 edits"), and `dex transform orchestration eject` writes the component out as
 Python a team owns ("Ejecting the component"). With `orchestration.vendor` unset,
-none of it runs, and the skill wrappers install the `[dagster]` extra only where
-it is `dagster`. What crosses between Dex and a Dagster worker is bounded in one
+none of it runs. Every connector extra installs Dagster (the `[dagster]` extra),
+so there is nothing more to install. What crosses between Dex and a Dagster worker is bounded in one
 place: "The runtime boundary", below. The procedure every Dex skill carries
 teaches the same loop to agents.
 
@@ -112,7 +112,7 @@ orchestration:
 
 | Key | Default | What it is |
 |---|---|---|
-| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off, and the skill wrappers install the `[dagster]` extra only where it is `dagster`. |
+| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off. Every connector extra installs what it needs. |
 | `path` | `orchestration` | The orchestration project's folder, relative to the repository. |
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
@@ -304,7 +304,7 @@ The demo's `.dex/config.yml` names `orchestration.path` alone. Not
 `orchestration.instance.url`: with it set, every `maintain incidents` asks that
 address for run history, whether `dg dev` runs or not. Not
 `orchestration.vendor`: with it set, every later `transform plan` derives the
-schedule and loads the code location, which needs the `[dagster]` extra. Its
+schedule and loads the code location. Its
 next steps end with `dg dev`, then
 `dex config set orchestration.instance.url http://localhost:3000/graphql`, the
 instance `dg dev` serves, then `dex config set orchestration.vendor dagster`,
@@ -312,13 +312,16 @@ the step that keeps the schedule derived. The `dg dev` step, typed into a POSIX
 shell from where the demo ran:
 
 ```bash
-DAGSTER_HOME=<demo>/demo_project/dagster_home dg dev --target-path demo_project/orchestration
+PATH=<env>/bin:"$PATH" DAGSTER_HOME=<demo>/demo_project/dagster_home <env>/bin/dg dev --target-path demo_project/orchestration
 ```
 
 `DAGSTER_HOME` is spelled absolutely, since Dagster requires it, so the run
-history stays under the demo whatever the environment sets. Where the extra is missing (read from
-the installed metadata, never by importing Dagster) every file is still
-written, and the extra's install comes before `dg dev`.
+history stays under the demo whatever the environment sets. `<env>/bin` is the
+folder Dex runs from: `uv tool install` puts `dex` alone on `PATH`, so `dg` is
+named by its full path, and the folder comes first on `PATH` for that one
+command because Dagster looks for `dbt` there. Where Dagster is missing (read
+from the installed metadata, never by importing it) every file is still written,
+and its install comes before `dg dev`.
 
 DuckDB takes one writer at a time. The observation probe holds the file only
 for its read, so a materialization that meets it fails on the file's lock and
@@ -499,7 +502,18 @@ none. Both are read with dbt's precedence: the model's own `{{ config(...) }}`
 (a commented-out one is read as nothing), else its YAML entry's `config`,
 else the folder config of `dbt_project.yml` (`+enabled: false`,
 `+materialized: ephemeral`), and the manifest's own answer where one was
-read. A model an installed package defines has no entry, since the
+read, for the models the plan does not restate (#1826): a model whose SQL or
+YAML entry the plan edits, or every model where it edits the `models:` config
+or a path of `dbt_project.yml`, is read from the files as the plan leaves
+them, since the manifest predates the plan. The models are the ones under the
+path families the plan's `dbt_project.yml` leaves: a dropped `model-paths`
+folder takes its models out, an added one brings its models in. A source's
+relation is the manifest's only where it agrees with the source's YAML
+(its identifier, and its schema and database where written); a changed one is
+read from the YAML, or is unknown. A hand-kept entry under a model's bare name,
+which the plan then versions, stands for the version that name builds (its
+`latest_version`), so no second entry is derived for it; the divergence names
+it under `stands_for`. A model an installed package defines has no entry, since the
 derivation reads no declaration or graph for it, and keeps the component's
 own spec; a note names it. A package model of the project's own name is the
 project's one model. A source nothing reads has no entry.
@@ -596,17 +610,30 @@ that differs is a hand edit.
   declarations give, where that differs from it.
 - An entry Dex wrote that is gone from the file was removed by hand, and is
   not put back (`removed`); with no record of what Dex wrote, nothing shows it
-  was removed, so it is added.
+  was removed, so it is added. The plan records each such removal apart from
+  its derivation (`removed` beside `derived`, #1825), so an entry that stops
+  deriving for a plan (its last consumer gone) and derives again later stays
+  removed, and is reported again.
 - An entry nothing derived is a hand-added one and stands (`added`, or
   `not_derived` for a model the derivation gives no entry, with a warning,
   since the component refuses to load an entry naming a model the manifest
   lacks).
 
 An inline comment added to an entry is part of it, so it makes the entry a
-hand edit. A plan whose derivation was not written (see below) records
-nothing, so the last derivation written stays the reference; a file reverted
-through git, or written by a plan applied in another checkout, reads as hand
-edits where it differs from the reference this checkout holds. To give an
+hand edit. The derivation is recorded in the same write that stores the plan
+(#1825): a store that cannot write the record stores no plan. A plan whose
+derivation was not written (see below) records nothing, so the last
+derivation written stays the reference. The plan is pinned to the file as the
+derivation read it, an absent file included: a file saved, created or removed
+between that read and the plan's storage refuses the plan, naming the file,
+rather than being pinned as its preimage and overwritten on apply; plan
+again. A plan document (`transform export`) carries the derivation inside its
+digest, and `transform apply --plan-file` records it in this checkout's plan
+store, where there is one, as an applied plan, so the next plan reads it as
+the reference; with no store, nothing is recorded and the offline apply still
+needs none. A file reverted through git, or written by a plan applied in a
+checkout whose store never saw it, reads as hand edits where it differs from
+the reference this checkout holds. To give an
 entry edited or removed by hand back to Dex, write it as the derivation gives
 it (each divergence carries it, under `derived`), and the next plan re-derives
 it from then on.
@@ -681,9 +708,13 @@ and each probe's cost is under `probe_cost.sources`.
   as not judged. Neither is a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
-  repeated hour. A day field is restricted unless it is a bare `*`, so
-  `0 2 */2 * 1` ticks on every other day of the month or on a Monday, as
-  Dagster's iterator reads it. An entry Dex wrote is not judged.
+  repeated hour. The two day fields combine as Dagster's iterator combines
+  them (#1941): a day field restricts nothing when one of its items is a bare
+  `*`, or when it names every day it can (`*/1`, `1-31`, `0-6`) and the other
+  day field holds a `*`, and where both restrict, either matching is enough.
+  So `0 2 */2 * 1` ticks on every other day of the month or on a Monday, and
+  `0 2 */2 * 0-6` on every other day of the month only. An entry Dex wrote is
+  not judged.
 
 ### The probe price
 
@@ -2101,9 +2132,16 @@ diffs, hash pinning, stale-file protection and portability.
   symbolic link (or a Windows junction), and a folder Windows reads as a
   device or cannot hold (`CON`, `nul`, `com1.d`, a name ending in a dot),
   anywhere in the path, `orchestration.path`'s own folders included, are
-  refused on every platform, so a plan names the same file in every checkout,
-  and with `orchestration.vendor` unset the kind is refused, naming the
-  setting. A folder where the file goes, or a file where a folder on the way
+  refused on every platform, so a plan names the same file in every checkout.
+  So is an existing folder or file named otherwise than its folder lists it
+  (#1942): `Y/` where `y/` exists, or an accent composed where the folder
+  holds it decomposed, which a disk that ignores case or Unicode
+  normalisation (macOS's, Windows' for case) would write into. Spell
+  `orchestration.path` as the folder is listed; on a disk that keeps case
+  apart, `Y/` beside `y/` is a folder of its own and plans. A folder on the
+  way that exists and cannot be listed is refused too. With
+  `orchestration.vendor` unset the kind is refused, naming the setting. A
+  folder where the file goes, or a file where a folder on the way
   goes, is refused where the plan is made and again where it is applied.
 - **What.** Each file is YAML whose documents are mappings. `dex_schedule.yml`
   is a generated declaration nothing renders, so a `{{` anywhere in it refuses
