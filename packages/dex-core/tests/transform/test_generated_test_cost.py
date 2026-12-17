@@ -1225,3 +1225,74 @@ def test_scheduled_check_through_view_uses_renamed_source(
     )
     assert adapter.asked == ["proj.analytics.orders_view", f"proj.raw.{expected}"]
     assert job["price"]["by_test"][0]["cost"]["estimate"] == size
+
+
+@pytest.mark.parametrize(
+    "before,after,expected",
+    [
+        (
+            "overrides: a, schema: landing",
+            "overrides: a, schema: other",
+            "proj.other.api_orders",
+        ),
+        (
+            "overrides: a, tables: [{name: orders}]",
+            "overrides: a, database: next, tables: [{name: orders}]",
+            "next.landing.api_orders",
+        ),
+        ("overrides: a, schema: landing", "overrides: a", None),
+        (
+            "description: unrelated",
+            "database: proj, tables: [{name: orders}]",
+            "proj.raw.orders",
+        ),
+    ],
+)
+def test_package_source_placement(tmp_path, before, after, expected):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    view = _view(
+        tmp_path,
+        {},
+        {
+            "source.a.raw.orders": {
+                "package_name": "a",
+                "source_name": "raw",
+                "name": "orders",
+                "database": "proj",
+                "schema": "landing",
+                "identifier": "api_orders",
+            }
+        },
+    )
+    path = "models/sources.yml"
+
+    def declaration(fields):
+        return "sources: [{name: raw, " + fields + "}]"
+
+    view.files = {
+        path: SimpleNamespace(
+            content=declaration(before)
+            if before.startswith("overrides")
+            else "version: 2"
+        )
+    }
+    edit = PlanEdit(
+        path=path,
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.UPSERT,
+        new_content=declaration(after),
+    )
+    adapter = _Adapter({"proj.landing.api_orders": (1, 10, "table")})
+    row = _row(reads=[{"relation": "source('raw', 'orders')"}])
+    test_cost.price(
+        _engine(prod="analytics"),
+        {"tests": [row]},
+        view=view,
+        edits=[edit],
+        adapter_factory=lambda: adapter,
+    )
+    assert adapter.asked == ([expected] if expected else [])
+    if expected is None:
+        assert row["cost"]["reason"] == "placement_changed"

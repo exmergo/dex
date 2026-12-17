@@ -755,7 +755,7 @@ class _Resolver:
 
     def source(self, source: str, table: str, label: str) -> Relation:
         node = self.sources.get((source.lower(), table.lower()))
-        if node is None and (self.project, source, table) in self.source_changes:
+        if (self.project, source, table) in self.source_changes:
             return self._from_source(
                 label, {"source_name": source, "name": table}, None
             )

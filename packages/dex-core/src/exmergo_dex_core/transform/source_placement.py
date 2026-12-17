@@ -14,11 +14,18 @@ Placement = tuple[str, str, str]
 UNRESOLVED = "A fresh dbt parse is needed to resolve the changed source."
 
 
+_INHERIT = object()
+
+
 def _parts(source: Mapping[str, Any], table: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    inherited = "overrides" in source
     return (
-        source.get("database", source.get("project")),
-        source.get("schema", source.get("dataset", source.get("name"))),
-        table.get("identifier", table.get("name")),
+        source.get("database", source.get("project", _INHERIT if inherited else None)),
+        source.get(
+            "schema",
+            source.get("dataset", _INHERIT if inherited else source.get("name")),
+        ),
+        table.get("identifier", _INHERIT if inherited else table.get("name")),
     )
 
 
@@ -55,7 +62,7 @@ def source_key(
 
 
 def _placements(
-    text: str | None, project: str
+    text: str | None, project: str, packages: Mapping[tuple[str, str], dict[str, Any]]
 ) -> dict[SourceKey, tuple[Any, Any, Any]]:
     if not text:
         return {}
@@ -69,27 +76,70 @@ def _placements(
     for source in doc.get("sources") or ():
         if not isinstance(source, dict) or not isinstance(source.get("name"), str):
             continue
+        # A package patch applies even to tables it does not list.
+        owner = source.get("overrides")
+        if isinstance(owner, str):
+            for name in packages.get((owner, source["name"]), {}):
+                found[owner, source["name"], name] = _parts(source, {})
         for table in source.get("tables") or ():
             if isinstance(table, dict) and isinstance(table.get("name"), str):
                 found[source_key(project, source, table)] = _parts(source, table)
     return found
 
 
+def _patched(value: Any, previous: Any, parsed: Any) -> Any:
+    if value is _INHERIT:
+        return parsed if previous is _INHERIT else None
+    return value
+
+
 def changes(view: Any, edits: Sequence[PlanEdit]) -> dict[SourceKey, Placement | None]:
     """Compare across files so moving a declaration keeps its manifest placement."""
+    yaml_edits = [
+        edit
+        for edit in edits
+        if edit.kind in (EditKind.SCHEMA_YML, EditKind.SEMANTIC_YML)
+    ]
+    if not yaml_edits:
+        return {}
     project = project_name(view)
+    manifest = getattr(view, "manifest", None) or {}
+    packages: dict[tuple[str, str], dict[str, Any]] = {}
+    for node in (manifest.get("sources") or {}).values():
+        owner = node.get("package_name")
+        if owner and owner != project:
+            packages.setdefault((owner, node.get("source_name")), {})[
+                node.get("name")
+            ] = node
     before = {}
     after = {}
     files = getattr(view, "files", {})
-    for edit in edits:
-        if edit.kind not in (EditKind.SCHEMA_YML, EditKind.SEMANTIC_YML):
-            continue
+    for edit in yaml_edits:
         before.update(
-            _placements(getattr(files.get(edit.path), "content", None), project)
+            _placements(
+                getattr(files.get(edit.path), "content", None), project, packages
+            )
         )
-        after.update(_placements(edit.new_content, project))
-    return {
-        key: _literal(after[key]) if key in after else None
-        for key in before.keys() | after.keys()
-        if before.get(key) != after.get(key)
-    }
+        after.update(_placements(edit.new_content, project, packages))
+    changed: dict[SourceKey, Placement | None] = {}
+    for key in before.keys() | after.keys():
+        owner, source, table = key
+        default = None if owner == project else (_INHERIT,) * 3
+        if before.get(key, default) == after.get(key, default):
+            continue
+        if key not in after:
+            changed[key] = None
+            continue
+        parts = after[key]
+        if owner != project:
+            # The manifest includes the old patch. It can supply only fields
+            # that were inherited before and stay inherited after this edit.
+            node = packages.get((owner, source), {}).get(table, {})
+            old = before.get(key, (_INHERIT,) * 3)
+            parts = (
+                _patched(parts[0], old[0], node.get("database")),
+                _patched(parts[1], old[1], node.get("schema")),
+                _patched(parts[2], old[2], node.get("identifier")),
+            )
+        changed[key] = _literal(parts)
+    return changed

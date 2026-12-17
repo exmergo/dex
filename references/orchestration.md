@@ -713,7 +713,11 @@ uses the new relation for partition metadata, probe pricing and tests that
 read the source, including scheduled checks. For example, changing the
 identifier from `orders` to `orders_v2` prices the scan of `orders_v2`
 even while `orders` still exists. Unchanged sources keep their manifest
-placement. If the changed relation needs dbt rendering or lacks a database,
+placement. A source override affects only its named package, including
+tables that inherit the source's schema. Fields that stay inherited use
+their parsed values. Removing an override can leave the underlying value
+unknown until dbt parses the change.
+If the changed relation needs dbt rendering or lacks a database,
 its price is unknown (`placement_changed`) and the daily total is partial.
 The same allowlist and catalog safeguards apply to the new relation.
 
