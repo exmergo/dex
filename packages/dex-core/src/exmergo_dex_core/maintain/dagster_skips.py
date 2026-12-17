@@ -79,8 +79,8 @@ def explain_skips(
         if o.test in latest
         and o.outcome != "unobserved"
         and o.at
-        and latest[o.test].started_at
-        and o.at >= latest[o.test].started_at
+        and (started := latest[o.test].started_at) is not None
+        and o.at >= started
     }
     for uid in measured:
         del latest[uid]
