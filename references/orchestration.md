@@ -1074,13 +1074,15 @@ partitioned and unpartitioned assets alike.
   `{% if is_incremental() %}` branch (#1739): a run passed both vars filters
   `>= min_date` and `< max_date` on the time column, and a run passed none
   takes the branch as it was written, its watermark kept as the fallback. A
-  model that already reads both vars is left as written. The rewrite, where
+  model that already reads both vars is left as written, and refused where it
+  reads them only outside its `{% if is_incremental() %}` branch, whose
+  incremental run would then keep its own filter (#1904). The rewrite, where
   the plan refuses it, and the unit tests that pin both runs are in
   `skills/transform/references/declarations.md` and
   `skills/transform/references/incremental-repairs.md`.
 - A window is selected whole on every run, so a partition run again (a retry,
   a backfill over loaded days) selects its rows again. The plan refuses the
-  rewrite where that run would add them twice: an `incremental_strategy` of
+  rewrite, and a model left as written, where that run would add them twice: an `incremental_strategy` of
   `append` (set, or the adapter's default) or `merge` or `delete+insert` with
   no `unique_key`. Rows deleted upstream inside a window stay in the model,
   since replacing by key removes nothing.
