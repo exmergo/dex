@@ -218,3 +218,73 @@ def test_a_hand_removed_entry_stays_removed_across_a_plan_where_it_stops_derivin
     assert [(d["kind"], d["name"]) for d in removed] == [("source", "shop.orders")]
     apply(root, again.plan_id)
     assert _sources(root) == set()
+
+
+# --- review follow-ups ------------------------------------------------------------
+
+
+def test_the_preimage_and_the_content_come_from_one_read(tmp_path, monkeypatch):
+    import hashlib
+
+    from exmergo_dex_core.transform import orchestration_schedule_plan as osp
+    from exmergo_dex_core.transform.orchestration_edits import orchestration_surface
+    from exmergo_dex_core.transform.plans import ABSENT_BASE
+
+    root = _repo(tmp_path, monkeypatch)
+    with DexEngine.from_repo(str(root)) as engine:
+        surface = orchestration_surface(engine.config, root)
+    assert osp._read_pinned(surface, SCHEDULE) == (None, ABSENT_BASE)
+
+    raw = b"version: 1\r\nentries: []\r\n"
+    (root / SCHEDULE).write_bytes(raw)
+    found, preimage = osp._read_pinned(surface, SCHEDULE)
+    assert found.content == "version: 1\nentries: []\n"
+    assert preimage == hashlib.sha256(raw).hexdigest()
+
+
+def test_a_record_the_store_cannot_write_on_apply_is_a_warning(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    planned = plan(root, yml(_deadline("07:00")))
+    with DexEngine.from_repo(str(root)) as engine:
+        document = engine.export_plan(planned.plan_id).plan
+
+    def refusing(self, stored):
+        raise OSError("the store cannot write")
+
+    monkeypatch.setattr(FilesystemStore, "save_plan", refusing)
+    with DexEngine.from_repo(str(root)) as engine:
+        result = engine.apply_plan_document(document)
+
+    assert result.written  # the files are written
+    assert any("apply the document again" in w for w in result.warnings)
+
+
+def test_a_document_stored_here_keeps_its_contracts(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    planned = plan(root, yml(_deadline("07:00")))
+    with DexEngine.from_repo(str(root)) as engine:
+        document = engine.export_plan(planned.plan_id).plan
+        (root / ".dex" / "plans" / f"{planned.plan_id}.json").unlink()
+        contract = {"variable": "flag", "on_value": True, "off_value": False}
+        document = document.model_copy(update={"toggle": contract})
+        assert commands._record_document(engine, document, wrote=True) is None
+        stored = engine.require_full_store("reading").load_plan(planned.plan_id)
+    assert stored.toggle == contract
+    assert stored.applied_at is not None
+
+
+def test_a_document_that_writes_files_is_the_newest_applied_again(
+    tmp_path, monkeypatch
+):
+    root = _repo(tmp_path, monkeypatch)
+    planned = plan(root, yml(_deadline("07:00")))
+    apply(root, planned.plan_id)
+    with DexEngine.from_repo(str(root)) as engine:
+        store = engine.require_full_store("reading")
+        first = store.load_plan(planned.plan_id).applied_at
+        document = engine.export_plan(planned.plan_id).plan
+
+        commands._record_document(engine, document, wrote=False)
+        assert store.load_plan(planned.plan_id).applied_at == first
+        commands._record_document(engine, document, wrote=True)
+        assert store.load_plan(planned.plan_id).applied_at > first

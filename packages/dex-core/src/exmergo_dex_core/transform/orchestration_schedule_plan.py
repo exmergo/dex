@@ -133,15 +133,11 @@ def derive_schedule(
     after = _graph(view, edits)
     derivation = od.derive(after.graph, settings, catalog)
 
-    from .plans import ABSENT_BASE, _raw_sha256
-
-    found = surface.read(path)
-    # The file as the derivation read it, which the plan is pinned to: a save
-    # between this read and storage refuses the plan rather than being
-    # pinned as its preimage and overwritten on apply (#1825).
-    preimage = ABSENT_BASE if found is None else _raw_sha256(surface, path)
-    if found is not None and preimage is None:
-        preimage = ABSENT_BASE  # gone since it was read: refused at storage
+    # The file as the derivation read it, its content and the hash the plan
+    # is pinned to taken from one read: a save between this read and storage
+    # refuses the plan rather than being pinned as its preimage and
+    # overwritten on apply (#1825).
+    found, preimage = _read_pinned(surface, path)
     report: dict[str, Any] = {"schedule": path, "derived": True}
     warnings = [*after.warnings, *derivation.warnings]
     notes = [*after.notes, *derivation.notes]
@@ -341,6 +337,32 @@ def derive_schedule(
             }
         ),
     )
+
+
+def _read_pinned(surface: Any, path: str) -> tuple[Any, str]:
+    """The schedule file and the sha256 of its bytes, from one read; with no
+    file, ``None`` and the absent base."""
+
+    import hashlib
+
+    from ..edits import content_hash
+    from .orchestration_edits import CurrentFile
+    from .plans import ABSENT_BASE
+
+    if surface.read(path) is None:  # refuses what is not a file, as before
+        return None, ABSENT_BASE
+    try:
+        raw = surface.contained(path).read_bytes()
+    except FileNotFoundError:
+        return None, ABSENT_BASE
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PlanError(f"'{path}' is not UTF-8 text") from None
+    # As ``read_text`` gives it: universal newlines.
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    found = CurrentFile(content=content, sha256=content_hash(content))
+    return found, hashlib.sha256(raw).hexdigest()
 
 
 def _removals(
@@ -590,14 +612,15 @@ def _proposed_view(view: Any, edits: list[PlanEdit]) -> Any:
         )
     }
     root = Path(view.root)
-    known = {
-        configured
-        for _f, _k, _d, attribute in _PATH_KEYS
-        for configured in getattr(view, attribute)
-    }
+    # What each folder was read for: a folder read again only for the file
+    # types the plan newly admits there (a seed folder made a model folder).
+    known: dict[str, set[str]] = {}
+    for family, _k, _d, attribute in _PATH_KEYS:
+        for configured in getattr(view, attribute):
+            known.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
     for configured, suffixes in scan.items():
         base = root / configured
-        if configured in known or not base.is_dir():
+        if not suffixes - known.get(configured, set()) or not base.is_dir():
             continue
         for found in sorted(base.rglob("*")):
             rel = found.relative_to(root).as_posix()
@@ -639,16 +662,33 @@ def _superseded(
         before = view.files.get(path)
         texts.append(getattr(before, "content", "") or "")
         texts.append(edit.new_content or "")
-    found: set[str] = set()
-    for path, label in labels.items():
-        base = mv.split_label(label)[0]
-        named = re.compile(
-            rf"^\s*-?\s*name:\s*['\"]?{re.escape(base)}['\"]?\s*$",
-            re.IGNORECASE | re.MULTILINE,
-        )
-        if path in edited or any(named.search(text) for text in texts):
-            found.add(label.lower())
-    return found
+    names = set().union(*(_model_names(text) for text in texts))
+    return {
+        label.lower()
+        for path, label in labels.items()
+        if path in edited or mv.split_label(label)[0].lower() in names
+    }
+
+
+def _model_names(text: str) -> set[str]:
+    """The model names a properties file's ``models:`` list holds, case-folded,
+    whatever its layout (a flow list, a trailing comment). A file that does
+    not parse names every ``name:`` it writes, so nothing it may restate is
+    read from the manifest."""
+
+    try:
+        parsed = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return {
+            m.group(1).lower()
+            for m in re.finditer(r"name:\s*['\"]?([\w.]+)", text, re.IGNORECASE)
+        }
+    models = parsed.get("models") if isinstance(parsed, dict) else None
+    return {
+        entry["name"].lower()
+        for entry in models or []
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
 
 
 def _restates_models(view: Any, edit: PlanEdit) -> bool:
@@ -893,15 +933,16 @@ def _agreeing(
 ) -> str | None:
     """The manifest's relation for a source table, where it agrees with the
     YAML as the plan leaves it (#1826): its identifier, and its schema and
-    database where the YAML names them. A plan that changes them leaves the
-    manifest describing the old table, so it is not read."""
+    database where the YAML names them, the schema defaulting to the source's
+    name as dbt's does. A plan that changes them leaves the manifest
+    describing the old table, so it is not read."""
 
     if relation is None:
         return None
     parts = [p.lower() for p in relation.split(".")]
     stated = (
         (table.get("identifier") or table.get("name"), 1),
-        (source.get("schema") or source.get("dataset"), 2),
+        (source.get("schema") or source.get("dataset") or source.get("name"), 2),
         (source.get("database") or source.get("project"), 3),
     )
     for value, back in stated:

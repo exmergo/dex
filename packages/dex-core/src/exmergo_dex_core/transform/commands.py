@@ -6581,30 +6581,40 @@ def apply_document(
                 }
             ),
         )
-    _record_document(engine, plan)
+    unrecorded = _record_document(engine, plan, wrote=bool(outcome.written))
     return ApplyResult(
         plan_id=plan.plan_id,
         written=outcome.written,
         conflicts_overridden=[c.path for c in outcome.conflicts],
         diffs=outcome.diffs,
+        warnings=[unrecorded] if unrecorded else [],
     )
 
 
-def _record_document(engine: DexEngine, plan: Any) -> None:
+def _record_document(engine: DexEngine, plan: Any, *, wrote: bool) -> str | None:
     """The schedule derivation an applied document carries, recorded in this
     checkout's plan store where it has one (#1825), so the next plan reads it
     as what Dex last wrote rather than an older plan's. The plan the store
-    already holds is marked applied; one it does not is stored from the
-    document, applied. Best-effort: the offline path needs no store, and a
-    checkout without one compares the next plan with the tree as it stands."""
+    already holds is marked applied, again where the document wrote files (a
+    plan applied before, then reapplied over a later one, is the reference
+    once more); one it does not hold is stored from the document, its
+    contracts included, applied.
+
+    A checkout with no store records nothing and says nothing: the offline
+    path needs none. A store that cannot write the record is a warning, never
+    a failed apply, since the files are written: applying the document again
+    records it."""
 
     if not isinstance(plan.orchestration, dict):
-        return
-    with contextlib.suppress(Exception):
+        return None
+    try:
         store = engine.require_full_store("recording the applied schedule")
+    except Exception:
+        return None
+    try:
         try:
             stored = store.load_plan(plan.plan_id)
-        except Exception:
+        except plans_mod.PlanNotFoundError:
             stored = plans_mod.TransformPlan(
                 plan_id=plan.plan_id,
                 created_at=plan.created_at,
@@ -6612,11 +6622,21 @@ def _record_document(engine: DexEngine, plan: Any) -> None:
                 project_dir=plan.project_dir,
                 edit_target=plan.edit_target,
                 edits=[edit.as_edit() for edit in plan.edits],
+                retirement=plan.retirement,
+                toggle=plan.toggle,
             )
         stored.orchestration = plan.orchestration
-        if stored.applied_at is None:
+        if wrote or stored.applied_at is None:
             stored.applied_at = datetime.now(UTC).isoformat()
         store.save_plan(stored)
+    except Exception as exc:
+        return (
+            f"the plan document was applied, and the schedule derivation it "
+            f"carries could not be recorded in the plan store "
+            f"({type(exc).__name__}), so the next plan may read the entries it "
+            "wrote as hand edits; apply the document again to record it"
+        )
+    return None
 
 
 def cmd_apply_document(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:

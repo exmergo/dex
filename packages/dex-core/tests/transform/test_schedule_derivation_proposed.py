@@ -305,3 +305,65 @@ def test_an_entry_dex_wrote_moves_to_the_version(tmp_path, monkeypatch):
     )
 
     assert _models(root) == {"orders.v1", "orders.v2"}
+
+
+# --- review follow-ups ------------------------------------------------------------
+
+
+def test_a_seed_folder_made_a_model_folder_brings_its_models_in(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"fct_a": "select 1 as id\n"})
+    project = root / "analytics"
+    (project / "seeds").mkdir()
+    (project / "seeds" / "stg_c.sql").write_text("select 2 as id\n", "utf-8")
+    (project / "dbt_project.yml").write_text(
+        PROJECT.format(paths='["models"]') + 'seed-paths: ["seeds"]\n', "utf-8"
+    )
+    edit = PlanEdit(
+        path="dbt_project.yml",
+        kind=EditKind.PROJECT_YML,
+        new_content=PROJECT.format(paths='["models", "seeds"]')
+        + 'seed-paths: ["data"]\n',
+    )
+
+    apply(root, plan(root, edit).plan_id)
+
+    assert _models(root) == {"fct_a", "stg_c"}
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "version: 2\nmodels: [{{name: stg_b, config: {{enabled: {on}}}}}]\n",
+        "version: 2\nmodels:\n  - name: stg_b  # the roster\n"
+        "    config:\n      enabled: {on}\n",
+    ],
+)
+def test_a_model_enabled_in_yaml_of_any_layout_gets_an_entry(
+    tmp_path, monkeypatch, layout
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"fct_a": "select 1 as id\n", "stg_b": "select 2 as id\n"})
+    (root / "analytics" / "models" / "props.yml").write_text(
+        layout.format(on="false"), "utf-8"
+    )
+    _manifest(root, {"fct_a": {}}, disabled={"stg_b": {}})
+    edit = PlanEdit(
+        path="models/props.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=layout.format(on="true"),
+    )
+
+    apply(root, plan(root, edit).plan_id)
+
+    assert _models(root) == {"fct_a", "stg_b"}
+
+
+def test_a_source_whose_schema_was_dropped_reads_the_source_name():
+    # `schema: raw` removed: dbt reads the schema as the source's name.
+    files = {
+        "models/sources.yml": "version: 2\nsources:\n  - name: shop\n"
+        "    database: wh\n    tables:\n      - name: orders\n"
+    }
+    sources = osp._sources(files, _manifest_relation("wh.raw.orders"), None)
+    assert sources["shop.orders"].relation == "wh.shop.orders"
