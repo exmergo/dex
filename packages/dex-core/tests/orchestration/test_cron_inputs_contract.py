@@ -177,6 +177,11 @@ class _Fails(dg.Config):
     names: list[str] = []  # noqa: RUF012 (a Dagster config field)
 
 
+#: What a model's build does while it runs, by model: set by :func:`play` for
+#: one run at a time.
+MID_BUILD: dict[str, Any] = {}
+
+
 def _asset(name: str, deps: Any, condition: Any, partitioned: bool) -> Any:
     partitions = dg.DailyPartitionsDefinition("2026-12-01") if partitioned else None
 
@@ -187,6 +192,8 @@ def _asset(name: str, deps: Any, condition: Any, partitioned: bool) -> Any:
         partitions_def=partitions,
     )
     def model(config: _Fails) -> None:
+        if name in MID_BUILD:
+            MID_BUILD[name]()
         if name in config.names:
             raise RuntimeError("the build failed")
 
@@ -208,6 +215,9 @@ class Days:
     lands: dict[str, list[datetime]] = field(default_factory=dict)
     lands_during: list[datetime] = field(default_factory=list)
     builds: dict[datetime, list[str]] = field(default_factory=dict)
+    #: Each source loads while the mart's build requested then is running, and
+    #: the evaluator runs twice before that build ends.
+    lands_mid_build: list[datetime] = field(default_factory=list)
     lands_after_build: list[datetime] = field(default_factory=list)
     fails: dict[datetime, list[str]] = field(default_factory=dict)
     clock: tuple[str, ...] = ("04:00", "04:30", "05:00", "05:30", "06:30", "17:00")
@@ -241,12 +251,27 @@ def play(project: Project, days: Days, *, todays_rule: bool = False) -> list[str
                 versions[source] += 1
             observe()
 
+        def evaluate(at_time: datetime, latest: str) -> list[str]:
+            nonlocal cursor
+            with freeze_time(at_time):
+                result = dg.evaluate_automation_conditions(
+                    defs=definitions,
+                    instance=instance,
+                    evaluation_time=at_time,
+                    cursor=cursor,
+                )
+            cursor = result.cursor
+            names = [n for n in project.assets if result.get_num_requested(_key(n))]
+            for name in set(names) & project.partitioned:
+                assert result.get_requested_partitions(_key(name)) == {latest}
+            return names
+
         def run(names: list[str], partition: str, fails: list[str]) -> None:
             # A partitioned model and an unpartitioned one never share a run.
             for partitioned in (False, True):
                 part = [n for n in names if (n in project.partitioned) is partitioned]
                 if part:
-                    job.execute_in_process(
+                    done = job.execute_in_process(
                         instance=instance,
                         asset_selection=[_key(n) for n in part],
                         partition_key=partition if partitioned else None,
@@ -255,6 +280,8 @@ def play(project: Project, days: Days, *, todays_rule: bool = False) -> list[str
                         },
                         raise_on_error=False,
                     )
+                    # Only a build the case fails may fail.
+                    assert done.success is not bool(set(part) & set(fails)), part
 
         # Every model is built before the first day.
         with freeze_time(MONDAY - timedelta(hours=3)):
@@ -276,27 +303,34 @@ def play(project: Project, days: Days, *, todays_rule: bool = False) -> list[str
                 # The evaluation, then the daemon's next one.
                 for seconds in (5, 65):
                     evaluated = now + timedelta(seconds=seconds)
-                    with freeze_time(evaluated):
-                        result = dg.evaluate_automation_conditions(
-                            defs=definitions,
-                            instance=instance,
-                            evaluation_time=evaluated,
-                            cursor=cursor,
-                        )
-                    cursor = result.cursor
-                    names = [
-                        n for n in project.assets if result.get_num_requested(_key(n))
-                    ]
+                    names = evaluate(evaluated, latest)
                     if not names:
                         continue
-                    for name in set(names) & project.partitioned:
-                        assert result.get_requested_partitions(_key(name)) == {latest}
                     log.append(f"{day} {clock} {'+'.join(names)}")
                     if now in days.lands_during:
                         with freeze_time(evaluated + timedelta(seconds=5)):
                             land()
+                    # The first build requested in that slot only.
+                    if now in days.lands_mid_build and seconds == 5:
+
+                        def mid_build(
+                            started: datetime = evaluated, day_key: str = latest
+                        ) -> None:
+                            # The run is in progress, and by the second
+                            # evaluation no longer newly requested.
+                            with freeze_time(started + timedelta(seconds=10)):
+                                land()
+                            # Before the daemon's next evaluation, at 65s.
+                            for seconds_in in (30, 45):
+                                at_time = started + timedelta(seconds=seconds_in)
+                                assert evaluate(at_time, day_key) == []
+
+                        MID_BUILD["mart"] = mid_build
                     with freeze_time(evaluated + timedelta(seconds=20)):
-                        run(names, latest, days.fails.get(now, []))
+                        try:
+                            run(names, latest, days.fails.get(now, []))
+                        finally:
+                            MID_BUILD.clear()
     return log
 
 
@@ -395,6 +429,16 @@ def test_a_load_while_the_build_runs_is_built_after_it(chain: Project):
 
     days = Days(3, lands={"S": [at(0, "04:30")]}, lands_during=[at(0, "05:00")])
     again = "0 05:30 stg+mart" if chain.deadlines else "1 05:00 stg+mart"
+    assert play(chain, days) == ["0 05:00 stg+mart", again]
+
+
+def test_a_load_while_a_long_build_runs_is_built_after_it(chain: Project):
+    """The load is seen while the run is in progress, after the evaluation that
+    requested it: Dagster's request no longer says so, the run does."""
+
+    days = Days(3, lands={"S": [at(0, "04:30")]}, lands_mid_build=[at(0, "05:00")])
+    # With a deadline ahead, as soon as that build has ended.
+    again = "0 05:00 stg+mart" if chain.deadlines else "1 05:00 stg+mart"
     assert play(chain, days) == ["0 05:00 stg+mart", again]
 
 
@@ -631,6 +675,24 @@ def test_a_parent_that_skipped_its_latest_tick_still_feeds_its_child():
         clock=("03:00", "03:30", "04:00", "08:00", "09:00"),
     )
     assert play(project, days) == ["0 04:00 stg", "0 09:00 mart"]
+
+
+def test_a_parents_own_build_after_one_in_the_childs_run_is_still_late():
+    """The parent is built in the child's run first, which tells the child
+    nothing, then by a run of its own, which is news: the child is built again
+    before its deadline."""
+
+    project = Project(
+        {"stg": (("S",), FIVE), "mart": (("stg",), "0 6 * * *")},
+        deadlines={"stg": SEVEN, "mart": "0 8 * * *"},
+    )
+    lands = {"S": [at(0, "04:00"), at(0, "06:15"), at(0, "06:30")]}
+    days = Days(1, lands=lands, clock=("03:00", "04:00", "06:15", "06:30"))
+    assert play(project, days) == [
+        "0 06:15 stg+mart",
+        "0 06:30 stg",
+        "0 06:30 mart",
+    ]
 
 
 def test_a_parent_built_in_the_childs_own_run_is_not_news_to_it():

@@ -129,7 +129,10 @@ NOT_CARRIED: tuple[dict[str, str], ...] = (
         "cron that reads an observed source still waits for that source to be "
         "observed changing after the model's last build, so define it as an "
         "observable source asset under the same key (Dagster reads no observation "
-        "on a key nothing defines) or set its schedule entry to trigger: none",
+        "on a key nothing defines) and run a sensor or job that observes it, "
+        "reporting a new data version when rows land; a source nothing observes "
+        "that way leaves its consumer waiting, so set its schedule entry to "
+        "trigger: none instead",
     },
     {
         "feature": "verify_checks",

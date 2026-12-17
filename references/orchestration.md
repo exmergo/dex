@@ -1058,9 +1058,10 @@ What it applies to each model an entry names:
   every dbt source that no `observation` entry names. Nothing
   materializes or observes such a source, so it is never newly updated, and
   `on_cron`'s `all_deps_updated_since_cron` would never be true for a model
-  reading it. An observed source, and a parent on another cron, are read
-  against the model's own last build instead of the tick (see "What a model
-  reads at its tick", below). Every unobserved source is ignored, not only the model's
+  reading it. An observed source, and a parent on another cron that waits on
+  one, are read against the model's own last build instead of the tick, and a
+  parent on another cron that waits on none against its own latest tick (see
+  "What a model reads at its tick", below). Every unobserved source is ignored, not only the model's
   own parents, because a `downstream` parent evaluates this condition against
   its own parents. A source's key is read through the component's translator,
   as the models' dependencies are, so a `translation` that changes keys (a
@@ -2303,7 +2304,7 @@ the marker:
 | Feature | Why |
 |---|---|
 | `diagnosis_sensor` | `dex_diagnose_<project>` needs the values-free engine the component builds; `dex maintain diagnose` still diagnoses from the CLI |
-| `observation_sensor` | `dex_observe_<project>` and its observable source assets need the same engine; a model on cron that reads an observed source still waits for it to be observed changing after the model's last build, so define it as an observable source asset under the same key (Dagster reads no observation on a key nothing defines) or set its entry to `trigger: none` |
+| `observation_sensor` | `dex_observe_<project>` and its observable source assets need the same engine; a model on cron that reads an observed source still waits for it to be observed changing after the model's last build, so define it as an observable source asset under the same key (Dagster reads no observation on a key nothing defines) and run a sensor or job that observes it, reporting a new data version when rows land; a source nothing observes that way leaves its consumer waiting, so set the source's entry to `trigger: none` instead |
 | `verify_checks` | the `dex_verify_<project>` and `dex_verify_scheduled_<project>` asset checks need the same engine; `dex maintain verify` still verifies from the CLI |
 | `graph_file` | `dex_schedule.graph.json` is written by the component at load; the module writes none |
 | `values_free_engine` | the module makes no Dex call, so it builds no engine and pins neither `DEX_RESULT_MODE` nor `DEX_SESSION_CEILING_CAP` |

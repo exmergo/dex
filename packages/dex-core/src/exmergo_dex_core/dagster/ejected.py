@@ -227,9 +227,11 @@ class ScheduleTranslator(DagsterDbtTranslator):
     - `on_cron`: `on_cron(cron, cron_timezone=tz) &
       all_deps_blocking_checks_passed()`, ignoring every dbt source no
       `observation` entry names (nothing materializes such a source, so it is
-      never newly updated). An observed source, and a parent on another cron,
-      are read against the model's own last build, so a load that lands before
-      the tick is built at the tick (:func:`cron_inputs`, #1957).
+      never newly updated). An observed source, and a parent on another cron
+      that waits on one, are read against the model's own last build, so a load
+      that lands before the tick is built at the tick; a parent on another cron
+      that waits on none has to be built since its own latest tick
+      (:func:`cron_inputs`, #1957).
     - `downstream`: `any_downstream_conditions()`. `none`: no condition.
     - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
@@ -648,9 +650,12 @@ def _late_again(
     running = requested | dg.AutomationCondition.in_progress()
     late: dg.AutomationCondition | None = None
     for key in changing:
-        first = dg.AutomationCondition.newly_updated().since(tick).newly_true()
+        # The first update since the tick by a run the model was not in: one in
+        # its own run was read by it, and must not use up the one edge a tick
+        # gives, which a later update by a run of its own still needs.
+        first = _updated_elsewhere().since(tick).newly_true()
         # The model is named by a direct child, as in _changed_since_built.
-        pending = (first & ~dg.AutomationCondition.executed_with_root_target()).since(
+        pending = first.since(
             on_model(
                 inputs.model,
                 tick | (requested & ~on_model(key, _updated_elsewhere())),

@@ -20,9 +20,12 @@ What it applies, per entry the schedule file holds
   or observes such a source, so it is never newly updated, and
   ``all_deps_updated_since_cron`` would never be true for the model reading it.
   The keys ignored are recorded in the graph file. An observed source, and a
-  parent on another cron, are read against the model's own last build instead
-  of the tick (:func:`~.ejected.cron_inputs`, #1957): what landed before the
-  tick is built at the tick, and with nothing new the model still waits.
+  parent on another cron that waits on one, are read against the model's own
+  last build instead of the tick (:func:`~.ejected.cron_inputs`, #1957): what
+  landed before the tick is built at the tick, and with nothing new the model
+  still waits. A parent on another cron that waits on no observed source has
+  to be built since its own latest tick: a build before a tick it missed does
+  not count.
 - ``downstream``: ``AutomationCondition.any_downstream_conditions()``.
 - ``none``: no condition.
 - ``freshness``: ``FreshnessPolicy.cron`` for ``materialized_by``, in the
