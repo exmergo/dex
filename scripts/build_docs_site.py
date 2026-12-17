@@ -390,6 +390,17 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "command-reference.md",
+        "reference/command-reference",
+        PageMeta(
+            "The command reference",
+            "Every dex subcommand in full, one row each: what it returns, refuses, "
+            "costs and guards, with the edits and declarations payloads and the "
+            "envelope.",
+            "Command reference",
+        ),
+    ),
+    ReferencePage(
         "project.md",
         "reference/project-formats",
         PageMeta(

@@ -39,8 +39,8 @@ project". `dex demo` writes a runnable one ("The demo's orchestration project").
 A plan writes the project's files as `orchestration_yml` edits ("Orchestration
 edits"), and `dex transform orchestration eject` writes the component out as
 Python a team owns ("Ejecting the component"). With `orchestration.vendor` unset,
-none of it runs, and the skill wrappers install the `[dagster]` extra only where
-it is `dagster`. What crosses between Dex and a Dagster worker is bounded in one
+none of it runs. Every connector extra installs Dagster (the `[dagster]` extra),
+so there is nothing more to install. What crosses between Dex and a Dagster worker is bounded in one
 place: "The runtime boundary", below. The procedure every Dex skill carries
 teaches the same loop to agents.
 
@@ -112,7 +112,7 @@ orchestration:
 
 | Key | Default | What it is |
 |---|---|---|
-| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off, and the skill wrappers install the `[dagster]` extra only where it is `dagster`. |
+| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off. Every connector extra installs what it needs. |
 | `path` | `orchestration` | The orchestration project's folder, relative to the repository. |
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
@@ -304,7 +304,7 @@ The demo's `.dex/config.yml` names `orchestration.path` alone. Not
 `orchestration.instance.url`: with it set, every `maintain incidents` asks that
 address for run history, whether `dg dev` runs or not. Not
 `orchestration.vendor`: with it set, every later `transform plan` derives the
-schedule and loads the code location, which needs the `[dagster]` extra. Its
+schedule and loads the code location. Its
 next steps end with `dg dev`, then
 `dex config set orchestration.instance.url http://localhost:3000/graphql`, the
 instance `dg dev` serves, then `dex config set orchestration.vendor dagster`,
@@ -312,13 +312,16 @@ the step that keeps the schedule derived. The `dg dev` step, typed into a POSIX
 shell from where the demo ran:
 
 ```bash
-DAGSTER_HOME=<demo>/demo_project/dagster_home dg dev --target-path demo_project/orchestration
+PATH=<env>/bin:"$PATH" DAGSTER_HOME=<demo>/demo_project/dagster_home <env>/bin/dg dev --target-path demo_project/orchestration
 ```
 
 `DAGSTER_HOME` is spelled absolutely, since Dagster requires it, so the run
-history stays under the demo whatever the environment sets. Where the extra is missing (read from
-the installed metadata, never by importing Dagster) every file is still
-written, and the extra's install comes before `dg dev`.
+history stays under the demo whatever the environment sets. `<env>/bin` is the
+folder Dex runs from: `uv tool install` puts `dex` alone on `PATH`, so `dg` is
+named by its full path, and the folder comes first on `PATH` for that one
+command because Dagster looks for `dbt` there. Where Dagster is missing (read
+from the installed metadata, never by importing it) every file is still written,
+and its install comes before `dg dev`.
 
 DuckDB takes one writer at a time. The observation probe holds the file only
 for its read, so a materialization that meets it fails on the file's lock and

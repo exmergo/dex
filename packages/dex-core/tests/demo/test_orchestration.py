@@ -14,31 +14,34 @@ built to hold it, which must pass.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import socket
 import subprocess
 import sys
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 import yaml
 
 from exmergo_dex_core import DexEngine, dagster_dependency
 from exmergo_dex_core.cli import main
+from exmergo_dex_core.dagster_dependency import INSTALL_COMMAND, PIP_INSTALL_COMMAND
 from exmergo_dex_core.demo import DEMO_FILENAME
 from exmergo_dex_core.demo import commands as demo_commands
 from exmergo_dex_core.demo import orchestration as demo_orchestration
 from exmergo_dex_core.demo.orchestration import (
     DAGSTER_HOME_DIR,
-    INSTALL_EXTRA,
     INSTANCE_URL,
     ORCHESTRATION_DIR,
     build_orchestration,
+    dg_dev_command,
     orchestration_digest,
 )
 from exmergo_dex_core.demo.project import DEMO_DIR, PROJECT_DIR
 from exmergo_dex_core.orchestration_schedule import load_schedule
+from exmergo_dex_core.transform import orchestration_load_check as load_check
 from exmergo_dex_core.transform import orchestration_schedule_plan as osp
 from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
@@ -674,18 +677,19 @@ def test_without_the_extra_the_demo_writes_everything_and_names_the_install(
     assert sorted(_tree(tmp_path / "without")) == sorted(without["data"]["created"])
     assert without["data"]["created"] == present["data"]["created"]
     commands = [s["command"] for s in without["data"]["next_steps"]]
-    install = commands.index(INSTALL_EXTRA)
-    assert commands[install + 1].startswith("DAGSTER_HOME=")
+    install = commands.index(INSTALL_COMMAND)
+    assert " dev --target-path " in commands[install + 1]
     shows = without["data"]["next_steps"][install]["shows"]
     assert "dagster, dagster-dbt, dagster-dg-cli" in shows
+    assert PIP_INSTALL_COMMAND in shows
     assert any("lacks the [dagster] extra" in n for n in without["data"]["notes"])
-    assert INSTALL_EXTRA not in [s["command"] for s in present["data"]["next_steps"]]
+    assert INSTALL_COMMAND not in [s["command"] for s in present["data"]["next_steps"]]
     assert not any("lacks the [dagster] extra" in n for n in present["data"]["notes"])
     # The install the demo names is the one the extra's own refusal names.
     monkeypatch.setattr(dagster_dependency, "missing_distributions", lambda: ["x"])
     with pytest.raises(dagster_dependency.DagsterDependencyError) as refused:
         dagster_dependency.ensure_available()
-    assert INSTALL_EXTRA in str(refused.value)
+    assert INSTALL_COMMAND in str(refused.value)
 
 
 def test_the_install_step_follows_this_environment_s_own_detection(
@@ -693,7 +697,7 @@ def test_the_install_step_follows_this_environment_s_own_detection(
 ):
     monkeypatch.setattr(dagster_dependency, "missing_distributions", _REAL_MISSING)
     payload = _demo(tmp_path, capsys)
-    named = INSTALL_EXTRA in [s["command"] for s in payload["data"]["next_steps"]]
+    named = INSTALL_COMMAND in [s["command"] for s in payload["data"]["next_steps"]]
     assert named is bool(_REAL_MISSING())
 
 
@@ -713,20 +717,87 @@ def test_dg_dev_names_the_demo_s_dagster_home_whatever_the_environment_sets(
     root.mkdir()
 
     payload = _demo(root, capsys)
-    words = shlex.split(_step(payload, "dg dev")["command"])
+    words = shlex.split(_step(payload, " dev --target-path ")["command"])
 
-    home = Path(words[0].removeprefix("DAGSTER_HOME="))
-    assert words[0].startswith("DAGSTER_HOME=")
+    assert words[0].startswith("PATH=")
+    assert words[1].startswith("DAGSTER_HOME=")
+    home = Path(words[1].removeprefix("DAGSTER_HOME="))
     assert home.is_absolute()
     assert home == (root / DAGSTER_HOME_DIR).resolve()
     assert (home / "dagster.yaml").is_file()
-    assert words[1:] == [
-        "dg",
+    assert Path(words[2]).stem == "dg"
+    assert words[3:] == [
         "dev",
         "--target-path",
         (root / ORCHESTRATION_DIR).as_posix(),
     ]
     assert list(elsewhere.iterdir()) == []
+
+
+def _fake_dg(folder: Path) -> Path:
+    folder.mkdir(parents=True)
+    dg = folder / "dg"
+    dg.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$(command -v dbt)" "$DAGSTER_HOME" "$@"\n',
+        encoding="utf-8",
+    )
+    dg.chmod(0o755)
+    dbt = folder / "dbt"
+    dbt.write_text("#!/bin/sh\n", encoding="utf-8")
+    dbt.chmod(0o755)
+    return dg
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the line through a POSIX shell")
+def test_dg_dev_runs_the_dg_beside_dex_and_finds_its_dbt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The line run by a shell whose `PATH` holds neither `dg` nor `dbt`, as
+    after a `uv tool install` (#1897), with a space in every path."""
+
+    dg = _fake_dg(tmp_path / "uv tools" / "bin")
+    monkeypatch.setattr(load_check, "dg_executable", lambda: dg)
+    home, location = tmp_path / "my home", tmp_path / "my project"
+
+    done = subprocess.run(  # noqa: S603  (a fixed shell, the line under test)
+        ["/bin/sh", "-c", dg_dev_command(location, home)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert done.stdout.splitlines() == [
+        str(dg.with_name("dbt")),
+        str(home),
+        "dev",
+        "--target-path",
+        str(location),
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="reads PATH as POSIX does")
+def test_dg_dev_falls_back_to_the_dg_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """`pip install --user` puts `dg` apart from the interpreter; with none
+    anywhere, the line names where the install before it puts one."""
+
+    beside = tmp_path / "python" / "dg"
+    monkeypatch.setattr(load_check, "dg_executable", lambda: beside)
+    monkeypatch.setenv("PATH", str(tmp_path / "scripts"))
+    assert f" {beside} dev " in dg_dev_command(tmp_path, tmp_path)
+
+    found = _fake_dg(tmp_path / "scripts")
+    command = dg_dev_command(tmp_path, tmp_path)
+    assert f" {found} dev " in command
+    assert command.startswith(f'PATH={found.parent}:"$PATH" ')
+
+
+def test_a_windows_drive_does_not_split_the_path_entry():
+    entry = demo_orchestration._path_entry
+    assert entry(PureWindowsPath("C:/Users/a b/Scripts")) == "/c/Users/a b/Scripts"
+    assert entry(PurePosixPath("/opt/dex/bin")) == "/opt/dex/bin"
 
 
 def test_a_path_with_spaces_and_non_ascii_round_trips_through_every_file(
@@ -743,9 +814,9 @@ def test_a_path_with_spaces_and_non_ascii_round_trips_through_every_file(
     path = profile["analytics"]["outputs"]["prod"]["path"]
     assert Path(path) == (root / DEMO_FILENAME).resolve()
     assert "\\" not in path
-    words = shlex.split(_step(payload, "dg dev")["command"])
+    words = shlex.split(_step(payload, " dev --target-path ")["command"])
     assert (
-        Path(words[0].removeprefix("DAGSTER_HOME="))
+        Path(words[1].removeprefix("DAGSTER_HOME="))
         == (root / DAGSTER_HOME_DIR).resolve()
     )
     assert Path(words[-1]) == root / ORCHESTRATION_DIR
@@ -797,7 +868,9 @@ def test_a_config_above_that_names_an_orchestration_path_is_left_alone(
     assert committed.read_bytes() == before
     assert list((tmp_path / "orchestration").iterdir()) == []
     assert not (tmp_path / "scratch" / DEMO_DIR).exists()
-    assert not any("dg dev" in s["command"] for s in payload["data"]["next_steps"])
+    assert not any(
+        " dev --target-path " in s["command"] for s in payload["data"]["next_steps"]
+    )
 
 
 def test_the_next_steps_name_dg_dev_the_incident_commands_and_both_settings(
@@ -810,14 +883,20 @@ def test_the_next_steps_name_dg_dev_the_incident_commands_and_both_settings(
         f"dex maintain incidents{rooted}",
         f"dex maintain diagnose{rooted}",
     ]
-    assert commands[-3].startswith("DAGSTER_HOME=")
+    assert " DAGSTER_HOME=" in commands[-3]
+    assert " dev --target-path " in commands[-3]
     assert commands[-2] == (
         f"dex config set orchestration.instance.url {INSTANCE_URL}{rooted}"
     )
     assert commands[-1] == f"dex config set orchestration.vendor dagster{rooted}"
-    assert INSTANCE_URL.rsplit("/", 1)[0] in _step(payload, "dg dev")["shows"]
+    assert (
+        INSTANCE_URL.rsplit("/", 1)[0] in _step(payload, " dev --target-path ")["shows"]
+    )
     # Dagster creates the automation sensor stopped, and moves off a port that
     # is taken: both are said where the user needs them.
-    assert "default_automation_condition_sensor" in _step(payload, "dg dev")["shows"]
+    assert (
+        "default_automation_condition_sensor"
+        in _step(payload, " dev --target-path ")["shows"]
+    )
     shows = _step(payload, "orchestration.instance.url")["shows"]
     assert "port 3000" in shows and "another port" in shows

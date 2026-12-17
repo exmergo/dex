@@ -26,6 +26,7 @@ from pydantic import Field
 from .. import envelope as env
 from ..command_args import resolve_dex_root
 from ..config import CONFIG_FILE, DexConfig, DuckDBTarget, config_yaml
+from ..dagster_dependency import INSTALL_COMMAND, PIP_INSTALL_COMMAND
 from ..diffs import file_diff
 from ..engine import DexEngine
 from ..results import Result, to_envelope
@@ -34,7 +35,6 @@ from ..transform.orchestration_init import released_version
 from .elementary import seeded_runs
 from .orchestration import (
     DAGSTER_HOME_DIR,
-    INSTALL_EXTRA,
     INSTANCE_URL,
     ORCHESTRATION_DIR,
     build_orchestration,
@@ -111,11 +111,13 @@ def _orchestration_steps(
     install = (
         [
             {
-                "command": INSTALL_EXTRA,
+                "command": INSTALL_COMMAND,
                 "shows": (
-                    "installs the [dagster] extra, which dg dev runs with: this "
-                    f"environment lacks {', '.join(missing)}. The orchestration "
-                    "project is written either way"
+                    "installs Dagster, which dg dev runs with and every connector "
+                    f"extra carries: this environment lacks {', '.join(missing)}. "
+                    "Where Dex is not a uv tool, run "
+                    f"{PIP_INSTALL_COMMAND} in its environment instead. The "
+                    "orchestration project is written either way"
                 ),
             }
         ]
@@ -142,7 +144,8 @@ def _orchestration_steps(
                 "dagster_home, which dex maintain incidents reads once the next "
                 "step names the instance. Typed as printed into a POSIX "
                 "shell (bash, zsh); in PowerShell, set $env:DAGSTER_HOME to "
-                "that folder first and run the rest"
+                "that folder and put the folder dg is in first in $env:PATH, "
+                "where Dagster finds dbt, then run the rest"
             ),
         },
         {
@@ -305,7 +308,7 @@ def _orchestration_notes(missing: list[str]) -> list[str]:
             "this environment lacks the [dagster] extra "
             f"({', '.join(missing)}), so dg dev is not installed here; the "
             "orchestration project was written anyway, and the next steps "
-            f"install the extra with {INSTALL_EXTRA}"
+            f"install it with {INSTALL_COMMAND}"
         )
     return notes
 

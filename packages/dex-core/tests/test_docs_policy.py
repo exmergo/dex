@@ -293,3 +293,148 @@ def test_relative_links_between_documents_resolve():
                 if file_part and not (base / file_part).exists():
                     broken.append(f"{path}:{line_no}: -> {target}")
     assert not broken, "a relative link points at nothing.\n  " + "\n  ".join(broken)
+
+
+# --- AGENTS.md is an index, and the command reference holds the rest ---------
+#
+# Every agent working in a checkout loads AGENTS.md whole: at the start of each
+# session and again in each subagent, whatever the task. It had grown to 315 KB,
+# of which 278 KB was one table whose rows ran to 21 KB each, so every session
+# paid for every command's edge cases before reading the request. The table now
+# lives in references/command-reference.md, read one row at a time, and
+# AGENTS.md keeps one line per subcommand.
+#
+# That only stays true if the detail cannot drift back and the two tables cannot
+# drift apart, so both are held here.
+
+AGENTS_DOC = "AGENTS.md"
+COMMAND_REFERENCE = "references/command-reference.md"
+
+# The file measured 55 KB when the index replaced the table, of which the
+# procedure (held to the engine's own text by test_skill_bodies.py) is 28 KB.
+# The headroom is for new subcommands, at about 250 bytes a row. A change that
+# needs more is putting a command's detail in the index: it belongs in that
+# command's row of the reference. Raise this only when the index itself, or the
+# procedure, has to grow, and say which next to the number.
+AGENTS_BYTE_BUDGET = 64_000
+
+# An index row states what a command is for. Past this it is restating the
+# reference row, which is where the growth came from the first time.
+INDEX_ROW_BYTE_BUDGET = 480
+
+_TABLE_ROW = re.compile(r"^\| `(?P<signature>(?:[^`|]|\\\|)+)` \| ", re.MULTILINE)
+
+
+def _command_rows(path: str) -> list[tuple[str, str]]:
+    """(signature, the whole row) for every command row of a document's table."""
+
+    text = (ROOT / path).read_text(encoding="utf-8")
+    rows = []
+    for line in text.splitlines():
+        match = _TABLE_ROW.match(line)
+        if match:
+            rows.append((match["signature"], line))
+    return rows
+
+
+def _command_paths(signature: str) -> set[str]:
+    """The command paths a signature names, alternations expanded.
+
+    `semantic define\\|update\\|plan ... --edits-file <f>` names three commands,
+    and `transform test --scaffold <model>` names `transform test`: the path is
+    the words before the first argument, flag or placeholder.
+    """
+
+    paths = [""]
+    for token in signature.replace("\\|", "|").split():
+        if not re.fullmatch(r"[a-z][a-z-]*(\|[a-z][a-z-]*)*", token):
+            break
+        words = token.split("|")
+        paths = [f"{path} {word}".strip() for path in paths for word in words]
+    return set(paths)
+
+
+def _parser_leaves() -> set[str]:
+    """Every command the CLI parser defines that has no subcommand beneath it."""
+
+    import argparse
+
+    from exmergo_dex_core.cli import _build_parser
+
+    def walk(parser, path=()):
+        groups = [
+            action
+            for action in parser._actions
+            if isinstance(action, argparse._SubParsersAction)
+        ]
+        if not groups:
+            yield " ".join(path)
+        for group in groups:
+            for name, child in group.choices.items():
+                yield from walk(child, (*path, name))
+
+    return {leaf for leaf in walk(_build_parser()) if leaf}
+
+
+def test_agents_md_stays_within_its_byte_budget():
+    size = len((ROOT / AGENTS_DOC).read_bytes())
+    assert size <= AGENTS_BYTE_BUDGET, (
+        f"{AGENTS_DOC} is {size} bytes, over its budget of {AGENTS_BYTE_BUDGET}. "
+        "Every agent session in a checkout loads this file whole, so a command's "
+        f"fields, refusals and edge cases belong in its row of {COMMAND_REFERENCE}, "
+        "and the index keeps one line per subcommand."
+    )
+
+
+def test_an_index_row_is_one_line_of_summary():
+    long_rows = [
+        f"{signature} ({len(row.encode())} bytes)"
+        for signature, row in _command_rows(AGENTS_DOC)
+        if len(row.encode()) > INDEX_ROW_BYTE_BUDGET
+    ]
+    assert not long_rows, (
+        f"an index row in {AGENTS_DOC} is over {INDEX_ROW_BYTE_BUDGET} bytes. The "
+        f"index says what a command is for; the rest is its row in "
+        f"{COMMAND_REFERENCE}.\n  " + "\n  ".join(long_rows)
+    )
+
+
+def test_the_index_and_the_command_reference_name_the_same_subcommands():
+    """The first cell is the join key an agent greps the reference by, so a
+    signature spelled two ways is a row an agent cannot find."""
+
+    index = [signature for signature, _ in _command_rows(AGENTS_DOC)]
+    reference = [signature for signature, _ in _command_rows(COMMAND_REFERENCE)]
+    assert index, f"{AGENTS_DOC} has no command index"
+    assert len(set(reference)) == len(reference), "a reference row is repeated"
+    assert index == reference, (
+        f"the index in {AGENTS_DOC} and the table in {COMMAND_REFERENCE} differ. "
+        "Each index row's first cell is its reference row's first cell, in the "
+        "same order.\n"
+        f"  only in the index: {sorted(set(index) - set(reference))}\n"
+        f"  only in the reference: {sorted(set(reference) - set(index))}"
+    )
+
+
+def test_every_command_the_parser_defines_has_a_row():
+    """A command added to the CLI without a row is one no agent reading
+    AGENTS.md knows exists, and a row for a command the parser dropped is one
+    an agent will run and have refused."""
+
+    documented: set[str] = set()
+    for signature, _ in _command_rows(COMMAND_REFERENCE):
+        documented |= _command_paths(signature)
+    leaves = _parser_leaves()
+
+    # A row may go one word past a parser leaf: `explore semantic` takes its
+    # mode (`list`, `values`, `query`) as an argument, and each mode has a row.
+    def covered(leaf: str) -> bool:
+        return any(path == leaf or path.startswith(leaf + " ") for path in documented)
+
+    def known(path: str) -> bool:
+        return any(path == leaf or path.startswith(leaf + " ") for leaf in leaves)
+
+    missing = sorted(leaf for leaf in leaves if not covered(leaf))
+    stale = sorted(path for path in documented if not known(path))
+    assert not missing, f"no row in {COMMAND_REFERENCE} for: {missing}"
+    assert not stale, f"{COMMAND_REFERENCE} has a row for no parser command: {stale}"

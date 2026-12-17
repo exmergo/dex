@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+import shutil
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePath
@@ -95,8 +96,6 @@ DAGSTER_TARGET_PATH = "target/dagster"
 #: The run-history API ``dg dev`` serves, which ``maintain incidents`` reads
 #: once ``orchestration.instance.url`` names it (a next step, never written).
 INSTANCE_URL = "http://localhost:3000/graphql"
-#: The install that brings ``dg dev``, as the extra's own refusal names it.
-INSTALL_EXTRA = 'pip install "exmergo-dex-core[dagster]"'
 
 #: The definitions module ``dg dev`` loads, as the scaffold writes it.
 _DEFINITIONS = (
@@ -279,10 +278,10 @@ def schedule_text(now: datetime) -> tuple[str, od.Derivation]:
 def demo_orchestration_config() -> OrchestrationConfig:
     """The ``orchestration:`` block the demo writes: where the project is, and
     nothing else. No ``vendor``: with it set, every later ``transform plan``
-    would derive the schedule and load the code location, which needs the
-    ``[dagster]`` extra. No ``instance.url``: with it set, every ``maintain
-    incidents`` asks that address for run history, whether ``dg dev`` runs or
-    not. The next steps name both settings, for the user to write."""
+    would derive the schedule and load the code location. No ``instance.url``:
+    with it set, every ``maintain incidents`` asks that address for run
+    history, whether ``dg dev`` runs or not. The next steps name both settings,
+    for the user to write."""
 
     return OrchestrationConfig(path=ORCHESTRATION_DIR)
 
@@ -402,13 +401,43 @@ def rollback(files: list[Path], directories: list[Path]) -> list[Path]:
     return left
 
 
-def dg_dev_command(location: PurePath, home: Path) -> str:
-    """The command that runs the orchestration project under ``dg dev``:
-    ``DAGSTER_HOME`` set to the demo's (absolute, as Dagster requires), and
-    ``--target-path`` naming the project from where the command is typed."""
+def _dg() -> Path:
+    """The ``dg`` the printed command runs: the one beside this interpreter,
+    else the one on ``PATH`` (a ``pip install --user`` puts its scripts apart
+    from the interpreter). With neither, where the install would put it."""
 
+    from ..transform.orchestration_load_check import dg_executable
+
+    beside = dg_executable()
+    if beside.is_file():
+        return beside
+    found = shutil.which("dg")
+    return Path(found) if found else beside
+
+
+def _path_entry(folder: PurePath) -> str:
+    """``folder`` as an entry of a POSIX shell's ``PATH``, where a drive's colon
+    would split it: ``C:/x`` is ``/c/x``, as Git Bash spells it."""
+
+    spelled = folder.as_posix()
+    if folder.drive.endswith(":"):
+        return f"/{folder.drive[0].lower()}{spelled[len(folder.drive) :]}"
+    return spelled
+
+
+def dg_dev_command(location: PurePath, home: Path) -> str:
+    """The command that runs the orchestration project under ``dg dev``, as
+    typed into any shell (#1897). ``uv tool install`` exposes ``dex`` alone, so
+    ``dg`` is named by its full path, and its folder comes first on ``PATH``
+    for this one command, which is where dagster-dbt finds ``dbt``.
+    ``DAGSTER_HOME`` is the demo's (absolute, as Dagster requires), and
+    ``--target-path`` names the project from where the command is typed."""
+
+    dg = _dg()
     return (
-        f"DAGSTER_HOME={shlex.quote(home.as_posix())} dg dev "
+        f'PATH={shlex.quote(_path_entry(dg.parent))}:"$PATH" '
+        f"DAGSTER_HOME={shlex.quote(home.as_posix())} "
+        f"{shlex.quote(dg.as_posix())} dev "
         f"--target-path {shlex.quote(location.as_posix())}"
     )
 
@@ -427,7 +456,6 @@ __all__ = [
     "DAGSTER_TARGET_PATH",
     "DEPLOY_SCHEMA",
     "DEPLOY_TARGET",
-    "INSTALL_EXTRA",
     "INSTANCE_URL",
     "ORCHESTRATION_DIR",
     "PACKAGE",

@@ -529,7 +529,11 @@ GROUPS: dict[str, tuple[str, ...]] = {
     ),
     # dex demo's orchestration project, loaded and run (#1741): one module-
     # scoped demo, a dbt parse and a build (45s to 85s on Windows, not yet timed in CI).
-    "orchestration-demo": (f"{_O}test_demo_orchestration.py",),
+    "orchestration-demo": (
+        f"{_O}test_demo_orchestration.py",
+        # The README install of the built wheel, then the printed `dg dev` (#1897).
+        f"{_O}test_demo_installed.py",
+    ),
     # The end-to-end acceptance on dex demo (#1744): one story, steps 1 to 8
     # run once by a module-scoped fixture and read by a test per stage. It is
     # over the three minutes a group is cut to (549s on a Windows workstation,
