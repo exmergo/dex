@@ -1058,8 +1058,10 @@ What it applies to each model an entry names:
   every dbt source that no `observation` entry names. Nothing
   materializes or observes such a source, so it is never newly updated, and
   `on_cron`'s `all_deps_updated_since_cron` would never be true for a model
-  reading it. An observed source stays in the condition, so its consumer still
-  waits for new data. Every unobserved source is ignored, not only the model's
+  reading it. An observed source, and a parent on another cron that waits on
+  one, are read against the model's own last build instead of the tick, and a
+  parent on another cron that waits on none against its own latest tick (see
+  "What a model reads at its tick", below). Every unobserved source is ignored, not only the model's
   own parents, because a `downstream` parent evaluates this condition against
   its own parents. A source's key is read through the component's translator,
   as the models' dependencies are, so a `translation` that changes keys (a
@@ -1084,6 +1086,66 @@ What it applies to each model an entry names:
 
 An entry naming a model or source the manifest does not have refuses to load,
 naming it.
+
+**What a model reads at its tick** (#1957). Dagster's `on_cron` counts a
+dependency only where it updated after the tick, so a load that landed at 04:30
+is not there for the 05:00 tick, and a parent built at 05:00 is not there for
+its child's 06:30 one. The component replaces that reading for two kinds of
+input, each found from the model up through its `downstream` parents (and
+through ephemeral models), stopping at a model on a cron:
+
+| What the model reads | At its tick, it is built where |
+|---|---|
+| an observed source | the source changed since the model was last built |
+| a parent on another cron, which no observed source holds back | the parent was built since the parent's own latest tick |
+| a parent on another cron that waits on an observed source, directly or above it | the parent was built since the model was last built |
+| a parent on the same cron, or any other dependency | it updated since the tick, or is requested with the model (Dagster's own reading) |
+
+So a source that changed before the tick is built at the tick, with the model's
+`downstream` parents and once; one that changes after it is built when the
+change is observed; and with no change since the last build nothing is
+requested. Where a model reads several observed sources, it and its `downstream`
+parents are requested together once the last one has changed. A model with
+neither kind of input keeps `on_cron` as Dagster gives it.
+
+A tick built from what came before it (a weekend's loads under a weekday cron)
+may come before the day's own load. Where the model declares a deadline (a
+`materialized_by` policy), an input that changes after the tick and before that
+deadline builds the model once more, once per input and tick, so a source that
+loads all day costs one more build and not one per load. It waits for a build
+already running. Past the deadline, and for a model that declares none, such a
+change waits for the next tick, since nothing tells a late load from the next
+day's early one.
+
+"Last built" is the model's last materialization, so a failed build uses up no
+change and is tried again at the next tick. A change observed while the model is
+requested or running still counts after it, since that build may not have
+read it, and so does one observed in the same evaluation as a build's end: at
+worst one more build. The conditions are Dagster's built-in ones, so its default
+automation sensor evaluates them.
+
+What follows from the rule:
+
+- A source that loads in several parts is built at the tick from the parts that
+  have landed, and with a deadline once more for the first part after it. Where
+  the model has to hold all of them, move the tick past the last part (the
+  deadline's `lead`).
+- A tick with no load stays open, and the next load serves it when it lands,
+  which can be before the next tick. A daily tick over a load that skips the
+  weekend is built on Monday when the load lands, at 04:30, and each later day
+  alike: the data is there by the deadline, while a `materialized_by` policy,
+  whose window opens at the tick, reads that build as too early. A cron that
+  names the days the source loads has no such tick.
+- Where only one of a model and its `downstream` parent is partitioned, Dagster
+  gives each its own run. At the tick the model waits for its parent; the one
+  more build for a late input requests both at once, so the model may read the
+  parent as the tick left it, and holds the late input at its next build.
+- A child whose tick comes before its parent's is built at its own tick, from
+  the parent's previous build, rather than held until the parent runs.
+- Dagster keeps what changed from the first evaluation on. A change observed
+  before the automation sensor first evaluates this condition (a new
+  deployment, or an upgrade that brings the condition) is not known to it, so
+  the model may wait for the next one.
 
 **Time partitions** (#1738). Each model whose entry carries `partitions` is
 built apart from the rest of the project: one dbt assets per `grain` and
@@ -1143,7 +1205,8 @@ component's own conditions:
   all_deps_blocking_checks_passed()`, is requested at the first tick after any
   parent partition was materialized since the cron tick: the latest one, or an
   older one a backfill re-ran. With nothing materialized since the tick it is
-  not requested;
+  not requested. A parent on another cron is read as "What a model reads at its
+  tick" says, and any one partition answers for it alike;
 - a failing blocking check on the parent holds the child back, and a passing
   one does not.
 
@@ -1942,8 +2005,8 @@ or after a UTC midnight a day before the tick; its fingerprint is a digest of
 the rung, the bound, the row count and the seconds sum). The next tick reads
 that same window again beside the one it starts. A fingerprint that changed is
 `new_data`: the source's data version changes, chained from the last one, and a
-consumer's `on_cron` (through `all_deps_updated_since_cron`) or a `downstream`
-condition reads the source as updated. The same fingerprint is `no_new_data`,
+consumer's condition reads the source as changed since its last build ("What a
+model reads at its tick", above). The same fingerprint is `no_new_data`,
 and nothing runs. A day of overlap means a load committed late, with a capture
 time a little before the last tick, is still seen; a row whose capture time is
 older than the window is not, which a capture time stamped at load never is. A
@@ -2241,7 +2304,7 @@ the marker:
 | Feature | Why |
 |---|---|
 | `diagnosis_sensor` | `dex_diagnose_<project>` needs the values-free engine the component builds; `dex maintain diagnose` still diagnoses from the CLI |
-| `observation_sensor` | `dex_observe_<project>` and its observable source assets need the same engine; a model on cron that reads an observed source still waits for it to be observed, so observe it with your own code or set its entry to `trigger: none` |
+| `observation_sensor` | `dex_observe_<project>` and its observable source assets need the same engine; a model on cron that reads an observed source still waits for it to be observed changing after the model's last build, so define it as an observable source asset under the same key (Dagster reads no observation on a key nothing defines) and run a sensor or job that observes it, reporting a new data version when rows land; a source nothing observes that way leaves its consumer waiting, so set the source's entry to `trigger: none` instead |
 | `verify_checks` | the `dex_verify_<project>` and `dex_verify_scheduled_<project>` asset checks need the same engine; `dex maintain verify` still verifies from the CLI |
 | `graph_file` | `dex_schedule.graph.json` is written by the component at load; the module writes none |
 | `values_free_engine` | the module makes no Dex call, so it builds no engine and pins neither `DEX_RESULT_MODE` nor `DEX_SESSION_CEILING_CAP` |
