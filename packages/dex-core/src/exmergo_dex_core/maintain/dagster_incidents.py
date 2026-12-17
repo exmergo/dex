@@ -185,7 +185,7 @@ class DagsterHistory:
     #: Executions of Dex verify's own checks (#1728): not dbt tests, not folded.
     dex_checks: int = 0
     # Original Dagster run IDs survive Elementary placement for artifact matching.
-    unevaluated: tuple[tuple[str, str], ...] = ()
+    unevaluated: tuple[tuple[str, str, str], ...] = ()
 
 
 def _order(runs: Sequence[DagsterRun]) -> list[DagsterRun]:
@@ -244,7 +244,7 @@ def dagster_history(
     commits_for: dict[str, str] = {}
     observations: list[Observation] = []
     matched = unplaced = unmapped = ambiguous = superseded = dex_checks = 0
-    unevaluated: list[tuple[str, str]] = []
+    unevaluated: list[tuple[str, str, str]] = []
     for run in ordered:
         invocations = executed_by.get(run.run_id, [])
         if invocations:
@@ -316,7 +316,7 @@ def dagster_history(
                 kept[test] = observation
         if run.status == "FAILURE":
             unevaluated.extend(
-                (run.run_id, test)
+                (run.run_id, run_id, test)
                 for test, obs in kept.items()
                 if obs.outcome == "unobserved"
             )

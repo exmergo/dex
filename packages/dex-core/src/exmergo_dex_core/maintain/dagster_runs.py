@@ -884,12 +884,14 @@ def read_dagster_runs(
     instance: OrchestrationInstance,
     *,
     runs: int = DEFAULT_RUNS,
+    include_checks: bool = True,
     transport: Transport | None = None,
     environ: Mapping[str, str] | None = None,
     timeout: float = TIMEOUT_SECONDS,
 ) -> DagsterRead:
     """Read the newest ``runs`` runs of the instance ``orchestration.instance``
-    names, and the checks they selected.
+    names, and the checks they selected. Deadline monitoring sets
+    ``include_checks=False`` to read run timings without check executions.
 
     ``runs`` past :data:`MAX_RUNS` is cut to it and the cut counted. Each run's
     commit is read from :data:`COMMIT_TAG_KEYS` alone. ``environ`` is
@@ -926,7 +928,7 @@ def read_dagster_runs(
     try:
         raw = _read_runs(session, bound)
         selected: list[_Check] = sorted({check for run in raw for check in run.checks})
-        asked = selected[:MAX_CHECKS]
+        asked = selected[:MAX_CHECKS] if include_checks else []
         statuses = (
             _read_checks(session, asked, {run.run_id for run in raw}, len(raw))
             if asked

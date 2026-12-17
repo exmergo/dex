@@ -840,3 +840,11 @@ def test_invalid_evaluation_refuses_history(evaluation):
         {check: [{"runId": "r1", "status": "FAILED", "evaluation": evaluation}]},
     )
     assert _read(fake).reason_code == "schema_unrecognised"
+
+
+def test_deadline_read_needs_no_check_executions():
+    fake = FakeDagster([_run("r1", checks=[(("a",), "c")])])
+    read = _read(fake, include_checks=False)
+    assert read.runs[0].run_id == "r1"
+    assert not read.runs[0].checks[0].read
+    assert not any("assetCheckExecutions" in query for query in fake.queries)

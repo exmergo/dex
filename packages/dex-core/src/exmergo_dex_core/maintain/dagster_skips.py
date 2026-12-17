@@ -18,7 +18,7 @@ from .verify import failed_ancestor
 
 def _results(
     project: Path, location: Path, prefixes: set[str]
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict, Path]]:
     # dagster-dbt writes <op>-<run prefix>-<nonce> under its state copy.
     targets = [shared_target_dir(project)]
     for state in location.glob("src/*/defs/.local_defs_state"):
@@ -32,26 +32,44 @@ def _results(
             prefix = directory.name.rsplit("-", 2)[1]
             if prefix not in prefixes:
                 continue
-            path = directory / "run_results.json"
-            try:
-                if (
-                    not path.resolve().is_relative_to(target.resolve())
-                    or not path.is_file()
-                ):
-                    continue
-                with path.open("rb") as stream:
-                    payload = stream.read(MAX_RESPONSE_BYTES + 1)
-                if len(payload) > MAX_RESPONSE_BYTES:
-                    continue
-                doc = json.loads(payload)
-            except (OSError, ValueError, RecursionError):
-                continue
-            if (
-                isinstance(doc, dict)
-                and isinstance(doc.get("metadata"), dict)
-                and isinstance(doc.get("results"), list)
+            doc = _document(directory / "run_results.json", target)
+            if isinstance(doc.get("metadata"), dict) and isinstance(
+                doc.get("results"), list
             ):
-                yield prefix, doc
+                yield prefix, doc, directory
+
+
+def _document(path: Path, target: Path) -> dict:
+    try:
+        if not path.resolve().is_relative_to(target.resolve()) or not path.is_file():
+            return {}
+        with path.open("rb") as stream:
+            payload = stream.read(MAX_RESPONSE_BYTES + 1)
+        if len(payload) <= MAX_RESPONSE_BYTES:
+            doc = json.loads(payload)
+            if isinstance(doc, dict):
+                return doc
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        return {}
+    return {}
+
+
+def _cause(directory: Path, meta: dict, uid: str, statuses: dict) -> str | None:
+    """A retained project's current dependencies can differ from this run's."""
+    doc = _document(directory / "manifest.json", directory)
+    info = doc.get("metadata")
+    nodes = doc.get("nodes")
+    if (
+        not isinstance(info, dict)
+        or not meta.get("invocation_id")
+        or info.get("invocation_id") != meta["invocation_id"]
+        or not isinstance(nodes, dict)
+    ):
+        return None
+    try:
+        return failed_ancestor(uid, nodes, statuses)
+    except (AttributeError, TypeError, RecursionError):
+        return None
 
 
 def explain_skips(
@@ -59,7 +77,7 @@ def explain_skips(
     location: Path,
     manifest: dict,
     runs: Sequence[DagsterRun],
-    pending: Sequence[tuple[str, str]],
+    pending: Sequence[tuple[str, str, str]],
     selected: set[str] | None,
     observations: Sequence[Observation],
     left: dict[str, Any],
@@ -68,27 +86,31 @@ def explain_skips(
     """Only a skipped test and failed ancestor in one invocation establish cause."""
     nodes = manifest.get("nodes") or {}
     by_id = {run.run_id: run for run in runs}
-    latest = {
-        uid: by_id[rid]
-        for rid, uid in pending
-        if uid in nodes and (selected is None or uid in selected)
-    }
-    measured = {
-        o.test
-        for o in observations
-        if o.test in latest
-        and o.outcome != "unobserved"
-        and o.at
-        and (started := latest[o.test].started_at) is not None
-        and o.at >= started
-    }
-    for uid in measured:
-        del latest[uid]
+    # Use the interleaved sequence, since a dbt observation's timestamp
+    # is its end whereas Dagster records the start.
+    sequence = {o.run: o.sequence for o in observations if o.source == "dagster"}
+    latest = {}
+    placed: dict[str, int] = {}
+    for rid, folded, uid in pending:
+        if (
+            uid in nodes
+            and (selected is None or uid in selected)
+            and folded in sequence
+        ) and (uid not in placed or sequence[folded] > placed[uid]):
+            latest[uid] = by_id[rid]
+            placed[uid] = sequence[folded]
+    for o in observations:
+        if (
+            o.test in latest
+            and o.outcome != "unobserved"
+            and o.sequence >= placed[o.test]
+        ):
+            del latest[o.test]
     if not latest:
         return
-    matches: dict[str, list[tuple[dict, dict]]] = {}
+    matches: dict[str, list[tuple[dict, dict, Path]]] = {}
     prefixes = {run.run_id[:7] for run in latest.values()}
-    for prefix, doc in _results(project, location, prefixes):
+    for prefix, doc, directory in _results(project, location, prefixes):
         meta = doc["metadata"]
         at = parse_time(str(meta.get("generated_at")))
         if not at or not isinstance(meta.get("generated_at"), str):
@@ -112,18 +134,23 @@ def explain_skips(
         }
         for uid in latest.keys() & statuses.keys():
             if latest[uid] == candidates[0]:
-                matches.setdefault(uid, []).append((meta, statuses))
+                matches.setdefault(uid, []).append((meta, statuses, directory))
     for uid, run in sorted(latest.items()):
         name = manifest_node_label(uid, nodes[uid])
         evidence = matches.get(uid, [])
         if len(evidence) == 1:
-            meta, statuses = evidence[0]
+            meta, statuses, directory = evidence[0]
+            if uid in left:
+                local = parse_time(str(left[uid].data["run"].get("generated_at")))
+                matched = parse_time(meta["generated_at"])
+                if local and matched and local >= matched:
+                    continue
             cause = (
-                failed_ancestor(uid, nodes, statuses)
+                _cause(directory, meta, uid, statuses)
                 if statuses[uid] == "skipped"
                 else None
             )
-            if cause:
+            if cause and cause in nodes:
                 parent = manifest_node_label(cause, nodes.get(cause))
                 left[uid] = DriftFinding(
                     axis="build",

@@ -422,7 +422,8 @@ and a run history, under the source name `dagster`. It reads nothing itself.
 - **A failed model can skip its tests.** For an unevaluated test in a failed
   run, Dex looks for dagster-dbt's local invocation results under the project
   target and the component's local state. The run ID prefix, run interval
-  and test ID must identify one invocation that skipped the test. Dex follows
+  and test ID must identify one invocation that skipped the test. Dex reads
+  the manifest with that invocation ID beside the results and follows
   its skipped dependencies to a node that failed in that same invocation.
   The note names the test, failed node and Dagster run. A later measured
   result clears the note. With no matching evidence, for example on a

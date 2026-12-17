@@ -1014,7 +1014,19 @@ def test_no_evaluation_never_opens_or_closes(tmp_path, monkeypatch, status):
 
 
 @pytest.mark.parametrize(
-    "case", ["match", "stale", "other", "ambiguous", "missing", "later"]
+    "case",
+    [
+        "match",
+        "stale",
+        "other",
+        "ambiguous",
+        "missing",
+        "later",
+        "overlap",
+        "newer",
+        "wrong_manifest",
+        "changed",
+    ],
 )
 def test_failed_run_needs_same_invocation_evidence(tmp_path, monkeypatch, case):
     root = _named_project(tmp_path)
@@ -1050,9 +1062,26 @@ def test_failed_run_needs_same_invocation_evidence(tmp_path, monkeypatch, case):
             },
         ],
     }
+    if case == "overlap":
+        _run_results(
+            root,
+            {TEST: "pass"},
+            at=start + timedelta(seconds=10),
+            started=start - timedelta(seconds=30),
+        )
+    if case == "newer":
+        _run_results(root, {TEST: "skipped", "model.shop.orders": "error"}, at=later)
+    historical = _manifest(elementary=False)
+    historical["metadata"]["invocation_id"] = (
+        "other" if case == "wrong_manifest" else "inv-1"
+    )
+    if case == "changed":
+        historical["nodes"][TEST]["depends_on"]["nodes"] = ["model.shop.customers"]
+        doc["results"].append({"unique_id": "model.shop.customers", "status": "error"})
     for nonce in ["1111111", "2222222"] if case == "ambiguous" else ["1111111"]:
         directory = root / "target" / f"shop-abcdef0-{nonce}"
         directory.mkdir()
+        (directory / "manifest.json").write_text(json.dumps(historical))
         if case != "missing":
             (directory / "run_results.json").write_text(json.dumps(doc))
     data = _incidents(root, FakeDagster(runs, {check: executions}), monkeypatch)
@@ -1060,6 +1089,8 @@ def test_failed_run_needs_same_invocation_evidence(tmp_path, monkeypatch, case):
     assert TAG_SECRET not in json.dumps(data)
     notes = " ".join(data.get("notes", []))
     assert ("was skipped because 'orders' failed to build" in notes) == (
-        case == "match"
+        case in {"match", "overlap", "newer"}
     )
-    assert (rid in notes) == (case != "later")
+    assert (rid in notes) == (case not in {"later", "newer"})
+    if case == "changed":
+        assert "customers" in notes
