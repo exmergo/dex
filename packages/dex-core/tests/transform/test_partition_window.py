@@ -2041,3 +2041,37 @@ def test_stars_over_a_source_joined_to_itself_are_not_each_traced():
     output, _watermark = pw._traced_clocks(model, "loaded_at")
     assert output is None  # two stars pass it: ambiguous, not followed
     assert time.monotonic() - started < 10
+
+
+def test_a_partial_column_list_keeps_the_names_after_it():
+    import sqlglot
+
+    def origin(sql: str) -> object:
+        return pw._output_origin(sqlglot.parse_one(sql, read="duckdb"), {}, "loaded_at")
+
+    partial = (
+        "with fresh(id) as (select event_id, loaded_at from events)\n"
+        "select f.id, f.loaded_at from fresh f\n"
+    )
+    # The list renames the clock away: no output keeps its name.
+    replaced = (
+        "with fresh(loaded_at) as (select loaded_at + interval '1 day' as x, "
+        "loaded_at from events)\nselect f.loaded_at from fresh f\n"
+    )
+    assert origin(partial) == ("input", "events", "loaded_at")
+    assert origin(replaced) == ("computed",)
+
+
+def test_a_quoted_cte_name_holding_a_dot_is_still_the_cte():
+    import sqlglot
+
+    query = (
+        'with "fresh.events" as (select event_id, loaded_at from events)\n'
+        'select f.event_id, f.loaded_at from "fresh.events" f\n'
+    )
+    parsed = sqlglot.parse_one(query, read="duckdb")
+    assert pw._output_origin(parsed, {}, "loaded_at") == (
+        "input",
+        "events",
+        "loaded_at",
+    )

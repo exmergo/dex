@@ -1010,9 +1010,10 @@ def _scope_sources(select: Any, env: dict[str, Any]) -> tuple[dict, dict] | None
         if isinstance(node, exp.Table):
             parts = [node.catalog, node.db, node.name]
             name = ".".join(p.lower() for p in parts if p)
-            # Only an unqualified name can be a CTE; a qualified one is the
-            # relation its whole name gives.
-            sources[alias] = local.get(name, name) if "." not in name else name
+            # Only an unqualified name can be a CTE (a quoted one may hold a
+            # dot); a qualified one is the relation its whole name gives.
+            qualified = bool(node.catalog or node.db)
+            sources[alias] = name if qualified else local.get(name, name)
             if renamed(node):
                 return None
         elif isinstance(node, exp.Subquery):
@@ -1028,9 +1029,10 @@ def _from_source(source: Any, name: str) -> _Origin:
     query, env, renamed = source
     if not renamed:
         return _output_origin(query, env, name)
-    if name.lower() not in renamed:
-        return ("computed",)  # the column list names no such output
-    return _output_origin(query, env, name, renamed.index(name.lower()))
+    if name.lower() in renamed:
+        return _output_origin(query, env, name, renamed.index(name.lower()))
+    # A partial list renames a prefix; the outputs after it keep their names.
+    return _output_origin(query, env, name, after=len(renamed))
 
 
 def _column_origin(column: Any, sources: dict[str, Any]) -> _Origin:
@@ -1047,13 +1049,20 @@ def _column_origin(column: Any, sources: dict[str, Any]) -> _Origin:
 
 
 def _output_origin(
-    query: Any, env: dict[str, Any], name: str, position: int | None = None
+    query: Any,
+    env: dict[str, Any],
+    name: str,
+    position: int | None = None,
+    *,
+    after: int | None = None,
 ) -> _Origin:
     """Where the output column ``name`` of ``query`` comes from: its own
     projection of that name (a column, renamed or cast, traced on; anything
     else computed), else the one ``*`` that passes it, its ``REPLACE``,
     ``RENAME`` and ``EXCLUDE`` read. With a ``position`` (a column list on
-    the CTE or subquery names its outputs), the projection at that place."""
+    the CTE or subquery names its outputs), the projection at that place;
+    with ``after`` (a list naming only the first outputs), the projection of
+    that name among the rest, never one the list renamed."""
 
     from sqlglot import exp
 
@@ -1066,15 +1075,27 @@ def _output_origin(
         return None
     _local, sources = scope
     target = name.lower()
-    if position is not None:
+    if position is not None or after is not None:
         projections = query.expressions
-        if position >= len(projections) or any(
+        if any(
             isinstance(p, exp.Star)
             or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
             for p in projections
         ):
             return None  # a ``*`` leaves the positions to the warehouse
-        projection = projections[position]
+        if position is None:
+            named = [
+                p
+                for p in projections[after:]
+                if (p.alias_or_name or "").lower() == target
+            ]
+            if len(named) != 1:
+                return ("computed",) if not named else None
+            projection = named[0]
+        elif position >= len(projections):
+            return None
+        else:
+            projection = projections[position]
         inner = _unwrap(
             projection.this if isinstance(projection, exp.Alias) else projection
         )
