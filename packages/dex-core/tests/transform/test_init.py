@@ -1657,13 +1657,143 @@ def test_init_trino_refuses_galaxy_before_rendering(
     assert not (tmp_path / "analytics").exists()
 
 
-@pytest.mark.parametrize("raw", ["dbt", "DBT", "dbt_duckdb", "dbt-postgres"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "dbt",
+        "DBT",
+        "dbt_duckdb",
+        "dbt-postgres",
+        "ref",
+        "config",
+        "source",
+        "target",
+    ],
+)
 def test_sanitize_project_name_refuses_reserved_dbt_names(raw: str):
     from exmergo_dex_core.transform.init import InitError, sanitize_project_name
 
     with pytest.raises(InitError, match=r"reserved by dbt") as exc_info:
         sanitize_project_name(raw)
     assert raw.lower().replace("-", "_") in str(exc_info.value)
+
+
+def test_init_refuses_dbt_core_banned_project_name(tmp_path: Path, capsys):
+    warehouse = tmp_path / "warehouse.duckdb"
+    warehouse.write_bytes(b"")
+
+    rc, envelope = _run(
+        _init_argv(
+            tmp_path,
+            "--connector",
+            "duckdb",
+            "--path",
+            str(warehouse),
+            name="ref",
+        ),
+        capsys,
+    )
+    assert rc == 1
+    assert "ref" in envelope["errors"][0]
+    assert "reserved" in envelope["errors"][0]
+    assert not (tmp_path / "ref").exists()
+
+
+def test_dex_init_explore_mode_allows_reserved_positional_name(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """Explore mode creates no dbt project, so a positional name like `dbt`
+    must not trigger new-project reserved-name refusal."""
+
+    from exmergo_dex_core import onboarding
+
+    def fake_verify(_engine, _cfg, _root, res):
+        res.readiness["connection"] = {"status": "passed"}
+
+    monkeypatch.setattr(onboarding, "_verify", fake_verify)
+    warehouse = tmp_path / "warehouse.duckdb"
+    warehouse.write_bytes(b"")
+
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "init",
+            "dbt",
+            "--mode",
+            "explore",
+            "--connector",
+            "duckdb",
+            "--path",
+            str(warehouse),
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert envelope["data"]["mode"] == "explore"
+    assert not (tmp_path / "dbt").exists()
+
+
+def test_dex_init_resume_preserves_previously_created_reserved_project(
+    tmp_path: Path, capsys, monkeypatch
+):
+    """A project created under an earlier version with a now-reserved name
+    (e.g. `dbt_motherduck`) must still resume/adopt cleanly."""
+
+    from exmergo_dex_core import onboarding
+
+    def fake_verify(_engine, _cfg, _root, res):
+        res.readiness["connection"] = {"status": "passed"}
+
+    monkeypatch.setattr(onboarding, "_verify", fake_verify)
+    warehouse = tmp_path / "warehouse.duckdb"
+    warehouse.write_bytes(b"")
+    proj = tmp_path / "dbt_motherduck"
+    proj.mkdir()
+    (proj / "dbt_project.yml").write_text(
+        "name: dbt_motherduck\nversion: '1.0.0'\nprofile: dbt_motherduck\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex" / "config.yml").write_text(
+        "connector: duckdb\n"
+        "dbt_project_dir: dbt_motherduck\n"
+        "duckdb:\n"
+        "  path: warehouse.duckdb\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".dex" / "setup.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mode": "new",
+                "project_name": "dbt_motherduck",
+                "project_dir": "dbt_motherduck",
+                "layered_schemas": False,
+                "agent_files": ["AGENTS.md"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "init",
+            "--mode",
+            "adopt",
+            "--connector",
+            "duckdb",
+            "--path",
+            "warehouse.duckdb",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    assert envelope["data"]["project_dir"] == "dbt_motherduck"
+    assert (proj / "profiles.yml").is_file()
 
 
 def test_init_refuses_dbt_as_project_or_directory_name(tmp_path: Path, capsys):

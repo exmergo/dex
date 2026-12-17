@@ -91,15 +91,67 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
+# Reserved words rejected by dbt-core (dbt.contracts.project.BANNED_PROJECT_NAMES).
+_DBT_BANNED_PROJECT_NAMES: frozenset[str] = frozenset(
+    {
+        "_sql_results",
+        "adapter",
+        "api",
+        "column",
+        "config",
+        "context",
+        "database",
+        "env",
+        "env_var",
+        "exceptions",
+        "execute",
+        "flags",
+        "fromjson",
+        "fromyaml",
+        "graph",
+        "invocation_id",
+        "load_agate_table",
+        "load_result",
+        "log",
+        "model",
+        "modules",
+        "post_hooks",
+        "pre_hooks",
+        "ref",
+        "render",
+        "return",
+        "run_started_at",
+        "schema",
+        "source",
+        "sql",
+        "sql_now",
+        "store_result",
+        "store_raw_result",
+        "target",
+        "this",
+        "tojson",
+        "toyaml",
+        "try_or_compiler_error",
+        "var",
+        "write",
+    }
+)
+
 _RESERVED_DBT_PACKAGE_NAMES: frozenset[str] = frozenset(
-    {"dbt", "dbt_spark", "dbt_sqlite"} | {f"dbt_{c}" for c in VALID_CONNECTORS}
+    {"dbt", "dbt_spark", "dbt_sqlite"}
+    | {f"dbt_{c}" for c in VALID_CONNECTORS}
+    | _DBT_BANNED_PROJECT_NAMES
 )
 
 
 def _reserved_dbt_project_names() -> frozenset[str]:
-    """Return project names reserved by dbt itself or installed dbt adapters."""
+    """Return project names reserved by dbt-core or installed dbt adapters."""
 
     names = set(_RESERVED_DBT_PACKAGE_NAMES)
+    with contextlib.suppress(Exception):
+        from dbt.contracts.project import BANNED_PROJECT_NAMES
+
+        names.update(str(n).lower() for n in BANNED_PROJECT_NAMES)
     for ep in importlib.metadata.entry_points(group="dbt.adapters"):
         adapter = re.sub(r"[^a-z0-9_]+", "_", ep.name.lower()).strip("_")
         if adapter:
@@ -107,7 +159,7 @@ def _reserved_dbt_project_names() -> frozenset[str]:
     return frozenset(names)
 
 
-def sanitize_project_name(raw: str) -> str:
+def sanitize_project_name(raw: str, *, allow_reserved: bool = False) -> str:
     """Reduce free-form input to a valid dbt project name (lowercase,
     underscores, no leading digit, not reserved by dbt)."""
 
@@ -118,7 +170,7 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
-    if name in _reserved_dbt_project_names():
+    if not allow_reserved and name in _reserved_dbt_project_names():
         raise InitError(
             f"project name '{name}' is reserved by dbt; "
             f"choose a different name, e.g. '{name}_project'"
@@ -190,9 +242,6 @@ def prepare_project(
     if name.strip() in {".", "./"}:
         in_place = True
         name = root.resolve().name
-    project_name = sanitize_project_name(name)
-    project_prefix = "" if in_place else f"{project_name}/"
-    project_dir = "." if in_place else project_name
     existing = discover_projects(root)
     if existing and not resume:
         raise InitError(
@@ -200,6 +249,11 @@ def prepare_project(
             + ", ".join(str(p / PROJECT_FILE) for p in existing)
             + "); init is strictly additive and never touches an existing project"
         )
+    project_name = sanitize_project_name(
+        name, allow_reserved=resume and bool(existing)
+    )
+    project_prefix = "" if in_place else f"{project_name}/"
+    project_dir = "." if in_place else project_name
 
     config = (config or load_config(root) or DexConfig()).model_copy(deep=True)
     # An explicit value must not read as "flag absent" when it is blank, and a
