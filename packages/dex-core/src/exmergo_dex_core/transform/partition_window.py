@@ -49,7 +49,7 @@ from typing import Any
 
 import yaml
 
-from ..dbt_project import jinja_regions
+from ..dbt_project import _project_vars, jinja_regions
 from ..semantic_declarations import DeclarationError
 from .plans import EditKind, EditOp, PlanEdit
 
@@ -1530,14 +1530,8 @@ def declared_project_vars(files: Mapping[str, str]) -> set[str]:
         project = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
     except yaml.YAMLError:
         return set()
-    found: set[str] = set()
-    stack = [project.get("vars")] if isinstance(project, dict) else []
-    while stack:
-        block = stack.pop()
-        if isinstance(block, dict):
-            for key, value in block.items():
-                if key in WINDOW_VARS and value is not None:
-                    found.add(key)
-                elif isinstance(value, dict):
-                    stack.append(value)
-    return found
+    if not isinstance(project, dict):
+        return set()
+    name = project.get("name")
+    variables = _project_vars(project, name if isinstance(name, str) else "")
+    return {key for key in WINDOW_VARS if variables.get(key) is not None}
