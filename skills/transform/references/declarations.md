@@ -1912,8 +1912,12 @@ time partitions:
   `select *` that does not replace, rename or exclude it, and both have to
   trace to one input relation; a computed one is refused), or a watermark that
   reads another column from `{{ this }}` than the one the partitions are cut
-  on. A model whose SQL already reads both vars is accepted as written, with
-  no rewrite, under the replay rule below. It is refused where it reads them
+  on. The partition column is followed along its whole path, through every
+  CTE, subquery and `*` modifier, and the watermark's column is read in the
+  SELECT that compares it: a CTE that shifts the clock under its own name is
+  refused, and a join that also outputs the other relation's clock under
+  another name is not. A model whose SQL already reads both vars is accepted
+  as written, with no rewrite, under the replay rule below. It is refused where it reads them
   only outside its `{% if is_incremental() %}` branch: its incremental run
   then keeps the branch's own filter, and a backfill of an old window skips
   that window's rows. A model with no such branch reads them on every run.

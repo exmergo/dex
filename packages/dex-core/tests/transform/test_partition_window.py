@@ -1867,3 +1867,75 @@ def test_the_window_arm_is_read_for_the_half_open_window(arm: str, refused: bool
 
     assert (pw.window_arm_refusal(candidate, "loaded_at") is not None) is refused
     assert pw.window_arm_refusal(rewritten, "loaded_at") is None
+
+
+# --- the clock traced through every scope (#1906) -----------------------------------
+
+
+def _cte(projection: str) -> str:
+    """A model whose CTE holds the watermark and projects ``projection``; the
+    outer query passes ``loaded_at`` through."""
+
+    return (
+        "{{ config(materialized='incremental', unique_key='event_id', "  # noqa: S608
+        "incremental_strategy='delete+insert') }}\n"
+        "with fresh as (\n"
+        f"  select {projection} from {{{{ source('wh', 'events') }}}}\n"
+        "  {% if is_incremental() %}\n"
+        "  where loaded_at > (select max(loaded_at) from {{ this }})\n"
+        "  {% endif %}\n"
+        ")\n"
+        "select event_id, loaded_at from fresh\n"
+    )
+
+
+def test_a_cte_shifting_the_clock_under_its_own_name_is_refused():
+    shifted = _cte("event_id, loaded_at + interval '1 day' as loaded_at")
+    kept = _cte("event_id, loaded_at")
+
+    with pytest.raises(DeclarationError, match="computes"):
+        _rewrite(shifted)
+    assert pw.check_rewrite(kept, _rewrite(kept)) is None
+
+
+def test_a_cte_star_replacing_the_clock_is_refused_and_another_column_rewrites():
+    replaced = _cte("* replace (loaded_at + interval '1 day' as loaded_at)")
+    other = _cte("* replace (upper(kind) as kind)")
+
+    with pytest.raises(DeclarationError, match="computes"):
+        _rewrite(replaced)
+    assert pw.check_rewrite(other, _rewrite(other)) is None
+
+
+def test_a_join_outputting_both_clocks_follows_the_watermark_to_its_relation():
+    both = _JOINED.replace(
+        "select a.event_id, b.loaded_at",
+        "select a.event_id, b.loaded_at, a.loaded_at as parent_loaded_at",
+    )
+    other = both.replace("where b.loaded_at", "where a.loaded_at")
+
+    assert pw.check_rewrite(both, _rewrite(both)) is None
+    with pytest.raises(DeclarationError, match="another relation's clock"):
+        _rewrite(other)
+
+
+def test_a_star_excluding_the_clock_is_refused_and_a_joined_one_keeping_it_rewrites():
+    excluded = MODEL.replace(
+        "select event_id, kind, loaded_at", "select * exclude (loaded_at)"
+    )
+    joined = _JOINED.replace(
+        "select a.event_id, b.loaded_at", "select a.* exclude (loaded_at), b.loaded_at"
+    )
+
+    with pytest.raises(DeclarationError, match="computes"):
+        _rewrite(excluded)
+    assert pw.check_rewrite(joined, _rewrite(joined)) is None
+
+
+def test_a_joined_star_is_refused_for_its_clock():
+    star_join = _JOINED.replace(
+        "select a.event_id, b.loaded_at", "select a.*, b.loaded_at"
+    ).replace("where b.loaded_at", "where a.loaded_at")
+
+    with pytest.raises(DeclarationError, match="another relation's clock"):
+        _rewrite(star_join)

@@ -838,7 +838,11 @@ def _another_relation(sql: str, column: str, comparison: Any) -> str | None:
     """Why the watermark's column and the partition column may be read from
     two relations, or ``None`` where they are one.
 
-    Each is traced to the model input it reads, as the unit test scaffold
+    Each is followed in its own SQL scope first (:func:`_traced_clocks`):
+    the partition column along its whole projection path, CTEs and ``*``
+    modifiers included, and the watermark's in the SELECT that compares it; a
+    path that computes the clock is refused (#1906). Where that cannot run,
+    each is traced to the model input it reads, as the unit test scaffold
     traces columns (through CTEs and subqueries): the partition column from
     the full build's output, the watermark's from the incremental program,
     where one input alone reads a column of that name. Where the trace cannot
@@ -857,6 +861,30 @@ def _another_relation(sql: str, column: str, comparison: Any) -> str | None:
         _parse_model,
         _resolve_reads,
     )
+
+    # Each column followed in its own scope, through CTEs, subqueries, casts
+    # and `*` modifiers (#1906): where that trace runs, it decides.
+    clock, watermark = _traced_clocks(sql, column)
+    if clock == ("computed",):
+        return (
+            f"cuts its partitions on '{column}', which it computes on its way to "
+            "the output (in a CTE, a subquery or a `*` modifier), so the window "
+            "would filter another clock than the partitions are cut on; output "
+            "the time column as an input column, as it is or cast, in every scope"
+        )
+    if clock is not None and watermark is not None:
+        if clock == watermark:
+            return None
+        where = (
+            f"from {watermark[1]}.{watermark[2]}"
+            if watermark[0] == "input"
+            else "computed in its own scope"
+        )
+        return (
+            f"compares `{comparison.column}` ({where}) with its watermark, and "
+            f"outputs '{column}' from {clock[1]}.{clock[2]}; the window would "
+            "cut another relation's clock than the partitions"
+        )
 
     variants = _incremental_variants(sql)
     inputs = {i.name.lower(): i for i in _find_inputs(sql)}
@@ -920,6 +948,187 @@ def _another_relation(sql: str, column: str, comparison: Any) -> str | None:
             "output from; qualify both with one table"
         )
     return None
+
+
+# --- following a column through every scope (#1906) --------------------------------
+
+#: A traced column: ``("input", relation, column)`` where it passes an input's
+#: column through (renamed or cast at most), ``("computed",)`` where a scope on
+#: its path computes it or drops it, ``None`` where the trace cannot say.
+_Origin = tuple[str, ...] | None
+
+
+def _unwrap(node: Any) -> Any:
+    from sqlglot import exp
+
+    while isinstance(node, (exp.Cast, exp.TryCast, exp.Paren)):
+        node = node.this
+    return node
+
+
+def _scope_sources(select: Any, env: dict[str, Any]) -> tuple[dict, dict] | None:
+    """The CTEs a SELECT sees and the sources it reads, by alias: a CTE or a
+    subquery as ``(query, env)``, an input as its table name. ``None`` where a
+    source has no name to read it by."""
+
+    from sqlglot import exp
+
+    from .test_scaffold import _from_and_join_nodes
+
+    local = dict(env)
+    for cte in select.ctes:
+        local[cte.alias_or_name.lower()] = (cte.this, dict(local))
+    sources: dict[str, Any] = {}
+    for node in _from_and_join_nodes(select):
+        alias = (node.alias_or_name or "").lower()
+        if not alias:
+            return None
+        if isinstance(node, exp.Table):
+            name = node.name.lower()
+            sources[alias] = local.get(name, name)
+        elif isinstance(node, exp.Subquery):
+            sources[alias] = (node.this, local)
+        else:
+            return None
+    return local, sources
+
+
+def _from_source(source: Any, name: str) -> _Origin:
+    if isinstance(source, str):
+        return ("input", source, name.lower())
+    query, env = source
+    return _output_origin(query, env, name)
+
+
+def _column_origin(column: Any, sources: dict[str, Any]) -> _Origin:
+    """Where a column a SELECT reads comes from, in that SELECT's scope."""
+
+    qualifier = (column.table or "").lower()
+    if qualifier:
+        source = sources.get(qualifier)
+    elif len(sources) == 1:
+        (source,) = sources.values()
+    else:
+        return None  # unqualified across joined sources: the SQL decides
+    return None if source is None else _from_source(source, column.name)
+
+
+def _output_origin(query: Any, env: dict[str, Any], name: str) -> _Origin:
+    """Where the output column ``name`` of ``query`` comes from: its own
+    projection of that name (a column, renamed or cast, traced on; anything
+    else computed), else the one ``*`` that passes it, its ``REPLACE``,
+    ``RENAME`` and ``EXCLUDE`` read."""
+
+    from sqlglot import exp
+
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return None  # a set operation: each branch decides
+    scope = _scope_sources(query, env)
+    if scope is None:
+        return None
+    _local, sources = scope
+    target = name.lower()
+    stars: list[Any] = []
+    for projection in query.expressions:
+        star = projection if isinstance(projection, exp.Star) else None
+        if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
+            star = projection
+        if star is not None:
+            stars.append(star)
+            continue
+        if (projection.alias_or_name or "").lower() != target:
+            continue
+        inner = _unwrap(
+            projection.this if isinstance(projection, exp.Alias) else projection
+        )
+        if not isinstance(inner, exp.Column):
+            return ("computed",)
+        return _column_origin(inner, sources)
+    passing: list[_Origin] = []
+    for star in stars:
+        modifiers = star.this if isinstance(star, exp.Column) else star
+        if not _star_keeps(modifiers, target):
+            excluded = modifiers.args.get("except_") or modifiers.args.get("except")
+            if any(
+                (getattr(e, "name", "") or "").lower() == target for e in excluded or []
+            ):
+                continue  # excluded: this star does not output it
+            return ("computed",)  # replaced or renamed onto the clock
+        qualifier = (star.table or "").lower() if isinstance(star, exp.Column) else ""
+        over = [sources[qualifier]] if qualifier in sources else list(sources.values())
+        if qualifier and qualifier not in sources:
+            return None
+        if len(over) != 1:
+            return None  # which of the joined sources holds it is the warehouse's
+        passing.append(_from_source(over[0], target))
+    if len(passing) == 1:
+        return passing[0]
+    # Not output at all (no projection, every star excluding it) is a clock
+    # the partitions cannot be cut on; two stars passing it is ambiguous.
+    return ("computed",) if not passing else None
+
+
+def _watermark_origin(parsed: Any) -> _Origin:
+    """Where the incremental program's one watermark comparison reads its
+    column from, resolved in the SELECT that compares it."""
+
+    from sqlglot import exp
+
+    from .test_scaffold import _OPERATORS, _from_and_join_nodes, _is_this
+
+    found: list[_Origin] = []
+
+    def walk(query: Any, env: dict[str, Any]) -> None:
+        while isinstance(query, exp.Subquery):
+            query = query.this
+        if not isinstance(query, exp.Select):
+            return
+        scope = _scope_sources(query, env)
+        if scope is None:
+            return
+        local, sources = scope
+        for cte in query.ctes:
+            walk(cte.this, local[cte.alias_or_name.lower()][1])
+        for node in _from_and_join_nodes(query):
+            if isinstance(node, exp.Subquery):
+                walk(node.this, local)
+        where = query.args.get("where")
+        if where is None:
+            return
+        for predicate in where.find_all(*_OPERATORS):
+            if predicate.find_ancestor(exp.Select) is not query:
+                continue
+            for column, bound in (
+                (predicate.this, predicate.expression),
+                (predicate.expression, predicate.this),
+            ):
+                column = _unwrap(column)
+                if isinstance(column, exp.Column) and any(
+                    _is_this(t) for t in bound.find_all(exp.Table)
+                ):
+                    found.append(_column_origin(column, sources))
+
+    walk(parsed, {})
+    return found[0] if len(found) == 1 else None
+
+
+def _traced_clocks(sql: str, column: str) -> tuple[_Origin, _Origin]:
+    """The partition column's origin in the full build and the watermark's in
+    the incremental program, each ``None`` where it cannot be traced."""
+
+    from .test_scaffold import _incremental_variants, _parse_model
+
+    variants = _incremental_variants(sql)
+    if variants is None:
+        return None, None
+    try:
+        output = _output_origin(_parse_model("model", variants.full), {}, column)
+        watermark = _watermark_origin(_parse_model("model", variants.incremental))
+    except Exception:  # unreadable statically: the caller's fallback decides
+        return None, None
+    return output, watermark
 
 
 def _joins(sql: str) -> bool:
