@@ -30,7 +30,6 @@ does a plain build's), and nothing here reads a row.
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import importlib
 import io
 import logging
@@ -131,10 +130,15 @@ class DevBuildRun:
 
 
 def _flush_stdout() -> None:
-    """Write out what Python and the C library each still hold for stdout."""
+    """Write out what Python and the C library each still hold for stdout, as
+    far as each can: a failed flush loses held text, never the load's outcome."""
 
-    sys.__stdout__.flush()
-    ctypes.CDLL("ucrtbase" if os.name == "nt" else None).fflush(None)
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        sys.__stdout__.flush()
+    with contextlib.suppress(ImportError, AttributeError, OSError):
+        import ctypes
+
+        ctypes.CDLL("ucrtbase" if os.name == "nt" else None).fflush(None)
 
 
 @contextlib.contextmanager
@@ -170,8 +174,13 @@ def _stdout_to(stream: Any) -> Iterator[None]:
                 handler.setStream(stream)
     try:
         with contextlib.ExitStack() as restore:
-            with contextlib.suppress(AttributeError, OSError, ValueError):
+            try:
                 out, to = sys.__stdout__.fileno(), stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                # A side with no descriptor (stdout closed, an in-memory
+                # sink): ``sys.stdout`` alone moves.
+                pass
+            else:
                 # Flushed on both sides: what was held before belongs on
                 # stdout, and what is still held at the end on ``stream``.
                 _flush_stdout()

@@ -162,7 +162,9 @@ def test_a_file_handler_keeps_its_file(tmp_path, capsys):
 
 def test_what_goes_past_sys_stdout_reaches_stderr_during_the_load():
     # In a process of its own: pytest holds this one's descriptors. The load
-    # raises, so this is also the way out of one that fails.
+    # raises, so this is also the way out of one that fails. A flush that
+    # cannot be made costs held text only: the descriptor still moves and comes
+    # back.
     import subprocess
     import sys
 
@@ -196,8 +198,21 @@ except RuntimeError:
 assert os.dup(1) == free, "a descriptor was left open"
 print("after", flush=True)
 child("child-after")
-sys.__stdout__ = None  # as in a process started with stdout closed
+
+
+def no_library(name):
+    raise OSError(name)
+
+
+ctypes.CDLL = no_library  # the C library cannot be loaded
 with _stdout_to(sys.stderr):
+    child("child-unflushed")
+sys.modules["ctypes"] = None  # nor ctypes imported
+with _stdout_to(sys.stderr):
+    child("child-no-ctypes")
+    sys.__stdout__ = None  # a defs module took it away
+child("child-restored")
+with _stdout_to(sys.stderr):  # as in a process started with stdout closed
     pass
 """
     done = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
@@ -208,6 +223,19 @@ with _stdout_to(sys.stderr):
         check=False,
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.split() == ["before", "native-before", "after", "child-after"]
-    inside = {"child-inside", "descriptor-inside", "native-inside", "held-inside"}
+    assert done.stdout.split() == [
+        "before",
+        "native-before",
+        "after",
+        "child-after",
+        "child-restored",
+    ]
+    inside = {
+        "child-inside",
+        "descriptor-inside",
+        "native-inside",
+        "held-inside",
+        "child-unflushed",
+        "child-no-ctypes",
+    }
     assert inside <= set(done.stderr.split())
