@@ -880,11 +880,10 @@ def identity_notes(connector: str, config: DexConfig, root: Path) -> list[str]:
     target = getattr(config, connector, None)
     if connector == "motherduck" and target is not None:
         return [
-            f"dbt builds into the local mirror ({target.mirror_relative}), schema "
-            f"{target.dev}, never on MotherDuck. Run `dex mirror` to see what the "
-            "copy costs, then `dex mirror --confirm` to write it, before the "
-            "first `transform build --target dev`; a later refresh drops what "
-            "dbt built there, so build again after one"
+            f"dbt builds on MotherDuck, in schema {target.dev} of database "
+            f"{target.database}, with the token in MOTHERDUCK_TOKEN: the "
+            "profile reads it with env_var and never holds it. A build there "
+            "is priced and confirmed like any other billed read"
         ]
     if connector not in ("postgres", "redshift") or target is None or not target.user:
         return []
@@ -1466,15 +1465,13 @@ def _motherduck_profile(
     root: Path,
     project_dir: str = ".",
 ) -> str:
-    """A single dbt-duckdb ``dev`` target on the local mirror of the configured
-    MotherDuck database, building into ``motherduck.dev``.
+    """A single dbt-duckdb ``dev`` target on the configured MotherDuck
+    database itself, building into ``motherduck.dev`` (#1816).
 
-    dbt never builds on MotherDuck: the output is ``type: duckdb`` on the file
-    `dex mirror` writes, whose name makes dbt's ``database`` the live
-    database's, so a model's three-part name is the same in both places. The
-    profile names no ``md:`` target and no token, and Dex withholds the token
-    from every dbt child it starts. The file need not exist yet; the build's
-    preflight names `dex mirror` while it does not."""
+    The output is ``type: duckdb`` on ``md:<database>``, so dbt's ``database``
+    is the live database's and a model's three-part name is the one Dex reads.
+    The token is always an ``env_var`` reference, never a value written into
+    ``profiles.yml``."""
 
     target = config.motherduck
     if target is None:
@@ -1485,21 +1482,19 @@ def _motherduck_profile(
         )
     if path:
         raise InitError(
-            "--path does not apply to the motherduck connector: dbt builds into "
-            "the local mirror, motherduck.mirror.path in .dex/config.yml "
-            f"(default .dex/mirror/{target.database}.duckdb)"
+            "--path does not apply to the motherduck connector: dbt builds on "
+            f"MotherDuck database {target.database} (motherduck.database in "
+            ".dex/config.yml)"
         )
     dev = target.dev or "dbt_dev"
     if dev.lower() in {schema.lower() for schema in target.schemas}:
         raise InitError(
             f"the dev schema {dev} is also a source in motherduck.schemas; dbt "
             "builds must write where dex does not read (set motherduck.dev to a "
-            "schema of its own). A refresh of the mirror would also replace it"
+            "schema of its own)"
         )
     if target.dev != dev:
         config.motherduck = target.model_copy(update={"dev": dev})
-    root_resolved = root.resolve()
-    mirror = root_resolved / target.mirror_relative
     return yaml.safe_dump(
         {
             project_name: {
@@ -1507,10 +1502,11 @@ def _motherduck_profile(
                 "outputs": {
                     "dev": {
                         "type": "duckdb",
-                        "path": _relative_to_project(
-                            mirror, root_resolved / project_dir
-                        ),
+                        "path": f"md:{target.database}",
                         "schema": dev,
+                        "settings": {
+                            "motherduck_token": "{{ env_var('MOTHERDUCK_TOKEN') }}"
+                        },
                     }
                 },
             }

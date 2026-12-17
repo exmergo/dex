@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1674,6 +1675,406 @@ def test_one_project_window_var_is_named_as_the_watermark_arm(events_repo: Path)
     (warning,) = [w for w in result.warnings if "dbt_project.yml sets" in w]
     assert "min_date only" in warning and "watermark arm" in warning
     assert "(partial)" in warning and "window arm" not in warning
+
+
+# --- a model that reads the window vars itself (#1904) ------------------------------
+
+#: The window the model writes for itself, inside its incremental branch.
+OWN_WINDOW = (
+    "where loaded_at >= '{{ var(\"min_date\") }}'\n"
+    "  and loaded_at < '{{ var(\"max_date\") }}'\n"
+)
+
+
+def _own(strategy: str | None, key: Any = "event_id", *, inside: bool = True) -> str:
+    """A model reading both vars: in its branch, or before it, with the branch
+    keeping its plain watermark."""
+
+    sql = _config(strategy, key)
+    if inside:
+        return sql.replace(BRANCH, "\n" + OWN_WINDOW, 1)
+    head, tail = sql.split("{% if", 1)
+    return (
+        head
+        + OWN_WINDOW
+        + "{% if"
+        + tail.replace("where loaded_at >", "and loaded_at >", 1)
+    )
+
+
+def test_a_model_accepted_as_written_under_append_is_refused_naming_the_fields(
+    events_repo: Path,
+):
+    _write_model(events_repo, _own("append"))
+    with pytest.raises(
+        DeclarationError, match=r"'fct_events'.*incremental_strategy.*append"
+    ):
+        _plan(events_repo, declarations=[_declaration()])
+
+    _write_model(events_repo, _own("delete+insert"))
+    result = _plan(events_repo, declarations=[_declaration()])
+    assert result.plan_id and _stored_sql(events_repo, result.plan_id) is None
+
+
+def test_a_model_accepted_as_written_with_no_unique_key_is_refused(events_repo: Path):
+    _write_model(events_repo, _own("merge", key=None))
+    with pytest.raises(DeclarationError, match="unique_key"):
+        _plan(events_repo, declarations=[_declaration()])
+
+
+def test_a_model_reading_the_vars_only_outside_its_branch_is_refused_naming_why(
+    events_repo: Path,
+):
+    _write_model(events_repo, _own("delete+insert", inside=False))
+    with pytest.raises(
+        DeclarationError, match=r"'fct_events'.*only outside its .*is_incremental"
+    ):
+        _plan(events_repo, declarations=[_declaration()])
+
+    _write_model(events_repo, _own("delete+insert", inside=True))
+    assert _plan(events_repo, declarations=[_declaration()]).plan_id
+
+
+@pytest.mark.parametrize(
+    ("sql", "refused", "noted"),
+    [
+        # No branch: every run reads the vars.
+        (
+            "select 1 where d >= '{{ var('min_date') }}' and d < "
+            "'{{ var('max_date') }}'",
+            False,
+            False,
+        ),
+        # Read inside a nested block of the branch.
+        (
+            "{% if is_incremental() %}{% if true %}{{ var('min_date') }}"
+            "{{ var('max_date') }}{% endif %}{% endif %}",
+            False,
+            False,
+        ),
+        # Read only in the branch's else arm, which the full build runs.
+        (
+            "{{ var('min_date') }}{% if is_incremental() %} where x > 1 {% else %}"
+            "{{ var('max_date') }}{% endif %}",
+            True,
+            False,
+        ),
+        # Read only after the branch closes.
+        (
+            "{% if is_incremental() %} where x > 1 {% endif %}{{ var('min_date') }}"
+            "{{ var('max_date') }}",
+            True,
+            False,
+        ),
+        # One read inside is a read of the window in the incremental run.
+        (
+            "{{ var('max_date') }}{% if is_incremental() %}{{ var('min_date') }}"
+            "{% endif %}",
+            False,
+            False,
+        ),
+        # Another condition on is_incremental() is not read: a note.
+        (
+            "{% if not is_incremental() %}{% endif %}{{ var('min_date') }}"
+            "{{ var('max_date') }}",
+            False,
+            True,
+        ),
+    ],
+)
+def test_the_branch_reader_finds_where_the_vars_are_read(sql, refused, noted):
+    refusal, note = pw.branch_refusal(sql, "m")
+
+    assert (refusal is not None) is refused
+    assert (note is not None) is noted
+
+
+# --- an edit to a windowed model, and the window arm itself (#1905) -----------------
+
+
+def test_an_edit_that_drops_a_windowed_models_fallback_is_refused(events_repo: Path):
+    windowed = _rewrite(MODEL)
+    _write_model(events_repo, windowed)
+    window, fallback = _arms(windowed)
+    dropped = windowed.replace("{% else %}" + fallback, "{% else %}\n", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*windowed.*fallback"):
+        _plan(events_repo, _sql_edit(dropped), declarations=[_declaration()])
+
+    # A change to the window arm alone (another predicate beside the window)
+    # keeps the fallback and the full build, and plans.
+    narrowed = windowed.replace(window, window.rstrip("\n") + " and kind <> 'x'\n", 1)
+    assert _plan(
+        events_repo, _sql_edit(narrowed), declarations=[_declaration()]
+    ).plan_id
+
+
+def test_an_edit_that_changes_a_windowed_models_full_build_is_refused(
+    events_repo: Path,
+):
+    windowed = _rewrite(MODEL)
+    _write_model(events_repo, windowed)
+    changed = windowed.replace("select event_id, kind,", "select event_id,", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*full build"):
+        _plan(events_repo, _sql_edit(changed), declarations=[_declaration()])
+
+
+def test_a_window_arm_selecting_every_row_is_refused_and_the_window_plans(
+    events_repo: Path,
+):
+    rewritten = _rewrite(MODEL)
+    window, _fallback = _arms(rewritten)
+    every_row = rewritten.replace(window, "\nwhere 1=1\n", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*half-open window"):
+        _plan(events_repo, _sql_edit(every_row), declarations=[_declaration()])
+    assert _plan(
+        events_repo, _sql_edit(rewritten), declarations=[_declaration()]
+    ).plan_id
+
+
+_MIN = "'{{ var(\"min_date\") }}'"
+_MAX = "'{{ var(\"max_date\") }}'"
+
+
+@pytest.mark.parametrize(
+    ("arm", "refused"),
+    [
+        (f"where loaded_at >= {_MIN} and loaded_at < {_MAX}", False),
+        # Either side of the operator, either order, a cast on either side.
+        (f"where {_MAX} > loaded_at and {_MIN} <= loaded_at", False),
+        (
+            f"where cast(loaded_at as date) >= cast({_MIN} as date) "
+            f"and loaded_at < {_MAX}",
+            False,
+        ),
+        # Other predicates beside the window stay valid.
+        (f"where kind = 'a' and (loaded_at >= {_MIN} and loaded_at < {_MAX})", False),
+        ("where 1=1", True),
+        # Closed at the top, or one bound only.
+        (f"where loaded_at >= {_MIN} and loaded_at <= {_MAX}", True),
+        (f"where loaded_at >= {_MIN}", True),
+        # The bounds swapped, on another column, or under an OR.
+        (f"where loaded_at >= {_MAX} and loaded_at < {_MIN}", True),
+        (f"where kind >= {_MIN} and kind < {_MAX}", True),
+        (f"where loaded_at >= {_MIN} and loaded_at < {_MAX} or kind = 'a'", True),
+        # A bound shifted off the date reaches rows outside the window.
+        (
+            f"where loaded_at >= cast({_MIN} as timestamp) - interval '1 day' "
+            f"and loaded_at < {_MAX}",
+            True,
+        ),
+        # Bounds in a subquery a predicate reads filter its rows, not the model's.
+        (
+            "where exists (select 1 from {{ source('wh', 'events') }} o "  # noqa: S608
+            f"where o.loaded_at >= {_MIN} and o.loaded_at < {_MAX})",
+            True,
+        ),
+    ],
+)
+def test_the_window_arm_is_read_for_the_half_open_window(arm: str, refused: bool):
+    rewritten = _rewrite(MODEL)
+    window, _fallback = _arms(rewritten)
+    candidate = rewritten.replace(window, f"\n{arm}\n", 1)
+
+    assert (pw.window_arm_refusal(candidate, "loaded_at") is not None) is refused
+    assert pw.window_arm_refusal(rewritten, "loaded_at") is None
+
+
+# --- the clock traced through every scope (#1906) -----------------------------------
+
+
+def _cte(projection: str) -> str:
+    """A model whose CTE holds the watermark and projects ``projection``; the
+    outer query passes ``loaded_at`` through."""
+
+    return (
+        "{{ config(materialized='incremental', unique_key='event_id', "  # noqa: S608
+        "incremental_strategy='delete+insert') }}\n"
+        "with fresh as (\n"
+        f"  select {projection} from {{{{ source('wh', 'events') }}}}\n"
+        "  {% if is_incremental() %}\n"
+        "  where loaded_at > (select max(loaded_at) from {{ this }})\n"
+        "  {% endif %}\n"
+        ")\n"
+        "select event_id, loaded_at from fresh\n"
+    )
+
+
+def test_a_cte_shifting_the_clock_under_its_own_name_is_refused():
+    shifted = _cte("event_id, loaded_at + interval '1 day' as loaded_at")
+    kept = _cte("event_id, loaded_at")
+
+    with pytest.raises(DeclarationError, match="computes"):
+        _rewrite(shifted)
+    assert pw.check_rewrite(kept, _rewrite(kept)) is None
+
+
+def test_a_cte_star_replacing_the_clock_is_refused_and_another_column_rewrites():
+    replaced = _cte("* replace (loaded_at + interval '1 day' as loaded_at)")
+    other = _cte("* replace (upper(kind) as kind)")
+
+    with pytest.raises(DeclarationError, match="computes"):
+        _rewrite(replaced)
+    assert pw.check_rewrite(other, _rewrite(other)) is None
+
+
+def test_a_join_outputting_both_clocks_follows_the_watermark_to_its_relation():
+    both = _JOINED.replace(
+        "select a.event_id, b.loaded_at",
+        "select a.event_id, b.loaded_at, a.loaded_at as parent_loaded_at",
+    )
+    other = both.replace("where b.loaded_at", "where a.loaded_at")
+
+    assert pw.check_rewrite(both, _rewrite(both)) is None
+    with pytest.raises(DeclarationError, match="another relation's clock"):
+        _rewrite(other)
+
+
+def test_a_star_excluding_the_clock_is_refused_and_a_joined_one_keeping_it_rewrites():
+    excluded = MODEL.replace(
+        "select event_id, kind, loaded_at", "select * exclude (loaded_at)"
+    )
+    joined = _JOINED.replace(
+        "select a.event_id, b.loaded_at", "select a.* exclude (loaded_at), b.loaded_at"
+    )
+
+    with pytest.raises(DeclarationError, match="computes"):
+        _rewrite(excluded)
+    assert pw.check_rewrite(joined, _rewrite(joined)) is None
+
+
+def test_a_joined_star_is_refused_for_its_clock():
+    star_join = _JOINED.replace(
+        "select a.event_id, b.loaded_at", "select a.*, b.loaded_at"
+    ).replace("where b.loaded_at", "where a.loaded_at")
+
+    with pytest.raises(DeclarationError, match="another relation's clock"):
+        _rewrite(star_join)
+
+
+RENAMED = (
+    "{{ config(materialized='incremental', unique_key='event_id', "
+    "incremental_strategy='delete+insert') }}\n"
+    "select event_id, raw_ts as loaded_at\n"
+    "from {{ source('wh', 'events') }}\n"
+    "{% if is_incremental() %}\n"
+    "where raw_ts > (select max(loaded_at) from {{ this }})\n"
+    "{% endif %}\n"
+)
+
+
+def test_the_window_arm_of_a_renamed_clock_is_read_on_its_input_column():
+    rewritten = _rewrite(RENAMED)
+    window, _fallback = _arms(rewritten)
+    narrowed = rewritten.replace(
+        window, window.replace("where ", "where event_id > 0 and ", 1), 1
+    )
+    bound = pw._passed_through(RENAMED, "loaded_at")
+
+    assert bound == "raw_ts"
+    assert pw.window_arm_refusal(rewritten, "loaded_at", bound) is None
+    assert pw.window_arm_refusal(narrowed, "loaded_at", bound) is None
+    # A window on the output name is another column of the input.
+    assert pw.window_arm_refusal(rewritten, "loaded_at", "loaded_at") is not None
+
+
+def test_a_cte_column_list_is_read_by_position():
+    import sqlglot
+
+    query = (
+        "with fresh(event_id, loaded_at, original_at) as (\n"
+        "  select e.event_id, {second} as shifted, {third} as loaded_at\n"
+        "  from events e\n"
+        ")\n"
+        "select f.event_id, f.loaded_at from fresh f\n"
+    )
+    shifted = query.format(
+        second="e.loaded_at + interval '1 day'", third="cast(e.loaded_at as timestamp)"
+    )
+    kept = query.format(second="e.loaded_at", third="e.loaded_at + interval '1 day'")
+
+    def origin(sql: str) -> object:
+        return pw._output_origin(sqlglot.parse_one(sql, read="duckdb"), {}, "loaded_at")
+
+    assert origin(shifted) == ("computed",)
+    assert origin(kept) == ("input", "events", "loaded_at")
+
+
+def test_tables_in_two_schemas_are_two_relations():
+    model = (
+        "{{ config(materialized='incremental', unique_key='event_id', "
+        "incremental_strategy='delete+insert') }}\n"
+        "select a.event_id, b.loaded_at\n"
+        "from schema_a.events a join schema_b.events b on a.event_id = b.event_id\n"
+        "{% if is_incremental() %}\n"
+        "where a.loaded_at > (select max(loaded_at) from {{ this }})\n"
+        "{% endif %}\n"
+    )
+
+    output, watermark = pw._traced_clocks(model, "loaded_at")
+    assert output == ("input", "schema_b.events", "loaded_at")
+    assert watermark == ("input", "schema_a.events", "loaded_at")
+    with pytest.raises(DeclarationError, match="another relation's clock"):
+        _rewrite(model)
+
+
+def test_stars_over_a_source_joined_to_itself_are_not_each_traced():
+    levels = ["c0 as (select event_id, loaded_at from {{ source('wh', 'events') }})"]
+    levels.extend(
+        f"c{i} as (select event_id, loaded_at from (select a.*, b.* from "  # noqa: S608
+        f"c{i - 1} a join c{i - 1} b on a.event_id = b.event_id) d)"
+        for i in range(1, 30)
+    )
+    model = (
+        "{{ config(materialized='incremental', unique_key='event_id', "  # noqa: S608
+        "incremental_strategy='delete+insert') }}\n"
+        "with " + ",\n".join(levels) + "\n"
+        "select event_id, loaded_at from c29\n"
+        "{% if is_incremental() %}\n"
+        "where loaded_at > (select max(loaded_at) from {{ this }})\n"
+        "{% endif %}\n"
+    )
+
+    started = time.monotonic()
+    output, _watermark = pw._traced_clocks(model, "loaded_at")
+    assert output is None  # two stars pass it: ambiguous, not followed
+    assert time.monotonic() - started < 10
+
+
+def test_a_partial_column_list_keeps_the_names_after_it():
+    import sqlglot
+
+    def origin(sql: str) -> object:
+        return pw._output_origin(sqlglot.parse_one(sql, read="duckdb"), {}, "loaded_at")
+
+    partial = (
+        "with fresh(id) as (select event_id, loaded_at from events)\n"
+        "select f.id, f.loaded_at from fresh f\n"
+    )
+    # The list renames the clock away: no output keeps its name.
+    replaced = (
+        "with fresh(loaded_at) as (select loaded_at + interval '1 day' as x, "
+        "loaded_at from events)\nselect f.loaded_at from fresh f\n"
+    )
+    assert origin(partial) == ("input", "events", "loaded_at")
+    assert origin(replaced) == ("computed",)
+
+
+def test_a_quoted_cte_name_holding_a_dot_is_still_the_cte():
+    import sqlglot
+
+    query = (
+        'with "fresh.events" as (select event_id, loaded_at from events)\n'
+        'select f.event_id, f.loaded_at from "fresh.events" f\n'
+    )
+    parsed = sqlglot.parse_one(query, read="duckdb")
+    assert pw._output_origin(parsed, {}, "loaded_at") == (
+        "input",
+        "events",
+        "loaded_at",
+    )
 
 
 # --- a partitions written in YAML alone owes the replay (#1903) -------------------

@@ -71,8 +71,7 @@ radius. Read-only. `check` warns when the baseline looks stale.
 On MotherDuck, `maintain` reads the database live and priced by default: the
 schema and volume axes are free catalog reads, and the grain axis is offered
 with an estimate. A view has no catalog row count, so volume names it as not
-compared. `maintain snapshot` leaves the models dbt built in the mirror's dev
-schema out of the baseline and says how many.
+compared.
 
 On a MotherDuck source read through its local mirror (`motherduck.read_from:
 mirror`, or `duckdb.path` set to `.dex/mirror/<database>.duckdb`), refresh the

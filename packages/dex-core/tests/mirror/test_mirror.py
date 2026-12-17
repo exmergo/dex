@@ -123,9 +123,12 @@ def test_confirmed_it_creates_the_mirror_and_reports_it(tmp_path, source):
     ]
     assert "view" in data["skipped"][0]["reason"]
     assert data["previous_refreshed_at"] is None
-    assert data["dropped_dev_relations"] == 0
+    assert "dropped_dev_relations" not in data
     assert data["pii_columns"] == []
-    assert any("duckdb.path" in step["command"] for step in data["next_steps"])
+    commands_named = [step["command"] for step in data["next_steps"]]
+    assert any("motherduck.read_from mirror" in c for c in commands_named)
+    # dbt builds on MotherDuck (#1816), never in the copy.
+    assert not any("transform build" in c for c in commands_named)
     assert result.spend and result.spend["settled"]
 
     # Identifiers line up with the source: the file's stem is the database.
@@ -220,20 +223,27 @@ def test_running_again_refreshes_in_place(tmp_path, source):
         copy.close()
 
 
-def test_a_refresh_counts_what_dbt_built_in_the_dev_schema(tmp_path, source):
+def test_a_refresh_replaces_whatever_else_the_file_held(tmp_path, source):
+    """The copy is the source's tables and nothing else (#1820): what a client
+    wrote into it is gone after a refresh, and no envelope counts it."""
+
     repo = _repo(tmp_path)
     _engine(repo).mirror(attach_target=str(source))
     built = duckdb.connect(str(_mirror(repo)))
     built.execute("CREATE SCHEMA dbt_dev")
     built.execute("CREATE TABLE dbt_dev.stg_customers AS SELECT 1 AS id")
-    built.execute("CREATE SCHEMA dbt_dev_marts")
-    built.execute("CREATE VIEW dbt_dev_marts.fct AS SELECT 1 AS id")
-    built.execute("CREATE TABLE main.built_in_main AS SELECT 1 AS id")
     built.execute("CHECKPOINT")
     built.close()
     result = _engine(repo).mirror(attach_target=str(source))
-    assert result.data()["dropped_dev_relations"] == 3
-    assert any("transform build" in w for w in result.warnings)
+    assert "dropped_dev_relations" not in result.data()
+    assert not any("transform build" in w for w in result.warnings)
+    copy = duckdb.connect(str(_mirror(repo)), read_only=True)
+    try:
+        assert not copy.execute(
+            "SELECT 1 FROM duckdb_tables() WHERE schema_name = 'dbt_dev'"
+        ).fetchall()
+    finally:
+        copy.close()
 
 
 def test_a_foreign_file_is_refused_even_confirmed(tmp_path, source):
@@ -557,19 +567,6 @@ def test_a_failed_sidecar_write_leaves_a_retry_that_works(
     assert not _mirror(repo).exists(), "no database is published without its record"
     monkeypatch.undo()
     assert _engine(repo).mirror(attach_target=str(source)).data()["mode"] == "created"
-
-
-def test_a_relation_added_inside_a_copied_schema_is_counted(tmp_path, source):
-    repo = _repo(tmp_path)
-    _engine(repo).mirror(attach_target=str(source))
-    built = duckdb.connect(str(_mirror(repo)))
-    built.execute("CREATE TABLE shop.extra AS SELECT 1 AS id")
-    built.execute("CHECKPOINT")
-    built.close()
-    assert (
-        _engine(repo).mirror(attach_target=str(source)).data()["dropped_dev_relations"]
-        == 1
-    )
 
 
 def test_headroom_never_starves_a_later_table(tmp_path, source, monkeypatch):

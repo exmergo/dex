@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -52,7 +53,7 @@ from . import plans as plans_mod
 # `build`'s signature and therefore evaluated at import. It carries no
 # dependency of its own; the rest of the build module stays deferred for
 # the reason stated above.
-from .build import UPTIME_LINE, DependencyPolicy
+from .build import UPTIME_LINE, DbtStoppedAtBudgetError, DependencyPolicy
 from .native_semantic import (
     edits_from_payload,
     payload_from_file,
@@ -118,7 +119,17 @@ _COMPUTE_TIME_CAP_NOTES = {
         "a statement_timeout on the dbt dev user and a workgroup usage "
         "limit are the server-side caps (dex cannot inject one per build)"
     ),
+    "motherduck": (
+        "nothing on MotherDuck caps a statement dbt-duckdb runs, so Dex held dbt "
+        "to the confirmed budget on the wall clock and would have interrupted "
+        "its statement on MotherDuck and stopped it there; on pulse each model "
+        "settled at no less than one CU-second"
+    ),
 }
+#: The connectors whose dbt adapter takes no server-side cap Dex can set per
+#: build, so Dex holds dbt to the budget on the wall clock and stops it there
+#: (#1817), with the unit the refusal names.
+_WATCHED_CONNECTORS = {"motherduck": "compute-second"}
 _DEFAULT_COMPUTE_TIME_CAP_NOTE = (
     "the warehouse-level statement timeout and auto-suspend are the server-side caps"
 )
@@ -573,7 +584,9 @@ def plan(
         result.warnings = (
             unchanged_notes + scaffold_notes + declaration_notes + result.warnings
         )
-        return _with_load_check(_with_schedule(engine, result, schedule), load_check)
+        return _with_load_check(
+            _with_schedule(engine, result, schedule, load_check), load_check
+        )
 
     from . import model_versions as versions_mod
 
@@ -746,7 +759,9 @@ def plan(
     _offer_refactor_comparison(engine, result, edits)
     if toggle_stated is not None:
         _check_toggle(engine, result, toggle_stated)
-    return _with_load_check(_with_schedule(engine, result, schedule), load_check)
+    return _with_load_check(
+        _with_schedule(engine, result, schedule, load_check), load_check
+    )
 
 
 def _derive_schedule(
@@ -889,15 +904,25 @@ def _with_load_check(result: PlanResult, load_check: Any) -> PlanResult:
     return attach(result, load_check)
 
 
-def _with_schedule(engine: DexEngine, result: PlanResult, schedule: Any) -> PlanResult:
+def _with_schedule(
+    engine: DexEngine, result: PlanResult, schedule: Any, load_check: Any = None
+) -> PlanResult:
     """``data.orchestration`` and its warnings on ``result``, and the
     derivation recorded on the stored plan, so the next plan reads it as what
     Dex last wrote (#1723). Recording is best-effort, as the refactor offer's
     is: a plan the store cannot rewrite leaves the next plan to compare with
-    the tree as it stood before it."""
+    the tree as it stood before it.
+
+    The jobs are priced here, after the load check: the derived job's price
+    counts the other tests its dbt build runs, which only the component's
+    graph file records (#1887); with no load check, they are not read."""
 
     if schedule is None:
         return result
+    from .orchestration_jobs_plan import NOT_LOADED, price_jobs
+
+    reach = getattr(load_check, "reach", None) or NOT_LOADED
+    schedule.warnings.extend(price_jobs(engine, schedule.report, reach))
     result.orchestration = schedule.report
     result.warnings.extend(schedule.warnings)
     if result.plan_id and schedule.record is not None:
@@ -7288,6 +7313,16 @@ def _build_project(
             unpriced=unpriced.as_dict() if unpriced.codes else None,
             unpriced_codes=unpriced_codes or None,
         )
+    # Before any headroom is booked: a project whose statements the stop
+    # could not find is refused here.
+    deadline_hook = _deadline_hook(adapter, project, target)
+    watched = _watched_budget(connector, adapter, ceiling)
+    watched = _per_thread(watched, project, target)
+    if orchestrated is not None and watched.seconds is not None:
+        # A build through Dagster runs dbt under Dagster's own watchdog, which
+        # takes the budget's deadline and the warehouse stop the same way.
+        orchestrated.budget_seconds = watched.seconds
+        orchestrated.on_expire = deadline_hook
     try:
         summary, cost = run_build(
             checkout,
@@ -7315,9 +7350,14 @@ def _build_project(
             runner=_orchestrated_runner(
                 orchestrated, connector, paradigm, ceiling, project
             ),
+            budget_seconds=watched.seconds,
+            on_deadline=deadline_hook,
         )
         logged_id = summary.pop("logged_invocation_id", None)
         _restore_selection(summary, select, run_select)
+        # What dbt ran stays counted against the budget, so a verification
+        # phase after it sizes its statements from what is left (#1817).
+        watched = _spent_watched(adapter, watched, summary)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
         verify = verify and not _interrupted(orchestrated)
@@ -7349,7 +7389,53 @@ def _build_project(
             ],
         )
         raise
+    except DbtStoppedAtBudgetError as exc:
+        _release_watched(adapter, watched)
+        # A statement that ran on after the stop was billed too (#1817).
+        lingered = getattr(exc.stop, "lingered", 0.0) or 0.0
+        # Every thread may have run to the deadline, each billed for its own;
+        # and where a minimum per statement bills short nodes above their time
+        # (pulse), the nodes dbt reported finished, each raised to it, plus the
+        # one still running when it stopped.
+        floored = _billed_execution_seconds(
+            {"nodes": [{"execution_time": t} for t in exc.finished]}, adapter
+        )
+        ran = round(
+            max(
+                (exc.seconds + lingered) * watched.threads,
+                floored + exc.seconds + lingered,
+            ),
+            1,
+        )
+        stopped = (
+            exc.stop.describe()
+            if exc.stop is not None
+            else "nothing stopped dbt's statement on the warehouse"
+        )
+        with contextlib.suppress(Exception):
+            _settle_raised_build_spend(
+                engine,
+                checkout,
+                target,
+                paradigm=paradigm,
+                connector=connector,
+                store=store,
+                estimate=estimate,
+                adapter=adapter,
+                artifact_directory=artifacts_dir,
+                stopped_after=ran,
+            )
+        from ..guards.cost_guard import OverCeilingError
+
+        gate = command_args.cost_gate(adapter) if adapter is not None else None
+        raise OverCeilingError(
+            f"{exc} ({stopped}). It settled at {ran:g} seconds, what it ran; "
+            "models it finished are built. Narrow the build with --select, or "
+            "raise --budget",
+            cost=gate.cost() if gate is not None else None,
+        ) from None
     except Exception:
+        _release_watched(adapter, watched)
         with contextlib.suppress(Exception):
             _settle_raised_build_spend(
                 engine,
@@ -7363,6 +7449,7 @@ def _build_project(
                 artifact_directory=artifacts_dir,
             )
         raise
+    _release_watched(adapter, watched)
 
     # dbt ran its statements outside the adapter, so the uptime model is told
     # what they were before anything else runs on the warehouse: the
@@ -7466,6 +7553,157 @@ def _interrupted(orchestrated: Any) -> bool:
 
     run = getattr(orchestrated, "run", None)
     return bool(getattr(run, "interrupted", False))
+
+
+class WatchedBudget(NamedTuple):
+    """What dbt may run for on the wall clock, and the headroom booked for it."""
+
+    seconds: float | None
+    headroom: float = 0.0
+    #: dbt's threads, each held to ``seconds`` and each billed for its own
+    #: statement time.
+    threads: int = 1
+
+
+def _watched_budget(connector: str | None, adapter: Any, ceiling: Any) -> WatchedBudget:
+    """The wall-clock seconds dbt may run for, on a connector Dex holds dbt to
+    the budget itself (#1817); no seconds where a server-side cap carries it.
+
+    The gate caps by the booking as well as the ceiling, and a build books its
+    estimate alone, so the run first books headroom up to what is left of the
+    confirmed budget (largest first, as MotherDuck's own statements do), with
+    the cooldown the command owes after dbt held back, so the whole command
+    still fits. The caller gives the headroom back once dbt returns. The gate
+    refuses here, before dbt starts, where less than a second is left. With no
+    gate (pricing degraded before a connection opened) the ceiling itself."""
+
+    if connector not in _WATCHED_CONNECTORS:
+        return WatchedBudget(None)
+    gate = command_args.cost_gate(adapter) if adapter is not None else None
+    if gate is None:
+        return WatchedBudget(float(ceiling) if ceiling is not None else None)
+    uptime = getattr(adapter, "warehouse_uptime", None)
+    reserve = uptime.pending() if uptime is not None else 0.0
+    headroom = 0.0
+    bound = gate.effective_ceiling()
+    if bound is not None:
+        room = max(bound - reserve - gate.charged - gate.billed, 0.0)
+        for share in (1.0, 0.75, 0.5, 0.25):
+            if room * share >= 1 and gate.try_charge(room * share):
+                headroom = room * share
+                break
+    try:
+        cap = gate.statement_cap(
+            unit=_WATCHED_CONNECTORS[connector],
+            reserve=reserve,
+            reserve_in_booking=True,
+        )
+    except BaseException:
+        gate.release_charge(headroom)
+        raise
+    return WatchedBudget(float(cap) if cap is not None else None, headroom)
+
+
+def _per_thread(watched: WatchedBudget, project: Path, target: str) -> WatchedBudget:
+    """The wall-clock budget shared among dbt's threads (#1817). With
+    ``threads`` above one dbt runs nodes at once, each billed for its own
+    statement time, so the clock alone would let the summed bill exceed the
+    budget: each thread gets its share, and their sum stays inside it."""
+
+    if watched.seconds is None:
+        return watched
+    from ..connect import _profile_scalar
+    from .dev_target import target_output
+
+    raw = target_output(project, target).get("threads", 1)
+    try:
+        threads = max(int(str(_profile_scalar(raw, os.environ))), 1)
+    except (TypeError, ValueError):
+        # A count Dex cannot read: share the budget as dbt's largest common
+        # setting would, so an unread count never widens the cap.
+        threads = 8
+    if threads == 1:
+        return watched
+    return watched._replace(seconds=watched.seconds / threads, threads=threads)
+
+
+def _deadline_hook(
+    adapter: Any, project: Path, target: str
+) -> Callable[[], Any] | None:
+    """What stops dbt's statement on the warehouse when the watchdog stops dbt
+    at the budget (#1817), for an adapter that can: ending the dbt process
+    leaves a MotherDuck statement running until MotherDuck notices, billing it.
+    The statements are found by the profile and target dbt's query comment
+    names; the profile is ``dbt_project.yml``'s, defaulting to its name.
+
+    A project that changes dbt's query comment (``query-comment``: a comment
+    of its own, none, or appended) would hide its statements from that lookup,
+    so its build is refused before dbt starts rather than left uncapped on the
+    warehouse."""
+
+    from .dev_target import DevTargetError
+
+    stop = getattr(adapter, "stop_dbt_statements", None)
+    if stop is None:
+        return None
+    try:
+        raw = yaml.safe_load((project / "dbt_project.yml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if "query-comment" in raw and not _default_query_comment(raw["query-comment"]):
+        raise DevTargetError(
+            "dbt_project.yml sets query-comment, which changes the comment dbt "
+            "puts at the start of each statement. Dex finds a build's running "
+            "statements on MotherDuck by that comment, to stop them when the "
+            "confirmed budget runs out, so it cannot cap this build. Remove "
+            "query-comment, or keep only `append: false` and `job-label` under it"
+        )
+    profile = raw.get("profile") or raw.get("name")
+    if not isinstance(profile, str) or not profile:
+        return None
+    return lambda: stop(profile, target)
+
+
+def _default_query_comment(setting: Any) -> bool:
+    """Whether a ``query-comment`` setting keeps dbt's default comment at the
+    start of each statement, where the stop finds it (#1817)."""
+
+    if not isinstance(setting, dict):
+        return False
+    if set(setting) - {"append", "job-label", "job_label"}:
+        return False
+    return setting.get("append") in (None, False)
+
+
+def _spent_watched(
+    adapter: Any, watched: WatchedBudget, summary: dict
+) -> WatchedBudget:
+    """Keep what dbt billed of the headroom :func:`_watched_budget` booked
+    charged, and count it against every later statement's cap: dbt's spend is
+    ledgered outside the gate, so without this a ``--verify`` phase would size
+    its statements from the whole confirmed budget again. Returns the headroom
+    still to give back."""
+
+    if watched.seconds is None or adapter is None:
+        return watched
+    gate = command_args.cost_gate(adapter)
+    if gate is None:
+        return watched
+    spent = _billed_execution_seconds(summary, adapter)
+    gate.account_external(spent)
+    return watched._replace(headroom=max(watched.headroom - spent, 0.0))
+
+
+def _release_watched(adapter: Any, watched: WatchedBudget) -> None:
+    """Give back the headroom :func:`_watched_budget` booked, once dbt has
+    returned: what the build billed is settled from what it ran, and a
+    ``--verify`` phase after it charges against the budget left."""
+
+    gate = command_args.cost_gate(adapter) if adapter is not None else None
+    if gate is not None and watched.headroom:
+        gate.release_charge(watched.headroom)
 
 
 def _orchestrated_runner(
@@ -7953,6 +8191,23 @@ def _execution_seconds(summary: dict | None) -> float:
     )
 
 
+def _billed_execution_seconds(summary: dict | None, adapter: Any) -> float:
+    """What the nodes' statement time bills, where the connector bills a
+    minimum per statement (MotherDuck's pulse: one CU-second, #1817): each node
+    that ran raised to it. One node can run more than one statement, so this
+    is a floor of what the warehouse billed, never above it. Elsewhere the
+    statement time as dbt reports it."""
+
+    bill = getattr(type(adapter), "billed_statement_seconds", None)
+    if not callable(bill):
+        return _execution_seconds(summary)
+    times = (
+        float(node.get("execution_time") or 0)
+        for node in (summary or {}).get("nodes", [])
+    )
+    return sum(bill(adapter, seconds) for seconds in times if seconds > 0)
+
+
 def _record_build_spend(
     store: Store,
     connector: str,
@@ -8164,7 +8419,7 @@ def _settle_dbt_spend(
         # time, which is not what every one of these warehouses bills: Snowflake
         # bills uptime, and its adapter's model supplies the rest as
         # `uptime_seconds`.
-        seconds = _execution_seconds(summary) + uptime_seconds
+        seconds = _billed_execution_seconds(summary, adapter) + uptime_seconds
         spend = _record_build_spend(
             store,
             connector,
@@ -8217,8 +8472,14 @@ def _settle_raised_build_spend(
     estimate: float | None,
     adapter=None,
     artifact_directory: Path | None = None,
+    stopped_after: float | None = None,
 ) -> None:
     """Settle spend and warehouse uptime when a billed dbt run raises.
+
+    ``stopped_after`` is set when Dex stopped dbt at the budget (#1817): dbt
+    wrote no artifact, and it ran on the warehouse for that long on the wall
+    clock, so the run settles at it, a figure that errs high rather than the
+    unknown an absent artifact would otherwise give.
 
     When dbt dies mid-run (for instance on a subprocess timeout), any statements
     it executed before dying ran outside the adapter and their execution time is
@@ -8257,6 +8518,28 @@ def _settle_raised_build_spend(
     if forget is not None:
         with contextlib.suppress(Exception):
             forget()
+
+    if stopped_after is not None:
+        if uptime is not None:
+            with contextlib.suppress(Exception):
+                uptime.observe(stopped_after)
+            with contextlib.suppress(Exception):
+                uptime.settle()
+        if gate is not None:
+            gate.settle()
+        stopped_spend = _record_build_spend(
+            store,
+            connector,
+            billed=float(stopped_after),
+            paradigm=paradigm,
+            estimate=estimate,
+            gate_billed=gate.billed if gate is not None else 0.0,
+            command="transform build",
+            reservation_id=gate.reservation_id if gate is not None else None,
+        )
+        if engine is not None:
+            engine._last_spend = stopped_spend
+        return
 
     if summary and summary.get("nodes"):
         exec_seconds = _execution_seconds(summary)

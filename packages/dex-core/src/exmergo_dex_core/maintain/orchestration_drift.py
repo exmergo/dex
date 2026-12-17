@@ -257,7 +257,9 @@ def _deadlines(engine: DexEngine) -> tuple[list[DriftFinding], list[str], list[A
     from ..orchestration_schedule import SCHEDULE_FILE
 
     path = f"{orchestration.path.rstrip('/')}/{SCHEDULE_FILE}"
-    read = read_dagster_runs(orchestration.instance, runs=DEADLINE_RUNS)
+    read = read_dagster_runs(
+        orchestration.instance, runs=DEADLINE_RUNS, include_checks=False
+    )
     if read.reason_code == UNCONFIGURED:
         return (
             [],

@@ -16,7 +16,7 @@ How it reads:
   (``runIdsOrError``). They name only a run's id, status, start and end times,
   the asset keys it selected, the checks it planned or evaluated
   (``Run.assetChecks``: an asset key and a check name each), each check
-  execution's run id and status, and the two tag keys' values
+  execution's run id, status and evaluation success, and the two tag keys' values
   (:data:`FIELD_ALLOWLIST`). Never an event message, error or stack text, run
   config or any other tag. :func:`check_query` holds
   every query to the allowlist before it is sent, and refuses anything but one
@@ -196,6 +196,8 @@ FIELD_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset(
         ("assetCheckExecutions",),
         ("assetCheckExecutions", "runId"),
         ("assetCheckExecutions", "status"),
+        ("assetCheckExecutions", "evaluation"),
+        ("assetCheckExecutions", "evaluation", "success"),
         ("runTagsOrError",),
         ("runTagsOrError", "__typename"),
         ("runTagsOrError", "tags"),
@@ -240,7 +242,7 @@ def checks_query(count: int) -> str:
     )
     fields = "\n".join(
         f"  e{i}: assetCheckExecutions(assetKey: $k{i}, checkName: $c{i}, "
-        "limit: $limit) { runId status }"
+        "limit: $limit) { runId status evaluation { success } }"
         for i in range(count)
     )
     return f"query DexDagsterChecks({variables}, $limit: Int!) {{\n{fields}\n}}\n"
@@ -512,6 +514,7 @@ class CheckOutcome:
     check: str
     status: str | None
     read: bool = True
+    success: bool | None = None  # Only an evaluation measures an outcome.
 
     def to_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -760,12 +763,12 @@ _Check = tuple[tuple[str, ...], str]
 
 def _read_checks(
     session: _Session, checks: Sequence[_Check], window: set[str], limit: int
-) -> dict[tuple[str, _Check], str]:
+) -> dict[tuple[str, _Check], tuple[str, bool | None]]:
     """The status each check's newest executions give it in each run of the
     window. Where one run holds several executions of a check (partitions),
     the first returned, which is the newest, is kept."""
 
-    found: dict[tuple[str, _Check], str] = {}
+    found: dict[tuple[str, _Check], tuple[str, bool | None]] = {}
     for start in range(0, len(checks), CHECKS_PER_REQUEST):
         batch = checks[start : start + CHECKS_PER_REQUEST]
         variables: dict[str, Any] = {"limit": limit}
@@ -784,8 +787,19 @@ def _read_checks(
                 status = execution.get("status")
                 if status not in CHECK_STATUSES:
                     raise _Unread(SCHEMA_UNRECOGNISED)
+                if "evaluation" not in execution:
+                    raise _Unread(SCHEMA_UNRECOGNISED)
+                evaluation = execution["evaluation"]
+                if evaluation is not None and (
+                    not isinstance(evaluation, dict)
+                    or type(evaluation.get("success")) is not bool
+                ):
+                    raise _Unread(SCHEMA_UNRECOGNISED)
                 if run_id in window:
-                    found.setdefault((run_id, check), status)
+                    found.setdefault(
+                        (run_id, check),
+                        (status, None if evaluation is None else evaluation["success"]),
+                    )
     return found
 
 
@@ -870,12 +884,14 @@ def read_dagster_runs(
     instance: OrchestrationInstance,
     *,
     runs: int = DEFAULT_RUNS,
+    include_checks: bool = True,
     transport: Transport | None = None,
     environ: Mapping[str, str] | None = None,
     timeout: float = TIMEOUT_SECONDS,
 ) -> DagsterRead:
     """Read the newest ``runs`` runs of the instance ``orchestration.instance``
-    names, and the checks they selected.
+    names, and the checks they selected. Deadline monitoring sets
+    ``include_checks=False`` to read run timings without check executions.
 
     ``runs`` past :data:`MAX_RUNS` is cut to it and the cut counted. Each run's
     commit is read from :data:`COMMIT_TAG_KEYS` alone. ``environ`` is
@@ -912,7 +928,7 @@ def read_dagster_runs(
     try:
         raw = _read_runs(session, bound)
         selected: list[_Check] = sorted({check for run in raw for check in run.checks})
-        asked = selected[:MAX_CHECKS]
+        asked = selected[:MAX_CHECKS] if include_checks else []
         statuses = (
             _read_checks(session, asked, {run.run_id for run in raw}, len(raw))
             if asked
@@ -952,7 +968,8 @@ def read_dagster_runs(
                 CheckOutcome(
                     asset_key=_asset_key(check[0]),
                     check=check[1],
-                    status=statuses.get((run.run_id, check)),
+                    status=statuses.get((run.run_id, check), (None, None))[0],
+                    success=statuses.get((run.run_id, check), (None, None))[1],
                     read=check in asked_set,
                 )
                 for check in run.checks

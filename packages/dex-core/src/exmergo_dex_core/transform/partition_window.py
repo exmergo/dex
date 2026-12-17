@@ -30,12 +30,16 @@ same file with LF are one program.
 Where the rewrite cannot be made (no one flat branch, no single watermark
 comparison in it, a watermark on another column than the partitions'), the
 ``partitions`` declaration is refused, naming why. A model whose SQL already
-reads both vars is accepted as written.
+reads both vars is accepted as written, held to the same replay rule below and
+refused where it reads them only outside its ``{% if is_incremental() %}``
+branch, whose incremental run then keeps its own filter (:func:`branch_refusal`,
+#1904).
 
 The window selects its whole range on every run, so a re-run partition loads it
-again. The rewrite is refused where that run would add the rows twice
-(:func:`replay_refusal`): an effective ``incremental_strategy`` of ``append``,
-or ``merge`` or ``delete+insert`` with no ``unique_key``.
+again. The rewrite, and a model accepted as written, is refused where that run
+would add the rows twice (:func:`replay_refusal`): an effective
+``incremental_strategy`` of ``append``, or ``merge`` or ``delete+insert`` with
+no ``unique_key``.
 """
 
 from __future__ import annotations
@@ -60,6 +64,7 @@ __all__ = [
     "Block",
     "Nested",
     "apply",
+    "branch_refusal",
     "check_rewrite",
     "flat_block",
     "nested_shape",
@@ -67,6 +72,7 @@ __all__ = [
     "reads_window_vars",
     "replay_refusal",
     "rewrite",
+    "window_arm_refusal",
 ]
 
 
@@ -649,6 +655,111 @@ def _window_parses(rewritten: str) -> str | None:
     return None
 
 
+#: Stand-ins for the two vars when the window arm is rendered to be read: no
+#: model compares its clock with these dates for any other reason.
+_MIN_MARK = "1001-01-01"
+_MAX_MARK = "9009-09-09"
+
+
+def window_arm_refusal(
+    rewritten: str, column: str, bound_column: str | None = None
+) -> str | None:
+    """Why the window arm of the nested shape does not select the half-open
+    window on ``column``, or ``None`` (#1905).
+
+    The arm is rendered with stand-in dates and read: its WHERE has to AND
+    ``column >= min_date`` and ``column < max_date`` (either side of the
+    operator, the column or the date under a cast), each a top-level
+    conjunct of one WHERE that filters the model's rows (not one inside a
+    subquery a predicate reads), each bound the date itself, so ``where
+    1=1``, a closed ``<=``, a shifted bound or a window on another column is
+    refused. ``bound_column`` is the input column the model outputs
+    ``column`` from (``raw_ts as loaded_at``), where the window is written.
+    Other predicates beside the window stay valid."""
+
+    import sqlglot
+    from sqlglot import exp
+
+    from .row_attribution import naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants
+
+    variants = _incremental_variants(rewritten)
+    if variants is None or variants.window is None:
+        return "leaves a window arm the unit test scaffold cannot read"
+    try:
+        rendered = render_model_sql(
+            variants.window,
+            naming_resolver,
+            {"min_date": _MIN_MARK, "max_date": _MAX_MARK},
+        )
+        parsed = sqlglot.parse_one(rendered, read="duckdb")
+    except Exception as exc:  # a render refusal or a parse error, named below
+        return f"leaves a window arm that does not parse ({type(exc).__name__})"
+
+    target = _unquote(bound_column or column).lower()
+
+    def is_column(node: Any) -> bool:
+        node = _unwrap(node)
+        return isinstance(node, exp.Column) and node.name.lower() == target
+
+    def is_mark(node: Any, mark: str) -> bool:
+        node = _unwrap(node)
+        return isinstance(node, exp.Literal) and node.is_string and node.this == mark
+
+    def filters_rows(where: Any) -> bool:
+        # A WHERE in a subquery a predicate reads (EXISTS, IN, a scalar)
+        # filters that subquery's rows, not the model's.
+        node = where.parent
+        while node is not None:
+            if isinstance(node, (exp.Exists, exp.In, exp.Any, exp.All)):
+                return False
+            if isinstance(node, exp.Subquery) and not isinstance(
+                node.parent, (exp.From, exp.Join)
+            ):
+                return False
+            node = node.parent
+        return True
+
+    def top_level(predicate: Any, where: Any) -> bool:
+        node = predicate.parent
+        while node is not None and node is not where:
+            if not isinstance(node, (exp.And, exp.Paren)):
+                return False
+            node = node.parent
+        return node is where
+
+    for where in parsed.find_all(exp.Where):
+        if not filters_rows(where):
+            continue
+        lower = upper = False
+        for predicate in where.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE):
+            if not top_level(predicate, where):
+                continue
+            left, right = predicate.this, predicate.expression
+            if isinstance(predicate, (exp.GT, exp.LT)) and is_column(right):
+                # ``max_date > col`` reads as ``col < max_date``.
+                left, right = right, left
+                kind = exp.LT if isinstance(predicate, exp.GT) else exp.GT
+            elif isinstance(predicate, (exp.GTE, exp.LTE)) and is_column(right):
+                left, right = right, left
+                kind = exp.GTE if isinstance(predicate, exp.LTE) else exp.LTE
+            else:
+                kind = type(predicate)
+            if not is_column(left):
+                continue
+            if kind is exp.GTE and is_mark(right, _MIN_MARK):
+                lower = True
+            elif kind is exp.LT and is_mark(right, _MAX_MARK):
+                upper = True
+        if lower and upper:
+            return None
+    return (
+        "has a window arm that does not select the half-open window on "
+        f"{column}: its WHERE has to AND `{column} >= var('min_date')` and "
+        f"`{column} < var('max_date')`, each a condition of its own"
+    )
+
+
 def rewrite(sql: str, model: str, column: str) -> str:
     """``sql`` with the window written into its one branch, on the declared
     time ``column``; refused, naming the model and why, where it cannot be."""
@@ -746,7 +857,11 @@ def _another_relation(sql: str, column: str, comparison: Any) -> str | None:
     """Why the watermark's column and the partition column may be read from
     two relations, or ``None`` where they are one.
 
-    Each is traced to the model input it reads, as the unit test scaffold
+    Each is followed in its own SQL scope first (:func:`_traced_clocks`):
+    the partition column along its whole projection path, CTEs and ``*``
+    modifiers included, and the watermark's in the SELECT that compares it; a
+    path that computes the clock is refused (#1906). Where that cannot run,
+    each is traced to the model input it reads, as the unit test scaffold
     traces columns (through CTEs and subqueries): the partition column from
     the full build's output, the watermark's from the incremental program,
     where one input alone reads a column of that name. Where the trace cannot
@@ -765,6 +880,30 @@ def _another_relation(sql: str, column: str, comparison: Any) -> str | None:
         _parse_model,
         _resolve_reads,
     )
+
+    # Each column followed in its own scope, through CTEs, subqueries, casts
+    # and `*` modifiers (#1906): where that trace runs, it decides.
+    clock, watermark = _traced_clocks(sql, column)
+    if clock == ("computed",):
+        return (
+            f"cuts its partitions on '{column}', which it computes on its way to "
+            "the output (in a CTE, a subquery or a `*` modifier), so the window "
+            "would filter another clock than the partitions are cut on; output "
+            "the time column as an input column, as it is or cast, in every scope"
+        )
+    if clock is not None and watermark is not None:
+        if clock == watermark:
+            return None
+        where = (
+            f"from {watermark[1]}.{watermark[2]}"
+            if watermark[0] == "input"
+            else "computed in its own scope"
+        )
+        return (
+            f"compares `{comparison.column}` ({where}) with its watermark, and "
+            f"outputs '{column}' from {clock[1]}.{clock[2]}; the window would "
+            "cut another relation's clock than the partitions"
+        )
 
     variants = _incremental_variants(sql)
     inputs = {i.name.lower(): i for i in _find_inputs(sql)}
@@ -828,6 +967,243 @@ def _another_relation(sql: str, column: str, comparison: Any) -> str | None:
             "output from; qualify both with one table"
         )
     return None
+
+
+# --- following a column through every scope (#1906) --------------------------------
+
+#: A traced column: ``("input", relation, column)`` where it passes an input's
+#: column through (renamed or cast at most), ``("computed",)`` where a scope on
+#: its path computes it or drops it, ``None`` where the trace cannot say.
+_Origin = tuple[str, ...] | None
+
+
+def _unwrap(node: Any) -> Any:
+    from sqlglot import exp
+
+    while isinstance(node, (exp.Cast, exp.TryCast, exp.Paren)):
+        node = node.this
+    return node
+
+
+def _scope_sources(select: Any, env: dict[str, Any]) -> tuple[dict, dict] | None:
+    """The CTEs a SELECT sees and the sources it reads, by alias: a CTE or a
+    subquery as ``(query, env, column list)``, an input as its table name.
+    ``None`` where a source has no name to read it by."""
+
+    from sqlglot import exp
+
+    from .test_scaffold import _from_and_join_nodes
+
+    def renamed(node: Any) -> tuple[str, ...]:
+        # ``with fresh(a, b) as (...)``: the outputs named by position.
+        alias = node.args.get("alias")
+        columns = alias.columns if isinstance(alias, exp.TableAlias) else []
+        return tuple(c.name.lower() for c in columns)
+
+    local = dict(env)
+    for cte in select.ctes:
+        local[cte.alias_or_name.lower()] = (cte.this, dict(local), renamed(cte))
+    sources: dict[str, Any] = {}
+    for node in _from_and_join_nodes(select):
+        alias = (node.alias_or_name or "").lower()
+        if not alias:
+            return None
+        if isinstance(node, exp.Table):
+            parts = [node.catalog, node.db, node.name]
+            name = ".".join(p.lower() for p in parts if p)
+            # Only an unqualified name can be a CTE (a quoted one may hold a
+            # dot); a qualified one is the relation its whole name gives.
+            qualified = bool(node.catalog or node.db)
+            sources[alias] = name if qualified else local.get(name, name)
+            if renamed(node):
+                return None
+        elif isinstance(node, exp.Subquery):
+            sources[alias] = (node.this, local, renamed(node))
+        else:
+            return None
+    return local, sources
+
+
+def _from_source(source: Any, name: str) -> _Origin:
+    if isinstance(source, str):
+        return ("input", source, name.lower())
+    query, env, renamed = source
+    if not renamed:
+        return _output_origin(query, env, name)
+    if name.lower() in renamed:
+        return _output_origin(query, env, name, renamed.index(name.lower()))
+    # A partial list renames a prefix; the outputs after it keep their names.
+    return _output_origin(query, env, name, after=len(renamed))
+
+
+def _column_origin(column: Any, sources: dict[str, Any]) -> _Origin:
+    """Where a column a SELECT reads comes from, in that SELECT's scope."""
+
+    qualifier = (column.table or "").lower()
+    if qualifier:
+        source = sources.get(qualifier)
+    elif len(sources) == 1:
+        (source,) = sources.values()
+    else:
+        return None  # unqualified across joined sources: the SQL decides
+    return None if source is None else _from_source(source, column.name)
+
+
+def _output_origin(
+    query: Any,
+    env: dict[str, Any],
+    name: str,
+    position: int | None = None,
+    *,
+    after: int | None = None,
+) -> _Origin:
+    """Where the output column ``name`` of ``query`` comes from: its own
+    projection of that name (a column, renamed or cast, traced on; anything
+    else computed), else the one ``*`` that passes it, its ``REPLACE``,
+    ``RENAME`` and ``EXCLUDE`` read. With a ``position`` (a column list on
+    the CTE or subquery names its outputs), the projection at that place;
+    with ``after`` (a list naming only the first outputs), the projection of
+    that name among the rest, never one the list renamed."""
+
+    from sqlglot import exp
+
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return None  # a set operation: each branch decides
+    scope = _scope_sources(query, env)
+    if scope is None:
+        return None
+    _local, sources = scope
+    target = name.lower()
+    if position is not None or after is not None:
+        projections = query.expressions
+        if any(
+            isinstance(p, exp.Star)
+            or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+            for p in projections
+        ):
+            return None  # a ``*`` leaves the positions to the warehouse
+        if position is None:
+            named = [
+                p
+                for p in projections[after:]
+                if (p.alias_or_name or "").lower() == target
+            ]
+            if len(named) != 1:
+                return ("computed",) if not named else None
+            projection = named[0]
+        elif position >= len(projections):
+            return None
+        else:
+            projection = projections[position]
+        inner = _unwrap(
+            projection.this if isinstance(projection, exp.Alias) else projection
+        )
+        if not isinstance(inner, exp.Column):
+            return ("computed",)
+        return _column_origin(inner, sources)
+    stars: list[Any] = []
+    for projection in query.expressions:
+        star = projection if isinstance(projection, exp.Star) else None
+        if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
+            star = projection
+        if star is not None:
+            stars.append(star)
+            continue
+        if (projection.alias_or_name or "").lower() != target:
+            continue
+        inner = _unwrap(
+            projection.this if isinstance(projection, exp.Alias) else projection
+        )
+        if not isinstance(inner, exp.Column):
+            return ("computed",)
+        return _column_origin(inner, sources)
+    passing: list[Any] = []
+    for star in stars:
+        modifiers = star.this if isinstance(star, exp.Column) else star
+        if not _star_keeps(modifiers, target):
+            excluded = modifiers.args.get("except_") or modifiers.args.get("except")
+            if any(
+                (getattr(e, "name", "") or "").lower() == target for e in excluded or []
+            ):
+                continue  # excluded: this star does not output it
+            return ("computed",)  # replaced or renamed onto the clock
+        qualifier = (star.table or "").lower() if isinstance(star, exp.Column) else ""
+        over = [sources[qualifier]] if qualifier in sources else list(sources.values())
+        if qualifier and qualifier not in sources:
+            return None
+        if len(over) != 1:
+            return None  # which of the joined sources holds it is the warehouse's
+        passing.append(over[0])
+    if len(passing) == 1:
+        # Traced only once one star alone passes it, so stars over a source
+        # joined to itself are not each followed down.
+        return _from_source(passing[0], target)
+    # Not output at all (no projection, every star excluding it) is a clock
+    # the partitions cannot be cut on; two stars passing it is ambiguous.
+    return ("computed",) if not passing else None
+
+
+def _watermark_origin(parsed: Any) -> _Origin:
+    """Where the incremental program's one watermark comparison reads its
+    column from, resolved in the SELECT that compares it."""
+
+    from sqlglot import exp
+
+    from .test_scaffold import _OPERATORS, _from_and_join_nodes, _is_this
+
+    found: list[_Origin] = []
+
+    def walk(query: Any, env: dict[str, Any]) -> None:
+        while isinstance(query, exp.Subquery):
+            query = query.this
+        if not isinstance(query, exp.Select):
+            return
+        scope = _scope_sources(query, env)
+        if scope is None:
+            return
+        local, sources = scope
+        for cte in query.ctes:
+            walk(cte.this, local[cte.alias_or_name.lower()][1])
+        for node in _from_and_join_nodes(query):
+            if isinstance(node, exp.Subquery):
+                walk(node.this, local)
+        where = query.args.get("where")
+        if where is None:
+            return
+        for predicate in where.find_all(*_OPERATORS):
+            if predicate.find_ancestor(exp.Select) is not query:
+                continue
+            for column, bound in (
+                (predicate.this, predicate.expression),
+                (predicate.expression, predicate.this),
+            ):
+                column = _unwrap(column)
+                if isinstance(column, exp.Column) and any(
+                    _is_this(t) for t in bound.find_all(exp.Table)
+                ):
+                    found.append(_column_origin(column, sources))
+
+    walk(parsed, {})
+    return found[0] if len(found) == 1 else None
+
+
+def _traced_clocks(sql: str, column: str) -> tuple[_Origin, _Origin]:
+    """The partition column's origin in the full build and the watermark's in
+    the incremental program, each ``None`` where it cannot be traced."""
+
+    from .test_scaffold import _incremental_variants, _parse_model
+
+    variants = _incremental_variants(sql)
+    if variants is None:
+        return None, None
+    try:
+        output = _output_origin(_parse_model("model", variants.full), {}, column)
+        watermark = _watermark_origin(_parse_model("model", variants.incremental))
+    except Exception:  # unreadable statically: the caller's fallback decides
+        return None, None
+    return output, watermark
 
 
 def _joins(sql: str) -> bool:
@@ -1189,6 +1565,78 @@ def replay_refusal(
     return None, None
 
 
+def _incremental_bodies(sql: str) -> tuple[list[tuple[int, int]], bool]:
+    """The spans of every plain ``{% if is_incremental() %}`` branch's own
+    body (up to its ``elif``, ``else`` or ``endif``, nested blocks included),
+    and whether ``is_incremental()`` is tested in any other condition, which
+    leaves the incremental program unread here."""
+
+    regions, _text = jinja_regions(sql)
+    spans: list[tuple[int, int]] = []
+    other = False
+    # One entry per open ``if``: the start of a plain branch's body, or None.
+    stack: list[int | None] = []
+    for region in regions:
+        if region.kind != "statement":
+            continue
+        word = _word(region.body)
+        head = word.split(" ")[0]
+        if head == "if":
+            plain = bool(_IF_INCREMENTAL.fullmatch(word))
+            other = other or (not plain and "is_incremental" in word)
+            stack.append(region.end if plain else None)
+        elif head in ("elif", "else", "endif") and stack:
+            start = stack[-1]
+            if start is not None:
+                spans.append((start, region.start))
+            if head == "elif":
+                other = other or "is_incremental" in word
+            if head == "endif":
+                stack.pop()
+            else:
+                stack[-1] = None
+        elif "is_incremental" in word:
+            other = True
+    return spans, other
+
+
+def branch_refusal(sql: str, model: str) -> tuple[str | None, str | None]:
+    """``(refusal, note)`` for a model that reads both window vars itself:
+    refused where every read sits outside its ``{% if is_incremental() %}``
+    branch, so the incremental run keeps the branch's own filter and a
+    backfill of an old window skips that window's rows (#1904). A model with
+    no such branch reads the vars on every run; one testing
+    ``is_incremental()`` in another condition is a note."""
+
+    spans, other = _incremental_bodies(sql)
+    if not spans:
+        if other:
+            return None, (
+                f"'{model}' tests is_incremental() in a condition other than a "
+                "plain `{% if is_incremental() %}`, so whether its incremental "
+                "run reads var('min_date') and var('max_date') was not checked"
+            )
+        return None, None
+    regions, _text = jinja_regions(sql)
+    inside = any(
+        call.callee == "var" and call.args and call.args[0] in WINDOW_VARS
+        for region in regions
+        if any(lo <= region.start < hi for lo, hi in spans)
+        for call in region.calls
+    )
+    if inside:
+        return None, None
+    return (
+        f"'{model}' declares partitions and reads var('min_date') and "
+        "var('max_date') only outside its `{% if is_incremental() %}` branch, so "
+        "its incremental run keeps the branch's own filter and a backfill of an "
+        "old window skips that window's rows. Read both vars inside the branch "
+        "(the window as `>= min_date` and `< max_date` on the partitions' "
+        "column), or remove them and let the plan that declares partitions "
+        "write the window"
+    ), None
+
+
 # --- the plan's pass ----------------------------------------------------------------
 
 
@@ -1257,7 +1705,18 @@ def apply(
             continue
         reads = reads_window_vars(sql)
         if reads == set(WINDOW_VARS):
-            continue  # accepted as written; an agent's rewrite is checked below
+            # Accepted as written (an agent's rewrite is checked below), and
+            # held to the rules the rewrite is: the vars govern the incremental
+            # run, and a re-run window replaces its rows (#1904).
+            for refusal, note in (
+                branch_refusal(sql, label),
+                replay_refusal(files, path, label, dialect),
+            ):
+                if refusal is not None:
+                    raise DeclarationError(refusal)
+                if note is not None:
+                    notes.append(note)
+            continue
         if reads:
             (one,) = reads
             notes.append(
@@ -1309,19 +1768,42 @@ def _check_agent_rewrite(
     notes: list[str],
 ) -> None:
     """Refuse a model edit that writes the window into a partitioned model's
-    branch, where its fallback or its full build is not the file on disk's."""
+    branch, or edits a branch that already carries it (#1905), where its
+    fallback or its full build is not the file on disk's, or its window arm
+    does not select the half-open window on the partitions' column."""
 
     before = original.get(edit.path)
     after = edit.new_content or ""
-    if before is None or reads_window_vars(before) == set(WINDOW_VARS):
+    if before is None or reads_window_vars(after) != set(WINDOW_VARS):
         return
-    if reads_window_vars(after) != set(WINDOW_VARS):
-        return
+    windowed = reads_window_vars(before) == set(WINDOW_VARS)
+    shape = nested_shape(before) if windowed else None
+    if windowed and shape is None:
+        return  # a window the model wrote for itself, held by #1904's rules
     model = _model_of(edit.path, files)
     if not _partitioned(files, model):
         return
-    reason = check_rewrite(before, after)
+    if shape is not None:
+        # The branch as it read before the window: the fallback arm in its
+        # place, every byte of the full build kept.
+        before = before[: shape.open[1]] + (
+            before[shape.fallback[0] : shape.fallback[1]] + before[shape.trail[1] :]
+        )
+    column = _window_column(files, model)
+    reason = check_rewrite(before, after) or (
+        window_arm_refusal(after, column, _passed_through(before, column))
+        if column is not None
+        else None
+    )
     if reason is not None:
+        if shape is not None:
+            raise DeclarationError(
+                f"'{model}' declares partitions, and this plan's edit to "
+                f"{edit.path} changes its windowed incremental branch, but the "
+                f"result {reason}. Change only the window arm, or write the model "
+                "without the window and declare partitions again in the same "
+                "plan, which writes it"
+            )
         raise DeclarationError(
             f"'{model}' declares partitions, and this plan's edit to {edit.path} "
             "rewrites its incremental branch for the window, but the rewrite "
@@ -1335,6 +1817,28 @@ def _check_agent_rewrite(
         raise DeclarationError(refusal)
     if note is not None:
         notes.append(note)
+
+
+def _window_column(files: Mapping[str, str], model: str) -> str | None:
+    """The column the model's partitions are cut on, as its YAML leaves it:
+    the ``partitions.column`` named, else its one ``role: time`` column."""
+
+    from .. import model_versions as mv
+    from .drafting import read_declared
+
+    declared = read_declared(files, model)
+    partitions = declared.get("partitions")
+    base, version = mv.split_label(model)
+    if partitions is None and version is not None:
+        partitions = read_declared(files, base).get("partitions")
+    if isinstance(partitions, dict) and isinstance(partitions.get("column"), str):
+        return str(partitions["column"])
+    times = [
+        name
+        for name, column in (declared.get("columns") or {}).items()
+        if isinstance(column, dict) and column.get("role") == "time"
+    ]
+    return times[0] if len(times) == 1 else None
 
 
 def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:

@@ -20,17 +20,19 @@ The cooldown a wall-clock instance bills after a command's last statement
 belongs to the command, not to a statement: :class:`_InstanceUptime` quotes it
 once in the handshake and settles it as a ledger line of its own.
 
-dbt never builds here. Builds run on the local mirror ``dex mirror`` writes
-(``connect.mirror_view``), so this adapter has no dev target to read.
+dbt builds on MotherDuck itself, into ``motherduck.dev`` (#1816), so a read
+of the dev target comes through this adapter like any other read.
 
-The token is never handled here beyond the presence check in ``connect.py``:
-the extension reads it from the environment itself. A connection error is
-rebuilt from the database name and a stable reason, because the extension's
-own text can quote a local path under ``$HOME``.
+The token is found by ``motherduck_token.discover`` (#1818). One from the
+environment is left to the extension, which reads it there itself; one found
+in a dbt profile is handed to the connection's config, and to nothing else.
+A connection error is rebuilt from the database name and a stable reason,
+because the extension's own text can quote a local path under ``$HOME``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import threading
 import time
@@ -50,6 +52,7 @@ from .base import (
     QueryResult,
     ValueDomainSample,
     affordable_combinations,
+    dev_target_entries,
     is_blob_type,
     json_safe,
 )
@@ -73,6 +76,44 @@ _UNIT = "compute-second"
 #: what the statement ran for, and the rest is released.
 _STATEMENT_HEADROOM = 4.0
 _HEADROOM_STEPS = (_STATEMENT_HEADROOM, 3.0, 2.0, 1.5)
+
+
+@dataclasses.dataclass(frozen=True)
+class DbtStop:
+    """What interrupting a dbt run's statements on MotherDuck did (#1817)."""
+
+    found: int
+    interrupted: int
+    lingered: float
+    still_running: int = 0
+    error: str | None = None
+
+    @property
+    def confirmed(self) -> bool:
+        """Every statement found was stopped before the polling gave up."""
+
+        return self.error is None and self.still_running == 0
+
+    def describe(self) -> str:
+        if self.error is not None:
+            return (
+                "Dex could not list dbt's statements on MotherDuck "
+                f"({self.error}), so one may run on until MotherDuck notices the "
+                "disconnect, about twenty seconds when checked live"
+            )
+        if not self.found:
+            return "no dbt statement was running on MotherDuck when Dex stopped dbt"
+        if self.still_running:
+            return (
+                f"Dex interrupted dbt's statement on MotherDuck, and "
+                f"{self.still_running} was still running {self.lingered:.0f}s "
+                "later, so it may still be billing"
+            )
+        return (
+            f"Dex interrupted dbt's statement on MotherDuck "
+            "(md_interrupt_server_connection) before stopping dbt, and it was "
+            f"gone {self.lingered:.1f}s later"
+        )
 
 
 class _InstanceUptime:
@@ -187,8 +228,12 @@ class MotherDuckAdapter(DuckDBAdapter):
         mirror_path: Path | None = None,
         mirror_refreshed_at: str | None = None,
         scope_origin: Any = None,
+        token: Any = None,
     ) -> None:
         self.target = target
+        #: The discovered token (``motherduck_token.MotherDuckToken``), whose
+        #: value never reaches a rendering.
+        self._token = token
         self.cost_gate = cost_gate
         self.scope_origin = scope_origin
         self._connect_fn = connect or _default_connect
@@ -201,6 +246,7 @@ class MotherDuckAdapter(DuckDBAdapter):
         self._precharged = False
         self._uptime: _InstanceUptime | None = None
         self._uptime_gate: Any = None
+        self._dev_target: tuple[str, ...] | None = None
         super().__init__(
             pricing.connection_string(target.database, running_version() or "unknown"),
             memory_limit=target.memory_limit,
@@ -210,11 +256,15 @@ class MotherDuckAdapter(DuckDBAdapter):
     # --- connection --------------------------------------------------------
 
     def _connect(self):
+        config: dict[str, Any] = {
+            "memory_limit": self._memory_limit,
+            "threads": self._threads,
+        }
+        token = self._token
+        if token is not None and token.source != "environment":
+            config["motherduck_token"] = token.value
         try:
-            return self._connect_fn(
-                self.path,
-                config={"memory_limit": self._memory_limit, "threads": self._threads},
-            )
+            return self._connect_fn(self.path, config=config)
         except Exception as exc:
             raise MotherDuckConnectionError(
                 f"could not open MotherDuck database '{self.target.database}' "
@@ -655,7 +705,29 @@ class MotherDuckAdapter(DuckDBAdapter):
     # --- scope -------------------------------------------------------------
 
     def _schemas(self) -> list[str]:
-        return list(self.target.schemas)
+        """The committed schemas, plus the dev schema while a command reads it.
+        An empty allowlist reads every schema, the dev one included."""
+
+        committed = list(self.target.schemas)
+        if not committed or not self._dev_target:
+            return committed
+        known = {schema.lower() for schema in committed}
+        return [*committed, *(d for d in self._dev_target if d not in known)]
+
+    def read_dev_target(self, scope: str | Sequence[str] | None) -> None:
+        """Also read ``motherduck.dev``, the schema dbt builds into (#1816),
+        or stop reading it with ``None``.
+
+        Kept apart from ``target.schemas`` because it is not a source the user
+        committed: it is dex reading its own output for one command, and it may
+        not exist yet, which reads as empty. A change forgets what was listed,
+        since the scope that produced it has changed.
+        """
+
+        entries = dev_target_entries(scope, str.lower)
+        if entries != self._dev_target:
+            self._dev_target = entries
+            self._objects.clear()
 
     def in_scope(self, namespace: str) -> bool:
         parts = [part.lower() for part in namespace.strip().split(".") if part]
@@ -704,6 +776,10 @@ class MotherDuckAdapter(DuckDBAdapter):
                 instance, self.target.cooldown_seconds
             ),
             "live_reads": "priced",
+            # Where the token came from and whether it can build, never its
+            # value (#1818). `can_build` is null where its kind is unknown. Not
+            # keyed `token`: the envelope refuses a credential-like key.
+            "auth": self._token.describe() if self._token is not None else None,
             "mirror": {
                 "path": self.target.mirror_relative,
                 "exists": bool(self._mirror_path and self._mirror_path.is_file()),
@@ -761,14 +837,14 @@ class MotherDuckAdapter(DuckDBAdapter):
         never read as an empty answer. A committed allowlist entry is the
         project's own, and may name an empty or future schema."""
 
-        if self.scope_origin != "--scope" or not self._schemas():
+        if self.scope_origin != "--scope" or not self.target.schemas:
             return
         rows = self._catalog(
             "SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?",
             [self.target.database],
         )
         present = {str(name).lower() for (name,) in rows}
-        missing = [s for s in self._schemas() if s.lower() not in present]
+        missing = [s for s in self.target.schemas if s.lower() not in present]
         if missing:
             from ..connect import ScopeError
 
@@ -776,6 +852,94 @@ class MotherDuckAdapter(DuckDBAdapter):
                 f"--scope {', '.join(missing)} names no schema of "
                 f"{self.target.database}; schemas: {', '.join(sorted(present))}"
             )
+
+    def stop_dbt_statements(
+        self, profile: str, target: str, *, wait_seconds: float = 60.0
+    ) -> DbtStop:
+        """Interrupt, on MotherDuck, the statements a dbt run of this
+        ``profile`` and ``target`` is running, before Dex stops the dbt process
+        at the budget (#1817).
+
+        Stopping dbt alone does not stop its statement: checked on a live
+        account (2026-12), a statement ran on for about twenty seconds after
+        its client died, until MotherDuck noticed the disconnect, billing all
+        of it. ``md_interrupt_server_connection`` stops one in under a second.
+        dbt's statements are found by the query comment dbt prefixes every one
+        with, which names the profile and the target; the listing shows only
+        this account's own connections. Then polls until each is gone, for at
+        most ``wait_seconds``, and reports how long any lingered: billed time
+        the settlement adds. Never raises: a stop that could not be confirmed
+        is reported as such."""
+
+        marker = '/* {"app": "dbt"%'
+        try:
+            # Fixed, engine-built statements over MotherDuck's own functions,
+            # on this adapter's connection rather than through the row-scan
+            # door: they read no table and bill no scan.
+            rows = self._conn.execute(
+                "SELECT DISTINCT client_connection_id FROM "
+                "md_active_server_connections() WHERE client_query LIKE ? "
+                "AND client_query LIKE ? AND client_query LIKE ?",
+                [
+                    marker,
+                    f'%"profile_name": "{profile}"%',
+                    f'%"target_name": "{target}"%',
+                ],
+            ).fetchall()
+        except Exception as exc:
+            return DbtStop(
+                found=0, interrupted=0, lingered=0.0, error=type(exc).__name__
+            )
+        ids = [row[0] for row in rows]
+        interrupted = 0
+        for connection_id in ids:
+            with contextlib.suppress(Exception):
+                (done,) = self._conn.execute(
+                    "SELECT md_interrupt_server_connection(?)", [connection_id]
+                ).fetchone()
+                interrupted += bool(done)
+        started = time.monotonic()
+        remaining = list(ids)
+        while remaining and time.monotonic() - started < wait_seconds:
+            try:
+                active = {
+                    row[0]
+                    for row in self._conn.execute(
+                        "SELECT client_connection_id FROM "
+                        "md_active_server_connections() WHERE client_query IS NOT NULL"
+                    ).fetchall()
+                }
+            except Exception:
+                break
+            remaining = [cid for cid in remaining if cid in active]
+            if remaining:
+                time.sleep(0.5)
+        lingered = time.monotonic() - started if ids else 0.0
+        return DbtStop(
+            found=len(ids),
+            interrupted=interrupted,
+            lingered=lingered,
+            still_running=len(remaining),
+        )
+
+    def dev_schema_exists(self, schema: str) -> bool:
+        """Whether ``schema`` exists in the configured database, for the dev
+        target's preflight (#1819). Free: synced catalog metadata.
+
+        A database the token cannot see is a refusal, never ``False``: dbt
+        creates a missing schema on its first build, but never a database.
+        """
+
+        rows = self._catalog(
+            "SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?",
+            [self.target.database],
+        )
+        if not rows:
+            raise MotherDuckConnectionError(
+                f"MotherDuck database '{self.target.database}' is not visible "
+                "to the token in MOTHERDUCK_TOKEN"
+            )
+        return schema.lower() in {str(name).lower() for (name,) in rows}
 
     def list_objects(self, *, include_views: bool = True) -> list[ObjectMeta]:
         self._check_scope_exists()
@@ -885,6 +1049,12 @@ class MotherDuckAdapter(DuckDBAdapter):
             columns,
         )
 
+    def billed_statement_seconds(self, seconds: float) -> float:
+        """What a statement dbt ran for ``seconds`` bills: on pulse at least
+        one CU-second (#1817)."""
+
+        return pricing.billed(seconds, self.target.instance)
+
     def size_estimate(self, byte_sizes: Sequence[int]) -> float:
         """One statement that scans tables of these byte sizes once each.
         Nothing a command of Dex's own bills on top (the cooldown, the
@@ -905,8 +1075,9 @@ class MotherDuckAdapter(DuckDBAdapter):
         data["estimate_quality"] = "heuristic"
         notes = [
             "priced from each table's compressed storage bytes over a scan rate "
-            "set high on purpose; the confirmed budget also interrupts a "
-            "statement on MotherDuck when it runs out"
+            "set high on purpose; when the confirmed budget runs out, Dex "
+            "interrupts its own statement on MotherDuck, and in a build interrupts "
+            "dbt's statement there before stopping dbt"
         ]
         uptime = self.warehouse_uptime
         if uptime is not None and uptime.pending() > 0:

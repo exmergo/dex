@@ -42,6 +42,7 @@ _SCHEDULED = f"{_O}test_scheduled_checks.py"
 _LOAD_CHECK = f"{_O}test_plan_load_check.py"
 _BY_TAG = f"{_O}test_exclude_by_tag.py"
 _FIRST_INPUTS = f"{_O}test_first_full_refresh_inputs.py"
+_JOB_REACH = f"{_O}test_job_reach.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
@@ -357,6 +358,14 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so",
         "test_the_run_runs_only_dbt_no_team_check_and_no_metadata_query",
     ),
+    # What a team's defs may write into the load's refusal and the CLI's
+    # stdout (#1876), not yet timed in ci.yml: kept apart so the groups above
+    # keep their figures.
+    "orchestration-build-inputs-d": _cut(
+        _INPUTS,
+        "test_a_team_file_raising_duplicate_key_text_is_withheld",
+        "test_a_defs_module_that_prints_keeps_stdout_one_json_document",
+    ),
     "orchestration-component": (_COMPONENT,),  # 120s
     "orchestration-component-b": _cut(  # 121s
         _COMPONENT,
@@ -495,6 +504,22 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_O}test_observation_sensor.py",
         f"{_O}test_derived_schedule.py",
     ),
+    # What else a scheduled-checks job runs (#1887): fixture copies, each
+    # loaded once, and dbt run directly over each job's selection. Not yet
+    # timed in CI; cut by fixture: the twins, the quiet job, a second job and
+    # selection by name here (91s on a Windows workstation), the folder named
+    # as a check, its relationships test, the op's exclude and the ejected
+    # load in -b (90s there).
+    "orchestration-job-reach": (_JOB_REACH,),
+    "orchestration-job-reach-b": _cut(
+        _JOB_REACH,
+        "test_a_folder_named_as_a_check_records_the_test_under_it",
+        "test_a_model_a_name_reaches_records_its_relationships_test",
+        "test_the_folders_record_is_what_dbt_runs",
+        "test_the_relationships_record_is_what_dbt_runs",
+        "test_the_ops_own_exclude_takes_its_tests_out_of_the_reach",
+        "test_an_ejected_location_logs_each_test_its_job_reaches",
+    ),
     "orchestration-fixture": (f"{_O}test_fixture.py",),  # 114s
     "orchestration-edits": (  # 137s
         f"{_O}test_eject.py",
@@ -503,6 +528,17 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # dex demo's orchestration project, loaded and run (#1741): one module-
     # scoped demo, a dbt parse and a build (45s to 85s on Windows, not yet timed in CI).
     "orchestration-demo": (f"{_O}test_demo_orchestration.py",),
+    # The end-to-end acceptance on dex demo (#1744): one story, steps 1 to 8
+    # run once by a module-scoped fixture and read by a test per stage. It is
+    # over the three minutes a group is cut to (549s on a Windows workstation,
+    # not yet timed in CI), and cutting it would run the chain twice, so it
+    # runs alone, as orchestration-diagnosis does. Its break cases run in
+    # groups of their own: the clean batch, the same chain through step 7
+    # (251s on Windows), and the breaks at steps 2 and 8, each on a demo of its
+    # own (154s on Windows).
+    "orchestration-demo-chain": (f"{_O}test_demo_chain.py",),
+    "orchestration-demo-chain-clean": (f"{_O}test_demo_chain_clean.py",),
+    "orchestration-demo-chain-breaks": (f"{_O}test_demo_chain_breaks.py",),
     # Init, variants and the schedule file, and any new file (112s).
     "orchestration": (_O,),
     CATCH_ALL: (),  # 118s

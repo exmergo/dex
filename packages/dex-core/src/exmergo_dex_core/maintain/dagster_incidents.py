@@ -15,10 +15,8 @@ itself, so it is tested without an instance.
   counted and never guessed. A Dex verify check the graph file lists under
   ``dex_checks`` (#1728) is no dbt test either: counted apart as ``dex_checks``
   and not folded, since it is keyed by its claim rather than by a test.
-- **An execution's status is an outcome**: ``SUCCEEDED`` is good, ``FAILED`` and
-  ``EXECUTION_FAILED`` (the check errored, as a dbt ``error``) are bad,
-  ``SKIPPED`` and ``IN_PROGRESS`` are unobserved. A check the run planned and
-  never executed, and one past the read's check bound, is no observation.
+- **Only an evaluation measures a test.** A planned check without one is
+  unobserved, even when a failed run resolves it to EXECUTION_FAILED.
 - **A run's commit is the orchestrator's** (``orchestrator_commit``), read from
   the two named tags :data:`~.dagster_runs.COMMIT_TAG_KEYS`; a run carrying
   neither has none, and its commit reads ``unknown``.
@@ -45,14 +43,12 @@ from .incidents import SourceHistory
 from .observations import (
     Observation,
     ObservedPoint,
-    Outcome,
     RunRef,
     Subject,
 )
 
 __all__ = [
     "GRAPH_FILE",
-    "OUTCOMES",
     "SOURCE",
     "CheckTests",
     "DagsterHistory",
@@ -64,17 +60,6 @@ __all__ = [
 #: (:data:`exmergo_dex_core.dagster.component.GRAPH_FILE`), spelled here so the
 #: CLI reads it with no Dagster import.
 GRAPH_FILE = "dex_schedule.graph.json"
-
-#: Dagster's check execution statuses, as outcomes. ``EXECUTION_FAILED`` is a
-#: check that errored, which dbt reports as ``error``: bad, as every source
-#: reads an error.
-OUTCOMES: Mapping[str, Outcome] = {
-    "SUCCEEDED": "good",
-    "FAILED": "bad",
-    "EXECUTION_FAILED": "bad",
-    "SKIPPED": "unobserved",
-    "IN_PROGRESS": "unobserved",
-}
 
 #: Which outcome a run keeps where two checks name one test: bad over good
 #: over unobserved.
@@ -199,6 +184,8 @@ class DagsterHistory:
     superseded: int
     #: Executions of Dex verify's own checks (#1728): not dbt tests, not folded.
     dex_checks: int = 0
+    # Original Dagster run IDs survive Elementary placement for artifact matching.
+    unevaluated: tuple[tuple[str, str, str], ...] = ()
 
 
 def _order(runs: Sequence[DagsterRun]) -> list[DagsterRun]:
@@ -231,7 +218,7 @@ def dagster_history(
         (check.asset_key, check.check)
         for run in ordered
         for check in run.checks
-        if check.read and check.status in OUTCOMES
+        if check.read and check.status is not None
     ]
     mapped = check_tests(manifest, graph, pairs)
     dex_pairs = _dex_check_pairs(graph)
@@ -257,6 +244,7 @@ def dagster_history(
     commits_for: dict[str, str] = {}
     observations: list[Observation] = []
     matched = unplaced = unmapped = ambiguous = superseded = dex_checks = 0
+    unevaluated: list[tuple[str, str, str]] = []
     for run in ordered:
         invocations = executed_by.get(run.run_id, [])
         if invocations:
@@ -289,7 +277,7 @@ def dagster_history(
         kept: dict[str, Observation] = {}
         for check in run.checks:
             status = check.status
-            if not check.read or status is None or status not in OUTCOMES:
+            if not check.read or status is None:
                 continue
             pair = (check.asset_key, check.check)
             test = mapped.tests.get(pair)
@@ -310,7 +298,11 @@ def dagster_history(
             observation = Observation(
                 subject=Subject.of(test, claims.get(test)),
                 test=test,
-                outcome=OUTCOMES[status],
+                outcome="unobserved"
+                if check.success is None
+                else "good"
+                if check.success
+                else "bad",
                 source=SOURCE,
                 run=run_id,
                 sequence=sequence,
@@ -322,6 +314,12 @@ def dagster_history(
                 or _RANK[observation.outcome] < _RANK[held_observation.outcome]
             ):
                 kept[test] = observation
+        if run.status == "FAILURE":
+            unevaluated.extend(
+                (run.run_id, run_id, test)
+                for test, obs in kept.items()
+                if obs.outcome == "unobserved"
+            )
         observations.extend(kept[test] for test in sorted(kept))
 
     refs.sort(key=lambda ref: ref.sequence)
@@ -359,6 +357,7 @@ def dagster_history(
         ambiguous=ambiguous,
         superseded=superseded,
         dex_checks=dex_checks,
+        unevaluated=tuple(unevaluated),
     )
 
 
