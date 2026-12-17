@@ -43,6 +43,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from ..references import BUILT_KINDS
+
 if TYPE_CHECKING:
     from ..cache import DexCache
     from ..project_definitions import ProjectDefinitions
@@ -294,7 +296,7 @@ def draft_parent(
 
     downstream: set[str] = set()
     if index is not None:
-        downstream = {n.lower() for n in index.descendants_of(model)}
+        downstream = {n.lower() for n in index.descendants_of(model, kinds=BUILT_KINDS)}
     downstream.add(model.lower())
 
     def known(name: str) -> str | None:
@@ -414,14 +416,18 @@ def draft_parent(
         )
 
     ancestors = (
-        {n.lower() for n in index.ancestors_of(model)} if index is not None else set()
+        {n.lower() for n in index.ancestors_of(model, kinds=BUILT_KINDS)}
+        if index is not None
+        else set()
     )
 
     def upstream_of(candidate: _Candidate) -> int:
         """How many other candidates descend from this one."""
         if index is None:
             return 0
-        below = {n.lower() for n in index.descendants_of(candidate.model)}
+        below = {
+            n.lower() for n in index.descendants_of(candidate.model, kinds=BUILT_KINDS)
+        }
         return sum(
             1
             for other in candidates
@@ -446,7 +452,8 @@ def draft_parent(
         drives = winner.model.lower() in drivers or (
             index is not None
             and any(
-                winner.model.lower() in {n.lower() for n in index.ancestors_of(d)}
+                winner.model.lower()
+                in {n.lower() for n in index.ancestors_of(d, kinds=BUILT_KINDS)}
                 for d in reading.driving
             )
         )

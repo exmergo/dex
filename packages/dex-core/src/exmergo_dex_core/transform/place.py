@@ -38,7 +38,7 @@ from sqlglot import expressions as exp
 
 from ..dbt_project import DbtProjectView, node_files, node_name
 from ..errors import RequestError
-from ..references import ReferenceIndex
+from ..references import BUILT_KINDS, ReferenceIndex
 from .plans import EditKind, PlanEdit
 from .rewrite import RewriteError, output_columns, project_column_in_sql
 
@@ -142,7 +142,9 @@ def place(
             "`transform place` threads a column through models it can read"
         )
 
-    ancestry = {target: index.ancestors_of(target) for target in targets}
+    ancestry = {
+        target: index.ancestors_of(target, kinds=BUILT_KINDS) for target in targets
+    }
     common = set.intersection(*ancestry.values())
     reasoning: list[str] = []
 
@@ -202,7 +204,9 @@ def _lowest_eligible(
         return None, "the targets share no model in their lineage"
 
     lowest = [
-        node for node in common if not (index.descendants_of(node) - {node}) & common
+        node
+        for node in common
+        if not (index.descendants_of(node, kinds=BUILT_KINDS) - {node}) & common
     ]
     if not lowest:
         return None, "the targets' shared lineage has no lowest point dex could find"
@@ -263,7 +267,7 @@ def _path_between(index: ReferenceIndex, ancestor: str, target: str) -> list[str
     seen = {target}
     while frontier:
         route = frontier.pop(0)
-        for parent in sorted(index.parents_of(route[-1])):
+        for parent in sorted(index.parents_of(route[-1], kinds=BUILT_KINDS)):
             if parent == ancestor:
                 return list(reversed([*route, parent]))
             if parent not in seen:

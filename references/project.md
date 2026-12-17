@@ -560,6 +560,12 @@ Those keys are the node id, and every format supplies the same one (#1710):
 - **Between projects, the join is the warehouse relation**, quote-stripped and
   compared case-insensitively, as the exploration cache compares identifiers. It
   needs no key aligned with an orchestrator's assets.
+- **A source is `source_name.table`; a semantic model or a metric is
+  `<kind>:<name>`** (#1711): `semantic_model:orders`, `metric:revenue`, the
+  spelling of dbt's selector methods. A semantic model and a metric may share a
+  name with each other and with a model, so the kind is part of the id.
+  `node_ids.semantic_id`, `parse_semantic_id`, `semantic_id_from_unique_id` and
+  `semantic_unique_id` are where it is spelled.
 
 `exmergo_dex_core.node_ids` holds every translation, so no reader spells a version,
 a stem or a unique id by hand. A `NodeIds` is built from a dbt manifest
@@ -608,6 +614,19 @@ Dex reads a project's graph in two places, and each answers a different question
   index and then run on the manifest's graph, or an orchestrator's, the two are
   compared first, and each disagreement is reported rather than assumed away.
 
+The index's graph holds the edges dbt's `depends_on.nodes` states (#1711): every
+node carries its kind (`source`, `seed`, `snapshot`, `model`, `semantic_model`,
+`metric`, from `ReferenceIndex.graph_kind`), and every `ref()` and `source()` a
+model, seed or snapshot makes (a YAML snapshot's `relation:` included), every
+semantic model's `model:`, and every metric's inputs is an edge. A simple,
+cumulative or conversion metric reads the semantic model that owns each of its
+measures; a ratio or derived metric reads its input metrics; a measure with
+`create_metric: true` is a metric of its own. `ancestors_of` and `descendants_of`
+walk every edge, and `kinds=` narrows what they return: a caller asking about what
+dbt builds passes `references.BUILT_KINDS`. An input nothing declares is no guessed
+edge (`undeclared_metric_inputs`), and a metric type whose inputs Dex does not read
+is an unresolved reference.
+
 `exmergo_dex_core.graph_check` is that check, and `dex transform graph-check` runs it
 from the command line. It names every endpoint with the node id above and reports
 each edge found on one side only. It reads identifiers, codes and counts, opens no
@@ -644,12 +663,12 @@ What the check reports:
 | Field | Meaning |
 |---|---|
 | `status` | `agree` only when nothing below is listed. |
-| `disagreements[]` | Each edge on one side only: `code` `only_in_index` or `only_in_graph`, its `parent`, `child` and `kind` (`ref` or `source`), and a `reason` where one is known: `child_disabled`, or `child_unresolved_in_index` or `child_unresolved_in_graph` where that side could not read the child's reads. |
-| `nodes.only_in_index`, `nodes.only_in_graph` | Each model, seed or snapshot one side builds and the other does not list; `reason: disabled` where the manifest disables it. |
+| `disagreements[]` | Each edge on one side only: `code` `only_in_index` or `only_in_graph`, its `parent`, `child` and `kind` (`ref`, `source`, `semantic_model` or `metric_input`), and a `reason` where one is known: `child_disabled`, or `child_unresolved_in_index` or `child_unresolved_in_graph` where that side could not read the child's reads. |
+| `nodes.only_in_index`, `nodes.only_in_graph` | Each model, seed or snapshot one side builds and the other does not list, and against the manifest each semantic model and metric; `reason: disabled` where the manifest disables it. |
 | `nodes.kind_differs` | Each id both sides build under different kinds (a seed on one side, a model on the other), with both kinds. |
-| `unresolved[]` | Each edge an endpoint of which names no node, with its `side` and `reason_code`: `bare_name`, `unknown_version`, `not_a_node`, `unread_version_pin`, `indeterminate_ref` or `source_id_form`. |
+| `unresolved[]` | Each edge an endpoint of which names no node, with its `side` and `reason_code`: `bare_name`, `unknown_version`, `not_a_node`, `unread_version_pin`, `indeterminate_ref`, `source_id_form`, `undeclared_input` (a metric input nothing declares) or `unread_metric_type` (a metric type whose inputs Dex does not read). |
 | `contracted` | Ephemeral models taken out of the index's graph because the graph file does not list them. dbt inlines an ephemeral model, so an orchestrator draws the edge straight through it. Where a project file is newer than the manifest, the manifest only translates relations, and ephemeral models are read from their own `config()`. |
-| `counts` | Edges on each side and shared, each list's length, and `out_of_scope`: a package's own edges, which are not the project's to compare. |
+| `counts` | Edges on each side and shared, each list's length, and `out_of_scope`: a package's own edges, which are not the project's to compare, and against a graph file the index's edges into the semantic layer, which a graph file does not hold. |
 
 A versioned model's bare name is never translated quietly to its latest version
 here: an edge to it is `bare_name`, since the side that wrote it did not say which
