@@ -1413,6 +1413,33 @@ def test_whitespace_control_on_the_windows_own_tags_is_refused(trimmed):
     assert pw.check_rewrite(MODEL, rewritten) is None
 
 
+def test_a_trim_that_lets_a_line_comment_swallow_the_next_predicate_is_refused():
+    sql = MODEL.replace(
+        "{% if is_incremental() %}\nwhere", "where true\n{% if is_incremental() %}\nand"
+    ).replace("\n{% endif %}", " -- watermark\n{% endif %} and kind = 'x'")
+    trimmed = sql.replace("{% endif %}", "{%- endif %}")
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*trim"):
+        _rewrite(trimmed)
+
+    rewritten = _rewrite(sql)
+    assert pw.check_rewrite(sql, rewritten) is None
+    assert _arms(rewritten)[1].endswith(" -- watermark\n")
+
+
+def test_only_trims_that_reach_the_original_branch_are_refused():
+    sql = MODEL.replace("{% endif %}", "{% else %}\nwhere true\n{%- endif %}")
+    with pytest.raises(DeclarationError, match="trim"):
+        _rewrite(sql.replace("{% else %}", "{%- else %}"))
+    with pytest.raises(DeclarationError, match="trim"):
+        _rewrite(sql.replace("is_incremental() %}", "is_incremental() -%}"))
+
+    outward = sql.replace("{% if", "{%- if").replace("{% else %}", "{% else -%}")
+    assert pw.check_rewrite(outward, _rewrite(outward)) is None
+    compact = MODEL.replace("\n{% endif %}", "{%- endif %}")
+    assert pw.check_rewrite(compact, _rewrite(compact)) is None
+
+
 def test_an_explicit_default_strategy_reads_the_adapters_default():
     default = _config(None, key=None).replace(
         "materialized='incremental'",
