@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import importlib.metadata
 import os
+import pkgutil
 import re
 import secrets
 import shutil
@@ -144,6 +145,23 @@ _RESERVED_DBT_PACKAGE_NAMES: frozenset[str] = frozenset(
 )
 
 
+_DBT_INTERNAL_INCLUDE_DIRS: frozenset[str] = frozenset(
+    {"global_project", "starter_project"}
+)
+
+
+def _dbt_project_name_from_file(path: Path) -> str | None:
+    """Read and normalize the `name` field of a `dbt_project.yml` file if present."""
+
+    with contextlib.suppress(Exception):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("name"), str):
+            normalized = re.sub(r"[^a-z0-9_]+", "_", data["name"].lower()).strip("_")
+            if normalized:
+                return normalized
+    return None
+
+
 def _reserved_dbt_project_names() -> frozenset[str]:
     """Return project names reserved by dbt-core or installed dbt adapters."""
 
@@ -156,6 +174,38 @@ def _reserved_dbt_project_names() -> frozenset[str]:
         adapter = re.sub(r"[^a-z0-9_]+", "_", ep.name.lower()).strip("_")
         if adapter:
             names.add(f"dbt_{adapter}")
+    for dist in importlib.metadata.distributions():
+        for rel in dist.files or ():
+            parts = rel.parts
+            if (
+                len(parts) == 4
+                and parts[0] == "dbt"
+                and parts[1] == "include"
+                and parts[3] == "dbt_project.yml"
+            ):
+                pkg_name = _dbt_project_name_from_file(Path(dist.locate_file(rel)))
+                if pkg_name:
+                    names.add(pkg_name)
+                elif parts[2] not in _DBT_INTERNAL_INCLUDE_DIRS:
+                    adapter = re.sub(r"[^a-z0-9_]+", "_", parts[2].lower()).strip("_")
+                    if adapter:
+                        names.add(f"dbt_{adapter}")
+    with contextlib.suppress(Exception):
+        import dbt.include
+
+        for mod in pkgutil.iter_modules(dbt.include.__path__):
+            finder_path = getattr(mod.module_finder, "path", None)
+            if not finder_path:
+                continue
+            project_file = Path(finder_path) / mod.name / "dbt_project.yml"
+            if project_file.is_file():
+                pkg_name = _dbt_project_name_from_file(project_file)
+                if pkg_name:
+                    names.add(pkg_name)
+                elif mod.name not in _DBT_INTERNAL_INCLUDE_DIRS:
+                    adapter = re.sub(r"[^a-z0-9_]+", "_", mod.name.lower()).strip("_")
+                    if adapter:
+                        names.add(f"dbt_{adapter}")
     return frozenset(names)
 
 

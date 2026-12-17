@@ -1862,3 +1862,36 @@ def test_dex_init_new_mode_refuses_dbt_directory_name(tmp_path: Path, capsys):
     assert "dbt" in envelope["errors"][0]
     assert "reserved" in envelope["errors"][0]
     assert not (tmp_path / "dbt").exists()
+
+
+def test_sanitize_project_name_discovers_adapter_without_entry_points(
+    tmp_path: Path, monkeypatch
+):
+    """Installed adapters without `entry_points.txt` (e.g. `dbt-sqlserver`)
+    must still have their macro project name reserved."""
+
+    from exmergo_dex_core.transform import init as transform_init
+
+    project_yml = tmp_path / "dbt" / "include" / "sqlserver" / "dbt_project.yml"
+    project_yml.parent.mkdir(parents=True)
+    project_yml.write_text("name: dbt_sqlserver\nversion: '1.0'\n", encoding="utf-8")
+
+    class _FakeDist:
+        files = (Path("dbt/include/sqlserver/dbt_project.yml"),)
+
+        def locate_file(self, rel: Path) -> Path:
+            return tmp_path / rel
+
+    monkeypatch.setattr(
+        transform_init.importlib.metadata,
+        "entry_points",
+        lambda **_kwargs: (),
+    )
+    monkeypatch.setattr(
+        transform_init.importlib.metadata,
+        "distributions",
+        lambda: [_FakeDist()],
+    )
+
+    with pytest.raises(transform_init.InitError, match="reserved"):
+        transform_init.sanitize_project_name("dbt_sqlserver")
