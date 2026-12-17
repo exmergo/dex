@@ -1887,9 +1887,17 @@ time partitions:
   never sees this branch, so the plan holds the rewrite instead, whoever wrote
   it: the fallback arm is the original branch verbatim, and the full build
   (every byte outside the branch, its tags and any `{% else %}`) is
-  unchanged. CRLF and LF read as one line ending. A rewrite that fails either
-  check, Dex's or one in the payload's own `model_sql` edit, is refused,
-  naming the model; make any other change to the model in a plan of its own.
+  unchanged. The window arm is read too: its `WHERE` has to AND
+  `<column> >= min_date` and `<column> < max_date` on the partitions' column,
+  each a condition of its own (either side of the operator, under a cast or
+  beside other predicates), so `where 1=1` or a closed `<=` is refused. CRLF
+  and LF read as one line ending. A rewrite that fails a check, Dex's or one
+  in the payload's own `model_sql` edit, is refused, naming the model; make
+  any other change to the model in a plan of its own. An edit to a model that
+  already carries the window is held to the same checks against the branch as
+  it read before the window: it may change the window arm alone. To change
+  the fallback or the full build, write the model without the window and
+  declare `partitions` again in the same plan, which writes it.
   The window's own tags carry no whitespace control (`{%-`, `-%}`), which
   would change the fallback as dbt renders it.
 - **Where the window cannot be written,** `partitions` is refused, naming why:

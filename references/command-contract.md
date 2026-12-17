@@ -462,8 +462,10 @@ dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applie
                                      none) is not none %}, its {% else %} the branch verbatim; any
                                      rewrite in the plan (Dex's or the payload's) is refused, naming
                                      the model, where the fallback is not the original branch
-                                     verbatim or the full build changed, and none is offered a
-                                     compare. partitions is refused, naming why, where no window can
+                                     verbatim, the full build changed, or the window arm is not
+                                     >= min_date and < max_date on the partitions' column, and none
+                                     is offered a compare; an edit to a model already carrying the
+                                     window is held to the same checks (#1905). partitions is refused, naming why, where no window can
                                      be written (no one flat branch, no single watermark comparison),
                                      and where a re-run would load the window twice (append, or merge
                                      or delete+insert with no unique_key); a model reading both vars

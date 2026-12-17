@@ -71,6 +71,7 @@ __all__ = [
     "reads_window_vars",
     "replay_refusal",
     "rewrite",
+    "window_arm_refusal",
 ]
 
 
@@ -651,6 +652,93 @@ def _window_parses(rewritten: str) -> str | None:
     except Exception as exc:  # a render refusal or a parse error, named below
         return f"leaves a window arm that does not parse ({type(exc).__name__})"
     return None
+
+
+#: Stand-ins for the two vars when the window arm is rendered to be read: no
+#: model compares its clock with these dates for any other reason.
+_MIN_MARK = "1001-01-01"
+_MAX_MARK = "9009-09-09"
+
+
+def window_arm_refusal(rewritten: str, column: str) -> str | None:
+    """Why the window arm of the nested shape does not select the half-open
+    window on ``column``, or ``None`` (#1905).
+
+    The arm is rendered with stand-in dates and read: its WHERE has to AND
+    ``column >= min_date`` and ``column < max_date`` (either side of the
+    operator, the column or the date under a cast), each a top-level
+    conjunct, so ``where 1=1``, a closed ``<=`` or a window on another column
+    is refused. Other predicates beside the window stay valid."""
+
+    import sqlglot
+    from sqlglot import exp
+
+    from .row_attribution import naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants
+
+    variants = _incremental_variants(rewritten)
+    if variants is None or variants.window is None:
+        return "leaves a window arm the unit test scaffold cannot read"
+    try:
+        rendered = render_model_sql(
+            variants.window,
+            naming_resolver,
+            {"min_date": _MIN_MARK, "max_date": _MAX_MARK},
+        )
+        parsed = sqlglot.parse_one(rendered, read="duckdb")
+    except Exception as exc:  # a render refusal or a parse error, named below
+        return f"leaves a window arm that does not parse ({type(exc).__name__})"
+
+    target = _unquote(column).lower()
+
+    def is_column(node: Any) -> bool:
+        while isinstance(node, (exp.Cast, exp.TryCast, exp.Paren)):
+            node = node.this
+        return isinstance(node, exp.Column) and node.name.lower() == target
+
+    def is_mark(node: Any, mark: str) -> bool:
+        if any(True for _ in node.find_all(exp.Column)):
+            return False
+        return any(
+            lit.is_string and lit.this == mark for lit in node.find_all(exp.Literal)
+        )
+
+    def top_level(predicate: Any, where: Any) -> bool:
+        node = predicate.parent
+        while node is not None and node is not where:
+            if not isinstance(node, (exp.And, exp.Paren)):
+                return False
+            node = node.parent
+        return node is where
+
+    lower = upper = False
+    for where in parsed.find_all(exp.Where):
+        for predicate in where.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE):
+            if not top_level(predicate, where):
+                continue
+            left, right = predicate.this, predicate.expression
+            if isinstance(predicate, (exp.GT, exp.LT)) and is_column(right):
+                # ``max_date > col`` reads as ``col < max_date``.
+                left, right = right, left
+                kind = exp.LT if isinstance(predicate, exp.GT) else exp.GT
+            elif isinstance(predicate, (exp.GTE, exp.LTE)) and is_column(right):
+                left, right = right, left
+                kind = exp.GTE if isinstance(predicate, exp.LTE) else exp.LTE
+            else:
+                kind = type(predicate)
+            if not is_column(left):
+                continue
+            if kind is exp.GTE and is_mark(right, _MIN_MARK):
+                lower = True
+            elif kind is exp.LT and is_mark(right, _MAX_MARK):
+                upper = True
+    if lower and upper:
+        return None
+    return (
+        "has a window arm that does not select the half-open window on "
+        f"{column}: its WHERE has to AND `{column} >= var('min_date')` and "
+        f"`{column} < var('max_date')`, each a condition of its own"
+    )
 
 
 def rewrite(sql: str, model: str, column: str) -> str:
@@ -1396,19 +1484,40 @@ def _check_agent_rewrite(
     notes: list[str],
 ) -> None:
     """Refuse a model edit that writes the window into a partitioned model's
-    branch, where its fallback or its full build is not the file on disk's."""
+    branch, or edits a branch that already carries it (#1905), where its
+    fallback or its full build is not the file on disk's, or its window arm
+    does not select the half-open window on the partitions' column."""
 
     before = original.get(edit.path)
     after = edit.new_content or ""
-    if before is None or reads_window_vars(before) == set(WINDOW_VARS):
+    if before is None or reads_window_vars(after) != set(WINDOW_VARS):
         return
-    if reads_window_vars(after) != set(WINDOW_VARS):
-        return
+    windowed = reads_window_vars(before) == set(WINDOW_VARS)
+    shape = nested_shape(before) if windowed else None
+    if windowed and shape is None:
+        return  # a window the model wrote for itself, held by #1904's rules
     model = _model_of(edit.path, files)
     if not _partitioned(files, model):
         return
-    reason = check_rewrite(before, after)
+    if shape is not None:
+        # The branch as it read before the window: the fallback arm in its
+        # place, every byte of the full build kept.
+        before = before[: shape.open[1]] + (
+            before[shape.fallback[0] : shape.fallback[1]] + before[shape.trail[1] :]
+        )
+    column = _window_column(files, model)
+    reason = check_rewrite(before, after) or (
+        window_arm_refusal(after, column) if column is not None else None
+    )
     if reason is not None:
+        if shape is not None:
+            raise DeclarationError(
+                f"'{model}' declares partitions, and this plan's edit to "
+                f"{edit.path} changes its windowed incremental branch, but the "
+                f"result {reason}. Change only the window arm, or write the model "
+                "without the window and declare partitions again in the same "
+                "plan, which writes it"
+            )
         raise DeclarationError(
             f"'{model}' declares partitions, and this plan's edit to {edit.path} "
             "rewrites its incremental branch for the window, but the rewrite "
@@ -1422,6 +1531,28 @@ def _check_agent_rewrite(
         raise DeclarationError(refusal)
     if note is not None:
         notes.append(note)
+
+
+def _window_column(files: Mapping[str, str], model: str) -> str | None:
+    """The column the model's partitions are cut on, as its YAML leaves it:
+    the ``partitions.column`` named, else its one ``role: time`` column."""
+
+    from .. import model_versions as mv
+    from .drafting import read_declared
+
+    declared = read_declared(files, model)
+    partitions = declared.get("partitions")
+    base, version = mv.split_label(model)
+    if partitions is None and version is not None:
+        partitions = read_declared(files, base).get("partitions")
+    if isinstance(partitions, dict) and isinstance(partitions.get("column"), str):
+        return str(partitions["column"])
+    times = [
+        name
+        for name, column in (declared.get("columns") or {}).items()
+        if isinstance(column, dict) and column.get("role") == "time"
+    ]
+    return times[0] if len(times) == 1 else None
 
 
 def held_by_construction(project: Any, edits: Iterable[PlanEdit]) -> set[str]:

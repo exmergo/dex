@@ -1786,3 +1786,84 @@ def test_the_branch_reader_finds_where_the_vars_are_read(sql, refused, noted):
 
     assert (refusal is not None) is refused
     assert (note is not None) is noted
+
+
+# --- an edit to a windowed model, and the window arm itself (#1905) -----------------
+
+
+def test_an_edit_that_drops_a_windowed_models_fallback_is_refused(events_repo: Path):
+    windowed = _rewrite(MODEL)
+    _write_model(events_repo, windowed)
+    window, fallback = _arms(windowed)
+    dropped = windowed.replace("{% else %}" + fallback, "{% else %}\n", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*windowed.*fallback"):
+        _plan(events_repo, _sql_edit(dropped), declarations=[_declaration()])
+
+    # A change to the window arm alone (another predicate beside the window)
+    # keeps the fallback and the full build, and plans.
+    narrowed = windowed.replace(window, window.rstrip("\n") + " and kind <> 'x'\n", 1)
+    assert _plan(
+        events_repo, _sql_edit(narrowed), declarations=[_declaration()]
+    ).plan_id
+
+
+def test_an_edit_that_changes_a_windowed_models_full_build_is_refused(
+    events_repo: Path,
+):
+    windowed = _rewrite(MODEL)
+    _write_model(events_repo, windowed)
+    changed = windowed.replace("select event_id, kind,", "select event_id,", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*full build"):
+        _plan(events_repo, _sql_edit(changed), declarations=[_declaration()])
+
+
+def test_a_window_arm_selecting_every_row_is_refused_and_the_window_plans(
+    events_repo: Path,
+):
+    rewritten = _rewrite(MODEL)
+    window, _fallback = _arms(rewritten)
+    every_row = rewritten.replace(window, "\nwhere 1=1\n", 1)
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*half-open window"):
+        _plan(events_repo, _sql_edit(every_row), declarations=[_declaration()])
+    assert _plan(
+        events_repo, _sql_edit(rewritten), declarations=[_declaration()]
+    ).plan_id
+
+
+_MIN = "'{{ var(\"min_date\") }}'"
+_MAX = "'{{ var(\"max_date\") }}'"
+
+
+@pytest.mark.parametrize(
+    ("arm", "refused"),
+    [
+        (f"where loaded_at >= {_MIN} and loaded_at < {_MAX}", False),
+        # Either side of the operator, either order, a cast on either side.
+        (f"where {_MAX} > loaded_at and {_MIN} <= loaded_at", False),
+        (
+            f"where cast(loaded_at as date) >= cast({_MIN} as date) "
+            f"and loaded_at < {_MAX}",
+            False,
+        ),
+        # Other predicates beside the window stay valid.
+        (f"where kind = 'a' and (loaded_at >= {_MIN} and loaded_at < {_MAX})", False),
+        ("where 1=1", True),
+        # Closed at the top, or one bound only.
+        (f"where loaded_at >= {_MIN} and loaded_at <= {_MAX}", True),
+        (f"where loaded_at >= {_MIN}", True),
+        # The bounds swapped, on another column, or under an OR.
+        (f"where loaded_at >= {_MAX} and loaded_at < {_MIN}", True),
+        (f"where kind >= {_MIN} and kind < {_MAX}", True),
+        (f"where loaded_at >= {_MIN} and loaded_at < {_MAX} or kind = 'a'", True),
+    ],
+)
+def test_the_window_arm_is_read_for_the_half_open_window(arm: str, refused: bool):
+    rewritten = _rewrite(MODEL)
+    window, _fallback = _arms(rewritten)
+    candidate = rewritten.replace(window, f"\n{arm}\n", 1)
+
+    assert (pw.window_arm_refusal(candidate, "loaded_at") is not None) is refused
+    assert pw.window_arm_refusal(rewritten, "loaded_at") is None
