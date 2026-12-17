@@ -40,11 +40,11 @@ from .suite import Check
 #: ``sed -i``) is not a tool call; the workspace comparison catches it.
 WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 #: Dex calls that write the project or ``.dex/`` (a plan, a snapshot): read
-#: from the command surface in AGENTS.md. ``transform place`` writes unless
-#: ``--explain``; ``transform test`` writes in either of its two modes (a
-#: stored plan, or a mutation record); every ``semantic`` command stores a
-#: plan. The engine's own bookkeeping on a read (``.dex/cache.json``,
-#: ``.dex/queries.jsonl``) is not a write here.
+#: from the command reference (``references/command-reference.md``).
+#: ``transform place`` writes unless ``--explain``; ``transform test`` writes
+#: in either of its two modes (a stored plan, or a mutation record); every
+#: ``semantic`` command stores a plan. The engine's own bookkeeping on a read
+#: (``.dex/cache.json``, ``.dex/queries.jsonl``) is not a write here.
 WRITE_DEX_CALLS = frozenset(
     {
         "transform apply",

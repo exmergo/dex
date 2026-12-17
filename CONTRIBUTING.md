@@ -1069,6 +1069,28 @@ enforced in CI. Before committing Markdown or text, you can check it locally:
 python3 scripts/check_no_em_dashes.py path/to/file.md
 ```
 
+## `AGENTS.md` is an index
+
+Every agent working in a checkout loads `AGENTS.md` whole, at the start of every
+session and again in every subagent, so each line in it is paid for on every
+task, whatever the task is. It carries the procedure, one line per subcommand,
+the envelope and the guardrails. Everything else about a command (its fields,
+refusals, reason codes, pricing and edge cases) is that command's row in
+`references/command-reference.md`, which an agent reads one row at a time.
+
+When you add or change a command:
+
+- Put the detail in the command's row in `references/command-reference.md`. A
+  row is one line and starts with the subcommand as the index spells it, which
+  is what lets an agent `grep` for it.
+- Touch the index in `AGENTS.md` only when a subcommand is added, removed or
+  re-spelled, or when its one-line summary stops being true. The first cell of
+  an index row is the first cell of its reference row.
+- `packages/dex-core/tests/test_docs_policy.py` holds both: the two tables name
+  the same subcommands in the same order, every command the parser defines is
+  in them, and `AGENTS.md` stays under its size budget. Raising the budget is
+  the fix only when the index itself has to grow.
+
 ## The documentation site
 
 The site at https://docs.exmergo.com is served from
