@@ -1093,8 +1093,8 @@ def _arrival_step(
             "edits": edits,
             "purpose": (
                 f"{landed}: this edit to {schedule.path} observes {source} on "
-                f"{capture}, so a run on a cron waits for the source to update "
-                "after its tick instead of reading it before the rows land. "
+                f"{capture}, so a run on a cron waits for the source to change "
+                f"since {model} was last built instead of running on the clock. "
                 "The probe scans the column; the plan prices it per day under "
                 "data.orchestration.probe_cost. Pipe this step's `edits` to "
                 "the command, review and apply the plan, rebuild "

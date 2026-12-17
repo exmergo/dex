@@ -14,8 +14,8 @@ from the repository alone (no warehouse, no run history):
   hand edit left) is the same finding.
 - ``root_untriggered`` (high): a model with no model above it that no trigger
   reaches, with a declared freshness on it or below it. An ``on_cron``
-  consumer waits for every dependency to update after its tick, so it waits
-  for a root nothing runs.
+  consumer waits for every model it reads to be built, so it waits for a root
+  nothing runs.
 - ``schedule_entry_dangling`` (medium): an entry naming a model or source the
   project no longer defines.
 - ``orchestration_unloadable`` (high): the code location does not load
