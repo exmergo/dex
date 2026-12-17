@@ -206,9 +206,13 @@ schedule and never shrink it. The clocks changing are read as Dagster reads
 them: a local time the zone skips (a clock moved forward) fires at the first
 instant after the gap, and one it repeats fires once, at its second
 occurrence, except on a cron firing every hour, which fires on both passes. The
-two day fields combine as cron's: where either is written from `*` (`*/2`
-included), a day fires where both match, otherwise where either does. A gap
-is counted tick by tick, never capped.
+two day fields combine as Dagster's iterator combines them (#1941). A day field
+restricts nothing when one of its items is a bare `*`, or when it names every
+day it can (`*/1`, `1-31`, `0-6`) and the other day field holds a `*`;
+otherwise it restricts the days, `*/2` included. Where both restrict, a day
+fires where either matches, so `0 0 */2 * 1` fires on odd days and on Mondays;
+otherwise where both do, so `0 0 */2 * 0-6` fires on odd days only. A gap is
+counted tick by tick, never capped.
 
 ### Order and commits
 
