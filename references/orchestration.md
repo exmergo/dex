@@ -681,9 +681,13 @@ and each probe's cost is under `probe_cost.sources`.
   as not judged. Neither is a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
-  repeated hour. A day field is restricted unless it is a bare `*`, so
-  `0 2 */2 * 1` ticks on every other day of the month or on a Monday, as
-  Dagster's iterator reads it. An entry Dex wrote is not judged.
+  repeated hour. The two day fields combine as Dagster's iterator combines
+  them (#1941): a day field restricts nothing when one of its items is a bare
+  `*`, or when it names every day it can (`*/1`, `1-31`, `0-6`) and the other
+  day field holds a `*`, and where both restrict, either matching is enough.
+  So `0 2 */2 * 1` ticks on every other day of the month or on a Monday, and
+  `0 2 */2 * 0-6` on every other day of the month only. An entry Dex wrote is
+  not judged.
 
 ### The probe price
 
