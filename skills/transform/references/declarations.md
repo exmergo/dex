@@ -1905,14 +1905,19 @@ time partitions:
   trace to one input relation; a computed one is refused), or a watermark that
   reads another column from `{{ this }}` than the one the partitions are cut
   on. A model whose SQL already reads both vars is accepted as written, with
-  no rewrite. One that reads only one of them for its own purpose is
-  rewritten, with a warning that a partitioned run sets it too. A
+  no rewrite, under the replay rule below. It is refused where it reads them
+  only outside its `{% if is_incremental() %}` branch: its incremental run
+  then keeps the branch's own filter, and a backfill of an old window skips
+  that window's rows. A model with no such branch reads them on every run.
+  One that reads only one of them for its own purpose is rewritten, with a
+  warning that a partitioned run sets it too. A
   `partitions` the model's YAML already holds, which this declaration does
   not state, writes nothing. The rewrite carries jinja control flow, so a
   `--no-parse` plan refuses it (only dbt's compile checks a model's control
   flow).
 - **Replaying a window.** The window selects its whole range on every run, so
-  a partition run again loads it again. The rewrite is refused, naming
+  a partition run again loads it again. The rewrite, and a model accepted as
+  written, is refused, naming
   `incremental_strategy` and `unique_key`, where that would add its rows
   twice: an effective strategy of `append`, or `merge` or `delete+insert`
   (ClickHouse's `delete_insert`) with no `unique_key` (an empty list is

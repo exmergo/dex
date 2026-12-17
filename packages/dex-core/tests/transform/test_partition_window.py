@@ -1674,3 +1674,115 @@ def test_one_project_window_var_is_named_as_the_watermark_arm(events_repo: Path)
     (warning,) = [w for w in result.warnings if "dbt_project.yml sets" in w]
     assert "min_date only" in warning and "watermark arm" in warning
     assert "(partial)" in warning and "window arm" not in warning
+
+
+# --- a model that reads the window vars itself (#1904) ------------------------------
+
+#: The window the model writes for itself, inside its incremental branch.
+OWN_WINDOW = (
+    "where loaded_at >= '{{ var(\"min_date\") }}'\n"
+    "  and loaded_at < '{{ var(\"max_date\") }}'\n"
+)
+
+
+def _own(strategy: str | None, key: Any = "event_id", *, inside: bool = True) -> str:
+    """A model reading both vars: in its branch, or before it, with the branch
+    keeping its plain watermark."""
+
+    sql = _config(strategy, key)
+    if inside:
+        return sql.replace(BRANCH, "\n" + OWN_WINDOW, 1)
+    head, tail = sql.split("{% if", 1)
+    return (
+        head
+        + OWN_WINDOW
+        + "{% if"
+        + tail.replace("where loaded_at >", "and loaded_at >", 1)
+    )
+
+
+def test_a_model_accepted_as_written_under_append_is_refused_naming_the_fields(
+    events_repo: Path,
+):
+    _write_model(events_repo, _own("append"))
+    with pytest.raises(
+        DeclarationError, match=r"'fct_events'.*incremental_strategy.*append"
+    ):
+        _plan(events_repo, declarations=[_declaration()])
+
+    _write_model(events_repo, _own("delete+insert"))
+    result = _plan(events_repo, declarations=[_declaration()])
+    assert result.plan_id and _stored_sql(events_repo, result.plan_id) is None
+
+
+def test_a_model_accepted_as_written_with_no_unique_key_is_refused(events_repo: Path):
+    _write_model(events_repo, _own("merge", key=None))
+    with pytest.raises(DeclarationError, match="unique_key"):
+        _plan(events_repo, declarations=[_declaration()])
+
+
+def test_a_model_reading_the_vars_only_outside_its_branch_is_refused_naming_why(
+    events_repo: Path,
+):
+    _write_model(events_repo, _own("delete+insert", inside=False))
+    with pytest.raises(
+        DeclarationError, match=r"'fct_events'.*only outside its .*is_incremental"
+    ):
+        _plan(events_repo, declarations=[_declaration()])
+
+    _write_model(events_repo, _own("delete+insert", inside=True))
+    assert _plan(events_repo, declarations=[_declaration()]).plan_id
+
+
+@pytest.mark.parametrize(
+    ("sql", "refused", "noted"),
+    [
+        # No branch: every run reads the vars.
+        (
+            "select 1 where d >= '{{ var('min_date') }}' and d < "
+            "'{{ var('max_date') }}'",
+            False,
+            False,
+        ),
+        # Read inside a nested block of the branch.
+        (
+            "{% if is_incremental() %}{% if true %}{{ var('min_date') }}"
+            "{{ var('max_date') }}{% endif %}{% endif %}",
+            False,
+            False,
+        ),
+        # Read only in the branch's else arm, which the full build runs.
+        (
+            "{{ var('min_date') }}{% if is_incremental() %} where x > 1 {% else %}"
+            "{{ var('max_date') }}{% endif %}",
+            True,
+            False,
+        ),
+        # Read only after the branch closes.
+        (
+            "{% if is_incremental() %} where x > 1 {% endif %}{{ var('min_date') }}"
+            "{{ var('max_date') }}",
+            True,
+            False,
+        ),
+        # One read inside is a read of the window in the incremental run.
+        (
+            "{{ var('max_date') }}{% if is_incremental() %}{{ var('min_date') }}"
+            "{% endif %}",
+            False,
+            False,
+        ),
+        # Another condition on is_incremental() is not read: a note.
+        (
+            "{% if not is_incremental() %}{% endif %}{{ var('min_date') }}"
+            "{{ var('max_date') }}",
+            False,
+            True,
+        ),
+    ],
+)
+def test_the_branch_reader_finds_where_the_vars_are_read(sql, refused, noted):
+    refusal, note = pw.branch_refusal(sql, "m")
+
+    assert (refusal is not None) is refused
+    assert (note is not None) is noted

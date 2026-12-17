@@ -30,12 +30,16 @@ same file with LF are one program.
 Where the rewrite cannot be made (no one flat branch, no single watermark
 comparison in it, a watermark on another column than the partitions'), the
 ``partitions`` declaration is refused, naming why. A model whose SQL already
-reads both vars is accepted as written.
+reads both vars is accepted as written, held to the same replay rule below and
+refused where it reads them only outside its ``{% if is_incremental() %}``
+branch, whose incremental run then keeps its own filter (:func:`branch_refusal`,
+#1904).
 
 The window selects its whole range on every run, so a re-run partition loads it
-again. The rewrite is refused where that run would add the rows twice
-(:func:`replay_refusal`): an effective ``incremental_strategy`` of ``append``,
-or ``merge`` or ``delete+insert`` with no ``unique_key``.
+again. The rewrite, and a model accepted as written, is refused where that run
+would add the rows twice (:func:`replay_refusal`): an effective
+``incremental_strategy`` of ``append``, or ``merge`` or ``delete+insert`` with
+no ``unique_key``.
 """
 
 from __future__ import annotations
@@ -60,6 +64,7 @@ __all__ = [
     "Block",
     "Nested",
     "apply",
+    "branch_refusal",
     "check_rewrite",
     "flat_block",
     "nested_shape",
@@ -1188,6 +1193,78 @@ def replay_refusal(
     return None, None
 
 
+def _incremental_bodies(sql: str) -> tuple[list[tuple[int, int]], bool]:
+    """The spans of every plain ``{% if is_incremental() %}`` branch's own
+    body (up to its ``elif``, ``else`` or ``endif``, nested blocks included),
+    and whether ``is_incremental()`` is tested in any other condition, which
+    leaves the incremental program unread here."""
+
+    regions, _text = jinja_regions(sql)
+    spans: list[tuple[int, int]] = []
+    other = False
+    # One entry per open ``if``: the start of a plain branch's body, or None.
+    stack: list[int | None] = []
+    for region in regions:
+        if region.kind != "statement":
+            continue
+        word = _word(region.body)
+        head = word.split(" ")[0]
+        if head == "if":
+            plain = bool(_IF_INCREMENTAL.fullmatch(word))
+            other = other or (not plain and "is_incremental" in word)
+            stack.append(region.end if plain else None)
+        elif head in ("elif", "else", "endif") and stack:
+            start = stack[-1]
+            if start is not None:
+                spans.append((start, region.start))
+            if head == "elif":
+                other = other or "is_incremental" in word
+            if head == "endif":
+                stack.pop()
+            else:
+                stack[-1] = None
+        elif "is_incremental" in word:
+            other = True
+    return spans, other
+
+
+def branch_refusal(sql: str, model: str) -> tuple[str | None, str | None]:
+    """``(refusal, note)`` for a model that reads both window vars itself:
+    refused where every read sits outside its ``{% if is_incremental() %}``
+    branch, so the incremental run keeps the branch's own filter and a
+    backfill of an old window skips that window's rows (#1904). A model with
+    no such branch reads the vars on every run; one testing
+    ``is_incremental()`` in another condition is a note."""
+
+    spans, other = _incremental_bodies(sql)
+    if not spans:
+        if other:
+            return None, (
+                f"'{model}' tests is_incremental() in a condition other than a "
+                "plain `{% if is_incremental() %}`, so whether its incremental "
+                "run reads var('min_date') and var('max_date') was not checked"
+            )
+        return None, None
+    regions, _text = jinja_regions(sql)
+    inside = any(
+        call.callee == "var" and call.args and call.args[0] in WINDOW_VARS
+        for region in regions
+        if any(lo <= region.start < hi for lo, hi in spans)
+        for call in region.calls
+    )
+    if inside:
+        return None, None
+    return (
+        f"'{model}' declares partitions and reads var('min_date') and "
+        "var('max_date') only outside its `{% if is_incremental() %}` branch, so "
+        "its incremental run keeps the branch's own filter and a backfill of an "
+        "old window skips that window's rows. Read both vars inside the branch "
+        "(the window as `>= min_date` and `< max_date` on the partitions' "
+        "column), or remove them and let the plan that declares partitions "
+        "write the window"
+    ), None
+
+
 # --- the plan's pass ----------------------------------------------------------------
 
 
@@ -1256,7 +1333,18 @@ def apply(
             continue
         reads = reads_window_vars(sql)
         if reads == set(WINDOW_VARS):
-            continue  # accepted as written; an agent's rewrite is checked below
+            # Accepted as written (an agent's rewrite is checked below), and
+            # held to the rules the rewrite is: the vars govern the incremental
+            # run, and a re-run window replaces its rows (#1904).
+            for refusal, note in (
+                branch_refusal(sql, label),
+                replay_refusal(files, path, label, dialect),
+            ):
+                if refusal is not None:
+                    raise DeclarationError(refusal)
+                if note is not None:
+                    notes.append(note)
+            continue
         if reads:
             (one,) = reads
             notes.append(

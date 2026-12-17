@@ -467,8 +467,9 @@ dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applie
                                      be written (no one flat branch, no single watermark comparison),
                                      and where a re-run would load the window twice (append, or merge
                                      or delete+insert with no unique_key); a model reading both vars
-                                     is accepted as written (#1739;
-                                     skills/transform/references/declarations.md)
+                                     is accepted as written, under the same replay rule, and refused
+                                     where it reads them only outside its is_incremental() branch
+                                     (#1739, #1904; skills/transform/references/declarations.md)
 dex transform apply [plan-id]     -> write diffs into the dbt project (a reviewable git diff);
                                      no id means the latest unapplied plan of any kind, named in
                                      data.resolved_plan and a warnings line, and an empty id is refused
