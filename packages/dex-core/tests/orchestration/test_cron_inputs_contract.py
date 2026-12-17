@@ -316,14 +316,18 @@ def play(project: Project, days: Days, *, todays_rule: bool = False) -> list[str
                         def mid_build(
                             started: datetime = evaluated, day_key: str = latest
                         ) -> None:
-                            # The run is in progress, and by the second
-                            # evaluation no longer newly requested.
-                            with freeze_time(started + timedelta(seconds=10)):
+                            # The run is in progress. The first evaluation
+                            # is the one after the request, which reads it;
+                            # the load lands after it, so the second reads
+                            # only that the run is still going.
+                            assert (
+                                evaluate(started + timedelta(seconds=30), day_key) == []
+                            )
+                            with freeze_time(started + timedelta(seconds=35)):
                                 land()
-                            # Before the daemon's next evaluation, at 65s.
-                            for seconds_in in (30, 45):
-                                at_time = started + timedelta(seconds=seconds_in)
-                                assert evaluate(at_time, day_key) == []
+                            assert (
+                                evaluate(started + timedelta(seconds=45), day_key) == []
+                            )
 
                         MID_BUILD["mart"] = mid_build
                     with freeze_time(evaluated + timedelta(seconds=20)):
