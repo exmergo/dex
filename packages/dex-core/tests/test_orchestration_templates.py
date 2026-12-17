@@ -305,10 +305,17 @@ def test_the_bound_is_far_above_a_real_component_file():
 # --- many openings and no closing (#1787's review) -----------------------------------
 
 
+#: Openings, then a span long enough that rereading or copying it once per
+#: opening takes many seconds, while one linear read takes a few hundredths: a
+#: slow runner stays inside :func:`_quick`'s limit and a regression does not.
+OPENINGS = 32_768
+MANY_OPENINGS = "{{" * OPENINGS + "x" * 4_194_304
+
+
 def test_many_unclosed_openings_are_read_in_linear_time():
-    attributes = {"target": "{{" * 131_072}
+    attributes = {"target": MANY_OPENINGS}
     problems = _quick(lambda: attribute_problems(attributes))
-    assert len(problems) == 131_072
+    assert len(problems) == OPENINGS
     assert set(problems) == {TemplateProblem("target", "unclosed")}
     assert _quick(lambda: without_allowed_templates(attributes)) == attributes
 
@@ -316,10 +323,10 @@ def test_many_unclosed_openings_are_read_in_linear_time():
 def test_many_openings_one_closing_closes_are_read_in_linear_time():
     # One `}}` closes every opening: each opening is matched in place, never
     # by copying the rest of the span (#1785 and #1787, CodeRabbit's third
-    # pass). A copy per opening takes seconds here.
-    attributes = {"target": "{{" * 262_144 + "}}"}
+    # pass).
+    attributes = {"target": MANY_OPENINGS + "}}"}
     problems = _quick(lambda: attribute_problems(attributes))
-    assert len(problems) == 262_144
+    assert len(problems) == OPENINGS
     assert set(problems) == {TemplateProblem("target", "not_allowed")}
     assert _quick(lambda: without_allowed_templates(attributes)) == attributes
 
