@@ -2055,6 +2055,8 @@ def partitions_changes(
     before: Mapping[str, str] | None,
     after: Mapping[str, str],
     paths: Iterable[str],
+    *,
+    complete: bool = True,
 ) -> list[str]:
     """The models whose declared ``partitions`` differ between ``before`` and
     ``after`` (#1903): added, changed or removed. A ``partitions`` written in
@@ -2064,9 +2066,10 @@ def partitions_changes(
     Only the models a YAML file in ``paths`` names, on either side, are read: a
     version of a versioned model by its label (``dim_teams.v2``). The two
     declarations are compared as parsed values, so reflowing the YAML is not a
-    change. With ``before`` unknown (``None``), every such model is returned,
-    since a removal cannot be told from no ``partitions`` at all, so the
-    obligation reads unchecked rather than going missing. Never raises.
+    change. With ``before`` unknown (``None``), or not ``complete`` (some file's
+    earlier state could not be read), every such model is returned, since a
+    removal cannot be told from no ``partitions`` at all, so the obligation
+    reads unchecked rather than going missing. Never raises.
     """
 
     from .drafting import read_declared
@@ -2083,7 +2086,7 @@ def partitions_changes(
         except Exception:  # an unreadable side reads as none
             return None
 
-    if before is None:
+    if before is None or not complete:
         # Nothing to compare with: a removal reads as no partitions after, so
         # every model the plan's YAML names counts, declared or not.
         return sorted(names)

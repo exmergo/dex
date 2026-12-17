@@ -26,7 +26,7 @@ import sqlglot
 from exmergo_dex_core.dbt_tests import IncrementalUnitTest, window_kind
 from exmergo_dex_core.semantic_declarations import DeclarationError
 from exmergo_dex_core.transform import partition_window as pw
-from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+from exmergo_dex_core.transform.plans import EditKind, EditOp, PlanEdit
 from exmergo_dex_core.transform.row_attribution import (
     naming_resolver,
     render_model_sql,
@@ -2321,3 +2321,45 @@ def test_an_unrecorded_plan_reads_the_change_from_git(tmp_path: Path):
     # A file the plan creates had no partitions before it.
     created = _yaml_edit(described, None)
     assert "fct_events" in _replay_inputs({**base, "edits": [created]})
+
+
+@pytest.mark.parametrize("unread_first", [True, False])
+def test_a_removal_is_kept_beside_a_yaml_file_whose_earlier_state_is_unread(
+    tmp_path: Path, unread_first: bool
+):
+    import subprocess
+
+    from exmergo_dex_core.dbt_project import content_hash
+
+    project = _yaml_project(tmp_path, _schema(_DECLARED_YAML))
+    other = "version: 2\nmodels:\n  - name: dim_other\n"
+    (project / "models" / "other.yml").write_text(other, encoding="utf-8")
+    git = ["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True)  # noqa: S603
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)  # noqa: S603
+    (project / "models" / "schema.yml").unlink()
+    removed = PlanEdit(
+        path="models/schema.yml",
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.DELETE,
+        old_content_hash=content_hash(_schema(_DECLARED_YAML)),
+    )
+
+    def found(other_preimage: str) -> Any:
+        edited = _yaml_edit(other, other_preimage).model_copy(
+            update={"path": "models/other.yml"}
+        )
+        edits = [edited, removed] if unread_first else [removed, edited]
+        return _replay_inputs(
+            {
+                "edits": edits,
+                "manifest": _yaml_manifest(partitioned=False),
+                "project": project,
+                "repo_root": tmp_path,
+                "project_dir": ".",
+            }
+        )
+
+    assert "fct_events" in found(other)  # both earlier states read
+    assert "fct_events" in found("version: 2\n")  # the other one is not HEAD's

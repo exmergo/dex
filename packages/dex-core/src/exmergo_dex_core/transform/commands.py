@@ -9391,15 +9391,14 @@ def _partitions_changed(inputs: dict[str, Any], edits: list[Any]) -> list[str]:
         view = load_project(Path(project))
         files = {path: source.content for path, source in view.files.items()}
         after = dict(files)
-        before: dict[str, str] | None = dict(files)
+        before = dict(files)
+        complete = True
         repo_root = inputs.get("repo_root")
         for edit in yaml_edits:
             if edit.op is EditOp.DELETE:
                 after.pop(edit.path, None)
             elif edit.new_content is not None:
                 after[edit.path] = edit.new_content
-            if before is None:
-                continue
             if edit.old_content_hash is None:
                 before.pop(edit.path, None)  # the plan creates the file
                 continue
@@ -9409,10 +9408,13 @@ def _partitions_changed(inputs: dict[str, Any], edits: list[Any]) -> list[str]:
                 else None
             )
             if head is None or content_hash(head) != edit.old_content_hash:
-                before = None
-            else:
+                complete = False
+            # Kept even where it is not the preimage, for the models it names:
+            # a file the plan deletes names none after it.
+            if head is not None:
                 before[edit.path] = head
-        return partitions_changes(before, after, [e.path for e in yaml_edits])
+        paths = [e.path for e in yaml_edits]
+        return partitions_changes(before, after, paths, complete=complete)
     return []
 
 
