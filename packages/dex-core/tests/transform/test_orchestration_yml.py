@@ -904,7 +904,13 @@ def test_an_orchestration_root_spelled_in_another_case_is_refused(repo):
     `Orchestration` folder: refused. On one that keeps case (Linux), it is a
     folder of its own."""
 
-    (repo / ORCH).rename(repo / "Orchestration")
+    # Through a name of its own: on a casefolded Linux folder a rename that
+    # changes case only finds its target is its source, and does nothing.
+    (repo / ORCH).rename(repo / "orchestration-renamed")
+    (repo / "orchestration-renamed").rename(repo / "Orchestration")
+    listed = [entry.name for entry in repo.iterdir()]
+    assert "Orchestration" in listed
+    assert ORCH not in listed
     from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
 
     surface = OrchestrationSurface(repo_root=repo, path=ORCH)
