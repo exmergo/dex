@@ -413,3 +413,39 @@ def test_a_dictionary_config_keeps_a_model_out_when_its_select_is_edited(
     apply(root, plan(root, edited).plan_id)
 
     assert _models(root) == {"fct_a"}
+
+
+@pytest.mark.parametrize(
+    "nested", ["{'enabled': false}", "{'materialized': 'ephemeral'}"]
+)
+def test_a_setting_nested_in_meta_is_not_the_models_config(
+    tmp_path, monkeypatch, nested
+):
+    pin_clock(monkeypatch)
+    # `~` is Jinja, not Python: the reader falls back from parsing the call.
+    config = f"{{{{ config({{'meta': {nested}, 'alias': 'a' ~ 'b'}}) }}}}"
+    root = repo(
+        tmp_path, {"fct_a": "select 1 as id\n", "stg_b": f"{config}\nselect 2 as id\n"}
+    )
+    _manifest(root, {"fct_a": {}, "stg_b": {}})
+
+    edited = _sql("models/stg_b.sql", f"{config}\nselect 3 as id\n")
+    apply(root, plan(root, edited).plan_id)
+
+    assert _models(root) == {"fct_a", "stg_b"}
+
+
+def test_a_top_level_setting_beside_jinja_is_still_read():
+    from exmergo_dex_core.transform.materialization import call_value
+
+    assert call_value("{'enabled': false, 'alias': 'a' ~ 'b'}", "enabled") == (
+        True,
+        "false",
+    )
+    assert call_value("enabled=false, alias='a' ~ 'b'", "enabled") == (True, "false")
+    assert call_value(
+        "{'meta': {'enabled': false}, 'alias': 'a' ~ 'b'}", "enabled"
+    ) == (
+        False,
+        None,
+    )
