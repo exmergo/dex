@@ -443,6 +443,8 @@ def test_a_top_level_setting_beside_jinja_is_still_read():
         "false",
     )
     assert call_value("enabled=false, alias='a' ~ 'b'", "enabled") == (True, "false")
+    escaped = "{'meta': {'note': 'a\\'b' ~ 'c'}, 'enabled': false}"
+    assert call_value(escaped, "enabled") == (True, "false")
     assert call_value(
         "{'meta': {'enabled': false}, 'alias': 'a' ~ 'b'}", "enabled"
     ) == (

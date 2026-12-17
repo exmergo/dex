@@ -144,14 +144,19 @@ def call_value(arguments: str, key: str) -> tuple[bool, Any]:
 
 
 def _depth(text: str, end: int) -> int:
-    """How many brackets are open at ``end`` in ``text``, quoted text read as
-    nothing."""
+    """How many brackets are open at ``end`` in ``text``, quoted text (its
+    escaped characters included) read as nothing."""
 
     depth = 0
     quote: str | None = None
+    escaped = False
     for char in text[:end]:
         if quote is not None:
-            if char == quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True  # an escaped quote does not close the string
+            elif char == quote:
                 quote = None
         elif char in "'\"":
             quote = char
