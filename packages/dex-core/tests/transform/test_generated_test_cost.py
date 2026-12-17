@@ -1112,3 +1112,187 @@ def test_a_motherduck_relation_is_named_in_the_token_s_database(tmp_path: Path):
     assert row["cost"]["relations"] == ["shop.analytics.fct_orders"]
     assert row["cost"]["estimate"] == pricing.PULSE_STATEMENT_MINIMUM_SECONDS
     assert report["cost"]["unit"] == "seconds"
+
+
+@pytest.mark.parametrize(
+    "destination,expected", [("new", "proj.raw.new"), ("{{ var('table') }}", None)]
+)
+@pytest.mark.parametrize("kind", ["schema_yml", "semantic_yml"])
+def test_source_placement_in_plan(tmp_path, destination, expected, kind):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    old = (
+        "sources: [{name: raw, database: proj, "
+        "tables: [{name: orders, identifier: old}]}]"
+    )
+    path = "models/sources.yml"
+    view = _view(
+        tmp_path,
+        {},
+        {
+            "source.p.raw.orders": {
+                "source_name": "raw",
+                "name": "orders",
+                "database": "proj",
+                "schema": "raw",
+                "identifier": "old",
+            }
+        },
+    )
+    view.files = {path: SimpleNamespace(content=old)}
+    edit = PlanEdit(
+        path=path,
+        kind=EditKind(kind),
+        op=EditOp.UPSERT,
+        new_content=old.replace("old", f'"{destination}"'),
+    )
+    adapter = _Adapter(
+        {"proj.raw.old": (1, 50, "table"), "proj.raw.new": (1, 500, "table")}
+    )
+    row = _row(reads=[{"relation": "source('raw', 'orders')"}])
+    test_cost.price(
+        _engine(prod="analytics", project="proj", datasets=["raw"]),
+        {"tests": [row]},
+        view=view,
+        edits=[edit],
+        adapter_factory=lambda: adapter,
+    )
+    assert adapter.asked == ([expected] if expected else [])
+    if expected:
+        assert row["cost"]["estimate"] == 500
+    else:
+        assert row["cost"]["reason"] == "placement_changed"
+
+
+@pytest.mark.parametrize(
+    "owner,expected,size", [("a", "new", 100), ("b", "orders", 10)]
+)
+def test_scheduled_check_through_view_uses_renamed_source(
+    tmp_path, monkeypatch, owner, expected, size
+):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform import orchestration_jobs_plan as jobs
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    key = f"source.{owner}.raw.orders"
+    view = _view(
+        tmp_path,
+        _node(
+            "orders_view",
+            depends_on={"nodes": [key]},
+            compiled_code="select * from proj.raw.orders",
+        ),
+        {
+            key: {
+                "package_name": owner,
+                "resource_type": "source",
+                "source_name": "raw",
+                "name": "orders",
+                "database": "proj",
+                "schema": "raw",
+                "identifier": "orders",
+                "relation_name": "proj.raw.orders",
+            }
+        },
+    )
+    before = "sources: [{name: raw, database: proj, tables: [{name: orders}]}]"
+    before = before.replace("name: raw", "name: raw, overrides: a")
+    path = "models/sources.yml"
+    view.files = {path: SimpleNamespace(content=before)}
+    edit = PlanEdit(
+        path=path,
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.UPSERT,
+        new_content=before.replace("orders}", "orders, identifier: new}"),
+    )
+    adapter = _Adapter(
+        {
+            "proj.analytics.orders_view": (1, None, "view"),
+            "proj.raw.orders": (1, 10, "table"),
+            "proj.raw.new": (1, 100, "table"),
+        }
+    )
+    engine = _engine(prod="analytics", project="proj", datasets=["raw"])
+    engine._adapter = lambda _: adapter
+    monkeypatch.setattr(test_cost, "_load_view", lambda _: view)
+    job = {"name": "checks", "runs_per_day": 1}
+    jobs._price(
+        engine,
+        job,
+        [{"model": "orders_view", "test": "unique", "monitor": False}],
+        edits=[edit],
+    )
+    assert adapter.asked == ["proj.analytics.orders_view", f"proj.raw.{expected}"]
+    assert job["price"]["by_test"][0]["cost"]["estimate"] == size
+
+
+@pytest.mark.parametrize(
+    "before,after,expected",
+    [
+        (
+            "overrides: a, schema: landing",
+            "overrides: a, schema: other",
+            "proj.other.api_orders",
+        ),
+        (
+            "overrides: a, tables: [{name: orders}]",
+            "overrides: a, database: next, tables: [{name: orders}]",
+            "next.landing.api_orders",
+        ),
+        ("overrides: a, schema: landing", "overrides: a", None),
+        (
+            "description: unrelated",
+            "database: proj, tables: [{name: orders}]",
+            "proj.raw.orders",
+        ),
+    ],
+)
+def test_package_source_placement(tmp_path, before, after, expected):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    view = _view(
+        tmp_path,
+        {},
+        {
+            "source.a.raw.orders": {
+                "package_name": "a",
+                "source_name": "raw",
+                "name": "orders",
+                "database": "proj",
+                "schema": "landing",
+                "identifier": "api_orders",
+            }
+        },
+    )
+    path = "models/sources.yml"
+
+    def declaration(fields):
+        return "sources: [{name: raw, " + fields + "}]"
+
+    view.files = {
+        path: SimpleNamespace(
+            content=declaration(before)
+            if before.startswith("overrides")
+            else "version: 2"
+        )
+    }
+    edit = PlanEdit(
+        path=path,
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.UPSERT,
+        new_content=declaration(after),
+    )
+    adapter = _Adapter({"proj.landing.api_orders": (1, 10, "table")})
+    row = _row(reads=[{"relation": "source('raw', 'orders')"}])
+    test_cost.price(
+        _engine(prod="analytics"),
+        {"tests": [row]},
+        view=view,
+        edits=[edit],
+        adapter_factory=lambda: adapter,
+    )
+    assert adapter.asked == ([expected] if expected else [])
+    if expected is None:
+        assert row["cost"]["reason"] == "placement_changed"

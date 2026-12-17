@@ -173,6 +173,11 @@ def complete(
                 report,
                 observed,
                 {name: source.relation for name, source in graph.sources.items()},
+                unresolved=frozenset(
+                    name
+                    for name, source in graph.sources.items()
+                    if source.placement_unresolved
+                ),
             )
         )
     return warnings
