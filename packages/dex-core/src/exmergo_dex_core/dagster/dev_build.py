@@ -33,6 +33,7 @@ import contextlib
 import ctypes
 import importlib
 import io
+import logging
 import os
 import subprocess
 import sys
@@ -129,6 +130,63 @@ class DevBuildRun:
 # --- the load ------------------------------------------------------------------------
 
 
+def _flush_stdout() -> None:
+    """Write out what Python and the C library each still hold for stdout."""
+
+    sys.__stdout__.flush()
+    ctypes.CDLL("ucrtbase" if os.name == "nt" else None).fflush(None)
+
+
+@contextlib.contextmanager
+def _stdout_to(stream: Any) -> Iterator[None]:
+    """What the process writes to its stdout goes to ``stream`` meanwhile: the
+    CLI's stdout is its one JSON envelope (#1876).
+
+    ``sys.stdout`` is redirected, and so is every logging handler already bound
+    to it: dbt's event logger holds the stdout it was set up with, so its
+    warnings (a selector that matches nothing, read while the component builds
+    its jobs) would pass a redirect of ``sys.stdout`` alone. Each handler gets
+    its stream back on the way out.
+
+    Where ``stream`` has a file descriptor (stderr, for the load), stdout's
+    descriptor is pointed at it too, and restored after: a child process and
+    native code write there, past ``sys.stdout``."""
+
+    stdout = sys.stdout
+    moved: list[tuple[logging.StreamHandler, Any]] = []
+    loggers = [logging.getLogger()] + [
+        found
+        for found in list(logging.Logger.manager.loggerDict.values())
+        if isinstance(found, logging.Logger)
+    ]
+    for logger in loggers:
+        for handler in list(logger.handlers):
+            if not isinstance(handler, logging.StreamHandler) or isinstance(
+                handler, logging.FileHandler
+            ):
+                continue
+            if handler.stream is stdout or handler.stream is sys.__stdout__:
+                moved.append((handler, handler.stream))
+                handler.setStream(stream)
+    try:
+        with contextlib.ExitStack() as restore:
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                out, to = sys.__stdout__.fileno(), stream.fileno()
+                # Flushed on both sides: what was held before belongs on
+                # stdout, and what is still held at the end on ``stream``.
+                _flush_stdout()
+                saved = os.dup(out)
+                restore.callback(os.close, saved)
+                restore.callback(os.dup2, saved, out)
+                restore.callback(_flush_stdout)
+                os.dup2(to, out)
+            restore.enter_context(contextlib.redirect_stdout(stream))
+            yield
+    finally:
+        for handler, previous in moved:
+            handler.setStream(previous)
+
+
 @contextlib.contextmanager
 def _importable(orchestration_dir: Path, root_module: str | None) -> Iterator[None]:
     """The project's ``src`` importable for the load, and its modules forgotten
@@ -183,27 +241,36 @@ def _root_module(orchestration_dir: Path) -> str | None:
     return name if isinstance(name, str) else None
 
 
-def _reason(error: BaseException, orchestration_dir: Path) -> str:
-    """What was wrong, without a traceback.
-
-    A component tree wraps the component's own refusal in errors that only say
-    where, so the chain is read for it: a Dex refusal is taken as it stands, a
-    duplicate asset key is named, and anything else is its type and the last
-    file of the project it was raised from, its message withheld."""
+def _chain(error: BaseException) -> list[BaseException]:
+    """``error`` and every error it was raised from, outermost first."""
 
     chain: list[BaseException] = []
     seen: BaseException | None = error
     while seen is not None and seen not in chain:
         chain.append(seen)
         seen = seen.__cause__ or seen.__context__
+    return chain
+
+
+def _reason(error: BaseException, orchestration_dir: Path) -> str:
+    """What was wrong, without a traceback.
+
+    A component tree wraps the component's own refusal in errors that only say
+    where, so the chain is read for it: a Dex refusal is taken as it stands,
+    Dagster's own duplicate-key refusal is named by its key, and anything else
+    is its type and the last file of the project it was raised from, its
+    message withheld. A project file raising text that reads like either is a
+    project file: only where the error was raised decides (#1876)."""
+
+    chain = _chain(error)
     for found in chain:
         # Dex's own refusal, raised in Dex's code: a project file raising one
         # of Dex's error types is a project file, and its words are withheld.
-        if isinstance(found, DexError) and _raised_under(found, _DEX_ROOT):
+        if isinstance(found, DexError) and _raised_by_dex(found):
             # The component's refusal is read here in-process, so its message
             # is said as it stands, without the code's bracket (#1838).
             return getattr(found, "message", None) or str(found)
-    duplicated = next((k for k in map(_duplicate_key, chain) if k), None)
+    duplicated = _dagster_duplicate_key(chain)
     if duplicated is not None:
         return f"duplicate asset key {duplicated}"
     kind = type(chain[-1]).__name__
@@ -221,9 +288,8 @@ def _reason(error: BaseException, orchestration_dir: Path) -> str:
 _DEX_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _raised_under(error: BaseException, root: Path) -> bool:
-    """Whether ``error`` was raised from a file under ``root``, a resolved
-    package folder; False for one never raised."""
+def _last_frame_under(error: BaseException, root: Path) -> bool:
+    """Whether ``error`` was raised from a frame in a file under ``root``."""
 
     import traceback
 
@@ -234,6 +300,22 @@ def _raised_under(error: BaseException, root: Path) -> bool:
         return Path(frames[-1].filename).resolve().is_relative_to(root)
     except (OSError, ValueError):
         return False
+
+
+def _raised_by_dex(error: BaseException) -> bool:
+    """Whether ``error`` was raised from a frame in Dex's own package."""
+
+    return _last_frame_under(error, _DEX_ROOT)
+
+
+def _raised_by_dagster(error: BaseException) -> bool:
+    """Whether ``error`` was raised from a frame in the installed Dagster: a
+    project folder may hold the virtual environment Dagster is installed in,
+    so Dagster is told by its own package, not by being outside the project."""
+
+    import dagster
+
+    return _last_frame_under(error, Path(dagster.__file__).resolve().parent)
 
 
 def _raised_in(chain: Sequence[BaseException], orchestration_dir: Path) -> str | None:
@@ -261,8 +343,10 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
     """The code location's definitions, loaded in ``dev_build``.
 
     Raises :class:`DevBuildLoadError` for anything that stops the load: a
-    component refusal (its own message), a team's defs file that raises, two
-    assets over one key.
+    component refusal (its own message), a team's defs file that raises (its
+    type and place), two assets over one key (Dagster's own refusal, with the
+    files defining the key). What the code location prints while it loads goes
+    to stderr: the CLI's stdout is its one JSON envelope (#1876).
     """
 
     import dagster as dg
@@ -271,6 +355,7 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
     reason: str | None = None
     tree = None
     with (
+        _stdout_to(sys.stderr),
         _importable(orchestration_dir, _root_module(orchestration_dir)),
         _dev_build_load(build),
     ):
@@ -280,7 +365,8 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
             dg.Definitions.validate_loadable(definitions)
         except Exception as error:
             reason = _reason(error, orchestration_dir)
-            duplicated = _duplicate_key(error)
+            # The definers are looked up under the gate that names the key.
+            duplicated = _dagster_duplicate_key(_chain(error))
             if duplicated is not None and tree is not None:
                 definers = _definers(tree, orchestration_dir, duplicated)
                 if definers:
@@ -294,24 +380,28 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
     return definitions
 
 
-def _duplicate_key(error: BaseException) -> str | None:
-    """The asset key a duplicate-key refusal names, as Dagster wrote it.
-
-    None for an error raised anywhere but in Dagster's own package, or never
-    raised at all: the same words from any other code are withheld like any
-    other message. Asked of the package rather than of the project's folder,
-    which may hold the virtual environment Dagster is installed in. None too
-    where the words are only part of the message: Dagster quotes a name it
-    refuses, and the name is the project's."""
+def _dagster_duplicate_key(chain: Sequence[BaseException]) -> str | None:
+    """The asset key Dagster's own duplicate-key refusal names, as Dagster
+    wrote it: only a ``DagsterInvalidDefinitionError`` raised in Dagster's
+    code is read, so a project file raising the same words names nothing. The
+    words must be its whole message: Dagster also quotes a name it refuses, and
+    that name is the project's."""
 
     import re
 
-    import dagster as dg
+    from dagster import DagsterInvalidDefinitionError
 
-    if not _raised_under(error, Path(dg.__file__).resolve().parent):
-        return None
-    found = re.fullmatch(r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error))
-    return found.group(1) if found else None
+    for error in chain:
+        if not isinstance(error, DagsterInvalidDefinitionError):
+            continue
+        if not _raised_by_dagster(error):
+            continue
+        found = re.fullmatch(
+            r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error)
+        )
+        if found:
+            return found.group(1)
+    return None
 
 
 def _definers(tree: Any, orchestration_dir: Path, key: str) -> list[str]:
@@ -473,7 +563,7 @@ def materialize(
     try:
         with (
             dg.DagsterInstance.ephemeral() as instance,
-            contextlib.redirect_stdout(sink),
+            _stdout_to(sink),
         ):
             job = definitions.resolve_implicit_global_asset_job_def().get_subset(
                 asset_selection=set(selected),
@@ -583,38 +673,6 @@ def _was_interrupted(result: Any) -> bool:
     return False
 
 
-def _flush_stdout() -> None:
-    """Write out what Python and the C library each still hold for stdout."""
-
-    sys.__stdout__.flush()
-    ctypes.CDLL("ucrtbase" if os.name == "nt" else None).fflush(None)
-
-
-@contextlib.contextmanager
-def _stdout_to_stderr() -> Iterator[None]:
-    """What is written to stdout goes to stderr: what Python prints, and what a
-    child process or native code writes to the descriptor, which
-    ``redirect_stdout`` alone leaves on stdout.
-
-    It holds for the whole process while it lasts, as ``redirect_stdout``
-    does. Where the process has no stdout or stderr descriptor, only what
-    Python prints is moved."""
-
-    with contextlib.ExitStack() as restore:
-        with contextlib.suppress(AttributeError, OSError, ValueError):
-            out, err = sys.__stdout__.fileno(), sys.__stderr__.fileno()
-            # Flushed on both sides of the load: what was held before it
-            # belongs on stdout, what it left held belongs on stderr.
-            _flush_stdout()
-            saved = os.dup(out)
-            restore.callback(os.close, saved)
-            restore.callback(os.dup2, saved, out)
-            restore.callback(_flush_stdout)
-            os.dup2(err, out)
-        restore.enter_context(contextlib.redirect_stdout(sys.stderr))
-        yield
-
-
 def run_dev_build(
     orchestration_dir: Path,
     build: DevBuild,
@@ -628,10 +686,7 @@ def run_dev_build(
     from ..dagster_dependency import ensure_available
 
     ensure_available()
-    # A defs module may print as it is imported, or start a process that does,
-    # and the CLI's stdout is one JSON envelope.
-    with _stdout_to_stderr():
-        definitions = load(orchestration_dir, build)
+    definitions = load(orchestration_dir, build)
     return materialize(
         definitions, unique_ids, build.trace, timeout=timeout, on_expire=on_expire
     )

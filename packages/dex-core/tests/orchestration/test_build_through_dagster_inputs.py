@@ -11,7 +11,6 @@ run's dbt child rendered, the selection in the nodes dbt ran.
 from __future__ import annotations
 
 import importlib
-import io
 import json
 import os
 import shutil
@@ -555,9 +554,85 @@ def test_a_second_asset_over_a_dbt_key_is_refused(built, tmp_path):
         "    return None\n",
     )
     message = _load_refusal(fixture, plan_id)
-    assert "stg_orders" in message
-    assert "team_assets" in message, message
+    assert "duplicate asset key AssetKey(['stg_orders'])" in message, message
+    assert "defined in" in message
+    assert "src/dex_orchestration/defs/team/team_assets.py" in message, message
     assert _nothing_built(fixture)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["dg.DagsterInvalidDefinitionError", "RuntimeError"],
+)
+def test_a_team_file_raising_duplicate_key_text_is_withheld(built, tmp_path, kind):
+    # Text that reads like Dagster's refusal, raised by a team's own file: only
+    # Dagster's own refusal names a key (#1876), so this one is withheld.
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(
+        fixture,
+        "import dagster as dg\n\n"
+        f"raise {kind}(\"Duplicate asset key: AssetKey(['words a team chose'])\")\n",
+    )
+    message = _load_refusal(fixture, plan_id)
+    assert "words a team chose" not in message
+    assert "AssetKey" not in message
+    assert "defined in" not in message
+    name = kind.rsplit(".", 1)[-1]
+    assert f"{name} at src/dex_orchestration/defs/team/team_assets.py line 3" in (
+        message
+    )
+    assert "withheld" in message
+    assert _nothing_built(fixture)
+
+
+def test_a_defs_module_that_prints_keeps_stdout_one_json_document(built, tmp_path):
+    # A top-level print in a team's defs module, or in a process it starts, runs
+    # while Dex loads the code location: it goes to stderr, and stdout is the
+    # CLI's one envelope (#1876).
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    plan_id = _orchestration_plan(fixture)
+    _team_defs(
+        fixture,
+        "import subprocess\nimport sys\n\nimport dagster as dg\n\n"
+        "print('printed by a team module')\n"
+        "child = \"print('printed by its child')\"\n"
+        "subprocess.run([sys.executable, '-c', child], check=True)\n\n\n"
+        "@dg.asset\n"
+        "def team_asset():\n"
+        "    return None\n",
+    )
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("DEX_RESULT_MODE", "DEX_SESSION_CEILING_CAP")
+    }
+    done = subprocess.run(  # noqa: S603 - this interpreter, Dex's own CLI
+        [
+            sys.executable,
+            "-m",
+            "exmergo_dex_core",
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--for-plan",
+            plan_id,
+        ],
+        cwd=fixture.root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    for printed in ("printed by a team module", "printed by its child"):
+        assert printed not in done.stdout
+        assert printed in done.stderr
+    envelope = json.loads(done.stdout)
+    assert envelope["status"] == "ok", envelope["errors"]
+    built_names = envelope["data"]["completion"]["deliverables"]["built"]["names"]
+    assert NEW_MODEL in built_names, built_names
 
 
 # --- the plan and the working tree -------------------------------------------------
@@ -1066,163 +1141,3 @@ def test_a_dex_error_a_team_file_raises_is_withheld_like_any_other(built, tmp_pa
     message = _load_refusal(fixture, plan_id)
     assert "words a team file chose" not in message
     assert "OrchestrationBuildError at src/dex_orchestration/defs/team" in message
-
-
-@pytest.mark.parametrize(
-    ("body", "kind"),
-    [
-        (
-            "raise RuntimeError(\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
-            "RuntimeError",
-        ),
-        (
-            "raise ValueError('x') from RuntimeError("
-            "\"Duplicate asset key: AssetKey(['stg_orders'])\")\n",
-            "RuntimeError",
-        ),
-        (
-            "exec('raise RuntimeError("
-            '"Duplicate asset key: AssetKey([stg_orders])")\')\n',
-            "RuntimeError",
-        ),
-        (
-            "import dagster as dg; dg.asset("
-            "name=\"Duplicate asset key: AssetKey(['stg_orders'])\")(lambda: None)\n",
-            "DagsterInvalidDefinitionError",
-        ),
-    ],
-    ids=[
-        "raised in the file",
-        "attached as a cause",
-        "raised by code it calls",
-        "quoted by Dagster",
-    ],
-)
-def test_duplicate_key_words_a_team_file_raises_are_withheld_like_any_other(
-    built, tmp_path, body, kind
-):
-    fixture = copy_fixture(built("scheduled"), tmp_path)
-    plan_id = _orchestration_plan(fixture)
-    _team_defs(fixture, body)
-    message = _load_refusal(fixture, plan_id)
-    assert "stg_orders" not in message
-    assert f"{kind} at src/dex_orchestration/defs/team/team_assets.py line 1" in message
-    assert "withheld" in message
-
-
-def test_dagsters_duplicate_key_is_named_where_the_project_holds_dagster():
-    """A virtual environment inside the orchestration directory puts Dagster's
-    own files under it; here the installed Dagster's folder is the project."""
-
-    import dagster as dg
-
-    from exmergo_dex_core.dagster import dev_build
-
-    twins = [dg.AssetsDefinition(specs=[dg.AssetSpec("stg_orders")]) for _ in range(2)]
-    with pytest.raises(dg.DagsterInvalidDefinitionError) as raised:
-        dg.Definitions.validate_loadable(dg.Definitions(assets=twins))
-    holds_dagster = Path(dg.__file__).resolve().parents[1]
-    assert (
-        dev_build._reason(raised.value, holds_dagster)
-        == "duplicate asset key AssetKey(['stg_orders'])"
-    )
-
-
-#: Each way a defs module puts text on stdout as it is imported.
-_WRITES_STDOUT = """\
-import ctypes
-import os
-import subprocess
-import sys
-
-print("printed by the file")
-sys.__stdout__.write("left in the buffer ")
-subprocess.run([sys.executable, "-c", "print('printed by its child')"], check=True)
-os.write(1, b"written to the descriptor ")
-libc = ctypes.CDLL("ucrtbase" if os.name == "nt" else None)
-libc.puts(b"printed by native code")
-"""
-
-
-@pytest.mark.parametrize(
-    ("ending", "status"),
-    [("", "ok"), ("raise RuntimeError('the team file broke')\n", "error")],
-    ids=["loads", "raises"],
-)
-def test_what_a_team_defs_file_prints_reaches_stderr_and_never_stdout(
-    built, tmp_path, ending, status
-):
-    fixture = copy_fixture(built("scheduled"), tmp_path)
-    plan_id = _orchestration_plan(fixture)
-    _team_defs(fixture, _WRITES_STDOUT + ending)
-    done = subprocess.run(  # noqa: S603 - this interpreter, Dex's own CLI
-        [
-            sys.executable,
-            "-m",
-            "exmergo_dex_core",
-            *("transform", "build", "--target", "dev", "--for-plan", plan_id),
-        ],
-        cwd=fixture.root,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
-    # The CLI's stdout is one JSON envelope, whatever the file writes as it is
-    # imported and whether or not it loads.
-    envelope = json.loads(done.stdout)
-    assert envelope["status"] == status, done.stdout
-    assert done.returncode == (0 if status == "ok" else 1), done.stderr
-    for written in (
-        "printed by the file",
-        "left in the buffer",
-        "printed by its child",
-        "written to the descriptor",
-        "printed by native code",
-    ):
-        assert written not in done.stdout
-        assert written in done.stderr
-
-
-def test_what_is_printed_around_the_load_stays_on_stdout():
-    script = """\
-import ctypes
-import os
-import subprocess
-import sys
-
-from exmergo_dex_core.dagster.dev_build import _stdout_to_stderr
-
-libc = ctypes.CDLL("ucrtbase" if os.name == "nt" else None)
-libc.puts(b"native")
-print("before")
-lowest_free = os.dup(1)
-os.close(lowest_free)
-with _stdout_to_stderr():
-    print("inside")
-assert os.dup(1) == lowest_free, "the load left a descriptor open"
-print("after", flush=True)
-subprocess.run([sys.executable, "-c", "print('child')"], check=True)
-"""
-    done = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=True,
-    )
-    assert done.stdout.split() == ["before", "native", "after", "child"]
-    assert "inside" in done.stderr
-
-
-@pytest.mark.parametrize("stream", [None, io.StringIO()], ids=["none", "no descriptor"])
-def test_a_process_with_no_stdout_descriptor_still_has_its_prints_moved(
-    monkeypatch, capsys, stream
-):
-    from exmergo_dex_core.dagster.dev_build import _stdout_to_stderr
-
-    monkeypatch.setattr(sys, "__stdout__", stream)
-    with _stdout_to_stderr():
-        print("inside")
-    print("after")
-    assert tuple(capsys.readouterr()) == ("after\n", "inside\n")

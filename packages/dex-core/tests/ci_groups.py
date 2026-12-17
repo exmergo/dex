@@ -42,6 +42,7 @@ _SCHEDULED = f"{_O}test_scheduled_checks.py"
 _LOAD_CHECK = f"{_O}test_plan_load_check.py"
 _BY_TAG = f"{_O}test_exclude_by_tag.py"
 _FIRST_INPUTS = f"{_O}test_first_full_refresh_inputs.py"
+_JOB_REACH = f"{_O}test_job_reach.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
@@ -345,7 +346,6 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_a_team_defs_file_that_raises_is_refused_naming_the_file",
         "test_an_unapplied_plan_builds_the_tree_as_a_plain_build_does_and_says_so",
         "test_dbt_ran_on_the_dev_target_with_the_builds_flags",
-        "test_duplicate_key_words_a_team_file_raises_are_withheld_like_any_other",
         "test_select_naming_none_of_the_plans_selection_is_refused",
     ),
     "orchestration-build-inputs-c": _cut(  # 138s
@@ -357,6 +357,14 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_a_run_that_fails_after_dbt_exits_0_is_a_failed_build",
         "test_ctrl_c_during_the_run_stops_dbt_and_the_build_says_so",
         "test_the_run_runs_only_dbt_no_team_check_and_no_metadata_query",
+    ),
+    # What a team's defs may write into the load's refusal and the CLI's
+    # stdout (#1876), not yet timed in ci.yml: kept apart so the groups above
+    # keep their figures.
+    "orchestration-build-inputs-d": _cut(
+        _INPUTS,
+        "test_a_team_file_raising_duplicate_key_text_is_withheld",
+        "test_a_defs_module_that_prints_keeps_stdout_one_json_document",
     ),
     "orchestration-component": (_COMPONENT,),  # 120s
     "orchestration-component-b": _cut(  # 121s
@@ -495,6 +503,22 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_O}test_diagnosis_sensor.py::test_a_reader_that_takes_event_messages_turns_the_canary_red",
         f"{_O}test_observation_sensor.py",
         f"{_O}test_derived_schedule.py",
+    ),
+    # What else a scheduled-checks job runs (#1887): fixture copies, each
+    # loaded once, and dbt run directly over each job's selection. Not yet
+    # timed in CI; cut by fixture: the twins, the quiet job, a second job and
+    # selection by name here (91s on a Windows workstation), the folder named
+    # as a check, its relationships test, the op's exclude and the ejected
+    # load in -b (90s there).
+    "orchestration-job-reach": (_JOB_REACH,),
+    "orchestration-job-reach-b": _cut(
+        _JOB_REACH,
+        "test_a_folder_named_as_a_check_records_the_test_under_it",
+        "test_a_model_a_name_reaches_records_its_relationships_test",
+        "test_the_folders_record_is_what_dbt_runs",
+        "test_the_relationships_record_is_what_dbt_runs",
+        "test_the_ops_own_exclude_takes_its_tests_out_of_the_reach",
+        "test_an_ejected_location_logs_each_test_its_job_reaches",
     ),
     "orchestration-fixture": (f"{_O}test_fixture.py",),  # 114s
     "orchestration-edits": (  # 137s

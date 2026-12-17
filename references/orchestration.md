@@ -882,7 +882,13 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 `data.orchestration` adds `load` (`status`: `loaded` or `not_run`, and any
 `skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
 `not_checked`, with its `reason_code`, `counts` and `limits`),
-`graph_disagreements`, and `held_out_check` (`status`: `clean`, `noted` or
+`graph_disagreements`, `job_reach` (`status`: `clean`, `noted` with the
+`jobs` reaching other tests, each `name` and its `tests`, and `unread`, the
+jobs whose selection dbt could not read at load; or `not_checked` with its
+`reason_code`: the comparison's above, `no_parse`, or `no_reach_recorded`
+where the graph file's jobs are not a list or a job's record has no
+`reached`), and
+`held_out_check` (`status`: `clean`, `noted` or
 `not_checked`, with its `reason_code`; checked, the `exclude` form, the
 noted `cases`, each `unique_id` and `kind`, and `before`: `compared`,
 `not_needed` where no case can refuse, or `not_compared` with its
@@ -1456,8 +1462,9 @@ not built, nor its schedule, and the load logs it. A cron naming no day that
 exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job,
 since Dagster refuses a schedule on the 30th or 31st of February; one naming a
 day that exists with no tick in the coming year (`0 3 29 2 *`) is built and
-logged as never firing. A name Dagster refuses refuses the load, naming the
-job. The graph file records the split under `scheduled_checks`: each
+logged as never firing, which the load reads by whether the coming year
+holds a first tick, never by counting the year's ticks. A name Dagster
+refuses refuses the load, naming the job. The graph file records the split under `scheduled_checks`: each
 held-out check and the jobs it is in, `unscheduled` (held out and reached by no
 job: a monitor carrying the marker alone, or anything a hand-edited `select`
 dropped), `not_checks`, per job its tests, what it left out, whether it
@@ -1465,6 +1472,26 @@ was built, and, built, its Dagster names (`dagster_job`, `schedule`), the
 `exclude` form, and the `cases` (`unique_id`, `kind`, the `files` defining the
 node, `refusable`, `node`, `in_project`, and for `not_a_check` its
 `test_kind`).
+
+**What else a job runs.** dagster-dbt runs a job of checks alone as one
+`dbt build` per op, selecting each check's test by its fully qualified name
+(or, under the translator's `enable_dbt_selection_by_name`, the check's name),
+beside the op's own `--exclude`. dbt reads that name as a prefix, and with its
+default eager selection adds every test of a model the name reaches, so the
+job also runs another test of the check's name (a twin on another model), a
+test in a folder of that name, and the tests of a model of that name,
+`relationships` tests included. The component reads those once per job and op
+with dbt's own `select_unique_ids`, keeps data tests (a unit test is not one),
+leaves out the job's own checks, and records them per job under `reached`:
+each test's `unique_id`, `name`, the `model` it is attached to (`<name>.v<N>`
+for a version), the relations it `reads` (a project node by its label, any
+other node or a source as a `ref()` or `source()`), `monitor`, and the `ops`
+whose selection reaches it. The load logs one line per reached test, naming
+the job; an ejected location logs them too. They are read as dbt's default
+eager selection reads them: a deployment that sets `DBT_INDIRECT_SELECTION`
+to another mode runs fewer (under `cautious`, a `relationships` test whose
+other parent the job does not reach drops out). The record is per job; it does
+not say which check's name reaches a test.
 
 **The derived job.** Where `transform plan` derives the schedule, it derives one
 `jobs:` entry:
@@ -1489,16 +1516,26 @@ would break) is reported and not written. A changed `scheduled_checks_cron` or z
 next plan that derives the schedule, which is the next plan editing the dbt
 project. A plan whose payload writes the schedule file itself lists Dex's job
 as `left_behind` where it reads as the last plan wrote it and the settings
-give another, with a warning; a plan touching neither the dbt project nor the
-schedule file reads neither.
+give another, with a warning; where the settings give no job (a
+`scheduled_checks_cron` naming no day that exists), it lists Dex's job as
+`not_compared`, read as written with no `settings`, and says the setting's
+error under `data.orchestration.notes`; a plan touching neither the dbt
+project nor the schedule file reads neither.
 
 `data.orchestration.jobs` lists each job with its `status` (`added`, `changed`,
 `unchanged`, `hand_edit_stands`, `hand_removal_stands`, `hand_added`,
-`left_behind`), its next three ticks in its zone, the most runs one day of the
-coming year holds (`runs_per_day`), the coming year's average
+`left_behind`, `not_compared`), its next three ticks in its zone (in order,
+and each instant once: a repeated hour's two passes are read in time order,
+and two times the clocks skip, placed at the same instant after the gap, are
+one tick, as Dagster fires them), the most runs one day of the coming year
+holds (`runs_per_day`), the coming year's average
 (`runs_per_day_average`) and `never_fires`, with a warning for a cron that
-never ticks in it. A `scheduled_checks_cron` naming no day that exists refuses
-the plan, naming the setting. A job is compared by its values, so one quoted
+never ticks in it. Each job the graph file records as reaching other tests
+(above) lists them under `reached` (`unique_id`, `name`, `model`), with a
+warning; a job reaching nothing beyond its checks carries no `reached`. A `scheduled_checks_cron` naming no day that exists refuses
+a plan that derives the job from it, naming the setting; a plan whose payload
+writes the schedule file itself applies that file, not the setting, and is
+made, with the error as a note. A job is compared by its values, so one quoted
 or ordered otherwise is unchanged. The derived job also carries `tests`, the
 held-out tests the YAML as the plan leaves it lists for it (a column's tags
 and the project's `data_tests: +tags` included; a versioned model's tests
@@ -1520,7 +1557,22 @@ its label `<name>.v<N>`), summed, under `price.per_run`; times `runs_per_day`
 (the busiest day)
 under `price.per_day.estimate`, and times `runs_per_day_average` under
 `price.per_day.average`, a weekly job's average being a seventh of its busiest
-day. Each is `complete` only where every test in the job is priced, with
+day. The other tests the job reaches are priced in the same call, each over
+every relation the manifest says it reads, listed in `by_test` with
+`reached: true` and its `unique_id`, and counted in `price.tests` and
+`price.reached`; the job is priced after the load check, which is what reads
+them. Where they were not read (`--no-parse`, an ejected location, no Dex
+component, a graph file not written, unreadable, built from another schedule
+file or text, or recording no reach), the price counts the job's own tests
+alone and is not complete, with `price.reach` (`status: not_read`,
+`reason_code` as `job_reach` gives it) and a warning. So it is too where the
+graph file was read and holds no reach for the derived job
+(`job_not_recorded`, no job of its name; `selection_unread`, dbt could not
+read the selection its checks run by when the location loaded), and for a
+plan that stores nothing because every edit matches the tree, which loads no
+code location (`not_loaded`). A hand-added job's
+reached tests are named and not priced. Each is `complete` only where every
+test in the job is priced and what else it reaches was read, with
 `by_test` saying why one is not; a test reading another relation its arguments
 do not name as a `ref()` or `source()` is unknown (`reads_unread`), and so is
 one over a model whose alias, schema or database the plan changes
@@ -1530,7 +1582,11 @@ builds it), since the
 manifest names where it built before the plan. A monitor on a connector that bills is
 unknown (`monitor_unpriced`): an Elementary monitor reads its own run history
 beside the model, which no size-based estimate covers. A singular test is
-unknown (`singular_test`). A job holding no test is priced at zero. `transform
+unknown (`singular_test`). A job whose YAML lists no test, and which the
+component records reaching none, is priced at zero. Where the YAML lists none
+but the job reaches other tests (a cadence tag set where the YAML does not
+show it, such as a generic test's own `config`), those are priced alone, and
+where what it reaches was not read, the price is not complete. `transform
 plan` refuses in values-free mode before it opens anything, so no job is
 priced there.
 
@@ -1612,15 +1668,19 @@ and the `profiles.yml` folder a plain build runs, installs no package
 the load), and refuses a `project` naming another dbt project. It reads no
 defs state, refreshes none, and writes no graph file. A load that fails is
 refused with the component's own words where Dex's own code refused; a
-duplicate asset key Dagster refuses names the key and each file defining it;
-anything a project file raises (one of Dex's own error types, or Dagster's
-duplicate-key wording, included) names its type, the file and the line, its
-message withheld as the plan's load check withholds it. Never a traceback. What
-a defs module prints as it is imported goes to stderr, never the command's
-stdout, the output of native code or of a process it starts included. The load
-is the first thing the run does, after the cost preflight, which refuses before
-Dagster is imported; a load refusal therefore comes after Dex's own dbt steps
-(deps, a stale seed's reload).
+duplicate asset key Dagster itself refused (its `DagsterInvalidDefinitionError`,
+raised in Dagster's own package) names the key and each file defining it;
+anything a project file raises (one of Dex's own error types, or Dagster's,
+included, and words that read like a duplicate-key refusal too, also where
+Dagster quotes them in a refusal of its own) names its type, the file and the
+line, its message withheld as the plan's load check withholds it. Never a
+traceback. What the code location writes to stdout while it loads
+(a `print` at the top of a defs module, the output of a process it starts or of
+native code, or the warning dbt logs when the held-out tests' tag selects
+nothing, through the logger dbt bound to stdout) goes to stderr, so the CLI's
+stdout stays its one JSON envelope. The load is the first thing the run does, after the cost
+preflight, which refuses before Dagster is imported; a load refusal therefore
+comes after Dex's own dbt steps (deps, a stale seed's reload).
 
 **The run.** The selected assets run with the implicit global asset job on
 `DagsterInstance.ephemeral()`, with exactly the checks of their own dbt tests:

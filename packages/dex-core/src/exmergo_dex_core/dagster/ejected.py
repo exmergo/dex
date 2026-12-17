@@ -39,7 +39,12 @@ checks are the held-out ones its ``select`` reaches, read with dbt's own
 selection over the manifest: a model, seed or snapshot it reaches, and a test
 the materialization runs, are left out and counted, so a job never
 materializes anything. A job that reaches no check is not built, nor its
-schedule, and the load says so. Dagster's name for an entry's job carries the
+schedule, and the load says so. dagster-dbt selects each check's test by its
+name, which dbt reads as a prefix, eagerly: the other tests that selection
+reaches beyond the job's checks (a test of the same name, a test in a folder
+of that name, a test of a model it reaches) are read once per job and op with
+dbt's own selection (:func:`job_reach`), recorded for the plan, and logged
+(#1887). Dagster's name for an entry's job carries the
 dbt project and a digest of the entry's name and the project together
 (:func:`job_name`), so two components in one code location never build two
 jobs of one name.
@@ -54,7 +59,7 @@ import re
 import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
@@ -68,16 +73,22 @@ from dagster_dbt import (
     DbtCliResource,
     DbtProject,
 )
-from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+from dagster_dbt.asset_utils import (
+    DAGSTER_DBT_EXCLUDE_METADATA_KEY,
+    DAGSTER_DBT_UNIQUE_ID_METADATA_KEY,
+    get_dbt_test_names_for_check_keys,
+    get_manifest_and_translator_from_dbt_assets,
+)
 from pydantic import Field
 
 from exmergo_dex_core.check_cadence import (
     TAG_EXCLUDE,
     blocks,
     exclude_by_tag,
+    fires,
     held_out,
     held_out_cases,
-    runs_per_day,
+    is_monitor,
     tag_reaches,
 )
 from exmergo_dex_core.errors import DexError
@@ -605,6 +616,25 @@ class Placement:
     #: Where dbt's ``tag:`` reading and Dex's held-out rule disagree
     #: (:func:`~exmergo_dex_core.check_cadence.held_out_cases`), for the plan.
     cases: tuple[Mapping[str, Any], ...] = ()
+    #: Each dbt op holding a held-out check, as dagster-dbt selects its checks
+    #: in a run of checks alone (#1887): what a job reaches beyond its checks
+    #: is read from these (:func:`job_reach`).
+    ops: tuple["CheckOp", ...] = ()
+
+
+@dataclass(frozen=True)
+class CheckOp:
+    """One dbt op's held-out checks, as dagster-dbt selects them in a run that
+    selects checks and no asset (#1887): each test by the name it writes for
+    the test's check (its fully qualified name joined with dots, or the check's
+    name under the translator's ``enable_dbt_selection_by_name``), beside the
+    op's own ``--exclude`` (the unpartitioned op's names the partitioned
+    models)."""
+
+    name: str
+    exclude: str
+    #: Each held-out test's ``unique_id``, to the name dagster-dbt selects it by.
+    names: Mapping[str, str]
 
 
 #: The characters dbt's ``fqn`` method reads as wildcards.
@@ -1283,12 +1313,59 @@ def placement(definitions: dg.Definitions, manifest: Mapping[str, Any]) -> Place
     # dbt's `tag:` compares with fnmatch, which folds case where the platform
     # does (Windows): the load runs where its dbt runs.
     fold = os.path.normcase("A") == "a"
-    where = _placed(nodes, checks, held, not_checks, cases, fold)
+    where = replace(
+        _placed(nodes, checks, held, not_checks, cases, fold),
+        ops=_check_ops(definitions, held),
+    )
     # Each case is logged as the exclude this component settled on reads it.
     tag_in_force = where.form == "tag" and bool(where.exclude)
     for case in cases:
         _log_case(case, fold, tag_in_force=tag_in_force)
     return where
+
+
+def _check_ops(
+    definitions: dg.Definitions, held: Mapping[str, dg.AssetCheckKey]
+) -> tuple[CheckOp, ...]:
+    """Each dbt op holding a held-out check, with the name dagster-dbt selects
+    each such check's test by in a run of checks alone, and the op's own
+    ``--exclude``, read the way dagster-dbt reads them at run time
+    (``get_dbt_test_names_for_check_keys`` over the op's own manifest and
+    translator, the exclude from the op's tags)."""
+
+    ops: list[CheckOp] = []
+    for assets_def in definitions.assets or ():
+        if not isinstance(assets_def, dg.AssetsDefinition):
+            continue
+        keys = {
+            test: spec.key
+            for spec in assets_def.check_specs
+            if isinstance(
+                test := spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY), str
+            )
+            and test in held
+        }
+        if not keys:
+            continue
+        dbt_manifest, translator, _ = get_manifest_and_translator_from_dbt_assets(
+            [assets_def]
+        )
+        names = {
+            test: get_dbt_test_names_for_check_keys(
+                translator, dbt_manifest, assets_def, [key]
+            )[0]
+            for test, key in sorted(keys.items())
+        }
+        ops.append(
+            CheckOp(
+                name=assets_def.op.name,
+                exclude=str(
+                    assets_def.op.tags.get(DAGSTER_DBT_EXCLUDE_METADATA_KEY) or ""
+                ),
+                names=names,
+            )
+        )
+    return tuple(sorted(ops, key=lambda op: op.name))
 
 
 def _placed(
@@ -1474,7 +1551,11 @@ def schedule_name(job: str) -> str:
 
 @dataclass(frozen=True)
 class JobBuilt:
-    """One ``jobs:`` entry as the component applied it, for the graph file."""
+    """One ``jobs:`` entry as the component applied it, for the graph file.
+
+    ``reached`` is each other test the job's ``dbt build`` runs beside its own
+    checks (:func:`job_reach`), or ``None`` where dbt could not read the
+    selection; the plan names them under the job and prices them (#1887)."""
 
     job: Job
     checks: tuple[dg.AssetCheckKey, ...]
@@ -1485,6 +1566,7 @@ class JobBuilt:
     definition: Any = None
     schedule: Any = None
     never_fires: bool = False
+    reached: tuple[Mapping[str, Any], ...] | None = ()
 
     @property
     def built(self) -> bool:
@@ -1502,6 +1584,9 @@ class JobBuilt:
             "tests": list(self.tests),
             "left_out": dict(sorted(self.left_out.items())),
             "never_fires": self.never_fires,
+            "reached": (
+                None if self.reached is None else [dict(r) for r in self.reached]
+            ),
         }
         if not self.built:
             out["reason"] = "reaches_no_check"
@@ -1521,7 +1606,9 @@ def build_jobs(
     ``select`` reaches, with its schedule. A ``select`` dbt cannot read refuses
     the load, naming the job. ``extra_checks`` adds, by entry name, checks the
     caller defined beside the dbt tests (the Dex component's scheduled verify
-    checks, #1728); a job holding only those is built too."""
+    checks, #1728); a job holding only those is built too. Each job also
+    carries the other tests its ``dbt build`` runs beside its checks
+    (:func:`job_reach`, #1887), logged one line per test."""
 
     from dagster_dbt.utils import select_unique_ids
 
@@ -1538,6 +1625,7 @@ def build_jobs(
                 f"read its select ({type(error).__name__})"
             ) from None
         tests = sorted(u for u in reached if u in where.held_out)
+        beyond = job_reach(job, tests, where, project, manifest)
         left_out: dict[str, int] = {}
         for unique_id in reached:
             if unique_id in where.held_out:
@@ -1555,7 +1643,7 @@ def build_jobs(
                     else "test_run_by_materialization"
                 )
             left_out[kind] = left_out.get(kind, 0) + 1
-        never = runs_per_day(job.cron, job.tz, now or datetime.now(UTC)) == 0
+        never = not fires(job.cron, job.tz, now or datetime.now(UTC))
         if never:
             _LOG.warning(
                 "%s: job %s runs on '%s' in %s, which never fires in the coming "
@@ -1584,6 +1672,7 @@ def build_jobs(
                     dagster_name=name,
                     left_out=left_out,
                     never_fires=never,
+                    reached=beyond,
                 )
             )
             continue
@@ -1613,9 +1702,136 @@ def build_jobs(
                 definition=definition,
                 schedule=trigger,
                 never_fires=never,
+                reached=beyond,
             )
         )
     return built
+
+
+def job_reach(
+    job: Job,
+    tests: list[str],
+    where: Placement,
+    project: Any,
+    manifest: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], ...] | None:
+    """The other tests the job's ``dbt build`` runs beside its own checks
+    (#1887), one record each, logged at load one line per test.
+
+    dagster-dbt runs a job of checks alone as one ``dbt build`` per op, which
+    selects each check's test by its name (:class:`CheckOp`) beside the op's
+    own ``--exclude``. dbt reads a bare name by its ``fqn`` method, which also
+    matches a test or a folder of the same name, and its default eager
+    selection adds every test of a model a name reaches. So the selection is
+    read once per op with dbt's own ``select_unique_ids``, kept to data tests
+    (a unit test is not one), less the job's own checks. ``None`` where dbt
+    cannot read it, logged; the plan then reads the reach as unread."""
+
+    from dagster_dbt.utils import select_unique_ids
+
+    own = set(tests)
+    nodes = manifest.get("nodes") or {}
+    found: dict[str, set[str]] = {}
+    for op in where.ops:
+        names = sorted({op.names[u] for u in tests if u in op.names})
+        if not names:
+            continue
+        try:
+            selected = select_unique_ids(
+                " ".join(names), op.exclude, "", project, manifest
+            )
+        except Exception as error:
+            _LOG.warning(
+                "%s: job %s: dbt cannot read the selection its checks run by "
+                "(%s), so the other tests it reaches are not recorded",
+                SCHEDULE_FILE,
+                job.name,
+                type(error).__name__,
+            )
+            return None
+        for unique_id in selected:
+            node = nodes.get(unique_id) or {}
+            if unique_id in own or node.get("resource_type") != "test":
+                continue
+            found.setdefault(unique_id, set()).add(op.name)
+    records = tuple(
+        _reached_record(unique_id, sorted(ops), manifest)
+        for unique_id, ops in sorted(found.items())
+    )
+    for record in records:
+        _LOG.warning(
+            "%s: job %s also runs %s, which the names its checks are selected "
+            "by reach (dbt matches a name as a prefix of a test's or a "
+            "folder's, and adds every test of a model it reaches); the plan "
+            "names and prices it",
+            SCHEDULE_FILE,
+            job.name,
+            record["unique_id"],
+        )
+    return records
+
+
+def _reached_record(
+    unique_id: str, ops: list[str], manifest: Mapping[str, Any]
+) -> dict[str, Any]:
+    """A reached test, as the plan reads it: its name, the model it is
+    attached to (``<name>.v<N>`` for a version), and every relation it reads
+    (a node of this project by its label, any other node or source as a
+    ``ref()`` or ``source()``)."""
+
+    nodes = manifest.get("nodes") or {}
+    sources = manifest.get("sources") or {}
+    project_name = (manifest.get("metadata") or {}).get("project_name")
+    node = nodes.get(unique_id) or {}
+
+    def label(parent: Mapping[str, Any]) -> str:
+        name = str(parent.get("name"))
+        version = parent.get("version")
+        return f"{name}.v{version}" if version is not None else name
+
+    reads: list[dict[str, str]] = []
+    attached = node.get("attached_node")
+    parents = list((node.get("depends_on") or {}).get("nodes") or [])
+    if attached in parents:
+        parents.remove(attached)
+        parents.insert(0, attached)
+    for parent_id in parents:
+        if parent_id in sources:
+            source = sources[parent_id]
+            reads.append(
+                {
+                    "relation": f"source('{source.get('source_name')}', "
+                    f"'{source.get('name')}')"
+                }
+            )
+            continue
+        parent = nodes.get(parent_id)
+        if parent is None or parent.get("resource_type") not in (
+            "model",
+            "seed",
+            "snapshot",
+        ):
+            continue
+        if parent.get("package_name") == project_name:
+            reads.append({"model": label(parent)})
+        else:
+            version = parent.get("version")
+            reads.append(
+                {
+                    "relation": f"ref('{parent.get('package_name')}', "
+                    f"'{parent.get('name')}'"
+                    + (f", v={version})" if version is not None else ")")
+                }
+            )
+    model = nodes.get(attached) if isinstance(attached, str) else None
+    return {
+        "unique_id": unique_id,
+        "name": node.get("name"),
+        "model": label(model) if model is not None else None,
+        "reads": reads,
+        "monitor": is_monitor(node),
+        "ops": ops,
+    }
 
 
 def materialization_args(context: Any, where: "Placement | None") -> list[str]:

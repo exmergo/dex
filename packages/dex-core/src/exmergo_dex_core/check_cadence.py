@@ -96,6 +96,7 @@ __all__ = [
     "blocks",
     "dbt_tags",
     "exclude_by_tag",
+    "fires",
     "held_out",
     "held_out_cases",
     "impossible_day",
@@ -387,8 +388,8 @@ def blocks(node: Mapping[str, Any]) -> bool:
 
 def next_ticks(cron: str, tz: str, now: datetime, count: int = 3) -> list[str]:
     """The next ``count`` ticks of ``cron`` in ``tz`` after ``now``, as Dagster
-    places them, each an ISO time in the zone; fewer where the coming year holds
-    fewer, none for a cron that never fires."""
+    places them, in order and each instant once, each an ISO time in the zone;
+    fewer where the coming year holds fewer, none for a cron that never fires."""
 
     from .transform.orchestration_schedule_view import ticks
 
@@ -442,8 +443,20 @@ def impossible_day(cron: str) -> str | None:
     )
 
 
+def fires(cron: str, tz: str, now: datetime) -> bool:
+    """Whether the coming year (366 days) holds a tick: read at its first tick,
+    so a cron that ticks every minute answers without counting a year's. It
+    answers as ``runs_per_day(cron, tz, now) > 0`` does."""
+
+    from .transform.orchestration_schedule_view import ticks
+
+    start = now.astimezone(UTC)
+    return next(ticks(cron, tz, start, start + _YEAR), None) is not None
+
+
 def runs_in_year(cron: str, tz: str, now: datetime) -> int:
-    """How many runs the coming year (366 days) holds."""
+    """How many runs the coming year (366 days) holds, an instant two skipped
+    times share counted once, as Dagster fires it."""
 
     from .transform.orchestration_schedule_view import ticks
 
@@ -454,7 +467,8 @@ def runs_in_year(cron: str, tz: str, now: datetime) -> int:
 def runs_per_day(cron: str, tz: str, now: datetime) -> int:
     """The most runs one local day of the coming year holds: a day the clocks
     go back on can hold a repeated tick, and a cron that never fires holds
-    none."""
+    none. It walks the whole year: where only whether the cron fires is
+    wanted, :func:`fires` answers at the first tick."""
 
     from .transform.orchestration_schedule_view import ticks
 
