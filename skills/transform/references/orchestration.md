@@ -180,6 +180,11 @@ the rung is never guessed cheaper than the catalog shows. Each source's `cost`
 is `estimated` (`per_tick`, `unit`) or `unknown` with a `reason`.
 `prod_unset` means `<connector>.prod` is not set.
 
+A source rename uses the planned relation for the probe and scheduled
+tests. If the new placement needs a fresh dbt parse, relay
+`placement_changed` and the incomplete total. The old table's size
+does not estimate the new scan.
+
 Relay `probe_cost.per_day`: its `estimate`, how many sources were `estimated`
 and `unknown`, and `complete`. An `unknown` is unknown, never zero.
 

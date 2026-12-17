@@ -207,7 +207,7 @@ def _manifest_relation(relation: str) -> dict:
 
 def test_a_source_keeping_its_table_keeps_the_manifests_relation():
     sources = osp._sources(
-        _source_files(None), _manifest_relation('"wh"."shop"."orders"'), None
+        _source_files(None), _manifest_relation('"wh"."shop"."orders"'), None, []
     )
     assert sources["shop.orders"].relation == "wh.shop.orders"
 
@@ -216,20 +216,20 @@ def test_a_source_whose_identifier_changed_is_read_from_its_yaml():
     manifest = _manifest_relation('"wh"."shop"."orders"')
 
     # No database in the YAML: the relation is unknown, never the old table's.
-    unknown = osp._sources(_source_files("orders_v2"), manifest, None)
+    unknown = osp._sources(_source_files("orders_v2"), manifest, None, [])
     assert unknown["shop.orders"].relation is None
-    stated = osp._sources(_source_files("orders_v2", database="wh"), manifest, None)
+    stated = osp._sources(_source_files("orders_v2", database="wh"), manifest, None, [])
     assert stated["shop.orders"].relation == "wh.shop.orders_v2"
     # And with no manifest, as before.
     assert (
-        osp._sources(_source_files("orders_v2"), None, None)["shop.orders"].relation
+        osp._sources(_source_files("orders_v2"), None, None, [])["shop.orders"].relation
         is None
     )
 
 
 def test_a_source_whose_schema_changed_is_read_from_its_yaml():
     manifest = _manifest_relation("wh.raw.orders")
-    sources = osp._sources(_source_files(None, database="wh"), manifest, None)
+    sources = osp._sources(_source_files(None, database="wh"), manifest, None, [])
     assert sources["shop.orders"].relation == "wh.shop.orders"
 
 
@@ -365,5 +365,5 @@ def test_a_source_whose_schema_was_dropped_reads_the_source_name():
         "models/sources.yml": "version: 2\nsources:\n  - name: shop\n"
         "    database: wh\n    tables:\n      - name: orders\n"
     }
-    sources = osp._sources(files, _manifest_relation("wh.raw.orders"), None)
+    sources = osp._sources(files, _manifest_relation("wh.raw.orders"), None, [])
     assert sources["shop.orders"].relation == "wh.shop.orders"

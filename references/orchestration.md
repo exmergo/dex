@@ -353,12 +353,14 @@ sends none, and a `token_env` naming a variable that is unset or empty sends
 nothing at all (`token_missing`). The token is a header on the request and
 nothing else: no result holds it.
 
-- **Read-only, with a field allowlist.** Two queries, and nothing else: the
+- **Read-only, with a field allowlist.** The history queries read the
   runs (`runsOrError`) and the executions of their checks
   (`assetCheckExecutions`). They name a run's id, status, start and end times,
   the asset keys it selected, the checks it planned or evaluated (an asset key
-  and a check name each), and each check execution's run id and status. Never
-  an event message, error or stack text, run config or tag. Every query is
+  and a check name each), and each check execution's run id, status and
+  nullable evaluation (`evaluation { success }`). A missing evaluation
+  leaves the test unobserved even when the run failed. Never
+  an event message, error or stack text, run config or arbitrary tag. Every query is
   held to the allowlist before it is sent, and anything but one plain `query`
   is refused, so no mutation can leave.
 - **Bounded by a run count**, never a time window, as the Elementary read is:
@@ -732,6 +734,19 @@ way `maintain verify` reads a freshness, and the pruning bound is typed as the
 column is (a date, a timestamp with or without a zone), so the filter compares
 the raw column and a partitioned relation prunes.
 
+When a plan changes a source's database, schema or table identifier, Dex
+uses the new relation for partition metadata, probe pricing and tests that
+read the source, including scheduled checks. For example, changing the
+identifier from `orders` to `orders_v2` prices the scan of `orders_v2`
+even while `orders` still exists. Unchanged sources keep their manifest
+placement. A source override affects only its named package, including
+tables that inherit the source's schema. Fields that stay inherited use
+their parsed values. Removing an override can leave the underlying value
+unknown until dbt parses the change.
+If the changed relation needs dbt rendering or lacks a database,
+its price is unknown (`placement_changed`) and the daily total is partial.
+The same allowlist and catalog safeguards apply to the new relation.
+
 Two costs are kept apart: the probe's own, per tick, and Dex's own read to
 price it. A `metadata` probe needs no read; a `scan` probe's size is read only
 inside the source allowlist (`outside_allowlist`), and not where reading the
@@ -1085,13 +1100,15 @@ partitioned and unpartitioned assets alike.
   `{% if is_incremental() %}` branch (#1739): a run passed both vars filters
   `>= min_date` and `< max_date` on the time column, and a run passed none
   takes the branch as it was written, its watermark kept as the fallback. A
-  model that already reads both vars is left as written. The rewrite, where
+  model that already reads both vars is left as written, and refused where it
+  reads them only outside its `{% if is_incremental() %}` branch, whose
+  incremental run would then keep its own filter (#1904). The rewrite, where
   the plan refuses it, and the unit tests that pin both runs are in
   `skills/transform/references/declarations.md` and
   `skills/transform/references/incremental-repairs.md`.
 - A window is selected whole on every run, so a partition run again (a retry,
   a backfill over loaded days) selects its rows again. The plan refuses the
-  rewrite where that run would add them twice: an `incremental_strategy` of
+  rewrite, and a model left as written, where that run would add them twice: an `incremental_strategy` of
   `append` (set, or the adapter's default) or `merge` or `delete+insert` with
   no `unique_key`. Rows deleted upstream inside a window stay in the model,
   since replacing by key removes nothing.

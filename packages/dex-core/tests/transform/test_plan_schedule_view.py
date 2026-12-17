@@ -1518,3 +1518,92 @@ def test_a_payload_written_schedules_unknown_probe_is_pointed_at_where_its_reaso
     (source,) = report["probe_cost"]["sources"]
     assert source["reason"] == "rung_cost_unknown"
     assert any("probe_cost.sources[].reason" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("# docs", "proj.raw.old"),
+        ("identifier: new", "proj.raw.new"),
+        ("schema: staging", "proj.staging.old"),
+        ("database: other", "other.raw.old"),
+        ("identifier: '{{ var(\"table\") }}'", None),
+        ("remove", "proj.raw.orders"),
+    ],
+)
+def test_probe_prices_the_planned_source(change, expected):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.orchestration_schedule_plan import _sources
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    path = "models/sources.yml"
+    before = (
+        SOURCES.replace("database: dev", "database: proj") + "        identifier: old\n"
+    )
+    if change == "remove":
+        after = before.replace("        identifier: old\n", "")
+    elif change.startswith("#"):
+        after = before + change
+    else:
+        key = change.split(":")[0]
+        old = {"schema": "raw", "database": "proj", "identifier": "old"}[key]
+        after = before.replace(f"{key}: {old}", change)
+    edit = PlanEdit(
+        path=path, kind=EditKind.SCHEMA_YML, op=EditOp.UPSERT, new_content=after
+    )
+    project = SimpleNamespace(files={path: SimpleNamespace(content=before)})
+    manifest = {
+        "sources": {
+            "source.p.shop.orders": {
+                "name": "orders",
+                "source_name": "shop",
+                "relation_name": "proj.raw.old",
+            }
+        }
+    }
+    sources = _sources({path: after}, manifest, project, [edit])
+    g = od.ProjectGraph(
+        models={"m": od.ModelNode(name="m", declared=(deadline(),))},
+        sources=sources,
+        children={"shop.orders": frozenset({"m"})},
+    )
+
+    def catalog(source):
+        assert source.relation == expected
+        if source.relation == "proj.raw.old":
+            return od.PartitionReading(
+                status="read", partition_kind="column", partitioned_on="loaded_at"
+            )
+        return od.PartitionReading(status="missing")
+
+    derivation = od.derive(g, settings(partition_metadata=True), catalog)
+    assert ("rung: pruned" in derivation.text()) == (expected == "proj.raw.old")
+    engine = _engine(
+        prod="analytics",
+        project="proj",
+        datasets=["proj.raw", "proj.staging", "other.raw"],
+    )
+    adapter = _Adapter(
+        {
+            "proj.raw.old": (100, "table"),
+            "proj.raw.new": (500, "table"),
+            "proj.raw.orders": (200, "table"),
+            "other.raw.old": (300, "table"),
+            "proj.staging.old": (400, "table"),
+        }
+    )
+    engine._adapter = lambda _: adapter
+    report = {"entries": [{"source": "shop.orders"}]}
+    # A hand-kept scan is priced even where the derivation would prune.
+    text = derivation.text().replace("rung: pruned", "rung: scan")
+    view.complete(engine, report, g, derivation, text, path=SCHEDULE, now=NOW)
+    cost = report["entries"][0]["cost"]
+    assert adapter.asked == ([expected] if expected else [])
+    day = report["probe_cost"]["per_day"]
+    if expected:
+        assert cost["relation"] == expected
+        assert expected in cost["statement"].replace("`", "")
+        assert day["estimate"] == adapter.sizes[expected][0] * day["ticks"]
+    else:
+        assert cost["reason"] == "placement_changed"
+        assert not day["complete"] and day["estimate"] is None
