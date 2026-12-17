@@ -1117,7 +1117,8 @@ def test_a_motherduck_relation_is_named_in_the_token_s_database(tmp_path: Path):
 @pytest.mark.parametrize(
     "destination,expected", [("new", "proj.raw.new"), ("{{ var('table') }}", None)]
 )
-def test_source_placement_in_plan(tmp_path, destination, expected):
+@pytest.mark.parametrize("kind", ["schema_yml", "semantic_yml"])
+def test_source_placement_in_plan(tmp_path, destination, expected, kind):
     from exmergo_dex_core.edits import EditOp
     from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
@@ -1142,7 +1143,7 @@ def test_source_placement_in_plan(tmp_path, destination, expected):
     view.files = {path: SimpleNamespace(content=old)}
     edit = PlanEdit(
         path=path,
-        kind=EditKind.SCHEMA_YML,
+        kind=EditKind(kind),
         op=EditOp.UPSERT,
         new_content=old.replace("old", f'"{destination}"'),
     )
@@ -1164,12 +1165,17 @@ def test_source_placement_in_plan(tmp_path, destination, expected):
         assert row["cost"]["reason"] == "placement_changed"
 
 
-def test_scheduled_check_through_view_uses_renamed_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "owner,expected,size", [("a", "new", 100), ("b", "orders", 10)]
+)
+def test_scheduled_check_through_view_uses_renamed_source(
+    tmp_path, monkeypatch, owner, expected, size
+):
     from exmergo_dex_core.edits import EditOp
     from exmergo_dex_core.transform import orchestration_jobs_plan as jobs
     from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
-    key = "source.p.raw.orders"
+    key = f"source.{owner}.raw.orders"
     view = _view(
         tmp_path,
         _node(
@@ -1179,6 +1185,7 @@ def test_scheduled_check_through_view_uses_renamed_source(tmp_path, monkeypatch)
         ),
         {
             key: {
+                "package_name": owner,
                 "resource_type": "source",
                 "source_name": "raw",
                 "name": "orders",
@@ -1190,6 +1197,7 @@ def test_scheduled_check_through_view_uses_renamed_source(tmp_path, monkeypatch)
         },
     )
     before = "sources: [{name: raw, database: proj, tables: [{name: orders}]}]"
+    before = before.replace("name: raw", "name: raw, overrides: a")
     path = "models/sources.yml"
     view.files = {path: SimpleNamespace(content=before)}
     edit = PlanEdit(
@@ -1215,5 +1223,5 @@ def test_scheduled_check_through_view_uses_renamed_source(tmp_path, monkeypatch)
         [{"model": "orders_view", "test": "unique", "monitor": False}],
         edits=[edit],
     )
-    assert adapter.asked == ["proj.analytics.orders_view", "proj.raw.new"]
-    assert job["price"]["by_test"][0]["cost"]["estimate"] == 100
+    assert adapter.asked == ["proj.analytics.orders_view", f"proj.raw.{expected}"]
+    assert job["price"]["by_test"][0]["cost"]["estimate"] == size

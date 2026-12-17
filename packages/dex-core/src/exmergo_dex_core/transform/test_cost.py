@@ -633,19 +633,27 @@ class _Resolver:
             **(manifest.get("nodes") or {}),
             **(manifest.get("sources") or {}),
         }
+        from .source_placement import project_name
+
+        self.project = project_name(view)
         self.sources = {
             (
                 str(node.get("source_name", "")).lower(),
                 str(node.get("name", "")).lower(),
             ): node
-            for node in (manifest.get("sources") or {}).values()
+            for node in sorted(
+                (manifest.get("sources") or {}).values(),
+                key=lambda n: n.get("package_name") == self.project,
+            )
         }
         self.naming = schema_naming(view)
         #: Models whose placement the plan changes, and whether it may change
         #: every model's (a ``dbt_project.yml`` edit): set by :func:`price`.
         self.changed: frozenset[str] = frozenset()
         self.all_changed = False
-        self.source_changes: dict[tuple[str, str], tuple[str, str, str] | None] = {}
+        self.source_changes: dict[
+            tuple[str, str, str], tuple[str, str, str] | None
+        ] = {}
 
     def reads(self, row: Mapping[str, Any]) -> list[Relation]:
         listed = getattr(row, "reads", None)
@@ -747,7 +755,7 @@ class _Resolver:
 
     def source(self, source: str, table: str, label: str) -> Relation:
         node = self.sources.get((source.lower(), table.lower()))
-        if node is None and (source, table) in self.source_changes:
+        if node is None and (self.project, source, table) in self.source_changes:
             return self._from_source(
                 label, {"source_name": source, "name": table}, None
             )
@@ -764,7 +772,11 @@ class _Resolver:
     def _from_source(self, label: str, node: Any, node_id: str | None) -> Relation:
         from .source_placement import UNRESOLVED
 
-        key = (node.get("source_name"), node.get("name"))
+        key = (
+            node.get("package_name") or self.project,
+            node.get("source_name"),
+            node.get("name"),
+        )
         parts = self.source_changes.get(
             key,
             (
