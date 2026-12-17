@@ -574,9 +574,10 @@ def run_dbt(
     where: "Placement | None" = None,
 ) -> Iterator[Any]:
     """`dbt build` for the selected assets, as the Dex component runs it: the
-    held-out tests excluded where the run materializes (#1725), a
-    partitioned run's window passed as vars (#1738), and `--full-refresh` where
-    its run config sets `full_refresh` (#1740)."""
+    held-out tests excluded where the run materializes (#1725), a run of checks
+    alone restricted to tests (#1887), a partitioned run's window passed as vars
+    (#1738), and `--full-refresh` where its run config sets `full_refresh`
+    (#1740)."""
 
     stamp_commit(context, commit)
     args = ["build", *materialization_args(context, where), *refresh_args(context)]
@@ -1835,12 +1836,15 @@ def _reached_record(
 
 
 def materialization_args(context: Any, where: "Placement | None") -> list[str]:
-    """The ``--exclude`` a run adds: the held-out tests, where the run
-    materializes any asset; nothing for a run of checks alone (a job's)."""
+    """The dbt flags a run adds: ``--exclude`` with the held-out tests, where
+    the run materializes any asset; ``--resource-type test`` for a run of checks
+    alone (a job's), since dagster-dbt selects a test by its bare fully
+    qualified name, which dbt also reads as the folder of any model under it
+    (#1887)."""
 
-    if where is None or not where.exclude:
-        return []
     if not context.selected_asset_keys:
+        return ["--resource-type", "test"]
+    if where is None or not where.exclude:
         return []
     return ["--exclude", " ".join(where.exclude)]
 
