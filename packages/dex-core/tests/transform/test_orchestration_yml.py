@@ -889,16 +889,37 @@ def test_a_plan_that_keeps_the_dbt_paths_apart_from_the_schedule_plans(repo):
     )
 
 
-@pytest.mark.skipif(os.name != "nt", reason="a case-insensitive disk is Windows'")
+def _ignores_case(folder: Path) -> bool:
+    probe = folder / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (folder / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
 def test_an_orchestration_root_spelled_in_another_case_is_refused(repo):
-    # On Windows `Path` equality ignores case, and `resolve()` spells an
-    # existing folder as it is on disk.
+    """On a disk that ignores case (Windows, macOS, where `resolve()` keeps
+    the requested spelling, #1942), `orchestration` would write into the
+    `Orchestration` folder: refused. On one that keeps case (Linux), it is a
+    folder of its own."""
+
     (repo / ORCH).rename(repo / "Orchestration")
     from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
 
     surface = OrchestrationSurface(repo_root=repo, path=ORCH)
-    with pytest.raises(PlanError, match="spelled in another case than on disk"):
-        surface.contained(SCHEDULE)
+    if _ignores_case(repo):
+        with pytest.raises(PlanError, match="spelled in another case than on disk"):
+            surface.contained(SCHEDULE)
+    else:
+        assert surface.contained(SCHEDULE) == repo / SCHEDULE
+
+
+def test_an_orchestration_root_spelled_as_on_disk_is_admitted(repo):
+    from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
+
+    surface = OrchestrationSurface(repo_root=repo, path=ORCH)
+    assert surface.contained(SCHEDULE) == repo / SCHEDULE
 
 
 def test_a_schedule_is_not_read_for_model_versions(dbt_project_dir):
