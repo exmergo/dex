@@ -13,9 +13,8 @@ records those other tests in its graph file, per job
 Opt-in with ``DEX_TEST_ORCHESTRATION=1``. Each acceptance is a pair: a case
 built to break the guarantee, which must fail, and one built to hold it, which
 must pass. What dbt runs is read from its own ``run_results.json``, never from
-Dex's reading of the YAML. The jobs here are not run: without the flag that
-keeps a run of checks to tests, a name reaching a model builds it, and
-Dagster fails the run. dbt is run directly with ``--resource-type test`` over
+Dex's reading of the YAML. The jobs here are not run (their runs are tested in
+``test_scheduled_checks.py``): dbt is run directly with ``--resource-type test`` over
 the selection the job hands it instead.
 """
 

@@ -391,6 +391,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_a_dex_every_run_test_runs_in_the_materialization",
         "test_a_failed_error_severity_scheduled_test_does_not_stop_the_child",
         "test_a_held_out_check_never_blocks_so_a_parent_re_run_does_not_stop_the_child",
+        "test_a_job_whose_tests_name_begins_a_models_builds_no_model",
         "test_a_model_under_a_held_out_tests_name_is_still_built",
         "test_the_job_runs_the_held_out_tests_and_never_a_model",
     ),

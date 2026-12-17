@@ -613,16 +613,17 @@ class DexDbtProjectComponent(DbtProjectComponent):
     def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:
         """The dbt arguments, with the held-out tests excluded from a run that
         materializes (#1725): they run only in a ``jobs:`` entry's job; a
+        ``dbt build`` of checks alone restricted to tests (#1887); a
         partitioned run's window as the vars ``min_date`` and ``max_date``
         (#1738); and ``--full-refresh`` where a partitioned run's config sets
         ``full_refresh`` (#1740)."""
 
+        args = super().get_cli_args(context)
+        added = materialization_args(context, getattr(self, "_placement", None))
+        if not context.selected_asset_keys and args[:1] != ["build"]:
+            added = []  # `dbt run` refuses --resource-type
         return with_window(
-            [
-                *super().get_cli_args(context),
-                *materialization_args(context, getattr(self, "_placement", None)),
-                *refresh_args(context),
-            ],
+            [*args, *added, *refresh_args(context)],
             window_vars(context),
         )
 
