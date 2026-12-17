@@ -383,6 +383,28 @@ def read_manifest_target(project_dir: Path) -> str | None:
     return None
 
 
+def failed_ancestor(
+    uid: str, nodes: dict, status_by_uid: dict[str, str], seen: set[str] | None = None
+) -> str | None:
+    # Read from the skipped node's own run: a parent another run failed
+    # did not cause this skip, so no cause is named rather than a wrong one.
+    if seen is None:
+        seen = set()
+    if uid in seen:
+        return None
+    seen.add(uid)
+    node = nodes.get(uid) or {}
+    for dep in (node.get("depends_on") or {}).get("nodes", []):
+        status = status_by_uid.get(dep)
+        if status and status_kind(status) == "failed":
+            return dep
+        if status and status_kind(status) == "skipped":
+            found = failed_ancestor(dep, nodes, status_by_uid, seen)
+            if found:
+                return found
+    return None
+
+
 def build_status_findings(
     project_dir: Path, *, results: NodeResults | None = None
 ) -> tuple[list[DriftFinding], list[str]]:
@@ -430,25 +452,6 @@ def build_status_findings(
     def name_of(uid: str) -> str:
         node = nodes.get(uid) or unit_tests.get(uid)
         return manifest_node_label(uid, node if isinstance(node, dict) else None)
-
-    def failed_ancestor(
-        uid: str, seen: set[str], status_by_uid: dict[str, str]
-    ) -> str | None:
-        # Read from the skipped node's own run: a parent another run failed
-        # did not cause this skip, so no cause is named rather than a wrong one.
-        if uid in seen:
-            return None
-        seen.add(uid)
-        node = nodes.get(uid) or {}
-        for dep in (node.get("depends_on") or {}).get("nodes", []):
-            status = status_by_uid.get(dep)
-            if status and status_kind(status) == "failed":
-                return name_of(dep)
-            if status and status_kind(status) == "skipped":
-                found = failed_ancestor(dep, seen, status_by_uid)
-                if found:
-                    return found
-        return None
 
     newest = results.newest
 
@@ -503,7 +506,8 @@ def build_status_findings(
             )
             continue
         if kind == "skipped":
-            cause = failed_ancestor(uid, set(), results.run_statuses(run))
+            ancestor = failed_ancestor(uid, nodes, results.run_statuses(run))
+            cause = name_of(ancestor) if ancestor else None
             run_data, said = provenance(run)
             findings.append(
                 DriftFinding(

@@ -1101,7 +1101,9 @@ dex maintain incidents [<models>] [--invocations N]
                                      its latest build skipped because a parent failed is named in a
                                      note with the failed node and its run, as maintain verify's
                                      node_skipped reads it (#1659), so an empty list is not read as
-                                     healthy. Read-only; refused in values-free mode
+                                     healthy. A Dagster check without an evaluation is unobserved.
+                                     Matching local dbt invocation results can identify the failed
+                                     parent (#1931). Read-only and refused in values-free mode
 dex maintain diagnose [<models>] [--invocations N]
                                   -> each open incident on the selected models' tests diagnosed to a
                                      cause (#1475), read as maintain incidents reads them, with the
