@@ -2363,3 +2363,81 @@ def test_a_removal_is_kept_beside_a_yaml_file_whose_earlier_state_is_unread(
 
     assert "fct_events" in found(other)  # both earlier states read
     assert "fct_events" in found("version: 2\n")  # the other one is not HEAD's
+
+
+def test_the_first_save_of_a_plan_holds_its_partitions_record(
+    events_repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Never added by a later save: an apply in between would be read as the
+    # state before the plan, or have its own record written over.
+    from exmergo_dex_core.storage.filesystem import FilesystemStore
+
+    _write_model(events_repo, _rewrite(MODEL))
+    saved = []
+    save = FilesystemStore.save_plan
+
+    def keeping(self, plan):
+        saved.append(plan.partitions_changed)
+        return save(self, plan)
+
+    monkeypatch.setattr(FilesystemStore, "save_plan", keeping)
+    _plan(events_repo, declarations=[_declaration()])
+
+    assert saved[0] == ["fct_events"]
+
+
+def _deleted_schema(preimage: str) -> PlanEdit:
+    from exmergo_dex_core.dbt_project import content_hash
+
+    return PlanEdit(
+        path="models/schema.yml",
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.DELETE,
+        old_content_hash=content_hash(preimage),
+    )
+
+
+def test_an_unapplied_removal_is_read_from_the_file_not_from_head(tmp_path: Path):
+    import subprocess
+
+    other = "version: 2\nmodels:\n  - name: dim_other\n"
+    project = _yaml_project(tmp_path, other)
+    git = ["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True)  # noqa: S603
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)  # noqa: S603
+
+    def found(on_disk: str) -> Any:
+        (project / "models" / "schema.yml").write_text(on_disk, encoding="utf-8")
+        return _replay_inputs(
+            {
+                "edits": [_deleted_schema(on_disk)],
+                "manifest": _yaml_manifest(),
+                "project": project,
+                "repo_root": tmp_path,
+                "project_dir": ".",
+            }
+        )
+
+    assert "fct_events" in found(_schema(_DECLARED_YAML))
+    # The file is the preimage and declares no partitions: nothing is removed.
+    assert found(_schema()) is None
+
+
+def test_a_removal_nothing_can_read_counts_the_models_left_with_no_entry(
+    tmp_path: Path,
+):
+    project = _yaml_project(tmp_path, _schema(_DECLARED_YAML))
+    (project / "models" / "schema.yml").unlink()
+    inputs = {
+        "edits": [_deleted_schema(_schema(_DECLARED_YAML))],
+        "manifest": _yaml_manifest(partitioned=False),
+        "project": project,
+        "repo_root": None,
+        "project_dir": ".",
+    }
+
+    assert "fct_events" in _replay_inputs(inputs)
+    # dbt takes one entry per model, so one declared elsewhere was not in it.
+    (project / "models" / "other.yml").write_text(_schema(), encoding="utf-8")
+    assert _replay_inputs(inputs) is None

@@ -937,6 +937,9 @@ def plan(
 
             warnings.extend(unresolved_key_warnings(edits, view, project))
 
+    partitions_changed = (
+        _partitions_changed(view, pinned, warnings) if dbt_shaped else None
+    )
     created_at = datetime.now(UTC).isoformat()
     try:
         rel_project = (
@@ -956,9 +959,38 @@ def plan(
         project_dir=rel_project,
         edit_target=edit_target,
         edits=pinned,
+        partitions_changed=partitions_changed,
     )
     store.save_plan(new_plan)
     return new_plan, diffs, warnings
+
+
+def _partitions_changed(
+    view: DbtProjectView, pinned: list[PlanEdit], warnings: list[str]
+) -> list[str] | None:
+    """The models whose declared ``partitions`` the plan adds, changes or
+    removes (#1903), read from the very content the edits are pinned to and
+    stored with the plan's first save: added by a later one, it could read an
+    apply's files as the state before it, or write over the apply's record.
+    ``None`` with a warning where it cannot be read, which a build works out
+    from the plan's edits instead."""
+
+    paths = [edit.path for edit in pinned if edit.kind is EditKind.SCHEMA_YML]
+    if not paths:
+        return []
+    # Late imports: both modules import from this one.
+    from .declarations import post_change_files
+    from .partition_window import partitions_changes
+
+    try:
+        before = {path: source.content for path, source in view.files.items()}
+        return partitions_changes(before, post_change_files(view, pinned), paths)
+    except Exception as exc:
+        warnings.append(
+            "could not read which models this plan gives or takes partitions "
+            f"({type(exc).__name__}); a build of it works them out from its edits"
+        )
+        return None
 
 
 def apply(
