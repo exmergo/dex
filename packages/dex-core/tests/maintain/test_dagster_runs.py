@@ -145,7 +145,17 @@ class FakeDagster:
         for alias, key, check in _CHECK_FIELD.findall(query):
             path = tuple(variables[key]["path"])
             found = self.executions.get((path, variables[check]), [])
-            data[alias] = found[: variables["limit"]]
+            data[alias] = [
+                {
+                    "evaluation": {"success": row["status"] == "SUCCEEDED"}
+                    if row.get("status") in ("FAILED", "SUCCEEDED")
+                    else None,
+                    **row,
+                }
+                if isinstance(row, dict)
+                else row
+                for row in found[: variables["limit"]]
+            ]
         return {"data": data}
 
     def __call__(
@@ -820,3 +830,13 @@ def test_an_instance_with_no_run_asks_no_commit_question():
     read = _read(fake)
     assert read.commits_read == Count(0)
     assert fake.queries and all("runTagsOrError" not in q for q in fake.queries)
+
+
+@pytest.mark.parametrize("evaluation", [{}, {"success": 1}, "failed"])
+def test_invalid_evaluation_refuses_history(evaluation):
+    check = (("a",), "c")
+    fake = FakeDagster(
+        [_run("r1", checks=[check])],
+        {check: [{"runId": "r1", "status": "FAILED", "evaluation": evaluation}]},
+    )
+    assert _read(fake).reason_code == "schema_unrecognised"

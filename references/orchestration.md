@@ -353,12 +353,14 @@ sends none, and a `token_env` naming a variable that is unset or empty sends
 nothing at all (`token_missing`). The token is a header on the request and
 nothing else: no result holds it.
 
-- **Read-only, with a field allowlist.** Two queries, and nothing else: the
+- **Read-only, with a field allowlist.** The history queries read the
   runs (`runsOrError`) and the executions of their checks
   (`assetCheckExecutions`). They name a run's id, status, start and end times,
   the asset keys it selected, the checks it planned or evaluated (an asset key
-  and a check name each), and each check execution's run id and status. Never
-  an event message, error or stack text, run config or tag. Every query is
+  and a check name each), and each check execution's run id, status and
+  nullable evaluation (`evaluation { success }`). A missing evaluation
+  leaves the test unobserved even when the run failed. Never
+  an event message, error or stack text, run config or arbitrary tag. Every query is
   held to the allowlist before it is sent, and anything but one plain `query`
   is refused, so no mutation can leave.
 - **Bounded by a run count**, never a time window, as the Elementary read is:

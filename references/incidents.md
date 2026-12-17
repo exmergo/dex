@@ -413,12 +413,20 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   and not folded. Any other check is counted
   (`unmapped`, or `ambiguous` where several tests carry the name) and never
   guessed. Two graph files under the folder are neither read, with a warning.
-- **A status is an outcome.** `SUCCEEDED` is good; `FAILED` and
-  `EXECUTION_FAILED` (the check errored, as dbt's `error`) are bad; `SKIPPED`
-  and `IN_PROGRESS` are unobserved. A check a run planned and never executed,
-  or one past the read's check bound (500 distinct checks, the rest counted
-  under `data.sources.dagster.checks_cut`), observes nothing, though the
-  source still reads `read`.
+- **A check needs an evaluation.** A successful evaluation is good and
+  a failed evaluation is bad. A planned check with no evaluation is
+  unobserved, even when Dagster reports `EXECUTION_FAILED` after a run
+  fails. It cannot open or close an incident. Checks beyond the read bound
+  (500 distinct checks, the rest counted under
+  `data.sources.dagster.checks_cut`) also observe nothing.
+- **A failed model can skip its tests.** For an unevaluated test in a failed
+  run, Dex looks for dagster-dbt's local invocation results under the project
+  target and the component's local state. The run ID prefix, run interval
+  and test ID must identify one invocation that skipped the test. Dex follows
+  its skipped dependencies to a node that failed in that same invocation.
+  The note names the test, failed node and Dagster run. A later measured
+  result clears the note. With no matching evidence, for example on a
+  separate worker, the cause remains unknown.
 - **A run's commit is the orchestrator's.** It is read from the `dagster/git-sha`
   and `dex/git-sha` tags alone and carried as the run's
   `orchestrator_commit`, so a run Dagster alone placed has `commit_basis:

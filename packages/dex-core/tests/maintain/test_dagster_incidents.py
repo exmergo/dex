@@ -41,7 +41,6 @@ from exmergo_dex_core.config import (
 from exmergo_dex_core.maintain import dagster_runs
 from exmergo_dex_core.maintain.dagster_incidents import (
     GRAPH_FILE,
-    OUTCOMES,
     check_tests,
     dagster_history,
 )
@@ -70,7 +69,12 @@ def _named(manifest: dict[str, Any]) -> dict[str, Any]:
 def _check(
     status: str | None, name: str = TEST_NAME, key: str = ORDERS
 ) -> CheckOutcome:
-    return CheckOutcome(asset_key=key, check=name, status=status)
+    return CheckOutcome(
+        asset_key=key,
+        check=name,
+        status=status,
+        success={"SUCCEEDED": True, "FAILED": False}.get(status),
+    )
 
 
 def _drun(
@@ -233,13 +237,12 @@ def test_a_dex_checks_section_that_is_no_list_lists_nothing():
     [
         ("SUCCEEDED", "good"),
         ("FAILED", "bad"),
-        ("EXECUTION_FAILED", "bad"),
+        ("EXECUTION_FAILED", "unobserved"),
         ("SKIPPED", "unobserved"),
         ("IN_PROGRESS", "unobserved"),
     ],
 )
 def test_each_execution_status_is_one_outcome(status: str, outcome: str):
-    assert OUTCOMES[status] == outcome
     built = dagster_history(
         [_drun("r1", T0, _check(status))],
         manifest=_named(_manifest(elementary=False)),
@@ -987,3 +990,76 @@ def test_a_heartbeat_with_fewer_than_two_runs_has_no_missed_run_count(
         "status": "unchecked",
         "reason_code": "too_few_runs",
     }
+
+
+@pytest.mark.parametrize(
+    "status", ["EXECUTION_FAILED", "FAILED", "SUCCEEDED", "SKIPPED"]
+)
+def test_no_evaluation_never_opens_or_closes(tmp_path, monkeypatch, status):
+    root = _named_project(tmp_path)
+    fake = _instance([status])
+    for rows in fake.executions.values():
+        rows[0]["evaluation"] = None
+    data = _incidents(root, fake, monkeypatch)
+    assert data["sources"]["dagster"]["status"] == "read"
+    assert not data["incidents"]
+    fake = _instance(["SUCCEEDED", "FAILED", status, status])
+    for rows in fake.executions.values():
+        for row in rows[:2]:
+            row["evaluation"] = None
+    [incident] = _incidents(root, fake, monkeypatch)["incidents"]
+    # The existing lifecycle can mark an old gap stale, never recovered.
+    assert incident["state"] in {"open", "no_longer_observed"}
+    assert incident["first_observed"]["run"] == "dg-2"
+
+
+@pytest.mark.parametrize(
+    "case", ["match", "stale", "other", "ambiguous", "missing", "later"]
+)
+def test_failed_run_needs_same_invocation_evidence(tmp_path, monkeypatch, case):
+    root = _named_project(tmp_path)
+    start, later = _now_hourly(2)
+    rid = "abcdef0-1234"
+    check = (("shop", "orders"), TEST_NAME)
+    runs = [
+        _graphql_run(
+            rid,
+            status="FAILURE",
+            start=start.timestamp(),
+            end=start.timestamp() + 60,
+            checks=[check],
+        )
+    ]
+    executions = [{"runId": rid, "status": "EXECUTION_FAILED"}]
+    if case == "later":
+        runs.insert(0, _graphql_run("later", start=later.timestamp(), checks=[check]))
+        executions.insert(0, {"runId": "later", "status": "SUCCEEDED"})
+    doc = {
+        "metadata": {
+            "generated_at": (later if case == "stale" else start).isoformat(),
+            "invocation_id": "inv-1",
+        },
+        "results": [
+            {"unique_id": TEST, "status": "skipped"},
+            {
+                "unique_id": "model.shop.customers"
+                if case == "other"
+                else "model.shop.orders",
+                "status": "error",
+                "message": TAG_SECRET,
+            },
+        ],
+    }
+    for nonce in ["1111111", "2222222"] if case == "ambiguous" else ["1111111"]:
+        directory = root / "target" / f"shop-abcdef0-{nonce}"
+        directory.mkdir()
+        if case != "missing":
+            (directory / "run_results.json").write_text(json.dumps(doc))
+    data = _incidents(root, FakeDagster(runs, {check: executions}), monkeypatch)
+    assert not data["incidents"]
+    assert TAG_SECRET not in json.dumps(data)
+    notes = " ".join(data.get("notes", []))
+    assert ("was skipped because 'orders' failed to build" in notes) == (
+        case == "match"
+    )
+    assert (rid in notes) == (case != "later")

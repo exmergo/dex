@@ -372,6 +372,21 @@ def read(
             "and never a close"
         )
     left = _left_by_failed_parent(project_dir, manifest, selected, observations)
+    pending = dagster.extra.pop("_unevaluated", ())
+    if pending and scheduled is not None:
+        from .dagster_skips import explain_skips
+
+        explain_skips(
+            project_dir,
+            Path(engine.repo_root or ".") / engine.config.orchestration.path,
+            manifest,
+            scheduled[1],
+            pending,
+            selected,
+            observations,
+            left,
+            notes,
+        )
     notes.extend(
         f"{finding.detail}, so the test was not observed: no incident opens or "
         "closes for it, and its absence here is not a pass"
@@ -1432,6 +1447,7 @@ def _dagster(
         extra={
             "_warnings": warned,
             "_scheduled": (schedule_status, read.runs, schedule, graph),
+            "_unevaluated": built.unevaluated,
             "_elementary": built.elementary if built.matched else None,
             "runs": read.run_count.to_json(),
             "cut": read.cut.to_json(),
