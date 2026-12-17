@@ -708,6 +708,15 @@ way `maintain verify` reads a freshness, and the pruning bound is typed as the
 column is (a date, a timestamp with or without a zone), so the filter compares
 the raw column and a partitioned relation prunes.
 
+When a plan changes a source's database, schema or table identifier, Dex
+uses the new relation for partition metadata, probe pricing and tests that
+read the source, including scheduled checks. For example, changing the
+identifier from `orders` to `orders_v2` prices the scan of `orders_v2`
+even while `orders` still exists. Unchanged sources keep their manifest
+placement. If the changed relation needs dbt rendering or lacks a database,
+its price is unknown (`placement_changed`) and the daily total is partial.
+The same allowlist and catalog safeguards apply to the new relation.
+
 Two costs are kept apart: the probe's own, per tick, and Dex's own read to
 price it. A `metadata` probe needs no read; a `scan` probe's size is read only
 inside the source allowlist (`outside_allowlist`), and not where reading the

@@ -225,6 +225,9 @@ def price(
     resolver = _Resolver(
         engine, connector, target, prod, view, container=_container(adapter)
     )
+    from .source_placement import changes
+
+    resolver.source_changes = changes(resolver.view, edits)
     resolver.changed, resolver.all_changed = placement_changes(
         getattr(resolver.view, "root", None), edits, view=resolver.view
     )
@@ -642,6 +645,7 @@ class _Resolver:
         #: every model's (a ``dbt_project.yml`` edit): set by :func:`price`.
         self.changed: frozenset[str] = frozenset()
         self.all_changed = False
+        self.source_changes: dict[tuple[str, str], tuple[str, str, str] | None] = {}
 
     def reads(self, row: Mapping[str, Any]) -> list[Relation]:
         listed = getattr(row, "reads", None)
@@ -743,6 +747,10 @@ class _Resolver:
 
     def source(self, source: str, table: str, label: str) -> Relation:
         node = self.sources.get((source.lower(), table.lower()))
+        if node is None and (source, table) in self.source_changes:
+            return self._from_source(
+                label, {"source_name": source, "name": table}, None
+            )
         if node is None:
             return Relation(
                 label,
@@ -754,12 +762,22 @@ class _Resolver:
         return self._from_source(label, node, node_id)
 
     def _from_source(self, label: str, node: Any, node_id: str | None) -> Relation:
-        identifier = _identifier(
-            self.connector,
-            node.get("database"),
-            node.get("schema"),
-            node.get("identifier") or node.get("name"),
+        from .source_placement import UNRESOLVED
+
+        key = (node.get("source_name"), node.get("name"))
+        parts = self.source_changes.get(
+            key,
+            (
+                node.get("database"),
+                node.get("schema"),
+                node.get("identifier") or node.get("name"),
+            ),
         )
+        if parts is None:
+            return Relation(
+                label, kind="source", reason=PLACEMENT_CHANGED, detail=UNRESOLVED
+            )
+        identifier = _identifier(self.connector, *parts)
         if not self._in_allowlist(identifier):
             return Relation(
                 label,

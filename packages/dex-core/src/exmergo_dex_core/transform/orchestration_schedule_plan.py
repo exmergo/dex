@@ -447,7 +447,7 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             declared=_declared(files, node_id, notes),
             partitions=_partitions(files, node_id, key in incremental, warnings),
         )
-    sources = _sources(files, manifest, view)
+    sources = _sources(files, manifest, view, edits)
     children: dict[str, set[str]] = {}
     for parent, child, _kind in side.edges:
         if child in models and (parent in models or parent in sources):
@@ -614,11 +614,14 @@ def _declared(
 
 
 def _sources(
-    files: Mapping[str, str], manifest: Any, view: Any
+    files: Mapping[str, str], manifest: Any, view: Any, edits: list[PlanEdit]
 ) -> dict[str, od.SourceNode]:
     """Every source table the project's YAML declares, with its
     ``loaded_at_field`` (the table's, else the source's) and its relation."""
 
+    from .source_placement import changes
+
+    changed = changes(view, edits)
     found: dict[str, od.SourceNode] = {}
     manifest_relations: dict[str, str] = {}
     if isinstance(manifest, Mapping):
@@ -649,11 +652,17 @@ def _sources(
                 name = f"{source['name']}.{table['name']}"
                 if name in found:
                     continue
-                relation = manifest_relations.get(name) or _relation(source, table)
+                key = (source["name"], table["name"])
+                if key in changed:
+                    parts = changed[key]
+                    relation = ".".join(parts) if parts else None
+                else:
+                    relation = manifest_relations.get(name) or _relation(source, table)
                 found[name] = od.SourceNode(
                     name=name,
                     loaded_at_field=_loaded_at(table) or source_field,
                     relation=relation,
+                    placement_unresolved=key in changed and relation is None,
                 )
     return found
 

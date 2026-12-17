@@ -1112,3 +1112,108 @@ def test_a_motherduck_relation_is_named_in_the_token_s_database(tmp_path: Path):
     assert row["cost"]["relations"] == ["shop.analytics.fct_orders"]
     assert row["cost"]["estimate"] == pricing.PULSE_STATEMENT_MINIMUM_SECONDS
     assert report["cost"]["unit"] == "seconds"
+
+
+@pytest.mark.parametrize(
+    "destination,expected", [("new", "proj.raw.new"), ("{{ var('table') }}", None)]
+)
+def test_source_placement_in_plan(tmp_path, destination, expected):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    old = (
+        "sources: [{name: raw, database: proj, "
+        "tables: [{name: orders, identifier: old}]}]"
+    )
+    path = "models/sources.yml"
+    view = _view(
+        tmp_path,
+        {},
+        {
+            "source.p.raw.orders": {
+                "source_name": "raw",
+                "name": "orders",
+                "database": "proj",
+                "schema": "raw",
+                "identifier": "old",
+            }
+        },
+    )
+    view.files = {path: SimpleNamespace(content=old)}
+    edit = PlanEdit(
+        path=path,
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.UPSERT,
+        new_content=old.replace("old", f'"{destination}"'),
+    )
+    adapter = _Adapter(
+        {"proj.raw.old": (1, 50, "table"), "proj.raw.new": (1, 500, "table")}
+    )
+    row = _row(reads=[{"relation": "source('raw', 'orders')"}])
+    test_cost.price(
+        _engine(prod="analytics", project="proj", datasets=["raw"]),
+        {"tests": [row]},
+        view=view,
+        edits=[edit],
+        adapter_factory=lambda: adapter,
+    )
+    assert adapter.asked == ([expected] if expected else [])
+    if expected:
+        assert row["cost"]["estimate"] == 500
+    else:
+        assert row["cost"]["reason"] == "placement_changed"
+
+
+def test_scheduled_check_through_view_uses_renamed_source(tmp_path, monkeypatch):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform import orchestration_jobs_plan as jobs
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    key = "source.p.raw.orders"
+    view = _view(
+        tmp_path,
+        _node(
+            "orders_view",
+            depends_on={"nodes": [key]},
+            compiled_code="select * from proj.raw.orders",
+        ),
+        {
+            key: {
+                "resource_type": "source",
+                "source_name": "raw",
+                "name": "orders",
+                "database": "proj",
+                "schema": "raw",
+                "identifier": "orders",
+                "relation_name": "proj.raw.orders",
+            }
+        },
+    )
+    before = "sources: [{name: raw, database: proj, tables: [{name: orders}]}]"
+    path = "models/sources.yml"
+    view.files = {path: SimpleNamespace(content=before)}
+    edit = PlanEdit(
+        path=path,
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.UPSERT,
+        new_content=before.replace("orders}", "orders, identifier: new}"),
+    )
+    adapter = _Adapter(
+        {
+            "proj.analytics.orders_view": (1, None, "view"),
+            "proj.raw.orders": (1, 10, "table"),
+            "proj.raw.new": (1, 100, "table"),
+        }
+    )
+    engine = _engine(prod="analytics", project="proj", datasets=["raw"])
+    engine._adapter = lambda _: adapter
+    monkeypatch.setattr(test_cost, "_load_view", lambda _: view)
+    job = {"name": "checks", "runs_per_day": 1}
+    jobs._price(
+        engine,
+        job,
+        [{"model": "orders_view", "test": "unique", "monitor": False}],
+        edits=[edit],
+    )
+    assert adapter.asked == ["proj.analytics.orders_view", "proj.raw.new"]
+    assert job["price"]["by_test"][0]["cost"]["estimate"] == 100

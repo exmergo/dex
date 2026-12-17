@@ -392,7 +392,7 @@ a floor. An unknown estimate says why, and Dex never guesses one:
 | `outside_allowlist` | a source outside the source allowlist; `prod` authorizes only where the project's models build |
 | `not_in_manifest` | the compiled manifest does not hold the model (one this plan creates, or a project dbt has not parsed since), so its production name is not known |
 | `untracked_input`, `lineage_unverified` | a view whose compiled SQL reads a relation its lineage does not name, or one dbt has not compiled, so its inputs are not all known (a dev build compiles it) |
-| `placement_changed` | this plan changes where the model builds (its alias, schema or database, or `dbt_project.yml`), so the compiled manifest's placement is not what production will read |
+| `placement_changed` | this plan changes where the model builds (its alias, schema or database, or `dbt_project.yml`), or changes a source whose new placement cannot be resolved from its YAML. A fully named source is priced at its new location |
 | `stale_test` | a listed test the declaration no longer gives, which still runs as written |
 | `relation_unnamed`, `relation_unresolved` | an input the plan could not name, or a source the compiled manifest does not hold |
 | `metadata_read_billed` | the catalog read itself bills (Redshift Serverless wakes its workgroup), so a plan does not read it unasked |
