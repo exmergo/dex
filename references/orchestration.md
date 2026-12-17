@@ -497,7 +497,18 @@ none. Both are read with dbt's precedence: the model's own `{{ config(...) }}`
 (a commented-out one is read as nothing), else its YAML entry's `config`,
 else the folder config of `dbt_project.yml` (`+enabled: false`,
 `+materialized: ephemeral`), and the manifest's own answer where one was
-read. A model an installed package defines has no entry, since the
+read, for the models the plan does not restate (#1826): a model whose SQL or
+YAML entry the plan edits, or every model where it edits the `models:` config
+or a path of `dbt_project.yml`, is read from the files as the plan leaves
+them, since the manifest predates the plan. The models are the ones under the
+path families the plan's `dbt_project.yml` leaves: a dropped `model-paths`
+folder takes its models out, an added one brings its models in. A source's
+relation is the manifest's only where it agrees with the source's YAML
+(its identifier, and its schema and database where written); a changed one is
+read from the YAML, or is unknown. A hand-kept entry under a model's bare name,
+which the plan then versions, stands for the version that name builds (its
+`latest_version`), so no second entry is derived for it; the divergence names
+it under `stands_for`. A model an installed package defines has no entry, since the
 derivation reads no declaration or graph for it, and keeps the component's
 own spec; a note names it. A package model of the project's own name is the
 project's one model. A source nothing reads has no entry.
