@@ -1463,10 +1463,11 @@ longer one: a test `review` in `models/staging/` reaches a model in
 check launched by hand) passes `--resource-type test`, over 200 resources too,
 and materializes nothing (#1887). The other tests such a name reaches still run
 (see "What else a job runs" below). The flag is added where the component's
-`cli_args` begin with `build`, the default (`dbt run` refuses it); dbt adds it
-to any `--resource-type` they pass, so one naming `model` still lets a model
-through. A job that reaches no held-out check is not built, nor its schedule,
-and the load logs it. A cron naming no day that
+`cli_args` begin with `build`, the default (`dbt run` refuses it), and pass no
+`--resource-type` of their own: theirs stands, never widened to tests, so one
+naming `model` alone runs no test and still lets a model through. A job that
+reaches no held-out check is not built, nor its schedule, and the load logs it.
+A cron naming no day that
 exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job,
 since Dagster refuses a schedule on the 30th or 31st of February; one naming a
 day that exists with no tick in the coming year (`0 3 29 2 *`) is built and

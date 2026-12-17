@@ -620,8 +620,13 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         args = super().get_cli_args(context)
         added = materialization_args(context, getattr(self, "_placement", None))
-        if not context.selected_asset_keys and args[:1] != ["build"]:
-            added = []  # `dbt run` refuses --resource-type
+        if not context.selected_asset_keys and (
+            args[:1] != ["build"]
+            or any(str(arg).startswith("--resource-type") for arg in args)
+        ):
+            # `dbt run` refuses --resource-type, and dbt adds one to another,
+            # so the component's own stands rather than being widened.
+            added = []
         return with_window(
             [*args, *added, *refresh_args(context)],
             window_vars(context),

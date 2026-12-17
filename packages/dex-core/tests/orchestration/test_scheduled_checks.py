@@ -1036,24 +1036,33 @@ def test_a_run_of_checks_alone_is_restricted_where_nothing_is_held_out():
     assert materialization_args(materializing, None) == []
 
 
-def test_a_job_under_cli_args_run_is_passed_no_flag_dbt_run_refuses(
-    cadenced, built, tmp_path
+@pytest.mark.parametrize(
+    ("cli_args", "recorded"),
+    [
+        (["run"], ("run", [])),
+        (["build", "--resource-type", "model"], ("build", ["model"])),
+        (["build", "--resource-types=model"], ("build", ["model"])),
+    ],
+)
+def test_a_job_is_passed_no_flag_its_cli_args_refuse_or_settle(
+    cadenced, built, tmp_path, cli_args, recorded
 ):
-    """`dbt run` has no ``--resource-type``: the job still runs dbt, which
-    finds no model to run, as before #1887."""
+    """`dbt run` has no ``--resource-type``, and one the component's own
+    ``cli_args`` pass stands, never widened to tests: the job still runs dbt,
+    which finds nothing to run, as before #1887."""
 
     from .partition_runs import dbt_args_since
 
     fixture = _copy(built("cadenced"), tmp_path)
     document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
-    document["attributes"]["cli_args"] = ["run"]
+    document["attributes"]["cli_args"] = cli_args
     fixture.defs_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
     definitions = load_definitions(fixture, refresh=False)
     before = run_results(fixture.root)
     run = run_job(definitions, DAGSTER_JOB)
     assert run.success and run.materialized == ()
     args = dbt_args_since(fixture, before)
-    assert [(a["which"], a.get("resource_types") or []) for a in args] == [("run", [])]
+    assert [(a["which"], a.get("resource_types") or []) for a in args] == [recorded]
 
 
 def test_a_bare_fqn_exclusion_drops_the_model_under_the_test(colliding, monkeypatch):
