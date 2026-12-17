@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1858,6 +1859,18 @@ _MAX = "'{{ var(\"max_date\") }}'"
         (f"where loaded_at >= {_MAX} and loaded_at < {_MIN}", True),
         (f"where kind >= {_MIN} and kind < {_MAX}", True),
         (f"where loaded_at >= {_MIN} and loaded_at < {_MAX} or kind = 'a'", True),
+        # A bound shifted off the date reaches rows outside the window.
+        (
+            f"where loaded_at >= cast({_MIN} as timestamp) - interval '1 day' "
+            f"and loaded_at < {_MAX}",
+            True,
+        ),
+        # Bounds in a subquery a predicate reads filter its rows, not the model's.
+        (
+            "where exists (select 1 from {{ source('wh', 'events') }} o "  # noqa: S608
+            f"where o.loaded_at >= {_MIN} and o.loaded_at < {_MAX})",
+            True,
+        ),
     ],
 )
 def test_the_window_arm_is_read_for_the_half_open_window(arm: str, refused: bool):
@@ -1939,3 +1952,92 @@ def test_a_joined_star_is_refused_for_its_clock():
 
     with pytest.raises(DeclarationError, match="another relation's clock"):
         _rewrite(star_join)
+
+
+RENAMED = (
+    "{{ config(materialized='incremental', unique_key='event_id', "
+    "incremental_strategy='delete+insert') }}\n"
+    "select event_id, raw_ts as loaded_at\n"
+    "from {{ source('wh', 'events') }}\n"
+    "{% if is_incremental() %}\n"
+    "where raw_ts > (select max(loaded_at) from {{ this }})\n"
+    "{% endif %}\n"
+)
+
+
+def test_the_window_arm_of_a_renamed_clock_is_read_on_its_input_column():
+    rewritten = _rewrite(RENAMED)
+    window, _fallback = _arms(rewritten)
+    narrowed = rewritten.replace(
+        window, window.replace("where ", "where event_id > 0 and ", 1), 1
+    )
+    bound = pw._passed_through(RENAMED, "loaded_at")
+
+    assert bound == "raw_ts"
+    assert pw.window_arm_refusal(rewritten, "loaded_at", bound) is None
+    assert pw.window_arm_refusal(narrowed, "loaded_at", bound) is None
+    # A window on the output name is another column of the input.
+    assert pw.window_arm_refusal(rewritten, "loaded_at", "loaded_at") is not None
+
+
+def test_a_cte_column_list_is_read_by_position():
+    import sqlglot
+
+    query = (
+        "with fresh(event_id, loaded_at, original_at) as (\n"
+        "  select e.event_id, {second} as shifted, {third} as loaded_at\n"
+        "  from events e\n"
+        ")\n"
+        "select f.event_id, f.loaded_at from fresh f\n"
+    )
+    shifted = query.format(
+        second="e.loaded_at + interval '1 day'", third="cast(e.loaded_at as timestamp)"
+    )
+    kept = query.format(second="e.loaded_at", third="e.loaded_at + interval '1 day'")
+
+    def origin(sql: str) -> object:
+        return pw._output_origin(sqlglot.parse_one(sql, read="duckdb"), {}, "loaded_at")
+
+    assert origin(shifted) == ("computed",)
+    assert origin(kept) == ("input", "events", "loaded_at")
+
+
+def test_tables_in_two_schemas_are_two_relations():
+    model = (
+        "{{ config(materialized='incremental', unique_key='event_id', "
+        "incremental_strategy='delete+insert') }}\n"
+        "select a.event_id, b.loaded_at\n"
+        "from schema_a.events a join schema_b.events b on a.event_id = b.event_id\n"
+        "{% if is_incremental() %}\n"
+        "where a.loaded_at > (select max(loaded_at) from {{ this }})\n"
+        "{% endif %}\n"
+    )
+
+    output, watermark = pw._traced_clocks(model, "loaded_at")
+    assert output == ("input", "schema_b.events", "loaded_at")
+    assert watermark == ("input", "schema_a.events", "loaded_at")
+    with pytest.raises(DeclarationError, match="another relation's clock"):
+        _rewrite(model)
+
+
+def test_stars_over_a_source_joined_to_itself_are_not_each_traced():
+    levels = ["c0 as (select event_id, loaded_at from {{ source('wh', 'events') }})"]
+    levels.extend(
+        f"c{i} as (select event_id, loaded_at from (select a.*, b.* from "  # noqa: S608
+        f"c{i - 1} a join c{i - 1} b on a.event_id = b.event_id) d)"
+        for i in range(1, 30)
+    )
+    model = (
+        "{{ config(materialized='incremental', unique_key='event_id', "  # noqa: S608
+        "incremental_strategy='delete+insert') }}\n"
+        "with " + ",\n".join(levels) + "\n"
+        "select event_id, loaded_at from c29\n"
+        "{% if is_incremental() %}\n"
+        "where loaded_at > (select max(loaded_at) from {{ this }})\n"
+        "{% endif %}\n"
+    )
+
+    started = time.monotonic()
+    output, _watermark = pw._traced_clocks(model, "loaded_at")
+    assert output is None  # two stars pass it: ambiguous, not followed
+    assert time.monotonic() - started < 10

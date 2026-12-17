@@ -1887,10 +1887,13 @@ time partitions:
   never sees this branch, so the plan holds the rewrite instead, whoever wrote
   it: the fallback arm is the original branch verbatim, and the full build
   (every byte outside the branch, its tags and any `{% else %}`) is
-  unchanged. The window arm is read too: its `WHERE` has to AND
-  `<column> >= min_date` and `<column> < max_date` on the partitions' column,
-  each a condition of its own (either side of the operator, under a cast or
-  beside other predicates), so `where 1=1` or a closed `<=` is refused. CRLF
+  unchanged. The window arm is read too: one `WHERE` filtering the model's
+  rows has to AND `<column> >= min_date` and `<column> < max_date` on the
+  partitions' column (the input column the model outputs it from, where it
+  renames it), each a condition of its own whose bound is the date itself
+  (either side of the operator, under a cast or beside other predicates), so
+  `where 1=1`, a closed `<=`, a shifted bound or bounds inside an `EXISTS`
+  are refused. CRLF
   and LF read as one line ending. A rewrite that fails a check, Dex's or one
   in the payload's own `model_sql` edit, is refused, naming the model; make
   any other change to the model in a plan of its own. An edit to a model that

@@ -660,15 +660,21 @@ _MIN_MARK = "1001-01-01"
 _MAX_MARK = "9009-09-09"
 
 
-def window_arm_refusal(rewritten: str, column: str) -> str | None:
+def window_arm_refusal(
+    rewritten: str, column: str, bound_column: str | None = None
+) -> str | None:
     """Why the window arm of the nested shape does not select the half-open
     window on ``column``, or ``None`` (#1905).
 
     The arm is rendered with stand-in dates and read: its WHERE has to AND
     ``column >= min_date`` and ``column < max_date`` (either side of the
     operator, the column or the date under a cast), each a top-level
-    conjunct, so ``where 1=1``, a closed ``<=`` or a window on another column
-    is refused. Other predicates beside the window stay valid."""
+    conjunct of one WHERE that filters the model's rows (not one inside a
+    subquery a predicate reads), each bound the date itself, so ``where
+    1=1``, a closed ``<=``, a shifted bound or a window on another column is
+    refused. ``bound_column`` is the input column the model outputs
+    ``column`` from (``raw_ts as loaded_at``), where the window is written.
+    Other predicates beside the window stay valid."""
 
     import sqlglot
     from sqlglot import exp
@@ -689,19 +695,29 @@ def window_arm_refusal(rewritten: str, column: str) -> str | None:
     except Exception as exc:  # a render refusal or a parse error, named below
         return f"leaves a window arm that does not parse ({type(exc).__name__})"
 
-    target = _unquote(column).lower()
+    target = _unquote(bound_column or column).lower()
 
     def is_column(node: Any) -> bool:
-        while isinstance(node, (exp.Cast, exp.TryCast, exp.Paren)):
-            node = node.this
+        node = _unwrap(node)
         return isinstance(node, exp.Column) and node.name.lower() == target
 
     def is_mark(node: Any, mark: str) -> bool:
-        if any(True for _ in node.find_all(exp.Column)):
-            return False
-        return any(
-            lit.is_string and lit.this == mark for lit in node.find_all(exp.Literal)
-        )
+        node = _unwrap(node)
+        return isinstance(node, exp.Literal) and node.is_string and node.this == mark
+
+    def filters_rows(where: Any) -> bool:
+        # A WHERE in a subquery a predicate reads (EXISTS, IN, a scalar)
+        # filters that subquery's rows, not the model's.
+        node = where.parent
+        while node is not None:
+            if isinstance(node, (exp.Exists, exp.In, exp.Any, exp.All)):
+                return False
+            if isinstance(node, exp.Subquery) and not isinstance(
+                node.parent, (exp.From, exp.Join)
+            ):
+                return False
+            node = node.parent
+        return True
 
     def top_level(predicate: Any, where: Any) -> bool:
         node = predicate.parent
@@ -711,8 +727,10 @@ def window_arm_refusal(rewritten: str, column: str) -> str | None:
             node = node.parent
         return node is where
 
-    lower = upper = False
     for where in parsed.find_all(exp.Where):
+        if not filters_rows(where):
+            continue
+        lower = upper = False
         for predicate in where.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE):
             if not top_level(predicate, where):
                 continue
@@ -732,8 +750,8 @@ def window_arm_refusal(rewritten: str, column: str) -> str | None:
                 lower = True
             elif kind is exp.LT and is_mark(right, _MAX_MARK):
                 upper = True
-    if lower and upper:
-        return None
+        if lower and upper:
+            return None
     return (
         "has a window arm that does not select the half-open window on "
         f"{column}: its WHERE has to AND `{column} >= var('min_date')` and "
@@ -968,26 +986,37 @@ def _unwrap(node: Any) -> Any:
 
 def _scope_sources(select: Any, env: dict[str, Any]) -> tuple[dict, dict] | None:
     """The CTEs a SELECT sees and the sources it reads, by alias: a CTE or a
-    subquery as ``(query, env)``, an input as its table name. ``None`` where a
-    source has no name to read it by."""
+    subquery as ``(query, env, column list)``, an input as its table name.
+    ``None`` where a source has no name to read it by."""
 
     from sqlglot import exp
 
     from .test_scaffold import _from_and_join_nodes
 
+    def renamed(node: Any) -> tuple[str, ...]:
+        # ``with fresh(a, b) as (...)``: the outputs named by position.
+        alias = node.args.get("alias")
+        columns = alias.columns if isinstance(alias, exp.TableAlias) else []
+        return tuple(c.name.lower() for c in columns)
+
     local = dict(env)
     for cte in select.ctes:
-        local[cte.alias_or_name.lower()] = (cte.this, dict(local))
+        local[cte.alias_or_name.lower()] = (cte.this, dict(local), renamed(cte))
     sources: dict[str, Any] = {}
     for node in _from_and_join_nodes(select):
         alias = (node.alias_or_name or "").lower()
         if not alias:
             return None
         if isinstance(node, exp.Table):
-            name = node.name.lower()
-            sources[alias] = local.get(name, name)
+            parts = [node.catalog, node.db, node.name]
+            name = ".".join(p.lower() for p in parts if p)
+            # Only an unqualified name can be a CTE; a qualified one is the
+            # relation its whole name gives.
+            sources[alias] = local.get(name, name) if "." not in name else name
+            if renamed(node):
+                return None
         elif isinstance(node, exp.Subquery):
-            sources[alias] = (node.this, local)
+            sources[alias] = (node.this, local, renamed(node))
         else:
             return None
     return local, sources
@@ -996,8 +1025,12 @@ def _scope_sources(select: Any, env: dict[str, Any]) -> tuple[dict, dict] | None
 def _from_source(source: Any, name: str) -> _Origin:
     if isinstance(source, str):
         return ("input", source, name.lower())
-    query, env = source
-    return _output_origin(query, env, name)
+    query, env, renamed = source
+    if not renamed:
+        return _output_origin(query, env, name)
+    if name.lower() not in renamed:
+        return ("computed",)  # the column list names no such output
+    return _output_origin(query, env, name, renamed.index(name.lower()))
 
 
 def _column_origin(column: Any, sources: dict[str, Any]) -> _Origin:
@@ -1013,11 +1046,14 @@ def _column_origin(column: Any, sources: dict[str, Any]) -> _Origin:
     return None if source is None else _from_source(source, column.name)
 
 
-def _output_origin(query: Any, env: dict[str, Any], name: str) -> _Origin:
+def _output_origin(
+    query: Any, env: dict[str, Any], name: str, position: int | None = None
+) -> _Origin:
     """Where the output column ``name`` of ``query`` comes from: its own
     projection of that name (a column, renamed or cast, traced on; anything
     else computed), else the one ``*`` that passes it, its ``REPLACE``,
-    ``RENAME`` and ``EXCLUDE`` read."""
+    ``RENAME`` and ``EXCLUDE`` read. With a ``position`` (a column list on
+    the CTE or subquery names its outputs), the projection at that place."""
 
     from sqlglot import exp
 
@@ -1030,6 +1066,21 @@ def _output_origin(query: Any, env: dict[str, Any], name: str) -> _Origin:
         return None
     _local, sources = scope
     target = name.lower()
+    if position is not None:
+        projections = query.expressions
+        if position >= len(projections) or any(
+            isinstance(p, exp.Star)
+            or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+            for p in projections
+        ):
+            return None  # a ``*`` leaves the positions to the warehouse
+        projection = projections[position]
+        inner = _unwrap(
+            projection.this if isinstance(projection, exp.Alias) else projection
+        )
+        if not isinstance(inner, exp.Column):
+            return ("computed",)
+        return _column_origin(inner, sources)
     stars: list[Any] = []
     for projection in query.expressions:
         star = projection if isinstance(projection, exp.Star) else None
@@ -1046,7 +1097,7 @@ def _output_origin(query: Any, env: dict[str, Any], name: str) -> _Origin:
         if not isinstance(inner, exp.Column):
             return ("computed",)
         return _column_origin(inner, sources)
-    passing: list[_Origin] = []
+    passing: list[Any] = []
     for star in stars:
         modifiers = star.this if isinstance(star, exp.Column) else star
         if not _star_keeps(modifiers, target):
@@ -1062,9 +1113,11 @@ def _output_origin(query: Any, env: dict[str, Any], name: str) -> _Origin:
             return None
         if len(over) != 1:
             return None  # which of the joined sources holds it is the warehouse's
-        passing.append(_from_source(over[0], target))
+        passing.append(over[0])
     if len(passing) == 1:
-        return passing[0]
+        # Traced only once one star alone passes it, so stars over a source
+        # joined to itself are not each followed down.
+        return _from_source(passing[0], target)
     # Not output at all (no projection, every star excluding it) is a clock
     # the partitions cannot be cut on; two stars passing it is ambiguous.
     return ("computed",) if not passing else None
@@ -1716,7 +1769,9 @@ def _check_agent_rewrite(
         )
     column = _window_column(files, model)
     reason = check_rewrite(before, after) or (
-        window_arm_refusal(after, column) if column is not None else None
+        window_arm_refusal(after, column, _passed_through(before, column))
+        if column is not None
+        else None
     )
     if reason is not None:
         if shape is not None:
