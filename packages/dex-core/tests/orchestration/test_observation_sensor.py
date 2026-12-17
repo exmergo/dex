@@ -322,10 +322,18 @@ def test_an_observation_dropping_the_version_would_start_the_chain(story: Story)
     assert story.requested() == {"dex_observation_probe"}
 
 
-def test_no_observation_carries_a_value_from_the_table(story: Story):
+def test_no_observation_carries_a_value_from_the_table(story: Story, capfd, caplog):
+    capfd.readouterr()
+    caplog.clear()
     _new_version(story)
+    stored = story.instance.fetch_observations(story.source_key, limit=10).records
+    assert stored
+    captured = capfd.readouterr()
     text = json.dumps(
-        [story.entry(t) for t in story.ticks] + [story.cursor], default=str
+        [story.entry(t) for t in story.ticks]
+        + [story.cursor, repr(story.ticks), captured.out, captured.err, caplog.text]
+        + [repr(record.asset_observation) for record in stored],
+        default=str,
     )
     assert CARRIER_SENTINEL not in text
     assert "canary-" not in text
