@@ -133,7 +133,15 @@ def derive_schedule(
     after = _graph(view, edits)
     derivation = od.derive(after.graph, settings, catalog)
 
+    from .plans import ABSENT_BASE, _raw_sha256
+
     found = surface.read(path)
+    # The file as the derivation read it, which the plan is pinned to: a save
+    # between this read and storage refuses the plan rather than being
+    # pinned as its preimage and overwritten on apply (#1825).
+    preimage = ABSENT_BASE if found is None else _raw_sha256(surface, path)
+    if found is not None and preimage is None:
+        preimage = ABSENT_BASE  # gone since it was read: refused at storage
     report: dict[str, Any] = {"schedule": path, "derived": True}
     warnings = [*after.warnings, *derivation.warnings]
     notes = [*after.notes, *derivation.notes]
@@ -265,6 +273,7 @@ def derive_schedule(
             kind=EditKind.ORCHESTRATION_YML,
             op=EditOp.UPSERT,
             new_content=new_text,
+            old_content_hash=preimage,
         )
         report["written"] = True
     else:
@@ -328,9 +337,29 @@ def derive_schedule(
                     },
                 )
                 + jobs_plan.recorded_block(left, job, job_reference),
+                **_removals(on_disk, reference, reference_kind),
             }
         ),
     )
+
+
+def _removals(
+    on_disk: Any, reference: Mapping[tuple[str, str], str] | None, kind: str
+) -> dict[str, Any]:
+    """The entries Dex wrote that a person removed, recorded apart from the
+    derivation (#1825): each identity the last plan's record holds and the
+    file does not, whether or not anything derives it now, so an entry that
+    stops deriving and derives again stays removed."""
+
+    if on_disk is None or reference is None or kind != "last_plan":
+        return {}
+    present = {(e.kind, e.name) for e in on_disk.entries}
+    removed = [
+        {"kind": identity[0], "name": identity[1], "text": text}
+        for identity, text in sorted(reference.items())
+        if identity not in present and identity[0] in ("model", "source")
+    ]
+    return {"removed": removed} if removed else {}
 
 
 # --- what the derivation reads ----------------------------------------------------
@@ -917,14 +946,23 @@ def _reference(
             newest = max(applied, key=lambda p: (p.applied_at, p.created_at))
             text = newest.orchestration["derived"]
             with contextlib.suppress(ScheduleFileError):
-                return (
-                    "last_plan",
+                # The entries removed by hand, recorded apart (#1825), then
+                # the derivation, which wins where both name an entry.
+                reference = {
+                    (r["kind"], r["name"]): r["text"]
+                    for r in newest.orchestration.get("removed") or []
+                    if isinstance(r, dict)
+                    and isinstance(r.get("kind"), str)
+                    and isinstance(r.get("name"), str)
+                    and isinstance(r.get("text"), str)
+                }
+                reference.update(
                     {
                         (e.kind, e.name): _normalized(e.text)
                         for e in load_schedule(text).entries
-                    },
-                    newest.plan_id,
+                    }
                 )
+                return "last_plan", reference, newest.plan_id
     return "tree_before_plan", None, None
 
 
