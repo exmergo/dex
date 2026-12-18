@@ -67,7 +67,12 @@ evaluate that selection: the Dex component reads it with dbt's own
 (``scheduled_checks.jobs[].reached``), which the load check reads
 (:func:`.orchestration_load_check.reach_check`). Each job the graph file
 records lists those tests under ``reached``, with a warning, one record per
-job and never per check.
+job and never per check. dagster-dbt runs a job of checks alone as one ``dbt
+build`` per op (#1976): a test the names of two ops reach runs in both builds,
+and one of the job's own checks another op's names reach runs again in that
+op's build, recorded per op less that op's own checks and marked ``own``. Its
+``by_test`` entry carries ``runs``, one for each op whose build runs it (for an
+``own`` check, the builds beyond its own op's).
 
 **The price.** Dagster runs the job on its cron, so the plan prices it per day
 before it is approved, from :mod:`.test_cost`'s per-run figure for each test the
@@ -75,7 +80,8 @@ job holds, read from the YAML as the plan leaves it (a column's tags and the
 project's ``data_tests: +tags`` included), each over its model and every
 ``ref()`` or ``source()`` its arguments name, and for each other test it
 reaches (``reached``, ``by_test[].reached``), over every relation the
-manifest says it reads: the per-run sum times the runs
+manifest says it reads, once for each build that runs it
+(``by_test[].runs``, #1976): the per-run sum times the runs
 on the busiest day (``per_day.estimate``) and times the coming year's average
 (``per_day.average``). It is priced in one call after the load check
 (:func:`price_jobs`), since only the component's graph file records what else
@@ -727,7 +733,9 @@ def report_jobs(
 def price_jobs(engine: Any, report: Mapping[str, Any], reach: JobReach) -> list[str]:
     """Name under each job the other tests its ``dbt build`` runs (``reached``,
     from ``reach``), and price the derived job over its own tests and those, in
-    one :func:`.test_cost.price` call, with the plan's edits. Where the reach
+    one :func:`.test_cost.price` call, with the plan's edits; a test that more
+    than one of the job's builds runs, or one of its own checks another op's
+    build runs again, is named and counted for each run (#1976). Where the reach
     was not read, the derived job's price is not complete, and says why.
     Returns the warnings."""
 
@@ -740,21 +748,32 @@ def price_jobs(engine: Any, report: Mapping[str, Any], reach: JobReach) -> list[
                     "unique_id": r.get("unique_id"),
                     "name": r.get("name"),
                     "model": r.get("model"),
+                    **({"own": True} if r.get("own") else {}),
                 }
                 for r in found
             ]
-            warnings.append(
-                f"job {row['name']} also runs {len(found)} test(s) beside its own "
-                "checks, which the names its checks are selected by reach (dbt "
-                "matches a name as a prefix of a test's or a folder's, and adds "
-                "every test of a model it reaches): "
-                + ", ".join(str(r.get("unique_id")) for r in found)
-                + (
-                    "; its price counts them"
-                    if isinstance(row, _JobRow) and row.pending is not None
-                    else ""
+            priced = isinstance(row, _JobRow) and row.pending is not None
+            others = [r for r in found if not r.get("own")]
+            again = [r for r in found if r.get("own")]
+            if others:
+                warnings.append(
+                    f"job {row['name']} also runs {len(others)} test(s) beside its "
+                    "own checks, which the names its checks are selected by reach "
+                    "(dbt matches a name as a prefix of a test's or a folder's, "
+                    "and adds every test of a model it reaches): "
+                    + ", ".join(_named_runs(r) for r in others)
+                    + ("; its price counts them" if priced else "")
                 )
-            )
+            if again:
+                # dagster-dbt runs one dbt build per op: a check of one op that
+                # another op's names reach runs in both builds (#1976).
+                warnings.append(
+                    f"job {row['name']} runs {len(again)} of its own check(s) a "
+                    "second time, in the dbt build of another op whose names reach "
+                    "them as well: "
+                    + ", ".join(_named_runs(r) for r in again)
+                    + ("; its price counts each run" if priced else "")
+                )
         if isinstance(row, _JobRow) and row.pending is not None:
             tests, edits = row.pending
             row.pending = None
@@ -769,6 +788,21 @@ def price_jobs(engine: Any, report: Mapping[str, Any], reach: JobReach) -> list[
                 )
             )
     return warnings
+
+
+def _runs(record: Mapping[str, Any]) -> int:
+    """How many of the job's dbt builds run a reached test: one per op whose
+    build reaches it (#1976), as dagster-dbt runs one build per op. The
+    component writes each record from at least one op's selection."""
+
+    ops = record.get("ops")
+    return len(set(ops)) if isinstance(ops, list) and ops else 1
+
+
+def _named_runs(record: Mapping[str, Any]) -> str:
+    runs = _runs(record)
+    named = str(record.get("unique_id"))
+    return f"{named} ({runs} builds)" if runs > 1 else named
 
 
 def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
@@ -1012,7 +1046,8 @@ def _price(
     """The derived job's price per run and per day, onto ``row``. ``edits``
     are the plan's, passed to :func:`.test_cost.price` as the generated tests'
     price passes them. ``reached`` are the other tests the job runs (#1887),
-    priced in the same call over the relations the component recorded; with
+    priced in the same call over the relations the component recorded, and
+    counted once for each dbt build that runs them (``runs``, #1976); with
     the reach ``unread``, the price is not complete and says why."""
 
     from . import test_cost
@@ -1132,19 +1167,27 @@ def _price(
                         "the model, which no size-based estimate covers"
                     ),
                 }
-        per_test.append(
-            {
-                "test": found.get("name"),
-                "model": found.get("model"),
-                "monitor": bool(found.get("monitor")),
-                "reached": True,
-                "unique_id": found.get("unique_id"),
-                "cost": estimate,
-            }
-        )
-    known = [t["cost"] for t in per_test if t["cost"].get("status") == "estimated"]
+        entry = {
+            "test": found.get("name"),
+            "model": found.get("model"),
+            "monitor": bool(found.get("monitor")),
+            "reached": True,
+            "unique_id": found.get("unique_id"),
+            # One run per op whose dbt build reaches it (#1976); for one of
+            # the job's own checks, the runs beyond its own op's build.
+            "runs": _runs(found),
+            "cost": estimate,
+        }
+        if found.get("own"):
+            entry["own"] = True
+        per_test.append(entry)
+    known = [t for t in per_test if t["cost"].get("status") == "estimated"]
     complete = len(known) == len(per_test) and unread is None
-    per_run = sum(c.get("estimate") or 0 for c in known) if known else None
+    per_run = (
+        sum((t["cost"].get("estimate") or 0) * t.get("runs", 1) for t in known)
+        if known
+        else None
+    )
     runs = int(row.get("runs_per_day") or 0)
     average = float(row.get("runs_per_day_average") or 0.0)
     row["price"] = {
