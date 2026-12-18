@@ -637,11 +637,17 @@ def _deliverables(
     status_of = {n.unique_id: n.status for n in evidence.nodes}
     label_of = {n.unique_id: n.name for n in evidence.nodes}
     tests_on = _tests_on(graph)
-    built_models = [
-        n.name
+    built_nodes = [
+        n
         for n in evidence.nodes
         if n.unique_id.startswith("model.") and _status_kind(n.status) == "built"
     ]
+    # The assurance name lists are capped, and with Elementary enabled its
+    # models would fill them ahead of the project's own (#1500). List the
+    # project's models first, keeping each group's order and the count.
+    built_models = [
+        n.name for n in built_nodes if not n.unique_id.startswith("model.elementary.")
+    ] + [n.name for n in built_nodes if n.unique_id.startswith("model.elementary.")]
     coverage = evidence.coverage
     stale_paths = [d.path for d in evidence.plan_drift]
     stale_names = list(stale_paths)
