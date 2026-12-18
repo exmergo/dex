@@ -1316,7 +1316,21 @@ def check_rewrite(original: str, rewritten: str) -> str | None:
             "carries whitespace control (`{%-` or `-%}`) on the window's own "
             "tags, which changes the fallback's text as dbt renders it"
         )
-    if text(rewritten, shape.fallback) != text(original, block.body):
+    # The inner tags separate the fallback from the original tags, so a
+    # trim facing the branch can no longer reach its leading or trailing space.
+    body = text(original, block.body)
+    if text(original, block.open).endswith("-%}") and body[:1].isspace():
+        return (
+            "uses whitespace control (`-%}`) to trim the start of the incremental "
+            "branch, which the window would leave untrimmed"
+        )
+    end_tag = text(original, block.otherwise or block.close)
+    if end_tag.startswith("{%-") and body[-1:].isspace():
+        return (
+            "uses whitespace control (`{%-`) to trim the end of the incremental "
+            "branch, which the window would leave untrimmed"
+        )
+    if text(rewritten, shape.fallback) != body:
         return "has a fallback arm that is not its original incremental branch verbatim"
     if text(rewritten, shape.lead).strip() or text(rewritten, shape.trail).strip():
         return (
