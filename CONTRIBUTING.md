@@ -1182,14 +1182,24 @@ replaces the folder.
 
 ## Keeping tool versions in sync
 
-Ruff and towncrier are pinned in one place: the exact `ruff==<version>` and
-`towncrier==<version>` pins in the `dev` extra of
+Ruff, towncrier, mypy and the PyYAML stubs mypy reads are pinned in one place:
+the exact `ruff==<version>`, `towncrier==<version>`, `mypy==<version>` and
+`types-PyYAML==<version>` pins in the `dev` extra of
 `packages/dex-core/pyproject.toml`, and the matching entries in
 `packages/dex-core/uv.lock`. Everything else runs the locked version through
 `scripts/uvx_locked.py`, which reads the lock and calls `uvx <tool>@<version>`:
 the Lint and Changelog workflows, the pre-commit hooks, `scripts/prepare_release.sh`
 and the commands in this guide. `python3 scripts/uvx_locked.py --version ruff`
-prints the version in use.
+prints the version in use. A package the tool loads joins it with `--with`, at
+the version the lock holds for it, so the Lint workflow type-checks the way you
+can from `packages/dex-core`:
+
+```
+python3 ../../scripts/uvx_locked.py --with pydantic --with types-PyYAML mypy
+```
+
+The pydantic there is the one the engine itself locks, so mypy's plugin moves
+with the engine's pydantic and has no pin of its own.
 
 So a bump is the pin plus `uv lock`, which is exactly the pull request Dependabot's
 `dev-tools` group opens, and nothing else has to move.

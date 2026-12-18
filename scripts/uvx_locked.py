@@ -2,17 +2,23 @@
 """Run a developer tool at the version packages/dex-core/uv.lock pins.
 
 Usage:
-    python scripts/uvx_locked.py TOOL [ARGS...]
+    python scripts/uvx_locked.py [--with NAME]... TOOL [ARGS...]
     python scripts/uvx_locked.py --version TOOL
 
 The first form runs ``uvx TOOL@<locked version> ARGS...`` and exits with its
-status; the second prints the locked version and runs nothing. For example::
+status; the second prints the locked version and runs nothing. Each
+``--with NAME`` adds ``--with NAME==<locked version>`` to that ``uvx`` call, for
+a package the tool loads (a mypy plugin, type stubs) that has to be the version
+the lock holds too. The command is printed to stderr before it runs, so a log
+names every version it ran. For example::
 
     python scripts/uvx_locked.py ruff check .
     python scripts/uvx_locked.py towncrier build --draft --version preview
+    python scripts/uvx_locked.py --with pydantic --with types-PyYAML mypy
 
-Why this exists: Ruff and towncrier are pinned once, in the engine's ``[dev]``
-extra, and Dependabot moves that pin and the lockfile together. Every other
+Why this exists: Ruff, towncrier, mypy and the mypy stubs are pinned once, in
+the engine's ``[dev]`` extra, and Dependabot moves that pin and the lockfile
+together. Every other
 caller (the Lint and Changelog workflows, the pre-commit hooks, the release
 script) used to restate the version by hand, and Dependabot could not see those
 copies, so each tool bump failed CI until someone edited them (#1137). Reading
@@ -28,6 +34,7 @@ read line by line for its ``[[package]]`` tables rather than with ``tomllib``.
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -37,7 +44,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LOCK = ROOT / "packages" / "dex-core" / "uv.lock"
 
-USAGE = "usage: uvx_locked.py TOOL [ARGS...] | uvx_locked.py --version TOOL"
+USAGE = (
+    "usage: uvx_locked.py [--with NAME]... TOOL [ARGS...] | "
+    "uvx_locked.py --version TOOL"
+)
 
 
 class LockError(Exception):
@@ -103,10 +113,20 @@ def locked_version(tool: str, lock_text: str) -> str:
     return versions[0]
 
 
-def command(tool: str, version: str, args: Sequence[str]) -> list[str]:
-    """The argv that runs ``tool`` at ``version``: ``uvx``, else ``uv tool run``."""
+def command(
+    tool: str,
+    version: str,
+    args: Sequence[str],
+    extras: Sequence[tuple[str, str]] = (),
+) -> list[str]:
+    """The argv that runs ``tool`` at ``version``: ``uvx``, else ``uv tool run``.
+
+    Each ``(name, version)`` in ``extras`` joins the tool's environment as
+    ``--with name==version``.
+    """
     runner = ["uvx"] if shutil.which("uvx") else ["uv", "tool", "run"]
-    return [*runner, f"{tool}@{version}", *args]
+    withs = [part for name, pin in extras for part in ("--with", f"{name}=={pin}")]
+    return [*runner, *withs, f"{tool}@{version}", *args]
 
 
 def main(argv: Sequence[str]) -> int:
@@ -114,24 +134,39 @@ def main(argv: Sequence[str]) -> int:
         print(USAGE, file=sys.stderr)
         return 2
     print_only = argv[0] == "--version"
+    extras: list[str] = []
     if print_only:
         if len(argv) != 2:
             print(USAGE, file=sys.stderr)
             return 2
         tool, args = argv[1], []
     else:
-        tool, args = argv[0], list(argv[1:])
+        rest = list(argv)
+        while rest and rest[0] == "--with":
+            if len(rest) < 2 or rest[1].startswith("-"):
+                print(USAGE, file=sys.stderr)
+                return 2
+            extras.append(rest[1])
+            rest = rest[2:]
+        if not rest or rest[0].startswith("-"):
+            print(USAGE, file=sys.stderr)
+            return 2
+        tool, args = rest[0], rest[1:]
     try:
-        version = locked_version(tool, LOCK.read_text(encoding="utf-8"))
+        lock_text = LOCK.read_text(encoding="utf-8")
+        version = locked_version(tool, lock_text)
+        pinned = [(name, locked_version(name, lock_text)) for name in extras]
     except (OSError, LockError) as error:
         print(f"uvx_locked.py: {error}", file=sys.stderr)
         return 1
     if print_only:
         print(version)
         return 0
+    argv_run = command(tool, version, args, pinned)
+    print(f"uvx_locked.py: {shlex.join(argv_run)}", file=sys.stderr, flush=True)
     # A child process rather than exec, so the exit status reaches the caller the
     # same way on Windows, where os.exec* does not replace the process.
-    return subprocess.run(command(tool, version, args), check=False).returncode  # noqa: S603
+    return subprocess.run(argv_run, check=False).returncode  # noqa: S603
 
 
 if __name__ == "__main__":
