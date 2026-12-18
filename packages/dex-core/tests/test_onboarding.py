@@ -633,6 +633,109 @@ def test_no_elementary_leaves_a_new_project_without_the_package(
     )
 
 
+def test_new_project_after_explore_still_declares_elementary(
+    tmp_path, capsys, duckdb_file
+):
+    # Explore writes a setup record with no Elementary choice in it. That
+    # record must not read as a decline when a project is created later.
+    code, result = run(
+        tmp_path,
+        capsys,
+        "--mode",
+        "explore",
+        "--connector",
+        "duckdb",
+        "--path",
+        str(duckdb_file),
+        "--no-interactive",
+        "--confirm",
+    )
+    assert code == 0, result
+    state = json.loads((tmp_path / ".dex/setup.json").read_text(encoding="utf-8"))
+    assert "elementary" not in state
+
+    code, result = run(
+        tmp_path,
+        capsys,
+        "dbt",
+        "--mode",
+        "new",
+        "--connector",
+        "duckdb",
+        "--path",
+        str(duckdb_file),
+        "--no-interactive",
+        "--confirm",
+    )
+    assert code == 0, result
+    elementary = result["data"]["elementary"]
+    assert elementary["install"] == "written"
+    assert elementary["declared"] is True
+    assert (tmp_path / "dbt/packages.yml").is_file()
+    state = json.loads((tmp_path / ".dex/setup.json").read_text(encoding="utf-8"))
+    assert state["elementary"] is True
+
+
+@pytest.mark.parametrize(
+    "elementary,state,expected",
+    [
+        (None, {}, True),
+        (None, {"elementary": True}, True),
+        (None, {"elementary": False}, False),
+        (True, {"elementary": False}, True),
+        (False, {"elementary": True}, False),
+        (None, {"mode": "explore", "unrelated": "keys"}, True),
+    ],
+)
+def test_elementary_choice_defaults_and_overrides(elementary, state, expected):
+    from exmergo_dex_core.onboarding import _elementary_choice
+
+    assert _elementary_choice(elementary, state) is expected
+
+
+@pytest.mark.parametrize(
+    "recorded,extra,install",
+    [
+        (False, [], "declined"),
+        (True, ["--no-elementary"], "declined"),
+    ],
+)
+def test_a_recorded_elementary_decline_is_honoured_on_a_new_project(
+    tmp_path, capsys, duckdb_file, recorded, extra, install
+):
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/setup.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mode": "explore",
+                "project_name": tmp_path.name,
+                "project_dir": None,
+                "elementary": recorded,
+            }
+        )
+    )
+    code, result = run(
+        tmp_path,
+        capsys,
+        "analytics",
+        "--mode",
+        "new",
+        "--connector",
+        "duckdb",
+        "--path",
+        str(duckdb_file),
+        "--no-interactive",
+        "--confirm",
+        *extra,
+    )
+    assert code == 0, result
+    assert result["data"]["elementary"]["install"] == install
+    assert not (tmp_path / "analytics/packages.yml").exists()
+    state = json.loads((tmp_path / ".dex/setup.json").read_text(encoding="utf-8"))
+    assert state["elementary"] is False
+
+
 def test_adopting_a_project_without_elementary_stores_the_install_plan(
     tmp_path, capsys, duckdb_file
 ):

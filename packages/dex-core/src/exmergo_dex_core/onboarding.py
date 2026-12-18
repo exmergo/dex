@@ -291,6 +291,19 @@ def _adopt(
     return connector, problems
 
 
+def _elementary_choice(elementary: bool | None, state: dict[str, Any]) -> bool:
+    """Whether init declares the Elementary package (#1856).
+
+    An explicit argument wins. Otherwise a recorded choice stands, and a
+    setup record with no choice in it (written by explore, or before the
+    choice existed) is not a decline: the package is declared.
+    """
+
+    if elementary is not None:
+        return elementary
+    return state.get("elementary", True) is True
+
+
 def initialize(
     engine: DexEngine,
     name: str | None = None,
@@ -345,6 +358,7 @@ def initialize(
             "invalid .dex/setup.json; move the damaged setup record aside "
             "and run dex init again; config and authored project files are preserved"
         ) from exc
+    elementary_choice = _elementary_choice(elementary, state)
     result = SetupResult(candidates=facts["projects"])
     if mode is not None and mode not in MODES:
         raise RequestError(f"mode must be one of {', '.join(MODES)}")
@@ -465,8 +479,7 @@ def initialize(
             resume=True,
             in_place=selected == ".",
             layered_schemas=state.get("layered_schemas", False),
-            elementary=elementary is not False
-            and state.get("elementary", False) is True,
+            elementary=elementary_choice,
         )
         recovered = {
             key: value
@@ -539,13 +552,6 @@ def initialize(
     config = DexConfig.model_validate(raw)
     files: dict[str, str] = dict(recovered)
     fresh = mode in {"new", "demo"} and not facts["projects"]
-    # A project init creates declares the package unless declined. A setup
-    # resumed from a record written before the choice existed keeps without it.
-    fresh_elementary = (
-        elementary
-        if elementary is not None
-        else state.get("elementary", not state) is True
-    )
     if fresh:
         project_name = name or state.get("project_name") or root.name
         scaffold = prepare_project(
@@ -558,7 +564,7 @@ def initialize(
             project=engine.project,
             config=config,
             resume=bool(state),
-            elementary=fresh_elementary,
+            elementary=elementary_choice,
         )
         files.update(scaffold.files)
         config = scaffold.config
@@ -598,7 +604,7 @@ def initialize(
         "agent_files": chosen_agents,
     }
     if fresh:
-        state_data["elementary"] = fresh_elementary
+        state_data["elementary"] = elementary_choice
     elif "elementary" in state:
         state_data["elementary"] = state["elementary"]
     files[STATE] = json.dumps(state_data, indent=2) + "\n"
@@ -668,7 +674,7 @@ def initialize(
             root,
             result,
             created=fresh,
-            wanted=fresh_elementary if fresh else elementary is not False,
+            wanted=elementary_choice if fresh else elementary is not False,
         )
         _orchestration_offer(config, root, result)
     if result.problems:
