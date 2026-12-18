@@ -21,7 +21,9 @@ shipped connector renders.
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import os
+import pkgutil
 import re
 import secrets
 import shutil
@@ -90,9 +92,126 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
-def sanitize_project_name(raw: str) -> str:
+# Reserved words rejected by dbt-core (dbt.contracts.project.BANNED_PROJECT_NAMES).
+_DBT_BANNED_PROJECT_NAMES: frozenset[str] = frozenset(
+    {
+        "_sql_results",
+        "adapter",
+        "api",
+        "column",
+        "config",
+        "context",
+        "database",
+        "env",
+        "env_var",
+        "exceptions",
+        "execute",
+        "flags",
+        "fromjson",
+        "fromyaml",
+        "graph",
+        "invocation_id",
+        "load_agate_table",
+        "load_result",
+        "log",
+        "model",
+        "modules",
+        "post_hooks",
+        "pre_hooks",
+        "ref",
+        "render",
+        "return",
+        "run_started_at",
+        "schema",
+        "source",
+        "sql",
+        "sql_now",
+        "store_result",
+        "store_raw_result",
+        "target",
+        "this",
+        "tojson",
+        "toyaml",
+        "try_or_compiler_error",
+        "var",
+        "write",
+    }
+)
+
+_RESERVED_DBT_PACKAGE_NAMES: frozenset[str] = frozenset(
+    {"dbt", "dbt_spark", "dbt_sqlite"}
+    | {f"dbt_{c}" for c in VALID_CONNECTORS}
+    | _DBT_BANNED_PROJECT_NAMES
+)
+
+
+_DBT_INTERNAL_INCLUDE_DIRS: frozenset[str] = frozenset(
+    {"global_project", "starter_project"}
+)
+
+
+def _dbt_project_name_from_file(path: Path) -> str | None:
+    """Read and normalize the `name` field of a `dbt_project.yml` file if present."""
+
+    with contextlib.suppress(Exception):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("name"), str):
+            normalized = re.sub(r"[^a-z0-9_]+", "_", data["name"].lower()).strip("_")
+            if normalized:
+                return normalized
+    return None
+
+
+def _reserved_dbt_project_names() -> frozenset[str]:
+    """Return project names reserved by dbt-core or installed dbt adapters."""
+
+    names = set(_RESERVED_DBT_PACKAGE_NAMES)
+    with contextlib.suppress(Exception):
+        from dbt.contracts.project import BANNED_PROJECT_NAMES
+
+        names.update(str(n).lower() for n in BANNED_PROJECT_NAMES)
+    for ep in importlib.metadata.entry_points(group="dbt.adapters"):
+        adapter = re.sub(r"[^a-z0-9_]+", "_", ep.name.lower()).strip("_")
+        if adapter:
+            names.add(f"dbt_{adapter}")
+    for dist in importlib.metadata.distributions():
+        for rel in dist.files or ():
+            parts = rel.parts
+            if (
+                len(parts) == 4
+                and parts[0] == "dbt"
+                and parts[1] == "include"
+                and parts[3] == "dbt_project.yml"
+            ):
+                pkg_name = _dbt_project_name_from_file(Path(dist.locate_file(rel)))
+                if pkg_name:
+                    names.add(pkg_name)
+                elif parts[2] not in _DBT_INTERNAL_INCLUDE_DIRS:
+                    adapter = re.sub(r"[^a-z0-9_]+", "_", parts[2].lower()).strip("_")
+                    if adapter:
+                        names.add(f"dbt_{adapter}")
+    with contextlib.suppress(Exception):
+        import dbt.include
+
+        for mod in pkgutil.iter_modules(dbt.include.__path__):
+            finder_path = getattr(mod.module_finder, "path", None)
+            if not finder_path:
+                continue
+            project_file = Path(finder_path) / mod.name / "dbt_project.yml"
+            if project_file.is_file():
+                pkg_name = _dbt_project_name_from_file(project_file)
+                if pkg_name:
+                    names.add(pkg_name)
+                elif mod.name not in _DBT_INTERNAL_INCLUDE_DIRS:
+                    adapter = re.sub(r"[^a-z0-9_]+", "_", mod.name.lower()).strip("_")
+                    if adapter:
+                        names.add(f"dbt_{adapter}")
+    return frozenset(names)
+
+
+def sanitize_project_name(raw: str, *, allow_reserved: bool = False) -> str:
     """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+    underscores, no leading digit, not reserved by dbt)."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -101,6 +220,11 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
+    if not allow_reserved and name in _reserved_dbt_project_names():
+        raise InitError(
+            f"project name '{name}' is reserved by dbt; "
+            f"choose a different name, e.g. '{name}_project'"
+        )
     return name
 
 
@@ -168,9 +292,6 @@ def prepare_project(
     if name.strip() in {".", "./"}:
         in_place = True
         name = root.resolve().name
-    project_name = sanitize_project_name(name)
-    project_prefix = "" if in_place else f"{project_name}/"
-    project_dir = "." if in_place else project_name
     existing = discover_projects(root)
     if existing and not resume:
         raise InitError(
@@ -178,6 +299,11 @@ def prepare_project(
             + ", ".join(str(p / PROJECT_FILE) for p in existing)
             + "); init is strictly additive and never touches an existing project"
         )
+    project_name = sanitize_project_name(
+        name, allow_reserved=resume and bool(existing)
+    )
+    project_prefix = "" if in_place else f"{project_name}/"
+    project_dir = "." if in_place else project_name
 
     config = (config or load_config(root) or DexConfig()).model_copy(deep=True)
     # An explicit value must not read as "flag absent" when it is blank, and a
