@@ -83,10 +83,10 @@ def test_the_helper_reads_what_the_lock_pins(helper, tool):
 
 
 # A version restated next to a tool's name: `ruff@<version>`, `towncrier@<version>`,
-# `mypy@<version>`, a `==` pin on mypy or a package the mypy job loads, or the
-# astral-sh/ruff-pre-commit hook's `rev:`, which carried Ruff's version.
+# `mypy@<version>`, a `--with` that pins mypy or a package the mypy job loads, or
+# the astral-sh/ruff-pre-commit hook's `rev:`, which carried Ruff's version.
 RESTATED = re.compile(
-    r"\b(?:ruff|towncrier|mypy)@v?\d|\b(?:mypy|pydantic|types-PyYAML)==\d"
+    r"\b(?:ruff|towncrier|mypy)@v?\d|--with[\s=]+(?:mypy|pydantic|types-PyYAML)==\d"
     r"|astral-sh/ruff-pre-commit",
     re.IGNORECASE,
 )
@@ -145,8 +145,9 @@ def test_lint_changelog_and_hooks_run_through_the_helper():
 def test_the_mypy_job_runs_mypy_and_its_plugins_through_the_helper():
     lint = (ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
     assert "scripts/uvx_locked.py --with pydantic --with types-PyYAML mypy" in lint
-    # A bare `uvx` resolves the newest release on every run (#1964).
-    assert not re.search(r"(?m)^\s*run:\s*(?:uvx|uv tool run)\b", lint)
+    # A bare `uvx` resolves the newest release on every run (#1964), whether on a
+    # `run:` line or inside a `run: |` block.
+    assert not re.search(r"(?m)^\s*(?:run:\s*)?(?:uvx|uv tool run)\b", lint)
 
 
 # --- the helper -----------------------------------------------------------------

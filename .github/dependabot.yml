@@ -80,6 +80,8 @@ updates:
           - "mypy"
           - "types-pyyaml"
           - "pytest"
+      # pydantic here is also the pydantic mypy's plugin runs with in lint.yml, so
+      # this group's PR is where a pydantic bump can turn the mypy job red.
       dbt-stack:
         patterns:
           - "dbt-*"

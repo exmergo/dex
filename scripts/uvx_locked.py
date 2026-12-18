@@ -18,13 +18,14 @@ names every version it ran. For example::
 
 Why this exists: Ruff, towncrier, mypy and the mypy stubs are pinned once, in
 the engine's ``[dev]`` extra, and Dependabot moves that pin and the lockfile
-together. Every other
-caller (the Lint and Changelog workflows, the pre-commit hooks, the release
-script) used to restate the version by hand, and Dependabot could not see those
-copies, so each tool bump failed CI until someone edited them (#1137). Reading
-the lock instead leaves one place to change, and the one Dependabot already
-changes. ``uvx`` keeps each call a single cached tool fetch rather than a sync of
-the whole project.
+together. Every other caller (the Lint and Changelog workflows, the pre-commit
+hooks, the release script) used to restate the version by hand, and Dependabot
+could not see those copies, so each tool bump failed CI until someone edited
+them (#1137). Reading the lock instead leaves one place to change, and the one
+Dependabot already changes. ``uvx`` keeps each call a single cached tool fetch
+rather than a sync of the whole project. Only the tool and the ``--with`` names
+are pinned: their own dependencies resolve inside the bounds those packages
+declare.
 
 Stdlib only, and readable by any Python 3 (macOS still ships a 3.9 as
 ``/usr/bin/python3``), so it runs before anything is installed: the lockfile is
