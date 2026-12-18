@@ -134,6 +134,22 @@ def _occurrences(root: Path, name: str) -> list[tuple[str, int, str, str, list]]
     ]
 
 
+def test_inherited_column_test_reference_reaches_own_column(project):
+    path = project / "models/schema.yml"
+    content = path.read_text()
+    content = content.replace(
+        "          - unique",
+        "          - relationships:\n"
+        "              to: ref('stg_teams')\n              field: team_code",
+    )
+    content = content.replace("          - name: region", "          - name: team_id")
+    path.write_text(content)
+    found = _occurrences(project, "dim_teams.v2.team_code")
+    tests = [o for o in found if o[2] == "yaml_test_column"]
+    assert tests
+    assert all("dim_teams.v2" in o[4] for o in tests)
+
+
 def _edits(result) -> dict[str, str | None]:
     return {
         edit.path: edit.new_content if edit.op is EditOp.UPSERT else None
