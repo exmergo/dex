@@ -173,6 +173,17 @@ def _orchestration_steps(
                 "command with --confirm writes it"
             ),
         },
+        {
+            "command": f"dex transform build --target dev{rooted}",
+            "shows": (
+                "builds every model into the dev target, which the demo leaves "
+                "unbuilt. A plan's build through Dagster (transform build "
+                "--for-plan) builds only the plan's models and reads their "
+                "parents from dev, so build dev once before the first one. The "
+                "duplicate order_item_id test fails here too: that is the "
+                "incident above, not a failed build of the models"
+            ),
+        },
     ]
 
 

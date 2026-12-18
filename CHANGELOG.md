@@ -14,6 +14,21 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.20.1] - 2026-12-18
+
+### Fixed
+
+- **`dex demo` builds dev before a plan's build through Dagster.** Its next steps
+  end with `dex transform build --target dev`: a `--for-plan` build reads its
+  parents from dev, which the demo left unbuilt, so the first one failed on a
+  missing parent and named the model's SQL as the defect (#1974). The transform
+  skill says so too.
+- **`transform plan` loads the code location when only `dex` is on `PATH`.** A
+  `uv tool install` links only `dex`, so the plan's load check found no `dbt` and
+  refused every orchestration plan with a withheld message (#1973). The load now
+  puts the `dbt` and `dg` beside Dex's interpreter first on its `PATH`.
+
+
 ## [1.20.0] - 2026-12-17
 
 ### Added
