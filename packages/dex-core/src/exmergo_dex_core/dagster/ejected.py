@@ -2007,7 +2007,10 @@ def job_reach(
     matches a test or a folder of the same name, and its default eager
     selection adds every test of a model a name reaches. So the selection is
     read once per op with dbt's own ``select_unique_ids``, kept to data tests
-    (a unit test is not one), less the job's own checks. ``None`` where dbt
+    (a unit test is not one), less that op's own checks (#1976): a check of
+    the job that another op's build also runs is recorded as that op's, with
+    ``own: true``, since each build runs it. ``ops`` names every op whose build
+    runs a record, so the plan counts one run for each. ``None`` where dbt
     cannot read it, logged; the plan then reads the reach as unread."""
 
     from dagster_dbt.utils import select_unique_ids
@@ -2016,7 +2019,8 @@ def job_reach(
     nodes = manifest.get("nodes") or {}
     found: dict[str, set[str]] = {}
     for op in where.ops:
-        names = sorted({op.names[u] for u in tests if u in op.names})
+        mine = {u for u in tests if u in op.names}
+        names = sorted({op.names[u] for u in mine})
         if not names:
             continue
         try:
@@ -2034,33 +2038,47 @@ def job_reach(
             return None
         for unique_id in selected:
             node = nodes.get(unique_id) or {}
-            if unique_id in own or node.get("resource_type") != "test":
+            if unique_id in mine or node.get("resource_type") != "test":
                 continue
             found.setdefault(unique_id, set()).add(op.name)
     records = tuple(
-        _reached_record(unique_id, sorted(ops), manifest)
+        _reached_record(unique_id, sorted(ops), manifest, own=unique_id in own)
         for unique_id, ops in sorted(found.items())
     )
     for record in records:
+        if record.get("own"):
+            _LOG.warning(
+                "%s: job %s runs its own check %s a second time, in the dbt "
+                "build of op(s) %s, whose names reach it as well (dbt matches "
+                "a name as a prefix of a test's or a folder's, and adds every "
+                "test of a model it reaches); the plan prices each run",
+                SCHEDULE_FILE,
+                job.name,
+                record["unique_id"],
+                ", ".join(record["ops"]),
+            )
+            continue
         _LOG.warning(
             "%s: job %s also runs %s, which the names its checks are selected "
             "by reach (dbt matches a name as a prefix of a test's or a "
-            "folder's, and adds every test of a model it reaches); the plan "
-            "names and prices it",
+            "folder's, and adds every test of a model it reaches), in the dbt "
+            "build of op(s) %s; the plan names it and prices each run",
             SCHEDULE_FILE,
             job.name,
             record["unique_id"],
+            ", ".join(record["ops"]),
         )
     return records
 
 
 def _reached_record(
-    unique_id: str, ops: list[str], manifest: Mapping[str, Any]
+    unique_id: str, ops: list[str], manifest: Mapping[str, Any], *, own: bool = False
 ) -> dict[str, Any]:
     """A reached test, as the plan reads it: its name, the model it is
-    attached to (``<name>.v<N>`` for a version), and every relation it reads
+    attached to (``<name>.v<N>`` for a version), every relation it reads
     (a node of this project by its label, any other node or source as a
-    ``ref()`` or ``source()``)."""
+    ``ref()`` or ``source()``), and the ops whose build runs it. ``own`` marks
+    one of the job's own checks run again by another op's build (#1976)."""
 
     nodes = manifest.get("nodes") or {}
     sources = manifest.get("sources") or {}
@@ -2107,7 +2125,7 @@ def _reached_record(
                 }
             )
     model = nodes.get(attached) if isinstance(attached, str) else None
-    return {
+    record: dict[str, Any] = {
         "unique_id": unique_id,
         "name": node.get("name"),
         "model": label(model) if model is not None else None,
@@ -2115,6 +2133,9 @@ def _reached_record(
         "monitor": is_monitor(node),
         "ops": ops,
     }
+    if own:
+        record["own"] = True
+    return record
 
 
 def materialization_args(context: Any, where: "Placement | None") -> list[str]:

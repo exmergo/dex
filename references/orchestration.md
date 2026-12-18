@@ -1611,12 +1611,17 @@ job also runs another test of the check's name (a twin on another model), a
 test in a folder of that name, and the tests of a model of that name,
 `relationships` tests included. The component reads those once per job and op
 with dbt's own `select_unique_ids`, keeps data tests (a unit test is not one),
-leaves out the job's own checks, and records them per job under `reached`:
+leaves out each op's own checks, and records them per job under `reached`:
 each test's `unique_id`, `name`, the `model` it is attached to (`<name>.v<N>`
 for a version), the relations it `reads` (a project node by its label, any
 other node or a source as a `ref()` or `source()`), `monitor`, and the `ops`
-whose selection reaches it. The load logs one line per reached test, naming
-the job; an ejected location logs them too. They are read as dbt's default
+whose build runs it. A job whose checks sit on two ops (the unpartitioned dbt
+assets and a partitions group) runs two builds, so a test both ops' names
+reach runs twice, and one op's check that the other op's names reach runs in
+both builds: that check is recorded under the other op, with `own: true`
+(#1976). The load logs one line per reached test, naming the job and the ops
+whose builds run it, and an own check as run a second time; an ejected
+location logs them too. They are read as dbt's default
 eager selection reads them: a deployment that sets `DBT_INDIRECT_SELECTION`
 to another mode runs fewer (under `cautious`, a `relationships` test whose
 other parent the job does not reach drops out). The record is per job; it does
@@ -1660,7 +1665,8 @@ one tick, as Dagster fires them), the most runs one day of the coming year
 holds (`runs_per_day`), the coming year's average
 (`runs_per_day_average`) and `never_fires`, with a warning for a cron that
 never ticks in it. Each job the graph file records as reaching other tests
-(above) lists them under `reached` (`unique_id`, `name`, `model`), with a
+(above) lists them under `reached` (`unique_id`, `name`, `model`, and
+`own: true` for one of its own checks another op's build runs again), with a
 warning; a job reaching nothing beyond its checks carries no `reached`. A `scheduled_checks_cron` naming no day that exists refuses
 a plan that derives the job from it, naming the setting; a plan whose payload
 writes the schedule file itself applies that file, not the setting, and is
@@ -1688,8 +1694,12 @@ under `price.per_day.estimate`, and times `runs_per_day_average` under
 `price.per_day.average`, a weekly job's average being a seventh of its busiest
 day. The other tests the job reaches are priced in the same call, each over
 every relation the manifest says it reads, listed in `by_test` with
-`reached: true` and its `unique_id`, and counted in `price.tests` and
-`price.reached`; the job is priced after the load check, which is what reads
+`reached: true`, its `unique_id` and `runs`, and counted in `price.tests` and
+`price.reached`. dagster-dbt runs one `dbt build` per op, so `runs` is the
+number of the job's builds that run the test, and `price.per_run` counts its
+estimate that many times; one of the job's own checks another op's build runs
+again is listed a second time, `own: true`, its `runs` the builds beyond its
+own op's (#1976). The job is priced after the load check, which is what reads
 them. Where they were not read (`--no-parse`, an ejected location, no Dex
 component, a graph file not written, unreadable, built from another schedule
 file or text, or recording no reach), the price counts the job's own tests

@@ -437,3 +437,146 @@ def test_a_graph_file_missing_one_jobs_record_is_not_checked_never_clean():
     clean = olc.reach_check(_document({SCHEDULED_CHECKS_JOB: [], AUDIT: []}))
     assert clean.report["job_reach"] == {"status": "clean", "jobs": []}
     assert clean.reach.jobs == {SCHEDULED_CHECKS_JOB: [], AUDIT: []}
+
+
+# --- a job whose checks sit on two dbt ops (#1976) ---------------------------------
+#
+# dagster-dbt runs a job of checks alone as one ``dbt build`` per op, so a job
+# whose checks sit on the unpartitioned dbt assets and on a partitions group
+# runs two builds. A test both ops' names reach runs in each, and a check of
+# one op that the other op's names reach runs in both too (measured through
+# real Dagster and dbt in ``tests/orchestration/test_job_reach.py``). The
+# stand-in price is 10 a run for every row.
+
+#: One held-out test and no monitor, so every row is priced and the job's own
+#: tests alone price 10 a run, complete.
+TWO_OP_YML = """\
+version: 2
+models:
+  - name: stg_a
+    data_tests:
+      - not_null:
+          arguments: {column_name: id}
+          config: {tags: [dex_scheduled]}
+"""
+OWN = 10.0
+#: The two ops of such a job: the unpartitioned assets, and one partitions group.
+OP_A, OP_B = "analytics", "analytics_day_20260101"
+#: A test both ops' names reach (a relationships test between a model each
+#: op's names reach, as eager selection adds it from either parent).
+BOTH = {
+    **TWIN,
+    "unique_id": "test.t.relationships_a_id__id__ref_b_.1",
+    "name": "relationships_a_id__id__ref_b_",
+    "reads": [{"model": "stg_a"}, {"model": "stg_b"}],
+    "ops": [OP_A, OP_B],
+}
+#: One of the job's own checks, of op A, that op B's names reach as well.
+AGAIN = {
+    **TWIN,
+    "unique_id": "test.t.cross_scheduled.1",
+    "name": "cross_scheduled",
+    "ops": [OP_B],
+    "own": True,
+}
+
+
+def _priced_with(monkeypatch, found: list[dict[str, Any]]) -> tuple[dict, list]:
+    module, fake = _fake_price([])
+    monkeypatch.setattr(module, "price", fake)
+    report = _report(files={"models/schema.yml": TWO_OP_YML})
+    warnings = jp.price_jobs(
+        object(), report, jp.JobReach(jobs={SCHEDULED_CHECKS_JOB: found})
+    )
+    return report["jobs"][0], warnings
+
+
+def _entry(price: dict[str, Any], unique_id: str) -> dict[str, Any]:
+    (entry,) = [t for t in price["by_test"] if t.get("unique_id") == unique_id]
+    return entry
+
+
+def test_a_test_both_ops_builds_run_is_priced_for_each_run(monkeypatch):
+    job, warnings = _priced_with(monkeypatch, [BOTH])
+    price = job["price"]
+    assert _entry(price, BOTH["unique_id"])["runs"] == 2
+    assert price["per_run"]["estimate"] == OWN + 2 * 10.0
+    assert price["per_run"]["complete"] is True
+    assert price["per_day"]["estimate"] == (OWN + 20.0) * job["runs_per_day"]
+    # One entry per test, never one per op.
+    assert [t.get("unique_id") for t in price["by_test"]].count(BOTH["unique_id"]) == 1
+    assert price["tests"] == len(price["by_test"]) and price["reached"] == 1
+    assert any(f"{BOTH['unique_id']} (2 builds)" in w for w in warnings)
+    # The pair: the same test one op's build reaches is priced once.
+    job, warnings = _priced_with(monkeypatch, [{**BOTH, "ops": [OP_A]}])
+    price = job["price"]
+    assert _entry(price, BOTH["unique_id"])["runs"] == 1
+    assert price["per_run"]["estimate"] == OWN + 10.0
+    assert not any("builds)" in w for w in warnings)
+
+
+def test_an_own_check_another_ops_build_runs_is_priced_again(monkeypatch):
+    job, warnings = _priced_with(monkeypatch, [AGAIN])
+    price = job["price"]
+    entry = _entry(price, AGAIN["unique_id"])
+    assert entry["own"] is True and entry["runs"] == 1 and entry["reached"] is True
+    assert price["per_run"]["estimate"] == OWN + 10.0
+    assert price["per_run"]["complete"] is True
+    assert job["reached"] == [
+        {
+            "unique_id": AGAIN["unique_id"],
+            "name": "cross_scheduled",
+            "model": "stg_a",
+            "own": True,
+        }
+    ]
+    (again,) = [w for w in warnings if "of its own check(s) a second time" in w]
+    assert AGAIN["unique_id"] in again and "its price counts each run" in again
+    assert not any("also runs" in w for w in warnings)
+    # The pair: an own check no other op's build reaches is recorded nowhere,
+    # and the job is priced over its own tests once.
+    job, warnings = _priced_with(monkeypatch, [])
+    price = job["price"]
+    assert price["per_run"]["estimate"] == OWN
+    assert not any(t.get("own") for t in price["by_test"])
+    assert "reached" not in job and not any("second time" in w for w in warnings)
+
+
+def test_both_shapes_in_one_job_count_every_run(monkeypatch):
+    job, warnings = _priced_with(monkeypatch, [BOTH, AGAIN])
+    price = job["price"]
+    # The own tests once each, the shared test twice, the own check again once.
+    assert price["per_run"]["estimate"] == OWN + 2 * 10.0 + 10.0
+    assert price["per_run"]["complete"] is True
+    assert price["reached"] == 2
+    runs = {t.get("unique_id"): t.get("runs") for t in price["by_test"]}
+    assert runs[BOTH["unique_id"]] == 2 and runs[AGAIN["unique_id"]] == 1
+    assert sum("also runs" in w for w in warnings) == 1
+    assert sum("second time" in w for w in warnings) == 1
+    # The pair: a job on one op (every record from one op, no own check) is
+    # priced as before #1976, each reached test once.
+    job, _ = _priced_with(monkeypatch, [TWIN])
+    price = job["price"]
+    assert price["per_run"]["estimate"] == OWN + 10.0
+    assert _entry(price, TWIN["unique_id"])["runs"] == 1
+    assert not any(t.get("own") for t in price["by_test"])
+
+
+def test_a_two_op_job_whose_selection_was_not_read_stays_partial(monkeypatch):
+    module, fake = _fake_price([])
+    monkeypatch.setattr(module, "price", fake)
+    report = _report(files={"models/schema.yml": TWO_OP_YML})
+    jp.price_jobs(
+        object(),
+        report,
+        jp.JobReach(jobs={SCHEDULED_CHECKS_JOB: None, AUDIT: [BOTH, AGAIN]}),
+    )
+    price = report["jobs"][0]["price"]
+    assert price["reach"] == {"status": "not_read", "reason_code": "selection_unread"}
+    assert price["per_run"]["complete"] is False
+    assert price["per_run"]["estimate"] == OWN
+    assert not any(t.get("reached") for t in price["by_test"])
+    # The pair: the same job read is complete, counting each run.
+    job, _ = _priced_with(monkeypatch, [BOTH, AGAIN])
+    assert job["price"]["per_run"]["complete"] is True
+    assert "reach" not in job["price"]

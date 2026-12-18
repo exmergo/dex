@@ -15,7 +15,9 @@ built to break the guarantee, which must fail, and one built to hold it, which
 must pass. What dbt runs is read from its own ``run_results.json``, never from
 Dex's reading of the YAML. The jobs here are not run (their runs are tested in
 ``test_scheduled_checks.py``): dbt is run directly with ``--resource-type test`` over
-the selection the job hands it instead.
+the selection the job hands it instead, once per op for a job on two ops
+(#1976), one of which is also run as its schedule runs it, to count each
+test's runs across its two builds.
 """
 
 from __future__ import annotations
@@ -449,3 +451,215 @@ def test_an_ejected_location_logs_each_test_its_job_reaches(built, tmp_path, cap
     logged = {u for u in twin_ids for line in reached if u in line}
     assert len(logged) == 1, reached
     assert len(reached) == 1
+
+
+# --- a job whose checks sit on two dbt ops (#1976) ---------------------------------
+#
+# dagster-dbt runs a job of checks alone as one `dbt build` per op. The
+# partitioned fixture's job holds checks on the unpartitioned dbt assets (op A)
+# and on fct_shipments' partitions group (op B), so it runs two builds. Added
+# here: a model under a folder named as op B's check, holding a check of op A
+# that op B's name reaches by prefix, and a model of op A's check's own fqn
+# whose relationships test to that model eager selection adds from both ops.
+
+#: The model under the folder op B's check name reaches, and op A's check on it.
+CROSS_MODEL = "reached_model"
+CROSS_CHECK = "cross_scheduled"
+
+
+def _two_ops(fixture: OrchestrationFixture) -> None:
+    from .fixture import PARTITIONED_SCHEDULED, UNPARTITIONED_SCHEDULED
+
+    models = fixture.dbt_dir / "models"
+    folder = models / "marts" / PARTITIONED_SCHEDULED
+    folder.mkdir()
+    (folder / f"{CROSS_MODEL}.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (folder / f"_{CROSS_MODEL}.yml").write_text(
+        "version: 2\n\n"
+        + yaml.safe_dump(
+            {
+                "models": [
+                    {
+                        "name": CROSS_MODEL,
+                        "data_tests": [
+                            {
+                                "always": {
+                                    "name": CROSS_CHECK,
+                                    "arguments": {"fail": False},
+                                    "config": {"tags": ["dex_scheduled"]},
+                                }
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    staging = models / "staging"
+    (staging / f"{UNPARTITIONED_SCHEDULED}.sql").write_text(
+        "select 1 as id\n", encoding="utf-8"
+    )
+    (staging / f"_{UNPARTITIONED_SCHEDULED}_model.yml").write_text(
+        "version: 2\n\n"
+        + yaml.safe_dump(
+            {
+                "models": [
+                    {
+                        "name": UNPARTITIONED_SCHEDULED,
+                        "columns": [
+                            {
+                                "name": "id",
+                                "data_tests": [
+                                    {
+                                        "relationships": {
+                                            "arguments": {
+                                                "to": f"ref('{CROSS_MODEL}')",
+                                                "field": "id",
+                                            }
+                                        }
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture(scope="module")
+def two_ops(built, tmp_path_factory):
+    fixture = _copy(built("partitioned_cadenced"), tmp_path_factory.mktemp("two-ops"))
+    _two_ops(fixture)
+    return fixture, load_definitions(fixture)
+
+
+@pytest.fixture(scope="module")
+def two_ops_plain(built, tmp_path_factory):
+    """The pair: the same two-op job with nothing beyond its checks reached."""
+
+    fixture = _copy(built("partitioned_cadenced"), tmp_path_factory.mktemp("plain"))
+    return fixture, load_definitions(fixture)
+
+
+def _by_op(definitions: Any, tests: set[str]) -> dict[str, tuple[str, str, set]]:
+    """Per dbt op holding any of ``tests``' checks: the ``--select`` and
+    ``--exclude`` dagster-dbt hands dbt for a run of those checks alone, and
+    the tests among them that are the op's own."""
+
+    import dagster as dg
+    from dagster_dbt.asset_utils import (
+        DAGSTER_DBT_EXCLUDE_METADATA_KEY,
+        DAGSTER_DBT_UNIQUE_ID_METADATA_KEY,
+        get_dbt_test_names_for_check_keys,
+        get_manifest_and_translator_from_dbt_assets,
+    )
+
+    out: dict[str, tuple[str, str, set]] = {}
+    for assets_def in definitions.assets or ():
+        if not isinstance(assets_def, dg.AssetsDefinition):
+            continue
+        keys = {
+            spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY): spec.key
+            for spec in assets_def.check_specs
+            if spec.metadata.get(DAGSTER_DBT_UNIQUE_ID_METADATA_KEY) in tests
+        }
+        if not keys:
+            continue
+        manifest, translator, _ = get_manifest_and_translator_from_dbt_assets(
+            [assets_def]
+        )
+        names = get_dbt_test_names_for_check_keys(
+            translator, manifest, assets_def, list(keys.values())
+        )
+        exclude = assets_def.op.tags.get(DAGSTER_DBT_EXCLUDE_METADATA_KEY) or ""
+        out[assets_def.op.name] = (" ".join(sorted(names)), exclude, set(keys))
+    return out
+
+
+def _each_build_holds_to_dbt(loaded, out: Path) -> dict[str, set[str]]:
+    """The contract, per op: what dbt runs for the selection one op's build
+    hands it is that op's own checks and every record naming that op."""
+
+    fixture, definitions = loaded
+    job = _job(fixture)
+    records = _records(fixture)
+    ops = _by_op(definitions, set(job["tests"]))
+    assert len(ops) == 2, ops
+    ran: dict[str, set[str]] = {}
+    for op, (select, exclude, own) in ops.items():
+        ran[op] = _dbt_runs(fixture, select, exclude, out / op)
+        recorded = {r["unique_id"] for r in records if op in r["ops"]}
+        assert ran[op] == own | recorded, op
+    return ran
+
+
+def test_a_two_op_jobs_records_are_what_each_build_runs(two_ops, tmp_path):
+    fixture, _ = two_ops
+    manifest = _manifest(fixture)
+    ran = _each_build_holds_to_dbt(two_ops, tmp_path)
+    (cross,) = _named(manifest, CROSS_CHECK)
+    (shared,) = {
+        u for u in manifest["nodes"] if u.startswith(f"test.{PROJECT_NAME}.relation")
+    }
+    # Both builds run each: the shared test twice, op A's own check again in
+    # op B's build.
+    assert all(shared in found and cross in found for found in ran.values())
+    by_id = {r["unique_id"]: r for r in _records(fixture)}
+    assert set(by_id) == {shared, cross}
+    assert len(by_id[shared]["ops"]) == 2 and "own" not in by_id[shared]
+    assert by_id[cross]["own"] is True and len(by_id[cross]["ops"]) == 1
+    assert cross in _job(fixture)["tests"]
+
+
+def test_a_two_op_job_reaching_nothing_more_records_nothing(two_ops_plain, tmp_path):
+    fixture, _ = two_ops_plain
+    assert _records(fixture) == []
+    _each_build_holds_to_dbt(two_ops_plain, tmp_path)
+
+
+def test_a_run_of_a_two_op_job_runs_each_test_as_often_as_recorded(
+    two_ops, monkeypatch
+):
+    """The job run as its schedule runs it, with no partition: dbt's own
+    run_results.json, one per build, counts each test's runs, which are the
+    job's own checks once each and each record once for each op it names."""
+
+    from collections import Counter
+
+    from .fixture import INCREMENTAL_MODEL
+    from .harness import materialize, run_job, run_results
+    from .partition_runs import builds, record_invocations, run, whole_range
+
+    fixture, definitions = two_ops
+    manifest = _manifest(fixture)
+    models = sorted(
+        n["name"]
+        for n in manifest["nodes"].values()
+        if n.get("resource_type") == "model" and n["name"] != INCREMENTAL_MODEL
+    )
+    assert materialize(definitions, models).success
+    first, last = whole_range(definitions, INCREMENTAL_MODEL)
+    assert run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True).success
+    job = _job(fixture)
+    before = run_results(fixture.root)
+    started = record_invocations(monkeypatch)
+
+    ran = run_job(definitions, job["dagster_job"])
+
+    assert ran.success and ran.materialized == ()
+    assert len(builds(started)) == 2
+    runs: Counter[str] = Counter()
+    for path, written in run_results(fixture.root).items():
+        if before.get(path) == written:
+            continue
+        document = json.loads(path.read_text(encoding="utf-8"))
+        runs.update(str(r["unique_id"]) for r in document["results"])
+    expected: Counter[str] = Counter(job["tests"])
+    for record in _records(fixture):
+        expected[record["unique_id"]] += len(record["ops"])
+    assert runs == expected
+    assert sorted(runs.values()) == [1, 1, 2, 2]
