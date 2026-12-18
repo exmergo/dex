@@ -2501,9 +2501,12 @@ def semantic_catalog(
 
     read = _read_semantic_manifest(project)
     if read is None:
+        from .transform.artifact_runtime import artifact_search_description
+
         raise DbtProjectError(
-            "no compiled semantic manifest at target/semantic_manifest.json; run "
-            "`dbt parse` in the project so the semantic layer can be read"
+            "no compiled semantic manifest; looked in "
+            f"{artifact_search_description(project, 'semantic_manifest.json')}; "
+            "run `dbt parse` in the project so the semantic layer can be read"
         )
     manifest, manifest_text = read
     resolved = (resolve_paths or resolve_group_by_paths)(manifest_text)
