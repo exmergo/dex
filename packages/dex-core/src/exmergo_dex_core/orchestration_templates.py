@@ -380,7 +380,9 @@ def store_credential_problem(value: Any, where: str) -> str | None:
 
 #: A backend's name as the store resolver reads one: a shipped or registered
 #: name, or ``module:attribute``. A connection string is none of these.
-_BACKEND_NAME = re.compile(r"[A-Za-z0-9_.\-]+(?::[A-Za-z_][A-Za-z0-9_.]*)?")
+_BACKEND_NAME = re.compile(
+    r"[A-Za-z0-9_.\-]+(?:(?:\+[A-Za-z0-9_.\-]+)+|:[A-Za-z_][A-Za-z0-9_.]*)?"
+)
 
 
 def store_backend_problem(backend: str) -> str | None:

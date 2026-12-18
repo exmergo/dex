@@ -652,6 +652,9 @@ order:
 | dotted path | `mypkg.stores:my_store` | a factory reachable by import, with no packaging work |
 | entry point | `acme` | a name an installed distribution registered under `exmergo_dex_core.stores` |
 
+Registered entry point names may also include `+` between nonempty parts (for
+example, `tenant+eu`), as long as the name does not contain a colon.
+
 The entry point is what makes a published backend feel like a shipped one:
 
 ```toml
