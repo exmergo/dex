@@ -522,6 +522,19 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_the_ops_own_exclude_takes_its_tests_out_of_the_reach",
         "test_an_ejected_location_logs_each_test_its_job_reaches",
     ),
+    # A job whose checks sit on two dbt ops (#1976): each op's build held to
+    # dbt, and its pair, in -c; the job run as its schedule runs it, counting
+    # each test's runs across its two builds, in -d (164s for the three on a
+    # Windows workstation).
+    "orchestration-job-reach-c": _cut(
+        _JOB_REACH,
+        "test_a_two_op_jobs_records_are_what_each_build_runs",
+        "test_a_two_op_job_reaching_nothing_more_records_nothing",
+    ),
+    "orchestration-job-reach-d": _cut(
+        _JOB_REACH,
+        "test_a_run_of_a_two_op_job_runs_each_test_as_often_as_recorded",
+    ),
     "orchestration-fixture": (f"{_O}test_fixture.py",),  # 114s
     "orchestration-edits": (  # 137s
         f"{_O}test_eject.py",

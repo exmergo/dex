@@ -471,11 +471,12 @@ BOTH = {
     "reads": [{"model": "stg_a"}, {"model": "stg_b"}],
     "ops": [OP_A, OP_B],
 }
-#: One of the job's own checks, of op A, that op B's names reach as well.
+#: One of the job's own checks, of op A, that op B's names reach as well: the
+#: not_null test the YAML lists for the job, as dbt names it.
 AGAIN = {
     **TWIN,
-    "unique_id": "test.t.cross_scheduled.1",
-    "name": "cross_scheduled",
+    "unique_id": "test.t.not_null_stg_a_id.1",
+    "name": "not_null_stg_a_id",
     "ops": [OP_B],
     "own": True,
 }
@@ -520,12 +521,17 @@ def test_an_own_check_another_ops_build_runs_is_priced_again(monkeypatch):
     price = job["price"]
     entry = _entry(price, AGAIN["unique_id"])
     assert entry["own"] is True and entry["runs"] == 1 and entry["reached"] is True
+    # The check is counted for both builds: its own entry, read from the
+    # YAML, and the entry for the other op's build of it, on the same model.
+    on_model = [t for t in price["by_test"] if t["model"] == "stg_a"]
+    assert sorted(t["test"] for t in on_model) == ["not_null", "not_null_stg_a_id"]
+    assert price["tests"] == 2 and price["per_run"]["estimated"] == 2
     assert price["per_run"]["estimate"] == OWN + 10.0
     assert price["per_run"]["complete"] is True
     assert job["reached"] == [
         {
             "unique_id": AGAIN["unique_id"],
-            "name": "cross_scheduled",
+            "name": "not_null_stg_a_id",
             "model": "stg_a",
             "own": True,
         }

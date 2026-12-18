@@ -938,7 +938,8 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
 `skipped_links`), `graph_check` (`status`: `agree`, `disagree` or
 `not_checked`, with its `reason_code`, `counts` and `limits`),
 `graph_disagreements`, `job_reach` (`status`: `clean`, `noted` with the
-`jobs` reaching other tests, each `name` and its `tests`, and `unread`, the
+`jobs` reaching other tests, each `name` and its `tests` (one of the job's
+own checks another op's build runs again among them, #1976), and `unread`, the
 jobs whose selection dbt could not read at load; or `not_checked` with its
 `reason_code`: the comparison's above, `no_parse`, or `no_reach_recorded`
 where the graph file's jobs are not a list or a job's record has no
@@ -1699,8 +1700,9 @@ every relation the manifest says it reads, listed in `by_test` with
 number of the job's builds that run the test, and `price.per_run` counts its
 estimate that many times; one of the job's own checks another op's build runs
 again is listed a second time, `own: true`, its `runs` the builds beyond its
-own op's (#1976). The job is priced after the load check, which is what reads
-them. Where they were not read (`--no-parse`, an ejected location, no Dex
+own op's (#1976), so `price.tests`, `price.reached` and `per_run.unknown`
+count that entry too. The job is priced after the load check, which is what
+reads them. Where they were not read (`--no-parse`, an ejected location, no Dex
 component, a graph file not written, unreadable, built from another schedule
 file or text, or recording no reach), the price counts the job's own tests
 alone and is not complete, with `price.reach` (`status: not_read`,

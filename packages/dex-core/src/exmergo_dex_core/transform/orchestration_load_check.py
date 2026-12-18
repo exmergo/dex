@@ -1097,7 +1097,9 @@ def reach_check(document: Mapping[str, Any]) -> LoadCheck:
     recorded them in its graph file (``scheduled_checks.jobs[].reached``):
     dbt reads the name each check is selected by as a prefix, and adds every
     test of a model it reaches, so a test or a folder sharing a check's name
-    runs in the job too. Named for every job here; the derived job's price
+    runs in the job too, and one of the job's own checks another op's build
+    reaches runs again there (#1976), listed among its tests here alike.
+    Named for every job here; the derived job's price
     counts them (:func:`.orchestration_jobs_plan.price_jobs`). A graph file
     whose jobs are not a list, or a job record with no ``reached`` key, reads
     ``no_reach_recorded``, and the reach is then unread for every job. A job
