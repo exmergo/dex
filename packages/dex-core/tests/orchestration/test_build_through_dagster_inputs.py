@@ -587,14 +587,17 @@ def test_a_team_file_raising_duplicate_key_text_is_withheld(built, tmp_path, kin
 
 
 def test_a_defs_module_that_prints_keeps_stdout_one_json_document(built, tmp_path):
-    # A top-level print in a team's defs module runs while Dex loads the code
-    # location: it goes to stderr, and stdout is the CLI's one envelope (#1876).
+    # A top-level print in a team's defs module, or in a process it starts, runs
+    # while Dex loads the code location: it goes to stderr, and stdout is the
+    # CLI's one envelope (#1876).
     fixture = copy_fixture(built("scheduled"), tmp_path)
     plan_id = _orchestration_plan(fixture)
     _team_defs(
         fixture,
-        "import dagster as dg\n\n"
-        "print('printed by a team module')\n\n\n"
+        "import subprocess\nimport sys\n\nimport dagster as dg\n\n"
+        "print('printed by a team module')\n"
+        "child = \"print('printed by its child')\"\n"
+        "subprocess.run([sys.executable, '-c', child], check=True)\n\n\n"
         "@dg.asset\n"
         "def team_asset():\n"
         "    return None\n",
@@ -623,8 +626,9 @@ def test_a_defs_module_that_prints_keeps_stdout_one_json_document(built, tmp_pat
         timeout=600,
         check=False,
     )
-    assert "printed by a team module" not in done.stdout
-    assert "printed by a team module" in done.stderr
+    for printed in ("printed by a team module", "printed by its child"):
+        assert printed not in done.stdout
+        assert printed in done.stderr
     envelope = json.loads(done.stdout)
     assert envelope["status"] == "ok", envelope["errors"]
     built_names = envelope["data"]["completion"]["deliverables"]["built"]["names"]
