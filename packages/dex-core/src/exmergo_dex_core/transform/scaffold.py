@@ -29,11 +29,12 @@ import yaml
 from ..cache import Dataset
 from ..dbt_project import DbtProjectError, DbtProjectView
 from ..dbt_project import load as load_dbt_project
+from ..edits import EditOp
 from ..errors import ConfigurationError, DexError, PrerequisiteError
 from ..guards.pii_meta import stamp_lines
 from ..storage import ExploreStore, readable_cache
 from ..yaml_spans import uses_anchors_or_aliases
-from .plans import EditKind, PlanEdit
+from .plans import EditKind, PlanEdit, _proposed_path_families
 from .rewrite import _unsampled
 
 _SOURCES_FILE = "models/staging/_dex_sources.yml"
@@ -60,6 +61,13 @@ MACRO_ASSETS: dict[str, str] = {
         "drop named warehouse relations that no longer have a backing model "
         "or source; dry-run by default, refuses to run at all if any named "
         "relation is still a live model, seed, or snapshot"
+    ),
+    "dex_relations_exist": (
+        "whether each named model's relation exists, from catalog metadata "
+        "(#1740): a partitioned Dagster run reads it with dbt run-operation "
+        "before dbt builds, and refuses a never-built model's run without "
+        "full_refresh over the whole range; the plan that writes a partitions "
+        "entry adds it where the project lacks it"
     ),
     "dex_unique_combination": (
         "the generic test a declared composite grain renders (#1452): fails "
@@ -194,8 +202,8 @@ def scaffold_edits(
     return edits
 
 
-def macro_edit(name: str, macro_dir: str) -> PlanEdit:
-    """The plan edit that scaffolds a shipped macro into the project."""
+def _macro_asset(name: str) -> str:
+    """The shipped macro ``name``'s text, refusing a name dex does not ship."""
 
     if name not in MACRO_ASSETS:
         raise ScaffoldError(
@@ -208,42 +216,118 @@ def macro_edit(name: str, macro_dir: str) -> PlanEdit:
         / "macros"
         / f"{name}.sql"
     )
+    return asset.read_text(encoding="utf-8")
+
+
+def macro_edit(name: str, macro_dir: str) -> PlanEdit:
+    """The plan edit that scaffolds a shipped macro into the project."""
+
     return PlanEdit(
         path=f"{macro_dir.rstrip('/')}/{name}.sql",
         kind=EditKind.MACRO_SQL,
-        new_content=asset.read_text(encoding="utf-8"),
+        new_content=_macro_asset(name),
     )
+
+
+def _no_macro_path(name: str) -> str:
+    """Why a shipped macro has nowhere to land: no macro path at all (#1912)."""
+
+    return (
+        "`macro-paths` is empty in the project this plan leaves, so there is "
+        f"no folder dbt would read `{name}` from; add a macro path to "
+        'dbt_project.yml (for example `macro-paths: ["macros"]`)'
+    )
+
+
+def project_macro_edit(view: DbtProjectView, name: str) -> PlanEdit:
+    """The plan edit that scaffolds shipped macro ``name`` into ``view``'s
+    project, under its first macro path: the ``transform macro`` route. A
+    project whose ``dbt_project.yml`` sets ``macro-paths: []`` has no folder
+    dbt would read the macro from, so it is refused by name rather than
+    indexed into (#1912)."""
+
+    asset = _macro_asset(name)
+    if not view.macro_paths:
+        raise ScaffoldError(
+            f"cannot write the shipped macro `{name}`: {_no_macro_path(name)}"
+        )
+    return PlanEdit(
+        path=f"{view.macro_paths[0].rstrip('/')}/{name}.sql",
+        kind=EditKind.MACRO_SQL,
+        new_content=asset,
+    )
+
+
+def _root(path: str) -> str:
+    """A configured path as the prefix a project-relative file path carries."""
+
+    root = path.rstrip("/")
+    return root[2:] if root.startswith("./") else root
+
+
+def _under(path: str, root: str) -> bool:
+    return root in ("", ".") or path == root or path.startswith(f"{root}/")
+
+
+def _definition_roots(
+    view: DbtProjectView, edits: list[PlanEdit]
+) -> tuple[list[str], list[str]]:
+    """``(macro paths, definition roots)`` as ``edits`` leave the project.
+
+    A plan that rewrites ``dbt_project.yml`` moves where dbt reads
+    definitions from once it is applied, so both the search for a copy
+    already defined and the folder a missing one is written into read the
+    paths the plan leaves, never only the tree before it (#1912). The
+    definition roots are the macro and test paths together, as dbt reads a
+    generic test from either.
+    """
+
+    families = dict(_proposed_path_families(view, edits))
+    macro_paths = [root for path in families.get("macro", []) if (root := _root(path))]
+    roots = macro_paths + [
+        root for path in families.get("test", []) if (root := _root(path))
+    ]
+    return macro_paths, roots
 
 
 def defines_test(view: DbtProjectView, edits: list[PlanEdit], name: str) -> bool:
     """Whether the project or this plan already defines the generic test
     ``name`` (``{% test name(`` under a macro or test path, or in a macro or
-    test edit the plan carries, outside Jinja comments). Presence-based, as
+    test edit the plan carries, outside Jinja comments), read against the
+    paths the plan leaves. Presence-based, as
     :func:`missing_macro_warnings` is: a copy that differs from the shipped one
     is the project's, and ``transform macro <name>`` reconciles it."""
 
-    return _defined(view, edits, "test", name)
+    _, roots = _definition_roots(view, edits)
+    return _defined(view, edits, "test", name, roots)
 
 
 def _defined(
-    view: DbtProjectView, edits: list[PlanEdit], keyword: str, name: str
+    view: DbtProjectView,
+    edits: list[PlanEdit],
+    keyword: str,
+    name: str,
+    roots: list[str],
 ) -> bool:
     """Whether any file dbt reads definitions from, as this plan leaves the
-    project, defines ``{% keyword name(``: the project's macro and test files
-    the plan does not rewrite, then the plan's own macro and test edits."""
+    project, defines ``{% keyword name(``: the project's files under
+    ``roots`` that the plan does not rewrite, then the plan's own macro and
+    test edits under those roots. A copy under a folder the plan moves
+    ``macro-paths`` away from defines nothing once the plan is applied, and
+    a plan edit filed there is the same."""
 
-    roots = [root.rstrip("/") for root in (*view.macro_paths, *view.test_paths)]
     planned = {e.path for e in edits}
     for source in view.files.values():
         if source.path in planned:
             continue
-        if any(source.path.startswith(f"{root}/") for root in roots) and (
+        if any(_under(source.path, root) for root in roots) and (
             _defines(source.content, keyword, name)
         ):
             return True
     return any(
         e.kind in (EditKind.MACRO_SQL, EditKind.TEST_SQL)
         and e.new_content is not None
+        and any(_under(e.path, root) for root in roots)
         and _defines(e.new_content, keyword, name)
         for e in edits
     )
@@ -268,27 +352,63 @@ def _defines(content: str, keyword: str, name: str) -> bool:
 
 def with_shipped_test(
     view: DbtProjectView, edits: list[PlanEdit], name: str
-) -> list[PlanEdit]:
-    """``edits`` with the shipped generic test ``name`` written into the project.
+) -> tuple[list[PlanEdit], str | None]:
+    """``edits`` with the shipped macro or generic test ``name`` written in,
+    and why it was withheld where it could not be.
 
     Each definition the asset holds (the test, its ``default__`` macro) is
-    written only where no file dbt reads already defines it, since dbt refuses
-    one name defined twice. A free asset path gets the asset as shipped when
-    every definition is missing, and only the missing ones otherwise. A file
-    already at the path (one holding a ``postgres__<name>`` override, say)
-    keeps every byte and gains the missing definitions after them."""
+    written only where no file dbt reads, as the plan leaves the project,
+    already defines it, since dbt refuses one name defined twice. A free
+    asset path gets the asset as shipped when every definition is missing,
+    and only the missing ones otherwise. A file already at the path (one
+    holding a ``postgres__<name>`` override, say) keeps every byte and gains
+    the missing definitions after them.
 
-    edit = macro_edit(name, view.macro_paths[0])
-    asset = edit.new_content or ""
+    The second value is the withheld reason, and ``edits`` comes back
+    unchanged with it, where there is nowhere this plan can write the macro
+    dbt would read it from (#1912): the plan leaves ``macro-paths`` empty,
+    or leaves only folders the plan itself cannot write into yet, because
+    admission reads the tree before the plan. A caller that can leave the
+    macro out warns with the reason; one that cannot refuses with it. Where
+    a copy is already defined nothing is withheld, whatever the paths are.
+    A plan that deletes the very file the macro would be written into while
+    needing the macro is refused outright: generated content is never merged
+    into a delete.
+    """
+
+    asset = _macro_asset(name)
+    macro_paths, roots = _definition_roots(view, edits)
     blocks = list(_DEFINITION.finditer(asset))
     missing = [
         match.group(0)
         for match in blocks
-        if not _defined(view, edits, match.group(1), match.group(2))
+        if not _defined(view, edits, match.group(1), match.group(2), roots)
     ]
     if not missing:
-        return list(edits)
+        return list(edits), None
+    if not macro_paths:
+        return list(edits), _no_macro_path(name)
+    current = {_root(path) for path in view.macro_paths}
+    macro_dir = next((path for path in macro_paths if path in current), None)
+    if macro_dir is None:
+        return list(edits), (
+            "this plan leaves `macro-paths` as "
+            + ", ".join(macro_paths)
+            + ", none of which it can write into yet"
+        )
+    edit = PlanEdit(
+        path=f"{macro_dir}/{name}.sql",
+        kind=EditKind.MACRO_SQL,
+        new_content=asset,
+    )
     planned = next((e for e in edits if e.path == edit.path), None)
+    if planned is not None and planned.op is EditOp.DELETE:
+        raise ScaffoldError(
+            f"this plan deletes {edit.path}, the file the shipped macro "
+            f"`{name}` would be written into, while also needing that macro; "
+            "keep the file in this plan, or delete it in a plan that does "
+            f"not need `{name}`"
+        )
     if planned is not None:
         existing = planned.new_content
     else:
@@ -299,11 +419,14 @@ def with_shipped_test(
     else:
         content = existing.rstrip("\n") + "\n\n" + "\n\n".join(missing) + "\n"
     if planned is not None:
-        return [
-            e.model_copy(update={"new_content": content}) if e is planned else e
-            for e in edits
-        ]
-    return [*edits, edit.model_copy(update={"new_content": content})]
+        return (
+            [
+                e.model_copy(update={"new_content": content}) if e is planned else e
+                for e in edits
+            ],
+            None,
+        )
+    return [*edits, edit.model_copy(update={"new_content": content})], None
 
 
 def missing_macro_warnings(edits: list[PlanEdit], view: DbtProjectView) -> list[str]:

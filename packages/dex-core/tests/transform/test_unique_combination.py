@@ -238,6 +238,76 @@ def test_a_plan_with_the_switch_off_writes_no_macro(
     assert not any(p.startswith("macros/") for p in planned["data"]["paths"])
 
 
+def test_empty_macro_paths_refuse_the_plan_by_name(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    # The rendered test needs its macro written, and `macro-paths: []`
+    # leaves nowhere dbt would read it from: a named refusal, never an
+    # internal failure or a stored plan dbt cannot parse (#1912).
+    project_yml = dbt_project_dir / "dbt_project.yml"
+    project_yml.write_text(
+        project_yml.read_text(encoding="utf-8") + "macro-paths: []\n",
+        encoding="utf-8",
+    )
+
+    planned = _plan(_repo(tmp_path, "true"), capsys)
+
+    assert planned["status"] == "error"
+    assert planned["reason"] == "request"
+    assert "dex_unique_combination" in planned["errors"][0]
+    assert "`macro-paths` is empty" in planned["errors"][0]
+
+
+def test_a_plan_moving_macro_paths_refuses_the_generated_macro(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    # The macro belongs under the paths the plan leaves, which this plan
+    # cannot write into yet, and withholding it would store a test dbt
+    # cannot parse: refuse, naming the move (#1912).
+    project_yml = dbt_project_dir / "dbt_project.yml"
+    moved = project_yml.read_text(encoding="utf-8") + 'macro-paths: ["custom_macros"]\n'
+
+    planned = _plan(
+        _repo(tmp_path, "true"),
+        capsys,
+        extra=[{"path": "dbt_project.yml", "kind": "project_yml", "content": moved}],
+    )
+
+    assert planned["status"] == "error"
+    assert planned["reason"] == "request"
+    assert "custom_macros" in planned["errors"][0]
+    assert "dex_unique_combination" in planned["errors"][0]
+
+
+def test_a_plan_deleting_the_generated_macro_file_is_refused(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    # Generated content is never merged into a delete (#1912).
+    path = dbt_project_dir / "macros" / "dex_unique_combination.sql"
+    path.parent.mkdir()
+    path.write_text(
+        "{% test dex_unique_combination(model, columns) %}\n"
+        "select 1 as n where 1 = 0\n{% endtest %}\n",
+        encoding="utf-8",
+    )
+
+    planned = _plan(
+        _repo(tmp_path, "true"),
+        capsys,
+        extra=[
+            {
+                "path": "macros/dex_unique_combination.sql",
+                "kind": "macro_sql",
+                "op": "delete",
+            }
+        ],
+    )
+
+    assert planned["status"] == "error"
+    assert planned["reason"] == "request"
+    assert "deletes macros/dex_unique_combination.sql" in planned["errors"][0]
+
+
 def test_a_project_that_defines_the_test_keeps_its_own_copy(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
