@@ -879,16 +879,18 @@ def test_the_next_steps_name_dg_dev_the_incident_commands_and_both_settings(
     payload = _demo(tmp_path, capsys)
     commands = [s["command"] for s in payload["data"]["next_steps"]]
     rooted = f" --repo-root {shlex.quote(tmp_path.as_posix())}"
-    assert commands[-5:-3] == [
+    assert commands[-6:-4] == [
         f"dex maintain incidents{rooted}",
         f"dex maintain diagnose{rooted}",
     ]
-    assert " DAGSTER_HOME=" in commands[-3]
-    assert " dev --target-path " in commands[-3]
-    assert commands[-2] == (
+    assert " DAGSTER_HOME=" in commands[-4]
+    assert " dev --target-path " in commands[-4]
+    assert commands[-3] == (
         f"dex config set orchestration.instance.url {INSTANCE_URL}{rooted}"
     )
-    assert commands[-1] == f"dex config set orchestration.vendor dagster{rooted}"
+    assert commands[-2] == f"dex config set orchestration.vendor dagster{rooted}"
+    # A plan's build through Dagster reads its parents from dev (#1974).
+    assert commands[-1] == f"dex transform build --target dev{rooted}"
     assert (
         INSTANCE_URL.rsplit("/", 1)[0] in _step(payload, " dev --target-path ")["shows"]
     )
