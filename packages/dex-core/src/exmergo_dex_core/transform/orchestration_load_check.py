@@ -667,6 +667,11 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(
         [str(location / "src"), *([existing] if existing else [])]
     )
+    # The dbt and dg beside this interpreter come first (#1973): a uv tool or
+    # pipx install links only `dex` onto PATH, and dagster-dbt finds dbt on PATH.
+    scripts = str(Path(sys.executable).parent)
+    path = env.get("PATH")
+    env["PATH"] = os.pathsep.join([scripts, *([path] if path else [])])
     env["DAGSTER_HOME"] = str(home)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
