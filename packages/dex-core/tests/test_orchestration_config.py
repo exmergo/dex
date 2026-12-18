@@ -122,6 +122,9 @@ def test_an_orchestrator_dex_does_not_drive_is_refused(written):
         ("0 0 1 JAN *", "0 0 1 JAN *"),
         ("30 23 * * sun,sat", "30 23 * * sun,sat"),
         ("0-59/10 * 1,15 * 7", "0-59/10 * 1,15 * 7"),
+        ("0 0 5 * *", "0 0 5 * *"),
+        ("0 0 5-6 * *", "0 0 5-6 * *"),
+        ("0 0 * * 1-5", "0 0 * * 1-5"),
         ("  0   5 * *   *  ", "0 5 * * *"),
     ],
 )
@@ -144,6 +147,51 @@ def test_a_five_field_cron_is_kept_with_single_spaces(written, stored):
         ("0 5 L * *", "the day of month field 'L' is not a number"),
         ("0 5 ? * *", "the day of month field '?' is not a number"),
         ("0 5 * * FRI-MON", "range whose start is after its end"),
+        (
+            "5-5 0 * * *",
+            "the minute field '5-5' has a range whose start and end are equal; "
+            "write '5', not '5-5'",
+        ),
+        (
+            "0 3-3 * * *",
+            "the hour field '3-3' has a range whose start and end are equal; "
+            "write '3', not '3-3'",
+        ),
+        (
+            "0 0 5-5 * *",
+            "the day of month field '5-5' has a range whose start and end are equal; "
+            "write '5', not '5-5'",
+        ),
+        (
+            "0 0 * 3-3 *",
+            "the month field '3-3' has a range whose start and end are equal; "
+            "write '3', not '3-3'",
+        ),
+        (
+            "0 0 * * 2-2",
+            "the day of week field '2-2' has a range whose start and end are equal; "
+            "write '2', not '2-2'",
+        ),
+        (
+            "0 0 5-5/2 * *",
+            "the day of month field '5-5/2' has a range whose start and end are equal; "
+            "write '5', not '5-5/2'",
+        ),
+        (
+            "0 0 * MAR-MAR *",
+            "the month field 'MAR-MAR' has a range whose start and end are equal; "
+            "write 'MAR', not 'MAR-MAR'",
+        ),
+        (
+            "0 0 * * MON-1",
+            "the day of week field 'MON-1' has a range whose start and end are equal; "
+            "write 'MON', not 'MON-1'",
+        ),
+        (
+            "0 0 1,5-5 * *",
+            "the day of month field '1,5-5' has a range whose start and end are equal; "
+            "write '5', not '5-5'",
+        ),
         ("*/0 * * * *", "step that is not a whole number above zero"),
         ("*/\u0665 * * * *", "step that is not a whole number above zero"),
         ("*/\u00b2 * * * *", "step that is not a whole number above zero"),

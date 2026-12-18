@@ -141,6 +141,14 @@ def _field_problem(
             numbers.append(number)
         if dash and numbers[0] > numbers[1]:
             return "has a range whose start is after its end"
+        if dash and numbers[0] == numbers[1]:
+            # Dagster's vendored croniter expands an equal-end range such as
+            # `5-5` to the whole field, while Unix cron reads it as `5`.
+            single = str(numbers[0]) if start.isdigit() else start
+            return (
+                "has a range whose start and end are equal; "
+                f"write '{single}', not '{item}'"
+            )
         if slash and not dash:
             # `5/15` reads as `5-<max>/15` in some dialects and is refused by
             # others: write the range.
