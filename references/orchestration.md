@@ -442,7 +442,7 @@ jobs:
 |---|---|
 | `model` or `source` | What the entry is for: a model as dbt names it, one version of a versioned model by its label (`dim_customers.v2`, and the bare name for the version an unversioned `ref()` resolves to), a source as `<source name>.<table name>`. |
 | `trigger` | `on_cron`, `downstream` or `none` for a model; `observation` or `none` for a source. |
-| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone, both required. A model's `none` entry may name a `tz` too, the zone its freshness policy is read in. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. |
+| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone, both required. A model's `none` entry may name a `tz` too, the zone its freshness policy is read in. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. A `tz` not written as the IANA database lists it (`utc`) is refused, as a job's is. |
 | `freshness` | A model's only: `kind: materialized_by` with `deadline_cron` and `lower_bound_delta`, or `kind: materialized_within` with `fail_window`, an optional `warn_window`, and an optional `margin` (shown, applied to nothing). Durations are the declarations' grammar (`2h`). |
 | `probe` | An `observation` source's probe: `rung` (`metadata`, `pruned` or `scan`) and the `column` it reads, which `pruned` and `scan` need. |
 | `evidence` | Where the entry came from: `declaration` (with its `field`, and a `basis` of `business` or `capture`), `default` or `consumer`. |
@@ -461,7 +461,8 @@ model or source; `materialized_by` without `deadline_cron` or
 the component defines no asset for a dbt source to carry a policy; `on_cron`
 without `cron` or `tz`; a
 `cron` on any other trigger; a `tz` on a `downstream` or `observation` entry; a
-zone that is not an IANA name; a `tz` on a source entry; `observation` without a `probe`, or a `probe` on
+zone that is not an IANA name, or not written as the IANA database lists
+it; a `tz` on a source entry; `observation` without a `probe`, or a `probe` on
 anything else; `partitions` on a source entry, a `grain` other than `day` or
 `hour`, a `start` that is not a calendar day written `YYYY-MM-DD`, or a key
 `partitions` does not read; and any `{{` in the file, comments
