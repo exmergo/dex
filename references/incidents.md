@@ -660,7 +660,10 @@ and takes each open incident to a cause, or to none.
     (`parent_first`) or the order was already reversed at the last pass
     (`order_unchanged`). `not_checked` where Elementary's tables were not
     read or `dbt_run_results` does not hold build times Dex can read
-    (`no_run_times`), or a model or seed has no recorded build (`no_build_recorded`).
+    (`no_run_times`), or the rows read contain no matching build of a model
+    or seed (`no_build_recorded`). All selected incidents share a limit of
+    2,000 rows, newest first. Newer builds of other resources can leave
+    an older build outside that window.
     The read is one bounded statement (ids, execution times and materializations of successful
     model or seed rows, never `compiled_code`, `message` or `adapter_response`, which
     a profile withholds), through the query firewall and priced into the

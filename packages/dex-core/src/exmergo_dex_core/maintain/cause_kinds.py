@@ -1240,7 +1240,7 @@ def schedule_candidate(
             **base,
             status="not_checked",
             reason="no_build_recorded",
-            detail="dbt_run_results records no successful build of "
+            detail="the rows read from dbt_run_results contain no successful build of "
             + "; ".join(missing),
             evidence=pair_evidence,
         )

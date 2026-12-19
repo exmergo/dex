@@ -624,11 +624,15 @@ def test_a_build_the_failing_run_made_itself_is_the_one_its_test_read():
 
 
 def test_no_build_recorded_leaves_the_schedule_not_checked():
-    # The dimension was never built, so its order cannot be read.
+    # The dimension may have been built outside the shared history window.
     builds = [_b("model.shop.fct", "good", 2)]
     held = ck.schedule_candidate(PAIR, NAMES, builds, _span())
 
     assert (held.status, held.reason) == ("not_checked", "no_build_recorded")
+    assert held.detail == (
+        "the rows read from dbt_run_results contain no successful build of "
+        "dim at the failing run; dim at the last passing run"
+    )
 
 
 # --- the git helpers ------------------------------------------------------------------
