@@ -493,7 +493,7 @@ def _three(relation: str) -> tuple[str | None, str | None, str | None]:
     """``database.schema.table`` as three parts, the first ``None`` where the
     relation names two."""
 
-    parts = relation.split(".")
+    parts = test_cost._split_relation(relation)
     if len(parts) >= 3:
         return ".".join(parts[:-2]), parts[-2], parts[-1]
     if len(parts) == 2:
