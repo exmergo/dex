@@ -86,7 +86,7 @@ class Told:
     full: PartitionedRun
     week: PartitionedRun
     attempts: list[dict[str, Any]]
-    children: dict[str, str]
+    children: list[tuple[str, str]]
 
 
 @pytest.fixture(scope="module")
@@ -158,7 +158,7 @@ def test_no_process_the_chain_started_reached_past_loopback(told: Told):
     started."""
 
     assert told.attempts == []
-    assert ROLES - set(told.children.values()) == set(), told.children
+    assert ROLES - {role for _, role in told.children} == set(), told.children
     assert told.story.telemetry_enabled is False
 
 

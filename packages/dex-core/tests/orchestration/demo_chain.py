@@ -299,26 +299,28 @@ class Guard:
             return []
         return [json.loads(line) for line in self.log.read_text("utf-8").splitlines()]
 
-    def processes(self) -> dict[str, str]:
-        """Each process the guard started in, by pid, with its role."""
+    def processes(self) -> list[tuple[str, str]]:
+        """Each record of a process the guard started in, as its pid and role.
+        A list, not a map by pid: a process that execs another Python, or a
+        reused pid, records again, and each record keeps its role."""
 
         if not self.started.exists():
-            return {}
+            return []
         lines = self.started.read_text("utf-8").splitlines()
-        return {str(r["pid"]): r["role"] for r in map(json.loads, lines)}
+        return [(str(r["pid"]), r["role"]) for r in map(json.loads, lines)]
 
-    def children(self, control: list[dict[str, Any]]) -> dict[str, str]:
-        """The processes the guard started in other than this one and the
-        planted control child, by pid, with their roles: the ones the chain
+    def children(self, control: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        """The records of the processes the guard started in other than this
+        one and the planted control child, as pid and role: the ones the chain
         itself started."""
 
         planted = {str(attempt["pid"]) for attempt in control}
         own = str(os.getpid())
-        return {
-            pid: role
-            for pid, role in self.processes().items()
+        return [
+            (pid, role)
+            for pid, role in self.processes()
             if pid not in planted and pid != own
-        }
+        ]
 
 
 #: The processes the chain starts that could reach the network, by the role
