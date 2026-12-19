@@ -416,6 +416,104 @@ def test_connector_conflict_is_refused_before_adoption(tmp_path, capsys):
     assert not (tmp_path / ".dex/config.yml").exists()
 
 
+def _adoptable_motherduck(root, profile_path, profile_type="duckdb"):
+    (root / ".dex").mkdir(parents=True, exist_ok=True)
+    (root / ".dex/config.yml").write_text(
+        "connector: motherduck\n"
+        "motherduck:\n"
+        "  database: shop\n"
+        "  schemas: [main]\n"
+        "  dev: dbt_dev\n"
+    )
+    project = root / "analytics"
+    project.mkdir()
+    (project / "dbt_project.yml").write_text("name: analytics\n")
+    (project / "profiles.yml").write_text(
+        yaml.safe_dump(
+            {
+                "analytics": {
+                    "target": "dev",
+                    "outputs": {
+                        "dev": {
+                            "type": profile_type,
+                            "path": profile_path,
+                            "schema": "dbt_dev",
+                        }
+                    },
+                }
+            }
+        )
+    )
+
+
+def _skip_place_verification(monkeypatch):
+    from exmergo_dex_core import onboarding
+
+    def verify(engine, cfg, root, result):
+        result.readiness["connection"] = {"status": "passed"}
+        result.readiness["build_prerequisites"] = {"status": "passed"}
+
+    monkeypatch.setattr(onboarding, "_verify", verify)
+
+
+def test_adopt_accepts_the_duckdb_profile_dex_renders_for_the_mirror(
+    tmp_path, capsys, monkeypatch
+):
+    _skip_place_verification(monkeypatch)
+    _adoptable_motherduck(tmp_path, "../.dex/mirror/shop.duckdb")
+    code, result = run(
+        tmp_path,
+        capsys,
+        "--mode",
+        "adopt",
+        "--project-dir",
+        "analytics",
+        "--confirm",
+    )
+    assert code == 0, result
+    assert result["data"]["connector"] == "motherduck"
+    assert config(tmp_path)["connector"] == "motherduck"
+
+
+def test_adopt_refuses_a_duckdb_profile_on_another_file_for_motherduck(
+    tmp_path, capsys
+):
+    _adoptable_motherduck(tmp_path, "../warehouse.duckdb")
+    code, result = run(
+        tmp_path,
+        capsys,
+        "--mode",
+        "adopt",
+        "--project-dir",
+        "analytics",
+    )
+    assert code == 1
+    assert "conflicts" in result["errors"][0]
+    assert "warehouse.duckdb" in result["errors"][0]
+    assert config(tmp_path)["connector"] == "motherduck"
+
+
+def test_adopt_refuses_a_motherduck_profile_type(tmp_path, capsys, monkeypatch):
+    # Only Dex's own duckdb-on-the-mirror profile is recognized as matching
+    # the motherduck connector; a motherduck-typed profile has no route Dex
+    # will build on, so adopt refuses it rather than accepting it silently.
+    _skip_place_verification(monkeypatch)
+    _adoptable_motherduck(
+        tmp_path, "../.dex/mirror/shop.duckdb", profile_type="motherduck"
+    )
+    code, result = run(
+        tmp_path,
+        capsys,
+        "--mode",
+        "adopt",
+        "--project-dir",
+        "analytics",
+    )
+    assert code == 1
+    assert "not supported" in result["errors"][0]
+    assert config(tmp_path)["connector"] == "motherduck"
+
+
 def test_readme_changed_during_connection_check_is_preserved(
     tmp_path, capsys, monkeypatch
 ):
