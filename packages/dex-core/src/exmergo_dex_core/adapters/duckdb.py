@@ -133,6 +133,16 @@ class DuckDBAdapter:
             return ns_db == db
         return True
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the attached database this file's listing read covered
+        ``namespace`` (#1661) — ``in_scope``'s boundary spelled the way the
+        catalog names it."""
+
+        token = namespace.strip()
+        if "." in token:
+            return token.split(".")[0] == self._current_database()
+        return True
+
     def _connect(self):
         # Imported lazily so the base package import does not require the [duckdb]
         # extra; only this adapter pulls it in.

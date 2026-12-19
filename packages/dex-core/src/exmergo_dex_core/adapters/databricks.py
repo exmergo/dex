@@ -530,6 +530,29 @@ class DatabricksAdapter:
                 return True
         return False
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the resolved scopes this command's listing read covered
+        ``namespace`` — ``in_scope``'s pairing under warehouse spelling, not
+        its fold (#1661).
+
+        A catalog-wide scope lists the schemas the principal can see, so a
+        schema it cannot see was never enumerated: coverage follows the
+        listing, not the catalog the schema sits in (#1661).
+        """
+
+        token = namespace.strip()
+        catalog, _, schema = token.partition(".")
+        for c, s in self._scopes():
+            if c != catalog:
+                continue
+            if s is not None:
+                if s == schema:
+                    return True
+            elif schema in self._schemas(c):
+                # The catalog-wide listing enumerated this schema.
+                return True
+        return False
+
     def _resolve_scopes(self) -> list[tuple[str, str | None]]:
         if not self.target.catalogs:
             # Nothing committed: every catalog the principal can see is the

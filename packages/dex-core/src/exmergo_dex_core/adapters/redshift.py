@@ -599,6 +599,22 @@ class RedshiftAdapter:
             return True
         return schema in {s.lower() for s in self._schema_scope()}
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the schema set this command's inventory read covered
+        ``namespace``, spelled the warehouse's way — the resolved scope the
+        listing filtered on. Quoted schema names keep case on Redshift, so
+        coverage matches the resolved entries exactly rather than under
+        ``in_scope``'s fold (#1661)."""
+
+        token = namespace.strip()
+        if "." in token:
+            db, _, schema = token.partition(".")
+            if db != self._current_database():
+                return False
+        else:
+            schema = token
+        return schema in set(self._schema_scope())
+
     def _resolve_schemas(self) -> list[str]:
         visible = self._schemas()
         if not self.target.schemas:
