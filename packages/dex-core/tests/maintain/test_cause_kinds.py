@@ -211,6 +211,41 @@ def test_a_test_on_one_model_pairs_it_with_each_parent_model():
     )
 
 
+@pytest.mark.parametrize("child", ["table", "view", "ephemeral"])
+def test_live_parents_do_not_displace_builds_from_the_incident(child):
+    from exmergo_dex_core.maintain.diagnose_kinds import merged_lineage
+    from exmergo_dex_core.maintain.incidents import Incident
+
+    manifest = _manifest()
+    nodes = manifest["nodes"]
+    nodes["model.shop.fct"]["config"] = {"materialized": child}
+    nodes["model.shop.dim"]["config"] = {"materialized": "view"}
+    live = [f"model.shop.inline_{n}" for n in range(ck.MAX_PAIRS + 1)]
+    for uid in live:
+        nodes[uid] = {"resource_type": "model", "config": {"materialized": "ephemeral"}}
+    nodes["model.shop.fct"]["depends_on"]["nodes"] = [*live, "model.shop.stg"]
+    nodes["test.shop.renamed"] = {
+        "resource_type": "test",
+        "attached_node": "model.shop.dim",
+        "depends_on": {"nodes": ["model.shop.dim"]},
+    }
+    incident = Incident.model_construct(tests=("test.shop.t", "test.shop.renamed"))
+    found = merged_lineage(manifest, incident, ())
+
+    assert found is not None
+    assert len(found.live_pairs) == ck.MAX_PAIRS
+    assert found.pairs == (
+        ("model.shop.fct", "model.shop.stg"),
+        ("model.shop.dim", "seed.shop.codes"),
+    )
+    timed = dict(found.timed_pairs())
+    fct, dim = (timed[pair] for pair in found.pairs)
+    assert (fct.child_materialization if fct else None) == (
+        None if child == "table" else child
+    )
+    assert dim and dim.child_materialization == "view"
+
+
 def test_a_changed_version_is_verified_and_matched_by_its_node_id():
     """A version is named ``dim.v2`` (#1710), the name maintain verify takes and
     labels its findings with; its bare ``dim`` would never match them."""
@@ -589,11 +624,15 @@ def test_a_build_the_failing_run_made_itself_is_the_one_its_test_read():
 
 
 def test_no_build_recorded_leaves_the_schedule_not_checked():
-    # The dimension was never built, so its order cannot be read.
+    # The dimension may have been built outside the shared history window.
     builds = [_b("model.shop.fct", "good", 2)]
     held = ck.schedule_candidate(PAIR, NAMES, builds, _span())
 
     assert (held.status, held.reason) == ("not_checked", "no_build_recorded")
+    assert held.detail == (
+        "the rows read from dbt_run_results contain no successful build of "
+        "dim at the failing run; dim at the last passing run"
+    )
 
 
 # --- the git helpers ------------------------------------------------------------------
