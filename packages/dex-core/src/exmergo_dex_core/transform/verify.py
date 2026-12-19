@@ -230,6 +230,10 @@ def price_verification(
     ``recomputed`` is what the sweep will compare beyond the usual: the
     incremental models a full refresh rebuilds. Each brings its parent's count,
     and a parent that is a view costs a scan.
+
+    The note is returned only when the counts could not be priced, and the
+    build reads it so: its estimate then names ``verification`` in
+    ``cost.unpriced`` (#1099). The same holds for every ``price_*`` phase here.
     """
 
     from ..maintain import verify as verify_mod
@@ -608,7 +612,8 @@ def price_impact(
     manifest_path: Path | None,
 ) -> tuple[float, list[str]]:
     """The impact statements priced before the build (#1231), folded into the
-    build's one estimate. Best-effort: the phase prices again after the build."""
+    build's one estimate. Best-effort: the phase prices again after the build.
+    A note is returned only when it could not be priced (#1099)."""
 
     from . import downstream_impact as impact_mod
 
@@ -1170,7 +1175,8 @@ def price_join_contract(
     """What this build's join coverage probes and NULL counts would cost, priced
     before it runs and folded into the build's estimate the way
     :func:`price_verification` folds the row counts. Best-effort for the same
-    reason: on a first build the relations are not there to dry-run against."""
+    reason: on a first build the relations are not there to dry-run against.
+    A note is returned only when the probes could not be priced (#1099)."""
 
     from ..maintain import verify as verify_mod
 
@@ -1509,6 +1515,7 @@ def price_declared_facts(
     Best-effort for the same reason: on the first build the relations are not
     there to dry-run against, so this returns zero and a note, and the phase
     check after the build prices the statements against the confirmed budget.
+    A note is returned only then (#1099).
     """
 
     from ..maintain import declared_facts as facts_mod

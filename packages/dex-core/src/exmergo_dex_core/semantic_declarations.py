@@ -322,13 +322,19 @@ class Freshness(_Strict):
     column must hold a value from that day, on every day or only on ``days``.
     A lag is not a deadline: "no more than six hours behind" is not "updated
     by 07:00", so neither is read as the other. A block states a lag, a
-    deadline, or both; ``timezone`` comes with a deadline and never without."""
+    deadline, or both; ``timezone`` comes with a deadline and never without.
+
+    ``lead`` (#1734) is how long before the deadline the model's run is
+    triggered, where it is not ``orchestration.deadline_lead``: one model whose
+    runs take longer than the project's lead is given its own, under a day. It
+    comes with a deadline and never without."""
 
     max_lag: str | None = None
     basis: TimeProvenance
     deadline: str | None = None
     timezone: str | None = None
     days: list[str] | None = None
+    lead: str | None = None
 
     @field_validator("max_lag", mode="before")
     @classmethod
@@ -341,6 +347,24 @@ class Freshness(_Strict):
                 "text (for example '6h')"
             )
         return normalized_lag(lag_seconds(value))
+
+    @field_validator("lead", mode="before")
+    @classmethod
+    def _lead(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(
+                "lead is a whole number and a unit, s, m, h or d, written as text "
+                "(for example '3h')"
+            )
+        seconds = lag_seconds(value)
+        if seconds < 60 or seconds >= 86400:
+            raise ValueError(
+                f"lead {value.strip()} is not a minute or more and under a day: a "
+                "trigger is a time of day before the deadline"
+            )
+        return normalized_lag(seconds)
 
     @field_validator("deadline", mode="before")
     @classmethod
@@ -414,7 +438,16 @@ class Freshness(_Strict):
                 "freshness.days is only read with freshness.deadline; declare the "
                 "deadline, or drop the days"
             )
+        if self.deadline is None and self.lead is not None:
+            raise ValueError(
+                "freshness.lead is only read with freshness.deadline; declare the "
+                "deadline, or drop the lead"
+            )
         return self
+
+    @property
+    def lead_seconds(self) -> int | None:
+        return lag_seconds(self.lead) if self.lead is not None else None
 
     @property
     def max_lag_seconds(self) -> int | None:
@@ -480,6 +513,72 @@ class Continuity(_Strict):
         return keys
 
 
+class PartitionGrain(str, Enum):
+    """How a partitioned incremental model is cut in time (#1738): one
+    partition per UTC day or per UTC hour."""
+
+    DAY = "day"
+    HOUR = "hour"
+
+
+class Partitions(_Strict):
+    """That an incremental model is built in time partitions (#1738).
+
+    ``grain`` is the size of one partition, ``start`` the first day (a partition
+    begins at that day's UTC midnight), and ``column`` the ``role: time``
+    column the window is read on, where the model declares more than one. An
+    orchestrator materializes a window of partitions in one run and passes it
+    to dbt as the vars ``min_date`` (inclusive) and ``max_date`` (exclusive),
+    in UTC: ``YYYY-MM-DD`` at a day grain, ``YYYY-MM-DD HH:MM:SS`` at an hour
+    grain."""
+
+    grain: PartitionGrain
+    start: str
+    column: str | None = None
+
+    @field_validator("start", mode="before")
+    @classmethod
+    def _start(cls, value: Any) -> str:
+        from datetime import date, datetime
+
+        if isinstance(value, datetime):
+            # YAML reads an unquoted `2026-01-01 05:00` as a timestamp.
+            raise ValueError(
+                "start is a day, written YYYY-MM-DD (for example '2026-01-01'); a "
+                "partition begins at that day's UTC midnight"
+            )
+        if isinstance(value, date):
+            # YAML reads an unquoted 2026-01-01 as a date.
+            return value.isoformat()
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value.strip()
+        ):
+            raise ValueError(
+                "start is a day, written YYYY-MM-DD (for example '2026-01-01')"
+            )
+        try:
+            return date.fromisoformat(value.strip()).isoformat()
+        except ValueError:
+            raise ValueError(
+                f"start '{value.strip()}' is not a calendar day; write YYYY-MM-DD"
+            ) from None
+
+    @field_validator("column", mode="before")
+    @classmethod
+    def _column(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                "column names the model's `role: time` column the partitions are "
+                "cut on; leave it out where the model has one time column"
+            )
+        if re.search(r"[\x00-\x1f\x7f]", value):
+            # The schedule file carries it on one line, and refuses the same.
+            raise ValueError("column is a column's name, on one line")
+        return value.strip()
+
+
 class ColumnDeclaration(_Strict):
     role: Role | None = None
     description: str | None = None
@@ -530,6 +629,8 @@ class Declaration(_Strict):
     columns: dict[str, ColumnDeclaration] = {}
     assumptions: list[Assumption] = []
     history: History | None = None
+    # That an incremental model is built in time partitions (#1738).
+    partitions: Partitions | None = None
 
 
 # --- reading the payload ------------------------------------------------------
@@ -598,6 +699,10 @@ def declared_shape(declaration: Declaration) -> dict[str, Any]:
         out["history"] = declaration.history.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True
         )
+    if declaration.partitions is not None:
+        out["partitions"] = declaration.partitions.model_dump(
+            mode="json", exclude_none=True
+        )
     columns = {
         name: column.model_dump(mode="json", exclude_none=True)
         for name, column in declaration.columns.items()
@@ -615,7 +720,14 @@ def declared_shape(declaration: Declaration) -> dict[str, Any]:
 DEX_META_KEY = "dex"
 
 #: Model-level fields a declaration may state.
-MODEL_FIELDS = ("description", "grain", "population", "assumptions", "history")
+MODEL_FIELDS = (
+    "description",
+    "grain",
+    "population",
+    "assumptions",
+    "history",
+    "partitions",
+)
 
 #: Column-level fields a declaration may state.
 COLUMN_FIELDS = (

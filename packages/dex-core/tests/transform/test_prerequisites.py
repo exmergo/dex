@@ -146,6 +146,32 @@ def test_a_versioned_deliverable_is_named_in_blocks():
     assert entry["blocks"] == ["dim_customers_v2"]
 
 
+def test_a_version_required_by_its_node_id_is_edited_and_blocked_by_name():
+    """A build requires a version by its node id, ``dim_customers.v2`` (#1710),
+    and a failed version is named the same way, never by its bare model name."""
+
+    v1, v2 = "model.proj.dim_customers.v1", "model.proj.dim_customers.v2"
+    manifest = _manifest(
+        **{
+            v1: _node(v1, version=1, original_file_path="models/dim_customers.sql"),
+            v2: _node(
+                v2, PKG, version=2, original_file_path="models/dim_customers_v2.sql"
+            ),
+        }
+    )
+    edit = {
+        "required": ["dim_customers.v2"],
+        "edits": [_edit("models/dim_customers_v2.sql")],
+    }
+    entry = _one(manifest, node=v2, **edit)
+    assert entry["node"] == "dim_customers.v2"
+    assert entry["plan_relation"] == "edited"
+    assert _one(manifest, node=v1, **edit)["node"] == "dim_customers.v1"
+    assert _one(manifest, node=v1, **edit)["plan_relation"] == "independent"
+    # The package model v2 reads names the version it blocks.
+    assert _one(manifest, **edit)["blocks"] == ["dim_customers.v2"]
+
+
 def test_a_model_whose_file_stem_is_its_required_name_is_matched_with_no_path():
     """dbt's convention alone, for a manifest that carries no file path."""
 

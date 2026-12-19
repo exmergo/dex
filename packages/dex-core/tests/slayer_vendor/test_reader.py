@@ -803,7 +803,7 @@ def test_a_model_filed_under_another_name_is_refused(tmp_path):
     assert "[path]" in message and "'sales'" in message
 
 
-def test_a_symlink_out_of_the_storage_root_is_refused(tmp_path):
+def test_a_symlink_out_of_the_storage_root_is_refused(tmp_path, symlinks):
     outside = tmp_path / "elsewhere.yaml"
     outside.write_text(yaml.safe_dump(model("orders")), encoding="utf-8")
     link = tmp_path / BASE / "models" / "wh" / "orders.yaml"
@@ -1026,7 +1026,7 @@ def test_maintain_fingerprints_the_slayer_layer(tmp_path):
     assert {m.name for m in layer.semantic_models} == {"orders", "customers"}
 
 
-def test_a_model_symlinked_to_a_datasource_file_is_not_read(tmp_path):
+def test_a_model_symlinked_to_a_datasource_file_is_not_read(tmp_path, symlinks):
     """Inside the storage root is not enough: a datasource file carries
     credentials, and a model path symlinked to one must not reach the parser."""
 

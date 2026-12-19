@@ -531,7 +531,7 @@ def test_invalid_existing_project_metadata_is_actionable_before_writes(
 # --- the Elementary install (#1464) --------------------------------------------
 
 
-def _adoptable(root, duckdb_file, *, packages=None, installed=None):
+def _adoptable(root, duckdb_file, *, packages=None, installed=None, outputs=None):
     (root / "dbt_project.yml").write_text(
         "name: authored\nprofile: authored\n# kept as written\n"
     )
@@ -540,7 +540,10 @@ def _adoptable(root, duckdb_file, *, packages=None, installed=None):
             {
                 "authored": {
                     "target": "dev",
-                    "outputs": {"dev": {"type": "duckdb", "path": str(duckdb_file)}},
+                    "outputs": {
+                        "dev": {"type": "duckdb", "path": str(duckdb_file)},
+                        **(outputs or {}),
+                    },
                 }
             }
         )
@@ -1124,3 +1127,153 @@ def test_a_project_without_the_package_hears_nothing_about_its_schema(
     assert code == 0, result
     assert "allowlist" not in result["data"]["elementary"]
     assert result["data"]["missing_inputs"] == []
+
+
+# --- dbt_prod_target proposed from the profile (#1658) ---------------------------
+
+# A field only an output's body carries, so its absence from the envelope shows
+# the proposal read output names alone.
+PROFILE_ONLY = "s3cr3t-profile-password"
+
+
+def _output(duckdb_file):
+    return {"type": "duckdb", "path": str(duckdb_file), "password": PROFILE_ONLY}
+
+
+def test_one_production_looking_output_is_proposed_as_prod_target(
+    tmp_path, capsys, duckdb_file
+):
+    import shlex
+
+    from exmergo_dex_core.onboarding import PROD_TARGET_COMMENT
+
+    _adoptable(
+        tmp_path,
+        duckdb_file,
+        outputs={"prod": _output(duckdb_file), "ci": _output(duckdb_file)},
+    )
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert result["status"] == "ok"
+    command = f"dex config set dbt_prod_target prod --comment '{PROD_TARGET_COMMENT}'"
+    assert result["data"]["prod_target"] == {
+        "status": "proposed",
+        "target": "prod",
+        "command": command,
+    }
+    (missing,) = result["data"]["missing_inputs"]
+    assert (missing["name"], missing["blocking"], missing["command"]) == (
+        "dbt_prod_target",
+        False,
+        command,
+    )
+    assert command in [step["command"] for step in result["data"]["next_steps"]]
+    # Nothing is written without confirmation.
+    assert "dbt_prod_target" not in config(tmp_path)
+    assert PROFILE_ONLY not in json.dumps(result)
+    # The proposal, confirmed, writes the target with its comment.
+    argv = shlex.split(command)[1:]
+    assert main(["--repo-root", str(tmp_path), *argv, "--confirm"]) == 0
+    capsys.readouterr()
+    assert config(tmp_path)["dbt_prod_target"] == "prod"
+    assert "# The dbt target production runs use." in (
+        tmp_path / ".dex/config.yml"
+    ).read_text(encoding="utf-8")
+
+
+def test_several_production_looking_outputs_are_listed_none_chosen(
+    tmp_path, capsys, duckdb_file
+):
+    _adoptable(
+        tmp_path,
+        duckdb_file,
+        outputs={"prod": _output(duckdb_file), "PRD": _output(duckdb_file)},
+    )
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert result["status"] == "ok"
+    prod_target = result["data"]["prod_target"]
+    assert (prod_target["status"], prod_target["candidates"]) == (
+        "unresolved",
+        ["PRD", "prod"],
+    )
+    (missing,) = result["data"]["missing_inputs"]
+    assert missing["blocking"] is False
+    assert missing["choices"] == ["PRD", "prod"]
+    assert "<the production target name>" in missing["command"]
+    assert not [
+        step
+        for step in result["data"]["next_steps"]
+        if "dbt_prod_target" in step["command"]
+    ]
+    assert "dbt_prod_target" not in config(tmp_path)
+    assert PROFILE_ONLY not in json.dumps(result)
+
+
+def test_no_production_looking_output_proposes_nothing(tmp_path, capsys, duckdb_file):
+    _adoptable(tmp_path, duckdb_file, outputs={"ci": _output(duckdb_file)})
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert result["data"]["prod_target"] is None
+    assert result["data"]["missing_inputs"] == []
+
+
+def test_a_set_prod_target_is_not_proposed_again(tmp_path, capsys, duckdb_file):
+    _adoptable(
+        tmp_path,
+        duckdb_file,
+        outputs={"production": _output(duckdb_file), "live": _output(duckdb_file)},
+    )
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(
+        f"connector: duckdb\nduckdb:\n  path: {duckdb_file}\n"
+        "dbt_prod_target: production\n"
+    )
+    code, result = run(tmp_path, capsys, "--no-elementary", "--confirm")
+    assert code == 0, result
+    assert result["data"]["prod_target"] is None
+    assert result["data"]["missing_inputs"] == []
+
+
+def test_a_proposed_prod_target_is_the_one_ask_for_the_allowlist(tmp_path, monkeypatch):
+    """The issue's scenario: profile outputs dev and prod, bigquery.prod unset.
+    The allowlist asks for the proposed dbt_prod_target, not bigquery.prod."""
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.onboarding import (
+        SetupResult,
+        _elementary_allowlist,
+        _prod_target,
+    )
+
+    (tmp_path / "dbt_project.yml").write_text(
+        yaml.safe_dump({"name": "shop", "profile": "shop", "models": ELEMENTARY_MODELS})
+    )
+    output = {"type": "bigquery", "project": "acme", "dataset": "analytics"}
+    (tmp_path / "profiles.yml").write_text(
+        yaml.safe_dump(
+            {
+                "shop": {
+                    "target": "dev",
+                    "outputs": {
+                        "dev": {**output, "dataset": "dbt_dev"},
+                        "prod": output,
+                    },
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(tmp_path))
+    config = DexConfig.model_validate(_bigquery(prod=None))
+    result = SetupResult(connector="bigquery", project_dir=".")
+    _prod_target(config, tmp_path, result)
+    command = result.prod_target["command"]
+    report = {"install": "present"}
+    _elementary_allowlist(config, tmp_path, result, report, planned=False)
+    assert report["allowlist"]["command"] == command
+    (schema_input,) = [
+        row for row in result.missing_inputs if row["name"] == "elementary_schema"
+    ]
+    assert schema_input["command"] == command
+    assert [step["command"] for step in result.next_steps].count(command) == 1
+    assert "bigquery.prod" not in json.dumps(result.next_steps)

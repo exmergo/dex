@@ -333,7 +333,7 @@ def test_rendering_again_adds_nothing():
     assert [g["status"] for g in generated] == ["already_listed"]
 
 
-def test_a_changed_lag_reports_the_old_test_stale_and_keeps_it():
+def test_a_changed_lag_retires_the_old_test_for_the_new_one():
     once = _render(FRESH, True)
     generated: list = []
     notes: list = []
@@ -342,16 +342,19 @@ def test_a_changed_lag_reports_the_old_test_stale_and_keeps_it():
         once, declaration, render_tests=True, generated=generated, notes=notes
     )
 
-    # Nothing generated is ever removed (#1449): the old test stays listed, and
-    # the plan says it no longer matches the declaration.
-    assert len(_tests(twice)) == 2
+    # The old test is exactly Dex's render and the new one is listed, so the
+    # same edit that adds the new lag takes the old one out (#1551).
+    [test] = _tests(twice)
+    assert test[NAME]["arguments"] == {"max_lag_seconds": 172800}
     assert sorted((g["status"], g.get("reason")) for g in generated) == [
         ("added", None),
-        ("stale", "freshness_changed"),
+        ("retired", "freshness_changed"),
     ]
-    [stale] = [g for g in generated if g["status"] == "stale"]
-    assert stale["column"] == "loaded_at"
-    assert any("no longer declares" in note for note in notes)
+    [added] = [g for g in generated if g["status"] == "added"]
+    [retired] = [g for g in generated if g["status"] == "retired"]
+    assert retired["column"] == "loaded_at"
+    assert retired["replaced_by"] == added["claim"]
+    assert any("removes the dex_freshness test" in note for note in notes)
 
 
 def test_a_basis_only_change_keeps_the_listed_test_and_reports_nothing_stale():

@@ -620,6 +620,52 @@ def test_checks_that_do_not_fit_what_the_read_left_are_offered_not_run(
     assert diagnosis["verdict"] == "no_cause"
 
 
+def test_a_test_a_failed_model_skipped_names_the_model_and_its_run(tmp_path: Path):
+    # The test failed at inv-3; at inv-4 the model errored and dbt skipped the
+    # test, so Elementary recorded no result for it.
+    root, warehouse, runs = _project(tmp_path, duplicated=False, unobserved=("inv-4",))
+    at = runs[-1].started + timedelta(minutes=5)
+    (root / "target" / "run_results.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "invocation_id": "inv-4",
+                    "generated_at": at.strftime("%Y-%m-%dT%H:%M:%S.000000Z"),
+                },
+                "results": [
+                    {"unique_id": MODEL, "status": "error", "message": "boom"},
+                    {"unique_id": TEST, "status": "skipped"},
+                ],
+                "args": {"which": "build"},
+            }
+        )
+    )
+    data = _diagnose(root, warehouse)
+    [diagnosis] = data["diagnoses"]
+
+    [parent] = [
+        c for c in diagnosis["not_checked"] if c["kind"] == "parent_build_failed"
+    ]
+    assert parent["status"] == "not_checked"
+    assert parent["reason"] == "skipped_by_failed_parent"
+    assert parent["check"] == "maintain verify"
+    assert parent["finding"] == "node_skipped"
+    assert parent["evidence"]["caused_by"] == "stg_order_items"
+    assert parent["evidence"]["run"]["invocation_id"] == "inv-4"
+    assert "'stg_order_items' failed to build" in parent["detail"]
+    assert "boom" not in json.dumps(data)
+
+
+def test_a_test_whose_model_built_carries_no_parent_candidate(tmp_path: Path):
+    root, warehouse, _ = _project(tmp_path, duplicated=False)
+    data = _diagnose(root, warehouse)
+    [diagnosis] = data["diagnoses"]
+
+    assert not [
+        c for c in diagnosis["not_checked"] if c["kind"] == "parent_build_failed"
+    ]
+
+
 def test_an_incident_that_closed_is_listed_undiagnosed_with_why(tmp_path: Path):
     # inv-2 fails and the two passes after it close the incident.
     root, warehouse, _ = _project(tmp_path, duplicated=True, failing=("inv-2",))

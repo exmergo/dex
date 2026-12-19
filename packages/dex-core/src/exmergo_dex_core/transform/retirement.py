@@ -33,6 +33,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 from ..dbt_project import DbtProjectView, jinja_calls
 from ..errors import PrerequisiteError
 from ..manifest_paths import posix
+from ..node_ids import model_name
 from ..semantic_declarations import Assumption, _Strict
 from .plans import EditKind, EditOp, PlanEdit
 
@@ -728,7 +729,7 @@ def _compile_tree(
     catalog = Catalog(branch, seen, dialect, cache or (lambda: None))
     out: dict[str, _Compiled] = {}
     for label, model in branch.models.items():
-        base = label.rsplit(".v", 1)[0]
+        base = model_name(label)
         if label not in models and base not in models:
             continue
         catalog.resolve(label)
@@ -742,7 +743,7 @@ def _compile_tree(
             ),
         )
     for label, reason in branch.failed.items():
-        base = label.rsplit(".v", 1)[0]
+        base = model_name(label)
         if (label in models or base in models) and base not in out:
             out[base] = _Compiled(
                 None, f"dbt could not compile it: {reason}", set(), "", failed=True
@@ -757,8 +758,8 @@ def _disabled_everywhere(model: str, trees: Mapping[str, Any]) -> bool:
     if not branches:
         return False
     for branch in branches:
-        names = {label.rsplit(".v", 1)[0] for label in branch.disabled}
-        compiled = {label.rsplit(".v", 1)[0] for label in branch.models}
+        names = {model_name(label) for label in branch.disabled}
+        compiled = {model_name(label) for label in branch.models}
         if model not in names or model in compiled:
             return False
     return True
@@ -1026,7 +1027,7 @@ def _column_reads(
             if uid.startswith("model.") and len(uid.split(".")) > 2
         }
         for declared, column in sorted(removed):
-            if label.rsplit(".v", 1)[0] == declared or declared not in parents:
+            if model_name(label) == declared or declared not in parents:
                 continue
             if column not in names:
                 continue

@@ -43,7 +43,9 @@ reviewed what it returns:
 
 - `connect test`, `config get`, `config validate`
 - `explore inventory`, `explore profile`, `explore relationships`, `explore map`,
-  `explore diagram`
+  `explore diagram`, `explore lineage` (manifest identifiers, codes and counts:
+  a population as its shape, never its rule or filter values, and a test by its
+  name and column, never its arguments)
 - `explore query`, including several statements, `--sql-file` and `--across`
 - `explore semantic list` (it reads repository metadata, not the warehouse)
 - `maintain coverage` (it reads a parsed dbt manifest and the configured native semantic layer's files: names and counts, a
@@ -62,6 +64,28 @@ cluster's centroid is one row's values), `explore semantic values` and
 `transform` and `semantic` command, every `maintain` command but `coverage`, `config set` and `config unset`,
 and `demo`. On the library, every `DexEngine` method outside the reviewed set
 raises `ValuesFreeError` with that code.
+
+One library entry observes in the mode: `DexEngine.observe_codes`, which the
+Dagster source observation sensor calls (`references/orchestration.md`). It runs
+`orchestration observe` inside the same reduced scope; each statement still has
+to pass the aggregate-only shape (counts and a sum of seconds after a bound,
+never `MAX`), goes through the firewall and the cost gate, and returns
+`ProbeReading` records of codes, counts and digests.
+
+One library entry diagnoses in the mode: `DexEngine.diagnose_codes`, which the
+Dagster diagnosis sensor calls (`references/orchestration.md`). It runs
+`maintain diagnose` and the incident read inside it, which are admitted for the
+length of that call only, through a scope no CLI path opens and that a thread
+the call did not start is not inside. Its result is a type whose every string
+field is an enum, a code or a manifest identifier (`dex.dagster.diagnosis`),
+and a refusal is an exception carrying a code and no context. Its result
+(`DiagnoseCodesResult`) is reduced by its type and is not a `Result`, so it
+carries no `result_mode` marker: a host asserts the mode on every other result,
+and on this one relies on the type. Every other rule
+of the mode still holds inside the call, keyed off the engine's pinned mode:
+what a profile writes to the cache, what the ledger records, what an error
+says. `maintain diagnose` and `maintain incidents` stay refused on the CLI and
+as `DexEngine.diagnose` and `DexEngine.incidents`.
 
 ## What `profile` keeps and withholds
 
