@@ -201,3 +201,25 @@ def pin_clock(monkeypatch: Any, at: datetime = NOW) -> None:
 
 def schedule_text(root: Path) -> str:
     return (root / SCHEDULE).read_text(encoding="utf-8")
+
+
+def reach_read(
+    monkeypatch: Any, reached: Mapping[str, list[dict[str, Any]]] | None = None
+) -> None:
+    """The plan's load check stood in for by what the Dex component records in
+    its graph file (#1887): each job named in ``reached`` with the other tests
+    its dbt build runs, the derived job with none unless named. Read through
+    the plan's own reader, so a plan priced here reads the reach as read."""
+
+    from exmergo_dex_core.check_cadence import SCHEDULED_CHECKS_JOB
+    from exmergo_dex_core.transform import orchestration_load_check as lc
+
+    jobs = {SCHEDULED_CHECKS_JOB: [], **dict(reached or {})}
+    document = {
+        "scheduled_checks": {
+            "jobs": [{"name": name, "reached": list(r)} for name, r in jobs.items()]
+        }
+    }
+    monkeypatch.setattr(
+        lc, "check_code_location", lambda *a, **k: lc.reach_check(document)
+    )

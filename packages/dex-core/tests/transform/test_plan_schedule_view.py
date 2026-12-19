@@ -16,6 +16,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -27,7 +28,7 @@ from exmergo_dex_core.adapters.base import ObjectMeta
 from exmergo_dex_core.config import DexConfig
 from exmergo_dex_core.envelope import Paradigm
 from exmergo_dex_core.orchestration_probe import (
-    LOADED_AT,
+    ROWS_CURRENT,
     probe_read,
     statement_relations,
 )
@@ -1119,7 +1120,21 @@ def test_a_size_the_connector_cannot_price_is_unknown_and_never_relays_its_words
     assert "own words" not in cost["detail"]
 
 
-def test_a_relation_whose_statement_does_not_build_is_unknown_beside_one_that_does():
+def test_a_relation_whose_statement_does_not_build_is_unknown_beside_one_that_does(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Each part is quoted, so even a table named `from` builds; a statement that
+    # does not build is stood in for by a builder that refuses that one.
+    from exmergo_dex_core import orchestration_probe
+
+    built = orchestration_probe.probe_read
+
+    def refusing(rung: str, relation: str, *args: Any, **kwargs: Any) -> Any:
+        if relation.endswith(".from"):
+            raise ValueError("no statement for this relation")
+        return built(rung, relation, *args, **kwargs)
+
+    monkeypatch.setattr(orchestration_probe, "probe_read", refusing)
     adapter = _Adapter({"d.raw.orders": (10, "table")}, name="postgres")
     report, _ = _price(
         _engine("postgres", prod="analytics"),
@@ -1323,14 +1338,15 @@ def test_each_rung_reads_the_one_relation(connector):
     metadata = probe_read("metadata", relation, "loaded_at", dialect=dialect)
     assert (metadata.statement, metadata.reads) == (None, (relation,))
     scan = probe_read("scan", relation, "loaded_at", dialect=dialect)
+    bound = 1798761600  # 2027-01-01 00:00:00 UTC
     pruned = probe_read(
-        "pruned", relation, "loaded_at", dialect=dialect, since="2027-01-01 00:00:00"
+        "pruned", relation, "loaded_at", dialect=dialect, bounds=(bound, bound)
     )
     for read in (scan, pruned):
         assert read.statement is not None
-        assert LOADED_AT in read.statement
+        assert ROWS_CURRENT in read.statement
         assert statement_relations(read.statement, dialect=dialect) == (relation,)
-    assert "2027-01-01 00:00:00" in pruned.statement
+    assert "2027-01-01" in pruned.statement
     assert "WHERE" not in scan.statement.upper()
 
 
@@ -1502,3 +1518,92 @@ def test_a_payload_written_schedules_unknown_probe_is_pointed_at_where_its_reaso
     (source,) = report["probe_cost"]["sources"]
     assert source["reason"] == "rung_cost_unknown"
     assert any("probe_cost.sources[].reason" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("# docs", "proj.raw.old"),
+        ("identifier: new", "proj.raw.new"),
+        ("schema: staging", "proj.staging.old"),
+        ("database: other", "other.raw.old"),
+        ("identifier: '{{ var(\"table\") }}'", None),
+        ("remove", "proj.raw.orders"),
+    ],
+)
+def test_probe_prices_the_planned_source(change, expected):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.orchestration_schedule_plan import _sources
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    path = "models/sources.yml"
+    before = (
+        SOURCES.replace("database: dev", "database: proj") + "        identifier: old\n"
+    )
+    if change == "remove":
+        after = before.replace("        identifier: old\n", "")
+    elif change.startswith("#"):
+        after = before + change
+    else:
+        key = change.split(":")[0]
+        old = {"schema": "raw", "database": "proj", "identifier": "old"}[key]
+        after = before.replace(f"{key}: {old}", change)
+    edit = PlanEdit(
+        path=path, kind=EditKind.SCHEMA_YML, op=EditOp.UPSERT, new_content=after
+    )
+    project = SimpleNamespace(files={path: SimpleNamespace(content=before)})
+    manifest = {
+        "sources": {
+            "source.p.shop.orders": {
+                "name": "orders",
+                "source_name": "shop",
+                "relation_name": "proj.raw.old",
+            }
+        }
+    }
+    sources = _sources({path: after}, manifest, project, [edit])
+    g = od.ProjectGraph(
+        models={"m": od.ModelNode(name="m", declared=(deadline(),))},
+        sources=sources,
+        children={"shop.orders": frozenset({"m"})},
+    )
+
+    def catalog(source):
+        assert source.relation == expected
+        if source.relation == "proj.raw.old":
+            return od.PartitionReading(
+                status="read", partition_kind="column", partitioned_on="loaded_at"
+            )
+        return od.PartitionReading(status="missing")
+
+    derivation = od.derive(g, settings(partition_metadata=True), catalog)
+    assert ("rung: pruned" in derivation.text()) == (expected == "proj.raw.old")
+    engine = _engine(
+        prod="analytics",
+        project="proj",
+        datasets=["proj.raw", "proj.staging", "other.raw"],
+    )
+    adapter = _Adapter(
+        {
+            "proj.raw.old": (100, "table"),
+            "proj.raw.new": (500, "table"),
+            "proj.raw.orders": (200, "table"),
+            "other.raw.old": (300, "table"),
+            "proj.staging.old": (400, "table"),
+        }
+    )
+    engine._adapter = lambda _: adapter
+    report = {"entries": [{"source": "shop.orders"}]}
+    # A hand-kept scan is priced even where the derivation would prune.
+    text = derivation.text().replace("rung: pruned", "rung: scan")
+    view.complete(engine, report, g, derivation, text, path=SCHEDULE, now=NOW)
+    cost = report["entries"][0]["cost"]
+    assert adapter.asked == ([expected] if expected else [])
+    day = report["probe_cost"]["per_day"]
+    if expected:
+        assert cost["relation"] == expected
+        assert expected in cost["statement"].replace("`", "")
+        assert day["estimate"] == adapter.sizes[expected][0] * day["ticks"]
+    else:
+        assert cost["reason"] == "placement_changed"
+        assert not day["complete"] and day["estimate"] is None

@@ -39,7 +39,7 @@ from .fixture import (
     OrchestrationFixture,
     requires_orchestration,
 )
-from .harness import FixtureLoadError, load_definitions
+from .harness import FixtureLoadError, load_definitions, on_cron_reading
 
 pytestmark = requires_orchestration
 
@@ -158,9 +158,16 @@ def test_the_clean_schedule_loads_and_each_asset_carries_its_condition(loaded):
     assert specs["stg_orders"].automation_condition == (
         _applied("0 5 * * *").ignore(ignore)
     )
+    # Its source is observed, so it is read against the model's last build.
     assert specs["stg_shipments"].automation_condition == (
-        _applied("0 5 * * *").ignore(ignore)
-    )
+        on_cron_reading(
+            "0 5 * * *",
+            ROME,
+            "stg_shipments",
+            source="shop/shipments",
+            deadline="0 7 * * *",
+        )
+    ).ignore(ignore)
     assert specs[CHILD_MODEL].automation_condition == (
         _applied("30 6 * * *").ignore(ignore)
     )
@@ -207,16 +214,18 @@ def test_freshness_with_a_tz_of_its_own_refuses_naming_the_model(built, tmp_path
 
 
 def test_without_it_the_condition_and_the_policy_carry_the_entrys_zone(loaded):
-    import dagster as dg
 
     _, definitions = loaded("scheduled")
     spec = _specs(definitions)["stg_shipments"]
     assert spec.automation_condition == (
-        (
-            dg.AutomationCondition.on_cron("0 5 * * *", cron_timezone=ROME)
-            & dg.AutomationCondition.all_deps_blocking_checks_passed()
-        ).ignore(_unobserved_selection())
-    )
+        on_cron_reading(
+            "0 5 * * *",
+            ROME,
+            "stg_shipments",
+            source="shop/shipments",
+            deadline="0 7 * * *",
+        )
+    ).ignore(_unobserved_selection())
     policy = spec.freshness_policy
     assert type(policy).__name__ == "CronFreshnessPolicy"
     assert policy.timezone == ROME
@@ -241,11 +250,10 @@ def test_an_on_cron_entry_is_exactly_its_condition_when_every_source_is_observed
         ),
     )
     specs = _specs(load_definitions(fixture))
-    # Nothing is left unobserved, so nothing is ignored: the condition is
-    # exactly the entry's cron in its zone, stopped by a failed blocking check.
+    # Nothing is left unobserved, so nothing is ignored beside the source the
+    # model reads: the entry's cron in its zone, stopped by a failed check.
     assert specs["stg_orders"].automation_condition == (
-        dg.AutomationCondition.on_cron("0 5 * * *", cron_timezone=ROME)
-        & dg.AutomationCondition.all_deps_blocking_checks_passed()
+        on_cron_reading("0 5 * * *", ROME, "stg_orders", source="shop/orders")
     )
     assert specs["stg_order_items"].automation_condition == (
         dg.AutomationCondition.any_downstream_conditions()
@@ -526,12 +534,34 @@ def test_dexs_own_build_loads_the_dev_target_in_dev_build(built):
     assert load_mode() == DEPLOYMENT
 
 
-def test_dev_build_refuses_any_target_but_the_dev_one(built):
+def test_dev_build_sets_the_dev_target_whatever_defs_yaml_names(
+    built, tmp_path, monkeypatch
+):
+    # #1726: the deployment's target in defs.yaml is replaced, for the
+    # dev_build load only, by Dex's dev target, which the guard then checks.
     from exmergo_dex_core.dagster.component import _dev_build_load
 
     with _dev_build_load():
-        refused = _refusal(built("scheduled"))
+        definitions = load_definitions(_copy(built("scheduled"), tmp_path))
+    assert _dbt_targets_of_a_run(definitions, monkeypatch) == ["dev"]
+
+
+def test_dev_build_refuses_a_target_the_guard_refuses(built, tmp_path):
+    from exmergo_dex_core.dagster.component import DevBuild, _dev_build_load
+
+    fixture = built("scheduled")
+    request = DevBuild(
+        target="prod",
+        target_path=tmp_path,
+        profiles_dir=fixture.dbt_dir,
+        project_dir=fixture.dbt_dir,
+        dbt_executable="dbt",
+        environ={},
+    )
+    with _dev_build_load(request):
+        refused = _refusal(fixture)
     assert "a dev_build load runs on the dev target" in refused
+    assert "looks like production" in refused
 
 
 @pytest.mark.parametrize(

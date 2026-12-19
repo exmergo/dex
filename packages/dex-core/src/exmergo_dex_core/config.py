@@ -786,18 +786,19 @@ class MotherDuckTarget(BaseModel):
     ``database`` is one database, or a share attached to the workspace under
     an alias, spelled as a plain identifier: nothing here can add a connection
     option. ``schemas`` is the source allowlist inside it. ``dev`` is the
-    schema dbt builds into inside the local mirror, never on MotherDuck.
+    schema dbt builds into on MotherDuck (#1816).
     ``instance`` is the size of the instance Dex's token runs on (the
     read-scaling size for a read-scaling token), declared because a
     read-scaling token cannot discover it; it decides how a command is priced.
     ``read_from`` is where ``explore`` and ``maintain`` read: ``live`` (the
     default) is MotherDuck, priced; ``mirror`` is the local copy, free and as
-    old as its last refresh. dbt runs on the mirror under either.
+    old as its last refresh. dbt builds on MotherDuck under either, and a read
+    of the dev schema (``--target dev``) is always live.
     """
 
     database: str
     schemas: list[str] = Field(default_factory=list)
-    #: The schema dbt builds into inside the local mirror (#1793).
+    #: The schema dbt builds into on MotherDuck (#1816).
     dev: str | None = "dbt_dev"
     #: Where the project's models build in production on MotherDuck (#1462).
     #: Catalog metadata only, never rows, never a build.
@@ -1358,10 +1359,15 @@ class OrchestrationConfig(BaseModel):
     ``lag_margin`` is the room a capture lag's cadence leaves for a run's
     delay: the largest gap between its ticks plus the margin is at most the
     lag (#1723), under a day as the lead is.
-    ``scheduled_checks_cron`` runs the checks tagged to run on a schedule rather
-    than on every build. ``instance`` is the orchestrator's API and the variable
-    its token is read from. ``observation`` is how often an observed source is
-    probed.
+    ``scheduled_checks_cron`` is the cron of the ``dex_scheduled_checks`` job
+    ``transform plan`` derives into ``dex_schedule.yml`` (#1725), in
+    ``default_schedule``'s zone: the job runs the ``dex_scheduled`` tests and the
+    monitors every materialization leaves out. ``instance`` is the
+    orchestrator's API and the variable its token is read from.
+    ``observation`` is how often an observed source is probed.
+    ``source_keys`` maps a dbt source (``shop.orders``) to the Dagster asset
+    key of what loads it (``fivetran/shop/orders``), so lineage runs from the
+    ingestion asset into the dbt assets (#1747).
 
     The block holds no store. What dex runs inside an orchestrator run (its
     checks and probes, which go through the cost gate) spends through the
@@ -1391,6 +1397,14 @@ class OrchestrationConfig(BaseModel):
     observation: OrchestrationObservation = Field(
         default_factory=OrchestrationObservation
     )
+    source_keys: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+
+    @field_validator("source_keys", mode="before")
+    @classmethod
+    def _check_source_keys(cls, value: Any) -> dict[str, tuple[str, ...]]:
+        from .orchestration_source_keys import parse_mapping
+
+        return parse_mapping(value)
 
     @field_validator("vendor", mode="before")
     @classmethod

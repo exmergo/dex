@@ -24,6 +24,8 @@ an ``orchestration_yml`` edit (:mod:`.transform.orchestration_schedule_plan`).
 - a source with ``loaded_at_field``: ``observation``, with a ``probe``.
 - a source without one: no entry, and a note naming the cron its nearest
   consumer runs on.
+- ``partitions`` on an incremental model (#1738): carried onto its entry as
+  declared, whatever its trigger; the component builds it partitioned.
 
 **Deadlines.** The trigger keeps the deadline's minute and takes its days
 shifted when the lead crosses midnight (a 01:00 weekday deadline with a 2h lead
@@ -145,6 +147,9 @@ class Declared:
     #: is every day.
     days: tuple[str, ...] | None = None
     lag_seconds: int | None = None
+    #: The deadline's own lead (#1734), where it declares one; else the
+    #: project's ``deadline_lead``.
+    lead_seconds: int | None = None
 
     @property
     def field(self) -> str:
@@ -169,6 +174,9 @@ class ModelNode:
 
     name: str
     declared: tuple[Declared, ...] = ()
+    #: The declared ``partitions`` (#1738), its keys in the file's order
+    #: (``grain``, ``start``, ``column``), or ``None``.
+    partitions: tuple[tuple[str, str], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +187,7 @@ class SourceNode:
     name: str
     loaded_at_field: str | None = None
     relation: str | None = None
+    placement_unresolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,6 +245,7 @@ class Entry:
     cron: str | None = None
     tz: str | None = None
     freshness: tuple[tuple[str, str], ...] | None = None
+    partitions: tuple[tuple[str, str], ...] | None = None
     probe: tuple[tuple[str, str], ...] | None = None
     evidence: tuple[tuple[str, str], ...] = ()
     not_carried: tuple[str, ...] = ()
@@ -259,6 +269,8 @@ class Entry:
         if self.freshness is not None:
             out.append("  freshness:")
             out.extend(f"    {key}: {_scalar(value)}" for key, value in self.freshness)
+        if self.partitions is not None:
+            out.append(f"  partitions: {_flow(self.partitions)}")
         if self.probe is not None:
             out.append(f"  probe: {_flow(self.probe)}")
         if self.evidence:
@@ -278,6 +290,8 @@ class Entry:
             out["tz"] = self.tz
         if self.freshness is not None:
             out["freshness"] = dict(self.freshness)
+        if self.partitions is not None:
+            out["partitions"] = dict(self.partitions)
         if self.probe is not None:
             out["probe"] = dict(self.probe)
         out["evidence"] = dict(self.evidence)
@@ -595,6 +609,7 @@ def derive(
                 row["warnings"].extend(
                     _faster(name, plan, dropped[name], settings, entry.trigger)
                 )
+        entry.partitions = graph.models[name].partitions
         derivation.entries.append(entry)
         derivation.rows[entry.identity] = row
 
@@ -783,7 +798,12 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
     hour, minute = declared.deadline
     # A cron ticks on the minute: a lead with seconds is taken to the next
     # whole minute, so the trigger is never later than the lead says.
-    lead = math.ceil(settings.lead_seconds / 60) * 60
+    declared_lead = (
+        declared.lead_seconds
+        if declared.lead_seconds is not None
+        else settings.lead_seconds
+    )
+    lead = math.ceil(declared_lead / 60) * 60
     deadline_minutes = hour * 60 + minute
     trigger_minutes = deadline_minutes - lead // 60
     day_shift = math.floor(trigger_minutes / 1440)
@@ -847,9 +867,14 @@ def _deadline(name: str, declared: Declared, settings: Settings) -> _Plan:
                 f"{repeated[which].isoformat()}, when the clocks go back; Dagster "
                 "ticks once, at the second"
             )
-    if lead != settings.lead_seconds:
+    if declared.lead_seconds is not None:
         notes.append(
-            f"deadline_lead {normalized_lag(settings.lead_seconds)} is taken to the "
+            f"model {name}: the deadline declares its own lead, "
+            f"{normalized_lag(declared_lead)}, in place of orchestration.deadline_lead"
+        )
+    if lead != declared_lead:
+        notes.append(
+            f"deadline_lead {normalized_lag(declared_lead)} is taken to the "
             f"whole minute, {normalized_lag(lead)}, since a cron ticks on the minute"
         )
     interval = _smallest_interval(days)

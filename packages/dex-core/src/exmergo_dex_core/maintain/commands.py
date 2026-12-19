@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -56,10 +57,12 @@ from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
 from . import foreign_keys as fk_mod
+from . import orchestration_contract
 from . import package_relations as package_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
 from . import verify as verify_mod
+from .coverage_schedule import schedule_not_read
 from .results import (
     CoverageResult,
     DriftResult,
@@ -606,55 +609,6 @@ def _check_pinned_profiles(
     return check
 
 
-def _without_mirror_dev(engine: DexEngine, cache: Any) -> tuple[Any, int]:
-    """The cache without what dbt built into a MotherDuck mirror's dev schema
-    (#822), and how many relations that held back.
-
-    Under ``connector: motherduck`` a live read and a mirror-served one share
-    one cache, and ``--target dev`` profiles the models dbt built in the
-    mirror. Those exist nowhere on MotherDuck, so a baseline that pinned them
-    would have the next live ``maintain check`` report each as a dropped table.
-    A dev schema the source allowlist names is a source like any other.
-    """
-
-    target = getattr(engine.config, "motherduck", None)
-    if target is None or not target.dev:
-        return cache, 0
-    live = (engine.connector or engine.config.connector) == "motherduck"
-    if not live and getattr(engine, "_mirror_of", None) is None:
-        return cache, 0
-    dev = target.dev.lower()
-    sources = {schema.lower() for schema in target.schemas}
-    if dev in sources:
-        return cache, 0
-
-    def built(identifier: str) -> bool:
-        parts = identifier.lower().split(".")
-        if len(parts) < 2:
-            return False
-        schema = parts[-2]
-        if schema in sources:
-            return False
-        return schema == dev or schema.startswith(dev + "_")
-
-    dropped = {d.identifier for d in cache.datasets if built(d.identifier)}
-    if not dropped:
-        return cache, 0
-    return (
-        cache.model_copy(
-            update={
-                "datasets": [d for d in cache.datasets if d.identifier not in dropped],
-                "relationships": [
-                    r
-                    for r in cache.relationships
-                    if r.from_dataset not in dropped and r.to_dataset not in dropped
-                ],
-            }
-        ),
-        len(dropped),
-    )
-
-
 def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
@@ -703,14 +657,6 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             usable = False
 
         if usable and cache is not None:
-            cache, held_back = _without_mirror_dev(engine, cache)
-            if held_back:
-                warnings.append(
-                    f"{held_back} relation(s) dbt built into the local mirror's "
-                    "dev schema were left out of the baseline: they are this "
-                    "project's own models, not source tables, and they are not "
-                    "on MotherDuck"
-                )
             warehouse = snapshot_mod.warehouse_from_cache(cache)
             connector = cache.provenance.connector or requested
             warehouse_from = "cache"
@@ -751,6 +697,11 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         cache_updated_at=cache_updated_at,
         transform_layer=transform_layer,
         semantic_layer=semantic_layer,
+        orchestration_layer=(
+            snapshot_mod.orchestration_layer(config, engine.repo_root)
+            if engine.repo_root is not None
+            else None
+        ),
     )
     # Said at the moment of pinning, not only at detection: this is the command a
     # host wires to "accept current state", and a thin or aging cache makes that
@@ -1195,11 +1146,29 @@ def _dev_relations(model_relations: Mapping[str, str], project_dir: Any) -> list
     return relations
 
 
+#: The finding classes a caller may select with ``classes`` (#1728). ``grain``
+#: there is the declared grain, counted with the declared facts.
+SELECTABLE_CLASSES = frozenset(
+    {
+        "no_relation",
+        "column_contract",
+        "row_population",
+        "join_contract",
+        "grain",
+        *facts_mod.CLASSES,
+    }
+)
+
+
 def verify(
     engine: DexEngine,
     objects: list[str] | None = None,
     *,
     target: str | None = None,
+    classes: frozenset[str] | None = None,
+    evidence: dict[str, Any] | None = None,
+    decline_paid: bool = False,
+    classes_by_model: Mapping[str, frozenset[str]] | None = None,
 ) -> VerifyResult:
     """Is the project correct right now, with no baseline required (#224).
 
@@ -1250,10 +1219,31 @@ def verify(
     ``target`` is dev-target only (#715): passing ``target='dev'`` reads the dev
     namespace for the length of the command, judging models built into dev
     without editing the source allowlist. Prod-looking targets are refused.
+
+    ``classes``, ``evidence`` and ``decline_paid`` are for a library caller
+    holding one claim per check (the Dagster asset checks, #1728), never the
+    CLI. ``classes`` runs only the named classes (:data:`SELECTABLE_CLASSES`),
+    skipping the compile check and build status, since that caller reads a
+    manifest a dbt run just wrote; the rest are named in ``suppressed`` as
+    ``not_selected``. ``evidence`` is filled with what each selected class
+    measured, so a claim with no finding is a pass only where it was measured.
+    ``decline_paid`` declines every count that would be paid for, as an offer
+    nobody takes, so only free counts are read. ``classes_by_model`` narrows
+    the declared facts each model is measured for (lowered labels), so a
+    batch of claims prices only the statements its claims need.
     """
 
     from pathlib import Path
 
+    if classes is not None:
+        unknown = set(classes) - SELECTABLE_CLASSES
+        if unknown:
+            raise ValueError(f"unknown verify classes: {sorted(unknown)}")
+
+    def selected(name: str) -> bool:
+        return classes is None or name in classes
+
+    found: dict[str, Any] = evidence if evidence is not None else {}
     reads_dev_target = False
     effective_target = target
     if target is not None:
@@ -1283,6 +1273,7 @@ def verify(
                 "join_contract": reason,
                 **dict.fromkeys(facts_mod.CLASSES, reason),
                 "compile": reason,
+                **dict.fromkeys(orchestration_contract.CLASSES, reason),
             },
             warnings=[f"maintain verify could not read the project format: {reason}"],
             target=effective_target,
@@ -1329,7 +1320,11 @@ def verify(
             f"format seam; dbt target-dependent checks were suppressed: "
             f"{artifact_reason}"
         )
-    if project_dir is not None:
+    if project_dir is not None and classes is not None:
+        manifest_target = verify_mod.read_manifest_target(project_dir)
+        for finding_class in ("compile", "build_status"):
+            suppressed[finding_class] = "not_selected"
+    elif project_dir is not None:
         manifest_target = verify_mod.read_manifest_target(project_dir)
         compile_finding, compile_notes = verify_mod.compile_check(project_dir)
         if compile_finding is not None:
@@ -1345,6 +1340,7 @@ def verify(
                     "grain": reason,
                     "join_contract": reason,
                     **dict.fromkeys(facts_mod.CLASSES, reason),
+                    **dict.fromkeys(orchestration_contract.CLASSES, reason),
                 },
                 warnings=[
                     "build-status, no-relation, row-population, column-contract, "
@@ -1479,15 +1475,23 @@ def verify(
                     )
                 ) or None
 
-            relation_findings, relation_notes = verify_mod.missing_relation_findings(
-                model_relations,
-                [o.identifier for o in live],
-                already,
-                dev_scope=dev_scope,
-                judged_namespace=judged_namespace,
-                manifest_target=manifest_target,
-                reads_dev_target=reads_dev_target,
+            found["live"] = [o.identifier for o in live]
+            found["model_relations"] = dict(model_relations)
+            relation_findings, relation_notes = (
+                verify_mod.missing_relation_findings(
+                    model_relations,
+                    [o.identifier for o in live],
+                    already,
+                    dev_scope=dev_scope,
+                    judged_namespace=judged_namespace,
+                    manifest_target=manifest_target,
+                    reads_dev_target=reads_dev_target,
+                )
+                if selected("no_relation")
+                else ([], [])
             )
+            if not selected("no_relation"):
+                suppressed["no_relation"] = "not_selected"
             findings.extend(relation_findings)
             notes.extend(relation_notes)
             if (
@@ -1524,16 +1528,23 @@ def verify(
                 if project_dir is not None
                 else set()
             )
-            grain_findings, grain_warnings, grain_reason = _grain_contract(
-                adapter,
-                definitions,
-                model_relations,
-                live,
-                scope=wanted,
-                counted_elsewhere={m.model for m in facts_plan if m.grain},
-                proven=proven_grains,
-                records=grain_coverage,
-                spine_or_generated=spine_or_generated,
+            # A caller selecting classes takes the declared grain alone, counted
+            # with the declared facts; the grain axis's other sources (a test,
+            # an entity, the naming guess) are not claims it holds.
+            grain_findings, grain_warnings, grain_reason = (
+                _grain_contract(
+                    adapter,
+                    definitions,
+                    model_relations,
+                    live,
+                    scope=wanted,
+                    counted_elsewhere={m.model for m in facts_plan if m.grain},
+                    proven=proven_grains,
+                    records=grain_coverage,
+                    spine_or_generated=spine_or_generated,
+                )
+                if classes is None
+                else ([], [], None)
             )
             findings.extend(grain_findings)
             warnings.extend(grain_warnings)
@@ -1572,67 +1583,108 @@ def verify(
                     fk_offer = keys.offer
 
             if project_dir is not None:
-                column_findings, column_warnings, column_reason = _column_contract(
-                    project_dir, adapter, model_relations, live, scope=wanted
-                )
-                findings.extend(column_findings)
-                warnings.extend(column_warnings)
-                if column_reason is not None:
-                    suppressed["column_contract"] = column_reason
+                if selected("column_contract"):
+                    column_findings, column_warnings, column_reason = _column_contract(
+                        project_dir,
+                        adapter,
+                        model_relations,
+                        live,
+                        scope=wanted,
+                        evidence=found,
+                    )
+                    findings.extend(column_findings)
+                    warnings.extend(column_warnings)
+                    if column_reason is not None:
+                        suppressed["column_contract"] = column_reason
+                else:
+                    suppressed["column_contract"] = "not_selected"
 
+                facts_selected = classes is None or bool(
+                    set(classes) & {"grain", *facts_mod.CLASSES}
+                )
+                if not facts_selected:
+                    facts_plan = []
+                elif classes is not None:
+                    facts_plan = [
+                        _only_selected(
+                            m,
+                            (classes_by_model or {}).get(m.model.lower(), classes),
+                        )
+                        for m in facts_plan
+                    ]
                 prepared = facts_mod.prepare(
                     adapter,
                     facts_plan,
                     [o.identifier for o in live],
-                    check_grain=True,
+                    check_grain=selected("grain"),
                     tested_grain=True,
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                 )
                 row_ask, join_ask, facts_ask, _fk_ask = _combined_scan_handshake(
                     adapter,
-                    lambda: verify_mod.join_contract_cost(
+                    (
+                        lambda: verify_mod.join_contract_cost(
+                            project_dir,
+                            adapter,
+                            model_relations,
+                            [o.identifier for o in live],
+                            scope=wanted,
+                        )
+                    )
+                    if selected("join_contract")
+                    else (lambda: (0.0, 0)),
+                    lambda: facts_mod.cost(adapter, prepared),
+                )
+                if decline_paid and engine.paradigm not in (
+                    None,
+                    env.Paradigm.FREE_LOCAL,
+                ):
+                    # An offer nobody takes: every count that would be paid
+                    # for is deferred, and only the free ones are read. A
+                    # connector that bills nothing has nothing to decline.
+                    row_ask = join_ask = facts_ask = _declined
+                if selected("row_population"):
+                    row_findings, row_warnings, row_notes, row_reason, offer = (
+                        _row_population(
+                            engine,
+                            adapter,
+                            project_dir,
+                            live,
+                            scope=wanted,
+                            handshake=row_ask,
+                            evidence=found,
+                        )
+                    )
+                    findings.extend(row_findings)
+                    notes.extend(row_notes)
+                    warnings.extend(row_warnings)
+                    if row_reason is not None:
+                        suppressed["row_population"] = row_reason
+                else:
+                    suppressed["row_population"] = "not_selected"
+                join_offer = None
+                if selected("join_contract"):
+                    join = _join_contract(
+                        engine,
                         project_dir,
                         adapter,
                         model_relations,
-                        [o.identifier for o in live],
-                        scope=wanted,
-                    ),
-                    lambda: facts_mod.cost(adapter, prepared),
-                )
-                row_findings, row_warnings, row_notes, row_reason, offer = (
-                    _row_population(
-                        engine,
-                        adapter,
-                        project_dir,
                         live,
                         scope=wanted,
-                        handshake=row_ask,
+                        handshake=join_ask,
                     )
-                )
-                findings.extend(row_findings)
-                notes.extend(row_notes)
-                warnings.extend(row_warnings)
-                if row_reason is not None:
-                    suppressed["row_population"] = row_reason
-                join = _join_contract(
-                    engine,
-                    project_dir,
-                    adapter,
-                    model_relations,
-                    live,
-                    scope=wanted,
-                    handshake=join_ask,
-                )
-                findings.extend(join.findings)
-                warnings.extend(join.notes)
-                join_coverage = join.records
-                join_offer = join.offer
-                if not join.records:
-                    suppressed["join_contract"] = (
-                        join.notes[0]
-                        if join.notes
-                        else "no model in scope writes an equality join"
-                    )
+                    findings.extend(join.findings)
+                    warnings.extend(join.notes)
+                    join_coverage = join.records
+                    join_offer = join.offer
+                    if not join.records:
+                        suppressed["join_contract"] = (
+                            join.notes[0]
+                            if join.notes
+                            else "no model in scope writes an equality join"
+                        )
+                else:
+                    suppressed["join_contract"] = "not_selected"
                 facts = facts_mod.findings(
                     adapter,
                     prepared,
@@ -1641,6 +1693,8 @@ def verify(
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                     min_rows=engine.config.maintain.grain_min_rows,
                 )
+                found["facts_measured"] = set(facts.measured)
+                found["facts_empty"] = set(facts.empty)
                 findings.extend(facts.findings)
                 warnings.extend(facts_plan_notes + facts.notes)
                 parent_population = facts.parent_coverage
@@ -1655,7 +1709,11 @@ def verify(
                 # No manifest is the more specific reason than "nothing declared".
                 for finding_class, reason in facts.suppressed.items():
                     suppressed[finding_class] = (
-                        facts_plan_notes[0] if facts_plan_notes else reason
+                        "not_selected"
+                        if classes is not None and finding_class not in classes
+                        else facts_plan_notes[0]
+                        if facts_plan_notes
+                        else reason
                     )
                 # Every axis asks through the same shared cache, so a non-None
                 # offer from any names them all; take whichever answered.
@@ -1671,6 +1729,22 @@ def verify(
         grain_coverage = _complete_grain_coverage(
             definitions, grain_coverage, scope=wanted
         )
+    # Whether the project runs when it says (#1737): the schedule against the
+    # graph and declarations, and the code location's load, which a sweep of
+    # chosen models or classes does not run.
+    if classes is not None:
+        suppressed.update(dict.fromkeys(orchestration_contract.CLASSES, "not_selected"))
+    else:
+        contract = orchestration_contract.check(engine, load=not wanted)
+        findings.extend(
+            f
+            for f in contract.findings
+            if not wanted
+            or f.code == "orchestration_unloadable"
+            or (f.identifier or "").lower() in wanted
+        )
+        suppressed.update(contract.suppressed)
+        warnings.extend(contract.warnings)
     result = VerifyResult(
         findings=drift_mod.rank_findings(findings),
         suppressed=suppressed,
@@ -1697,7 +1771,45 @@ def verify(
     return result if adapter is None else command_args.stamp_spend(result, adapter)
 
 
-def _column_contract(project_dir, adapter, model_relations, live, *, scope=None):
+def _only_selected(model: Any, chosen: frozenset[str]) -> Any:
+    """``model`` with each declared-fact class not in ``chosen`` emptied. A
+    parent population keeps the population filters, since they decide which
+    parent keys are eligible, even where no filter claim was chosen (#1728)."""
+
+    unselected: dict[str, Any] = {
+        attribute: empty
+        for finding_class, attribute, empty in _FACT_FIELDS
+        if finding_class not in chosen
+        and not (finding_class == "population" and "parent_population" in chosen)
+    }
+    return replace(model, **unselected)
+
+
+def _declined(_estimate: float, _count: int) -> object:
+    """A handshake that declines: every paid count it is asked about is
+    deferred behind an offer nobody takes (#1728)."""
+
+    return _DECLINED
+
+
+#: The offer :func:`_declined` returns; never shown, never confirmed.
+_DECLINED = object()
+
+#: Each declared-fact class a :class:`~.declared_facts.DeclaredModel` carries,
+#: its attribute, and what leaves the class unselected (#1728).
+_FACT_FIELDS = (
+    ("unit", "units", ()),
+    ("additivity", "additive", ()),
+    ("population", "filters", ()),
+    ("parent_population", "parent", None),
+    ("temporal", "history", None),
+    ("freshness", "freshness", ()),
+)
+
+
+def _column_contract(
+    project_dir, adapter, model_relations, live, *, scope=None, evidence=None
+):
     """The column-contract half of `maintain verify`, end to end (#230).
 
     No cost decision in it at all, unlike row population beside it: both
@@ -1723,7 +1835,7 @@ def _column_contract(project_dir, adapter, model_relations, live, *, scope=None)
         )
         return [], plan_notes, reason
 
-    findings, finding_notes = verify_mod.column_contract_findings(
+    check = verify_mod.column_contract_check(
         adapter,
         declared_by_model,
         model_relations,
@@ -1731,7 +1843,10 @@ def _column_contract(project_dir, adapter, model_relations, live, *, scope=None)
         undeclared,
         package_entries=getattr(plan, "package_entries", None),
     )
-    return findings, plan_notes + finding_notes, None
+    if evidence is not None:
+        evidence["columns_checked"] = set(check.checked)
+        evidence["columns_unchecked"] = dict(check.unchecked)
+    return check.findings, plan_notes + check.notes, None
 
 
 def _grain_contract(
@@ -1888,6 +2003,7 @@ def _row_population(
     *,
     scope: set[str] | None = None,
     handshake=None,
+    evidence: dict[str, Any] | None = None,
 ):
     """The row-loss and fanout half of `maintain verify`, end to end.
 
@@ -1908,9 +2024,12 @@ def _row_population(
     except DialectDependencyError as exc:
         return [], [], [], str(exc), None
 
+    skipped: dict[str, str] = {}
     checks, plan_notes, informational = verify_mod.row_population_plan(
-        project_dir, adapter.dialect, scope=scope
+        project_dir, adapter.dialect, scope=scope, skipped=skipped
     )
+    if evidence is not None:
+        evidence["rows_skipped"] = dict(skipped)
     warning_notes = [note for note in plan_notes if note not in informational]
     if not checks:
         # The plan's own first note is the reason where it has one (no compiled
@@ -1938,6 +2057,10 @@ def _row_population(
         measured.absent,
         measured.deferred,
     )
+    if evidence is not None:
+        evidence["rows_status"] = verify_mod.row_population_status(
+            checks, measured.counts, measured.absent, measured.deferred
+        )
     warnings = warning_notes + measured.notes + finding_notes
     return findings, warnings, informational, None, measured.offer
 
@@ -2020,6 +2143,7 @@ def coverage(
         return CoverageResult(
             suppressed={"inventory": reason},
             warnings=[f"maintain coverage could not read the project: {reason}"],
+            schedule=schedule_not_read(reason),
         )
     try:
         project_dir = Path(engine.project_dir())
@@ -2028,6 +2152,7 @@ def coverage(
         return CoverageResult(
             suppressed={"inventory": reason},
             warnings=[f"maintain coverage could not read the project: {reason}"],
+            schedule=schedule_not_read(reason),
         )
 
     warnings: list[str] = []
@@ -2063,6 +2188,7 @@ def coverage(
                     "maintain coverage reported no inventory: the project does "
                     "not compile, so its manifest cannot be trusted"
                 ],
+                schedule=schedule_not_read(reason),
             )
         if parsed["available"]:
             manifest = parsed.get("manifest")
@@ -2087,6 +2213,7 @@ def coverage(
             return CoverageResult(
                 suppressed={"inventory": reason},
                 warnings=[f"maintain coverage reported no inventory: {reason}"],
+                schedule=schedule_not_read(reason),
             )
         manifest = loaded
         generated = (manifest.get("metadata") or {}).get("generated_at")
@@ -2216,10 +2343,25 @@ def coverage(
     notes.extend(native_notes)
     elided = dict(inventory.elided)
     elided["declared_facts"] = declared["elided"]
+    # Which models the schedule reaches (#1755): the repository alone.
+    from .coverage_schedule import schedule_section
+
+    schedule, scheduled, schedule_elided, schedule_notes = schedule_section(
+        engine,
+        (label for label, _name, _tested in inventory.models.values()),
+        scoped=selector is not None,
+        full=full,
+    )
+    summary = inventory.summary
+    if scheduled is not None and summary is not None:
+        summary = {**summary, "models": {**summary["models"], "scheduled": scheduled}}
+    elided["schedule"] = schedule_elided
+    notes.extend(schedule_notes)
     return CoverageResult(
-        summary=inventory.summary,
+        summary=summary,
         scope=inventory.scope,
         sections=inventory.sections,
+        schedule=schedule,
         declarations={
             "summary": declared["summary"],
             "facts": declared["facts"],
@@ -2578,6 +2720,13 @@ def check(
             ],
         )
 
+    # The orchestration layer (#1736): free, so on both paths.
+    from .orchestration_drift import orchestration_drift
+
+    orchestration = orchestration_drift(engine, snap)
+    if orchestration is not None:
+        warnings.extend(orchestration.warnings)
+
     # Identical warnings on both paths: what bounds the settled answer bounds the
     # free one too, and the unconfirmed call is the one a session opens with.
     warnings = warnings + _baseline_warnings(
@@ -2592,6 +2741,8 @@ def check(
         }
         if project_available:
             by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+        if orchestration is not None:
+            by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
         axis_results = _record_axes(
             store,
             snap,
@@ -2632,6 +2783,8 @@ def check(
     }
     if project_available:
         by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
+    if orchestration is not None:
+        by_axis["orchestration"] = drift_mod.rank_findings(orchestration.findings)
     axis_results = _record_axes(
         store,
         snap,
@@ -2703,8 +2856,17 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             for finding in result.findings
         ]
     )
+    # The orchestration layer's findings take their own route (#1736): its
+    # stale entries re-derived into a plan of their own, hand edits advisory.
+    orchestration_findings = [f for f in findings if f.axis == "orchestration"]
+    findings = [f for f in findings if f.axis != "orchestration"]
     if not findings:
-        return ReconcileResult(warnings=warnings)
+        result = ReconcileResult(warnings=warnings)
+        if orchestration_findings:
+            _reconcile_orchestration(
+                engine, snap, orchestration_findings, drift_class, result
+            )
+        return result
 
     # One construction for the whole command, reused for the write tier and the
     # declarations below. Three separate reads is three loads of the same
@@ -2845,7 +3007,399 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         _reconcile_semantic(
             engine, semantic_source, semantic_findings, drift_class, result
         )
+    if orchestration_findings:
+        _reconcile_orchestration(
+            engine, snap, orchestration_findings, drift_class, result
+        )
     return result
+
+
+def _reconcile_orchestration(
+    engine: DexEngine,
+    snap: snapshot_mod.Snapshot,
+    findings: list[drift_mod.DriftFinding],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> None:
+    """The schedule's stale entries re-derived as a plan of their own (#1736).
+
+    The derivation is read again rather than taken from the report, since a
+    plan is pinned to the file as it is now; it is free (the catalog's
+    partitioning is metadata). Only the entries Dex wrote move: every hand
+    edit is kept as written and proposed as advisory, as is a ``defs.yaml``
+    change, which the derivation does not write.
+    """
+
+    from ..transform.commands import _make_plan
+    from ..transform.plans import EditKind, EditOp, PlanEdit
+    from .orchestration_drift import orchestration_drift
+    from .reconcile import Proposal
+
+    proposals: list[Proposal] = []
+    for finding in findings:
+        if finding.code == "orchestration_stale":
+            action = (
+                f"re-derive the schedule entry for {finding.identifier} from the "
+                "declarations and the catalog"
+            )
+        elif finding.code == "schedule_hand_edited":
+            action = (
+                f"the entry for {finding.identifier} was edited by hand and is kept: "
+                "review it against its derivation; to hand it back to Dex, write "
+                "it as its derivation gives it (the finding names the fields that "
+                "differ), never remove it, which reads as a hand removal"
+            )
+        elif finding.code == "deadline_at_risk" and finding.data.get("proposed_lead"):
+            action = (
+                f"give model {finding.identifier}'s deadline its own lead, "
+                f"{finding.data['proposed_lead']}, so its trigger moves earlier"
+            )
+        elif finding.code == "deadline_at_risk":
+            action = (
+                f"model {finding.identifier}'s deadline cannot be met by moving its "
+                f"trigger: revisit "
+                f"{finding.data.get('declaration') or 'its freshness.deadline'}, "
+                "or make its run faster"
+            )
+        elif finding.code == "deadline_unchecked":
+            action = (
+                f"hold model {finding.identifier}'s deadline to its runs once "
+                "Dagster's run history can be read and holds five or more of them"
+            )
+        else:
+            action = f"review {finding.identifier}, which changed since the snapshot"
+        proposals.append(
+            Proposal(
+                axis=finding.axis,
+                kind="advisory",
+                finding_code=finding.code,
+                identifier=finding.identifier,
+                action=action,
+                finding=finding,
+            )
+        )
+    lead_plan = _reconcile_leads(engine, proposals, drift_class, result)
+    stale = [p for p in proposals if p.finding_code == "orchestration_stale"]
+    drift = orchestration_drift(engine, snap) if stale else None
+    comparison = drift.comparison if drift is not None else None
+    if lead_plan is not None and stale:
+        # The lead plan derives the whole schedule again, and a second plan on
+        # the same file would conflict with it. It reads what Dex wrote from
+        # the plans alone, where this comparison may also read the snapshot,
+        # so a stale entry is linked to it only where it writes that entry as
+        # the comparison re-derives it.
+        repaired = _repaired_by(engine, lead_plan, comparison)
+        for proposal in stale:
+            if proposal.identifier in repaired:
+                proposal.kind = "mechanical"
+                proposal.plan_id = lead_plan
+                proposal.paths = [comparison.path]  # type: ignore[union-attr]
+            else:
+                result.warnings.append(
+                    f"the schedule entry for {proposal.identifier} is stale, and "
+                    f"the deadline-lead plan {lead_plan} edits the schedule too "
+                    "without re-deriving it: apply that plan, then re-run "
+                    "`maintain reconcile orchestration`"
+                )
+        stale = []
+    if stale and (comparison is None or not comparison.stale):
+        result.warnings.append(
+            "the schedule's stale entries were not re-derived: the schedule now "
+            "matches its derivation, or could not be compared; re-run `maintain "
+            "check`"
+        )
+    elif stale and comparison is not None and comparison.text is None:
+        result.warnings.append(
+            f"{comparison.path}: the stale entries were not re-derived, since "
+            f"{comparison.unwritten}"
+        )
+    elif stale and comparison is not None and comparison.text is not None:
+        intent = (
+            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
+        )
+        edit = PlanEdit(
+            path=comparison.path,
+            kind=EditKind.ORCHESTRATION_YML,
+            op=EditOp.UPSERT,
+            new_content=comparison.text,
+        )
+        try:
+            planned = _make_plan(engine, intent, [], orchestration=[edit])
+        except (DexError, ValueError) as exc:
+            result.warnings.append(
+                f"the re-derived schedule was refused, so no plan is stored: {exc}"
+            )
+        else:
+            if planned.plan_id is not None:
+                _pin_compared(engine, planned.plan_id, comparison, result)
+            result.orchestration_plan_id = planned.plan_id
+            result.diffs = [*result.diffs, *planned.diffs]
+            result.warnings.extend(planned.warnings)
+            if planned.plan_id is not None:
+                # What Dex wrote, for the next plan and the next check.
+                try:
+                    store = engine.require_full_store("recording the derived schedule")
+                    stored = store.load_plan(planned.plan_id)
+                    stored.orchestration = {
+                        "schedule": comparison.path,
+                        "derived": comparison.derived,
+                    }
+                    store.save_plan(stored)
+                except Exception as exc:  # the plan stands; its record does not
+                    result.warnings.append(
+                        f"plan {planned.plan_id} was stored, but the derivation it "
+                        f"writes was not recorded on it ({type(exc).__name__}): once "
+                        "applied, the next check compares the schedule against the "
+                        "derivation before it and reads the re-derived entries as "
+                        "hand edits; re-plan the schedule with `transform plan` to "
+                        "record it"
+                    )
+                still = {row["name"] for row in comparison.stale}
+                for proposal in stale:
+                    if proposal.identifier in still:
+                        proposal.kind = "mechanical"
+                        proposal.paths = [comparison.path]
+                        proposal.plan_id = planned.plan_id
+    result.proposals = _mechanical_first([*result.proposals, *proposals])
+
+
+def _pin_compared(
+    engine: DexEngine, plan_id: str, comparison: Any, result: ReconcileResult
+) -> None:
+    """Pin the stored plan's schedule edit to the bytes the comparison read.
+
+    The plan reads the file again when it is stored, and pins what it finds:
+    a file edited between the two reads would be overwritten with a splice of
+    the older bytes. Pinned to the comparison's, apply refuses it instead.
+    """
+
+    try:
+        store = engine.require_full_store("pinning the re-derived schedule")
+        stored = store.load_plan(plan_id)
+        for at, edit in enumerate(stored.edits):
+            if edit.path == comparison.path:
+                if edit.old_content_hash != comparison.sha256:
+                    result.warnings.append(
+                        f"{comparison.path} changed while the reconcile read it: "
+                        f"plan {plan_id} is pinned to the file as compared, so "
+                        "applying it conflicts; re-run `maintain reconcile "
+                        "orchestration`"
+                    )
+                    stored.edits[at] = edit.model_copy(
+                        update={"old_content_hash": comparison.sha256}
+                    )
+                    store.save_plan(stored)
+                return
+    except Exception as exc:  # the plan stands; say it was not pinned
+        result.warnings.append(
+            f"plan {plan_id} could not be pinned to the schedule as compared "
+            f"({type(exc).__name__}); review its diff before applying it"
+        )
+
+
+def _repaired_by(engine: DexEngine, plan_id: str, comparison: Any) -> set[str]:
+    """The stale entries plan ``plan_id`` writes as ``comparison`` re-derives
+    them: their text alike in both files, or absent from both."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+    from ..transform.orchestration_schedule_plan import entry_hash
+
+    if comparison is None or comparison.text is None:
+        return set()
+    try:
+        stored = engine.require_full_store("reading the deadline-lead plan")
+        plan = stored.load_plan(plan_id)
+        written = next(
+            (e.new_content for e in plan.edits if e.path == comparison.path), None
+        )
+        if written is None:
+            return set()
+        planned = {(e.kind, e.name): e.text for e in load_schedule(written).entries}
+        wanted = {
+            (e.kind, e.name): e.text for e in load_schedule(comparison.text).entries
+        }
+    except (DexError, ScheduleFileError, OSError, ValueError):
+        return set()
+    repaired: set[str] = set()
+    for row in comparison.stale:
+        identity = (row["kind"], row["name"])
+        mine, theirs = planned.get(identity), wanted.get(identity)
+        if (mine is None and theirs is None) or (
+            mine is not None
+            and theirs is not None
+            and entry_hash(mine) == entry_hash(theirs)
+        ):
+            repaired.add(row["name"])
+    return repaired
+
+
+def _deadline_cron_of(declared: Any) -> tuple[str, str] | None:
+    """A column declaration's deadline as the derivation writes it: its
+    ``deadline_cron`` and zone, or ``None`` where it declares none that reads."""
+
+    from .. import orchestration_derivation as od
+    from ..semantic_declarations import Freshness
+
+    raw = (declared or {}).get("freshness") if isinstance(declared, Mapping) else None
+    try:
+        freshness = Freshness.model_validate(raw)
+    except Exception:  # an unreadable declaration matches no measured deadline
+        return None
+    if freshness.deadline is None or freshness.timezone is None:
+        return None
+    hour, minute = (int(p) for p in freshness.deadline.split(":"))
+    days = None if not freshness.days else {od._CRON_DAY[day] for day in freshness.days}
+    return f"{minute} {hour} * * {od._days_field(days)}", freshness.timezone
+
+
+def _lead_columns(
+    columns: list[str], stated: Mapping[str, Any], deadline_cron: Any, tz: Any
+) -> list[str]:
+    """Of the columns declaring a deadline, the ones whose deadline is the one
+    the schedule entry measured: the same time of day, zone and days. A single
+    column is held to it too: a deadline declared again since the check names
+    another, and a lead for the old one would be planned on the new one."""
+
+    return [
+        column
+        for column in columns
+        if _deadline_cron_of(stated.get(column)) == (str(deadline_cron), str(tz))
+    ]
+
+
+def _reconcile_leads(
+    engine: DexEngine,
+    proposals: list[Any],
+    drift_class: str | None,
+    result: ReconcileResult,
+) -> str | None:
+    """Each proposed lead (#1734) as the deadline's own ``lead``, declared on
+    the model's column through ``transform plan``, which derives the schedule
+    again in the same plan. Never applied; returns the plan's id."""
+
+    from ..semantic_declarations import ColumnDeclaration
+    from ..transform import commands as transform_commands
+    from ..transform.drafting import read_declared
+    from .orchestration_drift import deadline_columns
+
+    wanted = [
+        p
+        for p in proposals
+        if p.finding_code == "deadline_at_risk"
+        and p.finding is not None
+        and p.finding.data.get("proposed_lead")
+    ]
+    if not wanted:
+        return None
+    from ..dbt_project import load as load_project
+    from ..transform.declarations import post_change_files
+
+    try:
+        files = post_change_files(load_project(engine.project_dir()), [])
+    except Exception as exc:  # a project that does not read: nothing to declare on
+        result.warnings.append(
+            f"the proposed deadline leads were not planned: the project does not "
+            f"read ({type(exc).__name__})"
+        )
+        return None
+    declarations: list[dict[str, Any]] = []
+    planned: list[Any] = []
+    for proposal in wanted:
+        data = proposal.finding.data
+        model = proposal.identifier
+        stated = read_declared(files, model).get("columns") or {}
+        declaring = deadline_columns(engine, model)
+        columns = _lead_columns(
+            declaring, stated, data.get("deadline_cron"), data.get("tz")
+        )
+        if len(columns) != 1:
+            changed = len(declaring) == 1 and not columns
+            result.warnings.append(
+                f"model {model}: "
+                + (
+                    "its deadline was declared again since the runs were measured "
+                    "against the schedule entry, so no lead is proposed for it; "
+                    "re-run `maintain check`"
+                    if changed
+                    else "no one column declares the deadline its schedule entry "
+                    "holds, so no lead is proposed for it"
+                )
+            )
+            continue
+        column = columns[0]
+        declared = dict(stated.get(column) or {})
+        declared = {
+            k: v for k, v in declared.items() if k in ColumnDeclaration.model_fields
+        }
+        declared["freshness"] = {
+            **dict(declared.get("freshness") or {}),
+            "lead": data["proposed_lead"],
+        }
+        declarations.append({"model": model, "columns": {column: declared}})
+        planned.append(proposal)
+    if not declarations:
+        return None
+    intent = (
+        f"maintain reconcile {drift_class}: deadline leads"
+        if drift_class
+        else "maintain reconcile: deadline leads"
+    )
+    try:
+        plan = transform_commands.plan(engine, intent, declarations=declarations)
+    except (DexError, ValueError) as exc:
+        result.warnings.append(
+            f"the proposed deadline leads were refused, so no plan is stored: {exc}"
+        )
+        return None
+    result.warnings.extend(plan.warnings)
+    if plan.plan_id is None:
+        return None
+    paths = sorted({str(d["path"]) for d in plan.diffs})
+    # Plans are applied one at a time, each pinned to the files as they were:
+    # two editing one file conflict, so the lead plan is offered only where
+    # the project's own reconcile plan leaves its files alone.
+    taken = sorted(
+        {str(d["path"]) for d in result.diffs if result.plan_id is not None}
+        & set(paths)
+    )
+    if taken:
+        result.warnings.append(
+            f"the deadline-lead plan {plan.plan_id} edits "
+            + ", ".join(taken)
+            + f", which plan {result.plan_id} edits too, so it is not offered: "
+            f"apply {result.plan_id}, then re-run `maintain reconcile "
+            "orchestration` to plan the leads again"
+        )
+        return None
+    result.deadline_plan_id = plan.plan_id
+    result.diffs = [*result.diffs, *plan.diffs]
+    # A lead moves the trigger only where the plan re-derives the entry: one
+    # edited by hand stands, and the declaration alone moves nothing.
+    entries = {
+        str(row.get("model")): row
+        for row in ((plan.orchestration or {}).get("entries") or [])
+        if row.get("model") is not None
+    }
+    for proposal in planned:
+        row = entries.get(proposal.identifier) or {}
+        moved = row.get("status") in ("changed", "added") and row.get(
+            "cron"
+        ) != proposal.finding.data.get("cron")
+        if not moved:
+            why = (
+                "its schedule entry was edited by hand and stands"
+                if row.get("status") == "hand_edit_stands"
+                else "the plan does not move its trigger"
+            )
+            proposal.action += (
+                f"; plan {plan.plan_id} declares the lead, but {why}: write the "
+                "entry's cron by hand, or hand the entry back to Dex"
+            )
+            continue
+        proposal.kind = "mechanical"
+        proposal.plan_id = plan.plan_id
+        proposal.paths = paths
+    return plan.plan_id
 
 
 def _reconcile_semantic(
@@ -3112,7 +3666,16 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     if not result.proposals:
         scope = f" for the '{drift_class}' axis" if drift_class else ""
         return to_envelope(result, hints={"hint": f"no drift{scope} to reconcile"})
-    plan_ids = [p for p in (result.plan_id, result.semantic_plan_id) if p]
+    plan_ids = [
+        p
+        for p in (
+            result.plan_id,
+            result.semantic_plan_id,
+            result.orchestration_plan_id,
+            result.deadline_plan_id,
+        )
+        if p
+    ]
     if plan_ids:
         applies = " and ".join(f"`transform apply {p}`" for p in plan_ids)
         hint = (

@@ -238,12 +238,15 @@ def test_the_reduced_scope_admits_only_the_internal_commands():
         for command in INTERNAL_COMMANDS:
             require_allowed(mode, command)
         with pytest.raises(ValuesFreeError):
-            require_allowed(mode, "maintain verify")
+            require_allowed(mode, "maintain check")
         with pytest.raises(ValuesFreeError):
             require_allowed(mode, "explore semantic values")
     assert in_reduced_scope() is None
     with pytest.raises(ValuesFreeError):
         require_allowed(mode, "maintain diagnose")
+    # The Dex verify checks' internal command (#1728) is no CLI command.
+    with pytest.raises(ValuesFreeError):
+        require_allowed(mode, "maintain verify")
 
 
 def test_a_thread_that_did_not_open_the_scope_is_not_inside_it():

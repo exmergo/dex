@@ -12,11 +12,11 @@ itself, so it is tested without an instance.
   and is attached to the asset's model (or, with no graph, where exactly one test
   of the manifest carries that name). Any other check is not a dbt test Dex knows
   (``unmapped``), and a name several tests carry is ``ambiguous``: both are
-  counted and never guessed.
-- **An execution's status is an outcome**: ``SUCCEEDED`` is good, ``FAILED`` and
-  ``EXECUTION_FAILED`` (the check errored, as a dbt ``error``) are bad,
-  ``SKIPPED`` and ``IN_PROGRESS`` are unobserved. A check the run planned and
-  never executed, and one past the read's check bound, is no observation.
+  counted and never guessed. A Dex verify check the graph file lists under
+  ``dex_checks`` (#1728) is no dbt test either: counted apart as ``dex_checks``
+  and not folded, since it is keyed by its claim rather than by a test.
+- **Only an evaluation measures a test.** A planned check without one is
+  unobserved, even when a failed run resolves it to EXECUTION_FAILED.
 - **A run's commit is the orchestrator's** (``orchestrator_commit``), read from
   the two named tags :data:`~.dagster_runs.COMMIT_TAG_KEYS`; a run carrying
   neither has none, and its commit reads ``unknown``.
@@ -32,23 +32,23 @@ itself, so it is tested without an instance.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ..verify_claims import ClaimKind
 from .dagster_runs import SOURCE, DagsterRun
 from .incidents import SourceHistory
 from .observations import (
     Observation,
     ObservedPoint,
-    Outcome,
     RunRef,
     Subject,
 )
 
 __all__ = [
     "GRAPH_FILE",
-    "OUTCOMES",
     "SOURCE",
     "CheckTests",
     "DagsterHistory",
@@ -60,17 +60,6 @@ __all__ = [
 #: (:data:`exmergo_dex_core.dagster.component.GRAPH_FILE`), spelled here so the
 #: CLI reads it with no Dagster import.
 GRAPH_FILE = "dex_schedule.graph.json"
-
-#: Dagster's check execution statuses, as outcomes. ``EXECUTION_FAILED`` is a
-#: check that errored, which dbt reports as ``error``: bad, as every source
-#: reads an error.
-OUTCOMES: Mapping[str, Outcome] = {
-    "SUCCEEDED": "good",
-    "FAILED": "bad",
-    "EXECUTION_FAILED": "bad",
-    "SKIPPED": "unobserved",
-    "IN_PROGRESS": "unobserved",
-}
 
 #: Which outcome a run keeps where two checks name one test: bad over good
 #: over unobserved.
@@ -193,6 +182,10 @@ class DagsterHistory:
     ambiguous: int
     #: Executions Elementary recorded too, whose row stands.
     superseded: int
+    #: Executions of Dex verify's own checks (#1728): not dbt tests, not folded.
+    dex_checks: int = 0
+    # Original Dagster run IDs survive Elementary placement for artifact matching.
+    unevaluated: tuple[tuple[str, str, str], ...] = ()
 
 
 def _order(runs: Sequence[DagsterRun]) -> list[DagsterRun]:
@@ -225,9 +218,10 @@ def dagster_history(
         (check.asset_key, check.check)
         for run in ordered
         for check in run.checks
-        if check.read and check.status in OUTCOMES
+        if check.read and check.status is not None
     ]
     mapped = check_tests(manifest, graph, pairs)
+    dex_pairs = _dex_check_pairs(graph)
     by_invocation: dict[str, RunRef] = {}
     if elementary is not None:
         by_invocation = {ref.run: ref for ref in elementary.runs}
@@ -249,7 +243,8 @@ def dagster_history(
     refs: list[RunRef] = []
     commits_for: dict[str, str] = {}
     observations: list[Observation] = []
-    matched = unplaced = unmapped = ambiguous = superseded = 0
+    matched = unplaced = unmapped = ambiguous = superseded = dex_checks = 0
+    unevaluated: list[tuple[str, str, str]] = []
     for run in ordered:
         invocations = executed_by.get(run.run_id, [])
         if invocations:
@@ -282,10 +277,15 @@ def dagster_history(
         kept: dict[str, Observation] = {}
         for check in run.checks:
             status = check.status
-            if not check.read or status is None or status not in OUTCOMES:
+            if not check.read or status is None:
                 continue
             pair = (check.asset_key, check.check)
             test = mapped.tests.get(pair)
+            if pair in dex_pairs or (test is None and is_dex_check_name(check.check)):
+                # Listed by today's graph, or named as every Dex check is: an
+                # execution from before a claim changed keeps its name.
+                dex_checks += 1
+                continue
             if test is None:
                 if pair in mapped.ambiguous:
                     ambiguous += 1
@@ -298,7 +298,11 @@ def dagster_history(
             observation = Observation(
                 subject=Subject.of(test, claims.get(test)),
                 test=test,
-                outcome=OUTCOMES[status],
+                outcome="unobserved"
+                if check.success is None
+                else "good"
+                if check.success
+                else "bad",
                 source=SOURCE,
                 run=run_id,
                 sequence=sequence,
@@ -310,6 +314,12 @@ def dagster_history(
                 or _RANK[observation.outcome] < _RANK[held_observation.outcome]
             ):
                 kept[test] = observation
+        if run.status == "FAILURE":
+            unevaluated.extend(
+                (run.run_id, run_id, test)
+                for test, obs in kept.items()
+                if obs.outcome == "unobserved"
+            )
         observations.extend(kept[test] for test in sorted(kept))
 
     refs.sort(key=lambda ref: ref.sequence)
@@ -346,4 +356,39 @@ def dagster_history(
         unmapped=unmapped,
         ambiguous=ambiguous,
         superseded=superseded,
+        dex_checks=dex_checks,
+        unevaluated=tuple(unevaluated),
     )
+
+
+def _dex_check_pairs(graph: Mapping[str, Any] | None) -> frozenset[tuple[str, str]]:
+    """Each Dex verify check the graph file lists, as (asset key, check name).
+    A section that is not a list of checks lists none."""
+
+    section = (graph or {}).get("dex_checks")
+    checks = section.get("checks") if isinstance(section, Mapping) else None
+    if not isinstance(checks, list):
+        return frozenset()
+    return frozenset(
+        (check["asset"], check["check"])
+        for check in checks
+        if isinstance(check, Mapping)
+        and isinstance(check.get("asset"), str)
+        and isinstance(check.get("check"), str)
+    )
+
+
+#: A Dex verify check's name (:func:`~..dagster.verify_checks.check_name`):
+#: ``dex_<kind>``, an optional column and list side, and the claim's first
+#: eight hexadecimal digits. No dbt test Dex renders ends that way.
+_DEX_CHECK_NAME = re.compile(
+    r"^dex_(?:"
+    + "|".join(sorted((kind.value for kind in ClaimKind), key=len, reverse=True))
+    + r")(?:_[A-Za-z0-9_]+)?_[0-9a-f]{8}$"
+)
+
+
+def is_dex_check_name(name: str) -> bool:
+    """Whether ``name`` is a Dex verify check's name."""
+
+    return bool(_DEX_CHECK_NAME.match(name))

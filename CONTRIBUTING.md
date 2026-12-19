@@ -756,16 +756,18 @@ DEX_TEST_ORCHESTRATION=1 uv run pytest tests/orchestration
 Without the variable they collect as skipped with it named in the skip reason.
 With it set, a missing Dagster or dbt fails the test instead of skipping it.
 
-In CI they run in the `Orchestration` workflow
-(`.github/workflows/orchestration.yml`), with `DEX_TEST_ORCHESTRATION=1` on the
-test step and `scripts/check_no_skips.py` over its JUnit report. On a pull
-request it runs only when the change touches what the fixture exercises: the
-Dagster runtime, `transform/classify.py`, the demo, the config, the run-history
-reader (`maintain/dagster_runs.py`) and its typed readings (`readings.py`), the
-fixture itself, or the dependency pins. `tests/test_orchestration_ci.py` holds that list.
-When you add a module the fixture exercises, add it to both. The release
-workflow calls the same job unconditionally before publishing, because a path
-filter leaves commits on `main` that never ran it.
+CI sets `DEX_TEST_ORCHESTRATION=1` and installs Dagster through `[all]`.
+Every PR collects the fixture on every supported Python. The
+`orchestration-channels` group skips execution on unrelated PRs. When a new
+module contributes to those checks, include its path in
+`scripts/orchestration_channels.py`. On every release tag the checks run
+before publishing, along with the reader and observation controls. The
+release job does not consult the PR diff.
+
+Keep groups within the five-minute budget. A new file under
+`tests/orchestration/` lands in the `orchestration` group until you move it
+in `tests/ci_groups.py`. The workflow tests in `tests/test_orchestration_ci.py`
+check selection and release dependencies.
 
 ## Agent evals (`evals/`)
 
@@ -1071,6 +1073,28 @@ enforced in CI. Before committing Markdown or text, you can check it locally:
 ```
 python3 scripts/check_no_em_dashes.py path/to/file.md
 ```
+
+## `AGENTS.md` is an index
+
+Every agent working in a checkout loads `AGENTS.md` whole, at the start of every
+session and again in every subagent, so each line in it is paid for on every
+task, whatever the task is. It carries the procedure, one line per subcommand,
+the envelope and the guardrails. Everything else about a command (its fields,
+refusals, reason codes, pricing and edge cases) is that command's row in
+`references/command-reference.md`, which an agent reads one row at a time.
+
+When you add or change a command:
+
+- Put the detail in the command's row in `references/command-reference.md`. A
+  row is one line and starts with the subcommand as the index spells it, which
+  is what lets an agent `grep` for it.
+- Touch the index in `AGENTS.md` only when a subcommand is added, removed or
+  re-spelled, or when its one-line summary stops being true. The first cell of
+  an index row is the first cell of its reference row.
+- `packages/dex-core/tests/test_docs_policy.py` holds both: the two tables name
+  the same subcommands in the same order, every command the parser defines is
+  in them, and `AGENTS.md` stays under its size budget. Raising the budget is
+  the fix only when the index itself has to grow.
 
 ## The documentation site
 

@@ -91,6 +91,7 @@ def test_with_no_block_orchestration_is_off_and_every_default_is_the_issues():
         "scheduled_checks_cron": "0 3 * * *",
         "instance": {"url": None, "token_env": None},
         "observation": {"enabled": True, "minimum_interval": "15m"},
+        "source_keys": {},
     }
     assert orchestration.deadline_lead_seconds == 7200
     assert orchestration.lag_margin_seconds == 7200

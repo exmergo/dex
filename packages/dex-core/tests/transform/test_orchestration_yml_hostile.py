@@ -548,13 +548,14 @@ def _case_insensitive(folder: Path) -> bool:
 def test_a_folder_spelled_in_another_case_than_on_disk_never_writes_into_it(
     surface,
 ):
-    """4. On a disk that ignores case, ``Y`` would write into ``y``: refused.
-    On one that keeps it, ``Y`` is a folder of its own, and ``y`` is
+    """4. On a disk that ignores case, ``Y`` would write into ``y``: refused,
+    on Windows and on macOS, where ``resolve()`` keeps the requested spelling
+    (#1942). On one that keeps it, ``Y`` is a folder of its own, and ``y`` is
     untouched."""
 
     other = f"{ORCH}/src/x/defs/Y/defs.yaml"
     if _case_insensitive(surface.base):
-        with pytest.raises(PlanError, match="does not resolve to its own path"):
+        with pytest.raises(PlanError, match="spelled in another case than on disk"):
             surface.contained(other)
     else:
         assert surface.contained(other) == surface.base / "src/x/defs/Y/defs.yaml"

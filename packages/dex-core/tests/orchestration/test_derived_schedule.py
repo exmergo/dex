@@ -31,7 +31,7 @@ from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
 from .fixture import CHILD_MODEL, GRAPH, SHIPMENTS_YML, OrchestrationFixture
 from .fixture import requires_orchestration as _requires
-from .harness import load_definitions
+from .harness import load_definitions, on_cron_reading
 
 pytestmark = _requires
 
@@ -221,12 +221,24 @@ def _specs(definitions) -> dict:
     }
 
 
-def _on_cron(cron: str, tz: str):
+def _on_cron(
+    cron: str,
+    tz: str,
+    reads_shipments: str | None = None,
+    deadline: str | None = None,
+):
+    """An ``on_cron`` entry's condition; ``reads_shipments`` names the model
+    where it reads ``shop.shipments``, the one source the schedule observes."""
+
     import dagster as dg
 
     unobserved = dg.AssetSelection.assets(
         *(dg.AssetKey.from_user_string(key) for key in UNOBSERVED)
     )
+    if reads_shipments is not None:
+        return on_cron_reading(
+            cron, tz, reads_shipments, source="shop/shipments", deadline=deadline
+        ).ignore(unobserved)
     return (
         dg.AutomationCondition.on_cron(cron, cron_timezone=tz)
         & dg.AutomationCondition.all_deps_blocking_checks_passed()
@@ -256,7 +268,9 @@ def test_the_deadline_lead_and_the_deadlines_zone_and_days_reach_the_trigger(
     _, _, _, definitions = deadline_load
     spec = _specs(definitions)["stg_shipments"]
     # 07:00 less the 90m lead, on the declared weekdays, in Rome.
-    assert spec.automation_condition == _on_cron("30 5 * * 1-5", ROME)
+    assert spec.automation_condition == _on_cron(
+        "30 5 * * 1-5", ROME, "stg_shipments", deadline="0 7 * * 1-5"
+    )
 
 
 def test_the_deadline_reaches_the_policy_with_its_lower_bound_and_zone(deadline_load):
@@ -302,7 +316,17 @@ def test_a_business_lag_reaches_a_warning_window_and_the_default_schedule(
     _, _, report, definitions = deadline_load
     spec = _specs(definitions)[LAGGED]
     # Nothing below it has a trigger: the default schedule (#1723's amendment).
-    assert spec.automation_condition == _on_cron(DEFAULT_CRON, CHICAGO)
+    # Its parent runs on the deadline's own cron, so it is read against this
+    # model's last build (#1957).
+    unobserved = dg.AssetSelection.assets(
+        *(dg.AssetKey.from_user_string(key) for key in UNOBSERVED)
+    )
+    assert spec.automation_condition == on_cron_reading(
+        DEFAULT_CRON,
+        CHICAGO,
+        LAGGED,
+        parent=("stg_shipments", "30 5 * * 1-5", ROME),
+    ).ignore(unobserved)
     assert spec.freshness_policy == dg.FreshnessPolicy.time_window(
         fail_window=timedelta(days=2), warn_window=timedelta(days=1)
     )
@@ -360,7 +384,7 @@ def test_a_capture_lag_reaches_its_cadence_in_the_default_zone_and_margin(lag_lo
     # 4h + 1h + the 30m margin is within 400m and 6h + 1h + 30m is not. The
     # default 2h margin would give every 3 hours, and no stretch every 6.
     assert _specs(definitions)["stg_shipments"].automation_condition == _on_cron(
-        "0 */4 * * *", CHICAGO
+        "0 */4 * * *", CHICAGO, "stg_shipments"
     )
 
 

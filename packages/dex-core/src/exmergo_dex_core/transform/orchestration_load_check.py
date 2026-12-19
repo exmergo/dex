@@ -17,8 +17,12 @@ own loader before it is stored:
    reads only the graph file this load wrote. A symbolic link or a junction
    is copied as what it points at where that is inside the repository and
    outside every folder left out, and left out otherwise, so the copy holds no
-   link and nothing written into it reaches anything outside it. A top
-   folder that is itself a link out of the repository is refused.
+   link and nothing written into it reaches anything outside it. Apply writes
+   through a link, so an edit is written at every copied path that names the
+   edited file (a file link, a folder link, the file itself), and a delete
+   that would leave a file link the copy holds naming nothing is refused,
+   naming the link (#1839). A top folder that is itself a link out of the
+   repository is refused.
 2. **The load.** ``dg check defs --use-active-venv`` in the copy's code
    location, the ``dg`` beside this interpreter (never one found on ``PATH``),
    with the location's ``src`` on ``PYTHONPATH``. The child is given its own
@@ -34,11 +38,17 @@ own loader before it is stored:
    under :data:`LOAD_TIMEOUT_SECONDS`, and the whole process tree is killed
    past it, or when the plan is interrupted. A file the plan edits that
    changes while the load runs refuses the plan, naming it.
-3. **A load that fails** refuses the plan with the component's own reason
-   (a ``DexComponentError``'s message), never Dagster's stack trace. A failure
-   outside the component is refused with a short reason naming the file and
-   the exception's type; its message is withheld, since it is the team's code
-   and may hold anything.
+3. **A load that fails** refuses the plan with the component's own reason,
+   never Dagster's stack trace. The component reports a refusal by its code
+   (#1838): a ``DexComponentError`` line reads ``[dex:<code> <key>=<value>
+   ...]`` and the message Dex shows is the one
+   :data:`~..orchestration_templates.COMPONENT_REFUSALS` holds for that code,
+   with only identifier-shaped parameters filled in. Nothing else of the line
+   is read, since team code in the same ``dg`` process can print one: it can
+   pick one of Dex's messages, never write one. A line with no code Dex
+   defines, and a failure outside the component, is refused with a short
+   reason naming the file and the exception's type; its message is withheld,
+   since it is the team's code and may hold anything.
 4. **A load that succeeds** leaves the graph file the Dex component wrote in
    the copy. Where it names ``dex_schedule.yml`` and that file's digest as
    what the component applied, it is read as a
@@ -74,7 +84,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -82,6 +92,7 @@ from typing import Any
 import yaml
 
 from ..edits import EditOp
+from ..orchestration_templates import refusal_from_line
 from .plans import PlanEdit, PlanError
 
 __all__ = [
@@ -162,10 +173,12 @@ _LINE_CAP = 1 << 20
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 #: The component's refusal, as Dagster prints its exception: the fully
 #: qualified class at the start of a line, or after a line break written
-#: ``\n`` inside a repr. Text a team's code prints elsewhere is not it.
+#: ``\n`` inside a repr, then the code's bracket.
+#: :func:`~..orchestration_templates.refusal_from_line` reads the bracket at
+#: the start of what is taken, and nothing after it.
 _COMPONENT_ERROR = re.compile(
     r"(?:^|\\n)exmergo_dex_core\.orchestration_templates\.DexComponentError: "
-    r"(.*?)(?:\\n|\n|$)"
+    r"(\[dex:[^\n]{0,8192})"
 )
 _EXCEPTION_LINE = re.compile(
     r"^(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w*(?:Error|Exception)): "
@@ -219,10 +232,14 @@ class LoadOutcome:
 
 @dataclass
 class LoadCheck:
-    """What the check adds to ``data.orchestration``, and its warnings."""
+    """What the check adds to ``data.orchestration``, and its warnings.
+    ``reach`` is what else each job runs, as the graph file records it, for
+    the derived job's price (:func:`reach_check`); ``None`` where no check
+    ran."""
 
     report: dict[str, Any]
     warnings: list[str] = field(default_factory=list)
+    reach: Any = None
 
 
 # --- when it runs -------------------------------------------------------------------
@@ -288,6 +305,22 @@ class _Copier:
         self.copy_root = copy_root
         self.dbt_root = dbt_root.resolve()
         self.skipped_links: list[str] = []
+        #: Every copied file, by the real file it holds: the plain copy, each
+        #: file link's copy and each copy reached through a folder link. Apply
+        #: writes through links, so an edit reaches every one of them.
+        self.files: dict[Path, list[Path]] = {}
+        #: Every copied folder, by the real folder it holds.
+        self.folders: dict[Path, list[Path]] = {}
+        #: The copies made from a file link, which a delete of the file the
+        #: link names would leave pointing at nothing.
+        self.linked: set[Path] = set()
+        #: Each file link's copy, by the link's own directory entry (its
+        #: folder resolved, its last part not followed): the copies of one
+        #: link reached through folder links share it.
+        self.link_entries: dict[Path, Path] = {}
+        #: Copies of the links a delete of the plan removed, which a later
+        #: edit's fan-out never recreates (apply's unlinked link stays gone).
+        self.gone: set[Path] = set()
         #: Folders dbt writes artifacts into, left out so no manifest an earlier
         #: run wrote reaches the copy: the target path as Dex reads it (an
         #: environment override included), and each folder a manifest of this
@@ -322,6 +355,7 @@ class _Copier:
             return
         seen = seen | {real}
         destination.mkdir(parents=True, exist_ok=True)
+        self.folders.setdefault(real, []).append(destination)
         for entry in sorted(source.iterdir(), key=lambda p: p.name):
             if self._left_out(entry):
                 continue
@@ -332,6 +366,29 @@ class _Copier:
                 self.copy(entry, target, seen)
             elif entry.is_file():
                 shutil.copy2(entry, target)
+                self.files.setdefault(entry.resolve(), []).append(target)
+
+    def aliases(self, real: Path) -> set[Path]:
+        """Every path in the copy that names ``real``, a file of the
+        repository that may not exist yet: each copy of it, and the same
+        place under each copy of a folder above it (a folder link)."""
+
+        found = set(self.files.get(real, ()))
+        for folder in real.parents:
+            for copied in self.folders.get(folder, ()):
+                rest = real.relative_to(folder)
+                if not any(_skipped(part) for part in rest.parts):
+                    found.add(copied / rest)
+        return found - self.gone
+
+    def copies_of_link(self, entry: Path) -> set[Path]:
+        """Every copy of the file link whose directory entry is ``entry``."""
+
+        return {
+            copied
+            for copied, named in self.link_entries.items()
+            if named == entry and copied not in self.gone
+        }
 
     def _copy_link(self, link: Path, target: Path, seen: frozenset[Path]) -> None:
         """A link as what it points at, where that is inside the repository;
@@ -356,6 +413,11 @@ class _Copier:
             self.copy(pointed, target, seen)
         elif pointed.is_file():
             shutil.copy2(pointed, target)
+            self.files.setdefault(pointed, []).append(target)
+            self.linked.add(target)
+            entry = _entry(link)
+            if entry is not None:
+                self.link_entries[target] = entry
 
 
 def _outer_folders(folders: Iterable[str]) -> list[str]:
@@ -388,23 +450,89 @@ def _refuse_linked_folder(repo: Path, folder: str) -> None:
             )
 
 
-def _followed_link(repo: Path, dbt_relative: str, relative: str) -> str | None:
-    """Where apply's write lands when the edited path is a link inside the
-    repository: the repository-relative path of the file it names, or
-    ``None`` where the path is no link, or the link leaves the repository or
-    enters a folder the copy leaves out (apply's own checks refuse those)."""
+def _entry(path: Path) -> Path | None:
+    """``path``'s directory entry: its folder resolved, its last part not
+    followed, so two spellings of one link (one through a folder link) agree."""
 
-    given = repo / dbt_relative / relative
     try:
-        resolved = given.resolve()
+        return path.parent.resolve() / path.name
     except (OSError, RuntimeError):
         return None
-    if resolved == given.absolute() or not _inside(resolved, repo):
+
+
+def _real_target(repo: Path, relative: str) -> Path | None:
+    """The file apply's write to ``relative`` (repository-relative) lands
+    in, links followed, or ``None`` where it leaves the repository or enters
+    a folder the copy leaves out (apply's own checks refuse those)."""
+
+    try:
+        resolved = (repo / relative).resolve()
+    except (OSError, RuntimeError):
         return None
-    parts = resolved.relative_to(repo).parts
-    if any(_skipped(part) for part in parts):
+    if not _inside(resolved, repo):
         return None
-    return PurePosixPath(*parts).as_posix()
+    if any(_skipped(part) for part in resolved.relative_to(repo).parts):
+        return None
+    return resolved
+
+
+def _overlay(
+    copier: _Copier,
+    repo: Path,
+    root: Path,
+    relative: str,
+    content: str | None,
+    deleted: set[Path],
+) -> None:
+    """One edit into the copy as apply leaves it. ``relative`` is the edited
+    path from the repository's root; ``deleted`` is the directory entry of
+    every path the plan deletes.
+
+    An upsert is written at the edited path and at every copied path still
+    naming the same file, since apply writes through a link. A delete of a
+    link removes that link, wherever the copy holds it, as apply unlinks it.
+    A delete of a file removes each copy of it, and is refused where a file
+    link the copy holds, and the plan does not delete, would be left naming
+    nothing, which the copy cannot hold. A link a delete removed is never
+    written again by a later edit's fan-out; a file a delete removed comes
+    back at every path naming it when a later edit writes it."""
+
+    # The copy holds no link, so its paths are compared as spelt under root.
+    edited = root / relative
+    if content is None and _is_link(repo / relative):
+        entry = _entry(repo / relative)
+        removed = copier.copies_of_link(entry) if entry is not None else set()
+        for alias in sorted(removed | {edited}):
+            _write_into(root, alias.relative_to(root).as_posix(), None)
+        copier.gone |= removed | {edited}
+        return
+    real = _real_target(repo, relative)
+    aliases = copier.aliases(real) if real is not None else set()
+    if content is None:
+        dangling = sorted(
+            alias.relative_to(root).as_posix()
+            for alias in aliases & copier.linked
+            if copier.link_entries.get(alias) not in deleted
+        )
+        if dangling:
+            raise PlanError(
+                f"deleting '{relative}' would leave "
+                + ("a link" if len(dangling) == 1 else "links")
+                + " naming nothing ("
+                + ", ".join(dangling)
+                + "), which the copy the load reads cannot hold; delete or "
+                "repoint "
+                + ("it" if len(dangling) == 1 else "them")
+                + " in the same plan"
+            )
+    _write_into(root, relative, content)
+    for alias in sorted(aliases - {edited}):
+        _write_into(root, alias.relative_to(root).as_posix(), content)
+    if content is None:
+        # Only the links stay gone: each one the plan deletes. A copy of the
+        # file itself, under a folder link, comes back when a later edit
+        # writes that file again, as apply's write recreates its one entry.
+        copier.gone |= aliases & copier.linked
 
 
 def _write_into(root: Path, relative: str, content: str | None) -> None:
@@ -478,21 +606,29 @@ def post_plan_copy(
                 "it without the load check"
             ) from None
         dbt_copy = root / dbt_relative
-        for base, edits in ((dbt_copy, dbt_edits), (root, orchestration_edits)):
-            for edit in edits:
-                content = None if edit.op is EditOp.DELETE else edit.new_content
-                try:
-                    _write_into(base, edit.path, content)
-                    if content is not None and base is dbt_copy:
-                        followed = _followed_link(repo, dbt_relative, edit.path)
-                        if followed is not None:
-                            _write_into(root, followed, content)
-                except OSError as error:
-                    raise PlanError(
-                        f"'{edit.path}' could not be written into the copy the "
-                        f"load reads ({type(error).__name__}); the plan is not "
-                        "stored"
-                    ) from None
+        placed = [
+            ((PurePosixPath(dbt_relative) / edit.path).as_posix(), edit)
+            for edit in dbt_edits
+        ] + [
+            (PurePosixPath(edit.path).as_posix(), edit) for edit in orchestration_edits
+        ]
+        deleted = {
+            entry
+            for relative, edit in placed
+            if edit.op is EditOp.DELETE
+            for entry in (_entry(repo / relative),)
+            if entry is not None
+        }
+        for relative, edit in placed:
+            content = None if edit.op is EditOp.DELETE else edit.new_content
+            try:
+                _overlay(copier, repo, root, relative, content, deleted)
+            except OSError as error:
+                raise PlanError(
+                    f"'{edit.path}' could not be written into the copy the "
+                    f"load reads ({type(error).__name__}); the plan is not "
+                    "stored"
+                ) from None
         yield LoadCopy(
             root=root,
             dbt_dir=dbt_copy,
@@ -523,7 +659,7 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
 
     from .build import _CHILD_ENV_WITHHELD
 
-    # Matched without case, so `motherduck_token` goes with `MOTHERDUCK_TOKEN`.
+    # Matched without case, as Windows reads environment names.
     withheld = {name.upper() for name in _CHILD_ENV_WITHHELD}
     dropped = {*PINNED_VARIABLES, *DBT_PATH_VARIABLES, *withheld}
     env = {k: v for k, v in os.environ.items() if k.upper() not in dropped}
@@ -531,6 +667,11 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(
         [str(location / "src"), *([existing] if existing else [])]
     )
+    # The dbt and dg beside this interpreter come first (#1973): a uv tool or
+    # pipx install links only `dex` onto PATH, and dagster-dbt finds dbt on PATH.
+    scripts = str(Path(sys.executable).parent)
+    path = env.get("PATH")
+    env["PATH"] = os.pathsep.join([scripts, *([path] if path else [])])
     env["DAGSTER_HOME"] = str(home)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -706,8 +847,10 @@ def read_reason(output: Path, copy_root: Path) -> str:
         if _PACKAGE_FETCH.search(line):
             fetched = True
         for found in _COMPONENT_ERROR.finditer(line):
-            message = found.group(1).strip().strip("'\"")
-            if message:
+            # Dex's message for the code, or nothing: the line's own text never
+            # reaches the reason, whoever printed it.
+            message = refusal_from_line(found.group(1))
+            if message is not None:
                 component = message
         stripped = line.strip()
         matched = _EXCEPTION_LINE.match(stripped)
@@ -931,16 +1074,349 @@ def _describe(row: Mapping[str, Any]) -> str:
 
 
 def _not_checked(reason: str, why: str) -> LoadCheck:
+    from .orchestration_jobs_plan import JobReach
+
     return LoadCheck(
-        report={"graph_check": {"status": "not_checked", "reason_code": reason}},
+        report={
+            "graph_check": {"status": "not_checked", "reason_code": reason},
+            "held_out_check": {"status": "not_checked", "reason_code": reason},
+            "job_reach": {"status": "not_checked", "reason_code": reason},
+        },
         warnings=[
             f"the derivation's graph was not compared with the component's: {why}"
         ],
+        reach=JobReach.unread(reason, why),
     )
 
 
-def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
-    """The comparison after a load that succeeded, or why it was not run."""
+# --- what else a job's dbt build runs (#1887) ------------------------------------
+
+
+def reach_check(document: Mapping[str, Any]) -> LoadCheck:
+    """The other tests each job runs beside its own checks, as the component
+    recorded them in its graph file (``scheduled_checks.jobs[].reached``):
+    dbt reads the name each check is selected by as a prefix, and adds every
+    test of a model it reaches, so a test or a folder sharing a check's name
+    runs in the job too, and one of the job's own checks another op's build
+    reaches runs again there (#1976), listed among its tests here alike.
+    Named for every job here; the derived job's price
+    counts them (:func:`.orchestration_jobs_plan.price_jobs`). A graph file
+    whose jobs are not a list, or a job record with no ``reached`` key, reads
+    ``no_reach_recorded``, and the reach is then unread for every job. A job
+    whose ``reached`` is ``null`` (dbt could not read the selection its checks
+    run by) is unread alone, listed under ``unread``."""
+
+    from .orchestration_jobs_plan import JobReach
+
+    split = document.get("scheduled_checks")
+    jobs = split.get("jobs") if isinstance(split, Mapping) else None
+    records = (
+        [j for j in jobs if isinstance(j, Mapping)] if isinstance(jobs, list) else None
+    )
+    if records is None or any(
+        not isinstance(j.get("name"), str)
+        or "reached" not in j
+        or not isinstance(j["reached"], list | None)
+        for j in records
+    ):
+        why = (
+            "the component's graph file does not record what else each job "
+            "runs beside its own checks"
+        )
+        return LoadCheck(
+            report={
+                "job_reach": {
+                    "status": "not_checked",
+                    "reason_code": "no_reach_recorded",
+                }
+            },
+            reach=JobReach.unread("no_reach_recorded", why),
+        )
+    reach: dict[str, list[Mapping[str, Any]] | None] = {
+        str(j["name"]): (
+            None
+            if j["reached"] is None
+            else [r for r in j["reached"] if isinstance(r, Mapping)]
+        )
+        for j in records
+    }
+    named = [
+        {
+            "name": name,
+            "tests": sorted(str(r.get("unique_id")) for r in found),
+        }
+        for name, found in sorted(reach.items())
+        if found
+    ]
+    report: dict[str, Any] = {
+        "status": "noted" if named else "clean",
+        "jobs": named,
+    }
+    unread = sorted(name for name, found in reach.items() if found is None)
+    if unread:
+        report["unread"] = unread
+    return LoadCheck(report={"job_reach": report}, reach=JobReach(jobs=reach))
+
+
+# --- where dbt's tag reading and the held-out rule disagree (#1886) ----------------
+
+#: Whether dbt's ``tag:`` method folds case on this host, as its ``fnmatch``
+#: does on Windows: a case variant is noted here only then.
+CASE_FOLDS = os.name == "nt"
+
+#: What each case does once the plan lands where the tag exclude is in force,
+#: and its fix, for a refusal or a note.
+_CASE_TEXT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run, so the tag exclude leaves "
+        "it out of each materialization and no job holds it; drop one of the two"
+    ),
+    "not_a_check": (
+        "is not an asset check ({test_kind}) and carries a held-out tag, so the "
+        "tag exclude leaves it out of the dbt build that runs it and no job can "
+        "reach it; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag, so it "
+        "runs in each materialization; add the dex_monitor tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags alone, which dbt's tag: method "
+        "does not read, so it runs in each materialization"
+    ),
+    "tagged_node": (
+        "carries a held-out tag, so its component keeps one exclude selector per "
+        "held-out test, which dagster-dbt folds into a YAML selector above 200 "
+        "resources, where dbt matches nothing with it; a node's tags never reach "
+        "its tests, so remove the tag"
+    ),
+    "tagged_parent": (
+        "carries a held-out tag and a test the component runs reads it, so the "
+        "component keeps one exclude selector per held-out test, which fails "
+        "above 200 resources; remove the tag"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on Windows: excluded there though Dex does not hold it out"
+    ),
+}
+#: The same where the tag exclude is not in force: the component keeps one
+#: selector per held-out test, or excludes nothing (no check carries a
+#: held-out tag). The node kinds only arise there, and read as above.
+_CASE_TEXT_KEPT = {
+    "both_cadences": (
+        "carries both dex_scheduled and dex_every_run: dex_every_run keeps it in "
+        "each materialization while the component excludes by one selector per "
+        "test, but the tag exclude would leave it running nowhere; drop one of "
+        "the two"
+    ),
+    "not_a_check": (
+        "is not an asset check ({test_kind}) and carries a held-out tag: no tag "
+        "exclude is in force, so it runs where dbt runs it, but the tag exclude "
+        "would leave it running nowhere; drop the tag"
+    ),
+    "marker_without_tag": (
+        "carries the meta.dex.monitor marker without the dex_monitor tag: its own "
+        "selector excludes it while the component excludes by one selector per "
+        "test, but no dbt tag criterion reaches the marker; add the dex_monitor "
+        "tag"
+    ),
+    "tag_in_config_only": (
+        "carries a held-out tag in config.tags alone: its own selector excludes "
+        "it while the component excludes by one selector per test, but dbt's "
+        "tag: method reads the node tags alone"
+    ),
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on Windows: Dex does not hold it out, and no tag exclude "
+        "is in force, so it runs where dbt runs it"
+    ),
+}
+
+
+def _tag_in_force(split: Mapping[str, Any]) -> bool:
+    """Whether the graph file records the tag exclude as the one in force: the
+    ``tag`` form excluding something, rather than one selector per test, or
+    nothing."""
+
+    exclude = split.get("exclude")
+    if not isinstance(exclude, Mapping):
+        return True
+    return exclude.get("form") == "tag" and bool(exclude.get("items"))
+
+
+def _case_line(case: Mapping[str, Any], tag_in_force: bool = True) -> str:
+    kind = str(case.get("kind"))
+    texts = _CASE_TEXT if tag_in_force else {**_CASE_TEXT, **_CASE_TEXT_KEPT}
+    if kind == "case_variant" and case.get("node"):
+        texts = _CASE_TEXT
+    text = texts.get(kind, kind)
+    return f"{case.get('unique_id')} {text.format(test_kind=case.get('test_kind'))}"
+
+
+#: The held-out cases of the code location as it stood before the plan, or
+#: ``None`` with the reason code they could not be had for.
+PrePlanCases = tuple[list[Mapping[str, Any]] | None, str | None]
+
+_BEFORE_WHY = {
+    "pre_plan_not_loadable": (
+        "the code location before the plan holds no Dex component a load reads "
+        "(no Dagster project, no Dex component, or an ejected location)"
+    ),
+    "pre_plan_load_failed": "the code location before the plan does not load",
+    "pre_plan_graph_unread": (
+        "the load of the code location before the plan wrote no graph file "
+        "recording held-out cases"
+    ),
+}
+
+
+def pre_plan_cases(
+    repo_root: Path, dbt_dir: Path, path: str, schedule_path: str
+) -> PrePlanCases:
+    """The held-out cases the Dex component records when the code location
+    loads as it stood before the plan: a second ``dg check defs``, on a
+    throwaway copy with no edit overlaid, so dbt parses on the component's own
+    target and settings, exactly as the load of the plan's copy did."""
+
+    from ..orchestration_templates import DEX_COMPONENT_TYPE
+    from .orchestration_eject import read_marker
+
+    with post_plan_copy(repo_root, dbt_dir, path, (), ()) as copy:
+        location = copy.orchestration_dir
+        if (
+            not _is_dg_project(location)
+            or read_marker(location) is not None
+            or not _holds_component(location, DEX_COMPONENT_TYPE)
+        ):
+            return None, "pre_plan_not_loadable"
+        skip_package_install(location)
+        scratch = copy.root.parent / "s"
+        scratch.mkdir()
+        outcome = run_load(location, scratch, timeout=LOAD_TIMEOUT_SECONDS)
+        if outcome.timed_out or outcome.returncode != 0:
+            return None, "pre_plan_load_failed"
+        graph_path = copy.root / PurePosixPath(schedule_path).parent / GRAPH_FILE
+        try:
+            document = json.loads(graph_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None, "pre_plan_graph_unread"
+        split = (
+            document.get("scheduled_checks") if isinstance(document, Mapping) else None
+        )
+        cases = split.get("cases") if isinstance(split, Mapping) else None
+        if not isinstance(cases, list):
+            return None, "pre_plan_graph_unread"
+        return [case for case in cases if isinstance(case, Mapping)], None
+
+
+def held_out_check(
+    document: Mapping[str, Any],
+    cases_before: Callable[[], PrePlanCases] | None = None,
+    *,
+    case_folds: bool | None = None,
+) -> LoadCheck:
+    """The cases the component recorded in its graph file
+    (``scheduled_checks.cases``) read against the code location as it stood
+    before the plan (#1886).
+
+    A refusable case the code location did not have before the plan is one
+    the plan's edits make, and refuses it, naming each unique id: a case is
+    new where its unique id and kind are not among ``cases_before()`` (a
+    second load, of the code location with no edit overlaid). Every other
+    case is a note. ``cases_before`` is called only where a refusable case is
+    recorded. A case variant is a note on Windows alone, and never refuses.
+    Where the code location before the plan cannot be judged, each case is
+    noted and ``before`` says why. Notes and refusals say what each case does
+    under the exclude the component recorded as in force."""
+
+    folds = CASE_FOLDS if case_folds is None else case_folds
+    split = document.get("scheduled_checks")
+    cases = split.get("cases") if isinstance(split, Mapping) else None
+    if not isinstance(split, Mapping) or not isinstance(cases, list):
+        return LoadCheck(
+            report={
+                "held_out_check": {
+                    "status": "not_checked",
+                    "reason_code": "no_cases_recorded",
+                }
+            },
+            warnings=[
+                "the component's graph file records no held-out cases, so the plan "
+                "did not check where dbt's tag selection and Dex's held-out rule "
+                "disagree"
+            ],
+        )
+    in_force = _tag_in_force(split)
+    recorded = [
+        case
+        for case in cases
+        if isinstance(case, Mapping)
+        and isinstance(case.get("unique_id"), str)
+        and (case.get("kind") != "case_variant" or folds)
+    ]
+    refusable = [
+        c for c in recorded if c.get("refusable") and c.get("kind") != "case_variant"
+    ]
+    before: dict[str, Any] = {"status": "not_needed"}
+    new: list[Mapping[str, Any]] = []
+    if refusable:
+        found: list[Mapping[str, Any]] | None
+        if cases_before is None:
+            found, reason = None, "pre_plan_not_loadable"
+        else:
+            found, reason = cases_before()
+        if found is None:
+            before = {"status": "not_compared", "reason_code": reason}
+        else:
+            standing = {(case.get("unique_id"), case.get("kind")) for case in found}
+            new = [
+                c for c in refusable if (c["unique_id"], c.get("kind")) not in standing
+            ]
+            before = {"status": "compared"}
+    if new:
+        raise CodeLocationLoadError(
+            "the plan's edits make a test that dbt's tag selection and Dex's "
+            "held-out rule read apart, one the code location before the plan "
+            "did not have: "
+            + "; ".join(_case_line(case, in_force) for case in new)
+            + ". Fix it, then plan again"
+        )
+    exclude = split.get("exclude")
+    form = exclude.get("form") if isinstance(exclude, Mapping) else None
+    report = {
+        "held_out_check": {
+            "status": "noted" if recorded else "clean",
+            "exclude": form if form in ("tag", "per_test") else None,
+            "cases": [
+                {"unique_id": case["unique_id"], "kind": case.get("kind")}
+                for case in recorded
+            ],
+            "before": before,
+        }
+    }
+    warnings = [
+        f"{_case_line(case, in_force)} (it stands in the project, so the plan "
+        "goes ahead)"
+        for case in recorded
+    ]
+    if before["status"] == "not_compared":
+        why = _BEFORE_WHY.get(str(before.get("reason_code")), "")
+        warnings.append(
+            f"no held-out case was told new from standing ({why}), so each is "
+            "noted and none refused; see data.orchestration.held_out_check.before"
+        )
+    return LoadCheck(report=report, warnings=warnings)
+
+
+def _compare(
+    copy: LoadCopy,
+    schedule_path: str,
+    cases_before: Callable[[], PrePlanCases] | None = None,
+) -> LoadCheck:
+    """The comparison after a load that succeeded, or why it was not run, and
+    the held-out cases the graph file records read against the plan
+    (:func:`held_out_check`)."""
 
     from .. import graph_check
     from ..dbt_project import load as load_project
@@ -983,12 +1459,22 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
             f"{schedule_path} (the component names another file), so its "
             "downstream entries are not the ones read here",
         )
+    # Refuses where the plan's edits make a case, before any comparison.
+    held = held_out_check(document, cases_before)
+    # What else each job runs, for the plan's report and the job's price.
+    reach = reach_check(document)
+    held.report.update(reach.report)
+    held.reach = reach.reach
 
     manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
     if manifest is None:
         # A disabled model is known from the manifest alone: comparing with
         # none would read an edge into it as one the graphs disagree on.
-        return _not_checked(str(reason), str(why))
+        skipped = _not_checked(str(reason), str(why))
+        skipped.report.update(held.report)
+        skipped.warnings.extend(held.warnings)
+        skipped.reach = held.reach
+        return skipped
     view = load_project(copy.dbt_dir, read_manifest=False)
     found = graph_check.compare_project(view, manifest=manifest, graph=graph)
     rows = graph_disagreements(found)
@@ -1024,14 +1510,15 @@ def _compare(copy: LoadCopy, schedule_path: str) -> LoadCheck:
     }
     if found.limits:
         report["graph_check"]["limits"] = list(found.limits)
-    warnings: list[str] = []
+    report.update(held.report)
+    warnings: list[str] = list(held.warnings)
     if rows:
         warnings.append(
             f"the component's graph and the derivation's disagree on {len(rows)} "
             "entr" + ("y" if len(rows) == 1 else "ies") + ", none reaching a "
             "downstream entry; listed under data.orchestration.graph_disagreements"
         )
-    return LoadCheck(report=report, warnings=warnings)
+    return LoadCheck(report=report, warnings=warnings, reach=held.reach)
 
 
 def _component_target_paths(location: Path) -> list[str]:
@@ -1242,6 +1729,20 @@ def _edited_digests(
     return out
 
 
+def _refuse_moved(was: Mapping[str, str | None], now: Mapping[str, str | None]) -> None:
+    """Refuses the plan where a file it edits changed between two digest
+    reads around a load (#1825): the plan would pin the new text, though the
+    load read the earlier one."""
+
+    moved = sorted(name for name in was if was[name] != now.get(name))
+    if moved:
+        raise CodeLocationLoadError(
+            f"{', '.join(moved)} changed while the code location was loading, "
+            "so the load read an earlier text than the plan would pin; the plan "
+            "is not stored. Plan again"
+        )
+
+
 def _require_dagster(path: str) -> None:
     from ..dagster_dependency import DagsterDependencyError, missing_distributions
 
@@ -1271,6 +1772,7 @@ def check_code_location(
     ``[dagster]`` extra is missing."""
 
     from .orchestration_edits import SCHEDULE_FILE
+    from .orchestration_jobs_plan import JobReach
 
     path = engine.config.orchestration.path
     if no_parse:
@@ -1278,12 +1780,22 @@ def check_code_location(
             report={
                 "load": {"status": "not_run", "reason_code": "no_parse"},
                 "graph_check": {"status": "not_checked", "reason_code": "no_parse"},
+                "held_out_check": {
+                    "status": "not_checked",
+                    "reason_code": "no_parse",
+                },
+                "job_reach": {"status": "not_checked", "reason_code": "no_parse"},
             },
             warnings=[
                 "dg check defs not run: the plan was stored with no_parse, so the "
                 f"code location at {path} was not loaded as the plan leaves it, and "
                 "the derivation's graph was not compared with the component's"
             ],
+            reach=JobReach.unread(
+                "no_parse",
+                "the plan was stored with no_parse, so the code location was not "
+                "loaded",
+            ),
         )
     _require_dagster(path)
     repo_root = Path(engine.require_repo_root("loading the code location"))
@@ -1313,13 +1825,7 @@ def check_code_location(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
         after = _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
-        moved = sorted(name for name in before if before[name] != after.get(name))
-        if moved:
-            raise CodeLocationLoadError(
-                f"{', '.join(moved)} changed while the code location was loading, "
-                "so the load read an earlier text than the plan would pin; the plan "
-                "is not stored. Plan again"
-            )
+        _refuse_moved(before, after)
         if outcome.timed_out:
             raise CodeLocationLoadError(
                 f"the code location at {path} did not load within the "
@@ -1332,7 +1838,19 @@ def check_code_location(
                 f"the code location at {path} does not load as the plan leaves it: "
                 f"{reason}"
             )
-        compared = _compare(copy, schedule_path)
+        compared = _compare(
+            copy,
+            schedule_path,
+            cases_before=lambda: pre_plan_cases(
+                repo_root, dbt_dir, path, schedule_path
+            ),
+        )
+        # The second load (`pre_plan_cases`, run where the graph records a
+        # refusable case) opens the same window again: a save during it is
+        # read here, against the digests the first load left.
+        _refuse_moved(
+            after, _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
+        )
         report = {"load": {"status": "loaded", "command": "dg check defs"}}
         if without_deps:
             report["load"]["dbt_deps"] = "not_run"
@@ -1344,7 +1862,7 @@ def check_code_location(
                 "the load's copy left out links pointing outside the repository: "
                 + ", ".join(sorted(copy.skipped_links))
             )
-        return LoadCheck(report=report, warnings=warnings)
+        return LoadCheck(report=report, warnings=warnings, reach=compared.reach)
 
 
 def attach(result: Any, check: LoadCheck | None) -> Any:

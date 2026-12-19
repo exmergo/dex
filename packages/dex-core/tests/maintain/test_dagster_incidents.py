@@ -41,7 +41,6 @@ from exmergo_dex_core.config import (
 from exmergo_dex_core.maintain import dagster_runs
 from exmergo_dex_core.maintain.dagster_incidents import (
     GRAPH_FILE,
-    OUTCOMES,
     check_tests,
     dagster_history,
 )
@@ -70,7 +69,12 @@ def _named(manifest: dict[str, Any]) -> dict[str, Any]:
 def _check(
     status: str | None, name: str = TEST_NAME, key: str = ORDERS
 ) -> CheckOutcome:
-    return CheckOutcome(asset_key=key, check=name, status=status)
+    return CheckOutcome(
+        asset_key=key,
+        check=name,
+        status=status,
+        success={"SUCCEEDED": True, "FAILED": False}.get(status),
+    )
 
 
 def _drun(
@@ -196,6 +200,35 @@ def test_a_check_no_test_answers_is_left_unmapped():
     assert found.ambiguous == frozenset()
 
 
+def test_a_dex_verify_check_the_graph_lists_is_counted_apart_and_not_folded():
+    # Dex verify's own checks (#1728) are no dbt test: the graph file lists
+    # them under dex_checks, so they are neither unmapped nor folded.
+    dex_check = "dex_columns_e477d4f2"
+    run = _drun("r1", T0, _check("FAILED", name=dex_check))
+    graph = {"dex_checks": {"checks": [{"asset": ORDERS, "check": dex_check}]}}
+    manifest = _named(_manifest(elementary=False))
+    listed = dagster_history([run], manifest=manifest, claims={}, graph=graph)
+    assert (listed.dex_checks, listed.unmapped, listed.observations) == (1, 0, ())
+    # A Dex check's name is enough: an execution from before its claim
+    # changed is no longer in today's graph, and is still no dbt test.
+    unlisted = dagster_history([run], manifest=manifest, claims={}, graph={})
+    assert (unlisted.dex_checks, unlisted.unmapped) == (1, 0)
+    # The pair: a check of no test and no Dex name is unmapped.
+    other = _drun("r2", T0, _check("FAILED", name="custom_check"))
+    assert (
+        dagster_history([other], manifest=manifest, claims={}, graph={}).unmapped == 1
+    )
+
+
+def test_a_dex_checks_section_that_is_no_list_lists_nothing():
+    run = _drun("r1", T0, _check("FAILED", name="custom_check"))
+    graph = {"assets": [], "dex_checks": {"checks": 1}}
+    built = dagster_history(
+        [run], manifest=_named(_manifest(elementary=False)), claims={}, graph=graph
+    )
+    assert (built.dex_checks, built.unmapped) == (0, 1)
+
+
 # --- a status is an outcome ---------------------------------------------------
 
 
@@ -204,13 +237,12 @@ def test_a_check_no_test_answers_is_left_unmapped():
     [
         ("SUCCEEDED", "good"),
         ("FAILED", "bad"),
-        ("EXECUTION_FAILED", "bad"),
+        ("EXECUTION_FAILED", "unobserved"),
         ("SKIPPED", "unobserved"),
         ("IN_PROGRESS", "unobserved"),
     ],
 )
 def test_each_execution_status_is_one_outcome(status: str, outcome: str):
-    assert OUTCOMES[status] == outcome
     built = dagster_history(
         [_drun("r1", T0, _check(status))],
         manifest=_named(_manifest(elementary=False)),
@@ -865,3 +897,211 @@ def test_vars_that_stand_in_for_the_run_identity_are_warned_about(
     else:
         [warning] = warned
         assert named in warning
+
+
+# --- the declared schedule (#1733) -------------------------------------------------
+
+_DAILY_ORDERS = """\
+version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+
+
+def _daily(days_back: Sequence[int]) -> list[datetime]:
+    today = datetime.now(UTC).replace(hour=5, minute=1, second=0, microsecond=0)
+    return [today - timedelta(days=n) for n in days_back]
+
+
+def _scheduled(root: Path, text: str = _DAILY_ORDERS) -> None:
+    folder = root / "orchestration"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "dex_schedule.yml").write_text(text)
+
+
+def test_a_daily_schedule_with_one_day_missing_reports_one_declared_missed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    _scheduled(root)
+    times = _daily([5, 4, 2, 1])  # three days back is missing
+    data = _incidents(root, _instance(["SUCCEEDED"] * 4, times=times), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    assert schedule["file"] == "read"
+    assert schedule["heartbeat"]["basis"] == "orchestrator"
+    assert schedule["heartbeat"]["schedule"]["basis"] == "declared"
+    assert schedule["heartbeat"]["schedule"]["cron"] == "0 5 * * *"
+    assert schedule["missed_runs"] == 1
+    [model] = schedule["models"]
+    assert (model["model"], model["basis"], model["asset_key"]) == (
+        "orders",
+        "declared",
+        "shop/orders",
+    )
+    # Today's tick, once its grace has passed, is missed too: no run fills it.
+    now = datetime.now(UTC)
+    today = now.hour * 60 + now.minute >= 5 * 60 + 15
+    assert model["missed_runs"] == (2 if today else 1)
+    assert model["on_time"] == {"numerator": 4, "denominator": 6 if today else 5}
+
+
+def test_the_same_history_with_no_schedule_file_falls_back_to_derived(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    times = _daily([5, 4, 2, 1])
+    data = _incidents(root, _instance(["SUCCEEDED"] * 4, times=times), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    assert schedule["file"] == "absent"
+    assert schedule["heartbeat"]["schedule"]["basis"] == "derived"
+    assert schedule["missed_runs"] == 1
+    assert schedule["models"] == []
+
+
+def test_an_unreachable_instance_leaves_missed_runs_unchecked_never_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    _scheduled(root)
+    data = _incidents(root, FakeDagster(status=503), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    unreachable = {"status": "unchecked", "reason_code": "unreachable"}
+    assert schedule["missed_runs"] == unreachable
+    [model] = schedule["models"]
+    assert model["missed_runs"] == unreachable
+    assert model["on_time"] == unreachable
+
+
+def test_a_heartbeat_with_fewer_than_two_runs_has_no_missed_run_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    _scheduled(root)
+    data = _incidents(root, _instance(["SUCCEEDED"], times=_daily([1])), monkeypatch)
+
+    schedule = data["sources"]["dagster"]["schedule"]
+    assert schedule["missed_runs"] == {
+        "status": "unchecked",
+        "reason_code": "too_few_runs",
+    }
+
+
+@pytest.mark.parametrize(
+    "status", ["EXECUTION_FAILED", "FAILED", "SUCCEEDED", "SKIPPED"]
+)
+def test_no_evaluation_never_opens_or_closes(tmp_path, monkeypatch, status):
+    root = _named_project(tmp_path)
+    fake = _instance([status])
+    for rows in fake.executions.values():
+        rows[0]["evaluation"] = None
+    data = _incidents(root, fake, monkeypatch)
+    assert data["sources"]["dagster"]["status"] == "read"
+    assert not data["incidents"]
+    fake = _instance(["SUCCEEDED", "FAILED", status, status])
+    for rows in fake.executions.values():
+        for row in rows[:2]:
+            row["evaluation"] = None
+    [incident] = _incidents(root, fake, monkeypatch)["incidents"]
+    # The existing lifecycle can mark an old gap stale, never recovered.
+    assert incident["state"] in {"open", "no_longer_observed"}
+    assert incident["first_observed"]["run"] == "dg-2"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "stale",
+        "other",
+        "ambiguous",
+        "missing",
+        "later",
+        "overlap",
+        "newer",
+        "recorded",
+        "wrong_manifest",
+        "changed",
+    ],
+)
+def test_failed_run_needs_same_invocation_evidence(tmp_path, monkeypatch, case):
+    root = _named_project(tmp_path)
+    start, later = _now_hourly(2)
+    rid = "abcdef0-1234"
+    check = (("shop", "orders"), TEST_NAME)
+    runs = [
+        _graphql_run(
+            rid,
+            status="FAILURE",
+            start=start.timestamp(),
+            end=start.timestamp() + 60,
+            checks=[check],
+        )
+    ]
+    executions = [{"runId": rid, "status": "EXECUTION_FAILED"}]
+    if case == "later":
+        runs.insert(0, _graphql_run("later", start=later.timestamp(), checks=[check]))
+        executions.insert(0, {"runId": "later", "status": "SUCCEEDED"})
+    doc = {
+        "metadata": {
+            "generated_at": (later if case == "stale" else start).isoformat(),
+            "invocation_id": "inv-1",
+        },
+        "results": [
+            {"unique_id": TEST, "status": "skipped"},
+            {
+                "unique_id": "model.shop.customers"
+                if case == "other"
+                else "model.shop.orders",
+                "status": "error",
+                "message": TAG_SECRET,
+            },
+        ],
+    }
+    if case == "overlap":
+        _run_results(
+            root,
+            {TEST: "pass"},
+            at=start + timedelta(seconds=10),
+            started=start - timedelta(seconds=30),
+        )
+    if case == "newer":
+        _run_results(root, {TEST: "skipped", "model.shop.orders": "error"}, at=later)
+    if case == "recorded":
+        from exmergo_dex_core.transform.node_record import record_node_runs
+
+        _run_results(root, {TEST: "pass"}, at=later, invocation="measured")
+        record_node_runs(root / "target")
+        _run_results(root, {OTHER: "pass"}, at=later + timedelta(minutes=3))
+    historical = _manifest(elementary=False)
+    historical["metadata"]["invocation_id"] = (
+        "other" if case == "wrong_manifest" else "inv-1"
+    )
+    if case == "changed":
+        historical["nodes"][TEST]["depends_on"]["nodes"] = ["model.shop.former"]
+        historical["nodes"]["model.shop.former"] = {
+            "name": "former",
+            "resource_type": "model",
+        }
+        doc["results"].append({"unique_id": "model.shop.former", "status": "error"})
+    for nonce in ["1111111", "2222222"] if case == "ambiguous" else ["1111111"]:
+        directory = root / "target" / f"shop-abcdef0-{nonce}"
+        directory.mkdir()
+        (directory / "manifest.json").write_text(json.dumps(historical))
+        if case != "missing":
+            (directory / "run_results.json").write_text(json.dumps(doc))
+    data = _incidents(root, FakeDagster(runs, {check: executions}), monkeypatch)
+    assert not data["incidents"]
+    assert TAG_SECRET not in json.dumps(data)
+    notes = " ".join(data.get("notes", []))
+    assert ("was skipped because 'orders' failed to build" in notes) == (
+        case in {"match", "overlap", "newer"}
+    )
+    assert (rid in notes) == (case not in {"later", "newer", "recorded"})
+    if case == "changed":
+        assert "former" in notes
