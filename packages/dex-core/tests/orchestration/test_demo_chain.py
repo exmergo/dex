@@ -53,6 +53,8 @@ from .demo_chain import (
     MODELS,
     PARTITIONED_MODEL,
     RELATIONS_MACRO,
+    ROLES,
+    SHIPMENTS,
     STAGED,
     UNIQUE,
     Partitioned,
@@ -60,6 +62,7 @@ from .demo_chain import (
     Story,
     chain,
     entries,
+    execute,
     network_guard,
     partitioned,
     query,
@@ -70,6 +73,11 @@ from .partition_runs import builds, failure, materialized, relation_reads
 
 pytestmark = requires_orchestration
 
+#: Step 8's shipments landed after the full refresh: one captured inside the
+#: week, one the day before it.
+IN_WEEK = "landed-in-week"
+BEFORE_WEEK = "landed-before-week"
+
 
 @dataclass
 class Told:
@@ -78,7 +86,7 @@ class Told:
     full: PartitionedRun
     week: PartitionedRun
     attempts: list[dict[str, Any]]
-    children: set[str]
+    children: dict[str, str]
 
 
 @pytest.fixture(scope="module")
@@ -98,11 +106,26 @@ def told(tmp_path_factory: pytest.TempPathFactory) -> Told:
             full = run_partitions(
                 story.made, step, first, last, full_refresh=True, instance=instance
             )
+            _land_around_the_week(story, step)
             week = run_partitions(
                 story.made, step, *step.week, full_refresh=None, instance=instance
             )
         children = guard.children(story.control[1])
         return Told(story, step, full, week, guard.attempts(), children)
+
+
+def _land_around_the_week(story: Story, step: Partitioned) -> None:
+    week_start = date.fromisoformat(step.week[0])
+    for shipment, day in (
+        (IN_WEEK, week_start),
+        (BEFORE_WEEK, week_start - timedelta(days=1)),
+    ):
+        stamp = f"timestamp '{day.isoformat()} 12:00:00'"
+        execute(
+            story.made,
+            f"insert into {SHIPMENTS} (shipment_id, carrier, parcels, shipped_at, "  # noqa: S608
+            f"loaded_at) values ('{shipment}', 'north', 1, {stamp}, {stamp})",
+        )
 
 
 def _checks(run: Any) -> dict[str, Any]:
@@ -135,7 +158,7 @@ def test_no_process_the_chain_started_reached_past_loopback(told: Told):
     started."""
 
     assert told.attempts == []
-    assert told.children
+    assert ROLES - set(told.children.values()) == set(), told.children
     assert told.story.telemetry_enabled is False
 
 
@@ -224,6 +247,9 @@ def test_step_3_the_dev_build_ran_dbt_through_dagster_into_the_dev_target(told: 
     for model in MODELS:
         assert (DEV_SCHEMA, model) not in story.dev_before
         assert (DEV_SCHEMA, model) in story.dev_after
+    # The engine's own verdict: a run Dagster fails after dbt exits 0 leaves
+    # dbt's and the warehouse's readings above as they are.
+    assert story.build.summary["success"] is True, story.build.summary
 
 
 # --- step 4: the schedule -------------------------------------------------------------
@@ -429,9 +455,11 @@ def test_step_8_a_whole_range_full_refresh_builds_every_partition(told: Told):
     assert materialized(full.result, PARTITIONED_MODEL) == told.step.keys
     # A table, never a view, holding every row of its parent (#1925 aside).
     assert full.relation == "BASE TABLE"
+    # The parent's rows then, before the week's shipments landed.
     ((parent,),) = query(
         told.story.made,
-        f"select count(*) from {DEPLOY_SCHEMA}.stg_shipments",  # noqa: S608
+        f"select count(*) from {DEPLOY_SCHEMA}.stg_shipments "  # noqa: S608
+        f"where shipment_id not in ('{IN_WEEK}', '{BEFORE_WEEK}')",
     )
     assert full.rows == parent
 
@@ -458,7 +486,15 @@ def test_step_8_a_one_week_backfill_is_one_run_and_one_dbt_build(told: Told):
     ran = [a for a in week.dbt_args if a.get("which") == "build"]
     assert len(ran) == 1 and not ran[0].get("full_refresh")
     assert materialized(week.result, PARTITIONED_MODEL) == told.step.keys[-7:]
-    assert week.rows == told.full.rows
+    # The rows dbt processed: the shipment inside the week, not the one
+    # before it.
+    landed = query(
+        told.story.made,
+        f"select shipment_id from {DEPLOY_SCHEMA}.{PARTITIONED_MODEL} "  # noqa: S608
+        f"where shipment_id in ('{IN_WEEK}', '{BEFORE_WEEK}')",
+    )
+    assert landed == [(IN_WEEK,)]
+    assert week.rows == told.full.rows + 1
 
 
 def test_the_chain_runs_in_one_tree(told: Told):
