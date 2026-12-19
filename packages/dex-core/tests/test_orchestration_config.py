@@ -125,6 +125,7 @@ def test_an_orchestrator_dex_does_not_drive_is_refused(written):
         ("0 0 5 * *", "0 0 5 * *"),
         ("0 0 5-6 * *", "0 0 5-6 * *"),
         ("0 0 * * 1-5", "0 0 * * 1-5"),
+        ("0 0 * * 0-7", "0 0 * * 0-7"),
         ("  0   5 * *   *  ", "0 5 * * *"),
     ],
 )
@@ -186,6 +187,11 @@ def test_a_five_field_cron_is_kept_with_single_spaces(written, stored):
             "0 0 * * MON-1",
             "the day of week field 'MON-1' has a range whose start and end are equal; "
             "write 'MON', not 'MON-1'",
+        ),
+        (
+            "0 0 * * SUN-0",
+            "the day of week field 'SUN-0' has a range whose start and end are equal; "
+            "write 'SUN', not 'SUN-0'",
         ),
         (
             "0 0 1,5-5 * *",
