@@ -70,7 +70,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1571,20 +1570,68 @@ def refuse_collision(root: Path) -> None:
         )
 
 
+def rollback_paths(files: list[Path], directories: list[Path]) -> list[Path]:
+    """Remove what a write made, newest first, and return each path that could
+    not be removed: every other path is still tried. A folder another process
+    wrote into is not emptied to make it removable: its ``rmdir`` fails, the
+    folder is returned, and what is inside it is left as it is (#1898)."""
+
+    left: list[Path] = []
+    for path in reversed(files):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(path)
+    for path in reversed(directories):
+        try:
+            path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(path)
+    return left
+
+
+def name_left(error: BaseException, left: list[Path]) -> None:
+    """Name the paths a rollback left in the error itself, not only in a note:
+    the CLI's envelope reads ``str(exc)`` alone, so a note never reaches the
+    caller (#1898). The original error stays primary, and a path the message
+    already names is not named twice."""
+
+    unnamed = [path for path in left if path.as_posix() not in str(error)]
+    if not unnamed:
+        return
+    named = ", ".join(path.as_posix() for path in unnamed)
+    note = f"dex demo left in place what it could not remove, or did not make: {named}"
+    if error.args and isinstance(error.args[0], str) and error.args[0]:
+        error.args = (f"{error.args[0]}. {note}", *error.args[1:])
+    else:
+        error.add_note(note)
+
+
 def write_project(
-    root: Path, project: DemoProject, made: list[Path] | None = None
+    root: Path,
+    project: DemoProject,
+    made: list[Path] | None = None,
+    made_files: list[Path] | None = None,
+    made_dirs: list[Path] | None = None,
 ) -> list[str]:
     """Write every file under ``root/PROJECT_DIR``, create-only, and return the
-    paths written relative to ``root``. On a failure the files written so far are
-    removed again, so a half-written project is never left behind.
+    paths written relative to ``root``. On a failure only the files and folders
+    written so far are removed again, newest first, so a half-written project
+    is never left behind and nothing another process wrote is removed (#1898).
 
-    ``made`` is given the demo's directory the moment it is created, for a
-    caller whose own later step fails to remove it (#1741): the directory is
-    this run's alone, since it is created exclusively."""
+    ``made`` is given the demo's directory the moment it is created, and
+    ``made_files``/``made_dirs`` every file and folder as it is created, for a
+    caller whose own later step fails to take them back (#1741)."""
 
     refuse_collision(root)
     owned = root / DEMO_DIR
     base = root / PROJECT_DIR
+    files: list[Path] = made_files if made_files is not None else []
+    directories: list[Path] = made_dirs if made_dirs is not None else []
     try:
         # Exclusive: a directory that appeared since the check is refused here,
         # before anything is written, so the rollback below removes only ours.
@@ -1592,14 +1639,23 @@ def write_project(
     except FileExistsError:
         refuse_collision(root)
         raise
+    directories.append(owned)
     if made is not None:
         made.append(owned)
     try:
         for relative, text in project.files:
             path = base / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
+            missing: list[Path] = []
+            parent = path.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for directory in reversed(missing):
+                directory.mkdir()
+                directories.append(directory)
             # "x": a file that appeared since the check is refused, not replaced.
             with path.open("x", encoding="utf-8", newline="\n") as handle:
+                files.append(path)
                 handle.write(text)
         # The sources were written before the builds that read them, so a
         # reader comparing their times with the manifest's does not call the
@@ -1608,12 +1664,14 @@ def write_project(
         written_at = project.sources_written_at.timestamp()
         for relative, _ in project.sources:
             os.utime(base / relative, (written_at, written_at))
-    except BaseException:
-        shutil.rmtree(owned, ignore_errors=True)
+    except BaseException as error:
+        left = rollback_paths(files, directories)
         # Released to the caller's rollback only once it is gone: a folder the
-        # removal could not finish stays the caller's to remove again.
+        # removal could not finish stays the caller's to remove again, and the
+        # paths left are named on the error either way.
         if made is not None and owned in made and not owned.exists():
             made.remove(owned)
+        name_left(error, left)
         raise
     return [f"{PROJECT_DIR}/{relative}" for relative, _ in project.files]
 
@@ -1637,12 +1695,14 @@ __all__ = [
     "duplicated_keys",
     "history_tables",
     "late_shipments",
+    "name_left",
     "project_collision",
     "project_digest",
     "project_models",
     "project_sources",
     "refuse_collision",
     "refuse_target_name",
+    "rollback_paths",
     "seeded_tests",
     "shipments_table",
     "write_project",
