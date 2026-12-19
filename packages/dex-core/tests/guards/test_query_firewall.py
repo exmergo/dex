@@ -182,6 +182,59 @@ def test_a_table_function_is_refused_by_name(sql: str, fragment: str, cache: Dex
 
 
 @pytest.mark.parametrize(
+    ("sql", "fragment", "hint"),
+    [
+        (
+            "SELECT * FROM duckdb_tables()",
+            "table function duckdb_tables is not permitted",
+            "explore inventory",
+        ),
+        (
+            "SELECT * FROM duckdb_columns()",
+            "table function duckdb_columns is not permitted",
+            "explore inventory",
+        ),
+        (
+            "SELECT * FROM generate_series(1, 5)",
+            "table function generate_series is not permitted",
+            "model or a calendar table",
+        ),
+        (
+            "SELECT * FROM range(5)",
+            "table function range is not permitted",
+            "model or a calendar table",
+        ),
+        (
+            "SELECT * FROM DATE_SERIES(1, 5)",
+            "table function date_series is not permitted",
+            "model or a calendar table",
+        ),
+        (
+            "SELECT * FROM read_parquet('x.parquet')",
+            "table function read_parquet is not permitted",
+            "explore inventory",
+        ),
+        (
+            "SELECT * FROM RAW_LISTINGS, generate_series(1, 5) AS g",
+            "table function generate_series is not permitted",
+            "model or a calendar table",
+        ),
+    ],
+)
+def test_a_table_function_called_in_from_is_refused_by_name(
+    sql: str, fragment: str, hint: str, cache: DexCache
+):
+    """A bare function call in FROM returns rows the cache never profiled, so
+    it is refused by name, naming the function and pointing at what can answer
+    for the relations and rows it would have returned."""
+
+    message = _refusal_in(sql, cache, "duckdb")
+    assert fragment in message
+    assert hint in message
+    assert "unnest of" not in message
+
+
+@pytest.mark.parametrize(
     ("sql", "expected_tables"),
     [
         (
