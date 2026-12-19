@@ -424,6 +424,59 @@ def test_a_source_is_read_only_inside_the_allowlist(tmp_path: Path):
     assert outside["cost"]["reason"] == test_cost.OUTSIDE_ALLOWLIST
 
 
+def test_a_quoted_mixed_case_snowflake_source_is_priced_from_its_own_table(
+    tmp_path: Path,
+):
+    # "Orders" beside ORDERS (#1848): the quoted source is its own table, and
+    # an unquoted source is upper-cased as Snowflake resolves it.
+    sizes = {"DB.RAW.Orders": (1, 111, "table"), "DB.RAW.ORDERS": (1, 999, "table")}
+    quoted = {
+        "source.p.raw.orders": {
+            "source_name": "raw",
+            "name": "orders",
+            "database": "DB",
+            "schema": "RAW",
+            "identifier": "Orders",
+            "relation_name": '"DB"."RAW"."Orders"',
+        }
+    }
+    adapter = _Adapter(sizes)
+    adapter.name = "snowflake"
+    row = _row(reads=[{"relation": "source('raw', 'orders')"}])
+    _price(
+        _engine("snowflake", prod="DB.ANALYTICS"),
+        [row],
+        adapter,
+        _view(tmp_path, {}, quoted),
+    )
+    assert row["cost"]["relations"] == ["DB.RAW.Orders"]
+    assert row["cost"]["estimate"] == 111.0
+    assert adapter.asked == ["DB.RAW.Orders"]
+
+    unquoted = {
+        "source.p.raw.orders": {
+            "source_name": "raw",
+            "name": "orders",
+            "database": "db",
+            "schema": "raw",
+            "identifier": "orders",
+            "relation_name": "DB.RAW.ORDERS",
+        }
+    }
+    adapter = _Adapter(sizes)
+    adapter.name = "snowflake"
+    row = _row(reads=[{"relation": "source('raw', 'orders')"}])
+    _price(
+        _engine("snowflake", prod="DB.ANALYTICS"),
+        [row],
+        adapter,
+        _view(tmp_path, {}, unquoted),
+    )
+    assert row["cost"]["relations"] == ["DB.RAW.ORDERS"]
+    assert row["cost"]["estimate"] == 999.0
+    assert adapter.asked == ["DB.RAW.ORDERS"]
+
+
 def test_a_view_has_no_size_and_the_test_is_unknown(tmp_path: Path):
     adapter = _Adapter({"proj.analytics.fct_orders": (None, None, "view")})
     _price(

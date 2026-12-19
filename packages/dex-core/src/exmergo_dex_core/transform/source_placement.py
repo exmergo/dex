@@ -19,13 +19,26 @@ _INHERIT = object()
 
 def _parts(source: Mapping[str, Any], table: Mapping[str, Any]) -> tuple[Any, Any, Any]:
     inherited = "overrides" in source
-    return (
+    parts = (
         source.get("database", source.get("project", _INHERIT if inherited else None)),
         source.get(
             "schema",
             source.get("dataset", _INHERIT if inherited else source.get("name")),
         ),
         table.get("identifier", _INHERIT if inherited else table.get("name")),
+    )
+    # A quoted part keeps its exact case (#1848): the quotes ride with the
+    # part so the price reads that table, not its upper-case twin.
+    quoting: dict[str, Any] = {}
+    for block in (source, table):
+        stated = block.get("quoting")
+        if isinstance(stated, Mapping):
+            quoting.update(stated)
+    return tuple(
+        '"' + part.replace('"', '""') + '"'
+        if isinstance(part, str) and quoting.get(field)
+        else part
+        for field, part in zip(("database", "schema", "identifier"), parts, strict=True)
     )
 
 
