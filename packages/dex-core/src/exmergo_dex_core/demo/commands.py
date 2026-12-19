@@ -14,9 +14,7 @@ warehouse is still created and the printed commands switch to the explicit
 from __future__ import annotations
 
 import argparse
-import contextlib
 import shlex
-import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -53,8 +51,10 @@ from .project import (
     build_project,
     history_tables,
     late_shipments,
+    name_left,
     refuse_collision,
     refuse_target_name,
+    rollback_paths,
     shipments_table,
     write_project,
 )
@@ -358,6 +358,26 @@ def _create_config(config: DexConfig, path: Path, made: list[Path]) -> str:
     return text
 
 
+def _foreign_left(owned: Path, made: set[Path]) -> list[Path]:
+    """The topmost paths under ``owned`` this run did not make and so left:
+    a folder another process wrote inside the demo's own, named whole rather
+    than file by file (#1898)."""
+
+    left: list[Path] = []
+    if not owned.is_dir() or owned.is_symlink():
+        return left
+    try:
+        children = sorted(owned.iterdir())
+    except OSError:
+        return left
+    for child in children:
+        if child not in made:
+            left.append(child)
+        elif child.is_dir() and not child.is_symlink():
+            left.extend(_foreign_left(child, made))
+    return left
+
+
 def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     """Build the demo warehouse and return the one envelope the contract expects.
 
@@ -442,9 +462,13 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         # Filled by `_create_config` the moment it opens the file, not after it
         # returns, so an interrupt as it returns still finds the config to undo.
         config_made: list[Path] = []
-        # Filled by `write_project` the moment it creates the demo's directory,
-        # which is this run's alone: a later step that fails removes it whole.
+        # Filled by `write_project` as it creates the demo's directory and
+        # every file and folder under it, and by `write_orchestration` with
+        # its own: a later step that fails takes back exactly those, newest
+        # first, and nothing another process wrote (#1898).
         project_made: list[Path] = []
+        made_files: list[Path] = []
+        made_dirs: list[Path] = []
         # BaseException, not Exception: an interrupt part way is cleaned up
         # like a failure, or the next run would refuse the warehouse it left.
         # What this leaves open: the steps between the warehouse's creation
@@ -469,10 +493,14 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                 config_path,
                 config_made,
             )
-            written = write_project(root, project, project_made)
+            written = write_project(root, project, project_made, made_files, made_dirs)
             # Under the demo's directory, which this run created: what it
-            # writes is removed with it below if any later step fails.
-            write_orchestration(root, orchestration)
+            # writes joins the same tracked rollback below.
+            orchestration_files, orchestration_dirs = write_orchestration(
+                root, orchestration
+            )
+            made_files.extend(orchestration_files)
+            made_dirs.extend(orchestration_dirs)
             created.append(config_rel)
             diffs.append(file_diff(config_rel, None, config_text))
             prefix = named.parent
@@ -515,19 +543,25 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                     if entry.identity == ("model", MART_MODEL)
                 ),
             )
-        except BaseException:
+        except BaseException as error:
             # Nothing half-made is left for a later command to read as real,
-            # and nothing this run did not make is removed: a config another
-            # run wrote since the check above stays, and so does a .dex/ that
-            # was there before (a cache).
+            # and nothing this run did not make is removed: only the tracked
+            # files and folders go, newest first, so a folder another process
+            # wrote inside the demo's own stays, and so do a config another
+            # run wrote since the check above and a .dex/ that was there
+            # before (a cache). Every path left, stuck or foreign, is named
+            # in the error the caller gets, which stays the original (#1898).
+            left = rollback_paths(made_files, made_dirs)
             if project_made:
-                shutil.rmtree(project_made[0], ignore_errors=True)
+                left.extend(
+                    _foreign_left(project_made[0], set(made_files) | set(made_dirs))
+                )
             if config_made:
-                config_path.unlink(missing_ok=True)
+                left.extend(rollback_paths([config_path], []))
             if made_dex_dir:
-                with contextlib.suppress(OSError):
-                    config_path.parent.rmdir()
-            target.unlink(missing_ok=True)
+                left.extend(rollback_paths([], [config_path.parent]))
+            left.extend(rollback_paths([target], []))
+            name_left(error, left)
             raise
     else:
         warnings.append(
