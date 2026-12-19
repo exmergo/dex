@@ -458,6 +458,29 @@ def test_a_folder_that_cannot_be_listed_is_refused(tmp_path):
     assert surface.contained(DEFS) == tmp_path / DEFS
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="a folder only an owner other than root can make unsearchable: POSIX",
+)
+def test_a_folder_that_can_be_listed_and_not_searched_is_refused(tmp_path):
+    """A folder that lists its names and lets none of them be read: the
+    name below it is refused as one that cannot be listed, never raised as
+    the permission error its link check meets reading it."""
+
+    defs = tmp_path / ORCH / "src/x/defs"
+    (defs / "y").mkdir(parents=True)
+    surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
+    defs.chmod(0o644)
+    try:
+        with pytest.raises(
+            PlanError, match=r"^'orchestration/src/x/defs/y' cannot be listed"
+        ):
+            surface.contained(DEFS)
+    finally:
+        defs.chmod(0o755)
+    assert surface.contained(DEFS) == tmp_path / DEFS
+
+
 # --- a link on the way is refused as a link, before anything is listed (#1970) ------
 
 
@@ -547,3 +570,42 @@ def test_a_path_through_a_link_out_is_refused_as_a_link_whatever_is_there(
     finally:
         listed.chmod(0o755)
     assert not list(outside.rglob("defs.yaml"))
+
+
+# --- a link that loops, or a resolve that fails, is refused (#1970) -----------------
+
+
+@pytest.mark.parametrize(
+    ("at", "path"), [(ORCH, SCHEDULE), (f"{ORCH}/src/x/defs", DEFS)]
+)
+def test_a_link_that_loops_on_the_way_is_refused(tmp_path, at, path):
+    """A link to itself: the walk stops at it without listing behind it,
+    and the path is refused rather than admitted (Python 3.13 resolves a
+    loop as far as it can) or raised (3.11's resolve() raises RuntimeError)."""
+
+    link = tmp_path / at
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(link.name, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("a symbolic link needs the symlink privilege on Windows")
+    surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
+    with pytest.raises(PlanError, match=f"^'{at}' cannot be listed"):
+        surface.contained(path)
+
+
+def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch):
+    """Python 3.11's resolve() raises RuntimeError on a link loop, where
+    later ones raise OSError: either is a refusal, never raised."""
+
+    (tmp_path / DEFS).parent.mkdir(parents=True)
+    surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
+
+    def loops(self, strict=False):
+        raise RuntimeError(f"Symlink loop from '{self}'")
+
+    monkeypatch.setattr(Path, "resolve", loops)
+    with pytest.raises(PlanError, match=f"^'{DEFS}' cannot be resolved"):
+        surface.contained(DEFS)
