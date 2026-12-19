@@ -57,6 +57,7 @@ from ..diffs import file_diff
 from ..errors import RequestError
 from ..orchestration_schedule import SCHEDULE_FILE
 from ..orchestration_templates import DEX_COMPONENT_TYPE
+from .interrupts import note_second_interrupt, run_rollback_steps
 
 #: The orchestrators ``--orchestrator`` takes, spelled exactly.
 ORCHESTRATORS = ("dagster",)
@@ -696,34 +697,71 @@ def write(root: Path, scaffold: OrchestrationScaffold) -> tuple[list[Path], list
                 missing.append(parent)
                 parent = parent.parent
             for directory in reversed(missing):
-                directory.mkdir()
+                # Recorded before it is made: an interrupt between the two
+                # would otherwise leave a folder the rollback does not know
+                # it made (#1823). A folder another process made in the
+                # meantime is not this init's to remove, so its record is
+                # dropped and the write goes on into it.
                 made_dirs.append(directory)
-            with destination.open("x", encoding="utf-8", newline="\n") as handle:
-                made_files.append(destination)
-                handle.write(text)
+                try:
+                    directory.mkdir()
+                except FileExistsError:
+                    made_dirs.remove(directory)
+            # Recorded before it is created, for the same reason. A file
+            # already there is refused as before, and kept: its record is
+            # dropped, so the rollback never removes what this init did not
+            # make.
+            made_files.append(destination)
+            try:
+                with destination.open("x", encoding="utf-8", newline="\n") as handle:
+                    handle.write(text)
+            except FileExistsError:
+                made_files.remove(destination)
+                raise
     except BaseException as exc:
         # An interruption (Ctrl-C) takes the files back too, and is raised as
-        # it came; only a failure of the file system becomes a refusal.
-        rollback(made_files, made_dirs)
+        # it came; only a failure of the file system becomes a refusal. A
+        # second interrupt during the rollback is held off until it
+        # finishes, and noted on the error raised (#1823).
+        held = rollback(made_files, made_dirs)
         if not isinstance(exc, OSError):
+            if held:
+                note_second_interrupt(exc)
             raise
-        raise RequestError(
+        refusal = RequestError(
             f"the orchestration project could not be written ({type(exc).__name__}"
             f"{': a path is too long' if _too_long(exc) else ''}); nothing of it "
             "was kept"
-        ) from exc
+        )
+        if held:
+            note_second_interrupt(refusal)
+        raise refusal from exc
     return made_files, made_dirs
 
 
-def rollback(files: list[Path], directories: list[Path]) -> None:
-    """Remove what a failed write made, newest first."""
+def rollback(files: list[Path], directories: list[Path]) -> bool:
+    """Remove what a failed write made, newest first, holding off a second
+    interrupt until the removal finishes (#1823). Returns whether another
+    interrupt arrived while it ran, for the caller to note on the error it
+    raises. A record can name a file or folder an interrupt stopped before
+    it was made, so a missing entry is left as it is, and a folder is
+    removed only where it is still there and empty."""
 
-    for path in reversed(files):
-        with contextlib.suppress(OSError):
-            path.unlink()
-    for path in reversed(directories):
-        with contextlib.suppress(OSError):
-            path.rmdir()
+    steps = [lambda path=path: _remove_made_file(path) for path in reversed(files)]
+    steps += [
+        lambda path=path: _remove_made_dir(path) for path in reversed(directories)
+    ]
+    return run_rollback_steps(steps)
+
+
+def _remove_made_file(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _remove_made_dir(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.rmdir()
 
 
 def _too_long(exc: OSError) -> bool:
