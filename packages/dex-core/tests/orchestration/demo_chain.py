@@ -262,10 +262,19 @@ def _dex_guarded_getnameinfo(address, flags):
     return _dex_getnameinfo(address, flags)
 
 
+def _dex_role():
+    # The program this process runs: a script's name, or the module after -m.
+    argv = [str(a) for a in (getattr(_sys, "argv", None) or [])]
+    if argv[:1] == ["-m"]:
+        orig = [str(a) for a in (getattr(_sys, "orig_argv", None) or [])]
+        return orig[orig.index("-m") + 1] if "-m" in orig[:-1] else "-m"
+    return _os.path.splitext(_os.path.basename(argv[0]))[0] if argv else ""
+
+
 _dex_started = _os.environ.get("DEX_TEST_NETWORK_STARTED")
 if _dex_started:
     with open(_dex_started, "a", encoding="utf-8") as _out:
-        _out.write(str(_os.getpid()) + "\\n")
+        _out.write(_json.dumps({"pid": _os.getpid(), "role": _dex_role()}) + "\\n")
 _socket.socket.connect = _dex_guarded_connect
 _socket.socket.connect_ex = _dex_guarded_connect_ex
 _socket.socket.sendto = _dex_guarded_sendto
@@ -290,17 +299,32 @@ class Guard:
             return []
         return [json.loads(line) for line in self.log.read_text("utf-8").splitlines()]
 
-    def processes(self) -> list[str]:
-        if not self.started.exists():
-            return []
-        return self.started.read_text("utf-8").split()
+    def processes(self) -> dict[str, str]:
+        """Each process the guard started in, by pid, with its role."""
 
-    def children(self, control: list[dict[str, Any]]) -> set[str]:
+        if not self.started.exists():
+            return {}
+        lines = self.started.read_text("utf-8").splitlines()
+        return {str(r["pid"]): r["role"] for r in map(json.loads, lines)}
+
+    def children(self, control: list[dict[str, Any]]) -> dict[str, str]:
         """The processes the guard started in other than this one and the
-        planted control child: the ones the chain itself started."""
+        planted control child, by pid, with their roles: the ones the chain
+        itself started."""
 
         planted = {str(attempt["pid"]) for attempt in control}
-        return set(self.processes()) - planted - {str(os.getpid())}
+        own = str(os.getpid())
+        return {
+            pid: role
+            for pid, role in self.processes().items()
+            if pid not in planted and pid != own
+        }
+
+
+#: The processes the chain starts that could reach the network, by the role
+#: each records when the guard installs: dbt (which asks PyPI through
+#: ``dbt --version``), ``dg check defs`` and the webserver step 7 reads.
+ROLES = frozenset({"dbt", "dg", "dagster_webserver"})
 
 
 #: The name lookups the guard wraps, beside the socket methods.
