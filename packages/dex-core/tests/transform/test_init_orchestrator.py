@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 import tomllib
 from pathlib import Path
@@ -1562,12 +1563,14 @@ def test_an_interrupted_plain_init_takes_its_files_back(tmp_path, monkeypatch):
 
     before, folders = _tree(tmp_path), _dirs(tmp_path)
     _fails_on_call(monkeypatch, 2, KeyboardInterrupt())
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt) as raised:
         init_mod.init_project(
             "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
         )
     assert _tree(tmp_path) == before
     assert _dirs(tmp_path) == folders
+    # A rollback with no second interrupt behaves as it always has.
+    assert not getattr(raised.value, "__notes__", [])
 
 
 def test_an_interrupted_orchestration_write_takes_its_files_back(tmp_path):
@@ -1592,6 +1595,180 @@ def test_an_interrupted_orchestration_write_takes_its_files_back(tmp_path):
     scaffold.files = Interrupted(scaffold.files)
     with pytest.raises(KeyboardInterrupt):
         scaffold_mod.write(tmp_path, scaffold)
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+# --- an interrupt between creating and recording, and a second one (#1823) -------
+
+
+def _interrupt_after_mkdir(monkeypatch, name: str) -> None:
+    """Raise KeyboardInterrupt just after the folder ``name`` is made, where
+    a Ctrl-C landing between creating it and recording it would."""
+
+    real = Path.mkdir
+    done = {"hit": False}
+
+    def mkdir(self, *args, **kwargs):
+        result = real(self, *args, **kwargs)
+        if self.name == name and not done["hit"]:
+            done["hit"] = True
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+
+
+def test_an_interrupt_just_after_mkdir_leaves_no_folder(tmp_path, monkeypatch):
+    from exmergo_dex_core.transform import init as init_mod
+
+    _interrupt_after_mkdir(monkeypatch, "analytics")
+    with pytest.raises(KeyboardInterrupt):
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert _tree(tmp_path) == {}
+    assert _dirs(tmp_path) == set()
+
+
+def test_a_folder_that_existed_before_init_is_kept(tmp_path, monkeypatch):
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / "analytics").mkdir()
+    _interrupt_after_mkdir(monkeypatch, "models")
+    with pytest.raises(KeyboardInterrupt):
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert _tree(tmp_path) == {}
+    assert _dirs(tmp_path) == {"analytics"}
+
+
+def _orchestration_scaffold(tmp_path):
+    from exmergo_dex_core.config import load_config
+
+    _dbt_project(tmp_path)
+    return scaffold_mod.prepare(
+        tmp_path,
+        load_config(tmp_path),
+        dbt_project_dir="analytics",
+        dbt_name="analytics",
+        connector="duckdb",
+    )
+
+
+def test_an_interrupt_just_after_orchestration_mkdir_leaves_no_folder(
+    tmp_path, monkeypatch
+):
+    scaffold = _orchestration_scaffold(tmp_path)
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    _interrupt_after_mkdir(monkeypatch, "orchestration")
+    with pytest.raises(KeyboardInterrupt):
+        scaffold_mod.write(tmp_path, scaffold)
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+def test_an_interrupt_just_after_open_x_leaves_no_file(tmp_path, monkeypatch):
+    scaffold = _orchestration_scaffold(tmp_path)
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    real = Path.open
+    done = {"hit": False}
+
+    def open_(self, mode="r", *args, **kwargs):
+        handle = real(self, mode, *args, **kwargs)
+        if mode == "x" and not done["hit"]:
+            done["hit"] = True
+            handle.close()
+            raise KeyboardInterrupt
+        return handle
+
+    monkeypatch.setattr(Path, "open", open_)
+    with pytest.raises(KeyboardInterrupt):
+        scaffold_mod.write(tmp_path, scaffold)
+    assert done["hit"]
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+def test_a_file_that_existed_before_the_write_is_refused_and_kept(tmp_path):
+    from exmergo_dex_core.errors import RequestError
+
+    scaffold = _orchestration_scaffold(tmp_path)
+    before = _tree(tmp_path)
+    # Made after the scaffold was prepared, as another process would: the
+    # write refuses it as it always has, and the rollback keeps it.
+    (tmp_path / "orchestration").mkdir()
+    (tmp_path / "orchestration/pyproject.toml").write_text("ours\n", encoding="utf-8")
+    with pytest.raises(RequestError):
+        scaffold_mod.write(tmp_path, scaffold)
+    assert _tree(tmp_path) == {
+        **before,
+        "orchestration/pyproject.toml": b"ours\n",
+    }
+    assert (tmp_path / "orchestration").is_dir()
+
+
+def test_a_second_interrupt_during_the_rollback_still_takes_everything_back(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform import init as init_mod
+
+    first = KeyboardInterrupt()
+    _fails_on_call(monkeypatch, 2, first)
+    real = Path.unlink
+    done = {"hit": False}
+
+    def unlink(self, *args, **kwargs):
+        if not done["hit"]:
+            done["hit"] = True
+            raise KeyboardInterrupt
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert done["hit"]
+    assert raised.value is first
+    assert any(
+        "second interrupt" in note for note in getattr(raised.value, "__notes__", [])
+    )
+    assert _tree(tmp_path) == {}
+    assert _dirs(tmp_path) == set()
+
+
+def test_a_second_ctrl_c_during_the_rollback_is_held_off(tmp_path, monkeypatch):
+    scaffold = _orchestration_scaffold(tmp_path)
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    first = KeyboardInterrupt()
+
+    class Interrupted(dict):
+        def items(self):
+            yield next(iter(dict.items(self)))
+            raise first
+
+    scaffold.files = Interrupted(scaffold.files)
+    real = Path.unlink
+    done = {"hit": False}
+
+    def unlink(self, *args, **kwargs):
+        if not done["hit"]:
+            done["hit"] = True
+            signal.raise_signal(signal.SIGINT)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    previous = signal.getsignal(signal.SIGINT)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        scaffold_mod.write(tmp_path, scaffold)
+    assert done["hit"]
+    assert raised.value is first
+    assert any(
+        "second interrupt" in note for note in getattr(raised.value, "__notes__", [])
+    )
+    assert signal.getsignal(signal.SIGINT) is previous
     assert _tree(tmp_path) == before
     assert _dirs(tmp_path) == folders
 
@@ -1653,10 +1830,8 @@ def _short_writes(monkeypatch, *names: str, restores: bool = False) -> _Writes:
     for any restore file, whatever its name, at the handle it is written
     through. Every write is recorded, restore files included."""
 
-    import tempfile
-
     real_write_bytes = Path.write_bytes
-    real_mkstemp = tempfile.mkstemp
+    real_open = os.open
     real_fdopen = os.fdopen
     writes = _Writes()
     restore_handles: dict[int, str] = {}
@@ -1670,12 +1845,12 @@ def _short_writes(monkeypatch, *names: str, restores: bool = False) -> _Writes:
             raise OSError(errno.ENOSPC, "No space left on device")
         return real_write_bytes(self, data)
 
-    def mkstemp(*args, **kwargs):
-        handle, name = real_mkstemp(*args, **kwargs)
-        if _is_restore(Path(name).name):
-            restore_handles[handle] = Path(name).name
-            writes.called.append(Path(name).name)
-        return handle, name
+    def open_(path, flags, mode=0o777, **kwargs):
+        handle = real_open(path, flags, mode, **kwargs)
+        if isinstance(path, (str, os.PathLike)) and _is_restore(Path(path).name):
+            restore_handles[handle] = Path(path).name
+            writes.called.append(Path(path).name)
+        return handle
 
     def fdopen(handle, *args, **kwargs):
         opened = real_fdopen(handle, *args, **kwargs)
@@ -1685,7 +1860,7 @@ def _short_writes(monkeypatch, *names: str, restores: bool = False) -> _Writes:
         return opened
 
     monkeypatch.setattr(Path, "write_bytes", write_bytes)
-    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(os, "open", open_)
     monkeypatch.setattr(os, "fdopen", fdopen)
     return writes
 
@@ -1769,6 +1944,82 @@ def test_an_init_interrupted_after_the_config_swap_puts_the_config_back(
     assert _tree(tmp_path) == before
     assert _dirs(tmp_path) == folders
     assert not getattr(raised.value, "__notes__", [])
+
+
+def test_an_interrupt_just_after_the_restore_file_is_made_leaves_none(
+    tmp_path, monkeypatch
+):
+    """The rollback's restore file is recorded before it is created: an
+    interrupt just after the create leaves no temporary beside the config,
+    and the config is still put back (#1823)."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(_OURS, encoding="utf-8")
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    _interrupted_after_the_swap(monkeypatch)
+    real_open = os.open
+    done = {"hit": False}
+
+    def open_(path, flags, mode=0o777, **kwargs):
+        handle = real_open(path, flags, mode, **kwargs)
+        if _is_restore(Path(path).name) and not done["hit"]:
+            done["hit"] = True
+            os.close(handle)
+            raise KeyboardInterrupt
+        return handle
+
+    monkeypatch.setattr(os, "open", open_)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert done["hit"]
+    assert any(
+        "second interrupt" in note for note in getattr(raised.value, "__notes__", [])
+    )
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+    assert _beside_the_config(tmp_path) == ["config.yml"]
+
+
+def test_an_interrupt_just_after_the_restore_link_is_made_leaves_none(
+    tmp_path, monkeypatch
+):
+    """The same window in the link restore: no temporary link is left beside
+    the config, and the link is still put back (#1823)."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    (tmp_path / ".dex").mkdir()
+    link = tmp_path / ".dex/config.yml"
+    _raw_symlink(link, str(tmp_path / "elsewhere.yml"))
+    recorded = os.readlink(link)  # noqa: PTH115
+    _interrupted_after_the_swap(monkeypatch)
+    real_symlink = os.symlink
+    done = {"hit": False}
+
+    def symlink(target, path, *args, **kwargs):
+        result = real_symlink(target, path, *args, **kwargs)
+        if _is_restore(Path(path).name) and not done["hit"]:
+            done["hit"] = True
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(os, "symlink", symlink)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert done["hit"]
+    assert any(
+        "second interrupt" in note for note in getattr(raised.value, "__notes__", [])
+    )
+    assert link.is_symlink()
+    assert os.readlink(link) == recorded  # noqa: PTH115
+    assert _beside_the_config(tmp_path) == ["config.yml"]
+    assert not (tmp_path / "analytics").exists()
 
 
 def test_a_restore_that_fails_leaves_a_whole_config_and_says_so(tmp_path, monkeypatch):
