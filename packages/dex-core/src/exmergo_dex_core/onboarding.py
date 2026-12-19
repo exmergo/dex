@@ -115,6 +115,15 @@ def _read(path: Path) -> str | None:
     return path.read_bytes().decode("utf-8") if path.is_file() else None
 
 
+def _text(document: str) -> str:
+    """The document with its line endings normalized, for comparing and splicing.
+
+    A CRLF document has to compare equal to the LF text dex builds, or every run
+    rewrites it. What gets written keeps the line endings the file already uses.
+    """
+    return document.replace("\r\n", "\n")
+
+
 def _relative(root: Path, path: Path) -> str:
     resolved = path.resolve()
     if not resolved.is_relative_to(root):
@@ -585,9 +594,9 @@ def initialize(
     for filename in chosen_agents:
         if filename not in {"AGENTS.md", "CLAUDE.md"}:
             raise RequestError("agent files must be AGENTS.md or CLAUDE.md")
-        files[filename] = agent_document(_read(root / filename) or "")
+        files[filename] = agent_document(_text(_read(root / filename) or ""))
     # Validate the README's markers before writing anything or opening a client.
-    old_readme = _read(root / "README.md")
+    old_readme = _text(_read(root / "README.md") or "")
     managed(old_readme or "", "", README_BEGIN, README_END)
     state_data = {
         "version": 1,
@@ -604,10 +613,12 @@ def initialize(
     files[STATE] = json.dumps(state_data, indent=2) + "\n"
     if (
         before is not None
-        and before != files[".dex/config.yml"]
+        and _text(before) != _text(files[".dex/config.yml"])
         and not engine.confirmed
     ):
-        result.diffs = [file_diff(".dex/config.yml", before, files[".dex/config.yml"])]
+        result.diffs = [
+            file_diff(".dex/config.yml", _text(before), _text(files[".dex/config.yml"]))
+        ]
         result.pending_confirmation = ConfirmationRequest(
             data={
                 "hint": (
@@ -717,7 +728,7 @@ def initialize(
     readme = managed(
         old_readme or f"# Dex {project_name}\n", body, README_BEGIN, README_END
     )
-    if _read(root / "README.md") != old_readme:
+    if _text(_read(root / "README.md") or "") != old_readme:
         result.problems.append(
             "README.md changed during setup; run dex init again to"
             " refresh its managed section"
@@ -1360,10 +1371,15 @@ def _set_destination(connector: str, block: dict, value: str) -> None:
 
 def _write(root: Path, filename: str, content: str, result: SetupResult) -> None:
     path = root / filename
-    old = _read(path)
-    if old == content:
+    existing = _read(path)
+    old = _text(existing) if existing is not None else None
+    # Compare and diff normalized: a CRLF config's new text keeps its CRLF
+    # (ConfigDocument splices the original), so comparing it against the
+    # normalized old text would report an update on every run.
+    new = _text(content)
+    if old == new:
         return
-    result.diffs.append(file_diff(filename, old, content))
+    result.diffs.append(file_diff(filename, old, new))
     if old is None:
         result.created.append(filename)
     else:
@@ -1371,6 +1387,10 @@ def _write(root: Path, filename: str, content: str, result: SetupResult) -> None
     if filename == ".dex/config.yml":
         path.parent.mkdir(parents=True, exist_ok=True)
         ConfigDocument(content, repo_root=root).write(path)
+    elif existing is not None and "\r\n" in existing:
+        # Write the file back with the line endings it already used, and keep text
+        # mode from turning those into \r\r\n on Windows.
+        write_project_file(path, new.replace("\n", "\r\n"), newline="")
     else:
         # Written as read: `_read` keeps the file's bytes, so a text-mode write
         # would turn each kept CRLF into CR CR LF on Windows, a blank line
