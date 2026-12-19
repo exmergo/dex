@@ -180,6 +180,35 @@ def test_runs_per_day_and_the_next_ticks():
     assert cc.runs_per_day("0 */6 * * *", "UTC", now) == 4
 
 
+@pytest.mark.parametrize(
+    "cron",
+    ["0 0 31 2 *", "0 0 31 2 MON", "0 0 30 2 1-5", "0 0 31 2 */1", "0 0 31 FEB MON"],
+)
+def test_a_february_30th_or_31st_alone_is_refused_as_dagster_refuses_it(cron):
+    # Dagster refuses these when the code location loads, whatever the day of
+    # the week says, so the refusal names that and not a tick that never comes.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert "Dagster refuses a schedule on it" in refusal
+
+
+@pytest.mark.parametrize("cron", ["0 0 31 4 *", "0 0 31 4,6 *", "0 0 30-31 2 *"])
+def test_a_day_that_never_comes_is_refused_without_claiming_dagster_refuses_it(cron):
+    # Dagster accepts these and builds a schedule that never ticks; Dex refuses
+    # them for never firing, and the refusal must not say Dagster refuses them.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert refusal.endswith("so it never fires")
+    assert "Dagster" not in refusal
+
+
+@pytest.mark.parametrize(
+    "cron", ["0 0 31 1-2 *", "0 0 29 2 *", "0 0 31 4 MON", "0 0 * 2 *"]
+)
+def test_a_cron_naming_a_day_that_exists_is_not_refused(cron):
+    assert cc.impossible_day(cron) is None
+
+
 # --- the reader ----------------------------------------------------------------
 
 
@@ -220,6 +249,10 @@ def _file(jobs: str) -> str:
         (
             'jobs:\n  - {name: n, cron: "0 3 31 2 *", tz: UTC, select: x}\n',
             "names no day that exists",
+        ),
+        (
+            'jobs:\n  - {name: n, cron: "0 3 31 2 MON", tz: UTC, select: x}\n',
+            "Dagster refuses a schedule on it",
         ),
     ],
 )
