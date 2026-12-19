@@ -145,6 +145,10 @@ releases:
           - elementary_version
           - target_name
           - git_sha
+          # Which Dagster run executed the invocation (#1732): read only where
+          # orchestrator is dagster, as a run id.
+          - orchestrator
+          - job_run_id
       test_result_rows:
         # models/edr/run_results/test_result_rows.sql:19-24, a literal
         # empty_table list of four columns: no row_index and no test_type,
@@ -349,6 +353,10 @@ releases:
           # The commit each run records, which the incident reader (#1471)
           # carries on every run it reads.
           - git_sha
+          # Which Dagster run executed the invocation (#1732): read only where
+          # orchestrator is dagster, as a run id.
+          - orchestrator
+          - job_run_id
       test_result_rows:
         # models/edr/run_results/test_result_rows.sql:25-36, a literal
         # empty_table list.

@@ -98,9 +98,18 @@ dex demo [path]                   -> generate a seeded local DuckDB warehouse (t
                                      two incidents to read (#1477, #1623), and a dbt
                                      semantic layer, one
                                      semantic model keyed on the failing column, so
-                                     diagnose names what reads it (#1478);
+                                     diagnose names what reads it (#1478), and one mart
+                                     with a 07:00 Europe/Rome deadline; beside it,
+                                     demo_project/orchestration/, a Dagster project
+                                     running that dbt project with the schedule
+                                     transform plan derives, which dg dev loads and
+                                     runs offline, and demo_project/dagster_home/
+                                     (#1741), written where Dagster is missing too;
                                      reports every artifact under data.created and
-                                     names what to run next under data.next_steps. A relative path
+                                     names what to run next under data.next_steps,
+                                     dg dev and the two settings the demo leaves
+                                     to the user (orchestration.instance.url,
+                                     orchestration.vendor) included. A relative path
                                      resolves against --repo-root and is reported
                                      relative to it; the next steps carry the same
                                      --repo-root so they run as printed. Create-only
@@ -128,13 +137,18 @@ dex feedback [--command <sub>]    -> what a bug report needs: data.environment (
                                      before any engine; allowed in values-free mode. A
                                      reason: internal error envelope carries data.report,
                                      the same prefilled bug link, never the error text
-dex connect test                  -> {capabilities, dialect, read_only: true}
+dex connect test                  -> {capabilities, dialect, read_only: true,
+                                     lock_scope: how far the store's spend lock
+                                     reaches, so how far the cumulative ceiling binds}
 dex config get [key]              -> the effective value of every setting, or of those
                                      under key, as flat rows under data.settings: value,
                                      source (file, default, derived, or environment), the
                                      line it was written on, and as_written when the
                                      file's spelling was normalized. A value under a
-                                     credential-like name is withheld. Reads only the
+                                     credential-like name is withheld, except a setting
+                                     that names an environment variable
+                                     (orchestration.instance.token_env), whose value
+                                     the schema holds to a name. Reads only the
                                      file, before any engine exists: no connection, no
                                      connector extra. Refuses a file no command could
                                      load, naming its problems in data.problems
@@ -228,6 +242,20 @@ dex explore diagram               -> the cached map as a Mermaid erDiagram, in `
                                      (#1494), recognised over the cache's identifiers, so the
                                      command stays free; named in data.excluded with a note;
                                      this draws them
+dex explore lineage               -> the project graph from the dbt manifest on disk: sources,
+  [--select <selector>...]           models, seeds, snapshots, semantic models and metrics,
+  [--upstream [N]]                   with typed edges (ref, source, semantic_model,
+  [--downstream [N]]                 metric_input), each node's declared grain, population
+  [--for-plan <id> |                 shape, PII flags and attached tests; identifiers, codes
+   --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
+  [--full]                           schema_version 1) against a shipped JSON schema; free
+                                     and connectionless (no parse, no warehouse); --select
+                                     is dbt syntax evaluated in-process, and a method only
+                                     dbt evaluates is refused by name; --for-plan marks each
+                                     node edited, reached or outside, with comparison and
+                                     build evidence per node, unchecked with a reason code
+                                     where nothing checked it; budgeted (200 nodes, 400
+                                     edges), every cut counted; --full lifts the caps
 dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-major
   [more...] | --sql-file <path>      (variadic: one call answers several questions; a file takes
   [--across <ds,ds>]                 one statement per line or semicolon-separated statements;
@@ -349,11 +377,28 @@ dex init [<name>]                -> complete project setup: new dbt-backed Dex p
                                      (source_allowlist, elementary_schema) with
                                      blocking: false: a non-blocking input leaves init
                                      ok, and only blocking inputs make it an error.
+                                     data.prod_target proposes dbt_prod_target from the
+                                     profile's output names alone, never an output's
+                                     fields (#1658): an output beside the dev target
+                                     whose name transform build refuses as production
+                                     (prod, production, prd, live, release, main, any
+                                     case). One is `proposed` (target and the `dex config
+                                     set dbt_prod_target ... --comment` that sets it,
+                                     never written by init); several are `unresolved`
+                                     (reason_code `several_candidates`, each listed
+                                     under candidates, none chosen). Either adds the
+                                     missing input dbt_prod_target with blocking: false.
+                                     null where dbt_prod_target is already set or no
+                                     output looks like production.
 dex transform init "<name>"       -> legacy bootstrap of a dbt project skeleton; requires an explicit
                                      --connector (never defaults); refuses if a project exists;
                                      --layered-schemas routes staging/intermediate/marts to their
                                      own <layer>_<target name> schemas; warns when a target
-                                     namespace already holds objects (free metadata check)
+                                     namespace already holds objects (free metadata check);
+                                     --orchestrator dagster also writes a Dagster project under
+                                     orchestration.path, and alone writes it around the existing
+                                     dbt project (data.orchestration: files created and found, the
+                                     package, the target, and the dex config set it proposes)
 dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applied yet); a plan that
                                      rewrites an existing model carries data.refactor_comparison_offer:
                                      per model the transform compare command and static_attribution
@@ -410,7 +455,23 @@ dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applie
                                      is set aside on its own record, a flag read in a macro is
                                      attributed to the models calling it (macro_reads), and a disabled
                                      model that reads the flag is named under not_compiled (#1156;
-                                     skills/transform/references/feature-toggles.md)
+                                     skills/transform/references/feature-toggles.md).
+                                     A declaration stating partitions writes the window into the
+                                     model's one {% if is_incremental() %} branch as a nested
+                                     {% if var('min_date', none) is not none and var('max_date',
+                                     none) is not none %}, its {% else %} the branch verbatim; any
+                                     rewrite in the plan (Dex's or the payload's) is refused, naming
+                                     the model, where the fallback is not the original branch
+                                     verbatim, the full build changed, or the window arm is not
+                                     >= min_date and < max_date on the partitions' column, and none
+                                     is offered a compare; an edit to a model already carrying the
+                                     window is held to the same checks (#1905). partitions is refused, naming why, where no window can
+                                     be written (no one flat branch, no single watermark comparison),
+                                     and where a re-run would load the window twice (append, or merge
+                                     or delete+insert with no unique_key); a model reading both vars
+                                     is accepted as written, under the same replay rule, and refused
+                                     where it reads them only outside its is_incremental() branch
+                                     (#1739, #1904; skills/transform/references/declarations.md)
 dex transform apply [plan-id]     -> write diffs into the dbt project (a reviewable git diff);
                                      no id means the latest unapplied plan of any kind, named in
                                      data.resolved_plan and a warnings line, and an empty id is refused
@@ -436,6 +497,19 @@ dex transform references <name>   -> where each name is used: model SQL, schema.
                                      --full lifts the caps. --usage adds, for each model.column, how
                                      other models filter, branch on or aggregate it, grouped and
                                      counted (a bare column name is refused)
+dex transform graph-check         -> the reference index compared with the graph that runs (#1714): the
+  [--graph-file <f>] [--full]        manifest on disk (depends_on), or a dex.project_graph file an
+                                     orchestrator wrote. Each edge on one side only under
+                                     data.disagreements (only_in_index / only_in_graph, with a reason
+                                     where known), each built node one side lacks under data.nodes,
+                                     and each endpoint naming no node under data.unresolved
+                                     (bare_name, unknown_version, not_a_node, unread_version_pin,
+                                     indeterminate_ref, source_id_form). data.status is agree only when
+                                     all three are empty. Against a graph file, ephemeral models it
+                                     does not list are contracted (data.contracted). Identifiers, codes
+                                     and counts only; capped at 100 per list, --full lifts. No manifest
+                                     is a refusal naming dbt parse. Repo-only and free on every
+                                     connector: no connection, no dbt
 dex transform rename <kind>       -> every edit the rename needs, as one plan: the definition, every
   <old> <new> [--edits-file <f>]     model that selects it, every schema.yml that documents or tests it,
                                      every semantic reference, and a seed header. <kind> is one of
@@ -597,6 +671,30 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      what verification
                                      ran and suppressed, the declared obligations by status, and where the
                                      full evidence is, so a truncated read still has the answer.
+                                     A plan that touched orchestration (orchestration.vendor set, an
+                                     orchestration_yml edit) builds through Dagster (#1726): after
+                                     assert_dev_target, --cold-deps, a missing [dagster] extra and an
+                                     ejected, plain-dbt or component-less code location are refused
+                                     before anything is built or Dagster imported; pricing and the
+                                     handshake are a dbt build's; then Dex loads the code location in
+                                     the component's dev_build mode on the dev target, in its own
+                                     process on an ephemeral instance, and materializes the models
+                                     the plan edits and those whose schedule entry it adds or
+                                     changes, narrowed by --select (a --select naming none of them, or
+                                     given where none is in the dev manifest or the early dbt ls
+                                     fails, is refused before any dbt step; the price, the setup and
+                                     the build run on an exact selector of the narrowed nodes; a
+                                     selection that changed by the build is refused).
+                                     data.completion.orchestration then holds the mode
+                                     (dev_build, read from each materialization's dex/load_mode), the
+                                     run's state, counts, and one record per model (built, skipped,
+                                     failed, not_run, not_an_asset, disagrees; the checks passed and
+                                     the blocking checks failed); a disagreement between Dagster's
+                                     events and dbt's run results is built_unverified
+                                     (orchestration_disagrees), and a selected model the run did not
+                                     build is built_unverified too (orchestration_not_built); a team's
+                                     own asset check and include_metadata do not run. See
+                                     references/orchestration.md.
                                      With --verify and a plan carrying a toggle (#1113),
                                      data.verification.toggle judges the built relations' columns from
                                      metadata at the value this build gave the flag: every model when
@@ -608,7 +706,11 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      model the plan edited: satisfied when a unit test overriding
                                      is_incremental to true passed in this build, contradicted
                                      (incremental_test_failed) when it failed, else unchecked
-                                     (full_refresh_only, no_incremental_test) (#1130).
+                                     (full_refresh_only, no_incremental_test) (#1130). A model
+                                     declaring partitions is satisfied only where a window test
+                                     (overrides.vars sets min_date and max_date) and a watermark
+                                     test (neither) both passed, else unchecked (no_window_test,
+                                     no_watermark_test) (#1739).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
@@ -705,7 +807,10 @@ dex transform test --scaffold <m> -> plan a unit_tests: skeleton for model <m>: 
                                      named in data.window_boundaries (#1112). A model with an
                                      {% if is_incremental() %} branch gets a second test with the
                                      is_incremental override and a typed `this` fixture, with rows
-                                     before, on and after the watermark it read (data.incremental)
+                                     before, on and after the watermark it read (data.incremental).
+                                     A branch holding the partition window gets a third,
+                                     test_<model>_window, passing min_date and max_date in
+                                     overrides: vars: with rows on both edges of the window (#1739)
 dex transform test --mutate <m>   -> measure the tests <m> already has: plant standard analytics
                                      defects in its SQL one at a time, run its own tests against each,
                                      and report which defects nothing caught. Dev-target only, and
@@ -765,11 +870,20 @@ dex maintain snapshot [--project-only]
                                      --project-only re-fingerprints only project layers and carries the
                                      existing warehouse baseline and its timestamps forward without opening
                                      a warehouse connection, reporting data.baseline.carried_forward: true;
+                                     a cache-pinned snapshot first checks each cached profile against the
+                                     relation's free table metadata and its last successful dbt build:
+                                     a changed schema is pinned from metadata, a profile older than the
+                                     build is pinned with refreshed counts, both reported under
+                                     data.baseline.profile_check;
                                      each model's declaration (descriptions and config.meta.dex, per model
                                      and per column) is fingerprinted as one hash per field, counted in
                                      transform_layer.declared_model_count
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
+  [<objects>]                        narrows every axis; a relation named here is checked whatever it is
+  [--include-elementary]             the Elementary dbt package's own relations are left out of the
+                                     schema, volume and grain axes and named under data.excluded;
+                                     this checks them with the rest (schema, volume and grain take it too)
 dex maintain schema [<objects>]   -> structural drift: columns/tables added, dropped, retyped, renamed;
                                      nullability; dangling sources; a model added, removed, or
                                      content-changed since the baseline (metadata, free everywhere);
@@ -904,12 +1018,16 @@ dex maintain coverage [<names>] [--full] [--mutate [--max-models N] [--target <t
                                      project's enabled resources (ephemeral models marked); package and
                                      disabled resources, disabled tests and tests on them are counted and
                                      named under excluded. Per resource: own tests by kind (generic,
-                                     singular, unit, freshness) with each data test's severity,
+                                     singular, unit, freshness, monitor) and a severity split of its data
+                                     tests other than monitors,
                                      downstream_tests apart (never own coverage; unit tests excluded),
                                      an incremental model's incremental_branch_tests (unit tests that
                                      override is_incremental to true), and columns: documented,
                                      asserted (a generic test attached), unasserted, and
-                                     undocumented_tested (listed, never counted). A generic test is
+                                     undocumented_tested (listed, never counted). A monitor is an
+                                     Elementary history test: it judges this run against earlier runs'
+                                     history, asserts neither the model nor any column, and counts
+                                     toward no assertion figure. A generic test is
                                      named by the test it applies and its column, never by its node
                                      name, which can carry its arguments. data.summary leads: each
                                      ratio is {numerator, denominator, of}, never one blended number.
@@ -931,7 +1049,12 @@ dex maintain coverage [<names>] [--full] [--mutate [--max-models N] [--target <t
                                      source: dbt, or a native semantic layer's vendor, whose keys
                                      and joins maintain grain judges and whose dex metadata nothing
                                      checks; a fact both declare on one relation is counted once
-                                     (#1346). Columns a singular test
+                                     (#1346). A rendered test is matched to its fact by its claim
+                                     id (tests[].claim), an unclaimed one by kind and column
+                                     (matched_by); a claim no declared fact states is listed in
+                                     declarations.stale_claims and still counts where its kind
+                                     and column match, so a rename keeps its coverage (#1498).
+                                     Columns a singular test
                                      reads are columns.referenced_columns (roles: predicate, join,
                                      aggregation, grouping, projection; the tests that read them),
                                      counted as referenced and referenced_only and summarized as
@@ -974,8 +1097,13 @@ dex maintain incidents [<models>] [--invocations N]
                                      retention bound. A dbt run Elementary also recorded takes its
                                      place in the order, one started after the window follows it
                                      (data.window.after_window, outside the count), and any
-                                     other is left out of the fold (folded: false). Read-only;
-                                     refused in values-free mode
+                                     other is left out of the fold (folded: false). A selected test
+                                     its latest build skipped because a parent failed is named in a
+                                     note with the failed node and its run, as maintain verify's
+                                     node_skipped reads it (#1659), so an empty list is not read as
+                                     healthy. A Dagster check without an evaluation is unobserved.
+                                     Matching local dbt invocation results can identify the failed
+                                     parent (#1931). Read-only and refused in values-free mode
 dex maintain diagnose [<models>] [--invocations N]
                                   -> each open incident on the selected models' tests diagnosed to a
                                      cause (#1475), read as maintain incidents reads them, with the
@@ -1034,7 +1162,11 @@ dex maintain diagnose [<models>] [--invocations N]
                                      resolved member on the tested model reads it), absent
                                      (no semantic layer), unreadable (unparsed_files, named in
                                      unread_files; project_unreadable; no_project) or
-                                     not_read (no_tested_column, vendor_not_covered). The checks are
+                                     not_read (no_tested_column, vendor_not_covered). An incident
+                                     whose test the latest build skipped because a parent failed
+                                     carries a not_checked parent_build_failed candidate
+                                     (skipped_by_failed_parent) naming the failed node and its run
+                                     from maintain verify's node_skipped (#1659). The checks are
                                      priced as one handshake after the incident read's own.
                                      Read-only; refused in values-free mode
 ```
@@ -1155,8 +1287,55 @@ what each field renders into:
 `kind` is one of `model_sql`, `schema_yml`, `semantic_yml` (optional on
 `semantic define|update`, which imply `semantic_yml`), `packages_yml`,
 `macro_sql`, `snapshot_sql`, `seed_csv`, `test_sql`, `analysis_sql`,
-`project_yml`, `profiles_yml`, or `semantic_document` (optional on `semantic
-ossie define|update|plan`). Each edit also has an `op`:
+`project_yml`, `profiles_yml`, `semantic_document` (optional on `semantic
+ossie define|update|plan`), or `orchestration_yml` (`dex_schedule.yml` and a
+component's `defs.yaml` under `orchestration.path`, its path written from the
+repository root; see `references/orchestration.md`). With `orchestration.vendor`
+set, `transform plan` also derives `dex_schedule.yml` from the declarations
+whenever the plan edits the dbt project, as an `orchestration_yml` edit in the
+same plan, and reports it under `data.orchestration`: one row per entry, the
+reference it was compared with, and the entries edited by hand that stand
+(`divergences`); an entry Dagster would refuse refuses the plan naming the
+model ("Deriving the schedule" in `references/orchestration.md`). The changed
+rows come first; a model no trigger reaches is listed under `orphans`, and a
+hand-kept trigger outside its freshness window as an `outside_window`
+divergence, each with a warning; and each observed source's probe is priced
+per tick under its row's `cost` and per day under `probe_cost`, `estimated`
+or `unknown` with a reason, `complete` only where every source was priced
+("What the plan shows of the schedule it leaves" and "The probe price" in
+`references/orchestration.md`). A plan writing a schedule that holds a
+`partitions` entry also writes the shipped `dex_relations_exist` macro into the
+dbt project's macro paths, as a `macro_sql` edit in the same plan, where
+neither the project nor the plan defines a macro of that name, unless the plan
+also edits model SQL other than a partition window rewrite and is not global
+already, where it is left out with a warning naming
+`dex transform macro dex_relations_exist`, so the downstream impact check still runs; a partitioned
+Dagster run reads its models' relations through it before dbt builds, and
+refuses a never-built model's run without the `full_refresh` run config over
+the whole range ("The first full refresh" in `references/orchestration.md`,
+#1740). Such a
+plan, and one carrying an `orchestration_yml` edit, runs `dg check defs` on a
+throwaway copy of the tree it leaves before it is stored (a plan whose every
+edit already matches the tree stores nothing and loads nothing, so its
+result says nothing of the code location): a location that does not load
+refuses the plan, carrying the component's own reason where the component
+refused (Dex's message for the refusal's code, with only identifier-shaped
+parameters filled in, since team code in the same process can print the
+component's line), naming the file and line with the message withheld where a team's
+own file failed, and saying so where `dg` could not start; the
+`[dagster]` extra missing refuses it naming the extra and `--no-parse`, and
+each edge the component's graph and the derivation's disagree on is listed
+under `data.orchestration.graph_disagreements`, a `downstream` entry reached
+through one refusing the plan; a test or node where dbt's `tag:` selection and
+Dex's held-out rule disagree, as the component's graph file records it, refuses
+the plan where it is a refusable case the code location did not have
+before the plan (read from a second load of the location as it stood) and
+is a note under `data.orchestration.held_out_check` otherwise: where it
+already stands, where it is a `tagged_parent` or a `case_variant`, which
+never refuse, and where the location before the plan could not be loaded,
+when no case refuses (#1886);
+`--no-parse` runs neither ("Loading the code
+location before a plan is stored" in `references/orchestration.md`). Each edit also has an `op`:
 `upsert` (create or update, the default, carrying `content`) or `delete` (remove
 the file, no `content`). A delete is a reviewable diff pinned to the file's hash
 like any other edit, and it is guarded: the plan is refused if any surviving file
@@ -1537,6 +1716,22 @@ default, or a filter or operator after it is refused. A key naming a location
   and stays that way). DuckDB's base namespace is exempt, since the dev target
   is the same file as the source warehouse; only the layer schemas are probed
   there.
+
+  `--orchestrator dagster` (#1722) also writes a Dagster Components project
+  under `orchestration.path`, as `create` diffs: a `dg` `pyproject.toml`, the
+  package `dg dev` loads, the Dex component's `defs.yaml` over the dbt project,
+  and an empty `dex_schedule.yml`. With no name it writes that project alone,
+  around the dbt project the repository already has, and is refused where there
+  is none, and with `--layered-schemas`, `--in-place` or an unknown
+  `--connector`. Only `dagster` is accepted. It never overwrites: an existing `dg`
+  project at the path is refused naming the adoption route, and is adopted (the
+  component's `defs.yaml` is the one file written) once the config commits its
+  folder as `orchestration.path`; a component file already in the component's
+  folder is refused; a file of a partial earlier scaffold is kept and named. It
+  writes no config: `orchestration.vendor` and `orchestration.path` are proposed
+  as one `dex config set` under `data.orchestration.config.command`. The files,
+  the package name, the target and every refusal:
+  [`orchestration.md`](orchestration.md#scaffolding-the-orchestration-project).
 - `transform plan` also accepts `--scaffold <table>` (repeatable): a
   deterministic staging skeleton (`stg_<table>.sql` plus per-model YAML with key
   tests under `data_tests:` and PII flags in model and column `config.meta`)
@@ -1684,9 +1879,13 @@ default, or a filter or operator after it is refused. A key naming a location
   date or timestamp errors the test and is `unchecked` (`not_temporal`) in
   `maintain verify`. A listed `dex_freshness` whose claim the column's declared
   freshness no longer gives (its `max_lag` changed, or was dropped for a
-  `deadline`, which renders no `dex_freshness`) is reported `stale`,
-  `reason: freshness_changed`, with a warning, and is never removed; a change
-  of `basis` alone keeps the listed test, which behaves the same. It renders
+  `deadline`, which renders no `dex_freshness`) is retired (#1551): the same
+  `schema_yml` edit that renders its replacement removes it, `status: retired`
+  with `replaced_by` naming the new claim, where it is exactly as Dex rendered
+  it (claim and nothing else) and the replacement is listed. Otherwise it is
+  `stale`, `reason: freshness_changed`, with a warning and `kept`
+  (`customized`, `no_replacement`, `shared_yaml`, `unspliceable`), and stays;
+  a change of `basis` alone keeps the listed test, which behaves the same. It renders
   `dex_continuity` (#1461) under each column declaring `continuity` (the column
   with role `time`, `{grain, by}`; `grain` one of `second`, `minute`, `hour`,
   `day`, `week`, `month`, `quarter`, `year`, default `day`, `week` the ISO week;
@@ -1703,8 +1902,10 @@ default, or a filter or operator after it is refused. A key naming a location
   provably does not output gives `column_not_output`; a `continuity` off a
   `role: time` column, or `by` naming the time column, is refused. A listed
   `dex_continuity` whose claim the declared grain or `by` no longer gives is
-  reported `stale`, `reason: continuity_changed`, with a warning, and is never
-  removed.
+  retired the same way, or kept `stale`, `reason: continuity_changed`, with
+  `kept`. Each is read from the entry as the plan leaves it, so a version that
+  overrides an inherited column retires the copy of the shared test it carried
+  into its own entry, and the other versions keep theirs.
   The plan writes each
   kind's generic test macro as a `macro_sql` diff where the project defines none; a `macro_sql` file may hold
   `{% test %}` blocks beside its macros, as dbt reads them from macro paths.
@@ -1786,6 +1987,14 @@ default, or a filter or operator after it is refused. A key naming a location
   additivity on a column that is not a measure, any other unit, a column not
   output (`column_not_output`), and a column flagged as personal data by the
   YAML, the cached profile or an unprofiled name (`pii_flagged`) give none. A
+  column whose cached profile types it as non-numeric gives none either
+  (`not_numeric`, #1670): the package's numeric monitors compute no metric
+  on it, and its row names the cached type, the profile that typed it and
+  the `explore profile` that would refresh it (`data_type`, `profile`,
+  `command`). A column the cache has not profiled is still written: its row
+  carries the `explore profile` that would settle its type (`command`,
+  `detail`) only where the type is unsettled, and the `profile` it has
+  (`profile`) where a profile exists but carries no count. A
   hand-written `column_anomalies` under the same column with the same
   `timestamp_column` is `hand_written`, whatever its list; a Dex-written one
   is stale with `changed: column` and a `cause` where the column no longer
@@ -2046,7 +2255,15 @@ default, or a filter or operator after it is refused. A key naming a location
   tests and the materialization's extras of a disabled package, and the
   package's own tests among the extras), a default `days_back` is `unknown`,
   and one more warning names the release and the newest tested.
-  A project without the package gets none of it and `cost.unpriced: null`. One
+  The build's own pricing names its gaps in the same list (#1099):
+  `build_nodes` where a compiled node's dry run failed (the warning naming the
+  nodes and calling the total a partial floor stays), and `verification` where
+  a `--verify` phase could not be priced upfront. `cost.estimate_quality` follows
+  the list: `exact` becomes `approximate` (an `unknown` stays `unknown`), a total
+  of zero becomes `unknown`, and neither is ever `exact`. `data.unpriced` stays the Elementary record and is absent
+  without the package.
+  A project without the package gets no Elementary code, so a build that also
+  priced every node and phase reports `cost.unpriced: null`. One
   that disables the package for the target gets no monitoring test or test
   extra, and its hooks are named only where they still run: dbt disables them
   with the package's models, and a release before 0.20.0 whose hooks stay
@@ -2089,7 +2306,10 @@ default, or a filter or operator after it is refused. A key naming a location
   was ready, an undeclared population change apply did not accept, or a
   high-severity finding the plan introduced (or, with no baseline, one on a
   model it edited), or an unedited model below the plan's edits whose rows or
-  keys moved with nothing recording that population (#1231). It is set on
+  keys moved with nothing recording that population (#1231), or, on a build
+  through Dagster, a model Dagster's materializations and dbt's run results
+  disagree about (`orchestration_disagrees`) or did not build
+  (`orchestration_not_built`, #1726). It is set on
   `data.outcome` and `data.completion.outcome`;
   `data.evidence.outcome` keeps `validated`, since a host recomputes that one
   from the evidence alone. `data.evidence` is where the
@@ -2556,6 +2776,36 @@ estimate would add. `data.axes_run` names what completed, and reading both is
 how a caller tells "grain found nothing" from "grain did not run", which the
 status used to imply.
 
+**The Elementary package's relations are not the project's drift.** On a project
+that runs the Elementary dbt package, every run appends to the package's history
+tables, leaves some of them empty and some columns NULL, and an upgrade adds a
+column, so against a baseline that pinned them `maintain check` used to report
+`row_count_changed`, `no_rows`, `fully_null_column`, `key_lost_uniqueness` and
+`column_added` on them beside the project's own findings (#1590). The schema,
+volume and grain axes now leave them out (#1613), on `check` and on the focused
+`schema`, `volume` and `grain`. They are recognised by the one shared recogniser
+(`package_relations` in `explore/elementary.py`): the namespace signature
+`explore map` uses (#1311), read over the warehouse's identifiers and the
+baseline's, so a `__tmp_` table the package dropped since the snapshot is not
+reported dropped. Where the newest manifest on disk is readable it can only
+narrow that reading: a recognised relation the manifest says another package
+(the project) builds, in a namespace it names, is the project's, and a relation
+it does not name keeps the signature's reading, since the manifest is parsed for
+dev and the baseline may be production's. They are taken out of both sides
+before any axis plans, so nothing is described, scanned or priced on them, and
+any finding still naming one is dropped, from the envelope and from the drift
+report `reconcile` reads. `data.excluded` is the block `explore map` returns,
+always present on these four commands (`count: 0` and `reason: null` when
+nothing was left out), and a note names the namespaces and the way back. A
+project relation in the package's schema that is named like none of its models
+is still checked; a relation named in `<objects>` is checked whatever it is,
+and a scoped call leaves nothing out; `--include-elementary` checks them with
+the rest, so an upgrade's schema change stays reachable. The semantic axis
+reads the project's definitions against the full warehouse, unchanged, and
+`maintain semantic` carries no `excluded`. Whether the package is running is
+`maintain incidents`'s to read: its `sources` entry, and the coverage timeline,
+which shows a run with the hooks off as an unobserved interval.
+
 **A baseline reports its own coverage, and the axes only compare what it
 covers.** `maintain snapshot` pins the exploration cache, and a cache is thin
 whenever `explore map` stopped at its rank cutoff: past 50 objects it profiles
@@ -2569,6 +2819,33 @@ name the objects, and `snapshot` reports `column_detail_count` beside
 warn when the baseline was pinned from a cache older than
 `profile_freshness_hours`, judged on the capture time recorded in the baseline
 rather than on which file was written last, so re-pinning cannot silence it.
+
+**A baseline does not pin a profile its relation has moved past, where it can tell.** The cache keeps
+a profile until something profiles that relation again, and a `transform build`
+that adds a column to a model does not, so pinning the cache as it was made the
+next `maintain check` report the columns the plan shipped as `column_added`
+([#1518](https://github.com/exmergo/dex/issues/1518)). Before pinning,
+`maintain snapshot` compares each cached profile's columns (names, types,
+nullability) with the relation's table metadata, the free read the schema axis
+makes, and reads the dbt runs on disk and Dex's node record, each build counted against the
+relation each run recorded (the manifest's only for the invocation that wrote
+it; any other build is left out and counted under `builds.unattributed`). A
+profile whose columns moved is `schema_changed`: it is
+pinned from the metadata, which is what the schema and volume axes compare
+against, without the keys and distinct counts that described the relation
+before, so the grain and cardinality axes have no baseline for it until
+`explore profile <relation> --refresh` and another snapshot; a join measured on
+a column the relation no longer has leaves the baseline too. A profile older
+than the relation's last successful build, with its columns unchanged, is
+`rebuilt_after_profile`: pinned with its row and byte counts refreshed, and
+reported, since its keys and distinct counts may describe the data before the
+build. Both are listed under `data.baseline.profile_check.stale` (25 at most, the
+rest counted in `elided`) and named in a warning. A connection that cannot be
+opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
+never woke the workgroup before), or a project with no manifest, leaves that half
+`unchecked` with a `reason`, and a profile only that half would have caught is
+pinned as it was: a snapshot that could not look never reads as one that found
+nothing.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which
@@ -3254,9 +3531,17 @@ Every command prints one object of this shape (`exmergo_dex_core.envelope`):
 
 `cost.unpriced` names work the command runs that `estimate` leaves out, so any
 entry makes the estimate a floor. It is `null` wherever nothing is claimed, which
-is every command but a `transform build` on a billed connector that runs the
-Elementary package's hooks or tests (#1309); a free connector's build prices
-nothing and claims nothing.
+is every command but a `transform build` on a billed connector that left work out
+of its estimate. A build names three kinds:
+
+- the Elementary package's hooks or tests (#1309);
+- `build_nodes`: compiled nodes the connector could not price, usually tests and
+  models whose inputs a cold dev target does not hold yet (#1099);
+- `verification`: `--verify` statements that could not be priced before the
+  build (#1099). They are priced again after the build against the confirmed
+  reservation and offered if they do not fit.
+
+A free connector's build prices nothing and claims nothing.
 
 In values-free mode `data.result_mode` is `"values_free"` on every envelope, and
 an error envelope adds `data.code`, a stable code that quotes no value (see
@@ -3287,6 +3572,15 @@ Rules the envelope enforces, all of them Tier-2 eval targets:
   different states, and a caller that collapses them admits an unpriced command
   believing it was priced. `unit` spells out what the magnitude counts, derived
   from the paradigm so no command can report bytes and label them seconds.
+- **The quality answers for the whole command.** A dry run is exact for each
+  statement it prices, but a command that left work out holds a partial total.
+  So `estimate_quality` follows `cost.unpriced` (#1099). Where `unpriced` names
+  anything, `exact` becomes `approximate`, the floor that the estimate is, and a
+  total of zero becomes `unknown`, since a floor of zero bounds nothing. With
+  `unpriced` empty the connector's own verdict stands, so a fully priced BigQuery
+  build is still `exact`. The rule is derived on the cost itself, so the ask,
+  every refusal and the finished build agree, and so does the library's
+  `Result.cost`.
 - **A priced phase the caller did not request is an offer, not a refusal.** When
   a command's free half is a complete answer in its own right, the envelope is
   `ok` and the price of the optional half sits in `data.offer`, carrying the

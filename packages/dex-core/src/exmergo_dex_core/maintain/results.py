@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
 
+from ..explore.summary import ExcludedObjects
 from ..results import Result
 from .drift import AxisResult, DriftFinding
 from .reconcile import Proposal
@@ -77,8 +78,29 @@ class SnapshotResult(Result):
     #: ``True`` only when `--project-only` retained the previously measured
     #: warehouse side instead of opening a warehouse connection.
     warehouse_carried_forward: bool = False
+    #: What a cache-pinned snapshot checked about the profiles it pinned, and
+    #: which no longer described their relation (#1518): see
+    #: :class:`~.stale_profiles.ProfileCheck`. ``None`` where the baseline was
+    #: not pinned from the cache (metadata, or carried forward).
+    profile_check: dict[str, Any] | None = None
     transform_layer: LayerFingerprint | None = None
     semantic_layer: LayerFingerprint | None = None
+
+    def _orchestration_data(self) -> dict[str, Any] | None:
+        """The orchestration layer pinned (#1736), as counts: ``None`` where
+        orchestration is off."""
+
+        layer = self.snapshot.orchestration_layer if self.snapshot else None
+        if layer is None:
+            return None
+        return {
+            "schedule": layer.schedule,
+            "entry_count": len(layer.entries),
+            "definition_count": len(layer.definitions),
+            "definitions_unread": list(layer.definitions_unread),
+            "definitions_complete": layer.definitions_complete,
+            "unread": layer.unread,
+        }
 
     def data(self) -> dict[str, Any]:
         return {
@@ -91,6 +113,7 @@ class SnapshotResult(Result):
                 "column_detail_count": self.column_detail_count,
                 "cache_updated_at": self.cache_updated_at,
                 "carried_forward": self.warehouse_carried_forward,
+                "profile_check": self.profile_check,
             },
             "transform_layer": (
                 self.transform_layer.transform_data()
@@ -102,6 +125,7 @@ class SnapshotResult(Result):
                 if self.semantic_layer is not None
                 else None
             ),
+            "orchestration_layer": self._orchestration_data(),
         }
 
 
@@ -125,6 +149,11 @@ class DriftResult(Result):
     #: run that focus, which leaves the key out of the payload rather than
     #: reporting a check that was never attempted.
     declaration_drift: dict[str, Any] | None = None
+    #: The Elementary package's relations the warehouse axes left out (#1613),
+    #: in the block ``explore`` returns. ``None`` on a command that reads no
+    #: warehouse axis (``maintain semantic``), which leaves the key out; every
+    #: other drift command carries it, ``count: 0`` when nothing was left out.
+    excluded: ExcludedObjects | None = None
 
     def data(self) -> dict[str, Any]:
         payload = {
@@ -146,6 +175,8 @@ class DriftResult(Result):
         }
         if self.declaration_drift is not None:
             payload["declaration_drift"] = self.declaration_drift
+        if self.excluded is not None:
+            payload["excluded"] = self.excluded.model_dump(mode="json")
         return payload
 
 
@@ -254,8 +285,13 @@ class CoverageResult(Result):
     #: was found, which a note says; every test then reads ``not_run``.
     last_run: dict[str, Any] | None = None
     #: What checks each declared fact (#1283): a summary and one record per
-    #: fact, ``checked_by`` a dbt test, ``maintain verify``, both or nothing.
+    #: fact, ``checked_by`` a dbt test, ``maintain verify``, both or nothing,
+    #: and the tests whose claim names no declared fact (#1498).
     declarations: dict[str, Any] | None = None
+    #: Which models the schedule reaches (#1755): per model its trigger and
+    #: evidence and the ``on_cron`` entries that build it, orphans first; or,
+    #: where ``dex_schedule.yml`` was not read, ``status: not_read`` and why.
+    schedule: dict[str, Any] | None = None
     #: What ``--mutate`` refreshed (#1284): the models attempted, refreshed,
     #: refused, skipped, not run and left for the next run. ``None`` without
     #: ``--mutate``, so the key is absent rather than empty.
@@ -284,6 +320,8 @@ class CoverageResult(Result):
             payload["declarations"] = self.declarations
         if self.singular_tests is not None:
             payload["singular_tests"] = self.singular_tests
+        if self.schedule is not None:
+            payload["schedule"] = self.schedule
         if self.excluded is not None:
             payload["excluded"] = self.excluded
         if self.elided is not None:
@@ -346,7 +384,7 @@ class DiagnoseResult(Result):
     window: dict[str, Any] = Field(default_factory=dict)
     price: dict[str, Any] | None = None
     scope: dict[str, Any] | None = None
-    next_steps: list[dict[str, str]] = Field(default_factory=list)
+    next_steps: list[dict[str, Any]] = Field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -377,6 +415,11 @@ class ReconcileResult(Result):
     #: that vendor's authoring route. Separate from ``plan_id`` because the two
     #: plans land in different trees and are validated by different rules.
     semantic_plan_id: str | None = None
+    #: The plan re-deriving the schedule's stale entries (#1736), apart from
+    #: the project's: it writes into the orchestration project.
+    orchestration_plan_id: str | None = None
+    #: The plan giving at-risk deadlines their own lead (#1734).
+    deadline_plan_id: str | None = None
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -397,4 +440,8 @@ class ReconcileResult(Result):
             payload["plan_id"] = self.plan_id
         if self.semantic_plan_id is not None:
             payload["semantic_plan_id"] = self.semantic_plan_id
+        if self.orchestration_plan_id is not None:
+            payload["orchestration_plan_id"] = self.orchestration_plan_id
+        if self.deadline_plan_id is not None:
+            payload["deadline_plan_id"] = self.deadline_plan_id
         return payload

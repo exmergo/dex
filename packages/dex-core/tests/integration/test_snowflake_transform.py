@@ -20,6 +20,7 @@ from .conftest import (
     assert_generated_test_parity,
     assert_ok,
     assert_unpivot_build,
+    beside_parity,
     downstream_probe_edits,
     unpivot_fixture_edits,
 )
@@ -452,7 +453,7 @@ def test_mutation_coverage_prices_in_seconds_and_materializes_nothing(
     def objects() -> set:
         cursor = conn.cursor()
         cursor.execute(f'SHOW OBJECTS IN SCHEMA "{sf_scratch_database}"."DBT_DEV"')
-        return {row[1] for row in cursor.fetchall()}
+        return beside_parity(row[1] for row in cursor.fetchall())
 
     try:
         before = objects()
@@ -579,9 +580,18 @@ def test_mutation_downstream_tests_catch_what_the_models_own_miss_live(
     conn = snowflake.connector.connect(**params)
 
     def objects() -> set:
+        # Every namespace this project's dbt can write: the dev schema and the
+        # schemas dbt derives from it (`DBT_DEV_<name>`, a package's or a
+        # folder's `+schema`). The rest of the database is other suites' scratch,
+        # which CI's other groups create and drop while this one runs
+        # (tests/integration_groups.py).
         cursor = conn.cursor()
         cursor.execute(f'SHOW OBJECTS IN DATABASE "{sf_scratch_database}"')
-        return {(row[4], row[1]) for row in cursor.fetchall()}
+        return beside_parity(
+            (row[4], row[1])
+            for row in cursor.fetchall()
+            if row[4] == "DBT_DEV" or row[4].startswith("DBT_DEV_")
+        )
 
     try:
         before = objects()

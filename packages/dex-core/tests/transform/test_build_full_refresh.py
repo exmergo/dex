@@ -293,7 +293,7 @@ def test_compile_estimate_compiles_the_full_rebuild(dbt_project_dir: Path):
 
     seen: list[list[str]] = []
     artifacts = dbt_project_dir / "target" / "dex" / "dbt-test"
-    total, per_node, notes = compile_estimate(
+    total, per_node, notes, _complete, _excluded = compile_estimate(
         dbt_project_dir,
         _Estimator(),
         target="dev",
@@ -312,7 +312,7 @@ def test_compile_estimate_compiles_the_full_rebuild(dbt_project_dir: Path):
 
 def test_compile_estimate_without_the_flag_prices_the_batch(dbt_project_dir: Path):
     seen: list[list[str]] = []
-    _total, _per_node, notes = compile_estimate(
+    _total, _per_node, notes, _complete, _excluded = compile_estimate(
         dbt_project_dir,
         _Estimator(),
         target="dev",
@@ -357,7 +357,9 @@ def test_billed_full_refresh_prices_without_upper_bounds(
 
     def fake_estimate(project, adp, *, target, select=None, **kw):
         priced.update(kw)
-        return 6_000_000_000.0, {"stg_events": 6_000_000_000.0}, []
+        return build_module.BuildEstimate(
+            6_000_000_000.0, {"stg_events": 6_000_000_000.0}, []
+        )
 
     monkeypatch.setattr(build_module, "compile_estimate", fake_estimate)
     rc, envelope = _run(
@@ -454,7 +456,7 @@ def test_the_billed_verify_pricing_is_told_what_the_refresh_rebuilds(
     monkeypatch.setattr(
         build_module,
         "compile_estimate",
-        lambda *a, **k: (1000.0, {"events": 1000.0}, []),
+        lambda *a, **k: build_module.BuildEstimate(1000.0, {"events": 1000.0}, []),
     )
     monkeypatch.setattr(
         build_module, "compiled_model_ids", lambda *a: {"model.p.events"}

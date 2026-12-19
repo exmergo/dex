@@ -198,6 +198,22 @@ many. With a derived schedule a gap must also exceed an hour, for the same reaso
 the staleness allowance does: builds run by hand seconds apart are not a schedule.
 A declared schedule has no floor.
 
+A schedule can also be declared as a cron and its zone (#1733), as
+`dex_schedule.yml` declares one. It is then read by its ticks rather than by a
+gap: a run fills the tick at or before its start, and a tick no run fills is a
+missed run, so runs started by hand between two ticks never stand for a
+schedule and never shrink it. The clocks changing are read as Dagster reads
+them: a local time the zone skips (a clock moved forward) fires at the first
+instant after the gap, and one it repeats fires once, at its second
+occurrence, except on a cron firing every hour, which fires on both passes. The
+two day fields combine as Dagster's iterator combines them (#1941). A day field
+restricts nothing when one of its items is a bare `*`, or when it names every
+day it can (`*/1`, `1-31`, `0-6`) and the other day field holds a `*`;
+otherwise it restricts the days, `*/2` included. Where both restrict, a day
+fires where either matches, so `0 0 */2 * 1` fires on odd days and on Mondays;
+otherwise where both do, so `0 0 */2 * 0-6` fires on odd days only. A gap is
+counted tick by tick, never capped.
+
 ### Order and commits
 
 Runs are ordered by invocation, never by clock. Each run carries its commit and
@@ -283,6 +299,17 @@ Each source has an adapter that turns what it recorded into observations and a
 run history (a `SourceHistory`: its runs and the oldest point it still holds).
 An adapter opens and closes no incident: `fold_incidents` does that, by the one
 rule above, whichever source the observations came from.
+
+### A caller's own source
+
+A library caller can hand the read a source it read itself
+(`incident_sources.ExtraSource`: a name, its observations and its runs), folded
+by the same rule beside the two below, or alone (`exclusive`), when Elementary
+and dbt's run results are reported `missing` with `superseded_by_extra` and are
+not read. Each observation's subject is keyed by the test's claim, as every
+source's is. The Dagster diagnosis sensor hands one named `dagster`: the
+failing check's evaluations in the Dagster instance, each a pass or a failure
+in a run, read from typed fields only (`references/orchestration.md`).
 
 ### dbt run results
 
@@ -371,12 +398,101 @@ differences are named rather than absorbed:
   counted under `passes_unobserved` with a warning. dbt's default `!=0` is a
   pass as written.
 
+### Dagster's run history
+
+`exmergo_dex_core.maintain.dagster_incidents` (#1732) turns a read of Dagster's
+run history (`maintain.dagster_runs`, through its GraphQL API, read-only and
+held to a field allowlist: `references/orchestration.md`) into observations
+and a run history, under the source name `dagster`. It reads nothing itself.
+
+- **A check is a dbt test** where the component's graph file
+  (`dex_schedule.graph.json`, found under `orchestration.path`) names the
+  test's `unique_id` for it, else where exactly one test attached to the
+  asset's model carries the check's name, else, with no graph file, where
+  exactly one test in the manifest carries it. With a graph file, a check on
+  an asset it does not place (another code location's, on a shared instance)
+  maps to no test, and a graph `unique_id` that names no test is passed over
+  for the attached name. A Dex verify check the graph file lists under
+  `dex_checks` is no dbt test: counted under `data.sources.dagster.dex_checks`
+  and not folded. Any other check is counted
+  (`unmapped`, or `ambiguous` where several tests carry the name) and never
+  guessed. Two graph files under the folder are neither read, with a warning.
+- **A check needs an evaluation.** A successful evaluation is good and
+  a failed evaluation is bad. A planned check with no evaluation is
+  unobserved, even when Dagster reports `EXECUTION_FAILED` after a run
+  fails. It cannot open or close an incident. Checks beyond the read bound
+  (500 distinct checks, the rest counted under
+  `data.sources.dagster.checks_cut`) also observe nothing.
+- **A failed model can skip its tests.** For an unevaluated test in a failed
+  run, Dex looks for dagster-dbt's local invocation results under the project
+  target and the component's local state. The run ID prefix, run interval
+  and test ID must identify one invocation that skipped the test. Dex reads
+  the manifest with that invocation ID beside the results and follows
+  its skipped dependencies to a node that failed in that same invocation.
+  The note names the test, failed node and Dagster run. A later measured
+  result clears the note. With no matching evidence, for example on a
+  separate worker, the cause remains unknown.
+- **A run's commit is the orchestrator's.** It is read from the `dagster/git-sha`
+  and `dex/git-sha` tags alone and carried as the run's
+  `orchestrator_commit`, so a run Dagster alone placed has `commit_basis:
+  orchestrator`, and one carrying neither tag `unknown`. A run Elementary
+  recorded takes the invocation's `git_sha` where it records one
+  (`commit_basis: git_sha`), whatever the tags say. No other tag is asked for, so a value in
+  any other tag never reaches the read. The tags are read in a second step,
+  so where that step fails, or the instance holds more than 500 values of
+  the two tags, every run's commit is `unknown`, tagged ones included, and
+  `commits_read` is unchecked with its reason (`commit_values_cut` for the
+  bound): see `references/orchestration.md`.
+- **Elementary first.** A Dagster run Elementary recorded (its
+  `dbt_invocations.job_run_id` under `orchestrator: dagster`, which the Dex
+  component sets for the dbt it runs) is that invocation: it takes the
+  invocation's id and place in the order, Elementary's row is the observation
+  for each test Elementary measured in it (Dagster's is counted under
+  `superseded`; a row Elementary wrote that observes nothing, such as a
+  0.16.4 pass it cannot tell, leaves Dagster's standing), and the run's commit becomes the invocation's
+  `orchestrator_commit`, read where the invocation records no `git_sha`.
+  Elementary reads `orchestrator` and `job_run_id` from dbt's vars before the
+  environment, so where `dbt_project.yml` sets either to anything but the run
+  identity the component hands it, the match can fail: a warning names the
+  var, and the run is then placed by its start alone. A run
+  whose dbt steps ran apart is several invocations; it is placed as the newest.
+  A run Elementary did not record follows Elementary's window where it started
+  after the window's newest run, and is otherwise left out of the fold
+  (`unplaced`, with a warning).
+- **The runs are held to the declared schedule** (#1733), under
+  `data.sources.dagster.schedule`. `file` says whether `dex_schedule.yml` at
+  the root of `orchestration.path` was `read`, `absent` or `unreadable`. The
+  Dagster runs are the timeline's `orchestrator` heartbeat (`heartbeat`), whose
+  schedule is `declared` where every `on_cron` model entry of the file states
+  one cron and zone, and `derived` otherwise; `missed_runs` counts the runs its
+  gaps held, and is `unchecked` (`too_few_runs`) where fewer than two runs are
+  on it, as where Elementary's window holds every run. Each `on_cron` model entry is then held to its own cron under
+  `models`: the runs that materialized its model (the asset the graph file
+  records for the entry, else the one asset key whose last segment is the
+  model's name; where several are, every count reads `unchecked`
+  (`asset_ambiguous`)), the `ticks` from the one its oldest run fills up to the last
+  tick fifteen minutes before the read (each filled only by a run starting
+  before the next tick, past the read too), the `missed_runs` (ticks no run
+  filled) and
+  `on_time`, the share of ticks a run started within fifteen minutes of. Each
+  is a count or a share with its denominator: a history that was not read
+  (`unreachable`, `token_refused`, ...) reads `unchecked` with that reason, a
+  model with no run read `no_runs`, and none reads `0` missed runs for a
+  history nobody saw. A run naming no asset selection ran every asset of a job
+  the history does not name, so it is credited to no model: where one started
+  in the ticks counted, `missed_runs` and `on_time` are `unchecked`
+  (`job_membership_unknown`).
+
 ### `dex maintain incidents`
 
-The command (`DexEngine.incidents`) reads both sources and folds them together,
-Elementary first: the fold's tie-break between two sources failing in the run
-that opens an incident is the order they are named in, and Elementary's tables
-hold the longer run history.
+The command (`DexEngine.incidents`) reads the three sources and folds them
+together, Elementary first: the fold's tie-break between two sources failing in
+the run that opens an incident is the order they are named in, and Elementary's
+tables hold the longer run history. Dagster's history is read over as many runs
+as `--invocations` asks for. dbt's run is placed among Elementary's runs. The
+runs that follow Elementary's window (every run, where Elementary was not
+read), dbt's, Dagster's and those of a source the caller hands the read, are
+numbered together by when each started, each source keeping its own order.
 
 - **A bounded read.** Elementary's tables are read over the newest 20
   invocations, or `--invocations <n>` (at most 2000). A run count rather than a
@@ -407,13 +523,26 @@ hold the longer run history.
   never asked for at a lower price than it would spend), a statement the
   warehouse refused mid-read (`warehouse_refused`, its words masked, the price
   kept), or the reader's own
-  refusals. Each source answers alone, so dbt's run results are still read when
-  Elementary's tables are not. A confirmation, budget or ceiling refusal is the
+  refusals. Dagster with no `orchestration.instance.url` is `missing`
+  (`instance_unconfigured`); an instance that cannot be read is `refused` with
+  the reader's code (`token_missing`, `unreachable`, `token_refused`,
+  `schema_unrecognised`, `instance_error`). A caller's own source named
+  `dagster` (the diagnosis sensor's) stands in for the GraphQL read, which is
+  then reported `missing` with `superseded_by_extra` and not made. Each source
+  answers alone, so dbt's run results are still read when Elementary's tables
+  are not. A confirmation, budget or ceiling refusal is the
   command's, not a source's. An empty `incidents` list means no failure only
   where a source reads `read`.
 - **Read alone, dbt's run results never close an incident.** The next build
   overwrites the file, so a fixed failure drops out of it rather than reading as
   two passes.
+- **A test a failed parent left unobserved is named** (#1659). When a model
+  fails to build, dbt skips its tests: each reads unobserved, so no incident
+  opens, and the model's own error is in none, since a subject is a test. Each
+  selected test whose latest build skipped it because a parent failed gets a
+  note naming the failed node and the run, read as `maintain verify`'s build
+  status reads it (`node_skipped`, walked back through skipped parents to the
+  one that failed), so an empty list is not read as a healthy project.
 
 ### `dex maintain diagnose`
 
@@ -590,6 +719,12 @@ and takes each open incident to a cause, or to none.
   its limit (`lineage_truncated`) or the range's commits were listed in part
   (`range_truncated`), with the rule-out it would have been under
   `would_rule_out`.
+- **A test a failed parent skipped** (`parent_build_failed`, #1659). Where
+  the latest build skipped an open incident's test because a parent failed,
+  the diagnosis carries a `not_checked` candidate (`skipped_by_failed_parent`)
+  from `maintain verify`'s build status (`node_skipped`): the failed node under
+  `evidence.caused_by` and the run it was read from under `evidence.run`. The
+  run did not reach the test, so it cannot say whether the test still fails.
 - **No cause is an answer.** `verdict` is `cause`, `several` (each named, none
   preferred) or `no_cause`. With no confirmed candidate the answer is
   `ruled_out` and `unseen`; the most likely candidate is never named as the
@@ -601,8 +736,60 @@ and takes each open incident to a cause, or to none.
   incident read again once the jobs are reordered, and for a late source the
   incident read again after a rebuild once the rows have landed, with a
   declared `freshness.deadline` on the event column, or a later schedule, where
-  the delay recurs (an orchestrator's schedule is not a project file). Nothing
-  here writes it.
+  the delay recurs. Nothing here writes it.
+- **A schedule repair is a plan** (#1735). Where `orchestration.vendor` is set
+  and the orchestration project holds a `dex_schedule.yml` that loads, the
+  schedule is a project file, so those two steps name the `transform plan` that
+  repairs it, its `--edits-file -` payload under the step's `edits` (one
+  `orchestration_yml` edit rewriting the one entry the repair moves, every
+  other byte of the file kept) and the entry under `entry` (`path:line`, or
+  the path for an entry the file does not hold yet):
+  - `built_before_parent`: `schedule_parent_downstream`, where the parent has
+    no entry, is triggered `none`, or runs on a cron no declaration set
+    (evidence other than `declaration`) and the child runs on a cron of its
+    own (a `downstream` child is requested by a consumer the edit could leave
+    with no cron at all). The parent's entry becomes `downstream`, keeping its
+    `partitions` and a `materialized_within` window, so the child's run
+    requests the parent and builds it first. A parent whose cron a
+    declaration set, one with a `materialized_by` deadline (which reads its
+    cron in the entry's zone, and a `downstream` entry takes none), or one
+    already `downstream` keeps its trigger: the step stays
+    `order_parent_before_child`, saying why no edit is proposed and keeping
+    the advice to order the jobs. A parent the file names by its bare name
+    while the incident names a version is not given a second entry, since
+    the component reads the bare name as the latest version. Where the edit
+    would order them but cannot be written, the step says so and why.
+  - `source_arrived_late`: `observe_late_source`, where the source has no
+    `observation` entry and the consumer is triggered `on_cron`
+    (a `downstream` one builds only where a model below it runs on a cron,
+    which diagnosis does not confirm, and a consumer triggered `none` builds
+    when someone runs it, so neither gets an edit). The entry observes it with a `scan` probe on the
+    capture column, so a run on a cron waits for the source to change since
+    the consumer's last build, and the plan prices the probe under
+    `data.orchestration.probe_cost`. A source already observed, or any source
+    while `orchestration.observation.enabled` is false (the component then
+    observes nothing), gets `schedule_after_arrival`, which names the
+    consumer's entry and the two remaining routes, a later cron or a declared
+    `freshness.deadline`, with no payload: the time is the person's to choose.
+
+  The schedule is read through the surface an `orchestration_yml` edit is
+  written through, so a file reached through a link is not read. The edit
+  carries `base_sha256`, the file it was written against, and `transform plan`
+  refuses it once the file has changed, rather than showing the change
+  reverted in its diff. With no orchestration or no schedule file the steps
+  keep the wording that names no edit; with a file that does not load or is
+  not read, an edit the splice cannot write (a flow-style entry), a file
+  holding a comment Dex did not write (read by YAML's own rules; a comment is
+  free text, and the payload repeats the whole file into the envelope), a
+  value Dex does not write (an evidence field other than the declaration
+  fields Dex names, a `not_carried` path other than a column's freshness
+  deadline or lag, a column that is not a plain name, a partition start that
+  is not a date, a job selecting other than Dex's scheduled tests, or any
+  value outside the schedule's characters or naming a credential), a model the file names only by its bare name while the
+  incident names a version, a consumer not on a cron of its own, or a file
+  whose line endings apply would change on every line, they name no edit and
+  say why. `base_sha256` is over the file's bytes, so a change of line endings
+  between diagnosis and plan is refused too.
 - **Who reads it.** Beside the cause, `semantic_readers` (#1478) names the
   semantic-layer objects that read the failing test's columns: the model and
   columns come from the test's node in the manifest (a uniqueness test's

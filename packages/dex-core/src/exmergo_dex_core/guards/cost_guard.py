@@ -42,14 +42,14 @@ import hashlib
 import math
 import statistics
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..envelope import Cost, EstimateQuality, Paradigm
+from ..envelope import Cost, EstimateQuality, Paradigm, estimate_quality_given
 from ..errors import DexError
 from ..results import ConfirmationRequest
 from ..session_cap import SessionCeilingCap
@@ -665,7 +665,11 @@ _UNSET: Any = object()
 
 
 def estimate_quality_of(
-    adapter: Any, estimate: float | None, *, paradigm: Paradigm
+    adapter: Any,
+    estimate: float | None,
+    *,
+    paradigm: Paradigm,
+    unpriced: Collection[str] = (),
 ) -> EstimateQuality | None:
     """How much this connector's estimate is worth, for this estimate.
 
@@ -680,6 +684,13 @@ def estimate_quality_of(
     ``query_estimate``: a third-party adapter that has not declared one reports
     ``unknown`` on a billed paradigm rather than being credited with exactness it
     never claimed.
+
+    ``unpriced`` is the third input (#1099): the codes of the work the command
+    runs that ``estimate`` leaves out. The connector's quality answers for the
+    statements it priced, not for a command that could not price all of its
+    work, so any code lowers it as :func:`~..envelope.estimate_quality_given`
+    says. A :class:`~..envelope.Cost` applies the same rule to its own
+    ``unpriced``, so a caller that stamps the codes on the cost gets it either way.
     """
 
     if paradigm is Paradigm.FREE_LOCAL:
@@ -687,9 +698,9 @@ def estimate_quality_of(
     if estimate is None:
         return EstimateQuality.UNKNOWN
     declared = getattr(adapter, "estimate_quality", None)
-    if isinstance(declared, EstimateQuality):
-        return declared
-    return EstimateQuality.UNKNOWN
+    if not isinstance(declared, EstimateQuality):
+        return EstimateQuality.UNKNOWN
+    return estimate_quality_given(declared, estimate, unpriced)
 
 
 def preflight(
@@ -765,26 +776,6 @@ def _cap_shortfall(remaining: int, floor: int, unit: str, reserve: float = 0.0) 
             "warehouse bills outside any statement"
         )
     return f"{shortfall}; raise --budget or narrow the work"
-
-
-def skipped_handshake_warning(paradigm: Paradigm, confirmed: bool) -> list[str]:
-    """The warning a command carries when the confirm handshake would have
-    fired but the paradigm cannot bill, so nothing needed confirming
-    (issue #197).
-
-    Empty when the caller already confirmed: passing ``--confirm`` on a free
-    connector does no harm and asking why it was unnecessary would only be
-    noise, so this is reserved for the case that would otherwise have been a
-    silent, meaningless ask. Empty on a billed paradigm too, since there the
-    handshake still gates real spend and nothing was skipped.
-    """
-
-    if paradigm is not Paradigm.FREE_LOCAL or confirmed:
-        return []
-    return [
-        "no confirm handshake: this connector cannot bill, so there was "
-        "nothing to confirm and the command ran without asking"
-    ]
 
 
 class CostGate:
@@ -878,6 +869,9 @@ class CostGate:
         self.settlement_notes: list[str] = []
         self._estimated = 0.0
         self._billed = 0.0
+        # Spend this command made outside the gate, ledgered by its caller (a
+        # dbt run under a watchdog, #1817): it caps what follows, never reported.
+        self._external = 0.0
         self._command_estimate: float | None = None
         # What this gate has itself appended to the ledger, netted. Subtracted
         # from every live reading so `session_spent` keeps meaning what it meant
@@ -938,6 +932,24 @@ class CostGate:
         """
 
         return self._reservation_id
+
+    @property
+    def charged(self) -> float:
+        """What this command's statements have been charged so far, by
+        estimate, before any of them settled. A caller booking headroom for
+        work the gate cannot see (a dbt run under a watchdog, #1817) reads it
+        to book exactly what is left."""
+
+        return self._estimated
+
+    def account_external(self, spent: float) -> None:
+        """Count spend this command made outside the gate, which its caller
+        ledgers itself, against every later statement's cap: a dbt build's
+        seconds, before its verification phase runs (#1817). Not a settlement:
+        nothing is appended and :attr:`billed` does not move, so the caller's
+        own ledger row is the only record of it."""
+
+        self._external += max(float(spent), 0.0)
 
     @property
     def billed(self) -> float:
@@ -1457,6 +1469,21 @@ class CostGate:
             self._note_calibrated_admission(needed)
         self._estimated = needed
 
+    def release_charge(self, estimate: float) -> None:
+        """Give back part of what :meth:`charge` accumulated, for headroom a
+        statement booked and did not need.
+
+        An adapter whose cap is a client-side watchdog books more than a
+        statement's estimate so the watchdog does not stop honest work at the
+        estimate itself. That headroom belongs to the one statement: left in the
+        running total, the next statement of the same confirmed command would
+        find the ceiling already taken by time nothing spent. Only the running
+        estimate moves. The reservation stays where it was until the command
+        settles, and what was billed is never touched.
+        """
+
+        self._estimated = max(0.0, self._estimated - max(float(estimate), 0.0))
+
     def try_charge(self, estimate: float) -> bool:
         """Non-raising :meth:`charge` for optional spend (e.g. distinct-count
         escalation): False when the remaining budget cannot cover it."""
@@ -1468,7 +1495,12 @@ class CostGate:
         return True
 
     def statement_cap(
-        self, *, unit: str, minimum: int = 1, reserve: float = 0.0
+        self,
+        *,
+        unit: str,
+        minimum: int = 1,
+        reserve: float = 0.0,
+        reserve_in_booking: bool = False,
     ) -> int | None:
         """The server-side cap to hand the warehouse for the next statement, in
         the paradigm's unit (bytes for ``maximum_bytes_billed``, seconds for a
@@ -1500,10 +1532,18 @@ class CostGate:
         Snowflake bills a resumed warehouse's 60-second minimum and its idle
         tail until auto-suspend, and a statement allowed to run to the ceiling
         would leave the tail over it.
+
+        ``reserve_in_booking`` says the caller booked that reserve on top of the
+        statement's own allowance, so it comes off the booking as well. Without
+        it a statement could run into the part of the reservation held for the
+        overhead, and the command would settle past what it reserved of the
+        day's headroom.
         """
 
         floor = max(minimum, 1)
-        remaining = self._remaining_for_statement(reserve)
+        remaining = self._remaining_for_statement(
+            reserve, reserve_in_booking=reserve_in_booking
+        )
         if remaining is not None and remaining < floor:
             raise OverCeilingError(
                 _cap_shortfall(remaining, floor, unit, reserve),
@@ -1511,7 +1551,9 @@ class CostGate:
             )
         return remaining
 
-    def _remaining_for_statement(self, reserve: float = 0.0) -> int | None:
+    def _remaining_for_statement(
+        self, reserve: float = 0.0, *, reserve_in_booking: bool = False
+    ) -> int | None:
         """What remains of the effective ceiling after everything already
         charged, as the integer every connector's cap setting takes: ``None``
         when nothing bounds the statement, 0 when the budget is exhausted, and
@@ -1550,11 +1592,14 @@ class CostGate:
         """
 
         ceiling = self.effective_ceiling()
-        remaining = None if ceiling is None else ceiling - self._billed - reserve
+        spent = self._billed + self._external
+        remaining = None if ceiling is None else ceiling - spent - reserve
         if remaining is not None and remaining < 1:
             return 0
         if self._reserved:
-            booked = self._reserved - self._billed
+            booked = self._reserved - spent
+            if reserve_in_booking:
+                booked -= reserve
             remaining = booked if remaining is None else min(remaining, booked)
         if remaining is None:
             return None

@@ -264,7 +264,11 @@ per command as its own `(warehouse uptime)` line, by whichever handshake shows
 the caller an estimate first, and a phase whose budget cannot cover it asks
 rather than running. Where the idle tail is most of the estimate, a note states
 the command's own work, what `AUTO_SUSPEND` makes it bill, and what a 60-second
-`AUTO_SUSPEND` or a suspend would bring it to. The estimate carries its credit
+`AUTO_SUSPEND` or a suspend would bring it to. An over-ceiling refusal carries
+the same note and, while the setting is off, names the `OPERATE` grant with it,
+as `connect test` does; until a suspend has worked, it also says the setting
+lowers the estimate only after a run whose budget covers the tail has suspended
+the warehouse once. The estimate carries its credit
 translation; the handshake itself is in [`cost-controls.md`](cost-controls.md).
 
 ### Suspending after a command

@@ -7,17 +7,38 @@ on:
 permissions:
   contents: read
 
+# A new push supersedes the previous run for the same pull request, so cancel
+# it instead of holding runners for a head the pull request no longer shows.
+# The ref fallback keeps any future non-pull-request trigger in its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # The test groups, read from packages/dex-core/tests/ci_groups.py rather than
   # listed here, so a group added there cannot be missing from the matrix below.
   test-groups:
     runs-on: ubuntu-latest
+    # Two parts, one job each: GitHub expands a job's matrix to at most 256
+    # entries, and every group runs on four Pythons.
     outputs:
+      channels: ${{ steps.channels.outputs.run }}
       groups: ${{ steps.groups.outputs.groups }}
+      orchestration: ${{ steps.groups.outputs.orchestration }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      # Compare the PR merge commit to its base. The filter only controls
+      # execution. Collection stays identical across all test groups.
+      - id: channels
+        run: |
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+          python3 scripts/orchestration_channels.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
       - id: groups
-        run: echo "groups=$(python3 scripts/check_test_groups.py matrix)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "groups=$(python3 scripts/check_test_groups.py matrix --part engine)" >> "$GITHUB_OUTPUT"
+          echo "orchestration=$(python3 scripts/check_test_groups.py matrix --part orchestration)" >> "$GITHUB_OUTPUT"
 
   # Tier 1: engine correctness + the safety-critical assertions. Deterministic,
   # fast, free (DuckDB is the test engine). Split into parallel groups by test
@@ -37,7 +58,7 @@ jobs:
         working-directory: packages/dex-core
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           # Never the runner's system Python. The sync below names it too, and
@@ -62,7 +83,84 @@ jobs:
         run: uv run --no-sync python -c "import sys, dbt.version, duckdb, sqlglot, certifi; print(sys.version); print('dbt-core', dbt.version.__version__, 'duckdb', duckdb.__version__, 'sqlglot', sqlglot.__version__, 'certifi', certifi.__version__)"
       # The report lists what this group collected, selected and ran, for the
       # `tests` gate to check against every other group's.
+      # The orchestration fixture (tests/orchestration/, #1719) runs only where
+      # this is set: real Dagster (from [all]) and real dbt over the demo
+      # warehouse, keyless and offline. It runs in its own groups of
+      # tests/ci_groups.py, on every pull request and every Python, and with
+      # the variable set a missing Dagster or dbt fails rather than skips.
       - name: Tier-1 unit tests (${{ matrix.group }})
+        env:
+          DEX_TEST_ORCHESTRATION: "1"
+        run: >-
+          uv run --no-sync pytest -q --durations=15
+          --ci-group ${{ matrix.group }}
+          --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
+          --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
+      - name: Upload the group report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
+          # JSON proves coverage; JUnit records every test's duration so a slow
+          # file can be identified without another profiling run.
+          path: |
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  # The orchestration fixture's groups (tests/orchestration/), the same step
+  # as `test` in a job of their own, since one matrix holds at most 256 jobs.
+  # Their reports join the engine's under ci-group-*, and the `tests` gate
+  # checks the two parts together as one suite.
+  test-orchestration:
+    name: test (${{ matrix.python-version }}, ${{ matrix.group }})
+    needs: test-groups
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        group: ${{ fromJSON(needs.test-groups.outputs.orchestration) }}
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          # Never the runner's system Python. The sync below names it too, and
+          # the packaging tests pin their isolated wheel installs to whatever
+          # interpreter runs the suite, so every step tests this version.
+          python-version: ${{ matrix.python-version }}
+      # Every optional capability, not only the connectors: [all] brings each
+      # connector client and dbt adapter, MetricFlow, SLayer, Ossie, clustering
+      # and the hosted backend's client, and dev adds the test tooling. Tests
+      # that need an extra importorskip on it, so a sync without one would read
+      # as green while skipping exactly what breaks first on a new Python (#795:
+      # dbt and Mashumaro on 3.14). With everything installed, the only skips
+      # left are live integration tests and capabilities a backend declares it
+      # lacks. That the pinned SLayer's sqlglot floor still overlaps the [sql]
+      # ceiling is held by the packaging tests, which resolve [all] fresh from
+      # the declared ranges rather than from the lock.
+      # --locked: a lock that no longer matches pyproject.toml fails here
+      # rather than being silently re-resolved into something nobody reviewed.
+      - name: Sync (all + dev extras)
+        run: uv sync --locked --extra all --extra dev --python ${{ matrix.python-version }}
+      - name: Interpreter and stack under test
+        run: uv run --no-sync python -c "import sys, dbt.version, duckdb, sqlglot, certifi; print(sys.version); print('dbt-core', dbt.version.__version__, 'duckdb', duckdb.__version__, 'sqlglot', sqlglot.__version__, 'certifi', certifi.__version__)"
+      # The report lists what this group collected, selected and ran, for the
+      # `tests` gate to check against every other group's.
+      # The orchestration fixture (tests/orchestration/, #1719) runs only where
+      # this is set: real Dagster (from [all]) and real dbt over the demo
+      # warehouse, keyless and offline. It runs in its own groups of
+      # tests/ci_groups.py, on every pull request and every Python, and with
+      # the variable set a missing Dagster or dbt fails rather than skips.
+      - name: Tier-1 unit tests (${{ matrix.group }})
+        env:
+          DEX_TEST_ORCHESTRATION: "1"
+          DEX_TEST_CHANNELS: ${{ needs.test-groups.outputs.channels }}
         run: >-
           uv run --no-sync pytest -q --durations=15
           --ci-group ${{ matrix.group }}
@@ -88,7 +186,7 @@ jobs:
   # from how they were cut. always() so a failed or cancelled group fails this
   # rather than skipping it, since a skipped check reads as passing.
   tests:
-    needs: test
+    needs: [test, test-orchestration]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -100,9 +198,9 @@ jobs:
       - name: Every group ran, and together they ran the whole suite
         run: python3 scripts/check_test_groups.py verify ci-group-reports
       - name: Every group passed
-        if: needs.test.result != 'success'
+        if: needs.test.result != 'success' || needs.test-orchestration.result != 'success'
         run: |
-          echo "test groups finished with: ${{ needs.test.result }}"
+          echo "test groups finished with: ${{ needs.test.result }}, orchestration: ${{ needs.test-orchestration.result }}"
           exit 1
 
   # The tests that run `git`, on the git Ubuntu 24.04 packages (#1579). Every
@@ -133,7 +231,7 @@ jobs:
       # version from it during the sync.
       - name: Trust the checkout
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"
@@ -167,7 +265,7 @@ jobs:
         working-directory: packages/dex-core
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"
@@ -209,7 +307,7 @@ jobs:
         group: ${{ fromJSON(needs.eval-groups.outputs.groups) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       # The report lists what this group collected, selected, ran and skipped,
@@ -244,7 +342,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       # The harness is stdlib only, so it also has to work with nothing but
@@ -296,11 +394,11 @@ jobs:
       # be loud without blocking a merge that changed nothing. It stays per pull
       # request, unlike that weekly canary, because the corpus it parses is our
       # own renderer's output, which a pull request can change.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         continue-on-error: true
         with:
           enable-cache: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         continue-on-error: true
         with:
           node-version: "22"

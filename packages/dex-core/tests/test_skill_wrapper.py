@@ -500,6 +500,157 @@ def test_the_workspace_deployment_takes_the_metric_views_and_connector_extras(
     assert wrapper._extras(["explore", "relationships"]) == ["databricks"]
 
 
+# Dagster (#1718) is heavy, so it follows the config and nothing else: every
+# command takes it where `orchestration.vendor` is `dagster`, and no command takes
+# it anywhere else. No command reads the orchestration layer yet, so there is no
+# command-based trigger to test.
+@pytest.mark.parametrize(
+    ("argv", "vendor", "expected"),
+    [
+        (["explore", "inventory"], None, ["dagster"]),
+        (["--connector", "snowflake", "maintain", "check"], None, ["ossie", "dagster"]),
+        (["explore", "cluster", "orders"], None, ["cluster", "dagster"]),
+        (["transform", "build", "--target", "dev"], None, ["dagster"]),
+        (["maintain", "check"], "slayer", ["ossie", "slayer", "dagster"]),
+        (
+            ["explore", "semantic", "query", "orders"],
+            None,
+            ["ossie", "semantic-api", "semantic", "dagster"],
+        ),
+        (["semantic", "cube", "plan"], "cube", ["cube", "dagster"]),
+    ],
+)
+def test_the_dagster_extra_follows_the_configured_orchestration_vendor(
+    wrapper, argv, vendor, expected
+):
+    assert wrapper._feature_extras(argv, vendor, "dagster") == expected
+
+
+_ARGVS = [
+    ["explore", "inventory"],
+    ["explore", "cluster", "orders"],
+    ["explore", "map", "--use-project"],
+    ["explore", "semantic", "query", "orders"],
+    ["explore", "semantic", "list", "--api"],
+    ["maintain", "check"],
+    ["maintain", "grain"],
+    ["transform", "apply"],
+    ["transform", "build", "--target", "dev"],
+    ["semantic", "define", "--edits-file", "e.json"],
+    ["semantic", "slayer", "plan"],
+    ["semantic", "cube", "plan"],
+]
+
+
+@pytest.mark.parametrize("orchestration", [None, "airflow", "prefect", "dagsterx"])
+@pytest.mark.parametrize("vendor", [None, "dbt", "slayer", "cube", "snowflake"])
+def test_without_dagster_configured_the_extras_are_exactly_today_s(
+    wrapper, vendor, orchestration
+):
+    """With no `orchestration.vendor`, or another one, nothing moves: the answer
+    is the command's own, which the tables above pin for every command."""
+
+    for argv in _ARGVS:
+        resolved = wrapper._feature_extras(argv, vendor, orchestration)
+        assert resolved == wrapper._feature_extras(argv, vendor), argv
+        assert "dagster" not in resolved, argv
+
+
+@pytest.mark.parametrize(
+    ("text", "semantic", "orchestration"),
+    [
+        ("orchestration:\n  vendor: dagster\n", None, "dagster"),
+        ("orchestration:  # runs\n    vendor: 'Dagster'  # pinned\n", None, "dagster"),
+        (
+            "connector: duckdb\nsemantic:\n  vendor: cube\n"
+            "orchestration:\n  dagster:\n    vendor: nope\n  vendor: dagster\n",
+            "cube",
+            "dagster",
+        ),
+        # Each block's `vendor:` is its own: neither is read as the other.
+        ("semantic:\n  vendor: dagster\n", "dagster", None),
+        ("orchestration:\n  vendor: slayer\n", None, "slayer"),
+        # Not a first-level child, not under the block, or not block style.
+        ("orchestration:\n  dagster:\n    vendor: dagster\n", None, None),
+        ("vendor: dagster\n", None, None),
+        ("orchestration: {vendor: dagster}\n", None, None),
+        ("", None, None),
+    ],
+)
+def test_the_orchestration_vendor_is_read_from_its_own_block(
+    wrapper, tmp_path, text, semantic, orchestration
+):
+    config = tmp_path / "config.yml"
+    config.write_text(text, encoding="utf-8")
+    assert wrapper._orchestration_vendor_from_config(config) == orchestration
+    assert wrapper._semantic_vendor_from_config(config) == semantic
+
+
+def test_extras_read_the_orchestration_vendor_from_the_walked_up_config(
+    wrapper, tmp_path, monkeypatch
+):
+    """The orchestration vendor comes from the same file the connector and the
+    semantic vendor do, found the same way, so a run from a subdirectory installs
+    what the project needs."""
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex" / "config.yml").write_text(
+        "connector: snowflake\nsemantic:\n  vendor: slayer\n"
+        "orchestration:\n  vendor: dagster\n",
+        encoding="utf-8",
+    )
+    nested = tmp_path / "models" / "staging"
+    nested.mkdir(parents=True)
+    monkeypatch.chdir(nested)
+
+    assert wrapper._extras(["explore", "inventory"]) == ["snowflake", "dagster"]
+    assert wrapper._extras(["maintain", "check"]) == [
+        "snowflake",
+        "ossie",
+        "slayer",
+        "dagster",
+    ]
+
+    # --repo-root names where the config is, as it does for the connector.
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert wrapper._extras(["explore", "inventory"]) == ["duckdb"]
+    assert wrapper._extras(["--repo-root", str(tmp_path), "explore", "inventory"]) == [
+        "snowflake",
+        "dagster",
+    ]
+
+
+def test_warm_resolves_the_dagster_extra(monkeypatch, capsys, tmp_path):
+    """`--warm` resolves through `_extras`, so it warms the environment an
+    orchestrated project's next command asks for."""
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex" / "config.yml").write_text(
+        "connector: duckdb\norchestration:\n  vendor: dagster\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    module = _wrapper()
+    monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/local/bin/uv")
+    monkeypatch.setattr(module, "_uv_ca_warning", lambda: None)
+    commands = []
+
+    def _run(cmd, **_kw):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", _run)
+    monkeypatch.setattr(module.sys, "argv", ["run.py", "--warm"])
+
+    assert module.main() == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["data"]["extras"] == ["duckdb", "dagster"]
+    assert any("exmergo-dex-core[duckdb,dagster]" in arg for arg in commands[0])
+
+
 @pytest.mark.parametrize(
     ("vendor", "expected"),
     [("dbt", []), ("slayer", []), ("snowflake", ["semantic-views"])],

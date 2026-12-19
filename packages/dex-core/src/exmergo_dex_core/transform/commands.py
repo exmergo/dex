@@ -21,13 +21,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import yaml
 
@@ -43,6 +44,7 @@ from ..edits import ApplyResult as PlanApplyResult
 from ..edits import EditOp, SemanticEditTarget
 from ..errors import DexError, RequestError, UndeclaredPopulationChangeError
 from ..manifest_paths import posix
+from ..node_ids import model_name
 from ..results import to_envelope
 from ..storage import Store, readable_cache
 from . import plans as plans_mod
@@ -51,7 +53,7 @@ from . import plans as plans_mod
 # `build`'s signature and therefore evaluated at import. It carries no
 # dependency of its own; the rest of the build module stays deferred for
 # the reason stated above.
-from .build import UPTIME_LINE, DependencyPolicy
+from .build import UPTIME_LINE, DbtStoppedAtBudgetError, DependencyPolicy
 from .native_semantic import (
     edits_from_payload,
     payload_from_file,
@@ -117,7 +119,17 @@ _COMPUTE_TIME_CAP_NOTES = {
         "a statement_timeout on the dbt dev user and a workgroup usage "
         "limit are the server-side caps (dex cannot inject one per build)"
     ),
+    "motherduck": (
+        "nothing on MotherDuck caps a statement dbt-duckdb runs, so Dex held dbt "
+        "to the confirmed budget on the wall clock and would have interrupted "
+        "its statement on MotherDuck and stopped it there; on pulse each model "
+        "settled at no less than one CU-second"
+    ),
 }
+#: The connectors whose dbt adapter takes no server-side cap Dex can set per
+#: build, so Dex holds dbt to the budget on the wall clock and stops it there
+#: (#1817), with the unit the refusal names.
+_WATCHED_CONNECTORS = {"motherduck": "compute-second"}
 _DEFAULT_COMPUTE_TIME_CAP_NOTE = (
     "the warehouse-level statement timeout and auto-suspend are the server-side caps"
 )
@@ -185,8 +197,15 @@ def init_project(
     path: str | None = None,
     layered_schemas: bool = False,
     in_place: bool = False,
+    orchestrator: str | None = None,
 ) -> InitResult:
     """Bootstrap a dbt project in the repo, rendering profiles from dex config.
+
+    ``orchestrator`` (``--orchestrator dagster``, #1722) also writes the
+    orchestration project beside it (:mod:`.orchestration_init`). With no
+    ``name`` it writes that project alone, around the dbt project the
+    repository already has. Either way ``orchestration.vendor`` and
+    ``orchestration.path`` are proposed as a ``dex config set``, never written.
 
     The one command that writes files without a plan first, because there is no
     project yet to plan against. It also needs a repo root more than any other:
@@ -207,6 +226,27 @@ def init_project(
     from . import init as init_mod
 
     repo_root = engine.require_repo_root("scaffolding a dbt project")
+    orchestration = None
+    if orchestrator is not None:
+        from . import orchestration_init as orchestration_mod
+
+        orchestration_mod.check_orchestrator(orchestrator)
+        if not (name or "").strip():
+            if layered_schemas or in_place:
+                raise RequestError(
+                    "transform init --orchestrator dagster with no name writes "
+                    "the orchestration project alone, and "
+                    + " and ".join(
+                        flag
+                        for flag, given in (
+                            ("--layered-schemas", layered_schemas),
+                            ("--in-place", in_place),
+                        )
+                        if given
+                    )
+                    + " shape a new dbt project; pass a name to create one"
+                )
+            return _init_orchestration(engine, Path(repo_root), connector)
     source = "flag"
     if not connector:
         declared = engine.config if engine.has_declared_config else None
@@ -219,15 +259,54 @@ def init_project(
             "connector: in .dex/config.yml"
         )
 
-    result = init_mod.init_project(
-        name,
-        connector,
-        path=path,
-        repo_root=repo_root,
-        layered_schemas=layered_schemas,
-        in_place=in_place,
-        project=engine.project,
-    )
+    if orchestrator is None:
+        result = init_mod.init_project(
+            name,
+            connector,
+            path=path,
+            repo_root=repo_root,
+            layered_schemas=layered_schemas,
+            in_place=in_place,
+            project=engine.project,
+        )
+    else:
+        # Both rendered before either is written, so a refusal of the
+        # orchestration project leaves the repository as it was. The
+        # orchestration project is written first, all or nothing, so a write
+        # that fails there leaves the dbt project and the config unwritten,
+        # and it is taken back where the dbt project's own write then fails.
+        scaffold = init_mod.prepare_project(
+            name,
+            connector,
+            path=path,
+            repo_root=repo_root,
+            layered_schemas=layered_schemas,
+            in_place=in_place,
+            project=engine.project,
+        )
+        from ..dbt_project import PROJECT_FILE
+
+        project_dir = scaffold.result.project_dir
+        orchestration = orchestration_mod.prepare(
+            Path(repo_root),
+            scaffold.config,
+            dbt_project_dir=project_dir,
+            dbt_name=scaffold.result.project_name,
+            connector=connector,
+            version=orchestration_mod.released_version(),
+            # The dbt project is not written yet: its paths are the ones the
+            # rendered dbt_project.yml declares.
+            dbt_project_text=scaffold.files.get(
+                PROJECT_FILE if project_dir == "." else f"{project_dir}/{PROJECT_FILE}"
+            ),
+        )
+        made = orchestration_mod.write(Path(repo_root), orchestration)
+        try:
+            init_mod.write_scaffold(repo_root, scaffold)
+        except BaseException:
+            orchestration_mod.rollback(*made)
+            raise
+        result = scaffold.result
 
     # The renderers persisted the resolved dev namespaces into .dex/config.yml,
     # so a fresh load has exactly the names the profile was rendered from. The
@@ -250,14 +329,77 @@ def init_project(
         connector=result.connector,
         connector_source=source,
         warehouse_path=result.warehouse_path,
-        created=result.created,
-        diffs=result.diffs,
-        warnings=preflight,
+        created=result.created + (list(orchestration.files) if orchestration else []),
+        diffs=result.diffs + (orchestration.diffs() if orchestration else []),
+        warnings=preflight + (orchestration.warnings if orchestration else []),
         notes=init_mod.identity_notes(connector, fresh, repo_root),
+        orchestration=orchestration.report() if orchestration else None,
+    )
+
+
+def _init_orchestration(
+    engine: DexEngine, repo_root: Path, connector: str | None
+) -> InitResult:
+    """``transform init --orchestrator dagster`` with no name: the orchestration
+    project alone, around the dbt project the repository already has."""
+
+    from ..config import DexConfig
+    from ..dbt_project import PROJECT_FILE, DbtProjectError
+    from . import init as init_mod
+    from . import orchestration_init as orchestration_mod
+
+    root = repo_root.resolve()
+    try:
+        project = engine.project_dir()
+    except DbtProjectError as exc:
+        raise RequestError(
+            "transform init --orchestrator dagster with no name scaffolds an "
+            "orchestration project around the repository's dbt project, and "
+            f"{exc}; to create both, pass a name and a connector (`transform "
+            "init <name> --connector <c> --orchestrator dagster`)"
+        ) from exc
+    if not (project / PROJECT_FILE).is_file():
+        raise RequestError(
+            "transform init --orchestrator dagster with no name scaffolds an "
+            "orchestration project around the repository's dbt project, and "
+            f"dbt_project_dir names a folder with no {PROJECT_FILE}"
+        )
+    # The engine's own config, as for the dbt project it found: a config the
+    # caller supplied is never supplemented from disk.
+    config = engine.config if engine.has_declared_config else DexConfig()
+    if connector and connector not in init_mod.VALID_CONNECTORS:
+        raise RequestError(
+            f"unknown connector '{connector}'; valid connectors: "
+            + ", ".join(init_mod.VALID_CONNECTORS)
+        )
+    source = "flag" if connector else ""
+    if not connector and "connector" in config.model_fields_set:
+        connector, source = config.connector, "config"
+    project_dir = project.relative_to(root).as_posix() or "."
+    name = orchestration_mod.dbt_project_name(project)
+    scaffold = orchestration_mod.prepare(
+        root,
+        config,
+        dbt_project_dir=project_dir,
+        dbt_name=name,
+        connector=connector,
+        version=orchestration_mod.released_version(),
+    )
+    orchestration_mod.write(root, scaffold)
+    return InitResult(
+        project_name=name,
+        project_dir=project_dir,
+        connector=connector or "",
+        connector_source=source,
+        created=list(scaffold.files),
+        diffs=scaffold.diffs(),
+        warnings=scaffold.warnings,
+        orchestration=scaffold.report(),
     )
 
 
 def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    orchestrator = getattr(args, "orchestrator", None)
     try:
         result = init_project(
             engine,
@@ -266,16 +408,32 @@ def cmd_init(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             path=getattr(args, "path", None),
             layered_schemas=bool(getattr(args, "layered_schemas", False)),
             in_place=bool(getattr(args, "in_place", False)),
+            orchestrator=orchestrator,
         )
     except ValueError as exc:
         return env.error_for(exc)
-    return to_envelope(
-        result,
-        hints={
-            "next": "run `explore map` if you have not yet, then propose staging "
+    command = (result.orchestration or {}).get("config", {}).get("command")
+    if orchestrator is not None and not (getattr(args, "argument", None) or "").strip():
+        hint = (
+            f"review the created files, then propose the orchestration settings "
+            f"with `{command}`, which writes them only once run with --confirm"
+            if command
+            else (
+                "review the created files, then add the entries to "
+                "dex_schedule.yml by hand"
+            )
+        )
+    else:
+        hint = (
+            "run `explore map` if you have not yet, then propose staging "
             "models with `transform plan --scaffold <table>`"
-        },
-    )
+        )
+        if command:
+            hint += (
+                f"; propose the orchestration settings with `{command}`, which "
+                "writes them only once run with --confirm"
+            )
+    return to_envelope(result, hints={"next": hint})
 
 
 def plan(
@@ -345,6 +503,14 @@ def plan(
     else:
         scaffold_notes = []
 
+    # The orchestration project's files ride the same plan, but no dbt step
+    # reads them, the toggle and the declarations included: a schedule is YAML
+    # a dbt reader would take for a properties file (`models: 5`). They are
+    # admitted, pinned and stored by `plans.plan` against the orchestration
+    # surface alone (#1721).
+    orchestration_edits = [e for e in edits if e.kind is EditKind.ORCHESTRATION_YML]
+    edits = [e for e in edits if e.kind is not EditKind.ORCHESTRATION_YML]
+
     toggle_stated = _parse_toggle(engine, edits, toggle)
 
     (
@@ -358,22 +524,73 @@ def plan(
     ) = _declare(engine, edits, declarations)
     edits = declared
 
-    if not edits:
+    if not edits and not orchestration_edits:
         raise ValueError(
             "transform plan needs content: pass --edits-file <path|-> with the "
             "authored edits or declarations, or --scaffold <table> for a staging "
             "skeleton"
         )
 
-    edits, unchanged_notes = _skip_unchanged(engine, edits, declarations)
-    if not edits:
+    # The schedule is derived from the project as the plan leaves it, in the
+    # same plan, so the two never disagree once it is applied (#1723).
+    schedule = _derive_schedule(engine, edits, orchestration_edits)
+    if schedule is not None and schedule.edit is not None:
+        orchestration_edits = [*orchestration_edits, schedule.edit]
+    # The plan that writes a `partitions` entry writes the macro a partitioned
+    # run reads its models' relations through, where the project defines none
+    # (#1740).
+    edits = _with_relations_macro(engine, edits, orchestration_edits, declaration_notes)
+
+    orchestration_edits, orchestration_unchanged = _skip_unchanged_orchestration(
+        engine, orchestration_edits
+    )
+    edits, unchanged_notes = (
+        _skip_unchanged(engine, edits, declarations) if edits else ([], [])
+    )
+    unchanged_notes = unchanged_notes + orchestration_unchanged
+    if not edits and not orchestration_edits:
         # Every edit, a rendered declaration included, is already the tree:
         # nothing would change, so no plan is stored and `plan_id` is null, as
         # `transform declare` answers the same no-op.
-        return PlanResult(
-            intent=intent,
-            notes=["every edit matches the tree, so no plan was stored"],
-            warnings=unchanged_notes + scaffold_notes + declaration_notes,
+        return _with_schedule(
+            engine,
+            PlanResult(
+                intent=intent,
+                notes=["every edit matches the tree, so no plan was stored"],
+                warnings=unchanged_notes + scaffold_notes + declaration_notes,
+            ),
+            schedule,
+        )
+    if not edits:
+        # Orchestration files alone: no dbt model, test or parse is involved.
+        if toggle_stated is not None:
+            # A toggle contract is checked by compiling the dbt models; with
+            # no dbt edit left there is nothing for it to hold, and storing
+            # the plan without it would discard a contract the caller stated.
+            raise ValueError(
+                "a toggle contract holds the dbt project's models, and every "
+                "dbt edit in this payload is already the tree, leaving only "
+                "orchestration files; plan the orchestration files without "
+                "the toggle, or include the model edits the toggle governs"
+            )
+        # The code location is loaded as the plan leaves it before the plan is
+        # stored (#1724).
+        load_check = _check_code_location(
+            engine, schedule, [], orchestration_edits, no_parse=no_parse
+        )
+        result = _make_plan(
+            engine,
+            intent,
+            [],
+            no_parse=no_parse,
+            orchestration=orchestration_edits,
+            orchestration_record=_schedule_record(schedule),
+        )
+        result.warnings = (
+            unchanged_notes + scaffold_notes + declaration_notes + result.warnings
+        )
+        return _with_load_check(
+            _with_schedule(engine, result, schedule, load_check), load_check
         )
 
     from . import model_versions as versions_mod
@@ -514,7 +731,20 @@ def plan(
                     _confirm_versions(version_report, parse_result, view.project_name)
                 )
 
-    result = _make_plan(engine, intent, edits, no_parse=no_parse)
+    # After dbt's parse, so a project dbt refuses is refused in dbt's words
+    # first; before the plan is stored, so a code location that does not load
+    # as the plan leaves it stores nothing (#1724).
+    load_check = _check_code_location(
+        engine, schedule, edits, orchestration_edits, no_parse=no_parse
+    )
+    result = _make_plan(
+        engine,
+        intent,
+        edits,
+        no_parse=no_parse,
+        orchestration=orchestration_edits,
+        orchestration_record=_schedule_record(schedule),
+    )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
     result.warnings.extend(declaration_notes)
@@ -539,6 +769,177 @@ def plan(
     _offer_refactor_comparison(engine, result, edits)
     if toggle_stated is not None:
         _check_toggle(engine, result, toggle_stated)
+    return _with_load_check(
+        _with_schedule(engine, result, schedule, load_check), load_check
+    )
+
+
+def _schedule_record(schedule: Any) -> dict[str, Any] | None:
+    """The derivation the plan records, stored with the plan itself (#1825)."""
+
+    return None if schedule is None else schedule.record
+
+
+def _derive_schedule(
+    engine: DexEngine, edits: list[PlanEdit], orchestration: list[PlanEdit]
+) -> Any:
+    """The schedule the plan's dbt edits give (#1723), or ``None`` where
+    orchestration is off, there is no dbt project, or the plan edits none of
+    it. A plan of orchestration files alone derives nothing."""
+
+    if not engine.config.orchestration.enabled:
+        return None
+    # A plan of orchestration files alone that writes the schedule file is
+    # read, not derived over (#1724).
+    from .orchestration_schedule_view import writes_schedule
+
+    if not edits and not writes_schedule(engine, orchestration):
+        return None
+    if not _has_dbt_project(engine):
+        return None
+    from ..dbt_project import load as load_project
+    from .orchestration_schedule_plan import derive_schedule
+
+    return derive_schedule(
+        engine, load_project(engine.project_dir()), edits, orchestration
+    )
+
+
+def _with_relations_macro(
+    engine: DexEngine,
+    edits: list[PlanEdit],
+    orchestration: list[PlanEdit],
+    warnings: list[str],
+) -> list[PlanEdit]:
+    """``edits`` plus the shipped ``dex_relations_exist`` macro (#1740), where
+    the plan writes the schedule file with a ``partitions`` entry and neither
+    the project nor the plan defines the macro. A project's own copy, however
+    it differs, is left alone, as a generated test's macro is:
+    ``transform macro dex_relations_exist`` reconciles it.
+
+    A ``macro_sql`` edit is global to the downstream impact check, so the
+    macro is withheld, with a warning in ``warnings`` naming the plan that
+    writes it, where the plan carries a model SQL edit other than a partition
+    window rewrite (:func:`_window_rewrites`), as ``pii_tags`` withholds its
+    switch, unless the plan is global already. A partitioned run then refuses,
+    naming that plan, until it is applied."""
+
+    from ..orchestration_schedule import ScheduleFileError, load_schedule
+    from .orchestration_edits import SCHEDULE_FILE, orchestration_surface
+
+    if not engine.config.orchestration.enabled or not _has_dbt_project(engine):
+        return edits
+    surface = orchestration_surface(engine.config, engine.require_repo_root("planning"))
+    if surface is None:
+        return edits
+    path = f"{surface.path}/{SCHEDULE_FILE}"
+    written = [
+        e.new_content
+        for e in orchestration
+        if e.path == path and e.op is EditOp.UPSERT and e.new_content is not None
+    ]
+    partitioned = False
+    for text in written:
+        try:
+            schedule = load_schedule(text)
+        except ScheduleFileError:
+            # A schedule the reader refuses is the plan's own refusal to make.
+            continue
+        partitioned = partitioned or any(
+            entry.partitions is not None for entry in schedule.models()
+        )
+    if not partitioned:
+        return edits
+    from ..dbt_project import load as load_project
+    from ..orchestration_schedule import RELATIONS_MACRO
+    from . import scaffold as scaffold_mod
+    from .global_edits import changes_global
+
+    view = load_project(engine.project_dir())
+    # Each definition is written only where no file dbt reads defines it, so
+    # a copy the project holds, under any file name, keeps every byte.
+    written_macro = scaffold_mod.with_shipped_test(view, edits, RELATIONS_MACRO)
+    if written_macro == edits:
+        return edits
+    windows = _window_rewrites(engine, edits)
+    others = sorted(
+        {
+            PurePosixPath(e.path).stem
+            for e in edits
+            if e.kind is EditKind.MODEL_SQL
+            and PurePosixPath(e.path).stem not in windows
+        }
+    )
+    prior = {path: source.content for path, source in view.files.items()}
+    if others and not changes_global(edits, prior):
+        warnings.append(
+            f"the macro {RELATIONS_MACRO}, which a partitioned run reads its "
+            "models' relations through, was left out of this plan, which edits "
+            f"the SQL of {', '.join(others)}: a macro edit would stop the "
+            "downstream impact check from measuring it. Apply this plan, then "
+            f"run `dex transform macro {RELATIONS_MACRO}` to add it in a plan of "
+            "its own; until then a partitioned run fails before dbt, naming that "
+            "plan"
+        )
+        return edits
+    return written_macro
+
+
+def _window_rewrites(engine: DexEngine, edits: list[PlanEdit]) -> set[str]:
+    """The models whose edit in this plan is a partition window rewrite whose
+    plan check holds the full build unchanged (#1739), read by
+    :func:`.partition_window.held_by_construction`."""
+
+    from .partition_window import held_by_construction
+
+    return set(held_by_construction(engine.project_dir(), edits))
+
+
+def _check_code_location(
+    engine: DexEngine,
+    schedule: Any,
+    edits: list[PlanEdit],
+    orchestration: list[PlanEdit],
+    *,
+    no_parse: bool,
+) -> Any:
+    """The code location loaded as the plan leaves it, and the graphs compared
+    (#1724), where the plan derives the schedule or edits the orchestration
+    project; ``None`` where it does neither or orchestration is off."""
+
+    from .orchestration_load_check import check_code_location, should_check
+
+    if not should_check(engine, schedule, orchestration):
+        return None
+    return check_code_location(engine, edits, orchestration, no_parse=no_parse)
+
+
+def _with_load_check(result: PlanResult, load_check: Any) -> PlanResult:
+    from .orchestration_load_check import attach
+
+    return attach(result, load_check)
+
+
+def _with_schedule(
+    engine: DexEngine, result: PlanResult, schedule: Any, load_check: Any = None
+) -> PlanResult:
+    """``data.orchestration`` and its warnings on ``result``. The derivation
+    the next plan reads as what Dex last wrote (#1723) is stored with the plan
+    itself (:func:`_schedule_record`), so a plan is never stored without it
+    (#1825).
+
+    The jobs are priced here, after the load check: the derived job's price
+    counts the other tests its dbt build runs, which only the component's
+    graph file records (#1887); with no load check, they are not read."""
+
+    if schedule is None:
+        return result
+    from .orchestration_jobs_plan import NOT_LOADED, price_jobs
+
+    reach = getattr(load_check, "reach", None) or NOT_LOADED
+    schedule.warnings.extend(price_jobs(engine, schedule.report, reach))
+    result.orchestration = schedule.report
+    result.warnings.extend(schedule.warnings)
     return result
 
 
@@ -837,6 +1238,39 @@ def _keep_one_entry(
     return kept, notes
 
 
+def _refuse_repo_rooted_paths(
+    engine: DexEngine, view: Any, edits: list[PlanEdit]
+) -> None:
+    """Refuse an edit path written from the repository root (#1668).
+
+    Edit paths are relative to the dbt project directory. Where the project sits
+    below the repository root, a path that starts with the project directory and
+    names an existing project file once that prefix is removed is the same file
+    addressed from the wrong place. Left to run, the declaration check reads the
+    model's unedited SQL and refuses with a column error, which sends an agent to
+    rewrite the SQL rather than the path. Runs before that check for that reason.
+    """
+
+    root = Path(engine.require_repo_root("locating the dbt project")).resolve()
+    try:
+        prefix = engine.project_dir().relative_to(root).as_posix()
+    except ValueError:
+        return
+    if prefix == ".":
+        return
+    for edit in edits:
+        # Normalized the way `contained_key` reads a key, so a backslash or a
+        # leading `./` cannot hide the prefix.
+        path = PurePosixPath(edit.path.replace("\\", "/")).as_posix()
+        stripped = path.removeprefix(f"{prefix}/")
+        if stripped != path and path not in view.files and stripped in view.files:
+            raise PlanError(
+                f"edit path '{edit.path}' is written from the repository root; "
+                f"edit paths are relative to the dbt project directory {prefix}/, "
+                f"so write it as '{stripped}'"
+            )
+
+
 def _declare(
     engine: DexEngine, edits: list[PlanEdit], declarations: list[Any] | None
 ) -> tuple[
@@ -879,17 +1313,31 @@ def _declare(
             )
         return edits, [], {}, None, None, None, None
     view = load_project(engine.project_dir())
+    _refuse_repo_rooted_paths(engine, view, edits)
 
     warnings: list[str] = []
     generated: list[dict[str, Any]] = []
     render_tests = engine.config.declarations.render_tests
     monitor_rows: list[dict[str, Any]] = []
     monitor_gate = _monitor_gate(engine, edits) if parsed else None
+    window_targets: list[tuple[str, str, str, str]] = []
     if parsed:
         cache = None
         cache_note: str | None = None
         filtered = any(d.population and d.population.filters for d in parsed)
-        if filtered or monitor_gate is not None:
+        # An hour grain reads its time column's type from the cache (#1739).
+        # A partitions the YAML already holds is checked too, so it counts.
+        texts = declarations_mod.post_change_files(view, edits)
+        hourly = any(
+            (
+                found := d.partitions
+                or declarations_mod._retained_partitions(texts, d.model)
+            )
+            is not None
+            and getattr(found.grain, "value", found.grain) == "hour"
+            for d in parsed
+        )
+        if filtered or hourly or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
             # An unreadable cache narrows the filter check to column names, and
@@ -921,9 +1369,19 @@ def _declare(
                 if monitor_gate is not None
                 else None
             ),
+            window_targets=window_targets,
         )
         warnings.extend(rendered_warnings)
         edits = _with_generated_macros(view, edits, generated)
+    # The partition window (#1739): written into each model a declaration's
+    # own `partitions` names, and every rewrite the plan carries, an agent's
+    # included, held to the original branch and the full build.
+    from . import partition_window
+
+    edits, window_notes = partition_window.apply(
+        view, edits, window_targets, _dialect(engine)
+    )
+    warnings.extend(window_notes)
     # A join is usually changed by editing the SQL alone (#1456): the models
     # the payload does not declare are checked for a test left stale too.
     stale, stale_notes = declarations_mod.stale_join_tests(
@@ -1408,6 +1866,21 @@ def _offer_refactor_comparison(
     except (OSError, ValueError, DexError):
         # A format with no dbt project has nothing this command could compile.
         return
+    # A partition window rewrite (#1739) is held by the plan check, not by a
+    # comparison: compare compiles the model with `is_incremental()` false, so
+    # it never sees the branch the rewrite changes, and none is owed.
+    from . import partition_window
+
+    held = partition_window.held_by_construction(project, edits)
+    if held:
+        models = [m for m in models if m not in held]
+        result.notes.append(
+            f"{', '.join(sorted(held))}: the partition window rewrite is held by "
+            "the plan check (the fallback is the original branch verbatim and "
+            "the full build is unchanged), not by `transform compare`, which "
+            "compiles the model with is_incremental() false and never sees the "
+            "branch; its unit tests are the behaviour evidence"
+        )
     if not models or not result.plan_id:
         return
     ordered = sorted(models)
@@ -1455,7 +1928,7 @@ def _offer_refactor_comparison(
     # while one is blocked, carries the repair beside the rewrite: its baseline
     # is the failed build, so its comparison can never be usable (#1114).
     mixed = sorted(
-        {b.model for b in blocked_all if b.model.split(".v")[0] in touched}
+        {b.model for b in blocked_all if model_name(b.model) in touched}
         | (
             set(blocked_names)
             if blocked_all and any(edit.kind in COMPARE_GLOBAL_KINDS for edit in edits)
@@ -2197,6 +2670,7 @@ def _propagate(
         notes=outcome.notes,
         decisions=planned.decisions,
         refactor_comparison_offer=planned.refactor_comparison_offer,
+        orchestration=planned.orchestration,
     )
 
 
@@ -2508,6 +2982,7 @@ def declare(
         # dimension left out for its domain says so only here.
         monitors=planned.monitors,
         pii_tags=planned.pii_tags,
+        orchestration=planned.orchestration,
         notes=notes + planned.notes,
         **common,
     )
@@ -3043,7 +3518,6 @@ def test_mutations(
     from ..adapters import get_dialect
     from ..connect import paradigm_for
     from ..envelope import Paradigm
-    from ..guards.cost_guard import skipped_handshake_warning
     from . import dev_target
     from . import mutation as mutation_mod
     from .build import ShadowRun, assert_dev_target
@@ -3366,9 +3840,6 @@ def test_mutations(
     finally:
         if gate is not None:
             gate.settle()
-
-    if paradigm is Paradigm.FREE_LOCAL:
-        warnings.extend(skipped_handshake_warning(paradigm, engine.confirmed))
 
     warnings.extend(_survivor_warnings(result["counts"], result["equivalence"]))
     warnings.extend(below.warnings(result["counts"]))
@@ -5597,7 +6068,7 @@ def _population_gate(
 
     from .scope_gate import accepted_key, undeclared_population_changes
 
-    if stored.edit_target == "semantic":
+    if stored.edit_target != "project":
         return None
     pending = undeclared_population_changes(stored.change_scope)
     acceptance = stored.population_acceptance
@@ -5654,7 +6125,7 @@ def _refresh_baseline_ready(engine: DexEngine, store: Store, stored: Any) -> Non
     """
 
     models = getattr(stored, "refactor_models", None) or {}
-    if not models or stored.edit_target == "semantic":
+    if not models or stored.edit_target != "project":
         return
     with contextlib.suppress(Exception):
         # Here, not at the top: it loads the SQL parser, which a semantic-layer
@@ -5694,6 +6165,12 @@ def _apply_stored(
         candidate = engine.semantic_catalog_source()
         if isinstance(candidate, SemanticEditTarget):
             semantic_layer = candidate
+    elif stored.edit_target == "orchestration":
+        # An eject (#1751): its surface is the files it named, under the
+        # orchestration project it recorded.
+        from .orchestration_eject import target_for
+
+        semantic_layer = target_for(engine, stored)
     outcome: PlanApplyResult = plans_mod.apply(
         plan_id,
         repo_root,
@@ -5704,9 +6181,10 @@ def _apply_stored(
         # it. `None` here is a format declining the write tier, and falls back to
         # dbt's writer, which is where every plan went before the seam.
         project_format=(
-            None if stored.edit_target == "semantic" else engine.editable_project()
+            None if stored.edit_target != "project" else engine.editable_project()
         ),
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -5744,7 +6222,7 @@ def _apply_stored(
         notes=_comparison_notes(comparison),
         decisions=(
             None
-            if stored.edit_target == "semantic"
+            if stored.edit_target != "project"
             else [
                 *(
                     _project_decisions(
@@ -6034,8 +6512,21 @@ def _export_stored(
     repo_root = Path(engine.require_repo_root("exporting a plan"))
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
+    surface = _orchestration_surface(engine, repo_root)
+    orchestration = {
+        edit.path for edit in stored.edits if edit.kind is EditKind.ORCHESTRATION_YML
+    }
 
     def read_existing(rel_path: str) -> str | None:
+        if rel_path in orchestration:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes, as classify reads it (#1721).
+            if surface is None:
+                return None
+            with contextlib.suppress(DexError, OSError):
+                found = surface.read(rel_path)
+                return None if found is None else found.content
+            return None
         candidate = project / rel_path
         if not candidate.is_file():
             return None
@@ -6090,6 +6581,7 @@ def apply_document(
         expect_digest=expect_digest,
         confirmed=engine.confirmed,
         semantic_layer=semantic_layer,
+        orchestration=_orchestration_surface(engine, repo_root),
     )
     conflicts = [c.model_dump(mode="json") for c in outcome.conflicts]
     if outcome.conflicts and not outcome.written:
@@ -6111,12 +6603,62 @@ def apply_document(
                 }
             ),
         )
+    unrecorded = _record_document(engine, plan, wrote=bool(outcome.written))
     return ApplyResult(
         plan_id=plan.plan_id,
         written=outcome.written,
         conflicts_overridden=[c.path for c in outcome.conflicts],
         diffs=outcome.diffs,
+        warnings=[unrecorded] if unrecorded else [],
     )
+
+
+def _record_document(engine: DexEngine, plan: Any, *, wrote: bool) -> str | None:
+    """The schedule derivation an applied document carries, recorded in this
+    checkout's plan store where it has one (#1825), so the next plan reads it
+    as what Dex last wrote rather than an older plan's. The plan the store
+    already holds is marked applied, again where the document wrote files (a
+    plan applied before, then reapplied over a later one, is the reference
+    once more); one it does not hold is stored from the document, its
+    contracts included, applied.
+
+    A checkout with no store records nothing and says nothing: the offline
+    path needs none. A store that cannot write the record is a warning, never
+    a failed apply, since the files are written: applying the document again
+    records it."""
+
+    if not isinstance(plan.orchestration, dict):
+        return None
+    try:
+        store = engine.require_full_store("recording the applied schedule")
+    except Exception:
+        return None
+    try:
+        try:
+            stored = store.load_plan(plan.plan_id)
+        except plans_mod.PlanNotFoundError:
+            stored = plans_mod.TransformPlan(
+                plan_id=plan.plan_id,
+                created_at=plan.created_at,
+                intent=plan.intent,
+                project_dir=plan.project_dir,
+                edit_target=plan.edit_target,
+                edits=[edit.as_edit() for edit in plan.edits],
+                retirement=plan.retirement,
+                toggle=plan.toggle,
+            )
+        stored.orchestration = plan.orchestration
+        if wrote or stored.applied_at is None:
+            stored.applied_at = datetime.now(UTC).isoformat()
+        store.save_plan(stored)
+    except Exception as exc:
+        return (
+            f"the plan document was applied, and the schedule derivation it "
+            f"carries could not be recorded in the plan store "
+            f"({type(exc).__name__}), so the next plan may read the entries it "
+            "wrote as hand edits; apply the document again to record it"
+        )
+    return None
 
 
 def cmd_apply_document(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -6294,10 +6836,18 @@ def _classify_stored(
     stored = store.load_plan(plan_id)
     project = repo_root / stored.project_dir
     classifications = []
+    surface = _orchestration_surface(engine, repo_root)
     for edit in stored.edits:
         existing = None
         candidate = project / edit.path
-        if edit.op is EditOp.DELETE and candidate.is_file():
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # The orchestration project's file, read where it lives, through
+            # the same containment a write takes (#1721).
+            if edit.op is EditOp.DELETE and surface is not None:
+                with contextlib.suppress(DexError, OSError):
+                    found = surface.read(edit.path)
+                    existing = None if found is None else found.content
+        elif edit.op is EditOp.DELETE and candidate.is_file():
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 existing = candidate.read_text(encoding="utf-8")
         classifications.append(classify_edit(edit, existing_content=existing))
@@ -6383,6 +6933,18 @@ def build(
     )
     if select is not None and not isinstance(select, str):
         select = " ".join(select)
+    from .orchestration_build import prepare as orchestration_prepare
+
+    # A plan that touched orchestration materializes through Dagster (#1726);
+    # its refusals come here, before anything is built or Dagster imported.
+    orchestrated = orchestration_prepare(
+        engine,
+        target=target,
+        for_plan=for_plan,
+        for_plan_document=for_plan_document,
+        cold_deps=cold_deps,
+        select=select,
+    )
     kwargs: dict[str, Any] = {
         "target": target,
         "select": select,
@@ -6392,6 +6954,7 @@ def build(
         "dependencies": dependencies,
         "full_refresh": full_refresh,
         "artifacts": artifacts,
+        "orchestrated": orchestrated,
     }
     if not cold_deps:
         return _build_project(engine, **kwargs)
@@ -6486,8 +7049,13 @@ def _build_project(
     artifacts: str | None = None,
     cold: Any = None,
     cold_report: dict[str, Any] | None = None,
+    orchestrated: Any = None,
 ) -> BuildResult:
     """Run ``dbt build`` against the dev target, cost-surfaced first.
+
+    ``orchestrated`` is an :class:`~.orchestration_build.OrchestratedBuild`: the
+    same gates and pricing, with ``dbt build`` materialized through Dagster in
+    the component's ``dev_build`` mode (#1726).
 
     ``verify`` folds the correctness sweep onto the run, scoped to the nodes it
     touched: dbt reports that it executed, and this reports whether what it
@@ -6547,7 +7115,6 @@ def _build_project(
         ConfirmationRequiredError,
         estimate_quality_of,
         no_session_ceiling_warning,
-        skipped_handshake_warning,
         unserialized_ledger_warning,
     )
 
@@ -6600,6 +7167,13 @@ def _build_project(
     from .previous_build import preserve_previous_build
 
     previous_run = preserve_previous_build(artifacts_dir, target)
+    # A build through Dagster runs its dbt steps (the price, a stale seed's
+    # reload, the compile, the build) on exactly the nodes the run
+    # materializes, never on the `--select` as given (#1875); `select` stays
+    # the caller's for the evidence, the sweep and the summary.
+    run_select = select
+    if orchestrated is not None:
+        run_select = orchestrated.build_selector() or select
     from .seed_history import remember_seed_types
 
     # Pricing replaces manifests; preserve applied seed contracts first. Both
@@ -6626,7 +7200,7 @@ def _build_project(
             target=target,
             configured_target=config.dbt_target,
             prod_target=getattr(config, "dbt_prod_target", None),
-            select=select,
+            select=run_select,
             ceiling=ceiling,
             confirmed=engine.confirmed,
             paradigm=paradigm,
@@ -6641,41 +7215,58 @@ def _build_project(
             ),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
+            runner=_orchestrated_runner(
+                orchestrated, connector, paradigm, ceiling, project
+            ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        _restore_selection(summary, select, run_select)
+        # An interrupted run through Dagster stops here: no sweep, no priced
+        # phase after it (#1726).
+        verify = verify and not _interrupted(orchestrated)
         # Before the shaping on both paths, so the two read the same way; here
         # there is no gate to outlive, on the billed path below there is.
-        verification = _verify_build(
-            engine,
-            checkout,
-            summary,
-            verify,
-            artifact_directory=artifacts_dir,
-            invocation_id=logged_id,
-            retirement=_plan_retirement(engine, for_plan, for_plan_document),
-            toggle=_plan_toggle(engine, for_plan, for_plan_document),
-            plan_edits=_plan_edits(engine, for_plan, for_plan_document),
-            select=select,
-            attribution=_attribution_input(
-                engine, for_plan, for_plan_document, seed_history_dir, target
-            ),
-            history=(seed_history_dir, target),
-            plan_id=for_plan,
-            impact=(
-                _impact_input(
-                    engine, for_plan, for_plan_document, repo_root, target, connector
-                )
-                if verify
-                else None
-            ),
-        )
+        try:
+            verification = _verify_build(
+                engine,
+                checkout,
+                summary,
+                verify,
+                artifact_directory=artifacts_dir,
+                invocation_id=logged_id,
+                retirement=_plan_retirement(engine, for_plan, for_plan_document),
+                toggle=_plan_toggle(engine, for_plan, for_plan_document),
+                plan_edits=_plan_edits(engine, for_plan, for_plan_document),
+                select=select,
+                attribution=_attribution_input(
+                    engine, for_plan, for_plan_document, seed_history_dir, target
+                ),
+                history=(seed_history_dir, target),
+                plan_id=for_plan,
+                impact=(
+                    _impact_input(
+                        engine,
+                        for_plan,
+                        for_plan_document,
+                        repo_root,
+                        target,
+                        connector,
+                    )
+                    if verify
+                    else None
+                ),
+            )
+        finally:
+            # DuckDB: the sweep's reader handle blocks dbt opening the file;
+            # release it, as `transform compare` does (#1378).
+            if connector == "duckdb":
+                engine.close()
         return _shape_build_result(
             summary,
             cost,
             paradigm,
             connector,
             store,
-            extra_notes=skipped_handshake_warning(paradigm, engine.confirmed),
             verification=verification,
             evidence=_build_evidence(
                 engine,
@@ -6702,6 +7293,7 @@ def _build_project(
                 checkout,
                 cold_report,
                 previous_run=previous_run,
+                orchestrated=orchestrated,
             ),
         )
 
@@ -6722,11 +7314,11 @@ def _build_project(
         if verify
         else None
     )
-    estimate, per_node, price_notes, upper_bounds, adapter = _price_build(
+    estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
         engine,
         checkout,
         target,
-        select,
+        run_select,
         verify=verify,
         artifact_directory=artifacts_dir,
         full_refresh=full_refresh,
@@ -6738,6 +7330,9 @@ def _build_project(
         impact=impact,
     )
     unpriced = None
+    # Every code the estimate leaves out (#1099): the nodes and the --verify
+    # phases pricing could not reach, then the Elementary package's work.
+    unpriced_codes: list[str] = list(gaps)
     if estimate is not None:
         # The estimate prices compiled nodes, and the Elementary package runs
         # work no node shows (#1309); read off the pricing compile's artifacts,
@@ -6746,6 +7341,7 @@ def _build_project(
 
         unpriced = unpriced_elementary_work(checkout, artifacts_dir)
         price_notes = [*price_notes, *unpriced.warnings()]
+        unpriced_codes = [*unpriced_codes, *unpriced.codes]
         command_args.billed_handshake(
             "transform build",
             adapter,
@@ -6754,14 +7350,25 @@ def _build_project(
             notes=price_notes or None,
             upper_bounds=upper_bounds or None,
             unpriced=unpriced.as_dict() if unpriced.codes else None,
+            unpriced_codes=unpriced_codes or None,
         )
+    # Before any headroom is booked: a project whose statements the stop
+    # could not find is refused here.
+    deadline_hook = _deadline_hook(adapter, project, target)
+    watched = _watched_budget(connector, adapter, ceiling)
+    watched = _per_thread(watched, project, target)
+    if orchestrated is not None and watched.seconds is not None:
+        # A build through Dagster runs dbt under Dagster's own watchdog, which
+        # takes the budget's deadline and the warehouse stop the same way.
+        orchestrated.budget_seconds = watched.seconds
+        orchestrated.on_expire = deadline_hook
     try:
         summary, cost = run_build(
             checkout,
             target=target,
             configured_target=config.dbt_target,
             prod_target=getattr(config, "dbt_prod_target", None),
-            select=select,
+            select=run_select,
             ceiling=ceiling,
             confirmed=engine.confirmed,
             paradigm=paradigm,
@@ -6769,7 +7376,9 @@ def _build_project(
             run_cwd=project,
             seed_history_directory=seed_history_dir,
             estimate=estimate,
-            estimate_quality=estimate_quality_of(adapter, estimate, paradigm=paradigm),
+            estimate_quality=estimate_quality_of(
+                adapter, estimate, paradigm=paradigm, unpriced=unpriced_codes
+            ),
             # The dev-target check already ran above; passing None keeps the
             # engine from opening its own connection a second time.
             dev_target_check=None,
@@ -6777,10 +7386,25 @@ def _build_project(
             approved_functions=frozenset(config.guards.approved_functions),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
+            runner=_orchestrated_runner(
+                orchestrated, connector, paradigm, ceiling, project
+            ),
+            budget_seconds=watched.seconds,
+            on_deadline=deadline_hook,
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        _restore_selection(summary, select, run_select)
+        # What dbt ran stays counted against the budget, so a verification
+        # phase after it sizes its statements from what is left (#1817).
+        watched = _spent_watched(adapter, watched, summary)
+        # An interrupted run through Dagster stops here: no sweep, no priced
+        # phase after it (#1726).
+        verify = verify and not _interrupted(orchestrated)
+        if unpriced_codes:
+            # The finished build answers as the ask did: the same codes, and
+            # the quality `Cost` derives from them.
+            cost.unpriced = unpriced_codes
         if unpriced is not None and unpriced.codes:
-            cost.unpriced = unpriced.codes
             summary["unpriced"] = unpriced.as_dict()
     except ConfirmationRequiredError as exc:
         # Reached only when pricing degraded to no estimate; the note explains
@@ -6804,7 +7428,53 @@ def _build_project(
             ],
         )
         raise
+    except DbtStoppedAtBudgetError as exc:
+        _release_watched(adapter, watched)
+        # A statement that ran on after the stop was billed too (#1817).
+        lingered = getattr(exc.stop, "lingered", 0.0) or 0.0
+        # Every thread may have run to the deadline, each billed for its own;
+        # and where a minimum per statement bills short nodes above their time
+        # (pulse), the nodes dbt reported finished, each raised to it, plus the
+        # one still running when it stopped.
+        floored = _billed_execution_seconds(
+            {"nodes": [{"execution_time": t} for t in exc.finished]}, adapter
+        )
+        ran = round(
+            max(
+                (exc.seconds + lingered) * watched.threads,
+                floored + exc.seconds + lingered,
+            ),
+            1,
+        )
+        stopped = (
+            exc.stop.describe()
+            if exc.stop is not None
+            else "nothing stopped dbt's statement on the warehouse"
+        )
+        with contextlib.suppress(Exception):
+            _settle_raised_build_spend(
+                engine,
+                checkout,
+                target,
+                paradigm=paradigm,
+                connector=connector,
+                store=store,
+                estimate=estimate,
+                adapter=adapter,
+                artifact_directory=artifacts_dir,
+                stopped_after=ran,
+            )
+        from ..guards.cost_guard import OverCeilingError
+
+        gate = command_args.cost_gate(adapter) if adapter is not None else None
+        raise OverCeilingError(
+            f"{exc} ({stopped}). It settled at {ran:g} seconds, what it ran; "
+            "models it finished are built. Narrow the build with --select, or "
+            "raise --budget",
+            cost=gate.cost() if gate is not None else None,
+        ) from None
     except Exception:
+        _release_watched(adapter, watched)
         with contextlib.suppress(Exception):
             _settle_raised_build_spend(
                 engine,
@@ -6818,6 +7488,7 @@ def _build_project(
                 artifact_directory=artifacts_dir,
             )
         raise
+    _release_watched(adapter, watched)
 
     # dbt ran its statements outside the adapter, so the uptime model is told
     # what they were before anything else runs on the warehouse: the
@@ -6897,7 +7568,193 @@ def _build_project(
             checkout,
             cold_report,
             previous_run=previous_run,
+            orchestrated=orchestrated,
         ),
+    )
+
+
+def _restore_selection(
+    summary: dict[str, Any], select: str | None, run_select: str | None
+) -> None:
+    """The caller's ``--select`` as the summary's selection, where the build
+    ran its dbt steps on the narrowed selector of a build through Dagster."""
+
+    if run_select == select or summary.get("selection") != run_select:
+        return
+    if select is None:
+        summary.pop("selection", None)
+    else:
+        summary["selection"] = select
+
+
+def _interrupted(orchestrated: Any) -> bool:
+    """Whether a build through Dagster was interrupted (Ctrl-C) mid-run."""
+
+    run = getattr(orchestrated, "run", None)
+    return bool(getattr(run, "interrupted", False))
+
+
+class WatchedBudget(NamedTuple):
+    """What dbt may run for on the wall clock, and the headroom booked for it."""
+
+    seconds: float | None
+    headroom: float = 0.0
+    #: dbt's threads, each held to ``seconds`` and each billed for its own
+    #: statement time.
+    threads: int = 1
+
+
+def _watched_budget(connector: str | None, adapter: Any, ceiling: Any) -> WatchedBudget:
+    """The wall-clock seconds dbt may run for, on a connector Dex holds dbt to
+    the budget itself (#1817); no seconds where a server-side cap carries it.
+
+    The gate caps by the booking as well as the ceiling, and a build books its
+    estimate alone, so the run first books headroom up to what is left of the
+    confirmed budget (largest first, as MotherDuck's own statements do), with
+    the cooldown the command owes after dbt held back, so the whole command
+    still fits. The caller gives the headroom back once dbt returns. The gate
+    refuses here, before dbt starts, where less than a second is left. With no
+    gate (pricing degraded before a connection opened) the ceiling itself."""
+
+    if connector not in _WATCHED_CONNECTORS:
+        return WatchedBudget(None)
+    gate = command_args.cost_gate(adapter) if adapter is not None else None
+    if gate is None:
+        return WatchedBudget(float(ceiling) if ceiling is not None else None)
+    uptime = getattr(adapter, "warehouse_uptime", None)
+    reserve = uptime.pending() if uptime is not None else 0.0
+    headroom = 0.0
+    bound = gate.effective_ceiling()
+    if bound is not None:
+        room = max(bound - reserve - gate.charged - gate.billed, 0.0)
+        for share in (1.0, 0.75, 0.5, 0.25):
+            if room * share >= 1 and gate.try_charge(room * share):
+                headroom = room * share
+                break
+    try:
+        cap = gate.statement_cap(
+            unit=_WATCHED_CONNECTORS[connector],
+            reserve=reserve,
+            reserve_in_booking=True,
+        )
+    except BaseException:
+        gate.release_charge(headroom)
+        raise
+    return WatchedBudget(float(cap) if cap is not None else None, headroom)
+
+
+def _per_thread(watched: WatchedBudget, project: Path, target: str) -> WatchedBudget:
+    """The wall-clock budget shared among dbt's threads (#1817). With
+    ``threads`` above one dbt runs nodes at once, each billed for its own
+    statement time, so the clock alone would let the summed bill exceed the
+    budget: each thread gets its share, and their sum stays inside it."""
+
+    if watched.seconds is None:
+        return watched
+    from ..connect import _profile_scalar
+    from .dev_target import target_output
+
+    raw = target_output(project, target).get("threads", 1)
+    try:
+        threads = max(int(str(_profile_scalar(raw, os.environ))), 1)
+    except (TypeError, ValueError):
+        # A count Dex cannot read: share the budget as dbt's largest common
+        # setting would, so an unread count never widens the cap.
+        threads = 8
+    if threads == 1:
+        return watched
+    return watched._replace(seconds=watched.seconds / threads, threads=threads)
+
+
+def _deadline_hook(
+    adapter: Any, project: Path, target: str
+) -> Callable[[], Any] | None:
+    """What stops dbt's statement on the warehouse when the watchdog stops dbt
+    at the budget (#1817), for an adapter that can: ending the dbt process
+    leaves a MotherDuck statement running until MotherDuck notices, billing it.
+    The statements are found by the profile and target dbt's query comment
+    names; the profile is ``dbt_project.yml``'s, defaulting to its name.
+
+    A project that changes dbt's query comment (``query-comment``: a comment
+    of its own, none, or appended) would hide its statements from that lookup,
+    so its build is refused before dbt starts rather than left uncapped on the
+    warehouse."""
+
+    from .dev_target import DevTargetError
+
+    stop = getattr(adapter, "stop_dbt_statements", None)
+    if stop is None:
+        return None
+    try:
+        raw = yaml.safe_load((project / "dbt_project.yml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if "query-comment" in raw and not _default_query_comment(raw["query-comment"]):
+        raise DevTargetError(
+            "dbt_project.yml sets query-comment, which changes the comment dbt "
+            "puts at the start of each statement. Dex finds a build's running "
+            "statements on MotherDuck by that comment, to stop them when the "
+            "confirmed budget runs out, so it cannot cap this build. Remove "
+            "query-comment, or keep only `append: false` and `job-label` under it"
+        )
+    profile = raw.get("profile") or raw.get("name")
+    if not isinstance(profile, str) or not profile:
+        return None
+    return lambda: stop(profile, target)
+
+
+def _default_query_comment(setting: Any) -> bool:
+    """Whether a ``query-comment`` setting keeps dbt's default comment at the
+    start of each statement, where the stop finds it (#1817)."""
+
+    if not isinstance(setting, dict):
+        return False
+    if set(setting) - {"append", "job-label", "job_label"}:
+        return False
+    return setting.get("append") in (None, False)
+
+
+def _spent_watched(
+    adapter: Any, watched: WatchedBudget, summary: dict
+) -> WatchedBudget:
+    """Keep what dbt billed of the headroom :func:`_watched_budget` booked
+    charged, and count it against every later statement's cap: dbt's spend is
+    ledgered outside the gate, so without this a ``--verify`` phase would size
+    its statements from the whole confirmed budget again. Returns the headroom
+    still to give back."""
+
+    if watched.seconds is None or adapter is None:
+        return watched
+    gate = command_args.cost_gate(adapter)
+    if gate is None:
+        return watched
+    spent = _billed_execution_seconds(summary, adapter)
+    gate.account_external(spent)
+    return watched._replace(headroom=max(watched.headroom - spent, 0.0))
+
+
+def _release_watched(adapter: Any, watched: WatchedBudget) -> None:
+    """Give back the headroom :func:`_watched_budget` booked, once dbt has
+    returned: what the build billed is settled from what it ran, and a
+    ``--verify`` phase after it charges against the budget left."""
+
+    gate = command_args.cost_gate(adapter) if adapter is not None else None
+    if gate is not None and watched.headroom:
+        gate.release_charge(watched.headroom)
+
+
+def _orchestrated_runner(
+    orchestrated: Any, connector: Any, paradigm: Any, ceiling: Any, project: Path
+) -> Any:
+    """The runner a build through Dagster hands the engine, or ``None`` for a
+    plain build (#1726)."""
+
+    if orchestrated is None:
+        return None
+    return orchestrated.runner(
+        connector=connector, paradigm=paradigm, ceiling=ceiling, cwd=project
     )
 
 
@@ -7373,6 +8230,23 @@ def _execution_seconds(summary: dict | None) -> float:
     )
 
 
+def _billed_execution_seconds(summary: dict | None, adapter: Any) -> float:
+    """What the nodes' statement time bills, where the connector bills a
+    minimum per statement (MotherDuck's pulse: one CU-second, #1817): each node
+    that ran raised to it. One node can run more than one statement, so this
+    is a floor of what the warehouse billed, never above it. Elsewhere the
+    statement time as dbt reports it."""
+
+    bill = getattr(type(adapter), "billed_statement_seconds", None)
+    if not callable(bill):
+        return _execution_seconds(summary)
+    times = (
+        float(node.get("execution_time") or 0)
+        for node in (summary or {}).get("nodes", [])
+    )
+    return sum(bill(adapter, seconds) for seconds in times if seconds > 0)
+
+
 def _record_build_spend(
     store: Store,
     connector: str,
@@ -7584,7 +8458,7 @@ def _settle_dbt_spend(
         # time, which is not what every one of these warehouses bills: Snowflake
         # bills uptime, and its adapter's model supplies the rest as
         # `uptime_seconds`.
-        seconds = _execution_seconds(summary) + uptime_seconds
+        seconds = _billed_execution_seconds(summary, adapter) + uptime_seconds
         spend = _record_build_spend(
             store,
             connector,
@@ -7637,8 +8511,14 @@ def _settle_raised_build_spend(
     estimate: float | None,
     adapter=None,
     artifact_directory: Path | None = None,
+    stopped_after: float | None = None,
 ) -> None:
     """Settle spend and warehouse uptime when a billed dbt run raises.
+
+    ``stopped_after`` is set when Dex stopped dbt at the budget (#1817): dbt
+    wrote no artifact, and it ran on the warehouse for that long on the wall
+    clock, so the run settles at it, a figure that errs high rather than the
+    unknown an absent artifact would otherwise give.
 
     When dbt dies mid-run (for instance on a subprocess timeout), any statements
     it executed before dying ran outside the adapter and their execution time is
@@ -7677,6 +8557,28 @@ def _settle_raised_build_spend(
     if forget is not None:
         with contextlib.suppress(Exception):
             forget()
+
+    if stopped_after is not None:
+        if uptime is not None:
+            with contextlib.suppress(Exception):
+                uptime.observe(stopped_after)
+            with contextlib.suppress(Exception):
+                uptime.settle()
+        if gate is not None:
+            gate.settle()
+        stopped_spend = _record_build_spend(
+            store,
+            connector,
+            billed=float(stopped_after),
+            paradigm=paradigm,
+            estimate=estimate,
+            gate_billed=gate.billed if gate is not None else 0.0,
+            command="transform build",
+            reservation_id=gate.reservation_id if gate is not None else None,
+        )
+        if engine is not None:
+            engine._last_spend = stopped_spend
+        return
 
     if summary and summary.get("nodes"):
         exec_seconds = _execution_seconds(summary)
@@ -7727,6 +8629,17 @@ def _settle_raised_build_spend(
             engine._last_spend = spend
 
 
+class BuildPricing(NamedTuple):
+    """What :func:`_price_build` priced, and the work it left out (#1099)."""
+
+    estimate: float | None
+    per_node: dict[str, float]
+    notes: list[str]
+    upper_bounds: dict[str, str]
+    adapter: Any
+    unpriced: tuple[str, ...] = ()
+
+
 def _price_build(
     engine: DexEngine,
     project,
@@ -7741,7 +8654,12 @@ def _price_build(
 ):
     """Price a billed build upfront with a free ``dbt compile`` dry-run.
 
-    Returns ``(estimate, per_node, notes, upper_bounds, adapter)``.
+    Returns a :class:`BuildPricing`, ``(estimate, per_node, notes,
+    upper_bounds, adapter, unpriced)``. ``unpriced`` holds the ``cost.unpriced``
+    codes for the work ``estimate`` leaves out (#1099): ``build_nodes`` where a
+    node could not be priced, ``verification`` where a ``--verify`` phase could
+    not be. It is empty where everything the build runs was priced, and empty
+    when ``estimate`` is ``None``, since there is then no total to call a floor.
     ``upper_bounds`` maps the per-node lines the connector priced unpruned (an
     incremental watermark a dry run cannot prune on) to why; it is empty unless
     the connector says its estimator has that blind spot. ``estimate`` is ``None``
@@ -7758,7 +8676,13 @@ def _price_build(
     keeps its filter is still named.
     """
 
-    from .build import _build_env, compile_estimate, needs_deps
+    from .build import (
+        UNPRICED_BUILD_NODES,
+        UNPRICED_VERIFICATION,
+        _build_env,
+        compile_estimate,
+        needs_deps,
+    )
     from .build import deps as run_deps
 
     connector = engine.connector or engine.config.connector
@@ -7805,7 +8729,7 @@ def _price_build(
         # than folded into whichever node is priced first, and the model reads
         # the warehouse as this build found it, before dbt wakes it.
         uptime = getattr(adapter, "warehouse_uptime", None)
-        estimate, per_node, notes = compile_estimate(
+        priced = compile_estimate(
             project,
             adapter,
             target=target,
@@ -7816,6 +8740,8 @@ def _price_build(
             full_refresh=full_refresh,
             **guard_options,
         )
+        estimate, per_node, notes = priced.total, priced.per_node, priced.notes
+        unpriced: list[str] = [] if priced.complete else [UNPRICED_BUILD_NODES]
         if verify:
             # The compile above wrote the manifest this reads, so the sweep's
             # scan can be priced here and confirmed with the build rather than
@@ -7855,6 +8781,10 @@ def _price_build(
                 joins, join_notes = price_join_contract(
                     adapter, Path(project), scope=scope
                 )
+            # Each phase returns a note only when it could not price its
+            # statements, so a note is the phase's own "left out" (#1099).
+            if scan_notes or facts_notes or join_notes:
+                unpriced.append(UNPRICED_VERIFICATION)
             notes = [*notes, *scan_notes]
             if scan:
                 estimate += scan
@@ -7889,6 +8819,8 @@ def _price_build(
                         else None,
                     )
                 notes = [*notes, *impact_notes]
+                if impact_notes and UNPRICED_VERIFICATION not in unpriced:
+                    unpriced.append(UNPRICED_VERIFICATION)
                 if moved:
                     estimate += moved
                     per_node = {**per_node, "(downstream impact)": moved}
@@ -7907,7 +8839,9 @@ def _price_build(
                 ).items()
                 if label in per_node
             }
-        return estimate, per_node, notes, upper_bounds, adapter
+        return BuildPricing(
+            estimate, per_node, notes, upper_bounds, adapter, tuple(unpriced)
+        )
     except Exception as exc:
         if engine.config.guards.approved_functions:
             # An enabled execution check cannot degrade to an unchecked build.
@@ -7918,7 +8852,7 @@ def _price_build(
             f"could not price this build upfront ({env.failure_text(exc)}); "
             "the budget and the server-side per-statement cap still bind"
         )
-        return None, {}, [env.redact(note)], {}, adapter
+        return BuildPricing(None, {}, [env.redact(note)], {}, adapter)
 
 
 def _build_confirmation(target: str, cost, notes=()):
@@ -8289,9 +9223,14 @@ def _attach_completion(
     """
 
     from .completion import ChangeRef, ComparisonState, summarize_completion
+    from .orchestration_build import completion_input
 
     inputs = inputs or {}
     result.cold_verification = _cold_with_outcome(result, inputs.get("cold"))
+    orchestrated = inputs.get("orchestrated")
+    if orchestrated is not None:
+        # What the selection and the run said, beside the record's codes.
+        result.notes.extend(orchestrated.notes)
     if result.evidence is None:
         return
     try:
@@ -8329,6 +9268,7 @@ def _attach_completion(
             repair=inputs.get("repair"),
             population_accepted=inputs.get("population_accepted"),
             unchecked_tests=_unchecked_tests(inputs),
+            orchestration=completion_input(orchestrated, result.evidence),
         )
         # The list may be capped, or cut whole by the budget: the count is
         # what was listed plus what the cut took.
@@ -8436,14 +9376,44 @@ def _incremental_replay_inputs(
         ):
             continue
         label = manifest_node_label(unique_id, node)
+        tests = _incremental_unit_tests(manifest, node, _project_window_vars(inputs))
         found[label] = {
-            "tests": [
-                test.unique_id for test in _incremental_unit_tests(manifest, node)
-            ],
+            "tests": [test.unique_id for test in tests],
             "full_refreshed": label in refreshed,
             "answers": sorted({label, str(node.get("name") or ""), Path(path).stem}),
         }
+        if _declares_partitions(node):
+            # A partitioned model has two incremental runs (#1739): one
+            # partition's window, and the watermark a run with none takes.
+            found[label]["partitioned"] = True
+            found[label]["kinds"] = {test.unique_id: test.kind for test in tests}
     return found or None
+
+
+def _project_window_vars(inputs: dict[str, Any]) -> set[str]:
+    """The window vars the build's ``dbt_project.yml`` sets, which a unit test
+    that does not override them inherits (#1739)."""
+
+    project = inputs.get("project")
+    if project is None:
+        return set()
+    from . import partition_window
+
+    with contextlib.suppress(OSError):
+        text = (Path(project) / "dbt_project.yml").read_text(encoding="utf-8")
+        return partition_window.declared_project_vars({"dbt_project.yml": text})
+    return set()
+
+
+def _declares_partitions(node: dict[str, Any]) -> bool:
+    """Whether the manifest node carries ``config.meta.dex.partitions``
+    (#1738), where dbt puts the declaration's rendered ``meta``."""
+
+    for meta in ((node.get("config") or {}).get("meta"), node.get("meta")):
+        dex = meta.get("dex") if isinstance(meta, dict) else None
+        if isinstance(dex, dict) and dex.get("partitions"):
+            return True
+    return False
 
 
 def _completion_inputs(
@@ -8455,13 +9425,18 @@ def _completion_inputs(
     cold_report: dict[str, Any] | None = None,
     *,
     previous_run: dict[str, Any] | None = None,
+    orchestrated: Any = None,
 ) -> dict[str, Any]:
     """What the completion block reads beyond the result: the change it was
     asked to validate, the manifest's dependency edges (a skip's cause, a
     test's model), and the plan's recorded refactor comparisons. Each is
     best-effort; a missing one leaves its part of the block unnamed."""
 
-    inputs: dict[str, Any] = {"project": project, "previous_run": previous_run}
+    inputs: dict[str, Any] = {
+        "project": project,
+        "previous_run": previous_run,
+        "orchestrated": orchestrated,
+    }
     if cold_report is not None:
         inputs["cold"] = cold_report
     if for_plan:
@@ -8507,8 +9482,57 @@ def _failure_message(prefix: str, messages: list[str]) -> str:
     return f"{prefix}: {messages[0]}" if messages else prefix
 
 
+def _orchestration_surface(engine: DexEngine, repo_root: Any) -> Any:
+    """Where an `orchestration_yml` edit may write, or None with
+    orchestration off (#1721)."""
+
+    from .orchestration_edits import orchestration_surface
+
+    return orchestration_surface(engine.config, repo_root)
+
+
+def _skip_unchanged_orchestration(
+    engine: DexEngine, edits: list[PlanEdit]
+) -> tuple[list[PlanEdit], list[str]]:
+    """Leave out an orchestration upsert whose content is already the file,
+    as `_skip_unchanged` does for the dbt project's (#1415)."""
+
+    if not edits:
+        return [], []
+    surface = _orchestration_surface(
+        engine, engine.require_repo_root("planning an orchestration edit")
+    )
+    if surface is None:
+        return edits, []  # `plans.plan` refuses them, naming the setting
+    from .orchestration_edits import admit_orchestration_edit
+
+    kept: list[PlanEdit] = []
+    same: list[str] = []
+    for edit in edits:
+        # Admitted first: content the kind refuses (a `{{` in the schedule) is
+        # refused even where the file on disk already holds it.
+        admit_orchestration_edit(edit, surface)
+        found = surface.read(edit.path)
+        if (
+            edit.op is EditOp.UPSERT
+            and found is not None
+            and found.content == edit.new_content
+        ):
+            same.append(edit.path)
+        else:
+            kept.append(edit)
+    notes = [f"left out, already the file on disk: {', '.join(same)}"] if same else []
+    return kept, notes
+
+
 def _make_plan(
-    engine: DexEngine, intent: str, edits: list[PlanEdit], *, no_parse: bool = False
+    engine: DexEngine,
+    intent: str,
+    edits: list[PlanEdit],
+    *,
+    no_parse: bool = False,
+    orchestration: list[PlanEdit] | None = None,
+    orchestration_record: dict[str, Any] | None = None,
 ) -> PlanResult:
     from ..adapters import get_dialect
     from ..adapters.project import PlacingProject, placement_gap
@@ -8577,7 +9601,7 @@ def _make_plan(
     try:
         stored, diffs, warnings = plans_mod.plan(
             intent,
-            edits,
+            [*edits, *(orchestration or [])],
             None if places else engine.project_dir(),
             repo_root,
             store=engine.require_full_store("storing a semantic plan"),
@@ -8599,6 +9623,8 @@ def _make_plan(
             # tier is `None` and validates against dbt's surface as before.
             project_format=editable,
             compiled_models=compiled_models,
+            orchestration=_orchestration_surface(engine, repo_root),
+            orchestration_record=orchestration_record,
         )
     except DexError as exc:
         # A format with a placement gap fell back to dbt's project and dbt's

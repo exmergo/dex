@@ -61,6 +61,13 @@ MACRO_ASSETS: dict[str, str] = {
         "or source; dry-run by default, refuses to run at all if any named "
         "relation is still a live model, seed, or snapshot"
     ),
+    "dex_relations_exist": (
+        "whether each named model's relation exists, from catalog metadata "
+        "(#1740): a partitioned Dagster run reads it with dbt run-operation "
+        "before dbt builds, and refuses a never-built model's run without "
+        "full_refresh over the whole range; the plan that writes a partitions "
+        "entry adds it where the project lacks it"
+    ),
     "dex_unique_combination": (
         "the generic test a declared composite grain renders (#1452): fails "
         "with the count of rows beyond the first of each grain value, never a "
