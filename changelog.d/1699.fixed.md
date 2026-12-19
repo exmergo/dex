@@ -1,0 +1,1 @@
+**`maintain diagnose` reports a combined cost estimate.** The first confirmation quotes the incident read and explains when Dex will price the checks. After confirmation, `cost.estimate` includes the checks that ran. Checks offered for a later run stay under `data.price.checks`.
