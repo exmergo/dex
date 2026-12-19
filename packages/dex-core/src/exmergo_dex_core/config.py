@@ -1357,8 +1357,12 @@ class OrchestrationConfig(BaseModel):
     model nothing declares a deadline or a lag for. ``deadline_lead`` is how
     long before a declared deadline its build is triggered, under a day.
     ``lag_margin`` is the room a capture lag's cadence leaves for a run's
-    delay: the largest gap between its ticks plus the margin is at most the
-    lag (#1723), under a day as the lead is.
+    delay: the target is that the largest gap between its ticks plus the margin
+    is at most the lag (#1723), under a day as the lead is. Where no cadence
+    meets it (a 2h lag with the default 2h margin), the planner warns, naming
+    the model, and triggers the longest cadence under the lag (every minute for
+    a lag of one minute, which no cadence is under), which leaves the policy
+    less margin than this one, or none.
     ``scheduled_checks_cron`` is the cron of the ``dex_scheduled_checks`` job
     ``transform plan`` derives into ``dex_schedule.yml`` (#1725), in
     ``default_schedule``'s zone: the job runs the ``dex_scheduled`` tests and the
